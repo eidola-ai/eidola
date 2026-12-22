@@ -941,28 +941,18 @@ impl Render for AccountView {
                         .pt_2()
                         .child(section_header(msg::account_subscription_heading(cx), cx)),
                 );
-                col = col.child(
-                    div()
-                        .id("subscription-failed")
-                        .probe_value(
-                            "settings/account/subscription",
-                            gpui::Role::Alert,
-                            headline.clone(),
-                            err.clone(),
-                        )
-                        .child(crate::participants::load_error_panel(
-                            "settings/account/subscription-retry",
-                            headline,
-                            &err,
-                            msg::account_subscription_retry(cx),
-                            cx,
-                            cx.listener(|this, _, _, cx| {
-                                let backend = this.backend(cx);
-                                this.account
-                                    .update(cx, |s, cx| s.refresh_subscription(&backend, cx));
-                            }),
-                        )),
-                );
+                col = col.child(crate::participants::load_error_panel(
+                    "settings/account/subscription-retry",
+                    headline,
+                    &err,
+                    msg::account_subscription_retry(cx),
+                    cx,
+                    cx.listener(|this, _, _, cx| {
+                        let backend = this.backend(cx);
+                        this.account
+                            .update(cx, |s, cx| s.refresh_subscription(&backend, cx));
+                    }),
+                ));
             } else if subscription_loading {
                 col = col
                     .child(

@@ -542,3 +542,39 @@ fn the_library_reads_whole(cx: &mut TestAppContext) {
         Some(0)
     );
 }
+
+/// A first read that failed is announced once, in the reader's language.
+#[gpui::test]
+fn a_library_that_would_not_load_is_announced_once(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let stores = stub_stores(cx, |_| {});
+    stores.spaces.update(cx, |s, cx| {
+        s.settle_for_test(None, Err("database is locked"), None, cx)
+    });
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| LibraryView::new(stores, window, cx))
+    });
+    let mut said = Vec::new();
+    for tag in ["en", "zh-Hans"] {
+        let tree = assert_reads(cx, window, tag, &[]);
+        let alerts: Vec<_> = tree
+            .root
+            .walk()
+            .into_iter()
+            .filter(|n| n.is(Role::Alert))
+            .cloned()
+            .collect();
+        let [alert] = &alerts[..] else {
+            panic!("{} alerts, not one:\n{tree}", alerts.len());
+        };
+        assert!(
+            alert
+                .value
+                .as_deref()
+                .unwrap()
+                .contains("database is locked")
+        );
+        said.push(alert.label.clone());
+    }
+    assert_ne!(said[0], said[1]);
+}

@@ -17,8 +17,6 @@ use gpui_component::Root;
 #[gpui::test]
 fn a_screen_reader_can_dismiss_the_librarys_error(cx: &mut TestAppContext) {
     let spaces = vec![space("s1", "Tides and the moon"), space("s2", "Lifetimes")];
-    let refusal = "Couldn't rename this space. Something this needs is missing or isn't set up. \
-                   Details: “space not found: s1”";
     let stores = cx.update(|cx| {
         let stub = StoresStub {
             spaces: spaces.clone(),
@@ -27,10 +25,7 @@ fn a_screen_reader_can_dismiss_the_librarys_error(cx: &mut TestAppContext) {
         Stores::stub_with(stub, cx)
     });
     stores.spaces.update(cx, |store, cx| {
-        let refused = SpaceRefusal::Rename(AppError::NotConfigured {
-            message: "space not found: s1".into(),
-        });
-        store.settle_for_test(Some("s1".into()), Ok(spaces), Some(refused), cx)
+        store.settle_for_test(Some("s1".into()), Ok(spaces), Some(refused()), cx)
     });
     let window: AnyWindowHandle = cx
         .update(|cx| {
@@ -45,6 +40,7 @@ fn a_screen_reader_can_dismiss_the_librarys_error(cx: &mut TestAppContext) {
         .expect("open test window")
         .into();
 
+    let refusal = cx.update(|cx| eidola_gui::error_copy::space_refusal(&refused(), cx));
     let tree = a11y::tree(cx, window);
     let rows = &tree.named(Role::List, "Spaces").children;
     let places: Vec<_> = rows
@@ -64,7 +60,7 @@ fn a_screen_reader_can_dismiss_the_librarys_error(cx: &mut TestAppContext) {
             (Some("Lifetimes"), Some(1), Some(2)),
         ]
     );
-    tree.named(Role::Alert, refusal);
+    tree.named(Role::Alert, &refusal);
 
     a11y::click(cx, window, tree.named(Role::Button, "Dismiss"));
     let tree = a11y::tree(cx, window);
@@ -86,4 +82,10 @@ fn space(id: &str, title: &str) -> SpaceInfo {
         archived_at: None,
         parent: None,
     }
+}
+
+fn refused() -> SpaceRefusal {
+    SpaceRefusal::Rename(AppError::NotConfigured {
+        message: "space not found: s1".into(),
+    })
 }

@@ -922,26 +922,16 @@ impl Render for LibraryView {
                     .w_full()
                     .justify_center()
                     .items_center()
-                    .child(
-                        div()
-                            .id("library-load-error")
-                            .probe_value(
-                                "library/load-error",
-                                gpui::Role::Alert,
-                                msg::library_failed(cx),
-                                err.clone(),
-                            )
-                            .child(load_error_panel(
-                                "library/retry",
-                                msg::library_failed(cx),
-                                err,
-                                msg::library_retry(cx),
-                                cx,
-                                cx.listener(|this, _, _, cx| {
-                                    this.spaces.update(cx, |s, cx| s.refresh(cx));
-                                }),
-                            )),
-                    ),
+                    .child(load_error_panel(
+                        "library/retry",
+                        msg::library_failed(cx),
+                        err,
+                        msg::library_retry(cx),
+                        cx,
+                        cx.listener(|this, _, _, cx| {
+                            this.spaces.update(cx, |s, cx| s.refresh(cx));
+                        }),
+                    )),
             );
         }
 

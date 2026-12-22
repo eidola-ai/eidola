@@ -41,23 +41,20 @@ use gpui::{
 };
 use gpui_component::{
     ActiveTheme, StyledExt as _, h_flex,
-    input::{Input, InputState, Textarea, TextareaState},
+    input::{InputState, Textarea, TextareaState},
     v_flex,
 };
 
+use crate::i18n::msg;
 use crate::participants::{
-    DEFAULT_AGENT_SYSTEM_PROMPT, EditMode, NOTIFY_POLICIES, error_banner, field_label,
-    ghost_button, ghost_button_labeled, load_error_panel, mode_chip, model_display, model_field,
-    reasoning_field,
+    DEFAULT_AGENT_SYSTEM_PROMPT, EditMode, error_banner, field_label, ghost_button,
+    ghost_button_labeled, load_error_panel, mode_chip, model_display, model_field, name_field,
+    notify_field, picker_value, quiet_line, reasoning_field, sync_placeholder,
 };
 use crate::probe::Probe as _;
 use crate::space::display_name_for_participant;
 
 use super::SpaceView;
-
-/// The placeholder every system-prompt field carries, so an empty one reads as
-/// a choice rather than a missing value.
-const PROMPT_PLACEHOLDER: &str = "A short instruction for how this participant behaves.";
 
 /// Row height for the virtualized invite-candidate list. One line by
 /// construction (a name, and where a space-owned agent works today), so
@@ -90,6 +87,8 @@ pub(crate) struct ParticipantEdit {
     /// Save was pressed over a seed that is not one: the field says so, and
     /// nothing is written until it is.
     seed_refused: bool,
+    /// Save (or Share) was pressed over a blank name: the field says so.
+    name_refused: bool,
     /// The working model selection (`None` = no model set).
     model_ref: Option<String>,
     notify_policy: String,
@@ -155,6 +154,19 @@ impl ParticipantEdit {
         holds
     }
 
+    /// Whether everything typed can be written, marking the fields that cannot
+    /// and moving the keyboard to the first of them.
+    fn holds(&mut self, window: &mut Window, cx: &mut gpui::App) -> bool {
+        self.name_refused = self.label.read(cx).value().trim().is_empty();
+        let seed_holds = self.seed_holds(cx);
+        if self.name_refused {
+            self.label.update(cx, |s, cx| s.focus(window, cx));
+        } else if !seed_holds {
+            self.seed.update(cx, |s, cx| s.focus(window, cx));
+        }
+        !self.name_refused && seed_holds
+    }
+
     /// Whether the editor shows the reasoning setting: it writes the row's
     /// own config, which an override here does not.
     fn edits_reasoning(&self) -> bool {
@@ -170,6 +182,8 @@ pub(crate) struct ParticipantAdd {
     model_ref: Option<String>,
     notify_policy: String,
     reasoning_effort: Option<ReasoningEffort>,
+    /// Add was pressed over a blank name: the field says so.
+    name_refused: bool,
 }
 
 /// **The sentence a grant has to say** (task 37), for each of the two shapes a
@@ -185,21 +199,14 @@ pub(crate) fn grant_statement(
     label: &str,
     shared: bool,
     home_space_title: Option<&str>,
+    cx: &gpui::App,
 ) -> SharedString {
-    if shared {
-        return SharedString::from(format!(
-            "{label} will be able to read this conversation, including everything already in it."
-        ));
+    let name = label.to_string();
+    match (shared, home_space_title) {
+        (true, _) => msg::inspector_invite_shared(cx, name),
+        (false, Some(home)) => msg::inspector_invite_owned_from(cx, name, home.to_string()),
+        (false, None) => msg::inspector_invite_owned(cx, name),
     }
-    let home = match home_space_title {
-        Some(home) => format!(" It keeps its persona in {home} exactly as it is."),
-        None => String::new(),
-    };
-    SharedString::from(format!(
-        "{label} works in one conversation today, so adding it here shares it across spaces.\
-{home} It will be able to read this conversation, including everything already in it. \
-Sharing can't be undone."
-    ))
 }
 
 /// The open **"Invite an agent…"** form (task 37's grant): the candidates this
@@ -236,6 +243,8 @@ pub(crate) struct InviteForm {
 pub(crate) struct TemplateForm {
     focus: gpui::FocusHandle,
     title: Entity<InputState>,
+    /// Save was pressed over a blank name: the field says so.
+    name_refused: bool,
 }
 
 /// A switch to newer weights sent from a notice, waiting to be seen in the
@@ -563,13 +572,14 @@ impl SpaceView {
         let label = cx.new(|cx| InputState::new(window, cx).default_value(&p.label));
         // A reveal focuses what it revealed (the Settings idiom's rule).
         label.update(cx, |s, cx| s.focus(window, cx));
+        let prompt_placeholder = msg::participants_prompt_placeholder(cx);
         let system_prompt = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 8)
-                .placeholder(PROMPT_PLACEHOLDER)
+                .placeholder(prompt_placeholder)
                 .default_value(p.system_prompt.clone().unwrap_or_default())
         });
-        let random = crate::i18n::msg::participants_seed_placeholder(cx);
+        let random = msg::participants_seed_placeholder(cx);
         let seed = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(random)
@@ -585,6 +595,7 @@ impl SpaceView {
             system_prompt,
             seed,
             seed_refused: false,
+            name_refused: false,
             model_ref: p.model_ref.clone(),
             notify_policy: p.notify_policy.clone(),
             reasoning_effort: p.reasoning_effort,
@@ -732,10 +743,10 @@ impl SpaceView {
     pub fn inspector_save_participant_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let space_id = self.space_id(cx);
         let held = self.inspector_field_focused(window, cx);
-        // A seed that is not one keeps the editor open, saying so, and writes
-        // nothing of the edit.
+        // A blank name or a seed that is not one keeps the editor open, saying
+        // so, and writes nothing of the edit.
         if let Some(edit) = self.inspector_participant_edit.as_mut()
-            && !edit.seed_holds(cx)
+            && !edit.holds(window, cx)
         {
             cx.notify();
             return;
@@ -883,9 +894,9 @@ impl SpaceView {
         let space_id = self.space_id(cx);
         let held = self.inspector_field_focused(window, cx);
         if let Some(edit) = self.inspector_participant_edit.as_mut()
-            && !edit.seed_holds(cx)
+            && !edit.holds(window, cx)
         {
-            edit.promote_confirm = false;
+            edit.promote_confirm = edit.promote_confirm && !edit.seed_refused;
             cx.notify();
             return;
         }
@@ -897,10 +908,6 @@ impl SpaceView {
         };
         if self.defers_model_to_switch(&edit) {
             update.model_ref = None;
-        }
-        if update.label.as_deref().is_some_and(str::is_empty) {
-            self.inspector_participant_edit = Some(edit);
-            return;
         }
         self.inspector_participant_picker = None;
         self.stores.participants.update(cx, |s, cx| {
@@ -944,15 +951,17 @@ impl SpaceView {
         self.inspector_template_form = None;
         self.inspector_invite = None;
         self.inspector_participant_picker = None;
-        let label = cx.new(|cx| InputState::new(window, cx).placeholder("Participant name"));
+        let name_placeholder = msg::inspector_add_placeholder(cx);
+        let label = cx.new(|cx| InputState::new(window, cx).placeholder(name_placeholder));
         label.update(cx, |s, cx| s.focus(window, cx));
         // A new agent starts from the shared default charter — the same
         // starting point the Templates pane offers, so the two surfaces don't
         // contradict each other on what "a new participant" begins as.
+        let prompt_placeholder = msg::participants_prompt_placeholder(cx);
         let system_prompt = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 8)
-                .placeholder(PROMPT_PLACEHOLDER)
+                .placeholder(prompt_placeholder)
                 .default_value(DEFAULT_AGENT_SYSTEM_PROMPT)
         });
         self.inspector_participant_add = Some(ParticipantAdd {
@@ -962,6 +971,7 @@ impl SpaceView {
             model_ref: Some(self.stores.config.read(cx).default_model()),
             notify_policy: "human".to_string(),
             reasoning_effort: None,
+            name_refused: false,
         });
         cx.notify();
     }
@@ -988,14 +998,17 @@ impl SpaceView {
     pub fn inspector_save_add_participant(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let space_id = self.space_id(cx);
         let held = self.inspector_field_focused(window, cx);
-        let Some(add) = self.inspector_participant_add.take() else {
+        let Some(mut add) = self.inspector_participant_add.take() else {
             return;
         };
         let label = add.label.read(cx).value().trim().to_string();
         if label.is_empty() {
             // Keep the form open; app-core would refuse an empty label anyway,
             // and not sending saves the round trip.
+            add.name_refused = true;
+            add.label.update(cx, |s, cx| s.focus(window, cx));
             self.inspector_participant_add = Some(add);
+            cx.notify();
             return;
         }
         let system_prompt = add.system_prompt.read(cx).value().trim().to_string();
@@ -1208,16 +1221,19 @@ impl SpaceView {
     /// here rather than through the painted panel): the candidate labels, and
     /// the sentence an armed candidate is showing.
     #[doc(hidden)]
-    pub fn inspector_invite_for_test(&self) -> Option<(Vec<String>, Option<SharedString>)> {
+    pub fn inspector_invite_for_test(
+        &self,
+        cx: &gpui::App,
+    ) -> Option<(Vec<String>, Option<SharedString>)> {
         let form = self.inspector_invite.as_ref()?;
         Some((
             form.candidates
                 .as_ref()
                 .map(|c| c.iter().map(|c| c.label.clone()).collect())
                 .unwrap_or_default(),
-            form.confirming
-                .as_ref()
-                .map(|(_, label, shared, home)| grant_statement(label, *shared, home.as_deref())),
+            form.confirming.as_ref().map(|(_, label, shared, home)| {
+                grant_statement(label, *shared, home.as_deref(), cx)
+            }),
         ))
     }
 
@@ -1230,12 +1246,13 @@ impl SpaceView {
         let default_title = self
             .space_title(cx)
             .map(|t| t.to_string())
-            .unwrap_or_else(|| "My template".to_string());
+            .unwrap_or_else(|| msg::inspector_template_default_title(cx).to_string());
         let title = cx.new(|cx| InputState::new(window, cx).default_value(&default_title));
         title.update(cx, |s, cx| s.focus(window, cx));
         self.inspector_template_form = Some(TemplateForm {
             focus: cx.focus_handle(),
             title,
+            name_refused: false,
         });
         cx.notify();
     }
@@ -1250,12 +1267,15 @@ impl SpaceView {
     pub fn inspector_save_template(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let space_id = self.space_id(cx);
         let held = self.inspector_field_focused(window, cx);
-        let Some(form) = self.inspector_template_form.take() else {
+        let Some(mut form) = self.inspector_template_form.take() else {
             return;
         };
         let title = form.title.read(cx).value().trim().to_string();
         if title.is_empty() {
+            form.name_refused = true;
+            form.title.update(cx, |s, cx| s.focus(window, cx));
             self.inspector_template_form = Some(form);
+            cx.notify();
             return;
         }
         self.stores
@@ -1345,6 +1365,7 @@ impl SpaceView {
         cx: &mut Context<Self>,
     ) {
         self.apply_landed_switch(cx);
+        self.sync_inspector_placeholders(window, cx);
         let Some((pid, was_referenced)) = self
             .inspector_participant_edit
             .as_ref()
@@ -1372,6 +1393,21 @@ impl SpaceView {
         self.inspector_participant_edit = None;
         self.inspector_participant_picker = None;
         self.hand_back_inspector_focus(held, window, cx);
+    }
+
+    /// Keep the open forms' placeholders in the reader's language
+    /// ([`sync_placeholder`]).
+    fn sync_inspector_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = msg::participants_prompt_placeholder(cx);
+        if let Some(edit) = &self.inspector_participant_edit {
+            sync_placeholder(&edit.system_prompt, prompt, window, cx);
+            let random = msg::participants_seed_placeholder(cx);
+            sync_placeholder(&edit.seed, random, window, cx);
+        } else if let Some(add) = &self.inspector_participant_add {
+            sync_placeholder(&add.system_prompt, prompt, window, cx);
+            let name = msg::inspector_add_placeholder(cx);
+            sync_placeholder(&add.label, name, window, cx);
+        }
     }
 
     /// Apply a pending switch to newer weights to the open editor once the
@@ -1512,6 +1548,7 @@ impl SpaceView {
     /// renders unconditionally.
     pub(crate) fn render_inspector_participants_section(
         &self,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let space_id = self.space_id(cx);
@@ -1548,7 +1585,7 @@ impl SpaceView {
                     .text_sm()
                     .font_medium()
                     .text_color(muted)
-                    .child("Participants"),
+                    .child(msg::inspector_participants(cx)),
             );
 
         // "Failed is not empty": a failed *initial* load must not read as an
@@ -1557,9 +1594,9 @@ impl SpaceView {
         if load_error.is_some() && !has_value {
             col = col.child(load_error_panel(
                 "space/inspector/participants/retry",
-                "Couldn't load this space's participants.",
+                msg::inspector_participants_load_failed(cx),
                 load_error.as_deref().unwrap_or_default(),
-                "Retry",
+                msg::participants_retry(cx),
                 cx,
                 cx.listener(|this, _, _, cx| this.inspector_retry_participants(cx)),
             ));
@@ -1576,35 +1613,49 @@ impl SpaceView {
         let participants = self.inspector_participants(cx);
         if participants.is_empty() && loading {
             return col
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted.opacity(0.8))
-                        .child("Loading…"),
-                )
+                .child(quiet_line(
+                    "space/inspector/participants/loading",
+                    msg::participants_loading(cx),
+                    cx,
+                ))
                 .into_any_element();
         }
 
-        for p in &participants {
-            col = col.child(self.render_inspector_participant(p, cx));
+        let count = participants.len();
+        let mut roster = v_flex()
+            .id("space-inspector-participants-list")
+            .probe(
+                "space/inspector/participants/list",
+                gpui::Role::List,
+                msg::inspector_participants(cx),
+            )
+            .w_full()
+            .gap_2();
+        for (i, p) in participants.iter().enumerate() {
+            roster = roster.child(
+                self.render_inspector_participant(p, window, cx)
+                    .aria_position_in_set(i)
+                    .aria_size_of_set(count),
+            );
         }
+        col = col.child(roster);
 
         col = match self.inspector_participant_add.is_some() {
-            true => col.child(self.render_inspector_add_form(cx)),
+            true => col.child(self.render_inspector_add_form(window, cx)),
             false => col.child(
                 div()
                     .id("space-inspector-participants-add")
                     .probe(
                         "space/inspector/participants/add",
                         gpui::Role::Button,
-                        "Add participant",
+                        msg::inspector_add_name(cx),
                     )
                     .mt_1()
                     .cursor_pointer()
                     .text_sm()
                     .text_color(link)
                     .hover(move |s| s.text_color(fg))
-                    .child("Add participant…")
+                    .child(msg::inspector_add(cx))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.inspector_begin_add_participant(window, cx)
                     })),
@@ -1626,13 +1677,13 @@ impl SpaceView {
                     .probe(
                         "space/inspector/participants/invite",
                         gpui::Role::Button,
-                        "Invite an agent",
+                        msg::inspector_invite_name(cx),
                     )
                     .cursor_pointer()
                     .text_sm()
                     .text_color(link)
                     .hover(move |s| s.text_color(fg))
-                    .child("Invite an agent…")
+                    .child(msg::inspector_invite(cx))
                     .on_click(
                         cx.listener(|this, _, window, cx| this.inspector_begin_invite(window, cx)),
                     ),
@@ -1648,13 +1699,13 @@ impl SpaceView {
                         .probe(
                             "space/inspector/participants/template",
                             gpui::Role::Button,
-                            "Save as template",
+                            msg::inspector_template_name(cx),
                         )
                         .cursor_pointer()
                         .text_xs()
                         .text_color(muted)
                         .hover(move |s| s.text_color(fg))
-                        .child("Save these participants as a template…")
+                        .child(msg::inspector_template(cx))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.inspector_begin_template(window, cx)
                         })),
@@ -1674,13 +1725,13 @@ impl SpaceView {
                     .probe(
                         "space/inspector/participants/retry",
                         gpui::Role::Button,
-                        "Retry",
+                        msg::participants_refresh_failed(cx),
                     )
                     .cursor_pointer()
                     .text_xs()
                     .text_color(link)
                     .hover(move |s| s.text_color(fg))
-                    .child("Couldn't refresh — retry")
+                    .child(msg::participants_refresh_failed(cx))
                     .on_click(cx.listener(|this, _, _, cx| this.inspector_retry_participants(cx))),
             );
         }
@@ -1688,14 +1739,17 @@ impl SpaceView {
         col.into_any_element()
     }
 
-    /// One member: the disclosure row, plus its editor when open.
+    /// One member, as an item of the roster: the disclosure row, the notices
+    /// about its model, and its editor when open.
     fn render_inspector_participant(
         &self,
         p: &ParticipantInfo,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = cx.theme();
+    ) -> gpui::Stateful<gpui::Div> {
+        let theme = cx.theme().clone();
         let (muted, border) = (theme.muted_foreground, theme.border);
+        let hover = theme.secondary.opacity(0.4);
         let expanded = self.inspector_editing_participant() == Some(p.id.as_str());
         let is_human = p.kind == "human";
         let is_referenced = p.source == "referenced";
@@ -1718,25 +1772,50 @@ impl SpaceView {
             None
         } else if let Some(model) = p.model_ref.as_deref() {
             let (name, backend) = model_display(&self.stores, model, cx);
-            Some(format!("{name} · {backend}").into())
+            Some(picker_value(&name, Some(&backend)))
         } else {
-            Some("no model set".into())
+            Some(msg::participants_no_model(cx))
         };
+        // What the row shows beside the name, for a reader who cannot see it:
+        // the "shared" tag and the line under the name.
+        let spoken = match (&detail, is_referenced) {
+            (Some(detail), true) => Some(msg::inspector_participant_shared(cx, detail.to_string())),
+            (Some(detail), false) => Some(detail.clone()),
+            (None, true) => Some(msg::participants_shared_tag(cx)),
+            (None, false) => None,
+        };
+
+        // What the user should know about the model choice — an updated tag, a
+        // newer model for a pin, a retirement — under the name, open or closed:
+        // a notice found only by opening the editor is not given. Beside the
+        // row's own button rather than inside it, since a notice can carry a
+        // button of its own.
+        let notices: Vec<AnyElement> = p
+            .model_notices
+            .iter()
+            .enumerate()
+            .map(|(i, notice)| self.render_model_notice(&pid, &display_name, local, i, notice, cx))
+            .collect();
+        let item = SharedString::from(format!("space-inspector-p-{pid}-item"));
+        let item_probe = SharedString::from(format!("space/inspector/participants/{pid}/item"));
 
         let row = h_flex()
             .id(SharedString::from(format!("space-inspector-p-{pid}")))
-            .probe(
-                SharedString::from(format!("space/inspector/participants/{pid}")),
-                gpui::Role::Button,
-                SharedString::from(display_name.clone()),
-            )
+            .map(|row| {
+                let probe = SharedString::from(format!("space/inspector/participants/{pid}"));
+                let name = SharedString::from(display_name.clone());
+                match spoken {
+                    Some(spoken) => row.probe_value(probe, gpui::Role::Button, name, spoken),
+                    None => row.probe(probe, gpui::Role::Button, name),
+                }
+            })
             .aria_expanded(expanded)
             .w_full()
             .py_1p5()
             .gap_2()
             .items_start()
             .cursor_pointer()
-            .hover(move |s| s.bg(theme.secondary.opacity(0.4)))
+            .hover(move |s| s.bg(hover))
             .child(
                 v_flex()
                     .flex_1()
@@ -1760,20 +1839,13 @@ impl SpaceView {
                                         .bg(theme.muted.opacity(0.5))
                                         .text_xs()
                                         .text_color(muted)
-                                        .child("shared"),
+                                        .child(msg::participants_shared_tag(cx)),
                                 )
                             }),
                     )
                     .when_some(detail, |el, detail| {
                         el.child(div().text_xs().text_color(muted).truncate().child(detail))
-                    })
-                    // What the user should know about the model choice — an
-                    // updated tag, a newer model for a pin, a retirement — on
-                    // the row itself, open or closed: a notice found only by
-                    // opening the editor is not given.
-                    .children(p.model_notices.iter().enumerate().map(|(i, notice)| {
-                        self.render_model_notice(&pid, &display_name, local, i, notice, cx)
-                    })),
+                    }),
             )
             // The chevron says the row opens; its state is on the row's own node
             // (`aria_expanded`), so this is decoration.
@@ -1787,24 +1859,27 @@ impl SpaceView {
                 this.inspector_toggle_participant(&pid, window, cx)
             }));
 
-        let mut wrap = v_flex()
+        v_flex()
+            .id(item)
+            .probe(item_probe, gpui::Role::ListItem, display_name)
             .w_full()
             .border_b_1()
             .border_color(border.opacity(0.5))
-            .child(row);
-        if expanded {
-            wrap = wrap.child(self.render_inspector_participant_editor(p, cx));
-        }
-        wrap.into_any_element()
+            .child(row)
+            .when(!notices.is_empty(), |el| {
+                el.child(v_flex().w_full().pb_1p5().gap_0p5().children(notices))
+            })
+            .when(expanded, |el| {
+                el.child(self.render_inspector_participant_editor(p, window, cx))
+            })
     }
 
     /// One model notice on a participant's row: the sentence, and its action
     /// where it has one — **switch** a pin to the newer weights its tag names
     /// now (in this conversation), or **dismiss** a followed tag's "model
-    /// updated" notice until the tag moves again. The action's click does not
-    /// reach the row behind it, which would open the editor. Its accessible
-    /// name carries the participant (`name`): the same verb repeats on every
-    /// row that has the notice.
+    /// updated" notice until the tag moves again. The action's
+    /// accessible name carries the participant (`name`): the same verb repeats
+    /// on every row that has the notice.
     fn render_model_notice(
         &self,
         pid: &str,
@@ -1832,13 +1907,13 @@ impl SpaceView {
         let action = match notice {
             ModelNotice::NewerAvailable { .. } => Some((
                 "switch",
-                crate::i18n::msg::participants_model_switch_newer(cx),
-                crate::i18n::msg::participants_model_switch_newer_for(cx, name.to_string()),
+                msg::participants_model_switch_newer(cx),
+                msg::participants_model_switch_newer_for(cx, name.to_string()),
             )),
             ModelNotice::Updated { .. } => Some((
                 "dismiss",
-                crate::i18n::msg::participants_model_dismiss_update(cx),
-                crate::i18n::msg::participants_model_dismiss_update_for(cx, name.to_string()),
+                msg::participants_model_dismiss_update(cx),
+                msg::participants_model_dismiss_update_for(cx, name.to_string()),
             )),
             _ => None,
         };
@@ -1857,7 +1932,6 @@ impl SpaceView {
             false,
             cx,
             cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
-                cx.stop_propagation();
                 this.inspector_act_on_model_notice(&target, &notice, window, cx);
             }),
         );
@@ -1951,10 +2025,9 @@ impl SpaceView {
     fn render_inspector_participant_editor(
         &self,
         p: &ParticipantInfo,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
         let Some(edit) = self.inspector_participant_edit.as_ref() else {
             return div().into_any_element();
         };
@@ -1981,18 +2054,36 @@ impl SpaceView {
         // nothing here that reads as "unshare".
         let can_share = is_agent && !edit.is_referenced;
 
-        let mut card = v_flex().track_focus(&edit.focus).w_full().pb_3().gap_2();
+        let mut card = v_flex()
+            .id("space-inspector-p-editor")
+            // The keyboard rests on the form itself when one of its verbs goes
+            // away under it, so the form is a node to report that focus on.
+            .probe(
+                "space/inspector/participants/editor",
+                gpui::Role::Group,
+                msg::participants_edit_name(cx, subject.clone()),
+            )
+            .track_focus(&edit.focus)
+            .w_full()
+            .pb_3()
+            .gap_2();
 
         if edit.is_referenced {
             let mode = edit.mode;
             card = card
                 .child(
                     h_flex()
+                        .id("space-inspector-p-mode")
+                        .probe(
+                            "space/inspector/participants/editor/mode",
+                            gpui::Role::Group,
+                            msg::inspector_scope(cx),
+                        )
                         .gap_2()
                         .child(mode_chip(
                             "space-inspector-p-everywhere".into(),
                             "space/inspector/participants/editor/mode/everywhere".into(),
-                            "Everyone".into(),
+                            msg::inspector_scope_everywhere(cx),
                             mode == EditMode::Everywhere,
                             cx,
                             cx.listener(|this, _, window, cx| {
@@ -2002,7 +2093,7 @@ impl SpaceView {
                         .child(mode_chip(
                             "space-inspector-p-override".into(),
                             "space/inspector/participants/editor/mode/override".into(),
-                            "This space only".into(),
+                            msg::inspector_scope_here(cx),
                             mode == EditMode::OverrideHere,
                             cx,
                             cx.listener(|this, _, window, cx| {
@@ -2010,42 +2101,32 @@ impl SpaceView {
                             }),
                         )),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted.opacity(0.8))
-                        .child(match mode {
-                            EditMode::Everywhere => {
-                                "Editing the shared participant — changes apply everywhere it is used."
-                            }
-                            EditMode::OverrideHere => {
-                                "Overriding just this space — the shared participant is unchanged."
-                            }
-                        }),
-                );
+                .child(quiet_line(
+                    "space/inspector/participants/editor/mode/note",
+                    match mode {
+                        EditMode::Everywhere => msg::inspector_scope_everywhere_note(cx),
+                        EditMode::OverrideHere => msg::inspector_scope_here_note(cx),
+                    },
+                    cx,
+                ));
         }
 
-        card = card.child(field_label("Name", cx)).child(
-            div()
-                .id("space-inspector-p-name-wrap")
-                .probe_bounds(
-                    "space/inspector/participants/editor/name",
-                    gpui::Role::TextInput,
-                    "Name",
-                )
-                .child(
-                    Input::new(&edit.label)
-                        .aria_label("Name")
-                        .py(crate::theme::INPUT_PY),
-                ),
-        );
+        card = card.child(name_field(
+            &edit.label,
+            msg::participants_name(cx),
+            edit.name_refused,
+            "space-inspector-p-name-wrap",
+            "space/inspector/participants/editor/name",
+            cx,
+        ));
 
         if is_agent {
             card = card
-                .child(field_label("Model", cx))
+                .child(field_label(&msg::participants_model_label(cx), cx))
                 .child(self.render_inspector_participant_model(
                     edit.model_ref.as_deref(),
                     ParticipantPicker::Editor,
+                    window,
                     cx,
                 ))
                 .children(
@@ -2065,20 +2146,29 @@ impl SpaceView {
                         })
                         .flatten(),
                 )
-                .child(field_label("System prompt", cx))
+                .child(field_label(&msg::participants_prompt(cx), cx))
                 .child(
                     div()
                         .id("space-inspector-p-prompt-wrap")
                         .probe_bounds(
                             "space/inspector/participants/editor/system-prompt",
                             gpui::Role::TextInput,
-                            "System prompt",
+                            msg::participants_prompt(cx),
                         )
-                        .child(Textarea::new(&edit.system_prompt).aria_label("System prompt")),
+                        .child(
+                            Textarea::new(&edit.system_prompt)
+                                .aria_label(msg::participants_prompt(cx)),
+                        ),
                 )
                 .child(self.render_inspector_participant_seed(edit, cx))
-                .child(field_label("Responds", cx))
-                .child(self.render_inspector_notify(&edit.notify_policy, "editor", true, cx));
+                .child(field_label(&msg::participants_responds(cx), cx))
+                .child(notify_field(
+                    &edit.notify_policy,
+                    "space-inspector-editor",
+                    "space/inspector/participants/editor",
+                    cx,
+                    |policy, this: &mut Self, cx| this.inspector_set_edit_notify(policy, cx),
+                ));
         }
 
         // Sharing gets its own line rather than a fourth seat in the verb row:
@@ -2093,8 +2183,8 @@ impl SpaceView {
                     .child(ghost_button_labeled(
                         "space-inspector-p-share".into(),
                         SharedString::from(format!("space/inspector/participants/{}/share", p.id)),
-                        "Share this agent…",
-                        format!("Share {subject} across spaces"),
+                        msg::inspector_share(cx),
+                        msg::inspector_share_name(cx, subject.clone()),
                         false,
                         cx,
                         cx.listener(|this, _, window, cx| this.inspector_begin_promote(window, cx)),
@@ -2115,8 +2205,8 @@ impl SpaceView {
                         SharedString::from(format!(
                             "space/inspector/participants/{remove_id}/remove"
                         )),
-                        "Remove",
-                        format!("Remove {subject}"),
+                        msg::participants_remove(cx),
+                        msg::participants_remove_name(cx, subject.clone()),
                         false,
                         cx,
                         cx.listener(move |this, _, window, cx| {
@@ -2130,7 +2220,7 @@ impl SpaceView {
                         .child(ghost_button(
                             "space-inspector-p-cancel".into(),
                             "space/inspector/participants/editor/cancel".into(),
-                            "Cancel",
+                            msg::participants_cancel(cx),
                             false,
                             cx,
                             cx.listener(|this, _, window, cx| {
@@ -2140,7 +2230,7 @@ impl SpaceView {
                         .child(ghost_button(
                             "space-inspector-p-save".into(),
                             "space/inspector/participants/editor/save".into(),
-                            "Save",
+                            msg::participants_save(cx),
                             true,
                             cx,
                             cx.listener(|this, _, window, cx| {
@@ -2170,14 +2260,11 @@ impl SpaceView {
                 cx,
             );
         }
-        let text = crate::i18n::msg::participants_seed_shared(cx);
+        let text = msg::participants_seed_shared(cx);
         v_flex()
             .w_full()
             .gap_1()
-            .child(field_label(
-                &crate::i18n::msg::participants_seed_label(cx),
-                cx,
-            ))
+            .child(field_label(&msg::participants_seed_label(cx), cx))
             .child(
                 div()
                     .id("space-inspector-p-seed-shared")
@@ -2209,12 +2296,14 @@ impl SpaceView {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let name = display_name_for_participant(&p.kind, &p.label);
-        let reassurance = format!(
-            "{name} keeps this space's persona exactly as it is, and can then join other spaces. \
-             You'll manage it in Settings → Agents. Sharing can't be undone."
-        );
+        let reassurance = msg::inspector_share_note(cx, name.clone());
         v_flex()
             .id("space-inspector-p-share-confirm")
+            .probe(
+                SharedString::from(format!("space/inspector/participants/{}/share/form", p.id)),
+                gpui::Role::Group,
+                msg::inspector_share_name(cx, name.clone()),
+            )
             .w_full()
             .p_2()
             .gap_2()
@@ -2231,11 +2320,11 @@ impl SpaceView {
                             p.id
                         )),
                         gpui::Role::Label,
-                        SharedString::from(reassurance.clone()),
+                        reassurance.clone(),
                     )
                     .text_xs()
                     .text_color(muted)
-                    .child(SharedString::from(reassurance)),
+                    .child(reassurance),
             )
             .child(
                 h_flex()
@@ -2247,8 +2336,8 @@ impl SpaceView {
                             "space/inspector/participants/{}/share/cancel",
                             p.id
                         )),
-                        "Not now",
-                        format!("Keep {name} in this space"),
+                        msg::participants_not_now(cx),
+                        msg::inspector_share_cancel_name(cx, name.clone()),
                         false,
                         cx,
                         cx.listener(|this, _, window, cx| {
@@ -2261,8 +2350,8 @@ impl SpaceView {
                             "space/inspector/participants/{}/share/confirm",
                             p.id
                         )),
-                        "Share",
-                        format!("Share {name} across spaces"),
+                        msg::inspector_share_confirm(cx),
+                        msg::inspector_share_name(cx, name.clone()),
                         true,
                         cx,
                         cx.listener(|this, _, window, cx| {
@@ -2273,13 +2362,18 @@ impl SpaceView {
             .into_any_element()
     }
 
-    fn render_inspector_add_form(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
+    fn render_inspector_add_form(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
         let Some(add) = self.inspector_participant_add.as_ref() else {
             return div().into_any_element();
         };
         v_flex()
             .id("space-inspector-participants-add-form")
+            .probe(
+                "space/inspector/participants/add/form",
+                gpui::Role::Group,
+                msg::inspector_add_name(cx),
+            )
             .track_focus(&add.focus)
             .w_full()
             .p_2()
@@ -2288,25 +2382,19 @@ impl SpaceView {
             .border_1()
             .border_color(theme.border)
             .bg(theme.secondary.opacity(0.3))
-            .child(field_label("Name", cx))
-            .child(
-                div()
-                    .id("space-inspector-add-name-wrap")
-                    .probe_bounds(
-                        "space/inspector/participants/add/name",
-                        gpui::Role::TextInput,
-                        "Name",
-                    )
-                    .child(
-                        Input::new(&add.label)
-                            .aria_label("Name")
-                            .py(crate::theme::INPUT_PY),
-                    ),
-            )
-            .child(field_label("Model", cx))
+            .child(name_field(
+                &add.label,
+                msg::participants_name(cx),
+                add.name_refused,
+                "space-inspector-add-name-wrap",
+                "space/inspector/participants/add/name",
+                cx,
+            ))
+            .child(field_label(&msg::participants_model_label(cx), cx))
             .child(self.render_inspector_participant_model(
                 add.model_ref.as_deref(),
                 ParticipantPicker::Add,
+                window,
                 cx,
             ))
             .children(reasoning_field(
@@ -2318,19 +2406,27 @@ impl SpaceView {
                 cx,
                 |effort, this: &mut Self, cx| this.inspector_set_add_reasoning(effort, cx),
             ))
-            .child(field_label("System prompt", cx))
+            .child(field_label(&msg::participants_prompt(cx), cx))
             .child(
                 div()
                     .id("space-inspector-add-prompt-wrap")
                     .probe_bounds(
                         "space/inspector/participants/add/system-prompt",
                         gpui::Role::TextInput,
-                        "System prompt",
+                        msg::participants_prompt(cx),
                     )
-                    .child(Textarea::new(&add.system_prompt).aria_label("System prompt")),
+                    .child(
+                        Textarea::new(&add.system_prompt).aria_label(msg::participants_prompt(cx)),
+                    ),
             )
-            .child(field_label("Responds", cx))
-            .child(self.render_inspector_notify(&add.notify_policy, "add", false, cx))
+            .child(field_label(&msg::participants_responds(cx), cx))
+            .child(notify_field(
+                &add.notify_policy,
+                "space-inspector-add",
+                "space/inspector/participants/add",
+                cx,
+                |policy, this: &mut Self, cx| this.inspector_set_add_notify(policy, cx),
+            ))
             .child(
                 h_flex()
                     .gap_2()
@@ -2338,7 +2434,7 @@ impl SpaceView {
                     .child(ghost_button(
                         "space-inspector-add-cancel".into(),
                         "space/inspector/participants/add/cancel".into(),
-                        "Cancel",
+                        msg::participants_cancel(cx),
                         false,
                         cx,
                         cx.listener(|this, _, window, cx| {
@@ -2348,7 +2444,7 @@ impl SpaceView {
                     .child(ghost_button(
                         "space-inspector-add-submit".into(),
                         "space/inspector/participants/add/submit".into(),
-                        "Add",
+                        msg::inspector_add_submit(cx),
                         true,
                         cx,
                         cx.listener(|this, _, window, cx| {
@@ -2373,7 +2469,7 @@ impl SpaceView {
             .probe(
                 "space/inspector/participants/invite/form",
                 gpui::Role::Group,
-                "Invite an agent",
+                msg::inspector_invite_name(cx),
             )
             .w_full()
             .p_2()
@@ -2384,11 +2480,11 @@ impl SpaceView {
             .bg(theme.secondary.opacity(0.3));
 
         if let Some((id, label, shared, home)) = form.confirming.clone() {
-            let statement = grant_statement(&label, shared, home.as_deref());
+            let statement = grant_statement(&label, shared, home.as_deref(), cx);
             let verb = if shared {
-                "Add as observer"
+                msg::inspector_invite_confirm_shared(cx)
             } else {
-                "Share and add"
+                msg::inspector_invite_confirm_owned(cx)
             };
             let _ = id;
             return col
@@ -2398,7 +2494,7 @@ impl SpaceView {
                         .probe_value(
                             "space/inspector/participants/invite/note",
                             gpui::Role::Label,
-                            "What this grant does",
+                            msg::inspector_invite_note(cx),
                             statement.clone(),
                         )
                         .text_xs()
@@ -2412,7 +2508,7 @@ impl SpaceView {
                         .child(ghost_button(
                             "space-inspector-invite-cancel".into(),
                             "space/inspector/participants/invite/cancel".into(),
-                            "Not now",
+                            msg::participants_not_now(cx),
                             false,
                             cx,
                             cx.listener(|this, _, window, cx| {
@@ -2433,26 +2529,38 @@ impl SpaceView {
                 .into_any_element();
         }
 
-        col = col.child(field_label("Invite an agent", cx));
+        col = col.child(field_label(&msg::inspector_invite_name(cx), cx));
         match form.candidates.as_ref() {
             // A read in flight knows nothing — and an unanswered list is not an
             // empty one (the Agents pane's rule).
             None => {
-                col = col.child(
-                    div()
-                        .text_xs()
-                        .text_color(muted.opacity(0.8))
-                        .child("Loading…"),
-                );
+                col = col.child(quiet_line(
+                    "space/inspector/participants/invite/loading",
+                    msg::participants_loading(cx),
+                    cx,
+                ));
             }
             Some(candidates) if candidates.is_empty() => {
                 let line = match &form.error {
                     Some(err) => crate::error_copy::text(err, cx),
-                    None => {
-                        SharedString::from("Every agent you could invite already takes part here.")
-                    }
+                    None => msg::inspector_invite_empty(cx),
                 };
-                col = col.child(div().text_xs().text_color(muted).child(line));
+                let role = match form.error {
+                    Some(_) => gpui::Role::Alert,
+                    None => gpui::Role::Label,
+                };
+                col = col.child(
+                    div()
+                        .id("space-inspector-invite-empty")
+                        .probe(
+                            "space/inspector/participants/invite/empty",
+                            role,
+                            line.clone(),
+                        )
+                        .text_xs()
+                        .text_color(muted)
+                        .child(line),
+                );
             }
             Some(candidates) => {
                 // **Bounded and virtualized**, the destination picker's shape
@@ -2488,7 +2596,7 @@ impl SpaceView {
                         .probe(
                             "space/inspector/participants/invite/list",
                             gpui::Role::List,
-                            "Agents you can invite",
+                            msg::inspector_invite_list(cx),
                         )
                         // The single tab stop, on the element carrying the
                         // role, with the roving key map riding it.
@@ -2519,7 +2627,7 @@ impl SpaceView {
         col = col.child(h_flex().justify_end().child(ghost_button(
             "space-inspector-invite-close".into(),
             "space/inspector/participants/invite/cancel".into(),
-            "Cancel",
+            msg::participants_cancel(cx),
             false,
             cx,
             cx.listener(|this, _, window, cx| this.inspector_cancel_invite(window, cx)),
@@ -2670,7 +2778,9 @@ impl SpaceView {
             .map(|(offset, c)| {
                 let line = match (&c.home_space_title, c.shared) {
                     (_, true) => SharedString::from(c.label.clone()),
-                    (Some(home), false) => SharedString::from(format!("{} — from {home}", c.label)),
+                    (Some(home), false) => {
+                        msg::inspector_invite_from(cx, c.label.clone(), home.clone())
+                    }
                     (None, false) => SharedString::from(c.label.clone()),
                 };
                 (range.start + offset, c.id.clone(), line)
@@ -2728,6 +2838,11 @@ impl SpaceView {
         };
         v_flex()
             .id("space-inspector-template-form")
+            .probe(
+                "space/inspector/participants/template/form",
+                gpui::Role::Group,
+                msg::inspector_template_name(cx),
+            )
             .track_focus(&form.focus)
             .w_full()
             .p_2()
@@ -2736,21 +2851,14 @@ impl SpaceView {
             .border_1()
             .border_color(theme.border)
             .bg(theme.secondary.opacity(0.3))
-            .child(field_label("Template name", cx))
-            .child(
-                div()
-                    .id("space-inspector-template-title-wrap")
-                    .probe_bounds(
-                        "space/inspector/participants/template/title",
-                        gpui::Role::TextInput,
-                        "Template name",
-                    )
-                    .child(
-                        Input::new(&form.title)
-                            .aria_label("Template name")
-                            .py(crate::theme::INPUT_PY),
-                    ),
-            )
+            .child(name_field(
+                &form.title,
+                msg::templates_name(cx),
+                form.name_refused,
+                "space-inspector-template-title-wrap",
+                "space/inspector/participants/template/title",
+                cx,
+            ))
             .child(
                 h_flex()
                     .gap_2()
@@ -2758,7 +2866,7 @@ impl SpaceView {
                     .child(ghost_button(
                         "space-inspector-template-cancel".into(),
                         "space/inspector/participants/template/cancel".into(),
-                        "Cancel",
+                        msg::participants_cancel(cx),
                         false,
                         cx,
                         cx.listener(|this, _, window, cx| {
@@ -2768,7 +2876,7 @@ impl SpaceView {
                     .child(ghost_button(
                         "space-inspector-template-save".into(),
                         "space/inspector/participants/template/save".into(),
-                        "Save template",
+                        msg::templates_save(cx),
                         true,
                         cx,
                         cx.listener(|this, _, window, cx| this.inspector_save_template(window, cx)),
@@ -2782,6 +2890,7 @@ impl SpaceView {
         &self,
         current: Option<&str>,
         target: ParticipantPicker,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let open = self.open_inspector_participant_picker() == Some(target);
@@ -2795,41 +2904,11 @@ impl SpaceView {
             open,
             probe_prefix,
             &self.inspector_participant_picker_scroll,
+            window,
             cx,
             move |this, _, _, cx| this.inspector_toggle_participant_picker(target, cx),
             |id, this: &mut Self, cx| this.inspector_select_participant_model(id, cx),
         )
-    }
-
-    /// The three-state notify control ("Responds: when asked / to people / to
-    /// everything").
-    fn render_inspector_notify(
-        &self,
-        current: &str,
-        scope: &'static str,
-        is_edit: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let mut row = h_flex().gap_1().flex_wrap();
-        for (value, label) in NOTIFY_POLICIES {
-            row = row.child(mode_chip(
-                SharedString::from(format!("space-inspector-notify-{scope}-{value}")),
-                SharedString::from(format!(
-                    "space/inspector/participants/{scope}/notify/{value}"
-                )),
-                SharedString::from(label),
-                current == value,
-                cx,
-                cx.listener(move |this, _, _, cx| {
-                    if is_edit {
-                        this.inspector_set_edit_notify(value, cx);
-                    } else {
-                        this.inspector_set_add_notify(value, cx);
-                    }
-                }),
-            ));
-        }
-        row.into_any_element()
     }
 
     /// The membership's write-refusal band — **one per space, listing every
@@ -2897,7 +2976,7 @@ impl SpaceView {
                     .probe(
                         "space/inspector/participants/error/dismiss",
                         gpui::Role::Button,
-                        "Dismiss",
+                        msg::participants_dismiss(cx),
                     )
                     .cursor_pointer()
                     .text_color(theme.muted_foreground)
