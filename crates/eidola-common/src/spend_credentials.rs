@@ -69,6 +69,23 @@ pub const MAX_CREDENTIALS_PER_REQUEST: usize = 2;
 /// the largest representable balance and changes nothing a proof hides.
 pub const ACT_L: usize = 32;
 
+/// This deployment's ACT domain separator,
+/// `ACT-v1:{organization}:{service}:{deployment}:{version}`: the issuance
+/// parameters every issuer key signs under and every credential is proved
+/// under are derived from it (`anonymous_credits::Params::from_domain_separator`).
+/// The gateway lists it with each key, a client issues and spends only under
+/// keys listed with the separator it expects (this one unless overridden), and
+/// the account service debits for no issuance under a key stored with another.
+///
+/// Per the ACT specification the version is the date the parameters were
+/// generated. The separator isolates deployments, services and protocol
+/// versions; it is not rotated with issuer keys. Rotating it would shrink each
+/// anonymity set (the clients sharing a key *and* a separator) for nothing
+/// key rotation does not already give: keys bound credential lifetimes and
+/// partition nullifiers. Changing it makes every outstanding credential
+/// unspendable, so it changes only with a migration plan.
+pub const DOMAIN_SEPARATOR: &str = "ACT-v1:eidola:inference:production:2026-03-05";
+
 /// The wire form of one Token: padded base64url.
 pub fn encode_token(token: &[u8]) -> String {
     URL_SAFE.encode(token)

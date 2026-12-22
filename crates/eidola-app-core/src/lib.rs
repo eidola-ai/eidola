@@ -25670,14 +25670,19 @@ pub fn iso_to_ms(s: &str) -> Result<i64, AppError> {
     Ok(secs * 1000)
 }
 
+/// The issuance parameters of the domain separator `ds`: the compiled-in
+/// separator's are built once per process, an override's for each call.
 pub(crate) fn params_from_domain_separator(ds: &str) -> Result<Params, AppError> {
-    let parts: Vec<&str> = ds.split(':').collect();
-    if parts.len() != 5 {
-        return Err(AppError::Config {
-            message: format!("domain separator has wrong format: {ds}"),
-        });
+    static DEFAULT: std::sync::LazyLock<Params> = std::sync::LazyLock::new(|| {
+        Params::from_domain_separator(config::DEFAULT_DOMAIN_SEPARATOR)
+            .expect("the compiled-in domain separator is well formed")
+    });
+    if ds == config::DEFAULT_DOMAIN_SEPARATOR {
+        return Ok(DEFAULT.clone());
     }
-    Ok(Params::new(parts[1], parts[2], parts[3], parts[4]))
+    Params::from_domain_separator(ds).ok_or_else(|| AppError::Config {
+        message: format!("domain separator has wrong format: {ds}"),
+    })
 }
 
 /// Read one server answer — **bounded as it arrives** (`peer_read`'s class
@@ -26861,7 +26866,25 @@ mod tests {
 
     #[test]
     fn params_from_domain_separator_rejects_wrong_format() {
-        assert!(params_from_domain_separator("bad").is_err());
+        for bad in [
+            "bad",
+            "ACT-v2:org:service:deploy:ver",
+            "ACT-v1:org:service:deploy",
+            "ACT-v1:org:service:deploy:ver:extra",
+        ] {
+            assert!(params_from_domain_separator(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// The compiled-in separator's parameters, built once and shared, are
+    /// the ones its parts make.
+    #[test]
+    fn the_compiled_in_parameters_are_the_separators() {
+        let shared = params_from_domain_separator(config::DEFAULT_DOMAIN_SEPARATOR).unwrap();
+        let built = Params::new("eidola", "inference", "production", "2026-03-05");
+        let request = anonymous_credits::p384::PreIssuance::random(OsRng).request(&built, OsRng);
+        let credits = credit_to_scalar::<ACT_L>(1).unwrap();
+        assert_eq!(request.verify::<ACT_L>(&shared, credits), Ok(()));
     }
 
     // --- Default template config -------------------------------------------

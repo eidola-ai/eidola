@@ -74,6 +74,8 @@ impl AppState {
         issuance_key: Option<AuthorizationKey>,
         webhook_secret: Option<String>,
     ) -> Result<Self, BillingError> {
+        // Built here, so no issuance check waits for the one build.
+        credentials::params();
         let database = Arc::new(DatabaseHealth::new());
         let webhooks = webhook_secret
             .map(|secret| {

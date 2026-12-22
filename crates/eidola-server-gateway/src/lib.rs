@@ -114,6 +114,8 @@ impl AppState {
         accounts_base_url: Option<String>,
         issuance_keys: Option<eidola_common::issuance_authorization::AuthorizationKeys>,
     ) -> Self {
+        // Built here, so no request waits for the one build.
+        credentials::params();
         Self {
             inner: Arc::new(AppStateInner {
                 catalog,
