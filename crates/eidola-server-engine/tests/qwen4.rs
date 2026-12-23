@@ -592,8 +592,7 @@ async fn images_are_refused() {
 }
 
 /// Fields outside the strict subset (an effort no OpenAI level names, the encoder's
-/// switches) are refused; so are a continuation, which the format cannot do exactly, and stop
-/// sequences, which an output parsed from ids cannot end at.
+/// switches) are refused; so is a continuation, which the format cannot do exactly.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_the_subset_or_the_format_does_not_have_is_refused() {
     let node = TestNode::start_qwen4(&[]).await;
@@ -618,10 +617,6 @@ async fn what_the_subset_or_the_format_does_not_have_is_refused() {
     cont["add_generation_prompt"] = false.into();
     let (status, v) = node.chat_json(&cont).await;
     assert_invalid(status, &v, "cannot continue");
-    let mut stop = user("hi", 2);
-    stop["stop"] = json!(["\n"]);
-    let (status, v) = node.chat_json(&stop).await;
-    assert_invalid(status, &v, "no stop sequences");
 }
 
 /// What the Qwen4 CPU executor cannot run is refused at boot, never panicking on the

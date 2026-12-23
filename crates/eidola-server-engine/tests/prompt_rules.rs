@@ -525,20 +525,21 @@ fn verdicts(
         }
     };
     let rules = pipeline::check_format(model, &req);
-    let (continues, stops) = (req.continuation.is_some(), !req.stop.is_empty());
+    let continues = req.continuation.is_some();
+    let stops = req.stop.clone();
     // A window no generated prompt fills: the length of a prompt is not its format's
     // to refuse.
     let rendered = match pipeline::prepare_checked(model, salts, 1 << 24, 1, req) {
         // What a renderer can do at all: only MiMo's template takes a continuation
-        // (its options name the field), and only output decoded to text meets a stop
-        // sequence (Qwen4's is parsed from ids). A prompt rendered without what the
-        // request asks for is not the request's.
+        // (its options name the field). A prompt rendered without what the request asks
+        // for is not the request's. Every decoding ends at a stop sequence: the prepared
+        // request carries the request's, for the decoder.
         Ok(prepared) => {
             let continued = matches!(model.served(), Served::Mimo { .. });
-            let stopped = matches!(prepared.output, pipeline::Decoding::Text(_));
-            if (continues && !continued) || (stops && !stopped) {
+            if continues && !continued {
                 Err(ApiError::invalid("the renderer cannot do what is asked"))
             } else {
+                assert_eq!(prepared.stop, stops, "the stop sequences reach the decoder");
                 Ok(())
             }
         }
