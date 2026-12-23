@@ -77,6 +77,7 @@ impl Piece {
                     prompt_tokens: 3,
                     completion_tokens: 4,
                     total_tokens: 7,
+                    completion_tokens_details: None,
                 });
             }
             Piece::Finish(length) => {
@@ -98,6 +99,7 @@ impl Piece {
                         prompt_tokens: 10,
                         completion_tokens: 20,
                         total_tokens: 30,
+                        completion_tokens_details: None,
                     }),
                 };
             }

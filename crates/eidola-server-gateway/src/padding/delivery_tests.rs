@@ -191,6 +191,7 @@ fn answer(
         prompt_tokens: 12_000,
         completion_tokens: 1_000,
         total_tokens: 13_000,
+        completion_tokens_details: None,
     });
     out.push(Scheduled {
         at,
