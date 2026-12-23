@@ -62,7 +62,7 @@ struct Fork {
 const GPUI_COMPONENT: &str = "773b147ba241d4b57b745eec08692c03554e2935";
 const GPUI: &str = "48a847a8b965c0c8d6d5618abe262e7cca7ebe4c";
 const PULLDOWN_CMARK: &str = "fe50ea3ae3e4f1b3b5ab29f6a615814e0a6305c7";
-const TURSO: &str = "eeda62d8d665a8e591635ea49091555af66662ae";
+const TURSO: &str = "7dbb25cecbf776b290347c016189fb75d2654ba2";
 
 /// Every crate the bundle builds from a git source. A fork that moves fails
 /// the build until its entries are reviewed at the new commit.
@@ -172,8 +172,8 @@ const FORKS: &[Fork] = &[
         commit: TURSO,
         changes: Some(
             "Eidola, Inc. changed Cargo.toml, functions/datetime.rs and io/clock.rs of \
-             turso_core at upstream commit 20d141cb5: on wasm32-unknown-unknown the clock \
-             is read through the web-time crate.",
+             turso_core 0.8.4 as released (upstream commit 72eafab83): on \
+             wasm32-unknown-unknown the clock is read through the web-time crate.",
         ),
     },
     Fork {

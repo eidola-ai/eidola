@@ -26,7 +26,7 @@ tor-rtcompat = { git = "https://github.com/eidola-ai/arti", rev = "ece4f320d1705
 # The permission checker Arti hands the store opener (`DirMgrConfig::cache_trust`).
 fs-mistrust = { git = "https://github.com/eidola-ai/arti", rev = "ece4f320d1705a7912ce031de0a5e0ea4ffb4ffe", default-features = false }
 # The directory store's database: the same Turso as eidola-app-core's.
-turso = { git = "https://github.com/eidola-ai/turso", branch = "wasm-web-time-clock", default-features = false, features = ["pure-rust-crypto"] }
+turso = { git = "https://github.com/eidola-ai/turso", branch = "eidola-0.8.4", default-features = false, features = ["pure-rust-crypto"] }
 # The process-default TLS provider Arti's rustls runtime reads.
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 eidola-tls = { path = "../eidola-tls" }
