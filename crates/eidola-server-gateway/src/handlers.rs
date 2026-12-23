@@ -1743,7 +1743,7 @@ where
     type Rejection = axum::response::Response;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let (parts, bytes, _permit) = checked_body::<T, S>(req, state).await?;
+        let (parts, bytes, _permit) = checked_body::<T>(req).await?;
         parse_logged(parts, bytes, state).await.map(Self)
     }
 }
@@ -1829,11 +1829,10 @@ pub struct BodyPermit(#[allow(dead_code)] Option<tokio::sync::OwnedSemaphorePerm
 // The error is the refusal itself, built once and returned as the extractor's
 // rejection.
 #[allow(clippy::result_large_err)]
-async fn checked_body<T, S: Send + Sync>(
+async fn checked_body<T>(
     req: Request,
-    state: &S,
 ) -> Result<(axum::http::request::Parts, axum::body::Bytes, BodyPermit), axum::response::Response> {
-    checked_body_within::<T, S>(req, state, &BODY_BUDGETS).await
+    checked_body_within::<T>(req, &BODY_BUDGETS).await
 }
 
 /// [`checked_body`] within `budgets`.
@@ -1846,15 +1845,16 @@ async fn checked_body<T, S: Send + Sync>(
 /// [`crate::MAX_REQUEST_BODY_BYTES`], takes one of the few large-body
 /// permits, sized for the largest parse. Either is refused (503) when its
 /// budget has no room, so the memory unverified bodies and their parses take is bounded;
-/// one that declares more than that is refused (413) unread.
+/// one that declares more than that is refused (413) unread. A body is held in
+/// one buffer as it arrives ([`read_whole`]), so it takes what it is counted
+/// at however many TCP segments carry it.
 ///
 /// **Time.** Every body is read under a deadline, and one that has not
 /// arrived by then is refused (408). Its permit is released then, or when the
 /// request is refused, completed, or dropped by a client that went away.
 #[allow(clippy::result_large_err)]
-async fn checked_body_within<T, S: Send + Sync>(
+async fn checked_body_within<T>(
     req: Request,
-    state: &S,
     budgets: &BodyBudgets,
 ) -> Result<(axum::http::request::Parts, axum::body::Bytes, BodyPermit), axum::response::Response> {
     use axum::http::StatusCode;
@@ -1892,7 +1892,7 @@ async fn checked_body_within<T, S: Send + Sync>(
             let Ok(permit) = budgets.large.clone().try_acquire_owned() else {
                 return Err(no_room("too many large requests are being read; try again"));
             };
-            let read = axum::body::to_bytes(body, len as usize);
+            let read = read_whole(body, len as usize, len as usize);
             match tokio::time::timeout(budgets.large_timeout, read).await {
                 Ok(Ok(bytes)) => (bytes, permit, false),
                 Ok(Err(_)) => return Err(unreadable(StatusCode::BAD_REQUEST)),
@@ -1907,14 +1907,12 @@ async fn checked_body_within<T, S: Send + Sync>(
             else {
                 return Err(no_room("too many requests are being read; try again"));
             };
-            let read =
-                axum::body::Bytes::from_request(Request::from_parts(parts.clone(), body), state);
+            let limit = crate::UNGATED_REQUEST_BODY_BYTES;
+            let read = read_whole(body, declared.map_or(0, |len| len as usize), limit);
             match tokio::time::timeout(budgets.small_timeout, read).await {
                 Ok(Ok(bytes)) => (bytes, permit, true),
-                Ok(Err(rejection)) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-                    return Err(too_large());
-                }
-                Ok(Err(rejection)) => return Err(unreadable(rejection.status())),
+                Ok(Err(BodyReadError::TooLarge)) => return Err(too_large()),
+                Ok(Err(BodyReadError::Broken)) => return Err(unreadable(StatusCode::BAD_REQUEST)),
                 Err(_) => return Err(unreadable(StatusCode::REQUEST_TIMEOUT)),
             }
         }
@@ -1954,6 +1952,48 @@ async fn checked_body_within<T, S: Send + Sync>(
         permit.merge(nodes);
     }
     Ok((parts, bytes, BodyPermit(Some(permit))))
+}
+
+/// Why [`read_whole`] could not read a body.
+enum BodyReadError {
+    /// It went past its limit.
+    TooLarge,
+    /// It failed to arrive whole.
+    Broken,
+}
+
+/// The body's bytes, copied as they arrive into one buffer: `expected` bytes
+/// at first (what it declares), grown only as more arrives, to `limit` at
+/// most.
+///
+/// A frame hyper hands over is a slice of the read buffer it was read into,
+/// at least 8 KiB, and keeps all of that buffer alive while it is held. A
+/// body kept as its frames would hold a buffer per TCP segment, so one sent
+/// a few bytes at a time would take hundreds of times its length, past what
+/// the body budgets count. Each frame is copied and dropped instead, which
+/// hands its buffer back to the connection for the next read: the body takes
+/// its own length (at most twice that while growing past `expected`).
+async fn read_whole(
+    body: axum::body::Body,
+    expected: usize,
+    limit: usize,
+) -> Result<axum::body::Bytes, BodyReadError> {
+    use futures_util::StreamExt;
+    let mut buf = Vec::with_capacity(expected.min(limit));
+    let mut frames = body.into_data_stream();
+    while let Some(frame) = frames.next().await {
+        let frame = frame.map_err(|_| BodyReadError::Broken)?;
+        let len = buf.len() + frame.len();
+        if len > limit {
+            return Err(BodyReadError::TooLarge);
+        }
+        if len > buf.capacity() {
+            let grown = len.max(buf.capacity() * 2).min(limit);
+            buf.reserve_exact(grown - buf.len());
+        }
+        buf.extend_from_slice(&frame);
+    }
+    Ok(buf.into())
 }
 
 /// A request over a body [`checked_body`] has already read and held to the
@@ -2026,7 +2066,7 @@ impl<S: Send + Sync> FromRequest<S> for ChatRequest {
     type Rejection = axum::response::Response;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let (parts, bytes, permit) = checked_body::<ChatCompletionRequest, S>(req, state).await?;
+        let (parts, bytes, permit) = checked_body::<ChatCompletionRequest>(req).await?;
         let shape_ok = Json::<serde::de::IgnoredAny>::from_request(
             read_body(parts.clone(), bytes.clone()),
             state,
@@ -2441,7 +2481,7 @@ pub(crate) mod tests {
         request: Request,
         budgets: &BodyBudgets,
     ) -> Result<BodyPermit, (axum::http::StatusCode, String)> {
-        match checked_body_within::<serde_json::Value, ()>(request, &(), budgets).await {
+        match checked_body_within::<serde_json::Value>(request, budgets).await {
             Ok((_, _, permit)) => Ok(permit),
             Err(response) => Err(refusal_of(response).await),
         }
@@ -2511,7 +2551,7 @@ pub(crate) mod tests {
                 .body(axum::body::Body::from(body))
                 .unwrap()
         };
-        let refused = checked_body_within::<serde_json::Value, ()>(request("{}"), &(), &budgets)
+        let refused = checked_body_within::<serde_json::Value>(request("{}"), &budgets)
             .await
             .err()
             .expect("a body past the budget is refused");
