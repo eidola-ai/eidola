@@ -788,11 +788,30 @@ fn find_and_its_results_are_readable(cx: &mut TestAppContext) {
     );
 }
 
-const MENU_KEY: &str = if cfg!(target_os = "macos") {
-    "ctrl-enter"
+/// The keys that open a post's menu on this platform.
+const MENU_KEYS: &[&str] = if cfg!(target_os = "macos") {
+    &["menu", "shift-f10", "ctrl-enter"]
 } else {
-    "menu"
+    &["menu", "shift-f10"]
 };
+
+/// Press a key that types nothing, as a keyboard sends it: gpui's simulated
+/// keystrokes give a key they have no name for its own name as text.
+fn press_silent(cx: &mut TestAppContext, window: AnyWindowHandle, key: &'static str) {
+    let keystroke = gpui::Keystroke::parse(key).unwrap();
+    cx.update_window(window, |_, window, cx| {
+        window.dispatch_event(
+            gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                keystroke,
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
 
 fn menu(cx: &mut TestAppContext, view: &Entity<SpaceView>) -> Option<Vec<String>> {
     view.read_with(cx, |v, cx| v.context_menu_items_for_test(cx))
@@ -894,34 +913,36 @@ fn the_composers_whole_menu_works_from_the_keyboard(cx: &mut TestAppContext) {
     );
 }
 
-/// The platform's own key opens it too, on its first row, and Escape puts the
+/// Each of the platform's keys opens it, on its first row, and Escape puts the
 /// reader back on the post. A press with nothing under the keyboard does
 /// nothing.
 #[gpui::test]
-fn the_platforms_menu_key_opens_the_focused_posts_menu(cx: &mut TestAppContext) {
+fn the_platforms_menu_keys_open_the_focused_posts_menu(cx: &mut TestAppContext) {
     let _guard = probes_on();
-    let (window, view, _) = open(cx, vec![post("a1", None, None, "words")]);
-    press(cx, window, MENU_KEY);
-    assert_eq!(menu(cx, &view), None);
+    for &key in MENU_KEYS {
+        let (window, view, _) = open(cx, vec![post("a1", None, None, "words")]);
+        press_silent(cx, window, key);
+        assert_eq!(menu(cx, &view), None);
 
-    press(cx, window, "down");
-    draw(cx, window);
-    press(cx, window, MENU_KEY);
-    let tree = a11y::tree(cx, window);
-    assert_eq!(
-        tree.focused().and_then(|n| n.label.as_deref()),
-        Some("Select All"),
-        "a screen reader is on the first row:\n{tree}"
-    );
-    press(cx, window, "escape");
-    draw(cx, window);
-    assert_eq!(menu(cx, &view), None);
-    let tree = a11y::tree(cx, window);
-    assert_eq!(
-        tree.focused().map(|n| n.role.as_str()),
-        Some("Article"),
-        "{tree}"
-    );
+        press(cx, window, "down");
+        draw(cx, window);
+        press_silent(cx, window, key);
+        let tree = a11y::tree(cx, window);
+        assert_eq!(
+            tree.focused().and_then(|n| n.label.as_deref()),
+            Some("Select All"),
+            "a screen reader is on the first row:\n{tree}"
+        );
+        press(cx, window, "escape");
+        draw(cx, window);
+        assert_eq!(menu(cx, &view), None);
+        let tree = a11y::tree(cx, window);
+        assert_eq!(
+            tree.focused().map(|n| n.role.as_str()),
+            Some("Article"),
+            "{tree}"
+        );
+    }
 }
 
 /// A screen reader's own "show menu" works on a post the keyboard is not on.
