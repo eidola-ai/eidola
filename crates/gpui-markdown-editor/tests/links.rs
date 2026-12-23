@@ -6,9 +6,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui::{
-    AnyWindowHandle, AppContext, Bounds, Entity, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, TestAppContext, VisualTestContext, WindowBounds, WindowOptions,
-    point, px, size,
+    AnyWindowHandle, AppContext, Entity, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, TestAppContext, VisualTestContext, point, px, size,
 };
 use gpui_markdown_editor::{EditorState, LinkTarget, MarkdownEditor, MarkdownEditorState};
 
@@ -46,32 +45,19 @@ fn open(
     let followed: Rc<RefCell<Vec<LinkTarget>>> = Rc::default();
     let followed_in = handled.then(|| followed.clone());
     let state = EditorState::with_markdown(markdown);
-    let (handle, editor): (AnyWindowHandle, Entity<MarkdownEditorState>) = cx.update(|cx| {
-        gpui_component::init(cx);
-        let mut inner = None;
-        let bounds = Bounds {
-            origin: point(px(0.), px(0.)),
-            size: size(px(560.), px(600.)),
-        };
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    let editor = cx.new(|cx| MarkdownEditorState::with_state(state, window, cx));
-                    inner = Some(editor.clone());
-                    let harness = cx.new(|_| LinkHarness {
-                        state: editor.clone(),
-                        followed: followed_in,
-                    });
-                    cx.new(|cx| gpui_component::Root::new(harness, window, cx))
-                },
-            )
-            .expect("open window");
-        (window.into(), inner.expect("editor built"))
+    cx.update(gpui_component::init);
+    let mut inner = None;
+    let window = cx.open_window(size(px(560.), px(600.)), |window, cx| {
+        let editor = cx.new(|cx| MarkdownEditorState::with_state(state, window, cx));
+        inner = Some(editor.clone());
+        let harness = cx.new(|_| LinkHarness {
+            state: editor.clone(),
+            followed: followed_in,
+        });
+        gpui_component::Root::new(harness, window, cx)
     });
+    let (handle, editor): (AnyWindowHandle, Entity<MarkdownEditorState>) =
+        (window.into(), inner.expect("editor built"));
     let vcx = VisualTestContext::from_window(handle, cx);
     vcx.run_until_parked();
     (vcx, editor, followed)

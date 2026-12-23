@@ -329,13 +329,13 @@ impl Part {
     /// Plain text, as gpui's own text elements describe it.
     fn text(text: impl Into<String>) -> Self {
         let mut part = Self::new(Role::Label);
-        part.node.set_value(text);
+        part.node.set_value(text.into().into_boxed_str());
         part
     }
 
     fn labelled(role: Role, label: impl Into<String>) -> Self {
         let mut part = Self::new(role);
-        part.node.set_label(label);
+        part.node.set_label(label.into().into_boxed_str());
         part
     }
 

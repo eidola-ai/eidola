@@ -31,6 +31,7 @@ fn a_file_takes_the_place_of_an_untouched_untitled_document(cx: &mut TestAppCont
     let dir = tempfile::tempdir().unwrap();
     start(cx, dir.path());
     cx.update(eidola_notepad::new_document);
+    cx.run_until_parked();
     assert_eq!(titles(cx), ["Untitled"]);
 
     let a = note(dir.path(), "a.md");
@@ -81,6 +82,7 @@ fn quitting_with_unsaved_work_asks_and_cancel_stays(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     start(cx, dir.path());
     cx.update(eidola_notepad::new_document);
+    cx.run_until_parked();
     let doc = cx.update(|cx| eidola_notepad::documents(cx)[0].clone());
     cx.update(|cx| {
         doc.read(cx)

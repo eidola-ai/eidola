@@ -106,14 +106,19 @@ pub fn init(cx: &mut App) {
 
 /// Open the app's window over `boot`.
 pub fn open_window(boot: app::Boot, preferred_languages: Vec<String>, cx: &mut App) {
-    let opened = cx.open_window(WindowOptions::default(), |window, cx| {
+    let opening = cx.open_window(WindowOptions::default(), move |window, cx| {
         theme::observe_window_appearance(window);
         let view = cx.new(|cx| app::AppView::new(boot, preferred_languages, window, cx));
         cx.new(|cx| gpui_component::Root::new(view, window, cx))
     });
-    if let Err(e) = opened {
-        log::error!("failed to open the window: {e}");
-    }
+    // The app's only window, opened once at launch: the opening has no owner
+    // to outlive, and dropping it would cancel the window.
+    cx.spawn(async move |_| {
+        if let Err(e) = opening.await {
+            log::error!("failed to open the window: {e}");
+        }
+    })
+    .detach();
 }
 
 /// A length in the screens' type scale: `size` at 100%, scaled by the reader's

@@ -87,24 +87,24 @@ use crate::window_input::WindowInput;
 /// (which only get `&mut App`) can reach it.
 struct AppGlobal {
     stores: Stores,
-    /// The single About window, if open. Same singleton discipline as
+    /// The single About window. Same singleton discipline as
     /// `settings_window`.
-    about_window: Option<WindowHandle<Root>>,
-    /// The single Settings window, if it's currently open. Used to enforce
-    /// the macOS-typical singleton: re-invoking `OpenSettings` raises the
-    /// existing window instead of opening another. We don't actively clear
-    /// this on close — `try_focus_existing_singleton` checks the cached id
-    /// against `cx.windows()` each time and self-heals a stale handle.
-    settings_window: Option<WindowHandle<Root>>,
-    /// The single Library window, if open. Same singleton discipline as
+    about_window: Singleton,
+    /// The single Settings window. Used to enforce the macOS-typical
+    /// singleton: re-invoking `OpenSettings` raises the existing window
+    /// instead of opening another. We don't actively clear this on close —
+    /// `try_focus_existing_singleton` checks the cached id against
+    /// `cx.windows()` each time and self-heals a stale handle.
+    settings_window: Singleton,
+    /// The single Library window. Same singleton discipline as
     /// `settings_window`.
-    library_window: Option<WindowHandle<Root>>,
-    /// The single Updates window, if open. Same singleton discipline as
+    library_window: Singleton,
+    /// The single Updates window. Same singleton discipline as
     /// `settings_window`.
-    updates_window: Option<WindowHandle<Root>>,
-    /// The single Record window, if open. Same singleton discipline as
+    updates_window: Singleton,
+    /// The single Record window. Same singleton discipline as
     /// `settings_window`.
-    record_window: Option<WindowHandle<Root>>,
+    record_window: Singleton,
     /// The open Record window's view, weakly. Held beside the handle because
     /// every window's root is a `gpui_component::Root` (see
     /// [`try_focus_existing_singleton`]), so the view can't be recovered by
@@ -112,24 +112,54 @@ struct AppGlobal {
     /// (a space's trace row, task 34) has to reach the view, not just the
     /// window.
     record_view: Option<gpui::WeakEntity<RecordView>>,
-    /// The single onboarding ("Get Started") window, if open. Same singleton
+    /// The raw exchange a deep link asked the Record window for while that
+    /// window was still opening; shown as soon as it is open.
+    record_request: Option<String>,
+    /// The single onboarding ("Get Started") window. Same singleton
     /// discipline as `settings_window`.
-    onboarding_window: Option<WindowHandle<Root>>,
+    onboarding_window: Singleton,
 }
 
 impl gpui::Global for AppGlobal {}
+
+/// One of [`AppGlobal`]'s singleton windows.
+///
+/// gpui builds a window on a later turn of the app's loop, so between the
+/// request and the window there is `Opening`: a second request meanwhile
+/// (a fast second click) is already answered by the first, and must not open
+/// another.
+#[derive(Default)]
+enum Singleton {
+    #[default]
+    Closed,
+    /// The window is on its way; dropping the task cancels it.
+    Opening {
+        _task: gpui::Task<()>,
+    },
+    Open(WindowHandle<Root>),
+}
+
+impl Singleton {
+    fn handle(&self) -> Option<WindowHandle<Root>> {
+        match self {
+            Singleton::Open(handle) => Some(*handle),
+            Singleton::Closed | Singleton::Opening { .. } => None,
+        }
+    }
+}
 
 impl AppGlobal {
     fn new(stores: Stores) -> Self {
         Self {
             stores,
-            about_window: None,
-            settings_window: None,
-            library_window: None,
-            updates_window: None,
-            record_window: None,
+            about_window: Singleton::Closed,
+            settings_window: Singleton::Closed,
+            library_window: Singleton::Closed,
+            updates_window: Singleton::Closed,
+            record_window: Singleton::Closed,
             record_view: None,
-            onboarding_window: None,
+            record_request: None,
+            onboarding_window: Singleton::Closed,
         }
     }
 }
@@ -948,22 +978,26 @@ fn install_action_handlers(cx: &mut App) {
 /// distinguishable by root view type.) A stale id self-heals here: if the
 /// cached window was closed, the containment check fails and we clear the
 /// cache.
+///
+/// A window still opening counts as existing: it comes up key on its own.
 fn try_focus_existing_singleton(
     cx: &mut App,
-    slot: impl Fn(&mut AppGlobal) -> &mut Option<WindowHandle<Root>>,
+    slot: impl Fn(&mut AppGlobal) -> &mut Singleton,
 ) -> bool {
     // Coming back from the background brings every window back, and the one
     // asked for may be among them.
     open_windows::restore(cx);
-    let Some(handle) = *slot(cx.global_mut::<AppGlobal>()) else {
-        return false;
+    let handle = match slot(cx.global_mut::<AppGlobal>()) {
+        Singleton::Closed => return false,
+        Singleton::Opening { .. } => return true,
+        Singleton::Open(handle) => *handle,
     };
     let alive = cx
         .windows()
         .iter()
         .any(|w| w.window_id() == handle.window_id());
     if !alive {
-        *slot(cx.global_mut::<AppGlobal>()) = None;
+        *slot(cx.global_mut::<AppGlobal>()) = Singleton::Closed;
         return false;
     }
     handle
@@ -1097,15 +1131,30 @@ fn retitle_windows(cx: &mut App) {
         return;
     };
     let titles = [
-        (global.about_window, i18n::msg::about_window_title(cx)),
         (
-            global.onboarding_window,
+            global.about_window.handle(),
+            i18n::msg::about_window_title(cx),
+        ),
+        (
+            global.onboarding_window.handle(),
             i18n::msg::onboarding_window_title(cx),
         ),
-        (global.library_window, i18n::msg::window_title_library(cx)),
-        (global.record_window, i18n::msg::window_title_record(cx)),
-        (global.settings_window, i18n::msg::window_title_settings(cx)),
-        (global.updates_window, i18n::msg::window_title_updates(cx)),
+        (
+            global.library_window.handle(),
+            i18n::msg::window_title_library(cx),
+        ),
+        (
+            global.record_window.handle(),
+            i18n::msg::window_title_record(cx),
+        ),
+        (
+            global.settings_window.handle(),
+            i18n::msg::window_title_settings(cx),
+        ),
+        (
+            global.updates_window.handle(),
+            i18n::msg::window_title_updates(cx),
+        ),
     ];
     for (handle, title) in titles {
         if let Some(handle) = handle {
@@ -1123,18 +1172,68 @@ fn open_about_window(cx: &mut App) {
     let bounds = centered_window_bounds(cx, 360., 420.);
     let opts = base_window_options(cx, bounds, 300., 340.);
 
-    let handle = cx.open_window(opts, |window, cx| {
-        theme::observe_window_appearance(window);
-        window.set_window_title(&i18n::msg::about_window_title(cx));
-        let view = cx.new(|cx| AboutView::new(window, cx));
-        let view = chrome::ChromeRoot::wrap(view.into(), cx);
-        cx.new(|cx| chrome::themed_root(view, window, cx))
-    });
+    open_singleton(
+        cx,
+        |g| &mut g.about_window,
+        opts,
+        |window, cx| {
+            theme::observe_window_appearance(window);
+            window.set_window_title(&i18n::msg::about_window_title(cx));
+            let view = cx.new(|cx| AboutView::new(window, cx));
+            let view = chrome::ChromeRoot::wrap(view.into(), cx);
+            cx.new(|cx| chrome::themed_root(view, window, cx))
+        },
+        |_, cx| cx.activate(true),
+    );
+}
 
-    if let Ok(handle) = handle {
-        cx.global_mut::<AppGlobal>().about_window = Some(handle);
-    }
-    cx.activate(true);
+/// Open a window, then hand its handle to `opened`.
+///
+/// gpui builds a window on a later turn of the app's loop, so an open crosses
+/// an `await` like those [`lifecycle::OpenIntent`] guards: a window that a ⌘Q
+/// retire overtook is closed as soon as it exists, and `opened` never runs.
+/// Dropping the returned task before then cancels the window.
+fn open_then(
+    cx: &mut App,
+    options: WindowOptions,
+    build: impl FnOnce(&mut gpui::Window, &mut App) -> gpui::Entity<Root> + 'static,
+    opened: impl FnOnce(WindowHandle<Root>, &mut App) + 'static,
+) -> gpui::Task<Option<WindowHandle<Root>>> {
+    let intent = lifecycle::intend_to_open(cx);
+    let opening = cx.open_window(options, build);
+    cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+        let handle = opening.await.ok()?;
+        cx.update(|cx| {
+            if intent.still_wanted(cx) {
+                opened(handle, cx);
+                Some(handle)
+            } else {
+                handle
+                    .update(cx, |_, window, _| window.remove_window())
+                    .ok();
+                None
+            }
+        })
+    })
+}
+
+/// Open one of [`AppGlobal`]'s singleton windows into its `slot`, which holds
+/// the opening until the window exists.
+fn open_singleton(
+    cx: &mut App,
+    slot: fn(&mut AppGlobal) -> &mut Singleton,
+    options: WindowOptions,
+    build: impl FnOnce(&mut gpui::Window, &mut App) -> gpui::Entity<Root> + 'static,
+    opened: impl FnOnce(WindowHandle<Root>, &mut App) + 'static,
+) {
+    let opening = open_then(cx, options, build, opened);
+    let task = cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+        let handle = opening.await;
+        cx.update(|cx| {
+            *slot(cx.global_mut::<AppGlobal>()) = handle.map_or(Singleton::Closed, Singleton::Open);
+        });
+    });
+    *slot(cx.global_mut::<AppGlobal>()) = Singleton::Opening { _task: task };
 }
 
 fn open_main_window(cx: &mut App) {
@@ -1226,6 +1325,7 @@ fn open_chat_window(
     space_id: Option<String>,
     saved: Option<&OpenWindow>,
 ) {
+    let resume = saved.map(|saved| (saved.active_draft_id.clone(), saved.inspector_open));
     open_windows::restore(cx);
     // A sheet of paper at its full measure, not a wide chat pane.
     let (w, h) = writing_surface_size(cx);
@@ -1233,28 +1333,33 @@ fn open_chat_window(
     let opts = base_window_options(cx, bounds, 480., 360.);
     let opts = open_windows::placed(opts, saved, cx);
 
-    let _ = cx.open_window(opts, |window, cx| {
-        theme::observe_window_appearance(window);
-        let wi = WindowInput::new(cx);
-        let view = cx.new(|cx| SpaceView::new(stores.clone(), space_id.clone(), wi, window, cx));
-        if let Some(saved) = saved {
-            view.update(cx, |view, cx| {
-                let draft = saved.active_draft_id.clone();
-                view.resume(draft, saved.inspector_open, window, cx);
-            });
-        }
-        let id = view.read(cx).space().read(cx).id().to_string();
-        open_windows::track(WindowContent::Space(id), Some(&view), window, cx);
-        let view = chrome::ChromeRoot::wrap(view.into(), cx);
-        cx.new(|cx| chrome::themed_root(view, window, cx))
-    });
-
-    // Bring the app forward so the new window comes to the front, even when
-    // the action originated from another app's context (e.g. the dock
-    // right-click menu while a different app is foreground). `focus: true`
-    // in WindowOptions makes the window key within our app, but doesn't
-    // by itself activate the app vs other apps.
-    cx.activate(true);
+    let opening = open_then(
+        cx,
+        opts,
+        move |window, cx| {
+            theme::observe_window_appearance(window);
+            let wi = WindowInput::new(cx);
+            let view = cx.new(|cx| SpaceView::new(stores, space_id, wi, window, cx));
+            if let Some((draft, inspector_open)) = resume {
+                view.update(cx, |view, cx| {
+                    view.resume(draft, inspector_open, window, cx);
+                });
+            }
+            let id = view.read(cx).space().read(cx).id().to_string();
+            open_windows::track(WindowContent::Space(id), Some(&view), window, cx);
+            let view = chrome::ChromeRoot::wrap(view.into(), cx);
+            cx.new(|cx| chrome::themed_root(view, window, cx))
+        },
+        // Bring the app forward so the new window comes to the front, even
+        // when the action originated from another app's context (e.g. the
+        // dock right-click menu while a different app is foreground).
+        // `focus: true` in WindowOptions makes the window key within our app,
+        // but doesn't by itself activate the app vs other apps.
+        |_, cx| cx.activate(true),
+    );
+    // Space windows are not singletons, so there is no slot to hold the
+    // opening; dropping it would cancel the window, and nothing else may.
+    opening.detach();
 }
 
 /// Open the Library window — a singleton like Settings. Sized as a tall,
@@ -1265,19 +1370,20 @@ fn open_library_window(cx: &mut App, saved: Option<&OpenWindow>) {
     let opts = base_window_options(cx, bounds, 380., 320.);
     let opts = open_windows::placed(opts, saved, cx);
 
-    let handle = cx.open_window(opts, |window, cx| {
-        theme::observe_window_appearance(window);
-        open_windows::track(WindowContent::Library, None, window, cx);
-        window.set_window_title(&i18n::msg::window_title_library(cx));
-        let view = cx.new(|cx| LibraryView::new(stores.clone(), window, cx));
-        let view = chrome::ChromeRoot::wrap(view.into(), cx);
-        cx.new(|cx| chrome::themed_root(view, window, cx))
-    });
-
-    if let Ok(handle) = handle {
-        cx.global_mut::<AppGlobal>().library_window = Some(handle);
-    }
-    cx.activate(true);
+    open_singleton(
+        cx,
+        |g| &mut g.library_window,
+        opts,
+        move |window, cx| {
+            theme::observe_window_appearance(window);
+            open_windows::track(WindowContent::Library, None, window, cx);
+            window.set_window_title(&i18n::msg::window_title_library(cx));
+            let view = cx.new(|cx| LibraryView::new(stores, window, cx));
+            let view = chrome::ChromeRoot::wrap(view.into(), cx);
+            cx.new(|cx| chrome::themed_root(view, window, cx))
+        },
+        |_, cx| cx.activate(true),
+    );
 }
 
 /// Open the Updates window — a small singleton (Eidola menu → "Check for
@@ -1287,18 +1393,19 @@ fn open_updates_window(cx: &mut App) {
     let bounds = centered_window_bounds(cx, 520., 520.);
     let opts = base_window_options(cx, bounds, 420., 300.);
 
-    let handle = cx.open_window(opts, |window, cx| {
-        theme::observe_window_appearance(window);
-        window.set_window_title(&i18n::msg::window_title_updates(cx));
-        let view = cx.new(|cx| UpdatesView::new(stores.clone(), window, cx));
-        let view = chrome::ChromeRoot::wrap(view.into(), cx);
-        cx.new(|cx| chrome::themed_root(view, window, cx))
-    });
-
-    if let Ok(handle) = handle {
-        cx.global_mut::<AppGlobal>().updates_window = Some(handle);
-    }
-    cx.activate(true);
+    open_singleton(
+        cx,
+        |g| &mut g.updates_window,
+        opts,
+        move |window, cx| {
+            theme::observe_window_appearance(window);
+            window.set_window_title(&i18n::msg::window_title_updates(cx));
+            let view = cx.new(|cx| UpdatesView::new(stores, window, cx));
+            let view = chrome::ChromeRoot::wrap(view.into(), cx);
+            cx.new(|cx| chrome::themed_root(view, window, cx))
+        },
+        |_, cx| cx.activate(true),
+    );
 }
 
 /// Open the Record window — the trust door's raw local trail (attestations,
@@ -1315,22 +1422,30 @@ fn open_record_window(cx: &mut App, saved: Option<&OpenWindow>) {
     let captured: std::rc::Rc<std::cell::RefCell<Option<gpui::WeakEntity<RecordView>>>> =
         Default::default();
     let sink = captured.clone();
-    let handle = cx.open_window(opts, |window, cx| {
-        theme::observe_window_appearance(window);
-        open_windows::track(WindowContent::Record, None, window, cx);
-        window.set_window_title(&i18n::msg::window_title_record(cx));
-        let view = cx.new(|cx| RecordView::new(stores.clone(), window, cx));
-        *sink.borrow_mut() = Some(view.downgrade());
-        let view = chrome::ChromeRoot::wrap(view.into(), cx);
-        cx.new(|cx| chrome::themed_root(view, window, cx))
-    });
-
-    if let Ok(handle) = handle {
-        let global = cx.global_mut::<AppGlobal>();
-        global.record_window = Some(handle);
-        global.record_view = captured.borrow().clone();
-    }
-    cx.activate(true);
+    open_singleton(
+        cx,
+        |g| &mut g.record_window,
+        opts,
+        move |window, cx| {
+            theme::observe_window_appearance(window);
+            open_windows::track(WindowContent::Record, None, window, cx);
+            window.set_window_title(&i18n::msg::window_title_record(cx));
+            let view = cx.new(|cx| RecordView::new(stores, window, cx));
+            *sink.borrow_mut() = Some(view.downgrade());
+            let view = chrome::ChromeRoot::wrap(view.into(), cx);
+            cx.new(|cx| chrome::themed_root(view, window, cx))
+        },
+        move |_, cx| {
+            let view = captured.borrow().clone();
+            let global = cx.global_mut::<AppGlobal>();
+            global.record_view = view.clone();
+            let request = global.record_request.take();
+            if let (Some(request), Some(view)) = (request, view.and_then(|w| w.upgrade())) {
+                view.update(cx, |view, cx| view.show_request(request, cx));
+            }
+            cx.activate(true);
+        },
+    );
 }
 
 /// Open the Record on one specific raw exchange — the deep link behind a
@@ -1347,11 +1462,13 @@ pub fn open_record_request(cx: &mut App, request_id: String) {
     if !try_focus_existing_record(cx) {
         open_record_window(cx, None);
     }
-    let view = cx
-        .global::<AppGlobal>()
-        .record_view
-        .clone()
-        .and_then(|w| w.upgrade());
+    let global = cx.global_mut::<AppGlobal>();
+    if let Singleton::Opening { .. } = global.record_window {
+        // Shown by the window as it opens.
+        global.record_request = Some(request_id);
+        return;
+    }
+    let view = global.record_view.clone().and_then(|w| w.upgrade());
     if let Some(view) = view {
         view.update(cx, |view, cx| view.show_request(request_id, cx));
     }
@@ -1366,18 +1483,19 @@ fn open_onboarding_window(cx: &mut App) {
     let bounds = centered_window_bounds(cx, w, h);
     let opts = base_window_options(cx, bounds, 480., 360.);
 
-    let handle = cx.open_window(opts, |window, cx| {
-        theme::observe_window_appearance(window);
-        window.set_window_title(&i18n::msg::onboarding_window_title(cx));
-        let view = cx.new(|cx| OnboardingView::new(stores.clone(), window, cx));
-        let view = chrome::ChromeRoot::wrap(view.into(), cx);
-        cx.new(|cx| chrome::themed_root(view, window, cx))
-    });
-
-    if let Ok(handle) = handle {
-        cx.global_mut::<AppGlobal>().onboarding_window = Some(handle);
-    }
-    cx.activate(true);
+    open_singleton(
+        cx,
+        |g| &mut g.onboarding_window,
+        opts,
+        move |window, cx| {
+            theme::observe_window_appearance(window);
+            window.set_window_title(&i18n::msg::onboarding_window_title(cx));
+            let view = cx.new(|cx| OnboardingView::new(stores, window, cx));
+            let view = chrome::ChromeRoot::wrap(view.into(), cx);
+            cx.new(|cx| chrome::themed_root(view, window, cx))
+        },
+        |_, cx| cx.activate(true),
+    );
 }
 
 fn open_settings_window(cx: &mut App, saved: Option<&OpenWindow>) {
@@ -1386,18 +1504,20 @@ fn open_settings_window(cx: &mut App, saved: Option<&OpenWindow>) {
     let opts = base_window_options(cx, bounds, 420., 320.);
     let opts = open_windows::placed(opts, saved, cx);
 
-    let handle = cx.open_window(opts, |window, cx| {
-        theme::observe_window_appearance(window);
-        open_windows::track(WindowContent::Settings, None, window, cx);
-        window.set_window_title(&i18n::msg::window_title_settings(cx));
-        let view = cx.new(|cx| SettingsView::new(stores.clone(), window, cx));
-        let view = chrome::ChromeRoot::wrap(view.into(), cx);
-        cx.new(|cx| chrome::themed_root(view, window, cx))
-    });
-
-    if let Ok(handle) = handle {
-        cx.global_mut::<AppGlobal>().settings_window = Some(handle);
-    }
+    open_singleton(
+        cx,
+        |g| &mut g.settings_window,
+        opts,
+        move |window, cx| {
+            theme::observe_window_appearance(window);
+            open_windows::track(WindowContent::Settings, None, window, cx);
+            window.set_window_title(&i18n::msg::window_title_settings(cx));
+            let view = cx.new(|cx| SettingsView::new(stores, window, cx));
+            let view = chrome::ChromeRoot::wrap(view.into(), cx);
+            cx.new(|cx| chrome::themed_root(view, window, cx))
+        },
+        |_, _| {},
+    );
 }
 
 /// Install desktop navigation for the shared space UI (also used by UI harnesses).

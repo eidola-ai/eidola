@@ -126,19 +126,40 @@ inherits = "release"
 strip = false
 
 [patch.crates-io]
-# The 0.12 release with Eidola's opt-out for the component window border.
+# The 1.1 release with Eidola's opt-out for the component window border.
 # Keep every resolved package from that repository on the same snapshot.
-gpui-component = { git = "https://github.com/eidola-ai/gpui-component", branch = "eidola-0.12" }
-gpui-base = { git = "https://github.com/eidola-ai/gpui-component", branch = "eidola-0.12" }
-gpui-component-macros = { git = "https://github.com/eidola-ai/gpui-component", branch = "eidola-0.12" }
-gpui-kit-assets = { git = "https://github.com/eidola-ai/gpui-component", branch = "eidola-0.12" }
-# Published gpui-pre 0.3.15 packages with Rust 1.97 compatibility, the iOS
-# keyboard gesture fix, and accessibility on the web and in tests. The export
-# omits Cargo.toml.orig, which Cargo rejects in Git sources during Crane
-# vendoring. Source fixes and archive checksums are recorded on this branch in
+gpui-component = { git = "https://github.com/eidola-ai/gpui-component", branch = "eidola-1.1" }
+gpui-base = { git = "https://github.com/eidola-ai/gpui-component", branch = "eidola-1.1" }
+gpui-component-macros = { git = "https://github.com/eidola-ai/gpui-component", branch = "eidola-1.1" }
+gpui-kit-assets = { git = "https://github.com/eidola-ai/gpui-component", branch = "eidola-1.1" }
+# gpui's v0.3.0 release tag with Rust 1.97 compatibility, the iOS keyboard
+# gesture fix, and accessibility on the web and in tests. The published 0.3.0
+# packages are that tag's source, so the patch takes the repository's crates
+# directly. Every gpui package the workspace resolves comes from here, the
+# unchanged ones too: the patched crates name their siblings by path, so a
+# sibling left to crates.io would resolve twice.
+gpui = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-0.3.0" }
+gpui-macros = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-0.3.0" }
+gpui_bench_metrics = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-0.3.0" }
+gpui_derive_refineable = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-0.3.0" }
+gpui_http_client = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-0.3.0" }
+gpui_platform = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-0.3.0" }
+gpui_platform_apple = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-0.3.0" }
+gpui_platform_ios = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-0.3.0" }
+gpui_platform_linux = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-0.3.0" }
+gpui_platform_macos = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-0.3.0" }
+gpui_platform_web = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-0.3.0" }
+gpui_platform_windows = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-0.3.0" }
+gpui_refineable = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-0.3.0" }
+gpui_renderer_d3d11 = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-0.3.0" }
+gpui_renderer_wgpu = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-0.3.0" }
+gpui_scheduler = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-0.3.0" }
+gpui_shared_string = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-0.3.0" }
+gpui_sum_tree = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-0.3.0" }
+gpui_util = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-0.3.0" }
+# The published gpui-pre-macros 0.3.16, the derive macros gpui-component
+# builds with, with Rust 1.97 compatibility. The export omits
+# Cargo.toml.orig, which Cargo rejects in Git sources during Crane vendoring.
+# The source fix and the archive checksum are recorded on this branch in
 # provenance.json.
-gpui-pre = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-pre-0.3.15-a11y" }
-gpui-pre-linux = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-pre-0.3.15-a11y" }
-gpui-pre-macos = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-pre-0.3.15-a11y" }
-gpui-pre-macros = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-pre-0.3.15-a11y" }
-gpui-pre-web = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-pre-0.3.15-a11y" }
+gpui-pre-macros = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-pre-macros-0.3.16" }

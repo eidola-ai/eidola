@@ -12,7 +12,6 @@ use eidola_gui::probe::{self, ProbeEntry};
 use eidola_gui::stores::{Stores, StoresStub};
 use gpui::{
     AnyWindowHandle, AppContext as _, Entity, Modifiers, Role, TestAppContext, VisualTestContext,
-    WindowOptions,
 };
 use gpui_component::Root;
 
@@ -43,16 +42,18 @@ pub fn open_view<V: gpui::Render + 'static>(
         eidola_gui::theme::install(cx);
         eidola_gui::install_host_services(cx);
         i18n::install(cx);
-        let mut inner = None;
-        let window = cx
-            .open_window(WindowOptions::default(), |window, cx| {
-                let view = build(window, cx);
-                inner = Some(view.clone());
-                cx.new(|cx| Root::new(view, window, cx))
-            })
-            .expect("open test window");
-        (window.into(), inner.expect("a view"))
-    })
+    });
+    let mut inner = None;
+    // The size a default window takes on the test display.
+    let window = cx.open_window(
+        gpui::size(gpui::px(1536.), gpui::px(1080.)),
+        |window, cx| {
+            let view = build(window, cx);
+            inner = Some(view.clone());
+            Root::new(view, window, cx)
+        },
+    );
+    (window.into(), inner.expect("a view"))
 }
 
 /// What a freshly painted frame records, in `tag`.

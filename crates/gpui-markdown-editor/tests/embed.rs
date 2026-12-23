@@ -11,8 +11,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    AnyWindowHandle, AppContext, Bounds, Entity, Modifiers, MouseButton, MouseDownEvent,
-    MouseUpEvent, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, px, size,
+    AnyWindowHandle, AppContext, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
+    TestAppContext, VisualTestContext, point, px, size,
 };
 use gpui_markdown_editor::{
     BlockKind, EditorEvent, EditorState, EmbedChromeCounts, EmbedMap, MarkdownEditor,
@@ -37,21 +37,18 @@ fn open_editor(
     cx: &mut TestAppContext,
     state: EditorState,
 ) -> (AnyWindowHandle, Entity<MarkdownEditorState>) {
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        let mut inner: Option<Entity<MarkdownEditorState>> = None;
-        let window = cx
-            .open_window(gpui::WindowOptions::default(), |window, cx| {
-                let editor = cx.new(|cx| MarkdownEditorState::with_state(state, window, cx));
-                inner = Some(editor.clone());
-                let harness = cx.new(|_| EditorHarness {
-                    state: editor.clone(),
-                });
-                cx.new(|cx| gpui_component::Root::new(harness, window, cx))
-            })
-            .expect("open window");
-        (window.into(), inner.expect("editor built"))
-    })
+    cx.update(gpui_component::init);
+    let mut inner: Option<Entity<MarkdownEditorState>> = None;
+    // The size a default window takes on the test display.
+    let window = cx.open_window(size(px(1536.), px(1080.)), |window, cx| {
+        let editor = cx.new(|cx| MarkdownEditorState::with_state(state, window, cx));
+        inner = Some(editor.clone());
+        let harness = cx.new(|_| EditorHarness {
+            state: editor.clone(),
+        });
+        gpui_component::Root::new(harness, window, cx)
+    });
+    (window.into(), inner.expect("editor built"))
 }
 
 /// Editor over `markdown` with ordinal 1 mapped to a small quote.
@@ -541,32 +538,18 @@ fn click_on_a_non_final_embed_fires_the_host_callback(cx: &mut TestAppContext) {
     };
     let clicked: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
     let clicked_in = clicked.clone();
-    let (handle, editor) = cx.update(|cx| {
-        gpui_component::init(cx);
-        let mut inner: Option<Entity<MarkdownEditorState>> = None;
-        let bounds = Bounds {
-            origin: point(px(0.), px(0.)),
-            size: size(px(560.), px(600.)),
-        };
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    let editor = cx.new(|cx| MarkdownEditorState::with_state(state, window, cx));
-                    inner = Some(editor.clone());
-                    let harness = cx.new(|_| ClickHarness {
-                        state: editor.clone(),
-                        clicked: clicked_in,
-                    });
-                    cx.new(|cx| gpui_component::Root::new(harness, window, cx))
-                },
-            )
-            .expect("open window");
-        (window.into(), inner.expect("editor built"))
+    cx.update(gpui_component::init);
+    let mut inner: Option<Entity<MarkdownEditorState>> = None;
+    let window = cx.open_window(size(px(560.), px(600.)), |window, cx| {
+        let editor = cx.new(|cx| MarkdownEditorState::with_state(state, window, cx));
+        inner = Some(editor.clone());
+        let harness = cx.new(|_| ClickHarness {
+            state: editor.clone(),
+            clicked: clicked_in,
+        });
+        gpui_component::Root::new(harness, window, cx)
     });
+    let (handle, editor) = (window.into(), inner.expect("editor built"));
     let mut vcx = VisualTestContext::from_window(handle, cx);
     vcx.run_until_parked();
 
@@ -677,31 +660,17 @@ fn embed_paint(
         selection: Selection::Cursor(0),
         embeds: EmbedMap::new([(1u64, content.to_string())]),
     };
-    let (handle, editor) = cx.update(|cx| {
-        gpui_component::init(cx);
-        let mut inner: Option<Entity<MarkdownEditorState>> = None;
-        let bounds = Bounds {
-            origin: point(px(0.), px(0.)),
-            size: size(px(560.), px(600.)),
-        };
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    let editor = cx.new(|cx| MarkdownEditorState::with_state(state, window, cx));
-                    inner = Some(editor.clone());
-                    let harness = cx.new(|_| EditorHarness {
-                        state: editor.clone(),
-                    });
-                    cx.new(|cx| gpui_component::Root::new(harness, window, cx))
-                },
-            )
-            .expect("open window");
-        (window.into(), inner.expect("editor built"))
+    cx.update(gpui_component::init);
+    let mut inner: Option<Entity<MarkdownEditorState>> = None;
+    let window = cx.open_window(size(px(560.), px(600.)), |window, cx| {
+        let editor = cx.new(|cx| MarkdownEditorState::with_state(state, window, cx));
+        inner = Some(editor.clone());
+        let harness = cx.new(|_| EditorHarness {
+            state: editor.clone(),
+        });
+        gpui_component::Root::new(harness, window, cx)
     });
+    let (handle, editor) = (window.into(), inner.expect("editor built"));
     let vcx = VisualTestContext::from_window(handle, cx);
     vcx.run_until_parked();
     editor

@@ -19,7 +19,7 @@ use eidola_gui::space_view::SpaceView;
 use eidola_gui::stores::{Stores, StoresStub};
 use eidola_gui::templates_settings::TemplatesSettingsView;
 use eidola_gui::window_input::WindowInput;
-use gpui::{AnyWindowHandle, AppContext, Entity, Role, TestAppContext, WindowOptions};
+use gpui::{AnyWindowHandle, AppContext, Entity, Role, TestAppContext};
 use gpui_component::Root;
 
 type Entries = Vec<(String, ProbeEntry)>;
@@ -58,23 +58,25 @@ fn open<V: gpui::Render + 'static>(
     locale: &str,
     build: impl FnOnce(Stores, &mut gpui::Window, &mut gpui::App) -> Entity<V>,
 ) -> (AnyWindowHandle, Entity<V>) {
-    cx.update(|cx| {
+    let stores = cx.update(|cx| {
         gpui_component::init(cx);
         eidola_gui::theme::install(cx);
         eidola_gui::install_host_services(cx);
         i18n::install(cx);
         i18n::apply(locale, cx);
-        let stores = Stores::stub_with(fixture(), cx);
-        let mut inner = None;
-        let window = cx
-            .open_window(WindowOptions::default(), |window, cx| {
-                let view = build(stores, window, cx);
-                inner = Some(view.clone());
-                cx.new(|cx| Root::new(view, window, cx))
-            })
-            .expect("open test window");
-        (window.into(), inner.expect("a view"))
-    })
+        Stores::stub_with(fixture(), cx)
+    });
+    let mut inner = None;
+    // The size a default window takes on the test display.
+    let window = cx.open_window(
+        gpui::size(gpui::px(1536.), gpui::px(1080.)),
+        |window, cx| {
+            let view = build(stores, window, cx);
+            inner = Some(view.clone());
+            Root::new(view, window, cx)
+        },
+    );
+    (window.into(), inner.expect("a view"))
 }
 
 fn open_agents(
