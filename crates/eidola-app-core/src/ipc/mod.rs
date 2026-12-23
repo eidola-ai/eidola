@@ -2370,6 +2370,7 @@ mod tests {
             "wallet.credentials",
             "wallet.spending",
             "wallet.lifecycle",
+            "wallet.expiry",
             "wallet.recover",
             "wallet.timings",
         ] {
