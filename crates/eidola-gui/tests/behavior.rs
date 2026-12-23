@@ -8108,6 +8108,44 @@ fn onboarding_skip_account_disables_eidola_and_hands_off_to_a_space(cx: &mut Tes
     );
 }
 
+/// Leaving onboarding hands off to the space without the app ever being left
+/// with no window, which is when Linux quits.
+#[gpui::test]
+fn onboarding_leaving_its_only_window_never_leaves_the_app_without_one(cx: &mut TestAppContext) {
+    let stores = stub_stores(cx, |_| {});
+    // The test platform's quit does nothing, so the moment gpui would quit is
+    // watched for instead: a window closing with none left.
+    let emptied = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = emptied.clone();
+    let _closing = cx.update(|cx| {
+        cx.on_window_closed(move |cx, _| seen.set(seen.get() || cx.windows().is_empty()))
+    });
+    let (window, view) = open_onboarding(cx, &stores);
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.skip_account(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        !emptied.get(),
+        "onboarding closed before the space was there"
+    );
+    let windows = cx.update(|cx| cx.windows());
+    assert_eq!(windows.len(), 1, "the space window opened");
+    assert!(!windows.contains(&window), "and onboarding closed");
+
+    // Asked to leave twice before the space is there, it opens one.
+    let (window, view) = open_onboarding(cx, &stores);
+    cx.update_window(window, |_, window, cx| {
+        windows[0].update(cx, |_, w, _| w.remove_window()).ok();
+        view.update(cx, |v, cx| v.skip_account(window, cx));
+        view.update(cx, |v, cx| v.skip_account(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+}
+
 #[gpui::test]
 fn onboarding_leaving_with_a_window_behind_opens_no_extra_space(cx: &mut TestAppContext) {
     // The hand-off is for the launch case, where onboarding is the only

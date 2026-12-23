@@ -170,6 +170,8 @@ pub struct OnboardingView {
     stores: Stores,
     focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
+    /// The flow has been left and waits for the space it hands off to.
+    leaving: bool,
 
     /// Revealed slides, in order. Always starts as `[Slide::Pause]`.
     revealed: Vec<Slide>,
@@ -282,6 +284,7 @@ impl OnboardingView {
             stores,
             focus_handle,
             _subs,
+            leaving: false,
             revealed: vec![Slide::Pause],
             prose: std::collections::HashMap::new(),
             agreed_to: None,
@@ -603,14 +606,24 @@ impl OnboardingView {
     /// already a window behind it, and a surprise second blank space is not
     /// what "Later" means.
     ///
-    /// Order is load-bearing: open first, close second. `remove_window` only
-    /// flags the window; gpui tears it down and runs the quit-on-empty check
-    /// as this update unwinds, so the replacement must already be in
-    /// `cx.windows()` by then. Deferring the open would land it after the
-    /// app had quit.
+    /// Order is load-bearing: open first, close second. gpui runs the
+    /// quit-on-empty check as a window is torn down, and builds a new window
+    /// on a later turn, so onboarding closes only once the space window is
+    /// among the app's. Until then it stays, and asking to leave again does
+    /// nothing.
     fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.leaving {
+            return;
+        }
         if cx.windows().len() <= 1 {
-            crate::open_new_space_window(cx, self.stores.clone());
+            self.leaving = true;
+            let onboarding = window.window_handle();
+            crate::open_new_space_window_then(cx, self.stores.clone(), move |cx| {
+                onboarding
+                    .update(cx, |_, window, _| window.remove_window())
+                    .ok();
+            });
+            return;
         }
         window.remove_window();
     }
