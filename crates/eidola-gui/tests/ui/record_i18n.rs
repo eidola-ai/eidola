@@ -1,10 +1,8 @@
 //! The Record and the Library: what they say in every language, what assistive
 //! technology is given, and the keyboard's way through them.
 
-#[path = "support/panes.rs"]
-mod panes;
-#[path = "support/tab.rs"]
-mod tab;
+use crate::panes;
+use crate::tab;
 
 use eidola_app_core::{
     AttestationDetail, AttestationInfo, RequestDetail, RequestInfo, SpaceInfo, SpendTrailEntry,

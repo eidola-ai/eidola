@@ -2,12 +2,9 @@
 //! Space Templates settings panes — in every locale the apps ship, and by
 //! keyboard.
 
-#[path = "support/a11y.rs"]
-mod a11y;
-#[path = "support/tab.rs"]
-mod tab;
-
-use std::sync::{Mutex, MutexGuard};
+use crate::a11y;
+use crate::panes::probes_on;
+use crate::tab;
 
 use eidola_app_core::{
     GlobalAgentInfo, HUMAN_PARTICIPANT_ID, ModelAvailability, ModelCapabilities, ModelInfo,
@@ -24,14 +21,6 @@ use eidola_gui::templates_settings::TemplatesSettingsView;
 use eidola_gui::window_input::WindowInput;
 use gpui::{AnyWindowHandle, AppContext, Entity, Role, TestAppContext, WindowOptions};
 use gpui_component::Root;
-
-static LOCK: Mutex<()> = Mutex::new(());
-
-fn probes_on() -> MutexGuard<'static, ()> {
-    let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    probe::set_probes_enabled(true);
-    guard
-}
 
 type Entries = Vec<(String, ProbeEntry)>;
 

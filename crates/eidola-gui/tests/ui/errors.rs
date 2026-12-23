@@ -516,7 +516,7 @@ fn probed(cx: &mut TestAppContext, window: AnyWindowHandle, name: &str) -> (gpui
 /// One test for both windows: the probe registry is process-global.
 #[gpui::test]
 fn a_refusal_on_screen_is_an_alert_that_follows_the_language(cx: &mut TestAppContext) {
-    probe::set_probes_enabled(true);
+    let _guard = crate::panes::probes_on();
 
     let stores = stub_stores(cx, |s| {
         s.agents = Some(vec![GlobalAgentInfo {

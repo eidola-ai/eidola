@@ -2,12 +2,9 @@
 //! panes, Updates, About, onboarding — in more than one language: what each
 //! says, what a screen reader is given of it, and where the keyboard goes.
 
-#[path = "support/backing.rs"]
-mod backing;
-#[path = "support/panes.rs"]
-mod panes;
-#[path = "support/tab.rs"]
-mod tab;
+use crate::backing;
+use crate::panes;
+use crate::tab;
 
 use std::sync::Arc;
 

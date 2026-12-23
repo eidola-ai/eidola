@@ -2,8 +2,7 @@
 //! what assistive technology is given, and where the keyboard goes when a
 //! control takes itself away.
 
-#[path = "support/panes.rs"]
-mod panes;
+use crate::panes;
 
 use eidola_app_core::error::AppError;
 use eidola_app_core::{

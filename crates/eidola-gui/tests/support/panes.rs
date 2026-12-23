@@ -3,8 +3,7 @@
 //! values assistive technology is given.
 #![allow(dead_code)] // each test binary uses its own part of this
 
-#[path = "a11y.rs"]
-pub mod a11y;
+pub(crate) use super::a11y;
 
 use std::sync::{Mutex, MutexGuard};
 
@@ -17,7 +16,8 @@ use gpui::{
 };
 use gpui_component::Root;
 
-/// The registry and its flag are global to the process, so tests take turns.
+/// The probe registry and the component library's language are the process's,
+/// so every test that reads or sets either takes this one lock.
 static LOCK: Mutex<()> = Mutex::new(());
 
 pub fn probes_on() -> MutexGuard<'static, ()> {

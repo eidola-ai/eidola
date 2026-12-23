@@ -6,7 +6,7 @@
 	<string>en</string>
 	<!--
 		The languages the app speaks, one per directory of
-		crates/eidola-gui-common/locales/ (tests/platform_locales.rs checks).
+		crates/eidola-gui-common/locales/ (tests/ui/platform_locales.rs checks).
 		macOS offers these in its per-app language setting and words what it
 		draws inside the app, such as an open panel, in the one it chose.
 	-->

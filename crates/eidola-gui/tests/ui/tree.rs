@@ -1,8 +1,7 @@
 //! The accessibility tree a window gives a screen reader, and what the app
 //! does with the actions that come back.
 
-#[path = "support/a11y.rs"]
-mod a11y;
+use crate::a11y;
 
 use eidola_app_core::SpaceInfo;
 use eidola_app_core::error::AppError;

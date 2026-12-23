@@ -3,10 +3,8 @@
 //! back through the accessibility tree a screen reader gets (gpui itself
 //! panics here on a tree no platform could take) and through its focus.
 
-#[path = "../../eidola-gui/tests/support/a11y.rs"]
-mod a11y;
-#[path = "../../eidola-gui/tests/support/tab.rs"]
-mod tab;
+use crate::a11y;
+use crate::tab;
 
 use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard};

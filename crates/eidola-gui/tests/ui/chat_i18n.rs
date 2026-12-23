@@ -1,10 +1,8 @@
 //! The conversation in the reader's language, and what a screen reader is told
 //! that the page shows by colour, position or arrival alone.
 
-use std::sync::{Mutex, MutexGuard};
-
-#[path = "support/a11y.rs"]
-mod a11y;
+use crate::a11y;
+use crate::panes::probes_on;
 
 use eidola_app_core::{
     IncomingReference, ParticipantInfo, PostBlock, PostNode, PostParticipant, PostReference,
@@ -17,15 +15,6 @@ use eidola_gui::stores::{Stores, StoresStub};
 use eidola_gui::window_input::WindowInput;
 use gpui::{AnyWindowHandle, AppContext, Entity, Role, TestAppContext, WindowOptions};
 use gpui_component::Root;
-
-static LOCK: Mutex<()> = Mutex::new(());
-
-/// The probe registry is process-global, so these run one at a time.
-fn probes_on() -> MutexGuard<'static, ()> {
-    let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    probe::set_probes_enabled(true);
-    guard
-}
 
 fn agent(id: &str, label: &str) -> ParticipantInfo {
     ParticipantInfo {
