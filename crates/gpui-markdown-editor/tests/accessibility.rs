@@ -10,10 +10,7 @@ use std::rc::Rc;
 
 use a11y::{Node, Tree};
 use gpui::accesskit::{Action, ActionData, TextPosition, TextSelection};
-use gpui::{
-    AnyWindowHandle, AppContext, Bounds, Entity, Focusable, Role, TestAppContext, WindowBounds,
-    WindowOptions, point, px, size,
-};
+use gpui::{AnyWindowHandle, AppContext, Entity, Focusable, Role, TestAppContext, px, size};
 use gpui_markdown_editor::accessibility::roles;
 use gpui_markdown_editor::{
     Accessibility, AccessibilityWords, AlertTitles, EditorState, EmbedMap, LinkTarget,
@@ -70,37 +67,24 @@ fn open(
     state: EditorState,
     configure: impl FnOnce(&mut Harness),
 ) -> (AnyWindowHandle, Entity<MarkdownEditorState>) {
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        let mut inner = None;
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: point(px(0.), px(0.)),
-                        size: size(px(420.), px(900.)),
-                    })),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    let editor = cx.new(|cx| MarkdownEditorState::with_state(state, window, cx));
-                    inner = Some(editor.clone());
-                    let mut harness = Harness {
-                        editor,
-                        disabled: false,
-                        accessibility: Some(Accessibility::new("Note").id("note")),
-                        titles: AlertTitles::default(),
-                        pressed: None,
-                        growing: Rc::new(true.into()),
-                    };
-                    configure(&mut harness);
-                    let harness = cx.new(|_| harness);
-                    cx.new(|cx| gpui_component::Root::new(harness, window, cx))
-                },
-            )
-            .expect("open window");
-        (window.into(), inner.expect("editor built"))
-    })
+    cx.update(gpui_component::init);
+    let mut inner = None;
+    let window = cx.open_window(size(px(420.), px(900.)), |window, cx| {
+        let editor = cx.new(|cx| MarkdownEditorState::with_state(state, window, cx));
+        inner = Some(editor.clone());
+        let mut harness = Harness {
+            editor,
+            disabled: false,
+            accessibility: Some(Accessibility::new("Note").id("note")),
+            titles: AlertTitles::default(),
+            pressed: None,
+            growing: Rc::new(true.into()),
+        };
+        configure(&mut harness);
+        let harness = cx.new(|_| harness);
+        gpui_component::Root::new(harness, window, cx)
+    });
+    (window.into(), inner.expect("editor built"))
 }
 
 fn read(cx: &mut TestAppContext, markdown: &str) -> Tree {

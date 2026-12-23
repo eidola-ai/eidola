@@ -10,10 +10,7 @@
 //!    path keystrokes take in production.
 //! 3. Assert against the editor's public state with `read_with`.
 
-use gpui::{
-    AnyWindowHandle, AppContext, Bounds, Entity, EntityInputHandler, TestAppContext, WindowBounds,
-    WindowOptions, point, px, size,
-};
+use gpui::{AnyWindowHandle, AppContext, Entity, EntityInputHandler, TestAppContext, px, size};
 use gpui_component::Root;
 use gpui_markdown_editor::editor::{
     Backspace, Delete, DeleteToLineEnd, DeleteToLineStart, DeleteWordBackward, DeleteWordForward,
@@ -48,21 +45,18 @@ fn open_editor(
     cx: &mut TestAppContext,
     state: EditorState,
 ) -> (AnyWindowHandle, Entity<MarkdownEditorState>) {
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        let mut inner: Option<Entity<MarkdownEditorState>> = None;
-        let window = cx
-            .open_window(WindowOptions::default(), |window, cx| {
-                let editor = cx.new(|cx| MarkdownEditorState::with_state(state, window, cx));
-                inner = Some(editor.clone());
-                let harness = cx.new(|_| EditorHarness {
-                    state: editor.clone(),
-                });
-                cx.new(|cx| Root::new(harness, window, cx))
-            })
-            .expect("open window");
-        (window.into(), inner.expect("editor built"))
-    })
+    cx.update(gpui_component::init);
+    let mut inner: Option<Entity<MarkdownEditorState>> = None;
+    // The size a default window takes on the test display.
+    let window = cx.open_window(size(px(1536.), px(1080.)), |window, cx| {
+        let editor = cx.new(|cx| MarkdownEditorState::with_state(state, window, cx));
+        inner = Some(editor.clone());
+        let harness = cx.new(|_| EditorHarness {
+            state: editor.clone(),
+        });
+        Root::new(harness, window, cx)
+    });
+    (window.into(), inner.expect("editor built"))
 }
 
 /// Variant of [`open_editor`] that fixes the window to a narrow width
@@ -72,31 +66,17 @@ fn open_editor_narrow(
     cx: &mut TestAppContext,
     state: EditorState,
 ) -> (AnyWindowHandle, Entity<MarkdownEditorState>) {
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        let mut inner: Option<Entity<MarkdownEditorState>> = None;
-        let bounds = Bounds {
-            origin: point(px(0.), px(0.)),
-            size: size(px(160.), px(400.)),
-        };
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    let editor = cx.new(|cx| MarkdownEditorState::with_state(state, window, cx));
-                    inner = Some(editor.clone());
-                    let harness = cx.new(|_| EditorHarness {
-                        state: editor.clone(),
-                    });
-                    cx.new(|cx| Root::new(harness, window, cx))
-                },
-            )
-            .expect("open window");
-        (window.into(), inner.expect("editor built"))
-    })
+    cx.update(gpui_component::init);
+    let mut inner: Option<Entity<MarkdownEditorState>> = None;
+    let window = cx.open_window(size(px(160.), px(400.)), |window, cx| {
+        let editor = cx.new(|cx| MarkdownEditorState::with_state(state, window, cx));
+        inner = Some(editor.clone());
+        let harness = cx.new(|_| EditorHarness {
+            state: editor.clone(),
+        });
+        Root::new(harness, window, cx)
+    });
+    (window.into(), inner.expect("editor built"))
 }
 
 fn dispatch(
@@ -10426,28 +10406,25 @@ fn open_toggleable_editor(
     Entity<MarkdownEditorState>,
     Entity<ToggleableHarness>,
 ) {
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        let mut inner: Option<Entity<MarkdownEditorState>> = None;
-        let mut host: Option<Entity<ToggleableHarness>> = None;
-        let window = cx
-            .open_window(WindowOptions::default(), |window, cx| {
-                let editor = cx.new(|cx| MarkdownEditorState::with_state(state, window, cx));
-                inner = Some(editor.clone());
-                let harness = cx.new(|_| ToggleableHarness {
-                    state: editor.clone(),
-                    disabled: false,
-                });
-                host = Some(harness.clone());
-                cx.new(|cx| Root::new(harness, window, cx))
-            })
-            .expect("open window");
-        (
-            window.into(),
-            inner.expect("editor built"),
-            host.expect("harness built"),
-        )
-    })
+    cx.update(gpui_component::init);
+    let mut inner: Option<Entity<MarkdownEditorState>> = None;
+    let mut host: Option<Entity<ToggleableHarness>> = None;
+    // The size a default window takes on the test display.
+    let window = cx.open_window(size(px(1536.), px(1080.)), |window, cx| {
+        let editor = cx.new(|cx| MarkdownEditorState::with_state(state, window, cx));
+        inner = Some(editor.clone());
+        let harness = cx.new(|_| ToggleableHarness {
+            state: editor.clone(),
+            disabled: false,
+        });
+        host = Some(harness.clone());
+        Root::new(harness, window, cx)
+    });
+    (
+        window.into(),
+        inner.expect("editor built"),
+        host.expect("harness built"),
+    )
 }
 
 #[gpui::test]

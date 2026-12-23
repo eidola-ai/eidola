@@ -35,7 +35,7 @@ use eidola_gui::stores::{Stores, StoresStub};
 use eidola_gui::templates_settings::TemplatesSettingsView;
 use eidola_gui::wallet::WalletView;
 use eidola_gui::window_input::WindowInput;
-use gpui::{AnyWindowHandle, AppContext, Entity, TestAppContext, WindowOptions};
+use gpui::{AnyWindowHandle, AppContext, Entity, TestAppContext};
 use gpui_component::Root;
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -1569,16 +1569,19 @@ fn open_view<V: gpui::Render + 'static>(
         gpui_component::init(cx);
         eidola_gui::theme::install(cx);
         eidola_gui::install_host_services(cx);
-
-        let mut inner: Option<Entity<V>> = None;
-        let window = cx
-            .open_window(WindowOptions::default(), |window, cx| {
-                let view = build(window, cx);
-                inner = Some(view.clone());
-                cx.new(|cx| Root::new(view, window, cx))
-            })
-            .expect("open test window");
-        let handle: AnyWindowHandle = window.into();
+    });
+    let mut inner: Option<Entity<V>> = None;
+    // The size a default window takes on the test display.
+    let window = cx.open_window(
+        gpui::size(gpui::px(1536.), gpui::px(1080.)),
+        |window, cx| {
+            let view = build(window, cx);
+            inner = Some(view.clone());
+            Root::new(view, window, cx)
+        },
+    );
+    let handle: AnyWindowHandle = window.into();
+    {
         // The probe registry is a process-global keyed by numeric window id
         // (`probe::REGISTRY`), and fresh `TestAppContext`s recycle those ids —
         // so a *previous* probe test's window may have left entries under this
@@ -1591,8 +1594,8 @@ fn open_view<V: gpui::Render + 'static>(
         // red on Linux CI). Every test draws (directly or via `fresh_names`)
         // before reading, so this window's real probes are re-recorded after.
         probe::clear_window(handle.window_id().as_u64());
-        (handle, inner.expect("build closure produced a view"))
-    })
+    }
+    (handle, inner.expect("build closure produced a view"))
 }
 
 #[gpui::test]
@@ -3364,19 +3367,24 @@ fn chrome_menu_probes_and_toggle(cx: &mut TestAppContext) {
 
     let stores = ready_stores(cx);
     let mut inner: Option<Entity<SpaceView>> = None;
-    let window: AnyWindowHandle = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_component::init(cx);
         eidola_gui::theme::install(cx);
-        cx.open_window(WindowOptions::default(), |window, cx| {
-            let view =
-                cx.new(|cx| SpaceView::new(stores.clone(), None, WindowInput::new(cx), window, cx));
-            inner = Some(view.clone());
-            let chrome = ChromeRoot::wrap(view.into(), cx);
-            cx.new(|cx| Root::new(chrome, window, cx))
-        })
-        .expect("open test window")
-        .into()
     });
+    // The size a default window takes on the test display.
+    let window: AnyWindowHandle = cx
+        .open_window(
+            gpui::size(gpui::px(1536.), gpui::px(1080.)),
+            |window, cx| {
+                let view = cx.new(|cx| {
+                    SpaceView::new(stores.clone(), None, WindowInput::new(cx), window, cx)
+                });
+                inner = Some(view.clone());
+                let chrome = ChromeRoot::wrap(view.into(), cx);
+                Root::new(chrome, window, cx)
+            },
+        )
+        .into();
     let view = inner.expect("built view");
 
     // At rest: the wordmark affordance probes; the panel does not.
@@ -3446,19 +3454,24 @@ fn chrome_menu_opens_on_f10_keystroke(cx: &mut TestAppContext) {
     let _guard = probes_on();
 
     let stores = ready_stores(cx);
-    let window: AnyWindowHandle = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_component::init(cx);
         eidola_gui::theme::install(cx);
         eidola_gui::install_keybindings(cx);
-        cx.open_window(WindowOptions::default(), |window, cx| {
-            let view =
-                cx.new(|cx| SpaceView::new(stores.clone(), None, WindowInput::new(cx), window, cx));
-            let chrome = ChromeRoot::wrap(view.into(), cx);
-            cx.new(|cx| Root::new(chrome, window, cx))
-        })
-        .expect("open test window")
-        .into()
     });
+    // The size a default window takes on the test display.
+    let window: AnyWindowHandle = cx
+        .open_window(
+            gpui::size(gpui::px(1536.), gpui::px(1080.)),
+            |window, cx| {
+                let view = cx.new(|cx| {
+                    SpaceView::new(stores.clone(), None, WindowInput::new(cx), window, cx)
+                });
+                let chrome = ChromeRoot::wrap(view.into(), cx);
+                Root::new(chrome, window, cx)
+            },
+        )
+        .into();
     draw(cx, window);
 
     cx.simulate_keystrokes(window, "f10");
@@ -3488,7 +3501,7 @@ fn zoom_keystrokes_resolve_to_actions(cx: &mut TestAppContext) {
 
     let fired: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
     let stores = ready_stores(cx);
-    let window: AnyWindowHandle = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_component::init(cx);
         eidola_gui::theme::install(cx);
         eidola_gui::install_keybindings(cx);
@@ -3506,14 +3519,19 @@ fn zoom_keystrokes_resolve_to_actions(cx: &mut TestAppContext) {
             let f = fired.clone();
             cx.on_action(move |_: &ZoomOut, _| f.borrow_mut().push("out"));
         }
-        cx.open_window(WindowOptions::default(), |window, cx| {
-            let view =
-                cx.new(|cx| SpaceView::new(stores.clone(), None, WindowInput::new(cx), window, cx));
-            cx.new(|cx| Root::new(view, window, cx))
-        })
-        .expect("open test window")
-        .into()
     });
+    // The size a default window takes on the test display.
+    let window: AnyWindowHandle = cx
+        .open_window(
+            gpui::size(gpui::px(1536.), gpui::px(1080.)),
+            |window, cx| {
+                let view = cx.new(|cx| {
+                    SpaceView::new(stores.clone(), None, WindowInput::new(cx), window, cx)
+                });
+                Root::new(view, window, cx)
+            },
+        )
+        .into();
     draw(cx, window);
 
     cx.simulate_keystrokes(window, "cmd-0");
@@ -3541,18 +3559,23 @@ fn chrome_menu_opens_on_wordmark_click(cx: &mut TestAppContext) {
     let _guard = probes_on();
 
     let stores = ready_stores(cx);
-    let window: AnyWindowHandle = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_component::init(cx);
         eidola_gui::theme::install(cx);
-        cx.open_window(WindowOptions::default(), |window, cx| {
-            let view =
-                cx.new(|cx| SpaceView::new(stores.clone(), None, WindowInput::new(cx), window, cx));
-            let chrome = ChromeRoot::wrap(view.into(), cx);
-            cx.new(|cx| Root::new(chrome, window, cx))
-        })
-        .expect("open test window")
-        .into()
     });
+    // The size a default window takes on the test display.
+    let window: AnyWindowHandle = cx
+        .open_window(
+            gpui::size(gpui::px(1536.), gpui::px(1080.)),
+            |window, cx| {
+                let view = cx.new(|cx| {
+                    SpaceView::new(stores.clone(), None, WindowInput::new(cx), window, cx)
+                });
+                let chrome = ChromeRoot::wrap(view.into(), cx);
+                Root::new(chrome, window, cx)
+            },
+        )
+        .into();
 
     let mut vcx = VisualTestContext::from_window(window, cx);
     vcx.simulate_resize(gpui::size(px(800.), px(600.)));

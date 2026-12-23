@@ -43,7 +43,7 @@ use eidola_gui::wallet::WalletView;
 use eidola_gui::window_input::WindowInput;
 use gpui::{
     AnyWindowHandle, AppContext, Entity, Focusable, Modifiers, Point, TestAppContext,
-    VisualTestContext, WindowOptions, px,
+    VisualTestContext, px,
 };
 use gpui_component::{Root, Theme};
 
@@ -3167,17 +3167,18 @@ fn open_view<V: gpui::Render + 'static>(
         gpui_component::init(cx);
         eidola_gui::theme::install(cx);
         eidola_gui::install_host_services(cx);
-
-        let mut inner: Option<Entity<V>> = None;
-        let window = cx
-            .open_window(WindowOptions::default(), |window, cx| {
-                let view = build(window, cx);
-                inner = Some(view.clone());
-                cx.new(|cx| Root::new(view, window, cx))
-            })
-            .expect("open test window");
-        (window.into(), inner.expect("build closure produced a view"))
-    })
+    });
+    let mut inner: Option<Entity<V>> = None;
+    // The size a default window takes on the test display.
+    let window = cx.open_window(
+        gpui::size(gpui::px(1536.), gpui::px(1080.)),
+        |window, cx| {
+            let view = build(window, cx);
+            inner = Some(view.clone());
+            Root::new(view, window, cx)
+        },
+    );
+    (window.into(), inner.expect("build closure produced a view"))
 }
 
 /// Force a paint so element bounds (child scroll bounds, probe rects) populate.
@@ -8199,29 +8200,17 @@ fn onboarding_slides_size_to_content_and_grow_on_small_windows(cx: &mut TestAppC
     // A deliberately small window so the long narrative slides overflow it (the
     // default test window is far taller than any slide's content).
     let stores2 = stores.clone();
-    let (window, view) = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_component::init(cx);
         eidola_gui::theme::install(cx);
-        let mut inner: Option<Entity<OnboardingView>> = None;
-        let bounds = gpui::Bounds {
-            origin: gpui::point(px(0.), px(0.)),
-            size: gpui::size(px(680.), px(440.)),
-        };
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    let view = cx.new(|cx| OnboardingView::new(stores2.clone(), window, cx));
-                    inner = Some(view.clone());
-                    cx.new(|cx| Root::new(view, window, cx))
-                },
-            )
-            .expect("open small onboarding window");
-        (window.into(), inner.expect("view"))
     });
+    let mut inner: Option<Entity<OnboardingView>> = None;
+    let window = cx.open_window(gpui::size(px(680.), px(440.)), |window, cx| {
+        let view = cx.new(|cx| OnboardingView::new(stores2.clone(), window, cx));
+        inner = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let (window, view): (AnyWindowHandle, _) = (window.into(), inner.expect("view"));
     reveal(&view, cx, Slide::Pause, Slide::Tool);
     reveal(&view, cx, Slide::Tool, Slide::Control);
     reveal(&view, cx, Slide::Control, Slide::Responsibility);
