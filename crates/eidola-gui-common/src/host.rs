@@ -21,8 +21,8 @@ impl gpui::Global for RetireGeneration {}
 ///
 /// **`cx.defer`d opens need no ticket.** gpui flushes effects FIFO within one
 /// cycle and the retire's own sweep is deferred too, so a defer queued before
-/// it runs before it and its window is swept; a defer queued after it belongs
-/// to a later instruction. Only work that crosses an `await` can land after
+/// it runs before it and the sweep drops the open it set going; a defer queued
+/// after it belongs to a later instruction. Only work that crosses an `await` can land after
 /// the sweep has finished.
 ///
 /// **A missed site degrades to the old behaviour, never to a broken one.**

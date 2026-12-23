@@ -225,6 +225,24 @@ pub fn abandon_window_opens(cx: &mut App) {
     drop((others, singletons));
 }
 
+/// ⌘Q's retire to the background: every window open on its way is dropped,
+/// and once the update it came in has unwound, the windows are set aside and
+/// closed, then `then` runs.
+///
+/// The opens are dropped twice. At once, so nothing on its way can still be
+/// built or ticketed as wanted; and again in the sweep, for an open that a
+/// `cx.defer` queued earlier in this same update set going on its way after
+/// the first drop.
+pub fn retire_windows(cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
+    abandon_window_opens(cx);
+    cx.defer(|cx| {
+        abandon_window_opens(cx);
+        open_windows::set_aside(cx);
+        lifecycle::close_all_windows(cx);
+        then(cx);
+    });
+}
+
 /// Whether a window open is on its way.
 fn windows_opening(cx: &App) -> bool {
     cx.try_global::<Openings>()
