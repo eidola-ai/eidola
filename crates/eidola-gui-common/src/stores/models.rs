@@ -12,7 +12,10 @@
 //! one backend answered at every backend would line them up in time. A key
 //! replaced from this app is the one change no snapshot shows, so
 //! `BackendsStore` says so ([`super::backends::RowWritten`]) and that row
-//! alone is fetched again.
+//! alone is fetched again. So is a gateway whose listing refused new work
+//! for a model with nothing serving it (`Change::Catalog`,
+//! [`ModelsStore::on_catalog_refused`]): the catalog shown may still offer
+//! that model as served.
 //!
 //! One [`BackendCatalog`] per enabled *fetch-based* backend (kinds `eidola`
 //! and `openai` — the ones whose model lists come over HTTP). The `local`
@@ -289,6 +292,18 @@ impl ModelsStore {
         cat.models = std::mem::take(&mut cat.models).to_loading();
         self.spawn_fetch(backend_id, cx);
         cx.notify();
+    }
+
+    /// **Work at `backend_id` was refused for a model its listing says
+    /// nothing serves** (`Change::Catalog`): this catalog may offer the model
+    /// as served, so it is read again, through the same fetch as every other.
+    /// A fetch for it already on its way answers for this one too, so a burst
+    /// of refusals asks once. A direct engine is never asked from here.
+    pub fn on_catalog_refused(&mut self, backend_id: String, cx: &mut Context<Self>) {
+        if self.fetch_tasks.contains_key(&backend_id) {
+            return;
+        }
+        self.refresh_backend(backend_id, cx);
     }
 
     /// Rebuild the catalog list from a fresh registry read. A surviving

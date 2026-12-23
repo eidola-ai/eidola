@@ -1,6 +1,7 @@
 mod account_service;
 pub mod accounts;
 pub mod backends;
+mod catalog_notice;
 pub mod changes;
 mod client_pool;
 pub mod config;
@@ -2846,6 +2847,9 @@ struct Inner {
     /// every backend write ([`Inner::announce_backend_write`]). What
     /// [`AppCore::model_pins`] offers for an engine, which serves one model.
     engine_served: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// When each backend's catalog was last announced stale by a refusal
+    /// ([`catalog_notice`]).
+    catalog_notices: catalog_notice::Notices,
     /// The liveness bounds this core holds direct engines to
     /// ([`direct_engine::EngineLiveness`]): the defaults, shortened only by a
     /// test (`test_set_engine_liveness`).
@@ -9900,7 +9904,12 @@ impl Inner {
                 // the only thing worse than this failure is quietly answering
                 // with a different model. See [`AppError::ModelUnavailable`]
                 // and [`AppError::ModelNotServing`].
-                let model_entry = catalog_entry_for_new_work(&models.data, &wire_model, model)?;
+                let model_entry = self.catalog_entry_for_new_work(
+                    &eidola.backend_id,
+                    &models.data,
+                    &wire_model,
+                    model,
+                )?;
                 route_architecture = model_entry.architecture();
                 // **Every request of the turn names the weights the turn
                 // resolved to.** A followed tag is pinned here to the hash the
@@ -14034,6 +14043,14 @@ impl AppCore {
             .store(trusted, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// **Test-only seam:** the least time between two [`Change::Catalog`]
+    /// announcements about one backend ([`catalog_notice::NOTICE_INTERVAL`]).
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn set_catalog_notice_interval_for_test(&self, interval: std::time::Duration) {
+        self.inner.catalog_notices.set_interval(interval);
+    }
+
     /// **Test-only seam:** shorten the deadline on this core's settlement
     /// recoveries ([`SPEND_RECOVERY_REQUEST_TIMEOUT`]). Per core, so it
     /// reaches no other test's.
@@ -14395,6 +14412,7 @@ impl AppCore {
                     model_catalog: std::sync::RwLock::new(model_catalog::CATALOG),
                     engine_catalog: std::sync::RwLock::new(direct_engine::EngineCatalog::compiled()),
                     engine_served: std::sync::Mutex::default(),
+                    catalog_notices: catalog_notice::Notices::default(),
                     engine_liveness: std::sync::Mutex::default(),
                     subspace_driver_started: std::sync::atomic::AtomicBool::new(false),
                     subspace_drivers: Mutex::new(std::collections::HashMap::new()),
@@ -18654,33 +18672,6 @@ impl ModelListEntry {
             Some("unavailable") => ModelAvailability::Unavailable,
             _ => ModelAvailability::Available,
         }
-    }
-}
-
-/// The catalog row `reference` names, for **new work**: a turn, a chore or a
-/// proxied completion about to acquire a spend. A row the catalog no longer
-/// lists is [`AppError::ModelUnavailable`]; a row it lists as unavailable
-/// now is [`AppError::ModelNotServing`]. Both are refused here, before any
-/// credential, and neither is ever answered by another model. `model` is
-/// the selection as the caller names it in the error.
-///
-/// The listing's availability is advisory: a model listed available can
-/// still be refused by the gateway when the request arrives, which is
-/// settled as any refusal is.
-pub(crate) fn catalog_entry_for_new_work<'a>(
-    models: &'a [ModelListEntry],
-    reference: &str,
-    model: &str,
-) -> Result<&'a ModelListEntry, AppError> {
-    let entry =
-        find_catalog_entry(models, reference).ok_or_else(|| AppError::ModelUnavailable {
-            model: model.to_string(),
-        })?;
-    match entry.availability() {
-        ModelAvailability::Available => Ok(entry),
-        ModelAvailability::Unavailable => Err(AppError::ModelNotServing {
-            model: model.to_string(),
-        }),
     }
 }
 

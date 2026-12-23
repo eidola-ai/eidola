@@ -738,6 +738,13 @@ fn dispatch_change(stores: &Stores, change: Change, origin: ChangeOrigin, seq: u
         Change::Tor => {
             stores.network.update(cx, |s, cx| s.refresh_tor(cx));
         }
+        // Work at this backend was refused for a model its listing says
+        // nothing serves: its catalog, and no other, is read again.
+        Change::Catalog(backend) => {
+            stores
+                .models
+                .update(cx, |s, cx| s.on_catalog_refused(backend, cx));
+        }
     }
 }
 

@@ -286,7 +286,8 @@ impl Inner {
                 // some other model.
                 // Matched as the gateway resolves the reference: a digest
                 // by hash, a tag by the row it names.
-                let entry = crate::catalog_entry_for_new_work(
+                let entry = self.catalog_entry_for_new_work(
+                    &backend.id,
                     &models.data,
                     &target.model,
                     &target.canonical,
