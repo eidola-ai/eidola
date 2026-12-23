@@ -18646,6 +18646,175 @@ async fn a_model_with_nothing_serving_it_is_marked_and_its_refusal_says_so(
     cx.update(|cx| eidola_gui::i18n::apply("en", cx));
 }
 
+/// A gateway over plain HTTP that lists one model, `m`, served or not as the
+/// test says, and counts the listings it gives. Anything else it is asked
+/// is refused.
+struct ListingGateway {
+    base_url: String,
+    serving: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    listings: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ListingGateway {
+    fn start() -> Self {
+        use std::io::{Read, Write};
+        use std::sync::atomic::Ordering;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let serving = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let listings = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (is_serving, counted) = (serving.clone(), listings.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    match stream.read(&mut byte) {
+                        Ok(1) => head.push(byte[0]),
+                        _ => break,
+                    }
+                }
+                let head = String::from_utf8_lossy(&head);
+                let (status, body) = if head.starts_with("GET /v1/models ") {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    let availability = if is_serving.load(Ordering::SeqCst) {
+                        "available"
+                    } else {
+                        "unavailable"
+                    };
+                    let price = serde_json::json!({ "value": 1u64, "scale_factor": 1u64 });
+                    let listing = serde_json::json!({ "data": [{
+                        "id": "m",
+                        "context_length": 8192u64,
+                        "pricing": { "per_prompt_token": price, "per_completion_token": price },
+                        "availability": availability,
+                    }]});
+                    ("200 OK", listing.to_string())
+                } else {
+                    ("404 Not Found", String::from("{}"))
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Self {
+            base_url: format!("http://127.0.0.1:{port}"),
+            serving,
+            listings,
+        }
+    }
+
+    fn set_serving(&self, serving: bool) {
+        self.serving
+            .store(serving, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn listings(&self) -> usize {
+        self.listings.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// **A turn refused for a model with nothing serving it corrects the pickers
+/// at once.** The pickers read the gateway's catalog at launch, when `m` was
+/// served; its engines then go, and nothing would read the catalog again
+/// until its route moved. A burst of turns for `m` is refused before any
+/// spend (`AppError::ModelNotServing`), and the refusal itself has the
+/// catalog read again, once, so the pickers mark `m` unavailable without
+/// waiting. Nothing is retried. Announcements that arrive while a read is
+/// already on its way ask nothing more.
+#[gpui::test]
+fn a_refusal_for_a_model_with_nothing_serving_it_corrects_the_pickers(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
+    let gateway = ListingGateway::start();
+    let dir = tempfile::tempdir().unwrap();
+    let core = std::sync::Arc::new(
+        AppCore::with_test_http_client(
+            dir.path().to_path_buf(),
+            dir.path().join("data"),
+            eidola_app_core::transport::Client::test_plain_over(std::sync::Arc::new(
+                eidola_app_core::transport::TcpDialer,
+            )),
+        )
+        .expect("open core"),
+    );
+    core.runtime()
+        .block_on(core.set_base_url("eidola", gateway.base_url.clone()))
+        .expect("point the gateway at the listing");
+    core.runtime()
+        .block_on(core.set_account_credentials("eidola", "acct".into(), "secret".into()))
+        .expect("link an account");
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let mut backing = Backing::with_app(core.clone(), dir, cx);
+    let _bridge = cx.update(|cx| stores::install_bus_bridge(&stores, cx));
+    // The bridge's tokio half holds no `Arc<AppCore>` and ends only with
+    // its gpui counterpart, at `cx` teardown.
+    backing.excuse_ownerless_tasks(1);
+    let labels = |cx: &mut TestAppContext| -> Vec<String> {
+        cx.update(|cx| {
+            eidola_gui::participants::model_groups(&stores, cx)
+                .into_iter()
+                .flat_map(|(_, options)| options)
+                .filter(|(id, _)| id == "m")
+                .map(|(_, label)| label)
+                .collect()
+        })
+    };
+    let fetches = |cx: &mut TestAppContext| {
+        stores
+            .models
+            .read_with(cx, |m, _| m.fetches_issued_for_test("eidola"))
+    };
+
+    stores.models.update(cx, |s, cx| s.refresh(cx));
+    wait_until(cx, "the launch read lists m", |cx| {
+        stores.models.read_with(cx, |m, _| m.list().len() == 1)
+    });
+    assert_eq!(labels(cx), ["m"], "served at launch");
+    let (fetched, listed) = (fetches(cx), gateway.listings());
+
+    gateway.set_serving(false);
+    for ask in ["one", "two", "three"] {
+        let refused = core
+            .runtime()
+            .block_on(core.chat(ask.into(), "m".into(), None));
+        assert!(
+            matches!(&refused, Err(AppError::ModelNotServing { model }) if model == "m"),
+            "{refused:?}"
+        );
+    }
+    wait_until(cx, "the pickers mark m unavailable", |cx| {
+        labels(cx) == ["m (unavailable at last check)"]
+    });
+    backing.settle();
+    assert_eq!(fetches(cx), fetched + 1, "three refusals, one catalog read");
+    assert_eq!(
+        gateway.listings(),
+        listed + 3 + 1,
+        "each turn read the listing once, and the pickers once more"
+    );
+
+    // A read on its way answers for every announcement that arrives
+    // meanwhile.
+    cx.update(|cx| {
+        for _ in 0..3 {
+            stores::dispatch_change_for_test(&stores, Some(Change::Catalog("eidola".into())), cx);
+        }
+    });
+    backing.settle();
+    assert_eq!(
+        fetches(cx),
+        fetched + 2,
+        "three announcements, one more read"
+    );
+}
+
 /// **A hold past one denomination is the request's problem, and the notice
 /// says so in the reader's language.**
 ///

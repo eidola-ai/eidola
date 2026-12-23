@@ -6730,6 +6730,84 @@ fn a_turn_whose_model_has_nothing_serving_it_is_refused_before_any_spend() {
     });
 }
 
+/// **A refusal for a model with nothing serving it announces its backend's
+/// catalog** (`Change::Catalog`), so a picker still offering the model as
+/// served reads that catalog again. A burst of refusals, through both doors,
+/// is announced once; the announcement sends nothing itself and the refused
+/// turns are not retried; a later refusal, past the interval, is announced
+/// again; and a turn that is answered announces nothing.
+#[test]
+fn a_refusal_for_a_model_with_nothing_serving_it_announces_its_catalog_once() {
+    run(|| {
+        let unavailable = chat_harness::catalog_omissions();
+        unavailable.lock().expect("unavailable").push(MODEL.into());
+        let (mock, core, _dir) = setup(MockConfig {
+            catalog_unavailable: unavailable.clone(),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let mut rx = core.subscribe_changes();
+        let listings_before = mock.models_hits();
+        let catalog_changes = |changes: Vec<Change>| -> Vec<Change> {
+            changes
+                .into_iter()
+                .filter(|c| matches!(c, Change::Catalog(_)))
+                .collect()
+        };
+
+        for ask in ["one", "two"] {
+            let res = core
+                .runtime()
+                .block_on(core.chat(ask.into(), MODEL.into(), None));
+            assert!(
+                matches!(&res, Err(AppError::ModelNotServing { model }) if model == MODEL),
+                "{res:?}"
+            );
+        }
+        let (tx, events_rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+        let (res, _) = core.runtime().block_on(async {
+            let run = core.chat_stream("three".into(), MODEL.into(), None, tx);
+            tokio::join!(run, collect_deltas(events_rx))
+        });
+        assert!(
+            matches!(&res, Err(AppError::ModelNotServing { .. })),
+            "{res:?}"
+        );
+        assert_eq!(
+            catalog_changes(drain(&mut rx)),
+            [Change::Catalog("eidola".into())],
+            "three refusals at one gateway, one announcement naming it"
+        );
+        assert_eq!(mock.chat_hits(), 0, "no refused turn was retried");
+        assert_eq!(
+            mock.models_hits() - listings_before,
+            3,
+            "each turn read the listing once; the announcement sent nothing"
+        );
+
+        // Past the interval, a refusal is news again.
+        core.set_catalog_notice_interval_for_test(std::time::Duration::ZERO);
+        let res = core
+            .runtime()
+            .block_on(core.chat("four".into(), MODEL.into(), None));
+        assert!(
+            matches!(&res, Err(AppError::ModelNotServing { .. })),
+            "{res:?}"
+        );
+        assert_eq!(
+            catalog_changes(drain(&mut rx)),
+            [Change::Catalog("eidola".into())]
+        );
+
+        // Served again: an answered turn says nothing about the catalog.
+        unavailable.lock().expect("unavailable").clear();
+        core.runtime()
+            .block_on(core.chat("five".into(), MODEL.into(), None))
+            .expect("served again");
+        assert_eq!(catalog_changes(drain(&mut rx)), []);
+    });
+}
+
 /// A model read as available whose engines are gone by the time the request
 /// arrives is the gateway's to refuse: the turn is sent and settles from the
 /// refund the refusal carries, exactly as any pre-stream refusal does.

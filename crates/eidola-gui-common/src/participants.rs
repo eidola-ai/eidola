@@ -512,10 +512,11 @@ pub fn model_groups(stores: &Stores, cx: &gpui::App) -> Vec<(String, Vec<(String
             let mut options = Vec::new();
             for m in models {
                 // A model its backend listed with nothing serving it says so.
-                // It stays choosable: this list is read at launch and when
-                // the backend's route moves, so the model may be served again
-                // by now, and a turn reads the backend's list again before it
-                // spends and refuses it there if it is still not.
+                // It stays choosable: this list is read at launch, when the
+                // backend's route moves and when work there is refused for
+                // such a model, so the model may be served again by now, and
+                // a turn reads the backend's list again before it spends and
+                // refuses it there if it is still not.
                 let label = |text: String| {
                     if m.listed_available() {
                         text
