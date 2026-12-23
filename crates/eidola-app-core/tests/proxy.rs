@@ -5120,6 +5120,104 @@ async fn retire_and_re_enable_local(core: &AppCore) {
         .expect("enable");
 }
 
+/// **A proxied completion whose engine does not come up is told only that**:
+/// one that exits as it loads, and one unloaded after it is ready and before
+/// the request has it. Each is the Record's one refusal row and nothing at the
+/// semantic layer, and what the engine said stays on this machine.
+#[test]
+fn a_proxied_completion_whose_engine_does_not_come_up_is_refused_before_sending() {
+    use eidola_app_core::changes::Change;
+    for unloaded in [false, true] {
+        run(move || {
+            let (mock, core, dir) = core_for(MockConfig::default());
+            exiting_local_engine(&core, dir.path());
+            let key = core.runtime().block_on(async {
+                core.update_proxy_settings(ProxySettingsUpdate {
+                    local_exposure: Some(LocalExposure::Downloaded),
+                    ..Default::default()
+                })
+                .await
+                .expect("open the permission");
+                core.set_proxy_backend_exposed("local".to_string(), true)
+                    .await
+                    .expect("expose");
+                core.create_proxy_key("a tool".to_string())
+                    .await
+                    .expect("mint")
+                    .key
+            });
+            let core = Arc::new(core);
+            let port = mock.port();
+            for (nth, stream) in [(1, false), (2, true)] {
+                if unloaded {
+                    core.test_register_warming_local_model("local", "m", port);
+                }
+                let mut window = unloaded.then(|| core.test_open_engine_join_window());
+                let mut changes = core.subscribe_changes();
+                let body = format!(
+                    r#"{{"model":"m@local","messages":[{{"role":"user","content":"hi"}}],"stream":{stream}}}"#
+                );
+                let request = post("/v1/chat/completions", &key, &body);
+                let ((status, answer), ()) = core.runtime().block_on(async {
+                    tokio::join!(exchange(&core, &request), async {
+                        let Some(window) = &mut window else { return };
+                        let resume = window.recv().await.expect("the request joins the load");
+                        core.test_register_loaded_local_model(
+                            "local",
+                            "m",
+                            port,
+                            chat_harness::ANY_WEIGHTS,
+                        );
+                        resume.send(()).expect("the request waits");
+                        let resume = window.recv().await.expect("the request sees it ready");
+                        core.unload_local_model("m@local".into())
+                            .await
+                            .expect("unload");
+                        resume.send(()).expect("the request waits");
+                    })
+                });
+                assert_eq!(status, 503, "{answer}");
+                let error: serde_json::Value = serde_json::from_str(&answer).expect("json");
+                assert_eq!(
+                    error["error"]["message"], "This proxy could not start the model.",
+                    "nothing of the engine is disclosed: {answer}"
+                );
+                assert_refused_before_sending(&core, nth, "m@local");
+                let said = if unloaded {
+                    "was unloaded while starting"
+                } else {
+                    "local model error"
+                };
+                assert!(
+                    completion_rows(&core).iter().all(|r| r
+                        .error
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains(said)),
+                    "the reader's own Record says why"
+                );
+                let mut seen = Vec::new();
+                while let Ok(event) = changes.try_recv() {
+                    seen.push(event.change);
+                }
+                assert_eq!(
+                    seen.iter().filter(|c| **c == Change::Record).count(),
+                    1,
+                    "{seen:?}"
+                );
+                assert!(
+                    seen.iter()
+                        .all(|c| matches!(c, Change::Record | Change::LocalModels | Change::Proxy)),
+                    "the key's use, the row and the engine; no conversation, no spend: {seen:?}"
+                );
+            }
+            assert_eq!(mock.chat_hits(), 0, "nothing was sent");
+            assert_eq!(core.proxy_work().running(), 0, "and the slot came back");
+            assert!(core.running_engines().is_empty());
+        });
+    }
+}
+
 /// REGRESSION: **the proxy reads an event's data as one value, so a payload
 /// split across `data:` fields is still rewritten — and its refund still
 /// settles.**
