@@ -601,6 +601,38 @@ fn a_blank_name_is_refused_on_its_field(cx: &mut TestAppContext) {
     probe::set_probes_enabled(false);
 }
 
+/// The inspector says so too, for a participant's own name; one overridden to
+/// empty in this space is not a mistake to report.
+#[gpui::test]
+fn the_inspector_refuses_a_blank_name_only_on_the_participant_itself(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    const REFUSED: &str = "space/inspector/participants/editor/name/refused";
+    let (window, view) = open_inspector(cx, "es");
+    let save_blank = |cx: &mut TestAppContext, id: &str| {
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.inspector_toggle_participant(id, window, cx);
+                let name = v.inspector_editing_label_state().expect("open");
+                name.update(cx, |s, cx| s.set_value("", window, cx));
+                v.inspector_save_participant_edit(window, cx);
+            })
+        })
+        .unwrap();
+    };
+    save_blank(cx, "p-ada");
+    assert_entry(
+        &entries(cx, window),
+        REFUSED,
+        Role::Alert,
+        "Escribe un nombre.",
+        None,
+    );
+    save_blank(cx, "p-sofia");
+    assert!(!entries(cx, window).iter().any(|(n, _)| n == REFUSED));
+    assert!(view.read_with(cx, |v, _| v.inspector_editing_participant().is_none()));
+    probe::set_probes_enabled(false);
+}
+
 /// The controls of a template's members say whose they are.
 #[gpui::test]
 fn a_templates_members_are_named_in_their_controls(cx: &mut TestAppContext) {

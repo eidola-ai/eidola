@@ -9602,6 +9602,124 @@ fn inspector_participants_override_vs_edit_everywhere(cx: &mut TestAppContext) {
     });
 }
 
+/// A blank name in "This space only" is a value: the membership overrides the
+/// name to empty, and its other settings can be changed around it. The
+/// participant's own name is required, whichever way it is edited.
+#[gpui::test]
+fn an_empty_name_override_saves_and_a_blank_own_name_is_refused(cx: &mut TestAppContext) {
+    let (stores, core, _backing, space) = participants_scene(cx);
+    let roster = |space: &str| {
+        core.runtime()
+            .block_on(core.list_space_participants(space.to_string()))
+            .unwrap()
+    };
+    let agent = roster(&space)
+        .into_iter()
+        .find(|p| p.kind == "agent")
+        .expect("the default template seeds one agent");
+    assert_eq!(agent.source, "owned");
+    let id = agent.id.clone();
+    let (window, view) = open_participants_inspector(cx, &stores, &space);
+    wait_until(cx, "participants load", |cx| {
+        participant_labels(&stores, &space, cx).len() == 2
+    });
+    // Blank the open editor's name and press Save.
+    let save_blank = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            let name = view.read(cx).inspector_editing_label_state().unwrap();
+            name.update(cx, |s, cx| s.set_value(" ", window, cx));
+            view.update(cx, |v, cx| v.inspector_save_participant_edit(window, cx));
+        })
+        .unwrap();
+    };
+    let refused = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            v.inspector_editing_participant().is_some() && v.inspector_editing_name_refused()
+        })
+    };
+
+    // This space's own agent.
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.inspector_toggle_participant(&id, window, cx))
+    })
+    .unwrap();
+    save_blank(cx);
+    assert!(refused(cx), "an owned participant needs a name");
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.inspector_toggle_participant(&id, window, cx))
+    })
+    .unwrap();
+
+    // Shared, and named "" in this space.
+    core.runtime()
+        .block_on(core.promote_participant(id.clone(), None, None))
+        .unwrap();
+    core.runtime()
+        .block_on(core.set_space_participant_override(
+            space.clone(),
+            id.clone(),
+            eidola_app_core::ParticipantOverride {
+                label: Some(Some(String::new())),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    cx.update(|cx| {
+        stores::dispatch_change_for_test(&stores, Some(Change::Participants), cx);
+    });
+    wait_until(cx, "the empty override loads", |cx| {
+        stores.participants.read_with(cx, |s, _| {
+            s.list(&space)
+                .iter()
+                .any(|p| p.id == id && p.source == "referenced" && p.label.is_empty())
+        })
+    });
+
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.inspector_toggle_participant(&id, window, cx);
+            v.inspector_set_edit_mode(EditMode::Everywhere, window, cx);
+        })
+    })
+    .unwrap();
+    save_blank(cx);
+    assert!(refused(cx), "a shared participant needs a name of its own");
+
+    // The refusal belongs to that edit, not to the one for this space.
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.inspector_set_edit_mode(EditMode::OverrideHere, window, cx)
+        });
+        assert!(!view.read(cx).inspector_editing_name_refused());
+        let prompt = view.read(cx).inspector_editing_prompt_state().unwrap();
+        prompt.update(cx, |s, cx| s.set_value("Ask first.", window, cx));
+        view.update(cx, |v, cx| {
+            v.inspector_set_edit_notify("explicit", cx);
+            v.inspector_save_participant_edit(window, cx);
+        });
+    })
+    .unwrap();
+    assert_eq!(
+        view.read_with(cx, |v, _| v
+            .inspector_editing_participant()
+            .map(str::to_string)),
+        None,
+        "the override saves without a name"
+    );
+    wait_until(cx, "the override's prompt lands", |cx| {
+        stores.participants.read_with(cx, |s, _| {
+            s.list(&space)
+                .iter()
+                .any(|p| p.id == id && p.system_prompt.as_deref() == Some("Ask first."))
+        })
+    });
+    let stored = roster(&space).into_iter().find(|p| p.id == id).unwrap();
+    assert_eq!(stored.notify_policy, "explicit");
+    let reference = stored.reference.expect("still shared");
+    assert_eq!(reference.override_label.as_deref(), Some(""));
+    assert_eq!(reference.base_label, agent.label);
+}
+
 /// The **promote affordance** (task 36): "Share this agent…" on a space-owned
 /// agent's disclosure turns it into a shared identity *in place*.
 ///
