@@ -98,16 +98,22 @@ fn open(
     cx: &mut TestAppContext,
     posts: Vec<PostNode>,
 ) -> (AnyWindowHandle, Entity<SpaceView>, Stores) {
+    let roster = vec![human(), agent("gemma", "Gemma"), agent("kimi", "Kimi")];
+    open_among(cx, roster, posts)
+}
+
+fn open_among(
+    cx: &mut TestAppContext,
+    roster: Vec<ParticipantInfo>,
+    posts: Vec<PostNode>,
+) -> (AnyWindowHandle, Entity<SpaceView>, Stores) {
     let (window, view, stores) = cx.update(|cx| {
         gpui_component::init(cx);
         eidola_gui::theme::install(cx);
         eidola_gui::install_host_services(cx);
         let stores = Stores::stub_with(
             StoresStub {
-                participants: Some((
-                    "s".to_string(),
-                    vec![human(), agent("gemma", "Gemma"), agent("kimi", "Kimi")],
-                )),
+                participants: Some(("s".to_string(), roster)),
                 ..Default::default()
             },
             cx,
@@ -1834,4 +1840,122 @@ fn thinking_without_a_finished_line_is_not_an_empty_stop(cx: &mut TestAppContext
     for node in tree.root.walk() {
         assert_ne!(node.value.as_deref(), Some(""), "{node:?}");
     }
+}
+
+/// A name overridden to empty in this space leaves an agent with the name its
+/// posts already carry, wherever the space says who it is.
+#[gpui::test]
+fn an_agent_without_a_name_here_is_named_the_same_everywhere(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let mut unnamed = agent("sofia", "");
+    unnamed.scope = "global".into();
+    unnamed.source = "referenced".into();
+    let mut reader = human();
+    reader.label = String::new();
+    let mut question = post("a1", None, None, "a kestrel?");
+    question.participant.label = String::new();
+    let (window, view, _) = open_among(
+        cx,
+        vec![reader, unnamed],
+        vec![question, post("a2", Some("a1"), Some(""), "a kestrel.")],
+    );
+    let space = view.read_with(cx, |v, _| v.space().clone());
+    let said = |cx: &mut TestAppContext, probe: &str| {
+        let tree = a11y::tree(cx, window);
+        for node in tree.root.walk() {
+            let must_name = [Role::Button, Role::Article, Role::ListItem, Role::Group]
+                .into_iter()
+                .any(|role| node.is(role));
+            let label = node.label.as_deref().unwrap_or_default().trim();
+            assert!(!must_name || !label.is_empty(), "{node:?} has no name");
+        }
+        tree.probed(probe).label.clone().unwrap_or_default()
+    };
+
+    for (locale, posts, ask, resume, responding, remove) in [
+        (
+            "en",
+            ["You · 9:05 PM", "Eidola · 9:05 PM"],
+            "Ask Eidola to respond here",
+            "Ask Eidola to continue",
+            "Eidola, responding",
+            "Remove Eidola",
+        ),
+        (
+            "es",
+            ["Tú · 21:05", "Eidola · 21:05"],
+            "Pedir a Eidola que responda aquí",
+            "Pedir a Eidola que continúe",
+            "Eidola, respondiendo",
+            "Quitar Eidola",
+        ),
+    ] {
+        speak(cx, locale);
+        assert_eq!(said(cx, "space/post/0"), posts[0]);
+        assert_eq!(said(cx, "space/post/1"), posts[1]);
+
+        cx.update(|cx| view.update(cx, |v, cx| v.set_band_menu_for_test(Some("a1"), cx)));
+        assert_eq!(said(cx, "space/band/menu/ask/0"), ask);
+        cx.update(|cx| view.update(cx, |v, cx| v.set_band_menu_for_test(None, cx)));
+
+        cx.update(|cx| {
+            space.update(cx, |s, cx| {
+                s.emit_cascade_paused_for_test(4, 4, "a2".into(), cx)
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(said(cx, "space/cascade/ask/0"), resume);
+
+        let seq = cx.update(|cx| {
+            space.update(cx, |s, cx| {
+                s.push_streaming_turn_for_test(
+                    Some("sofia".into()),
+                    Some("a2".into()),
+                    StreamingResponse::default(),
+                    cx,
+                )
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(said(cx, &format!("space/streaming/{seq}")), responding);
+        cx.update(|cx| space.update(cx, |s, cx| s.finish_streaming_turn_for_test(seq, cx)));
+
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_inspector_open_for_test(true, window, cx);
+                v.inspector_toggle_participant("sofia", window, cx);
+            })
+        })
+        .unwrap();
+        assert_eq!(said(cx, "space/inspector/participants/sofia"), "Eidola");
+        assert_eq!(
+            said(cx, "space/inspector/participants/sofia/remove"),
+            remove
+        );
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.inspector_toggle_participant("sofia", window, cx);
+                v.set_inspector_open_for_test(false, window, cx);
+            })
+        })
+        .unwrap();
+    }
+
+    let focus = view.read_with(cx, |v, _| v.focus_handle());
+    cx.update_window(window, |_, window, cx| {
+        focus.dispatch_action(&eidola_gui::actions::FindInSpace, window, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    for key in ["k", "e", "s"] {
+        press(cx, window, key);
+    }
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.toggle_find_overlay(window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(said(cx, "space/find/result/0").starts_with("Tú: "));
+    assert!(said(cx, "space/find/result/1").starts_with("Eidola: "));
+    probe::set_probes_enabled(false);
 }

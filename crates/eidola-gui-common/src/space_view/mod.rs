@@ -65,7 +65,9 @@ use crate::focus::TabRegion as _;
 use crate::i18n::{self, fmt, msg};
 use crate::overlay::{Contain as _, Overlay};
 use crate::probe::Probe as _;
-use crate::space::{Author, ChatMessageView, Space, SpaceEvent, is_retryable};
+use crate::space::{
+    Author, ChatMessageView, Space, SpaceEvent, display_name_for_participant, is_retryable,
+};
 use crate::stores::Stores;
 use crate::theme;
 use crate::window_input::WindowInput;
@@ -2585,9 +2587,13 @@ impl SpaceView {
         }
     }
 
-    /// The space's **agent** participants — `(id, label)` pairs feeding the
+    /// The space's **agent** participants — `(id, name)` pairs feeding the
     /// separator Ask menus, the cascade notice's ask affordances, and the
     /// streaming bylines. Empty until the participant list has loaded.
+    ///
+    /// The name is the one shown for the agent everywhere else, which an empty
+    /// label also has ([`Author::of`]). It is for display: anything that acts
+    /// on the agent goes by its id.
     pub(crate) fn space_agents(&self, cx: &gpui::App) -> Vec<(String, String)> {
         let space_id = self.space.read(cx).id();
         self.stores
@@ -2596,7 +2602,10 @@ impl SpaceView {
             .list(space_id)
             .iter()
             .filter(|p| p.kind == "agent")
-            .map(|p| (p.id.clone(), p.label.clone()))
+            .map(|p| {
+                let name = display_name_for_participant(&p.kind, &p.label, cx);
+                (p.id.clone(), name)
+            })
             .collect()
     }
 
