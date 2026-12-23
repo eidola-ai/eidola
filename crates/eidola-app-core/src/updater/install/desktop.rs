@@ -77,7 +77,9 @@ impl DesktopInstallError {
             Self::NotInstallable { refusal, .. } => InstallFailure::Refused {
                 refusal: refusal.clone(),
             },
-            Self::Check(ReleaseCheckError::Unreachable(_)) => InstallFailure::Unreachable,
+            Self::Check(
+                ReleaseCheckError::Unreachable(_) | ReleaseCheckError::Unanswered { .. },
+            ) => InstallFailure::Unreachable,
             Self::Check(
                 ReleaseCheckError::Rejected(_) | ReleaseCheckError::Insufficient { .. },
             ) => InstallFailure::Rejected,

@@ -26,6 +26,7 @@ use eidola_app_core::updater::mobile::{
     BundleReport, BundleState, BundleUpdate, EMBEDDED, PendingBundleUpdate,
 };
 use eidola_app_core::updater::{ReleaseCheckError, ReleaseSummary};
+use eidola_app_core::updates::CheckFailure;
 use eidola_app_core::updates::{ClaimsComparison, ReleaseReview};
 use gpui::{Context, Task};
 
@@ -62,6 +63,7 @@ pub enum UpdateDisplay {
     /// The check could not reach the release feed. Not a security signal.
     /// `reason` is as in [`Self::Unverifiable`].
     CheckFailed {
+        cause: CheckFailure,
         reason: String,
     },
     /// Approved: downloading, checking and staging.
@@ -281,7 +283,12 @@ impl UpdateStore {
             Err(ReleaseCheckError::Insufficient { review, .. }) => UpdateDisplay::Insufficient {
                 review: review.into(),
             },
-            Err(ReleaseCheckError::Unreachable(reason)) => UpdateDisplay::CheckFailed { reason },
+            Err(
+                error @ (ReleaseCheckError::Unreachable(_) | ReleaseCheckError::Unanswered { .. }),
+            ) => UpdateDisplay::CheckFailed {
+                cause: error.check_failure(),
+                reason: error.message().to_string(),
+            },
         };
     }
 

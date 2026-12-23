@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 
 use details::{Section, UpdateDetails, selectable};
 use eidola_app_core::updates::{
-    ClaimsComparison, InstallFailure, InstallRefusal, InstallStatus, ReleaseReview,
+    CheckFailure, ClaimsComparison, InstallFailure, InstallRefusal, InstallStatus, ReleaseReview,
     UpdateCheckResult, VerifiedRelease,
 };
 use gpui::{
@@ -74,6 +74,7 @@ pub enum UpdatesDisplay {
     },
     CheckFailed {
         message: String,
+        cause: CheckFailure,
         checked_at_ms: i64,
     },
 }
@@ -161,8 +162,9 @@ impl UpdatesView {
                 release: release.clone(),
                 comparison: comparison.clone(),
             },
-            UpdateCheckResult::CheckFailed { message } => UpdatesDisplay::CheckFailed {
+            UpdateCheckResult::CheckFailed { message, cause } => UpdatesDisplay::CheckFailed {
                 message: message.clone(),
+                cause: cause.clone(),
                 checked_at_ms: snapshot.checked_at_ms,
             },
         }
@@ -325,8 +327,9 @@ impl Render for UpdatesView {
             } => render_claims_changed(release, comparison, self, cx).into_any_element(),
             UpdatesDisplay::CheckFailed {
                 message,
+                cause,
                 checked_at_ms,
-            } => render_check_failed(message, *checked_at_ms, cx).into_any_element(),
+            } => render_check_failed(message, cause, *checked_at_ms, cx).into_any_element(),
         };
 
         // Footer: re-check affordance + in-flight hint when a standing
@@ -520,13 +523,20 @@ fn render_up_to_date(
 }
 
 /// Quiet by design: an offline blip is not a security signal.
-fn render_check_failed(message: &str, checked_at_ms: i64, cx: &gpui::App) -> impl IntoElement {
+fn render_check_failed(
+    message: &str,
+    cause: &CheckFailure,
+    checked_at_ms: i64,
+    cx: &gpui::App,
+) -> impl IntoElement {
+    let why = crate::error_copy::update_check_failure(cause, cx)
+        .unwrap_or_else(|| msg::updates_reported(cx, message));
     let (unit, count) = elapsed(checked_at_ms);
     render_outcome(
         msg::updates_check_failed(cx),
         true,
         [
-            OutcomeLine::Aside(msg::updates_reported(cx, message)),
+            OutcomeLine::Aside(why),
             OutcomeLine::Aside(msg::updates_last_attempt(cx, unit, count)),
         ],
         cx,

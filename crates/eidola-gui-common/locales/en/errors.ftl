@@ -48,6 +48,20 @@ error-model-notice-stale = That notice about the model no longer applies, so not
 error-internal = Something went wrong inside Eidola.
 error-local-model = Something went wrong with an on-device model.
 error-update = Something went wrong with the update.
+# Why a check for updates failed, under "Couldn't check for updates". What the
+# system said may follow in quotation marks (error-with-detail). $seconds is a
+# count, $code an HTTP status such as 503.
+error-update-check-unreachable = The request for the latest release failed.
+error-update-check-silent =
+    The server sent nothing for { $seconds ->
+        [one] 1 second
+       *[other] { $seconds } seconds
+    }.
+error-update-check-status = The server answered HTTP { $code }.
+error-update-check-unreadable = The server's answer couldn't be read as a release.
+error-update-check-tor-setup = Tor couldn't be set up on this computer.
+error-update-check-no-proxies = The SOCKS pool has no proxies. Add one in Settings ▸ Network.
+error-update-check-setup = Eidola couldn't get ready to check.
 # A tool is something the model may ask the app to run while it answers.
 error-tool-loop = The model's tool requests couldn't be completed, so there is no final answer.
 

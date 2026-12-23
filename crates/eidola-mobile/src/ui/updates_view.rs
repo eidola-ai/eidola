@@ -417,15 +417,19 @@ impl Render for UpdatesView {
                 ))
                 .child(note(msg::updates_unverifiable_note(cx), cx))
                 .into_any_element(),
-            UpdateDisplay::CheckFailed { reason } => div()
+            UpdateDisplay::CheckFailed { cause, reason } => div()
                 .child(status(
                     "updates/check-failed",
                     msg::updates_check_failed(cx),
                     cx,
                 ))
                 .children(
-                    (!reason.trim().is_empty())
-                        .then(|| note(msg::updates_check_detail(cx, reason.clone()), cx)),
+                    eidola_gui_common::error_copy::update_check_failure(cause, cx)
+                        .or_else(|| {
+                            (!reason.trim().is_empty())
+                                .then(|| msg::updates_check_detail(cx, reason.clone()))
+                        })
+                        .map(|why| note(why, cx)),
                 )
                 .into_any_element(),
         };

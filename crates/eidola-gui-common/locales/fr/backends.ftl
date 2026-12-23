@@ -195,6 +195,18 @@ backends-local-failure-unguarded = Le moteur a répondu sans demander sa clé :
 backends-local-failure-key = Le moteur a refusé la clé avec laquelle il a été démarré : il a été arrêté.
 backends-local-failure-stopped = Le moteur a été arrêté avant la fin du chargement du modèle.
 
+backends-load-refused-unsupported = Cette version d’Eidola ne peut pas exécuter de modèles sur cet appareil.
+backends-load-refused-no-engine = Cette version d’Eidola n’embarque pas de moteur : elle ne peut pas exécuter de modèles sur cet ordinateur.
+backends-load-refused-wrong-backend = { $backend } n’exécute pas de modèles sur cet ordinateur.
+backends-load-refused-backend-changed = { $backend } a changé pendant le chargement du modèle. Réessayez.
+backends-load-refused-model-changed = { $model } a changé pendant la vérification de son fichier. Réessayez.
+backends-load-refused-unreadable = Impossible de lire le fichier du modèle, { $file }.
+backends-load-refused-too-large = Ce modèle a besoin d’environ { $needed } de mémoire, plus que les { $budget } que les modèles peuvent utiliser sur cet ordinateur.
+backends-load-refused-no-room = Ce modèle a besoin d’environ { $needed } de mémoire, mais les modèles épinglés ou en cours d’utilisation en occupent environ { $held }. Désépinglez-en ou déchargez-en un dans Réglages ▸ Backends.
+backends-load-refused-no-port = Impossible d’attribuer un port au moteur sur cet ordinateur.
+backends-load-refused-key-file = Impossible d’enregistrer la clé du moteur : il n’a pas été démarré.
+backends-load-refused-quitting = Eidola est en train de quitter : le modèle n’a pas été chargé.
+
 ## Détection
 
 backends-local-detected = Sur cet ordinateur

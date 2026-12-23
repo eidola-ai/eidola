@@ -2942,7 +2942,7 @@ fn print_update_check(
                 comparison.expected.len(),
             );
         }
-        UpdateCheckResult::CheckFailed { message } => {
+        UpdateCheckResult::CheckFailed { message, .. } => {
             println!("Couldn't check for updates (offline?).");
             println!("  {}", terminal::out(message));
         }

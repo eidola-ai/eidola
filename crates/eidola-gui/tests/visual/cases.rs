@@ -670,6 +670,7 @@ fn register_updates(s: &mut Snapshots) {
         let core = updates_stores(cx, |c| {
             c.update_check = Some(snapshot(UpdateCheckResult::CheckFailed {
                 message: "GET https://api.github.com/...: connection timed out".into(),
+                cause: Default::default(),
             }));
         });
         cx.new(|cx| UpdatesView::new(core, window, cx))

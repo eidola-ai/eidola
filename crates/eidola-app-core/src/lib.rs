@@ -78,9 +78,9 @@ pub use eidola_common::model_reference;
 pub use eidola_common::prompt_rules::ReasoningEffort;
 use error::{AppError, IssuerKeyRefusal};
 pub use local_models::{
-    DetectedLocalModel, LocalModelFailure, LocalModelInfo, LocalModelIntegrity, LocalModelOrigin,
-    LocalModelSource, LocalModelSpec, LocalModelStatus, LocalModelsState, ModelDownloadTarget,
-    RunningEngine, SaveStep, resolve_model_download,
+    DetectedLocalModel, LoadRefusal, LocalModelFailure, LocalModelInfo, LocalModelIntegrity,
+    LocalModelOrigin, LocalModelSource, LocalModelSpec, LocalModelStatus, LocalModelsState,
+    ModelDownloadTarget, RunningEngine, SaveStep, resolve_model_download,
 };
 pub use socks::{
     SocksCredentials, SocksEndpoint, SocksFailure, SocksPoolInfo, SocksPreset, SocksProvider,
@@ -3758,6 +3758,7 @@ impl Inner {
             }
             Err(e) => updates::CheckOutcome::Settled(updates::UpdateCheckResult::CheckFailed {
                 message: format!("constructing HTTPS client: {e}"),
+                cause: updates::CheckFailure::of_client(&e),
             }),
         };
 
@@ -9798,10 +9799,12 @@ impl Inner {
                         self.load_local_model(model).await?;
                         self.local
                             .lease_engine(&backend.id, &mref.model)
-                            .ok_or_else(|| AppError::LocalModel {
-                                message: format!(
-                                    "`{model}` was unloaded while the request was starting"
-                                ),
+                            .ok_or_else(|| AppError::LocalEngine {
+                                failure: crate::LocalModelFailure::EngineLoadStopped {
+                                    message: format!(
+                                        "`{model}` was unloaded while the request was starting"
+                                    ),
+                                },
                             })?
                     }
                 };
@@ -15138,6 +15141,7 @@ impl AppCore {
                 checked_at_ms: now_ms(),
                 result: updates::UpdateCheckResult::CheckFailed {
                     message: format!("update check task failed: {e}"),
+                    cause: updates::CheckFailure::Other,
                 },
             },
         }
@@ -15184,10 +15188,13 @@ impl AppCore {
             )));
         }
         let releases_url = self.inner.load_config().update_releases_url();
-        let fetcher = self
-            .update_fetcher()
-            .await
-            .map_err(|e| updater::ReleaseCheckError::Unreachable(e.to_string()))?;
+        let fetcher =
+            self.update_fetcher()
+                .await
+                .map_err(|e| updater::ReleaseCheckError::Unanswered {
+                    cause: updates::CheckFailure::of_client(&e),
+                    message: e.to_string(),
+                })?;
         updater::mobile::prepare(
             &fetcher,
             &releases_url,

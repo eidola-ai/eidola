@@ -14,9 +14,9 @@ use crate::error::AppError;
 use crate::local_models::detect::{self, Candidate, Roots};
 use crate::local_models::rows::{self, FileStat, LocalModelRow, Observation};
 use crate::local_models::{
-    DetectedLocalModel, LocalModelFailure, LocalModelInfo, LocalModelIntegrity, LocalModelOrigin,
-    LocalModelSource, LocalModelSpec, LocalModelStatus, LocalModelsState, engine_key_for_id,
-    engine_model_id, resolve_local_engine,
+    DetectedLocalModel, LoadRefusal, LocalModelFailure, LocalModelInfo, LocalModelIntegrity,
+    LocalModelOrigin, LocalModelSource, LocalModelSpec, LocalModelStatus, LocalModelsState,
+    engine_key_for_id, engine_model_id, load_refused, resolve_local_engine,
 };
 
 /// What passed the change gate: the row, its file as it stands, and the
@@ -570,8 +570,15 @@ impl Inner {
         .map_err(|e| AppError::Internal {
             message: format!("hashing did not finish: {e}"),
         })?
-        .map_err(|e| AppError::LocalModel {
-            message: format!("could not read `{first}`: {e}"),
+        .map_err(|e| {
+            let detail = e.to_string();
+            load_refused(
+                None,
+                LoadRefusal::Unreadable {
+                    file: first,
+                    detail,
+                },
+            )
         })
     }
 
@@ -688,12 +695,8 @@ impl Inner {
         if rows::record_check(conn, &read.slug, read, accepted, seen, crate::now_ms()).await? {
             Ok(())
         } else {
-            Err(AppError::LocalModel {
-                message: format!(
-                    "`{}` changed while it was being checked — try again",
-                    engine_model_id(LOCAL_BACKEND_ID, &read.slug)
-                ),
-            })
+            let model = engine_model_id(LOCAL_BACKEND_ID, &read.slug);
+            Err(load_refused(None, LoadRefusal::ModelChanged { model }))
         }
     }
 

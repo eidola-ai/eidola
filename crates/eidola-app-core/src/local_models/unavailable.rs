@@ -66,9 +66,7 @@ impl LocalRuntime {
 
 impl Inner {
     pub(crate) async fn load_local_model(&self, _id: &str) -> Result<(), AppError> {
-        Err(AppError::LocalModel {
-            message: "local models are not available in this build".to_string(),
-        })
+        Err(super::load_refused(None, super::LoadRefusal::Unsupported))
     }
 
     pub(crate) async fn local_models_state(&self) -> Result<LocalModelsState, AppError> {

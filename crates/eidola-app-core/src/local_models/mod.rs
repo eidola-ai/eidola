@@ -81,7 +81,16 @@ mod engine;
 mod failure;
 #[cfg(feature = "desktop")]
 pub(crate) use engine::*;
-pub use failure::{LocalModelFailure, SaveStep};
+pub use failure::{LoadRefusal, LocalModelFailure, SaveStep};
+
+pub(crate) fn load_refused(model: Option<&str>, refusal: LoadRefusal) -> crate::error::AppError {
+    crate::error::AppError::LocalEngine {
+        failure: LocalModelFailure::EngineLoadRefused {
+            model: model.map(str::to_string),
+            refusal,
+        },
+    }
+}
 #[cfg(feature = "desktop")]
 mod gguf;
 

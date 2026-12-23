@@ -445,16 +445,15 @@ impl LocalRuntime {
     /// (or the authorized one has been retired since). Asked under the engines
     /// lock, for the warming-engine shortcut's sake — joining a load by slug
     /// would wait on the replacement's engine and then serve from it.
-    fn engine_joinable(&self, key: &EngineKey, epoch: BackendEpoch) -> Result<bool, String> {
+    fn engine_joinable(&self, key: &EngineKey, epoch: BackendEpoch) -> Result<bool, LoadRefusal> {
         let engines = self.engines.lock().expect("engines lock");
         let current = self.epoch_locked(&key.0);
         match engines.get(key) {
             None if current == epoch.0 => Ok(false),
             Some(entry) if current == epoch.0 && entry.epoch == epoch.0 => Ok(true),
-            _ => Err(format!(
-                "backend `{}` changed while the model was loading — try again",
-                key.0
-            )),
+            _ => Err(LoadRefusal::BackendChanged {
+                backend: key.0.clone(),
+            }),
         }
     }
 
@@ -515,14 +514,14 @@ impl LocalRuntime {
         shutdown: tokio::sync::oneshot::Sender<()>,
         epoch: BackendEpoch,
         sha256: &str,
-    ) -> Result<Option<(EngineInstance, Reserved)>, String> {
+    ) -> Result<Option<(EngineInstance, Reserved)>, LoadRefusal> {
         let mut engines = self.engines.lock().expect("engines lock");
         // The shutdown authority is checked *here*, inside the reservation's
         // critical section and under the same lock the drain takes — not by
         // the caller before its `await`s, which is exactly the window that
         // would let a mid-flight load spawn a subprocess after the drain.
         if self.shutting_down.load(Ordering::SeqCst) {
-            return Err("Eidola is shutting down".into());
+            return Err(LoadRefusal::Quitting);
         }
         // Same shape, different authority: this load resolved its directory
         // and engine binary from a backend row that has since been removed,
@@ -531,10 +530,9 @@ impl LocalRuntime {
         // name. Refused here, inside the critical section the retirement's
         // own sweep takes.
         if self.epoch_locked(&key.0) != epoch.0 {
-            return Err(format!(
-                "backend `{}` changed while the model was loading — try again",
-                key.0
-            ));
+            return Err(LoadRefusal::BackendChanged {
+                backend: key.0.clone(),
+            });
         }
         if engines.contains_key(key) {
             return Ok(None);
@@ -551,9 +549,9 @@ impl LocalRuntime {
         while engines.values().any(|e| e.port == port) {
             picks += 1;
             if picks > MAX_PORT_PICKS {
-                return Err("no loopback port free of the other engines".into());
+                return Err(LoadRefusal::NoPort { detail: None });
             }
-            port = pick_free_port().map_err(|e| e.to_string())?;
+            port = pick_free_port()?;
         }
         let snapshot: Vec<EngineUsage> = engines
             .iter()
@@ -1075,14 +1073,12 @@ fn plan_evictions(
     required: u64,
     budget: u64,
     engines: &[EngineUsage],
-) -> Result<Vec<EngineKey>, String> {
-    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+) -> Result<Vec<EngineKey>, LoadRefusal> {
     if required > budget {
-        return Err(format!(
-            "the model needs ~{:.1} GiB but the memory budget is {:.1} GiB",
-            gib(required),
-            gib(budget)
-        ));
+        return Err(LoadRefusal::TooLarge {
+            needed: required,
+            budget,
+        });
     }
     let in_use: u64 = engines.iter().map(|e| e.footprint).sum();
     let mut free = budget.saturating_sub(in_use);
@@ -1112,12 +1108,10 @@ fn plan_evictions(
             .filter(|e| e.pinned || e.in_flight > 0 || e.warming)
             .map(|e| e.footprint)
             .sum();
-        Err(format!(
-            "the model needs ~{:.1} GiB, but ~{:.1} GiB is held by pinned or in-use models — \
-             unpin or unload one in Settings → Backends",
-            gib(required),
-            gib(held)
-        ))
+        Err(LoadRefusal::NoRoom {
+            needed: required,
+            held,
+        })
     }
 }
 
@@ -1369,18 +1363,13 @@ const MAX_PORT_PICKS: u32 = 8;
 /// back. The port is free when this returns and not held: two engines of this
 /// process are kept apart by the reservation ([`LocalRuntime::reserve_engine`]),
 /// and another process binding it first fails the engine's start honestly.
-fn pick_free_port() -> Result<u16, AppError> {
-    let listener =
-        std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|e| AppError::LocalModel {
-            message: format!("no free loopback port: {e}"),
-        })?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| AppError::LocalModel {
-            message: format!("no free loopback port: {e}"),
-        })?
-        .port();
-    Ok(port)
+fn pick_free_port() -> Result<u16, LoadRefusal> {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|listener| listener.local_addr())
+        .map(|address| address.port())
+        .map_err(|e| LoadRefusal::NoPort {
+            detail: Some(e.to_string()),
+        })
 }
 
 // ============================================================================
@@ -1768,7 +1757,7 @@ impl Inner {
         if self
             .local
             .engine_joinable(&key, epoch)
-            .map_err(|message| AppError::LocalModel { message })?
+            .map_err(|refusal| load_refused(None, refusal))?
         {
             drop(checking);
             if self.local.ready_engine(&backend_id, &slug).is_some() {
@@ -1778,18 +1767,18 @@ impl Inner {
         }
 
         if backend.kind != crate::backends::BackendKind::Local.as_str() {
-            return Err(AppError::LocalModel {
-                message: format!("backend `{backend_id}` does not serve local engines"),
-            });
+            return Err(load_refused(
+                None,
+                LoadRefusal::WrongBackend {
+                    backend: backend_id,
+                },
+            ));
         }
         let model_path = gated.parts[0].clone();
-        let engine = resolve_local_engine(&cfg).ok_or_else(|| AppError::LocalModel {
-            message: "this build doesn't include the bundled inference engine — set \
-                      `llama_server_path` in config to point at a `llama-server` binary"
-                .into(),
-        })?;
+        let engine =
+            resolve_local_engine(&cfg).ok_or_else(|| load_refused(None, LoadRefusal::NoEngine))?;
 
-        let port = pick_free_port()?;
+        let port = pick_free_port().map_err(|refusal| load_refused(None, refusal))?;
         // The alias equals the selectable model id, so a chat body's
         // `model` field matches what the engine expects verbatim.
         let model_id = engine_model_id(&backend_id, &slug);
@@ -1817,9 +1806,7 @@ impl Inner {
                 epoch,
                 &gated.row.accepted.sha256,
             )
-            .map_err(|message| AppError::LocalModel {
-                message: format!("cannot load `{model_id}`: {message}"),
-            })?;
+            .map_err(|refusal| load_refused(Some(&model_id), refusal))?;
         drop(checking);
         let Some((instance, reserved)) = reserved else {
             // Raced another load between the presence check and here — join
@@ -1871,10 +1858,10 @@ impl Inner {
             );
         }
 
-        let key_file =
-            EngineKeyFile::write(&self.data_dir, &secret).map_err(|e| AppError::LocalModel {
-                message: format!("writing the engine's key file: {e}"),
-            })?;
+        let key_file = EngineKeyFile::write(&self.data_dir, &secret).map_err(|e| {
+            let detail = e.to_string();
+            load_refused(None, LoadRefusal::KeyNotWritten { detail })
+        })?;
         let mut command = tokio::process::Command::new(&engine);
         command
             .arg("-m")
@@ -2715,13 +2702,13 @@ mod tests {
 
         // Can't fit even after the idle eviction: refuse, naming the hold.
         let err = plan_evictions(8 * GIB, 16 * GIB, &loaded).unwrap_err();
-        assert!(err.contains("pinned or in-use"), "got {err}");
+        assert!(err.to_string().contains("pinned or in-use"), "got {err}");
     }
 
     #[test]
     fn plan_refuses_models_larger_than_the_budget() {
         let err = plan_evictions(20 * GIB, 16 * GIB, &[]).unwrap_err();
-        assert!(err.contains("memory budget"), "got {err}");
+        assert!(err.to_string().contains("memory budget"), "got {err}");
     }
 
     #[test]
@@ -2731,7 +2718,7 @@ mod tests {
         let mut warming = usage("warming", 6 * GIB, 1, false, 0);
         warming.warming = true;
         let err = plan_evictions(6 * GIB, 10 * GIB, &[warming]).unwrap_err();
-        assert!(err.contains("held"), "got {err}");
+        assert!(err.to_string().contains("held"), "got {err}");
     }
 
     #[test]
@@ -2769,7 +2756,7 @@ mod tests {
                 UNNAMED_TEST_WEIGHTS,
             )
             .unwrap_err();
-        assert!(err.contains("held"), "got {err}");
+        assert!(err.to_string().contains("held"), "got {err}");
         assert!(
             !runtime.engine_present(&key_b),
             "a refused reservation must leave nothing behind"
@@ -2925,7 +2912,7 @@ mod tests {
                 UNNAMED_TEST_WEIGHTS,
             )
             .unwrap_err();
-        assert!(err.contains("shutting down"), "got {err}");
+        assert!(err.to_string().contains("shutting down"), "got {err}");
         assert!(
             !runtime.engine_present(&key),
             "a refused reservation leaves nothing to spawn against"
@@ -3145,7 +3132,7 @@ mod tests {
         let err = runtime
             .reserve_engine(&key, 6001, GIB, tx, epoch, UNNAMED_TEST_WEIGHTS)
             .unwrap_err();
-        assert!(err.contains("changed while"), "got {err}");
+        assert!(err.to_string().contains("changed while"), "got {err}");
         assert!(
             !runtime.engine_present(&key),
             "a refused reservation leaves nothing to spawn against"

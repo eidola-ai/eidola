@@ -455,7 +455,62 @@ pub enum UpdateCheckResult {
     },
     /// The check itself failed (network, API, malformed feed). Not a
     /// security signal — shown quietly, retried next cycle.
-    CheckFailed { message: String },
+    CheckFailed {
+        /// What happened, in English.
+        message: String,
+        #[serde(default)]
+        cause: CheckFailure,
+    },
+}
+
+/// Why a check reached no verdict, for a surface that speaks the reader's
+/// language to word. Every `reason` is the system's own, to be quoted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CheckFailure {
+    /// The request got no answer, or its answer broke off.
+    Unreachable { reason: String },
+    /// The server was silent for this long.
+    Silent { seconds: u64 },
+    /// The server answered with an error status.
+    Status { status: u16 },
+    /// What answered is not a release feed this build can read.
+    Unreadable,
+    /// Tor carries this app's requests and could not be set up.
+    TorSetup { reason: String },
+    /// The SOCKS pool carries this app's requests and holds no proxy.
+    NoProxies,
+    /// The client that asks could not be made ready.
+    Setup { reason: String },
+    /// Anything else, in the words of the result's `message`.
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+impl CheckFailure {
+    /// What kept the updater's client from being made ready
+    /// (`Inner::update_client`).
+    pub(crate) fn of_client(error: &crate::error::AppError) -> Self {
+        use crate::error::AppError;
+        match error {
+            AppError::Tor { failure } => Self::TorSetup {
+                reason: match failure {
+                    crate::tor::TorFailure::Setup { message } => message.clone(),
+                    other => other.to_string(),
+                },
+            },
+            AppError::Socks {
+                failure: crate::socks::SocksFailure::EmptyPool,
+            } => Self::NoProxies,
+            AppError::Database { message } | AppError::Update { message } => Self::Setup {
+                reason: message.clone(),
+            },
+            other => Self::Setup {
+                reason: other.to_string(),
+            },
+        }
+    }
 }
 
 /// A release that passed every check [`crate::updater::verify_release`]
@@ -736,23 +791,11 @@ impl InstallFailure {
     /// What kept the updater's client from being made ready
     /// (`Inner::update_client`).
     pub(crate) fn of_client(error: &crate::error::AppError) -> Self {
-        use crate::error::AppError;
-        match error {
-            AppError::Tor { failure } => Self::TorSetup {
-                reason: match failure {
-                    crate::tor::TorFailure::Setup { message } => message.clone(),
-                    other => other.to_string(),
-                },
-            },
-            AppError::Socks {
-                failure: crate::socks::SocksFailure::EmptyPool,
-            } => Self::NoProxies,
-            AppError::Database { message } | AppError::Update { message } => Self::Setup {
-                reason: message.clone(),
-            },
-            other => Self::Setup {
-                reason: other.to_string(),
-            },
+        match CheckFailure::of_client(error) {
+            CheckFailure::TorSetup { reason } => Self::TorSetup { reason },
+            CheckFailure::NoProxies => Self::NoProxies,
+            CheckFailure::Setup { reason } => Self::Setup { reason },
+            _ => Self::Other,
         }
     }
 }
@@ -1045,11 +1088,14 @@ pub async fn check_outcome(client: &crate::transport::Client, ctx: &CheckContext
             error,
         })
         | Err(updater::DiscoveryError {
-            error: error @ updater::ReleaseCheckError::Unreachable(_),
+            error:
+                error @ (updater::ReleaseCheckError::Unreachable(_)
+                | updater::ReleaseCheckError::Unanswered { .. }),
             ..
         }) => {
             return settled(UpdateCheckResult::CheckFailed {
                 message: error.message().to_string(),
+                cause: error.check_failure(),
             });
         }
         Err(updater::DiscoveryError {
@@ -3432,6 +3478,7 @@ mod tests {
             checked_at_ms: 2,
             result: UpdateCheckResult::CheckFailed {
                 message: "offline".into(),
+                cause: CheckFailure::default(),
             },
         });
         assert_eq!(
@@ -3489,6 +3536,7 @@ mod tests {
             checked_at_ms: 2,
             result: UpdateCheckResult::CheckFailed {
                 message: "offline".into(),
+                cause: CheckFailure::default(),
             },
         });
         assert_eq!(state.last, Some(alert));
@@ -3507,6 +3555,7 @@ mod tests {
             checked_at_ms: 2,
             result: UpdateCheckResult::CheckFailed {
                 message: "offline".into(),
+                cause: CheckFailure::default(),
             },
         };
         state.absorb(failed.clone());
@@ -3555,6 +3604,36 @@ mod tests {
             }),
             InstallFailure::Setup {
                 reason: "disk full".into()
+            }
+        );
+    }
+
+    /// A check saved before its cause was recorded, or by a build that knows
+    /// more causes, still reads, with its English.
+    #[test]
+    fn a_failed_check_reads_without_a_cause_known_here() {
+        let read = |cause: Option<serde_json::Value>| -> UpdateCheckResult {
+            let mut value = serde_json::json!({ "kind": "check_failed", "message": "offline" });
+            if let Some(cause) = cause {
+                value["cause"] = cause;
+            }
+            serde_json::from_value(value).unwrap()
+        };
+        let plain = UpdateCheckResult::CheckFailed {
+            message: "offline".into(),
+            cause: CheckFailure::Other,
+        };
+        assert_eq!(read(None), plain);
+        assert_eq!(
+            read(Some(serde_json::json!({ "kind": "eclipse", "moon": 1 }))),
+            plain
+        );
+        let status = CheckFailure::Status { status: 503 };
+        assert_eq!(
+            read(Some(serde_json::to_value(&status).unwrap())),
+            UpdateCheckResult::CheckFailed {
+                message: "offline".into(),
+                cause: status,
             }
         );
     }

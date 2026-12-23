@@ -1198,11 +1198,13 @@ impl Inner {
                         self.local
                             .lease_authorized_engine(&backend.id, &target.model, epoch)
                             .map(|leased| (leased.url, leased.secret.bearer(), leased.lease))
-                            .ok_or_else(|| AppError::LocalModel {
-                                message: format!(
-                                    "`{}` was unloaded while starting",
-                                    target.canonical
-                                ),
+                            .ok_or_else(|| AppError::LocalEngine {
+                                failure: crate::LocalModelFailure::EngineLoadStopped {
+                                    message: format!(
+                                        "`{}` was unloaded while starting",
+                                        target.canonical
+                                    ),
+                                },
                             })?
                     }
                 };

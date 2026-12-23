@@ -27,6 +27,13 @@ error-model-notice-stale = 关于该模型的提示已不再适用，因此没�
 error-internal = Eidola 内部出现了问题。
 error-local-model = 设备端模型出现了问题。
 error-update = 更新出现了问题。
+error-update-check-unreachable = 获取最新版本的请求失败。
+error-update-check-silent = 服务器在 { $seconds } 秒内没有发送任何数据。
+error-update-check-status = 服务器返回了 HTTP { $code }。
+error-update-check-unreadable = 无法将服务器的回应读作一个版本。
+error-update-check-tor-setup = 无法在这台电脑上设置 Tor。
+error-update-check-no-proxies = 代理池中没有代理，请在 设置 ▸ 网络 中添加一个。
+error-update-check-setup = Eidola 未能做好检查的准备。
 error-tool-loop = 模型的工具请求未能完成，因此没有最终回答。
 
 error-request-refused = { $kind ->

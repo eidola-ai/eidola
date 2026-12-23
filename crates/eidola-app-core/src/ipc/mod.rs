@@ -1698,10 +1698,14 @@ impl WireError {
             "Internal" => AppError::Internal { message: msg() },
             "LocalModel" => AppError::LocalModel { message: msg() },
             // One this build has no kind for is worth only its `message`.
-            "LocalEngine" => match serde_json::from_value(f.get("failure")?.clone()).ok()? {
-                crate::LocalModelFailure::Other => return None,
-                failure => AppError::LocalEngine { failure },
-            },
+            "LocalEngine" => {
+                let failure: crate::LocalModelFailure =
+                    serde_json::from_value(f.get("failure")?.clone()).ok()?;
+                if !failure.is_known() {
+                    return None;
+                }
+                AppError::LocalEngine { failure }
+            }
             "LocalModelNotDownloaded" => AppError::LocalModelNotDownloaded { model: s("model")? },
             "LocalModelMissing" => AppError::LocalModelMissing {
                 model: s("model")?,

@@ -1095,6 +1095,7 @@ fn updates_view_check_failed_state(cx: &mut TestAppContext) {
     let stores = stub_stores(cx, |c| {
         c.update_check = Some(snapshot(UpdateCheckResult::CheckFailed {
             message: "GET …: connection refused".into(),
+            cause: Default::default(),
         }));
     });
     let (_window, view) = open_updates(cx, &stores);

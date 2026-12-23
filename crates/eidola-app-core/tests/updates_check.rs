@@ -37,9 +37,9 @@
 mod release_chain;
 
 use eidola_app_core::updates::{
-    AcceptedClaims, CheckContext, Claim, ReleaseAttestant, UpdateCheckResult, UpdateCheckSnapshot,
-    UpdateState, attested_claims, check_for_update, check_outcome, classify, compare_claims,
-    expected_claims,
+    AcceptedClaims, CheckContext, CheckFailure, Claim, ReleaseAttestant, UpdateCheckResult,
+    UpdateCheckSnapshot, UpdateState, attested_claims, check_for_update, check_outcome, classify,
+    compare_claims, expected_claims,
 };
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -828,7 +828,13 @@ async fn a_server_error_on_any_file_is_check_failed() {
         mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, &fixture_bundle()).await;
         let result = check(&server).await;
         assert!(
-            matches!(result, UpdateCheckResult::CheckFailed { .. }),
+            matches!(
+                result,
+                UpdateCheckResult::CheckFailed {
+                    cause: CheckFailure::Status { status: 500 },
+                    ..
+                }
+            ),
             "a 500 on {broken} must be quiet, got: {result:#?}"
         );
     }
