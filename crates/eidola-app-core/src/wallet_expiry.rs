@@ -126,20 +126,68 @@ impl WalletExpiry {
     }
 
     /// The next instant after `now` at which [`Self::upcoming`],
-    /// [`Self::lapsed`] or [`Self::notice`] can answer differently: a
-    /// deadline, or a deadline's notice window opening.
+    /// [`Self::lapsed`] or [`Self::notice`] can answer differently, or
+    /// [`time_left`] reads differently for a key still ahead: a deadline, a
+    /// deadline's notice window opening, or a whole day, hour or minute
+    /// before a deadline.
     pub fn next_change(&self, now: i64) -> Option<i64> {
         self.keys
             .iter()
             .flat_map(|k| {
                 [
-                    k.spend_until.saturating_sub(EXPIRY_NOTICE_WINDOW_MS),
-                    k.spend_until,
+                    Some(k.spend_until.saturating_sub(EXPIRY_NOTICE_WINDOW_MS)),
+                    Some(k.spend_until),
+                    time_left_changes(k.spend_until, now),
                 ]
             })
+            .flatten()
             .filter(|&t| t > now)
             .min()
     }
+}
+
+const MINUTE_MS: i64 = 60_000;
+const HOUR_MS: i64 = 60 * MINUTE_MS;
+const DAY_MS: i64 = 24 * HOUR_MS;
+
+/// How long until a deadline, as a reader is told it: whole days while a day
+/// or more is left, else whole hours, else whole minutes (at least one).
+/// Every change of it is an instant [`WalletExpiry::next_change`] reports, so
+/// a surface wording it, or any coarser count of whole days, stays current.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeLeft {
+    Days(i64),
+    Hours(i64),
+    Minutes(i64),
+}
+
+/// [`TimeLeft`] until `deadline` at `now`; a passed deadline reads as one
+/// minute, as the last minute before it does.
+pub fn time_left(deadline: i64, now: i64) -> TimeLeft {
+    let left = deadline.saturating_sub(now).max(0);
+    if left >= DAY_MS {
+        TimeLeft::Days(left / DAY_MS)
+    } else if left >= HOUR_MS {
+        TimeLeft::Hours(left / HOUR_MS)
+    } else {
+        TimeLeft::Minutes((left / MINUTE_MS).max(1))
+    }
+}
+
+/// The first instant after `now` at which [`time_left`] until `deadline`
+/// reads differently, if one comes before the deadline itself.
+fn time_left_changes(deadline: i64, now: i64) -> Option<i64> {
+    let left = deadline.saturating_sub(now);
+    let unit = if left >= DAY_MS {
+        DAY_MS
+    } else if left >= HOUR_MS {
+        HOUR_MS
+    } else {
+        MINUTE_MS
+    };
+    // The count of whole units drops as soon as less than that many remain.
+    let whole = left / unit;
+    (whole > 0).then(|| deadline - whole * unit + 1)
 }
 
 /// A deadline as a reader is shown it, in UTC to the minute:
@@ -297,8 +345,80 @@ mod tests {
                 key("b", NOW + DAY, 1, 0, 0),
             ],
         };
-        assert_eq!(wallet.next_change(NOW), Some(NOW + DAY));
-        assert_eq!(wallet.next_change(NOW + DAY), Some(NOW + 2 * DAY));
+        const MINUTE: i64 = DAY / 1440;
+        // In "b"'s last minute nothing reads differently before its deadline.
+        assert_eq!(wallet.next_change(NOW + DAY - MINUTE + 1), Some(NOW + DAY));
+        // "a"'s notice window opens a millisecond before its count of days
+        // drops.
+        assert_eq!(wallet.next_change(NOW + 2 * DAY - 1), Some(NOW + 2 * DAY));
         assert_eq!(wallet.next_change(NOW + 5 * DAY), None);
+    }
+
+    /// Time left reads in whole days, then hours, then minutes, and the next
+    /// change is never later than the instant it reads differently, so a
+    /// surface left open never shows a stale count.
+    #[test]
+    fn the_next_change_comes_when_the_time_left_reads_differently() {
+        const HOUR: i64 = DAY / 24;
+        const MINUTE: i64 = HOUR / 60;
+        let deadline = NOW + 3 * DAY;
+        assert_eq!(time_left(deadline, NOW), TimeLeft::Days(3));
+        assert_eq!(time_left(deadline, NOW + 1), TimeLeft::Days(2));
+        assert_eq!(time_left(deadline, deadline - DAY), TimeLeft::Days(1));
+        assert_eq!(time_left(deadline, deadline - DAY + 1), TimeLeft::Hours(23));
+        assert_eq!(
+            time_left(deadline, deadline - HOUR + 1),
+            TimeLeft::Minutes(59)
+        );
+        assert_eq!(time_left(deadline, deadline - 1), TimeLeft::Minutes(1));
+        assert_eq!(time_left(deadline, deadline + DAY), TimeLeft::Minutes(1));
+
+        // Inside the notice window, with nothing else to wait for: every
+        // instant the count changes is reported, the minute-by-minute last
+        // hour included.
+        let wallet = WalletExpiry {
+            keys: vec![key("k", deadline, 1, 0, 0)],
+        };
+        assert_eq!(wallet.next_change(NOW), Some(NOW + 1));
+        assert_eq!(wallet.next_change(NOW + 1), Some(deadline - 2 * DAY + 1));
+        assert_eq!(
+            wallet.next_change(deadline - 2 * HOUR),
+            Some(deadline - 2 * HOUR + 1)
+        );
+        assert_eq!(
+            wallet.next_change(deadline - 90 * MINUTE),
+            Some(deadline - HOUR + 1)
+        );
+        assert_eq!(
+            wallet.next_change(deadline - 5 * MINUTE),
+            Some(deadline - 5 * MINUTE + 1)
+        );
+        assert_eq!(wallet.next_change(deadline - MINUTE + 1), Some(deadline));
+
+        // From any instant, nothing reads differently before the reported one.
+        let mut t = NOW - 2 * DAY;
+        while let Some(next) = wallet.next_change(t) {
+            let shown = (
+                time_left(deadline, t),
+                wallet.notice(t),
+                wallet.upcoming(t).count(),
+            );
+            for probe in [t + 1, (t + next) / 2, next - 1] {
+                if probe > t && probe < next {
+                    assert_eq!(
+                        (
+                            time_left(deadline, probe),
+                            wallet.notice(probe),
+                            wallet.upcoming(probe).count()
+                        ),
+                        shown,
+                        "changed at {probe} before the reported {next}"
+                    );
+                }
+            }
+            assert!(next > t);
+            t = next;
+        }
+        assert!(t >= deadline);
     }
 }

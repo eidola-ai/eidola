@@ -92,7 +92,12 @@ pub fn ahead(then_ms: i64, now_ms: i64) -> Ahead {
 
 /// A pool's expiry, in words.
 pub fn expiry_words(expires_ms: i64, cx: &App) -> SharedString {
-    match ahead(expires_ms, now_ms()) {
+    ahead_words(ahead(expires_ms, now_ms()), cx)
+}
+
+/// [`Ahead`] in words.
+fn ahead_words(ahead: Ahead, cx: &App) -> SharedString {
+    match ahead {
         Ahead::Past => msg::account_expired(cx),
         Ahead::Today => msg::account_expires_today(cx),
         Ahead::Tomorrow => msg::account_expires_tomorrow(cx),
@@ -693,7 +698,9 @@ fn expiry_summary(expiry: &WalletExpiry, now: i64, cx: &App) -> impl IntoElement
             held,
             format_credits(held),
             deadline_utc(key.spend_until),
-            expiry_words(key.spend_until, cx).to_string(),
+            // Whole days, which change only at instants the store's tick
+            // wakes for (`WalletExpiry::next_change`).
+            ahead_words(ahead(key.spend_until, now), cx).to_string(),
         );
         lines.push(line.clone());
         col = col.child(div().text_size(px(14.)).child(line));

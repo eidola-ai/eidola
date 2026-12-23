@@ -22,7 +22,9 @@
 //! the gateway just left lands in that gateway's cell, never on this page.
 
 use eidola_app_core::CredentialLifecycleInfo;
-use eidola_app_core::wallet_expiry::{EXPIRY_NOTICE_WINDOW_MS, WalletExpiry, deadline_utc};
+use eidola_app_core::wallet_expiry::{
+    self, EXPIRY_NOTICE_WINDOW_MS, TimeLeft, WalletExpiry, deadline_utc,
+};
 use gpui::{
     Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder as _,
@@ -204,15 +206,12 @@ impl WalletView {
     }
 }
 
-/// How long until `deadline`, in the coarsest whole unit that is at least one:
-/// days, else hours, else minutes (never "in 0 minutes").
+/// How long until `deadline`, in words ([`wallet_expiry::time_left`]).
 fn time_left(tag: &str, deadline: i64, now: i64) -> SharedString {
-    const MINUTE: i64 = 60_000;
-    let left = (deadline - now).max(0);
-    match left {
-        l if l >= 24 * 60 * MINUTE => msg_in::wallet_expiry_in_days(tag, l / (24 * 60 * MINUTE)),
-        l if l >= 60 * MINUTE => msg_in::wallet_expiry_in_hours(tag, l / (60 * MINUTE)),
-        l => msg_in::wallet_expiry_in_minutes(tag, (l / MINUTE).max(1)),
+    match wallet_expiry::time_left(deadline, now) {
+        TimeLeft::Days(n) => msg_in::wallet_expiry_in_days(tag, n),
+        TimeLeft::Hours(n) => msg_in::wallet_expiry_in_hours(tag, n),
+        TimeLeft::Minutes(n) => msg_in::wallet_expiry_in_minutes(tag, n),
     }
 }
 
