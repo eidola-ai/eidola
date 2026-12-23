@@ -34,6 +34,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 pub mod account;
 pub mod api_doc;
 pub mod auth;
+mod body;
 pub mod credentials;
 pub mod db;
 pub mod error;
@@ -140,7 +141,8 @@ pub fn app(state: AppState) -> axum::Router {
         )
         .route("/v1/webhooks/stripe", post(webhooks::stripe_webhook))
         .route_layer(axum::middleware::from_fn(measure))
-        .layer(DefaultBodyLimit::max(webhooks::MAX_WEBHOOK_BYTES))
+        .layer(axum::middleware::map_request(body::one_buffer))
+        .layer(DefaultBodyLimit::max(body::MAX_BODY_BYTES))
         .with_state(state)
 }
 
