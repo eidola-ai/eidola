@@ -630,12 +630,33 @@ fn going_away_halfway_back_keeps_every_window_in_its_place(cx: &mut TestAppConte
     assert_eq!(frames(&aside), frames(&saved));
 }
 
-/// A link into the Record that comes as the window opens is shown in it.
+/// A link into the Record that comes as the window opens is shown in it,
+/// whether it comes before the window is built or in the turn after.
 #[gpui::test]
 fn a_link_into_the_record_as_it_opens_is_shown(cx: &mut TestAppContext) {
     use eidola_gui::record::RecordSection;
     let scene = scene(cx);
     scene.install(Vec::new(), cx);
+    cx.update(|cx| {
+        cx.dispatch_action(&OpenRecord);
+        eidola_gui::open_record_request(cx, "req-1".into());
+    });
+    step_until(cx, "the Record's view exists", |cx| {
+        cx.update(eidola_gui::record_view_for_test).is_some()
+    });
+    assert_eq!(record_section(cx), RecordSection::Requests);
+    let view = cx.update(eidola_gui::record_view_for_test).unwrap();
+    assert_eq!(
+        view.read_with(cx, |v, _| v.detail_pending().map(str::to_owned)),
+        Some("req-1".to_owned())
+    );
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        let window = *cx.windows().last().unwrap();
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    });
+    cx.run_until_parked();
     cx.update(|cx| cx.dispatch_action(&OpenRecord));
     step_until(cx, "the Record's view exists", |cx| {
         cx.update(eidola_gui::record_view_for_test).is_some()
@@ -664,4 +685,18 @@ fn a_link_into_a_record_that_never_opened_is_forgotten(cx: &mut TestAppContext) 
         view.read_with(cx, |v, _| v.detail_pending().map(str::to_owned)),
         None
     );
+}
+
+/// A window asked for in the same turn as going away, just before it, is not
+/// built behind the app's back.
+#[gpui::test]
+fn a_window_asked_for_just_before_going_away_is_not_built(cx: &mut TestAppContext) {
+    let scene = scene(cx);
+    scene.install(Vec::new(), cx);
+    cx.update(|cx| {
+        cx.defer(|cx| cx.dispatch_action(&OpenSettings));
+        eidola_gui::retire_windows(cx, |_| {});
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|cx| cx.windows().is_empty()));
 }
