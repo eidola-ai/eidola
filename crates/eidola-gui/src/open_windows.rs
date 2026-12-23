@@ -66,6 +66,10 @@ struct OpenWindows {
     open: Vec<Tracked>,
     /// Set aside to be reopened, frontmost first. Empty while any is open.
     aside: Vec<OpenWindow>,
+    /// Asked back by [`restore`] and not built yet: gpui builds a window on a
+    /// later turn of the app's loop. Until then they count as open, so
+    /// [`set_aside`] keeps them and a save lists them.
+    reopening: Vec<OpenWindow>,
     /// Rises with every change to the list.
     revision: u64,
     /// The newest revision known to be stored.
@@ -82,6 +86,7 @@ pub fn install(stores: &Stores, saved: Vec<OpenWindow>, cx: &mut App) {
         app_core: stores.app_core(),
         open: Vec::new(),
         aside: saved,
+        reopening: Vec::new(),
         revision: 0,
         saved: 0,
         missing_tries: 0,
@@ -119,17 +124,18 @@ pub fn set_aside(cx: &mut App) {
         windows.update(cx, |this, _| {
             let open = std::mem::take(&mut this.open);
             this.aside.extend(open.into_iter().map(|w| w.record));
+            this.aside.append(&mut this.reopening);
         });
     }
 }
 
-/// Whether a window on this space is set aside.
+/// Whether a window on this space is set aside, or on its way back.
 pub fn keeps_space(cx: &App, space_id: &str) -> bool {
     installed(cx).is_some_and(|windows| {
-        windows
-            .read(cx)
-            .aside
+        let this = windows.read(cx);
+        this.aside
             .iter()
+            .chain(&this.reopening)
             .any(|w| matches!(&w.kind, WindowContent::Space(id) if id == space_id))
     })
 }
@@ -160,6 +166,7 @@ pub fn restore(cx: &mut App) -> bool {
             .unwrap_or_default();
         aside.retain(|w| !matches!(&w.kind, WindowContent::Space(id) if archived.contains(id)));
     }
+    windows.update(cx, |this, _| this.reopening.extend(aside.iter().cloned()));
     for window in aside.iter().rev() {
         match &window.kind {
             WindowContent::Space(id) => {
@@ -277,6 +284,10 @@ impl OpenWindows {
         cx: &mut Context<Self>,
     ) {
         let id = window.window_handle().window_id();
+        // The window `restore` asked for, now here.
+        if let Some(at) = self.reopening.iter().position(|w| w.kind == kind) {
+            self.reopening.remove(at);
+        }
         let mut record = OpenWindow {
             kind,
             display: None,
@@ -406,6 +417,7 @@ impl OpenWindows {
             .open
             .iter()
             .map(|w| &w.record)
+            .chain(&self.reopening)
             .chain(&self.aside)
             .cloned()
             .collect();
