@@ -140,7 +140,7 @@ impl ParticipantEdit {
 
     /// Whether this editor edits the participant's own config (an owned
     /// participant, or a referenced one in "Everyone" mode): the only edit a
-    /// seed belongs to.
+    /// seed belongs to, and the only one that needs a name.
     fn edits_the_participant(&self) -> bool {
         !self.is_referenced || self.mode == EditMode::Everywhere
     }
@@ -156,8 +156,13 @@ impl ParticipantEdit {
 
     /// Whether everything typed can be written, marking the fields that cannot
     /// and moving the keyboard to the first of them.
+    ///
+    /// Only the participant's own name is required. An override's blank name is
+    /// a value, "empty in this space", and refusing it would hold back every
+    /// other setting of a membership that already has one.
     fn holds(&mut self, window: &mut Window, cx: &mut gpui::App) -> bool {
-        self.name_refused = self.label.read(cx).value().trim().is_empty();
+        self.name_refused =
+            self.edits_the_participant() && self.label.read(cx).value().trim().is_empty();
         let seed_holds = self.seed_holds(cx);
         if self.name_refused {
             self.label.update(cx, |s, cx| s.focus(window, cx));
@@ -482,6 +487,14 @@ impl SpaceView {
             .map(|e| e.seed.clone())
     }
 
+    /// Whether the open editor's last Save was refused for its name (tests).
+    #[doc(hidden)]
+    pub fn inspector_editing_name_refused(&self) -> bool {
+        self.inspector_participant_edit
+            .as_ref()
+            .is_some_and(|e| e.name_refused)
+    }
+
     /// Whether the open editor's last Save was refused for its seed (tests).
     #[doc(hidden)]
     pub fn inspector_editing_seed_refused(&self) -> bool {
@@ -635,6 +648,11 @@ impl SpaceView {
         if already {
             return;
         }
+        // The two modes require different things of a name, and the field is
+        // about to hold the other one's.
+        if let Some(edit) = self.inspector_participant_edit.as_mut() {
+            edit.name_refused = false;
+        }
         let (label, model_ref, notify_policy, prompt) = match (&reference, mode) {
             (Some(r), EditMode::Everywhere) => (
                 r.base_label.clone(),
@@ -743,8 +761,8 @@ impl SpaceView {
     pub fn inspector_save_participant_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let space_id = self.space_id(cx);
         let held = self.inspector_field_focused(window, cx);
-        // A blank name or a seed that is not one keeps the editor open, saying
-        // so, and writes nothing of the edit.
+        // A participant's own name left blank, or a seed that is not one, keeps
+        // the editor open, saying so, and writes nothing of the edit.
         if let Some(edit) = self.inspector_participant_edit.as_mut()
             && !edit.holds(window, cx)
         {
@@ -762,9 +780,9 @@ impl SpaceView {
 
         if edit.is_referenced && edit.mode == EditMode::OverrideHere {
             // Per-membership overrides. An empty model/prompt on a referenced
-            // agent reverts to inherited (`None`); the label is required, so a
-            // label equal to the base still writes an (equal) override —
-            // acceptable and honest.
+            // agent reverts to inherited (`None`). The label is written as it
+            // stands: one equal to the base is an (equal) override, and a blank
+            // one overrides the name to empty.
             let mut ov = ParticipantOverride {
                 label: Some(Some(label)),
                 notify_policy: Some(Some(edit.notify_policy.clone())),
