@@ -39,7 +39,6 @@ Each of Eidola's hosted models renders a conversation in its own prompt format, 
 - On Qwen3.5 and Qwen3.8, a conversation with no user message other than tool responses.
 - A replayed tool call whose `name` or `arguments` its model's format cannot read, such as `arguments` that are not a JSON object.
 - On DeepSeek, a conversation ending in an assistant message or made of one system message, a `null` `content` on a user or tool message (leave it out instead), and a message that spells the model's image placeholder.
-- `stop` on a model that takes no stop sequences, such as Qwen4-35B-A3B. Its answers are parsed from token IDs, so a stop sequence cannot cut them.
 - Continuing a final assistant message (`continue_final_message`) on a model whose answers cannot be continued exactly. Of Eidola's hosted models, only MiMo continues one.
 - `enable_thinking: false` beside a `reasoning_effort` other than `none`, or `enable_thinking: true` beside `none`, and turning reasoning off while continuing a message's reasoning. One of the two would not apply.
 

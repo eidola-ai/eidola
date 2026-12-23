@@ -8630,7 +8630,6 @@ fn qwen35_renders(body: &serde_json::Value) -> Result<(), String> {
         &Conversation {
             messages,
             tools: None,
-            stop: false,
             continuation: None,
         },
     )

@@ -1,7 +1,8 @@
 //! The Qwen4 response parsers: [`parse_response_ids`] against the
 //! reference's `parse_assistant_response_ids` (`fixtures/qwen4/output_cases.json`),
 //! the streaming [`OutputParser`] against it on outputs in the trained form,
-//! and both, fuzzed, against the serving rule written out plainly.
+//! and both, fuzzed, against the serving rule written out plainly; bytes
+//! pushed as text (a stop sequence's cut) against the same bytes as ids.
 
 #[path = "support/qwen4.rs"]
 mod support;
@@ -444,5 +445,141 @@ proptest! {
         {
             prop_assert_eq!(reference.reasoning_content.unwrap_or_default(), reasoning);
         }
+    }
+}
+
+/// The id whose bytes are `b` alone.
+fn byte_id(b: u8) -> u32 {
+    static IDS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    IDS.get_or_init(|| {
+        let t = tokenizer();
+        (0..=255u8)
+            .map(|b| {
+                (0..t.vocab_size() as u32)
+                    .find(|&id| t.token_bytes(id) == Some(&[b]))
+                    .unwrap()
+            })
+            .collect()
+    })[b as usize]
+}
+
+/// What the parser gives out for `ids`, then `bytes` (as text, or as their one-byte
+/// ids), ended by a stop sequence.
+fn cut(
+    ids: &[u32],
+    bytes: &[u8],
+    as_text: bool,
+    thinks: bool,
+    tools: Option<ToolSchemas>,
+) -> (ChatDelta, FinishReason) {
+    let t = tokenizer();
+    let mut parser = OutputParser::new(t, thinks, tools, PrefixedCallIds("call_".into())).unwrap();
+    let mut all = ChatDelta::default();
+    let mut add = |delta: ChatDelta| {
+        all.reasoning_content.push_str(&delta.reasoning_content);
+        all.content.push_str(&delta.content);
+        all.tool_calls.extend(delta.tool_calls);
+    };
+    for &id in ids {
+        add(parser.push_token(t, id).unwrap());
+    }
+    if as_text {
+        add(parser.push_text_bytes(bytes));
+    } else {
+        for &b in bytes {
+            add(parser.push_token(t, byte_id(b)).unwrap());
+        }
+    }
+    let (delta, reason) = parser.finish(StopCause::StopSequence);
+    add(delta);
+    (all, reason)
+}
+
+/// A control token's leading bytes, pushed as text, are text where the parser is: the
+/// reasoning, the answer, an open call's body (given out as content), or the gap after
+/// a call; nothing once `<|im_end|>` has ended the output.
+#[test]
+fn bytes_pushed_as_text_are_text_where_the_parser_is() {
+    let t = tokenizer();
+    let text = |s: &str| t.encode_ordinary(s).unwrap();
+    let tools = || {
+        schemas(
+            &serde_json::json!([{"name": "f", "parameters": {"properties": {"n": {"type": "integer"}}}}]),
+        )
+    };
+    let call = [
+        vec![CALL_START],
+        text("\n<function=f>\n<parameter=n>\n7\n</parameter>\n</function>\n"),
+        vec![CALL_END],
+    ]
+    .concat();
+
+    let (got, reason) = cut(&text("abc"), b"</th", true, true, None);
+    assert_eq!(
+        (got.reasoning_content.as_str(), got.content.as_str()),
+        ("abc</th", "")
+    );
+    assert_eq!(reason, FinishReason::Stop);
+
+    let (got, _) = cut(
+        &[text("r"), vec![THINK_END], text("a")].concat(),
+        b"<tool_",
+        true,
+        true,
+        tools(),
+    );
+    assert_eq!(
+        (got.reasoning_content.as_str(), got.content.as_str()),
+        ("r", "a<tool_")
+    );
+
+    let open = &call[..call.len() - 1];
+    let (got, reason) = cut(open, b"</tool", true, false, tools());
+    assert_eq!(
+        got.content,
+        "<tool_call>\n<function=f>\n<parameter=n>\n7\n</parameter>\n</function>\n</tool"
+    );
+    assert!(got.tool_calls.is_empty());
+    assert_eq!(reason, FinishReason::Stop);
+
+    // After a call: whitespace beside it is dropped, prose is content, and the
+    // finish says a call was made.
+    let (got, reason) = cut(&call, b" \n", true, false, tools());
+    assert_eq!((got.content.as_str(), got.tool_calls.len()), ("", 1));
+    assert_eq!(reason, FinishReason::ToolCalls);
+    let (got, _) = cut(&call, b" <t", true, false, tools());
+    assert_eq!(got.content, " <t");
+
+    // An unfinished character is U+FFFD, as at any span's end.
+    let (got, _) = cut(&text("x"), &[0xC3], true, false, None);
+    assert_eq!(got.content, "x\u{fffd}");
+
+    let (got, _) = cut(&[text("x"), vec![IM_END]].concat(), b"<", true, false, None);
+    assert_eq!(got.content, "x");
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 1000, failure_persistence: None, ..ProptestConfig::default() })]
+
+    /// Bytes pushed as text read exactly as the same bytes as ordinary one-byte ids,
+    /// wherever the parser is.
+    #[test]
+    fn bytes_pushed_as_text_read_as_their_one_byte_ids(
+        ids in output_ids(),
+        bytes in proptest::collection::vec(any::<u8>(), 0..12),
+        named in proptest::sample::select(vec!["</think>", "<tool_call>", "</tool_call>", "<|im_end|>", ""]),
+        cut_at in 0usize..12,
+        thinks: bool,
+        with_tools: bool,
+    ) {
+        let tools = with_tools.then(|| schemas(&serde_json::json!([
+            {"name": "f", "parameters": {"properties": {"n": {"type": "integer"}, "s": {"type": "string"}}}}
+        ])).unwrap());
+        // Ordinary bytes, then the leading bytes of a control token's name.
+        let mut bytes = bytes;
+        bytes.extend_from_slice(&named.as_bytes()[..cut_at.min(named.len().saturating_sub(1))]);
+        let as_text = cut(&ids, &bytes, true, thinks, tools.clone());
+        let as_ids = cut(&ids, &bytes, false, thinks, tools);
+        prop_assert_eq!(as_text, as_ids);
     }
 }
