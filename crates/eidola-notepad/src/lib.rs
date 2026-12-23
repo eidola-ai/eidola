@@ -44,9 +44,13 @@ struct Notepad {
     /// session, so two windows never share a name.
     next_untitled: usize,
     documents: Vec<(WindowHandle<Root>, WeakEntity<DocumentView>)>,
-    /// Document windows asked for and not yet open: gpui builds a window on a
-    /// later turn of the app's loop.
-    opening_documents: usize,
+    /// Document windows asked for and not built yet, each holding its opening:
+    /// gpui builds a window on a later turn of the app's loop.
+    opening: Vec<OpeningDocument>,
+    next_opening: u64,
+    /// Refusals waiting for a window to be said on: the front document's, once
+    /// none is on its way.
+    unsaid: Vec<String>,
     about: AboutWindow,
     /// The front document window's frame, for cascading the next one.
     front_bounds: Option<Bounds<Pixels>>,
@@ -56,6 +60,16 @@ struct Notepad {
 }
 
 impl Global for Notepad {}
+
+/// A document window on its way. It is struck off, and the opening dropped,
+/// as the window is built or fails to be.
+struct OpeningDocument {
+    id: u64,
+    /// The file it shows, canonical.
+    path: Option<PathBuf>,
+    _window: gpui::Task<gpui::Result<WindowHandle<Root>>>,
+    _failure: gpui::Task<()>,
+}
 
 /// The About window. gpui builds a window on a later turn of the app's loop,
 /// so a second request while the first is `Opening` (a fast second click) is
@@ -82,11 +96,7 @@ pub fn run() {
         let _ = url_tx.unbounded_send(urls);
     });
     // A Dock click with no window open starts a new document.
-    application.on_reopen(|cx: &mut App| {
-        if cx.has_global::<Notepad>() && live_documents(cx).is_empty() {
-            new_document(cx);
-        }
-    });
+    application.on_reopen(reopen);
 
     application.run(move |cx: &mut App| {
         install(RecentDocuments::load_default(), cx);
@@ -141,7 +151,9 @@ pub fn install(recent: RecentDocuments, cx: &mut App) {
         recent,
         next_untitled: 1,
         documents: Vec::new(),
-        opening_documents: 0,
+        opening: Vec::new(),
+        next_opening: 0,
+        unsaid: Vec::new(),
         about: AboutWindow::Closed,
         front_bounds: None,
         zoom: None,
@@ -224,21 +236,30 @@ fn live_documents(cx: &mut App) -> Vec<(WindowHandle<Root>, WeakEntity<DocumentV
     documents
 }
 
+/// A Dock click: with no document window, nor one on its way, a new one.
+pub fn reopen(cx: &mut App) {
+    if cx.has_global::<Notepad>()
+        && cx.global::<Notepad>().opening.is_empty()
+        && live_documents(cx).is_empty()
+    {
+        new_document(cx);
+    }
+}
+
 pub fn new_document(cx: &mut App) {
     let notepad = cx.global_mut::<Notepad>();
     let n = notepad.next_untitled;
     notepad.next_untitled += 1;
-    // An untitled window asked for on its own belongs to no one until it is
-    // open, and dropping the opening would cancel it.
-    open_document_window(Contents::Untitled(n), cx).detach();
+    open_document_window(Contents::Untitled(n), cx);
 }
 
-/// Open a document window. It counts among the documents once it is open,
-/// which is when the task resolves; dropping the task first cancels it.
-fn open_document_window(
-    contents: Contents,
-    cx: &mut App,
-) -> gpui::Task<Option<WindowHandle<Root>>> {
+/// Open a document window. It is on its way from now, and counts among the
+/// documents from the turn it is built.
+fn open_document_window(contents: Contents, cx: &mut App) {
+    let path = match &contents {
+        Contents::File { path, .. } => Some(canonical(path)),
+        Contents::Untitled(_) => None,
+    };
     let bounds = next_window_bounds(cx);
     let options = WindowOptions {
         window_bounds: Some(bounds),
@@ -249,41 +270,61 @@ fn open_document_window(
         app_id: Some("ai.eidola.notepad".into()),
         ..Default::default()
     };
-    let created = std::rc::Rc::new(std::cell::Cell::new(None));
-    let sink = created.clone();
-    let opening = cx.open_window(options, move |window, cx| {
+    let notepad = cx.global_mut::<Notepad>();
+    notepad.next_opening += 1;
+    let id = notepad.next_opening;
+    let (built, not_built) = futures::channel::oneshot::channel::<()>();
+    let window = cx.open_window(options, move |window, cx| {
+        let _ = built.send(());
         eidola_gui::theme::observe_window_appearance(window);
         let view = cx.new(|cx| DocumentView::new(contents, window, cx));
         let focus = view.read(cx).editor().read(cx).focus_handle.clone();
         window.focus(&focus, cx);
-        sink.set(Some(view.downgrade()));
+        let handle = window
+            .window_handle()
+            .downcast::<Root>()
+            .expect("the window was opened on a Root");
+        let document = view.downgrade();
+        // Deferred to the end of this update, by which time the window is
+        // among the app's.
+        cx.defer(move |cx| {
+            let notepad = cx.global_mut::<Notepad>();
+            notepad.opening.retain(|o| o.id != id);
+            notepad.documents.push((handle, document));
+            say_unsaid(Some(handle), cx);
+        });
         cx.new(|cx| eidola_gui::chrome::themed_root(view.into(), window, cx))
+    });
+    // The build is dropped unrun when the platform refuses the window.
+    let failure = cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+        if not_built.await.is_err() {
+            cx.update(|cx| {
+                eprintln!("eidola-notepad: a window did not open");
+                cx.global_mut::<Notepad>().opening.retain(|o| o.id != id);
+                say_unsaid(None, cx);
+            });
+        }
     });
     // The next window cascades from this one even when it is asked for
     // before this one exists, as when several files open at once.
     let notepad = cx.global_mut::<Notepad>();
-    notepad.opening_documents += 1;
+    notepad.opening.push(OpeningDocument {
+        id,
+        path,
+        _window: window,
+        _failure: failure,
+    });
     notepad.front_bounds = Some(match bounds {
         WindowBounds::Windowed(b) | WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => b,
     });
     cx.activate(true);
-    cx.spawn(async move |cx: &mut gpui::AsyncApp| {
-        let opened = opening.await;
-        cx.update(|cx| {
-            let notepad = cx.global_mut::<Notepad>();
-            notepad.opening_documents -= 1;
-            let handle = opened.ok()?;
-            notepad.documents.push((handle, created.take()?));
-            Some(handle)
-        })
-    })
 }
 
 /// A new window opens at Eidola's writing-surface size, stepped down and
 /// right from the window in front of it (centred when it is the first).
 fn next_window_bounds(cx: &mut App) -> WindowBounds {
     if let Some(front) = cx.global::<Notepad>().front_bounds
-        && (cx.global::<Notepad>().opening_documents > 0 || !live_documents(cx).is_empty())
+        && (!cx.global::<Notepad>().opening.is_empty() || !live_documents(cx).is_empty())
     {
         let mut origin = front.origin + point(px(CASCADE), px(CASCADE));
         if let Some(display) = cx.primary_display() {
@@ -324,12 +365,21 @@ pub fn open_paths(paths: Vec<PathBuf>, cx: &mut App) {
 
 fn open_paths_now(paths: Vec<PathBuf>, cx: &mut App) {
     let mut failures = Vec::new();
-    let mut openings = Vec::new();
     for path in paths {
         if let Some(handle) = window_showing(&path, cx) {
             handle
                 .update(cx, |_, window, _| window.activate_window())
                 .ok();
+            continue;
+        }
+        // On its way, and in front once it is here.
+        let wanted = canonical(&path);
+        if cx
+            .global::<Notepad>()
+            .opening
+            .iter()
+            .any(|o| o.path.as_ref() == Some(&wanted))
+        {
             continue;
         }
         let name = path
@@ -367,34 +417,22 @@ fn open_paths_now(paths: Vec<PathBuf>, cx: &mut App) {
                 continue;
             }
         }
-        openings.push(open_document_window(
-            Contents::File { path, text, format },
-            cx,
-        ));
+        open_document_window(Contents::File { path, text, format }, cx);
     }
-    if openings.is_empty() {
-        if !failures.is_empty() {
-            report_failures(failures, cx);
-        }
-        return;
+    // Said on the front window once those on their way are open.
+    if !failures.is_empty() {
+        report_failures(failures, cx);
     }
-    // The windows belong to no one until they are open, and dropping their
-    // openings would cancel them. A refusal is said on the front window once
-    // they are.
-    cx.spawn(async move |cx: &mut gpui::AsyncApp| {
-        futures::future::join_all(openings).await;
-        if !failures.is_empty() {
-            cx.update(|cx| report_failures(failures, cx));
-        }
-    })
-    .detach();
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn window_showing(path: &Path, cx: &mut App) -> Option<WindowHandle<Root>> {
-    let wanted = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let wanted = canonical(path);
     live_documents(cx).into_iter().find_map(|(handle, view)| {
-        let open = view.upgrade()?.read(cx).path()?.to_path_buf();
-        let open = std::fs::canonicalize(&open).unwrap_or(open);
+        let open = canonical(view.upgrade()?.read(cx).path()?);
         (open == wanted).then_some(handle)
     })
 }
@@ -407,30 +445,35 @@ fn pristine_front_document(
     view.read(cx).is_pristine(cx).then_some((handle, view))
 }
 
-/// Say why files did not open, on the front document window — opening an
-/// untitled one to say it on when nothing else is open.
+/// Say why files did not open, on the front document window once none is on
+/// its way — opening an untitled one to say it on when there is none.
 fn report_failures(failures: Vec<String>, cx: &mut App) {
-    if live_documents(cx).is_empty() {
-        let notepad = cx.global_mut::<Notepad>();
-        let n = notepad.next_untitled;
-        notepad.next_untitled += 1;
-        let opening = open_document_window(Contents::Untitled(n), cx);
-        // Said once the window it is said on is open.
-        cx.spawn(async move |cx: &mut gpui::AsyncApp| {
-            let opened = opening.await;
-            cx.update(|cx| match opened {
-                Some(handle) => alert_failures(handle, failures, cx),
-                None => print_failures(&failures),
-            });
-        })
-        .detach();
+    cx.global_mut::<Notepad>().unsaid.extend(failures);
+    if cx.global::<Notepad>().opening.is_empty() && live_documents(cx).is_empty() {
+        // Said once it is open.
+        new_document(cx);
         return;
     }
-    let Some((handle, _)) = live_documents(cx).into_iter().next() else {
-        print_failures(&failures);
+    say_unsaid(None, cx);
+}
+
+/// Say the refusals waiting to be said, on `front` (the window just opened)
+/// or the front document, unless a window is still on its way.
+fn say_unsaid(front: Option<WindowHandle<Root>>, cx: &mut App) {
+    let notepad = cx.global_mut::<Notepad>();
+    if notepad.unsaid.is_empty() || !notepad.opening.is_empty() {
         return;
-    };
-    alert_failures(handle, failures, cx);
+    }
+    let failures = std::mem::take(&mut notepad.unsaid);
+    match front.or_else(|| {
+        live_documents(cx)
+            .into_iter()
+            .next()
+            .map(|(handle, _)| handle)
+    }) {
+        Some(handle) => alert_failures(handle, failures, cx),
+        None => print_failures(&failures),
+    }
 }
 
 fn print_failures(failures: &[String]) {

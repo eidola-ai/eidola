@@ -53,6 +53,14 @@ struct OpenWindowsGlobal(Entity<OpenWindows>);
 
 impl Global for OpenWindowsGlobal {}
 
+/// A window [`restore`] asked back, until it is built or fails to be.
+#[derive(Clone)]
+pub(crate) struct Reopen {
+    /// Which ask this is: two windows can show the same space.
+    pub(crate) token: u64,
+    pub(crate) window: OpenWindow,
+}
+
 struct Tracked {
     window: WindowId,
     record: OpenWindow,
@@ -66,10 +74,12 @@ struct OpenWindows {
     open: Vec<Tracked>,
     /// Set aside to be reopened, frontmost first. Empty while any is open.
     aside: Vec<OpenWindow>,
-    /// Asked back by [`restore`] and not built yet: gpui builds a window on a
-    /// later turn of the app's loop. Until then they count as open, so
-    /// [`set_aside`] keeps them and a save lists them.
-    reopening: Vec<OpenWindow>,
+    /// Asked back by [`restore`] and not built yet, frontmost first: gpui
+    /// builds a window on a later turn of the app's loop. Until then they
+    /// count as open, in front of those already built (which came back
+    /// first), so [`set_aside`] keeps them and a save lists them.
+    reopening: Vec<Reopen>,
+    next_token: u64,
     /// Rises with every change to the list.
     revision: u64,
     /// The newest revision known to be stored.
@@ -87,6 +97,7 @@ pub fn install(stores: &Stores, saved: Vec<OpenWindow>, cx: &mut App) {
         open: Vec::new(),
         aside: saved,
         reopening: Vec::new(),
+        next_token: 0,
         revision: 0,
         saved: 0,
         missing_tries: 0,
@@ -105,16 +116,31 @@ fn installed(cx: &App) -> Option<Entity<OpenWindows>> {
     cx.try_global::<OpenWindowsGlobal>().map(|g| g.0.clone())
 }
 
-/// Follow a window being built. A no-op where nothing is installed (view
-/// tests, the driver).
-pub fn track(
+/// Follow a window being built, which `reopen` names when [`restore`] asked
+/// for it. A no-op where nothing is installed (view tests, the driver).
+pub(crate) fn track(
     kind: WindowContent,
     view: Option<&Entity<SpaceView>>,
+    reopen: Option<u64>,
     window: &mut Window,
     cx: &mut App,
 ) {
     if let Some(windows) = installed(cx) {
-        windows.update(cx, |this, cx| this.track(kind, view, window, cx));
+        windows.update(cx, |this, cx| {
+            this.not_reopened(reopen);
+            this.track(kind, view, window, cx);
+        });
+    }
+}
+
+/// A window [`restore`] asked for could not be opened: it is not coming back.
+pub(crate) fn not_reopened(reopen: Option<u64>, cx: &mut App) {
+    if let Some(windows) = installed(cx) {
+        windows.update(cx, |this, cx| {
+            if this.not_reopened(reopen) {
+                this.save_soon(cx);
+            }
+        });
     }
 }
 
@@ -122,9 +148,10 @@ pub fn track(
 pub fn set_aside(cx: &mut App) {
     if let Some(windows) = installed(cx) {
         windows.update(cx, |this, _| {
+            let reopening = std::mem::take(&mut this.reopening);
             let open = std::mem::take(&mut this.open);
+            this.aside.extend(reopening.into_iter().map(|r| r.window));
             this.aside.extend(open.into_iter().map(|w| w.record));
-            this.aside.append(&mut this.reopening);
         });
     }
 }
@@ -135,7 +162,7 @@ pub fn keeps_space(cx: &App, space_id: &str) -> bool {
         let this = windows.read(cx);
         this.aside
             .iter()
-            .chain(&this.reopening)
+            .chain(this.reopening.iter().map(|r| &r.window))
             .any(|w| matches!(&w.kind, WindowContent::Space(id) if id == space_id))
     })
 }
@@ -143,6 +170,11 @@ pub fn keeps_space(cx: &App, space_id: &str) -> bool {
 /// Reopen what was set aside, in the order it was stacked. Returns whether
 /// there was anything; does nothing the second time.
 pub fn restore(cx: &mut App) -> bool {
+    restore_with_in_front(cx, None)
+}
+
+/// [`restore`], with the first window showing `front` brought to the front.
+pub(crate) fn restore_with_in_front(cx: &mut App, front: Option<&WindowContent>) -> bool {
     let Some(windows) = installed(cx) else {
         return false;
     };
@@ -166,18 +198,37 @@ pub fn restore(cx: &mut App) -> bool {
             .unwrap_or_default();
         aside.retain(|w| !matches!(&w.kind, WindowContent::Space(id) if archived.contains(id)));
     }
-    windows.update(cx, |this, _| this.reopening.extend(aside.iter().cloned()));
-    for window in aside.iter().rev() {
-        match &window.kind {
+    if let Some(at) = front.and_then(|front| aside.iter().position(|w| &w.kind == front)) {
+        let window = aside.remove(at);
+        aside.insert(0, window);
+    }
+    let any = !aside.is_empty();
+    let asked = windows.update(cx, |this, _| {
+        let asked: Vec<Reopen> = aside
+            .into_iter()
+            .map(|window| {
+                this.next_token += 1;
+                Reopen {
+                    token: this.next_token,
+                    window,
+                }
+            })
+            .collect();
+        this.reopening.extend(asked.iter().cloned());
+        asked
+    });
+    // Backmost first, so the last one opened is in front.
+    for reopen in asked.iter().rev() {
+        match &reopen.window.kind {
             WindowContent::Space(id) => {
-                crate::reopen_space_window(cx, stores.clone(), id.clone(), window)
+                crate::reopen_space_window(cx, stores.clone(), id.clone(), reopen)
             }
-            WindowContent::Library => crate::open_library_window(cx, Some(window)),
-            WindowContent::Settings => crate::open_settings_window(cx, Some(window)),
-            WindowContent::Record => crate::open_record_window(cx, Some(window)),
+            WindowContent::Library => crate::open_library_window(cx, Some(reopen)),
+            WindowContent::Settings => crate::open_settings_window(cx, Some(reopen)),
+            WindowContent::Record => crate::open_record_window(cx, Some(reopen)),
         }
     }
-    !aside.is_empty()
+    any
 }
 
 /// Save the list, unless the last save is known to have landed. The save is on
@@ -284,10 +335,6 @@ impl OpenWindows {
         cx: &mut Context<Self>,
     ) {
         let id = window.window_handle().window_id();
-        // The window `restore` asked for, now here.
-        if let Some(at) = self.reopening.iter().position(|w| w.kind == kind) {
-            self.reopening.remove(at);
-        }
         let mut record = OpenWindow {
             kind,
             display: None,
@@ -322,6 +369,13 @@ impl OpenWindows {
             },
         );
         self.save_soon(cx);
+    }
+
+    /// Strike off the window `restore` asked for as `reopen`. Returns whether
+    /// it was still listed.
+    fn not_reopened(&mut self, reopen: Option<u64>) -> bool {
+        let at = reopen.and_then(|token| self.reopening.iter().position(|r| r.token == token));
+        at.map(|at| self.reopening.remove(at)).is_some()
     }
 
     fn change(
@@ -414,10 +468,10 @@ impl OpenWindows {
             return None;
         }
         let windows: Vec<OpenWindow> = self
-            .open
+            .reopening
             .iter()
-            .map(|w| &w.record)
-            .chain(&self.reopening)
+            .map(|r| &r.window)
+            .chain(self.open.iter().map(|w| &w.record))
             .chain(&self.aside)
             .cloned()
             .collect();
