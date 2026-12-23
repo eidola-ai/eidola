@@ -17267,6 +17267,17 @@ impl AppCore {
         self.inner.local.set_load_pause_for_test(pause);
     }
 
+    /// Test-only seam: hold every caller that joins another's engine load, as
+    /// it joins and again once the engine is ready and before it is leased.
+    /// Each stop sends a resume handle down the returned channel.
+    #[doc(hidden)]
+    #[cfg(all(feature = "test-support", feature = "desktop"))]
+    pub fn test_open_engine_join_window(
+        &self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>> {
+        self.inner.local.open_join_window_for_test()
+    }
+
     /// Test-only seam: shorten the engine readiness budget (five minutes in
     /// production) so a test can watch the load deadline fire.
     #[doc(hidden)]
