@@ -15508,6 +15508,21 @@ impl AppCore {
         hold: u128,
         within: std::time::Duration,
     ) -> Option<Result<(), AppError>> {
+        self.test_hold_until(backend, hold, rt::sleep(within)).await
+    }
+
+    /// **Test-only seam.** As [`AppCore::test_hold_within`], giving up when
+    /// `give_up` completes, so a test can give a request up at a moment it
+    /// has observed (waiting outside the gate, say) rather than after a
+    /// guessed time.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub async fn test_hold_until(
+        &self,
+        backend: &str,
+        hold: u128,
+        give_up: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Option<Result<(), AppError>> {
         let inner = self.inner.clone();
         let backend = backend.to_string();
         self.runtime
@@ -15516,18 +15531,16 @@ impl AppCore {
                     Ok(conn) => conn,
                     Err(e) => return Some(Err(e)),
                 };
-                let taken = rt::timeout(
-                    within,
-                    Box::pin(inner.acquire_spend(
+                let taken = tokio::select! {
+                    taken = Box::pin(inner.acquire_spend(
                         &backend,
                         &db_conn,
                         hold,
                         now_ms(),
                         Funding::MayConvert,
-                    )),
-                )
-                .await
-                .ok()?;
+                    )) => taken,
+                    () = give_up => return None,
+                };
                 Some(match taken {
                     Ok(prep) => prep
                         .release_unsent(&db_conn, &inner.bus)
