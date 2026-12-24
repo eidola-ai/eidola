@@ -3,7 +3,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use deadpool_postgres::{Manager, Pool};
+use deadpool_postgres::Pool;
 use eidola_server_accounts::{AppState, serve};
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::{Client, StatusCode};
@@ -43,7 +43,7 @@ impl TestDb {
             .unwrap();
         let mut config = eidola_billing::connection::parse_database_url(&url).unwrap();
         config.options(format!("-c search_path={schema},public"));
-        let pool = Pool::builder(Manager::new(config, tls))
+        let pool = eidola_billing::connection::pool_builder(config, tls)
             .max_size(8)
             .build()
             .unwrap();

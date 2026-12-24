@@ -4,7 +4,7 @@
 use std::num::NonZeroU32;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use deadpool_postgres::{Manager, Pool};
+use deadpool_postgres::Pool;
 use eidola_billing::issuance::{
     IssuanceRecord, PruneBatch, prune_issuance_batch, prune_retired_issuances,
     record_credential_issuance,
@@ -53,7 +53,7 @@ async fn fixture() -> Fixture {
     root.batch_execute(eidola_schema::SCHEMA).await.unwrap();
     let mut config = eidola_billing::connection::parse_database_url(&url).unwrap();
     config.options(format!("-c search_path={schema}"));
-    let pool = Pool::builder(Manager::new(config, tls))
+    let pool = eidola_billing::connection::pool_builder(config, tls)
         .max_size(8)
         .build()
         .unwrap();
@@ -1264,7 +1264,7 @@ async fn issuance_pruning_runs_in_bounded_batches_one_session_at_a_time() {
     .unwrap();
     let mut config = eidola_billing::connection::parse_database_url(&url).unwrap();
     config.options(format!("-c search_path={schema} -c role={role}"));
-    let accounts = Pool::builder(Manager::new(config, tls))
+    let accounts = eidola_billing::connection::pool_builder(config, tls)
         .max_size(2)
         .build()
         .unwrap();

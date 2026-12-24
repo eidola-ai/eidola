@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use deadpool_postgres::{Manager, Pool};
+use deadpool_postgres::Pool;
 use eidola_billing::service::BillingService;
 use eidola_billing::stripe::StripeClient;
 use eidola_billing_worker::runtime::work;
@@ -38,7 +38,7 @@ impl TestDb {
             .unwrap();
         let mut config = eidola_billing::connection::parse_database_url(&url).unwrap();
         config.options(format!("-c search_path={schema},public"));
-        let pool = Pool::builder(Manager::new(config, tls))
+        let pool = eidola_billing::connection::pool_builder(config, tls)
             .max_size(8)
             .build()
             .unwrap();

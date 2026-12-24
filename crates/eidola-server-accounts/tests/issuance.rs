@@ -12,7 +12,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use deadpool_postgres::{Hook, Manager, Pool};
+use deadpool_postgres::{Hook, Pool};
 use eidola_billing::store::{Purchase, Store};
 use eidola_common::issuance_authorization::{
     AuthorizationError, AuthorizationKey, AuthorizationKeys, IssuanceAuthorization,
@@ -77,7 +77,7 @@ impl TestDb {
                 Ok(())
             })
         };
-        let pool = Pool::builder(Manager::new(config, tls))
+        let pool = eidola_billing::connection::pool_builder(config, tls)
             .max_size(8)
             .post_create(count(&checkouts))
             .post_recycle(count(&checkouts))
@@ -676,6 +676,116 @@ async fn an_issuance_racing_its_own_retry_is_debited_once() {
     assert_eq!(stored[0].issuance_id, issued[0]);
     assert_eq!(db.balance(account).await, 4_000);
     drop(holder);
+    db.finish().await;
+}
+
+/// An issuance held behind the account lock past the statement limit fails
+/// with nothing debited, as any database error does, and its retry under the
+/// same idempotency key debits once the lock is free.
+#[tokio::test]
+#[ignore = "requires BILLING_TEST_DATABASE_URL"]
+async fn an_issuance_held_past_the_statement_limit_debits_nothing() {
+    use eidola_billing::connection::STATEMENT_TIMEOUT;
+
+    let db = TestDb::new().await;
+    let key_id = db.key(ISSUING.0, ISSUING.1, ISSUING.2).await;
+    let account = db.funded_account(5_000).await;
+    let record = async || {
+        db::record_credential_issuance(
+            &db::checkout(&db.pool).await.unwrap(),
+            account,
+            &[9u8; 32],
+            &[1u8; 32],
+            &key_id,
+            1_000,
+        )
+        .await
+    };
+
+    let mut holder = db.pool.get().await.unwrap();
+    let tx = holder.transaction().await.unwrap();
+    tx.execute(
+        "SELECT 1 FROM account WHERE id = $1 FOR UPDATE",
+        &[&account],
+    )
+    .await
+    .unwrap();
+    let held = tokio::time::timeout(STATEMENT_TIMEOUT + Duration::from_secs(3), record())
+        .await
+        .expect("an issuance waited past the statement limit");
+    assert!(held.is_err(), "{held:?}");
+    tx.rollback().await.unwrap();
+    assert_eq!(db.balance(account).await, 5_000);
+
+    assert!(matches!(
+        record().await.unwrap(),
+        IssuanceRecord::Issued { .. }
+    ));
+    assert!(matches!(record().await.unwrap(), IssuanceRecord::Stored(_)));
+    assert_eq!(db.balance(account).await, 4_000);
+    drop(holder);
+    db.finish().await;
+}
+
+/// Pruning runs under the same statement limit as a request: each batch is
+/// sized to finish far inside it. A batch held past it, here on a row lock,
+/// ends the pass with an error instead of holding a connection, keeps what
+/// earlier batches committed, and the next pass prunes what is left.
+#[tokio::test]
+#[ignore = "requires BILLING_TEST_DATABASE_URL"]
+async fn a_pruning_batch_held_past_the_statement_limit_leaves_the_rest_to_the_next_pass() {
+    use eidola_billing::connection::STATEMENT_TIMEOUT;
+
+    let db = TestDb::new().await;
+    let retired = db.key(ISSUING.0, ISSUING.1, ISSUING.2).await;
+    let account = db.funded_account(5_000).await;
+    db::record_credential_issuance(
+        &db::checkout(&db.pool).await.unwrap(),
+        account,
+        &[1u8; 32],
+        &[0u8; 32],
+        &retired,
+        100,
+    )
+    .await
+    .unwrap();
+    db.pool
+        .get()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE issuer_key SET issue_from = clock_timestamp() - interval '10 days', \
+             issue_until = clock_timestamp() - interval '9 days', \
+             accept_until = clock_timestamp() - interval '8 days' WHERE id = $1",
+            &[&retired],
+        )
+        .await
+        .unwrap();
+    let prune = || {
+        db::prune_expired_issuances(
+            &db.pool,
+            RETENTION_PAST_ACCEPT,
+            std::num::NonZeroU32::MIN,
+            Duration::ZERO,
+        )
+    };
+
+    let mut holder = db.pool.get().await.unwrap();
+    let held = holder.transaction().await.unwrap();
+    held.execute(
+        "SELECT 1 FROM credential_issuance WHERE issuer_key_id = $1 FOR UPDATE",
+        &[&retired],
+    )
+    .await
+    .unwrap();
+    let stalled = tokio::time::timeout(STATEMENT_TIMEOUT + Duration::from_secs(3), prune())
+        .await
+        .expect("a pruning batch waited past the statement limit");
+    assert!(stalled.is_err(), "{stalled:?}");
+    held.commit().await.unwrap();
+    drop(holder);
+
+    assert_eq!(prune().await.unwrap(), 1);
     db.finish().await;
 }
 
