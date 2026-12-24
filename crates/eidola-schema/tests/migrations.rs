@@ -1351,7 +1351,7 @@ impl Scratch {
 }
 
 /// What the account service and billing answer about every account: the
-/// account, balance, lots, ledger pages, terms accepted, purchases, refunds,
+/// account, balance, lots, ledger pages, terms not accepted, purchases, refunds,
 /// debts, closure, repairs, stored issuances, and where an issuance under each
 /// key stands. Only reads, and the issuance check's lock.
 async fn answers(pool: &deadpool_postgres::Pool) -> Vec<String> {
@@ -1417,8 +1417,10 @@ async fn answers(pool: &deadpool_postgres::Pool) -> Vec<String> {
         }
         let history = db::has_stripe_ledger_history(pool, account).await.unwrap();
         out.push(format!("{account} paid: {history}"));
-        let accepted = db::get_accepted_versions(&client, account).await.unwrap();
-        out.push(format!("{account} accepted: {accepted:?}"));
+        let terms = db::get_unaccepted_documents(&client, account)
+            .await
+            .unwrap();
+        out.push(format!("{account} terms not accepted: {terms:?}"));
         out.push(format!(
             "{account} purchases: {:?}",
             store.list_purchases(account).await

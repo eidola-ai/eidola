@@ -309,7 +309,8 @@ pub mod metrics {
     /// Terms-feed polls, by `document` (the fixed list in `terms`) and
     /// `outcome`: `recorded` (a new version), `unchanged`, `conflict` (a
     /// published version's bytes changed without a new version),
-    /// `record_failed` (the database write failed) or `fetch_failed`.
+    /// `record_failed` (the database write failed) or `fetch_failed` (the
+    /// source could not be fetched, or its front matter is not valid).
     pub static TERMS_FEED_POLLS: LazyLock<Counter<u64>> = LazyLock::new(|| {
         meter()
             .u64_counter("terms.feed.polls")
