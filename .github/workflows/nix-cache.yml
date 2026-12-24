@@ -47,7 +47,7 @@ jobs:
       - name: Install Nix
         # The artifacts workflow's apple job's installation, pin included
         # (see there).
-        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
           install_url: https://releases.nixos.org/nix/nix-2.32.4/install
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
@@ -112,7 +112,7 @@ jobs:
           echo "Root disk avail: $before -> $(df --output=avail -BG / | tail -1)"
 
       - name: Install Nix
-        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
           # The same Nix as the artifacts workflow's Linux builds.
           install_url: https://releases.nixos.org/nix/nix-2.32.4/install
