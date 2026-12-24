@@ -81,7 +81,7 @@ Upcoming notes to assess (read at candidate): {', '.join(info['notes']) or 'none
 """
 
 
-def validate(report, info):
+def validate(report, info, *, allow_incomplete=False):
     # Check the exact schema subset we use, including types and extra
     # fields, independently of the provider's structured-output support.
     def check(value, spec, field=None):
@@ -104,7 +104,7 @@ def validate(report, info):
                 raise ValueError("Control character in report")
 
     check(report, json.loads((REVIEWS / "promotion.schema.json").read_text()))
-    if not report["completed"] or any(report[k] != info[k] for k in ("base", "head")):
+    if (not allow_incomplete and not report["completed"]) or any(report[k] != info[k] for k in ("base", "head")):
         raise ValueError("Incomplete review or wrong commit range")
     if sorted(s["number"] for s in report["sections"]) != info["sections"]:
         raise ValueError("Expected exactly one assessment per privacy section")
@@ -120,20 +120,26 @@ def block(text):
     return "\n".join("    " + line for line in text.splitlines())
 
 
-def render(report, info, repo, run):
-    validate(report, info)
+def render(report, info, repo, run, *, allow_incomplete=False):
+    validate(report, info, allow_incomplete=allow_incomplete)
     base, head = info["base"], info["head"]
     url = f"https://github.com/{repo}"
     status = "material" if report["material"] else "advisory"
+    if not report["completed"]:
+        status = "incomplete-" + status
     lines = [
         f"<!-- eidola-review {run} {base} {head} {status} -->",
         "## Promotion review",
         f"[{info['tag']} → {head[:12]}]({url}/compare/{base}..{head}) · "
-        f"[Codex run]({url}/actions/runs/{run.replace('.', '/attempts/')}) · "
+        f"[OpenCode run]({url}/actions/runs/{run.replace('.', '/attempts/')}) · "
         f"[Instructions]({url}/blob/{head}/.github/reviews/promotion.md)",
         block(report["summary"]),
     ]
-    if report["material"]:
+    if not report["completed"]:
+        lines.insert(2, "**Incomplete review. Promotion is blocked. Investigate the gaps and re-run all jobs.**")
+        if report["material"]:
+            lines += ["### ⚠️ Material concerns remain relevant on rerun", *map(block, report["material"])]
+    elif report["material"]:
         lines += ["### ⚠️ Material concerns require a public response",
                   *map(block, report["material"]),
                   f"After investigating, a maintainer can explain the decision with "
@@ -168,7 +174,9 @@ if __name__ == "__main__":
         print(prompt(info))
     elif sys.argv[1] == "render":
         run = f"{os.environ['GITHUB_RUN_ID']}.{os.environ['GITHUB_RUN_ATTEMPT']}"
-        body = render(json.loads(os.environ["REPORT"]), info, os.environ["GITHUB_REPOSITORY"], run)
+        report = json.loads(os.environ["REPORT"])
+        body = render(report, info, os.environ["GITHUB_REPOSITORY"], run, allow_incomplete=True)
+        print("completed=" + json.dumps(report["completed"]))
         # Single-line JSON, never raw model output in an Actions command file.
         print("payload=" + json.dumps({"body": body}, ensure_ascii=False))
     else:

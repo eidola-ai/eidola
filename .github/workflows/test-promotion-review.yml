@@ -1,0 +1,29 @@
+name: Test promotion reviewer
+
+on:
+  pull_request:
+    branches: [next]
+    paths:
+      - .github/scripts/*promotion-review*
+      - .github/reviews/**
+      - .github/workflows/*promotion-review.yml
+
+permissions: {}
+
+jobs:
+  smoke:
+    name: Exercise OpenCode with a fake proxy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned OpenCode and sandbox
+        run: bash .github/scripts/install-promotion-review.sh
+      - name: Run offline fixtures and the sandboxed tool round trip
+        env:
+          TEST_OPENCODE: '1'
+        run: python3 -I .github/scripts/test-promotion-review.py

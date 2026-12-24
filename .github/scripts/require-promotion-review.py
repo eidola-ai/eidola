@@ -12,7 +12,7 @@ import runpy
 import subprocess
 
 RECEIPT = re.compile(
-    r"<!-- eidola-review (\d+\.\d+) ([a-f0-9]{40}) ([a-f0-9]{40}) (material|advisory) -->"
+    r"<!-- eidola-review (\d+\.\d+) ([a-f0-9]{40}) ([a-f0-9]{40}) (incomplete-)?(material|advisory) -->"
 )
 
 
@@ -31,8 +31,8 @@ def check(pr, sha, base, run, comments, command):
         if not match or match[2] != base or match[3] != sha:
             continue
         # Retrying the same candidate cannot silently erase an objection.
-        material |= match[4] == "material"
-        if match[1] == key:
+        material |= match[5] == "material"
+        if match[1] == key and not match[4]:
             current.append(comment["id"])
     if len(current) != 1 or current[0] >= command["id"]:
         raise ValueError("Wait for the current public review before requesting promotion")

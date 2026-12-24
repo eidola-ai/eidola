@@ -1,10 +1,14 @@
 """Offline fixtures. No provider, release credentials, GitHub or real PR required."""
 
 import json
+import os
 from pathlib import Path
 import runpy
+import subprocess
+import tempfile
+import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 HERE = Path(__file__).resolve().parent
 review = runpy.run_path(str(HERE / "promotion-review.py"))
@@ -116,6 +120,117 @@ class Promotion(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     promote(records, invalid)
             promote(records, "/promote 123.2 We accept this change.\nIt is disclosed in the notes.")
+
+    def test_publish_incomplete_without_a_receipt_and_retain_concerns(self):
+        def partial(run):
+            report = result(completed=False, material=["A concern"], gaps=["Missing evidence"])
+            body = review["render"](report, candidate(), "example/project", run, allow_incomplete=True)
+            self.assertIn("Promotion is blocked", body)
+            self.assertIn("Missing evidence", body)
+            self.assertNotIn("/promote", body)
+            return dict(comment(result()), body=body)
+
+        with self.assertRaises(ValueError):
+            promote([partial("123.2")], "/promote 123.2 Accepted")
+        records = [partial("123.1"), comment(result())]
+        with self.assertRaises(ValueError):
+            promote(records)
+        promote(records, "/promote 123.2 Investigated the earlier concern.")
+
+
+runner = runpy.run_path(str(HERE / "run-promotion-review.py"))
+MODEL = "kimi-k3-1-pro@review"
+
+
+class Reviewer(unittest.TestCase):
+    def test_final_event_and_inspection_required(self):
+        text = dict(type="text", part=dict(text="```json\n" + json.dumps(result()) + "\n```"))
+        tool = dict(type="tool_use", part=dict(state=dict(status="completed")))
+        stop = dict(type="step_finish", part=dict(reason="stop"))
+
+        def parse(*events):
+            return json.loads(runner["report"](map(json.dumps, events)))
+
+        self.assertEqual(parse(tool, text, stop), result())
+        for events in [(text, stop), (tool, text), (tool, text, stop, dict(type="error")),
+                       (tool, text, dict(type="retry"), stop), (tool, text, tool, stop),
+                       (tool, dict(type="text", part=dict(text="broken")), stop)]:
+            with self.assertRaises(ValueError):
+                parse(*events)
+
+    def test_relay_budget_and_isolation(self):
+        url = "https://example.org/v1"
+        with tempfile.TemporaryDirectory() as directory:
+            for bad in ["http://example.org/v1", url + "?token", "https://user@host/v1", ""]:
+                with self.assertRaises(ValueError):
+                    runner["Relay"](directory, MODEL, "prompt", bad, "fake")
+            with runner["Relay"](directory, MODEL, "prompt", url, "fake") as relay:
+                for bad in [dict(model="other", stream=True), dict(model=MODEL, stream=False)]:
+                    with self.assertRaises(ValueError):
+                        relay.prepare(bad)
+                relay.rounds = runner["TOOL_ROUNDS"]
+                data = json.loads(relay.prepare(dict(model=MODEL, messages=[], stream=True,
+                                                     tools=["tool"], tool_choice="auto")))
+                self.assertNotIn("tools", data)
+                self.assertNotIn("tool_choice", data)
+                self.assertIn("completed to false", data["messages"][-1]["content"])
+                relay.requests = runner["MAX_REQUESTS"]
+                with self.assertRaises(ValueError):
+                    relay.prepare(data)
+        with patch.dict(os.environ, EIDOLA_REVIEW_API_KEY="do-not-pass", GITHUB_OUTPUT="/host/output"):
+            child = runner["environment"](MODEL)
+        self.assertNotIn("do-not-pass", str(child))
+        self.assertNotIn("GITHUB_OUTPUT", child)
+
+    @unittest.skipUnless(os.getenv("TEST_OPENCODE"), "only in the Linux sandbox smoke test")
+    def test_sandboxed_git_call_and_stream(self):
+        # Use the installed CLI, the real sandbox, and both sides of the socket.
+        # Replace only the outbound HTTPS connection. No deployment or credentials.
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        observed = []
+
+        def chunk(delta, reason=None):
+            choice = dict(index=0, delta=delta, finish_reason=reason)
+            event = dict(id="chatcmpl-1", model=MODEL, object="chat.completion.chunk",
+                         created=1, choices=[choice])
+            return ("data: " + json.dumps(event) + "\n\n").encode()
+
+        def upstream(host, port, timeout):
+            connection = MagicMock()
+
+            def request(verb, path, body, headers):
+                data = json.loads(body)
+                observed.append((host, verb, path, headers["Authorization"], data["model"]))
+                last = data["messages"][-1]
+                if last["role"] == "tool":
+                    answer = json.dumps(result(head=last["content"].strip()))
+                    parts = [chunk(dict(role="assistant", content=answer)), chunk({}, "stop")]
+                else:
+                    args = dict(command="git rev-parse HEAD", description="Read candidate commit")
+                    call = dict(index=0, id="call_1", type="function",
+                                function=dict(name="shell", arguments=json.dumps(args)))
+                    parts = [chunk(dict(role="assistant", tool_calls=[call])), chunk({}, "tool_calls")]
+                response = connection.getresponse.return_value
+                response.status = 200
+                response.__iter__.return_value = iter(parts + [b"data: [DONE]\n\n"])
+
+            connection.request.side_effect = request
+            return connection
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            runner["Handler"].do_POST.__globals__, HTTPSConnection=upstream
+        ), runner["Relay"](directory, MODEL, "Inspect HEAD", "https://proxy.invalid/v1", "fake") as relay:
+            threading.Thread(target=relay.serve_forever, daemon=True).start()
+            try:
+                command = runner["sandbox"](Path(os.environ["RUNNER_TEMP"]) / "opencode",
+                                            directory, MODEL, "Inspect HEAD")
+                events = subprocess.check_output(command, env=runner["environment"](MODEL),
+                                                 stdin=subprocess.DEVNULL, timeout=90)
+            finally:
+                relay.shutdown()
+        self.assertEqual(observed, [("proxy.invalid", "POST", "/v1/chat/completions",
+                                     "Bearer fake", MODEL)] * 2)
+        self.assertEqual(json.loads(runner["report"](events.splitlines())), result(head=head))
 
 
 if __name__ == "__main__":
