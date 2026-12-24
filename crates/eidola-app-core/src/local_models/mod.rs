@@ -78,8 +78,19 @@ pub(crate) mod rows;
 mod detect;
 #[cfg(feature = "desktop")]
 mod engine;
+mod failure;
 #[cfg(feature = "desktop")]
 pub(crate) use engine::*;
+pub use failure::{LoadRefusal, LocalModelFailure, SaveStep};
+
+pub(crate) fn load_refused(model: Option<&str>, refusal: LoadRefusal) -> crate::error::AppError {
+    crate::error::AppError::LocalEngine {
+        failure: LocalModelFailure::EngineLoadRefused {
+            model: model.map(str::to_string),
+            refusal,
+        },
+    }
+}
 #[cfg(feature = "desktop")]
 mod gguf;
 
@@ -340,7 +351,14 @@ pub struct LocalModelInfo {
     pub status: LocalModelStatus,
     /// The most recent download/load failure for this slug, until a retry
     /// replaces it. Surfaced so failures are visible, never silent.
+    ///
+    /// The English a log or the CLI shows; [`Self::failure`] is the same thing
+    /// for a surface that words it itself.
     pub last_error: Option<String>,
+    /// [`Self::last_error`] as data, set whenever it is. `None` beside a
+    /// `last_error` only from another version's control socket.
+    #[serde(default)]
+    pub failure: Option<LocalModelFailure>,
     /// True exactly for an added model whose file is present.
     ///
     /// A snapshot's rows are not all added models: one is *synthesized* for

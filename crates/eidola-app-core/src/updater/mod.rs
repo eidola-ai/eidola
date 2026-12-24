@@ -218,8 +218,15 @@ pub fn release_page_url(releases_url: &str, tag: &str) -> String {
 /// say so.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReleaseCheckError {
-    /// The bytes could not be fetched. Not a security signal.
+    /// The bytes could not be fetched, for a reason only in words. Not a
+    /// security signal.
     Unreachable(String),
+    /// The bytes could not be fetched, and `cause` says why as data. Not a
+    /// security signal.
+    Unanswered {
+        cause: crate::updates::CheckFailure,
+        message: String,
+    },
     /// The bytes were fetched, or were missing where the release said they
     /// would be, and the release does not verify.
     Rejected(String),
@@ -237,7 +244,18 @@ impl ReleaseCheckError {
         match self {
             ReleaseCheckError::Unreachable(m)
             | ReleaseCheckError::Rejected(m)
+            | Self::Unanswered { message: m, .. }
             | Self::Insufficient { reason: m, .. } => m,
+        }
+    }
+
+    /// Why a check this error ended reached no verdict.
+    pub fn check_failure(&self) -> crate::updates::CheckFailure {
+        use crate::updates::CheckFailure;
+        match self {
+            Self::Unanswered { cause, .. } => cause.clone(),
+            Self::Unreachable(_) => CheckFailure::Other,
+            Self::Rejected(_) | Self::Insufficient { .. } => CheckFailure::Unreadable,
         }
     }
 }
@@ -271,15 +289,20 @@ impl From<AppError> for ReleaseCheckError {
 
 /// How one fetch failed, before a caller decides what that means.
 ///
-/// `Missing` is kept apart from `Unreachable` because the two callers read it
+/// `Missing` is kept apart from `Unanswered` because the two callers read it
 /// differently: for discovery, a missing `release.json` means nothing is
 /// marked latest; for a file a release names, a missing file is a release
 /// that does not hold together.
 #[derive(Debug)]
 pub(crate) enum FetchFailure {
+    /// The file could not be read at all (a fixture's).
+    Unreachable(String),
     /// Transport failure, a timeout, or a status that says the server could
     /// not answer (a 5xx, a rate limit, an authorization wall).
-    Unreachable(String),
+    Unanswered {
+        cause: crate::updates::CheckFailure,
+        message: String,
+    },
     /// The server answered that there is no such file (404 or 410).
     Missing(String),
     /// The server answered with something this will not read: a body over
@@ -291,7 +314,10 @@ pub(crate) enum FetchFailure {
 impl FetchFailure {
     fn message(&self) -> &str {
         match self {
-            FetchFailure::Unreachable(m) | FetchFailure::Missing(m) | FetchFailure::Refused(m) => m,
+            FetchFailure::Unreachable(m)
+            | FetchFailure::Unanswered { message: m, .. }
+            | FetchFailure::Missing(m)
+            | FetchFailure::Refused(m) => m,
         }
     }
 }
@@ -306,6 +332,9 @@ impl From<FetchFailure> for ReleaseCheckError {
     fn from(f: FetchFailure) -> Self {
         match f {
             FetchFailure::Unreachable(m) => ReleaseCheckError::Unreachable(m),
+            FetchFailure::Unanswered { cause, message } => {
+                ReleaseCheckError::Unanswered { cause, message }
+            }
             FetchFailure::Missing(m) | FetchFailure::Refused(m) => ReleaseCheckError::Rejected(m),
         }
     }
@@ -1647,6 +1676,7 @@ async fn fetch_url_network_with(
     max_bytes: u64,
     stall: std::time::Duration,
 ) -> Result<Vec<u8>, FetchFailure> {
+    use crate::updates::CheckFailure;
     use futures_util::StreamExt;
 
     // Connecting is bounded on the client and each body read is bounded
@@ -1666,17 +1696,24 @@ async fn fetch_url_network_with(
     {
         Ok(sent) => sent.map_err(|e| {
             let malformed = e.is_builder() || e.target_refusal().is_some();
-            let message = format!("GET {label}: {}", crate::error::request_error_text(e));
+            let reason = crate::error::request_error_text(e);
+            let message = format!("GET {label}: {reason}");
             if malformed {
                 FetchFailure::Refused(message)
             } else {
-                FetchFailure::Unreachable(message)
+                FetchFailure::Unanswered {
+                    cause: CheckFailure::Unreachable { reason },
+                    message,
+                }
             }
         })?,
         Err(_) => {
-            return Err(FetchFailure::Unreachable(format!(
-                "{label} sent no response headers within {headers_within:?}"
-            )));
+            return Err(FetchFailure::Unanswered {
+                cause: CheckFailure::Silent {
+                    seconds: headers_within.as_secs(),
+                },
+                message: format!("{label} sent no response headers within {headers_within:?}"),
+            });
         }
     };
     let status = resp.status();
@@ -1700,17 +1737,21 @@ async fn fetch_url_network_with(
         let next = match crate::rt::timeout(stall, stream.next()).await {
             Ok(next) => next,
             Err(_) => {
-                return Err(FetchFailure::Unreachable(format!(
-                    "{label} stopped sending for {stall:?}"
-                )));
+                return Err(FetchFailure::Unanswered {
+                    cause: CheckFailure::Silent {
+                        seconds: stall.as_secs(),
+                    },
+                    message: format!("{label} stopped sending for {stall:?}"),
+                });
             }
         };
         let Some(chunk) = next else { break };
         let chunk = chunk.map_err(|e| {
-            FetchFailure::Unreachable(format!(
-                "reading {label} body: {}",
-                crate::error::request_error_text(e)
-            ))
+            let reason = crate::error::request_error_text(e);
+            FetchFailure::Unanswered {
+                message: format!("reading {label} body: {reason}"),
+                cause: CheckFailure::Unreachable { reason },
+            }
         })?;
         if bytes.len() as u64 + chunk.len() as u64 > max_bytes {
             return Err(FetchFailure::Refused(format!(
@@ -1729,7 +1770,12 @@ async fn fetch_url_network_with(
             if status == http::StatusCode::NOT_FOUND || status == http::StatusCode::GONE {
                 FetchFailure::Missing(message)
             } else {
-                FetchFailure::Unreachable(message)
+                FetchFailure::Unanswered {
+                    cause: CheckFailure::Status {
+                        status: status.as_u16(),
+                    },
+                    message,
+                }
             },
         );
     }

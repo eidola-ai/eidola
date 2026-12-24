@@ -79,9 +79,9 @@ pub use eidola_common::model_reference;
 pub use eidola_common::prompt_rules::ReasoningEffort;
 use error::{AppError, IssuerKeyRefusal};
 pub use local_models::{
-    DetectedLocalModel, LocalModelInfo, LocalModelIntegrity, LocalModelOrigin, LocalModelSource,
-    LocalModelSpec, LocalModelStatus, LocalModelsState, ModelDownloadTarget, RunningEngine,
-    resolve_model_download,
+    DetectedLocalModel, LoadRefusal, LocalModelFailure, LocalModelInfo, LocalModelIntegrity,
+    LocalModelOrigin, LocalModelSource, LocalModelSpec, LocalModelStatus, LocalModelsState,
+    ModelDownloadTarget, RunningEngine, SaveStep, resolve_model_download,
 };
 pub use socks::{
     SocksCredentials, SocksEndpoint, SocksFailure, SocksPoolInfo, SocksPreset, SocksProvider,
@@ -3595,6 +3595,7 @@ impl Inner {
         let Some(offered) = offered else {
             let status = updates::InstallStatus::Failed {
                 version: None,
+                cause: updates::InstallFailure::NothingOffered,
                 message: "no verified update is on offer; check for updates first".into(),
             };
             self.set_desktop_update_status(status.clone());
@@ -3602,8 +3603,15 @@ impl Inner {
         };
         let kind = install_kind::detect(install_kind::running_program());
         if let Err(e) = desktop::installable(&kind) {
-            let status = updates::InstallStatus::NotInstallable {
-                reason: e.to_string(),
+            let status = match e {
+                desktop::DesktopInstallError::NotInstallable { refusal, reason } => {
+                    updates::InstallStatus::NotInstallable { refusal, reason }
+                }
+                other => updates::InstallStatus::Failed {
+                    version: Some(offered.version.clone()),
+                    cause: other.cause(),
+                    message: other.to_string(),
+                },
             };
             self.set_desktop_update_status(status.clone());
             return status;
@@ -3611,12 +3619,17 @@ impl Inner {
         self.set_desktop_update_status(updates::InstallStatus::Downloading {
             version: offered.version.clone(),
         });
-        let failed = |message: String| updates::InstallStatus::Failed {
+        let failed = |(cause, message)| updates::InstallStatus::Failed {
             version: Some(offered.version.clone()),
+            cause,
             message,
         };
+        let stopped = |e: desktop::DesktopInstallError| (e.cause(), e.to_string());
         let status = async {
-            let client = self.update_client().await.map_err(|e| e.to_string())?;
+            let client = self
+                .update_client()
+                .await
+                .map_err(|e| (updates::InstallFailure::of_client(&e), e.to_string()))?;
             let fetcher = updater::Fetcher::Network(client);
             let releases_url = self.load_config().update_releases_url();
             let pending = match desktop::prepare(
@@ -3627,7 +3640,7 @@ impl Inner {
                 &kind,
             )
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(stopped)?
             {
                 desktop::DesktopUpdate::Available(p) => p,
                 desktop::DesktopUpdate::UpToDate { .. } => {
@@ -3641,11 +3654,17 @@ impl Inner {
                 || pending.summary().approval_digest(pending.manifest_sha256())
                     != offered.approval_digest()
             {
-                return Err(format!(
-                    "the release found now ({}) is not the one the last check offered ({}); \
-                     check for updates again",
-                    pending.version(),
-                    offered.version
+                return Err((
+                    updates::InstallFailure::OfferChanged {
+                        found: pending.version().to_string(),
+                        offered: offered.version.clone(),
+                    },
+                    format!(
+                        "the release found now ({}) is not the one the last check offered ({}); \
+                         check for updates again",
+                        pending.version(),
+                        offered.version
+                    ),
                 ));
             }
             // Whatever an earlier process left here is this module's own
@@ -3662,7 +3681,7 @@ impl Inner {
             let ready = pending
                 .download(&fetcher, &updates_dir)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(stopped)?;
             let version = ready.version().to_string();
             let mut cell = self
                 .desktop_update
@@ -3717,10 +3736,12 @@ impl Inner {
             }
             Ok(Err(e)) => updates::InstallStatus::Failed {
                 version: Some(version),
+                cause: e.cause(),
                 message: e.to_string(),
             },
             Err(e) => updates::InstallStatus::Failed {
                 version: Some(version),
+                cause: updates::InstallFailure::Interrupted,
                 message: format!("the install task failed: {e}"),
             },
         };
@@ -3741,6 +3762,7 @@ impl Inner {
             }
             Err(e) => updates::CheckOutcome::Settled(updates::UpdateCheckResult::CheckFailed {
                 message: format!("constructing HTTPS client: {e}"),
+                cause: updates::CheckFailure::of_client(&e),
             }),
         };
 
@@ -9781,10 +9803,12 @@ impl Inner {
                         self.load_local_model(model).await?;
                         self.local
                             .lease_engine(&backend.id, &mref.model)
-                            .ok_or_else(|| AppError::LocalModel {
-                                message: format!(
-                                    "`{model}` was unloaded while the request was starting"
-                                ),
+                            .ok_or_else(|| AppError::LocalEngine {
+                                failure: crate::LocalModelFailure::EngineLoadStopped {
+                                    message: format!(
+                                        "`{model}` was unloaded while the request was starting"
+                                    ),
+                                },
                             })?
                     }
                 };
@@ -15135,6 +15159,7 @@ impl AppCore {
                 checked_at_ms: now_ms(),
                 result: updates::UpdateCheckResult::CheckFailed {
                     message: format!("update check task failed: {e}"),
+                    cause: updates::CheckFailure::Other,
                 },
             },
         }
@@ -15181,10 +15206,13 @@ impl AppCore {
             )));
         }
         let releases_url = self.inner.load_config().update_releases_url();
-        let fetcher = self
-            .update_fetcher()
-            .await
-            .map_err(|e| updater::ReleaseCheckError::Unreachable(e.to_string()))?;
+        let fetcher =
+            self.update_fetcher()
+                .await
+                .map_err(|e| updater::ReleaseCheckError::Unanswered {
+                    cause: updates::CheckFailure::of_client(&e),
+                    message: e.to_string(),
+                })?;
         updater::mobile::prepare(
             &fetcher,
             &releases_url,
@@ -15265,6 +15293,7 @@ impl AppCore {
             .await
             .unwrap_or_else(|e| updates::InstallStatus::Failed {
                 version: None,
+                cause: updates::InstallFailure::Interrupted,
                 message: format!("the download task failed: {e}"),
             })
     }
@@ -15281,6 +15310,7 @@ impl AppCore {
             .await
             .unwrap_or_else(|e| updates::InstallStatus::Failed {
                 version: None,
+                cause: updates::InstallFailure::Interrupted,
                 message: format!("the install task failed: {e}"),
             })
     }
@@ -17235,6 +17265,17 @@ impl AppCore {
     #[cfg(all(feature = "test-support", feature = "desktop"))]
     pub fn test_pause_at_load_checkpoints(&self, pause: std::time::Duration) {
         self.inner.local.set_load_pause_for_test(pause);
+    }
+
+    /// Test-only seam: hold every caller that joins another's engine load, as
+    /// it joins and again once the engine is ready and before it is leased.
+    /// Each stop sends a resume handle down the returned channel.
+    #[doc(hidden)]
+    #[cfg(all(feature = "test-support", feature = "desktop"))]
+    pub fn test_open_engine_join_window(
+        &self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>> {
+        self.inner.local.open_join_window_for_test()
     }
 
     /// Test-only seam: shorten the engine readiness budget (five minutes in

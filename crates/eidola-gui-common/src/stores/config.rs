@@ -646,6 +646,16 @@ impl ConfigStore {
         })
     }
 
+    /// The language the app is in: a shipped locale's tag, or `None` to follow
+    /// the system. The locale reacts via its config observation
+    /// (`i18n::wire_config`), not from here.
+    pub fn set_language(&mut self, tag: Option<&str>, cx: &mut Context<Self>) {
+        let tag = tag.map(str::to_string);
+        self.write(eidola_app_core::EIDOLA_BACKEND_ID, cx, |c, _| {
+            c.set_language(tag)
+        });
+    }
+
     /// Circadian day/night axis (`appearance`). The theme reacts via its
     /// config observation (`theme::wire_config`), not from here.
     pub fn set_appearance(

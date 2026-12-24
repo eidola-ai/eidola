@@ -446,6 +446,7 @@ impl DelegationFailure {
             | AppError::Database { .. }
             | AppError::DatabaseInUse { .. }
             | AppError::LocalModel { .. }
+            | AppError::LocalEngine { .. }
             | AppError::Update { .. } => Self::Unfinished,
         }
     }

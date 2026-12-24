@@ -670,6 +670,7 @@ fn register_updates(s: &mut Snapshots) {
         let core = updates_stores(cx, |c| {
             c.update_check = Some(snapshot(UpdateCheckResult::CheckFailed {
                 message: "GET https://api.github.com/...: connection timed out".into(),
+                cause: Default::default(),
             }));
         });
         cx.new(|cx| UpdatesView::new(core, window, cx))
@@ -873,7 +874,7 @@ fn library_stores(cx: &mut App) -> Stores {
 
 fn register_library(s: &mut Snapshots) {
     s.add("library_empty", size(px(520.), px(620.)), |window, cx| {
-        let stores = stub_stores(cx, |_| {});
+        let stores = stub_stores(cx, |s| s.spaces_listed = true);
         cx.new(|cx| LibraryView::new(stores, window, cx))
     });
 
@@ -917,7 +918,7 @@ fn settings_stores(cx: &mut App) -> Stores {
                 },
                 BalancePoolInfo {
                     amount: 1_200_000,
-                    source: "topup".into(),
+                    source: "purchase".into(),
                     expires_at: None,
                 },
             ],
@@ -1135,6 +1136,7 @@ fn settings_backends_stores(cx: &mut App) -> Stores {
                     source_url: None,
                     status: LocalModelStatus::Available,
                     last_error: None,
+                    failure: None,
                     on_disk: true,
                     spec: None,
                     origin: eidola_app_core::LocalModelOrigin::Managed,
@@ -1155,6 +1157,7 @@ fn settings_backends_stores(cx: &mut App) -> Stores {
                         pinned: true,
                     },
                     last_error: None,
+                    failure: None,
                     on_disk: true,
                     spec: None,
                     origin: eidola_app_core::LocalModelOrigin::Managed,

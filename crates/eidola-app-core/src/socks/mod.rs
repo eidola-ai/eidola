@@ -349,7 +349,6 @@ fn digest(proxies: &[SocksProxy]) -> String {
 /// detail for a log.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-#[non_exhaustive]
 pub enum SocksFailure {
     /// The pool has no proxies.
     EmptyPool,

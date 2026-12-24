@@ -275,15 +275,15 @@ pub(crate) type EngineKey = (String, String);
 /// row itself cannot otherwise remember. It is `None` for an engine-load
 /// failure, whose `.gguf` is on disk and whose retry is an ordinary Load.
 pub(crate) struct EngineFailure {
-    pub(crate) message: String,
+    pub(crate) failure: LocalModelFailure,
     pub(crate) source_url: Option<String>,
 }
 
 impl EngineFailure {
     /// A failure with no way back to a download — every load-side failure.
-    fn load(message: impl Into<String>) -> Self {
+    fn load(failure: LocalModelFailure) -> Self {
         Self {
-            message: message.into(),
+            failure,
             source_url: None,
         }
     }
@@ -329,6 +329,11 @@ pub(crate) struct LocalRuntime {
     /// ([`Self::pause_at_load_checkpoint`]).
     #[cfg(feature = "test-support")]
     load_pause: StdMutex<Option<std::time::Duration>>,
+    /// Test-only rendezvous at both ends of a wait for another caller's load
+    /// ([`Self::pause_in_join_window`]).
+    #[cfg(feature = "test-support")]
+    join_window:
+        StdMutex<Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
     /// Test-only count of `llama-server` processes actually started.
     ///
     /// The witness a test needs for "nothing was executed": a child that is
@@ -445,16 +450,15 @@ impl LocalRuntime {
     /// (or the authorized one has been retired since). Asked under the engines
     /// lock, for the warming-engine shortcut's sake — joining a load by slug
     /// would wait on the replacement's engine and then serve from it.
-    fn engine_joinable(&self, key: &EngineKey, epoch: BackendEpoch) -> Result<bool, String> {
+    fn engine_joinable(&self, key: &EngineKey, epoch: BackendEpoch) -> Result<bool, LoadRefusal> {
         let engines = self.engines.lock().expect("engines lock");
         let current = self.epoch_locked(&key.0);
         match engines.get(key) {
             None if current == epoch.0 => Ok(false),
             Some(entry) if current == epoch.0 && entry.epoch == epoch.0 => Ok(true),
-            _ => Err(format!(
-                "backend `{}` changed while the model was loading — try again",
-                key.0
-            )),
+            _ => Err(LoadRefusal::BackendChanged {
+                backend: key.0.clone(),
+            }),
         }
     }
 
@@ -515,14 +519,14 @@ impl LocalRuntime {
         shutdown: tokio::sync::oneshot::Sender<()>,
         epoch: BackendEpoch,
         sha256: &str,
-    ) -> Result<Option<(EngineInstance, Reserved)>, String> {
+    ) -> Result<Option<(EngineInstance, Reserved)>, LoadRefusal> {
         let mut engines = self.engines.lock().expect("engines lock");
         // The shutdown authority is checked *here*, inside the reservation's
         // critical section and under the same lock the drain takes — not by
         // the caller before its `await`s, which is exactly the window that
         // would let a mid-flight load spawn a subprocess after the drain.
         if self.shutting_down.load(Ordering::SeqCst) {
-            return Err("Eidola is shutting down".into());
+            return Err(LoadRefusal::Quitting);
         }
         // Same shape, different authority: this load resolved its directory
         // and engine binary from a backend row that has since been removed,
@@ -531,10 +535,9 @@ impl LocalRuntime {
         // name. Refused here, inside the critical section the retirement's
         // own sweep takes.
         if self.epoch_locked(&key.0) != epoch.0 {
-            return Err(format!(
-                "backend `{}` changed while the model was loading — try again",
-                key.0
-            ));
+            return Err(LoadRefusal::BackendChanged {
+                backend: key.0.clone(),
+            });
         }
         if engines.contains_key(key) {
             return Ok(None);
@@ -551,9 +554,9 @@ impl LocalRuntime {
         while engines.values().any(|e| e.port == port) {
             picks += 1;
             if picks > MAX_PORT_PICKS {
-                return Err("no loopback port free of the other engines".into());
+                return Err(LoadRefusal::NoPort { detail: None });
             }
-            port = pick_free_port().map_err(|e| e.to_string())?;
+            port = pick_free_port()?;
         }
         let snapshot: Vec<EngineUsage> = engines
             .iter()
@@ -670,13 +673,13 @@ impl LocalRuntime {
     /// gets the message over its own channel (`ready_tx`), and a second caller
     /// that joined the load reads "the engine load was cancelled" from
     /// [`Inner::await_engine_ready`] — which is what actually happened.
-    fn fail_instance(&self, key: &EngineKey, instance: EngineInstance, message: String) {
+    fn fail_instance(&self, key: &EngineKey, instance: EngineInstance, failure: LocalModelFailure) {
         self.if_still_registered(key, instance, |entry| {
             entry.remove();
             self.failures
                 .lock()
                 .expect("failures lock")
-                .insert(key.clone(), EngineFailure::load(message));
+                .insert(key.clone(), EngineFailure::load(failure));
         });
     }
 
@@ -852,6 +855,33 @@ impl LocalRuntime {
     #[cfg(feature = "test-support")]
     pub(crate) fn set_load_pause_for_test(&self, pause: std::time::Duration) {
         *self.load_pause.lock().expect("load pause lock") = Some(pause);
+    }
+
+    /// Stop in the join window, when a test has opened one: as a caller joins
+    /// a load in flight, and again once that load is ready and before the
+    /// caller leases its engine. An unload can land in either gap, and a test
+    /// drives one there by holding the caller at it. Compiled only into test
+    /// builds.
+    #[cfg(feature = "test-support")]
+    async fn pause_in_join_window(&self) {
+        let window = self.join_window.lock().expect("join window lock").clone();
+        if let Some(window) = window {
+            let (resume, resumed) = tokio::sync::oneshot::channel();
+            if window.send(resume).is_ok() {
+                let _ = resumed.await;
+            }
+        }
+    }
+
+    /// Test seam: see [`Self::pause_in_join_window`].
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub(crate) fn open_join_window_for_test(
+        &self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        *self.join_window.lock().expect("join window lock") = Some(tx);
+        rx
     }
 
     /// Test seam: see [`Self::detection_home`].
@@ -1075,14 +1105,12 @@ fn plan_evictions(
     required: u64,
     budget: u64,
     engines: &[EngineUsage],
-) -> Result<Vec<EngineKey>, String> {
-    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+) -> Result<Vec<EngineKey>, LoadRefusal> {
     if required > budget {
-        return Err(format!(
-            "the model needs ~{:.1} GiB but the memory budget is {:.1} GiB",
-            gib(required),
-            gib(budget)
-        ));
+        return Err(LoadRefusal::TooLarge {
+            needed: required,
+            budget,
+        });
     }
     let in_use: u64 = engines.iter().map(|e| e.footprint).sum();
     let mut free = budget.saturating_sub(in_use);
@@ -1112,12 +1140,10 @@ fn plan_evictions(
             .filter(|e| e.pinned || e.in_flight > 0 || e.warming)
             .map(|e| e.footprint)
             .sum();
-        Err(format!(
-            "the model needs ~{:.1} GiB, but ~{:.1} GiB is held by pinned or in-use models — \
-             unpin or unload one in Settings → Backends",
-            gib(required),
-            gib(held)
-        ))
+        Err(LoadRefusal::NoRoom {
+            needed: required,
+            held,
+        })
     }
 }
 
@@ -1369,18 +1395,13 @@ const MAX_PORT_PICKS: u32 = 8;
 /// back. The port is free when this returns and not held: two engines of this
 /// process are kept apart by the reservation ([`LocalRuntime::reserve_engine`]),
 /// and another process binding it first fails the engine's start honestly.
-fn pick_free_port() -> Result<u16, AppError> {
-    let listener =
-        std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|e| AppError::LocalModel {
-            message: format!("no free loopback port: {e}"),
-        })?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| AppError::LocalModel {
-            message: format!("no free loopback port: {e}"),
-        })?
-        .port();
-    Ok(port)
+fn pick_free_port() -> Result<u16, LoadRefusal> {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|listener| listener.local_addr())
+        .map(|address| address.port())
+        .map_err(|e| LoadRefusal::NoPort {
+            detail: Some(e.to_string()),
+        })
 }
 
 // ============================================================================
@@ -1501,13 +1522,15 @@ impl Inner {
                         add_downloaded_row(&conn, &dir, &file_name, &slug_task, &entry, sha256)
                             .await
                             .map_err(|e| EngineFailure {
-                                message: format!("downloaded, but could not be added: {e}"),
+                                failure: LocalModelFailure::DownloadNotAdded {
+                                    detail: e.to_string(),
+                                },
                                 source_url: None,
                             })
                     }
                     Ok(None) => Ok(()),
-                    Err(e) => Err(EngineFailure {
-                        message: e.to_string(),
+                    Err(failure) => Err(EngineFailure {
+                        failure,
                         source_url: Some(retry_url),
                     }),
                 };
@@ -1766,7 +1789,7 @@ impl Inner {
         if self
             .local
             .engine_joinable(&key, epoch)
-            .map_err(|message| AppError::LocalModel { message })?
+            .map_err(|refusal| load_refused(None, refusal))?
         {
             drop(checking);
             if self.local.ready_engine(&backend_id, &slug).is_some() {
@@ -1776,18 +1799,18 @@ impl Inner {
         }
 
         if backend.kind != crate::backends::BackendKind::Local.as_str() {
-            return Err(AppError::LocalModel {
-                message: format!("backend `{backend_id}` does not serve local engines"),
-            });
+            return Err(load_refused(
+                None,
+                LoadRefusal::WrongBackend {
+                    backend: backend_id,
+                },
+            ));
         }
         let model_path = gated.parts[0].clone();
-        let engine = resolve_local_engine(&cfg).ok_or_else(|| AppError::LocalModel {
-            message: "this build doesn't include the bundled inference engine — set \
-                      `llama_server_path` in config to point at a `llama-server` binary"
-                .into(),
-        })?;
+        let engine =
+            resolve_local_engine(&cfg).ok_or_else(|| load_refused(None, LoadRefusal::NoEngine))?;
 
-        let port = pick_free_port()?;
+        let port = pick_free_port().map_err(|refusal| load_refused(None, refusal))?;
         // The alias equals the selectable model id, so a chat body's
         // `model` field matches what the engine expects verbatim.
         let model_id = engine_model_id(&backend_id, &slug);
@@ -1815,9 +1838,7 @@ impl Inner {
                 epoch,
                 &gated.row.accepted.sha256,
             )
-            .map_err(|message| AppError::LocalModel {
-                message: format!("cannot load `{model_id}`: {message}"),
-            })?;
+            .map_err(|refusal| load_refused(Some(&model_id), refusal))?;
         drop(checking);
         let Some((instance, reserved)) = reserved else {
             // Raced another load between the presence check and here — join
@@ -1869,10 +1890,10 @@ impl Inner {
             );
         }
 
-        let key_file =
-            EngineKeyFile::write(&self.data_dir, &secret).map_err(|e| AppError::LocalModel {
-                message: format!("writing the engine's key file: {e}"),
-            })?;
+        let key_file = EngineKeyFile::write(&self.data_dir, &secret).map_err(|e| {
+            let detail = e.to_string();
+            load_refused(None, LoadRefusal::KeyNotWritten { detail })
+        })?;
         let mut command = tokio::process::Command::new(&engine);
         command
             .arg("-m")
@@ -1894,7 +1915,7 @@ impl Inner {
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
 
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), LocalModelFailure>>();
         let bus = self.bus.clone();
         let local = self.local.clone();
         // Refuses redirects: the key check sends the engine's key.
@@ -1923,9 +1944,9 @@ impl Inner {
 
         match ready_rx.await {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(message)) => Err(AppError::LocalModel { message }),
-            Err(_) => Err(AppError::LocalModel {
-                message: "engine supervisor exited before the model became ready".into(),
+            Ok(Err(failure)) => Err(AppError::LocalEngine { failure }),
+            Err(_) => Err(AppError::LocalEngine {
+                failure: load_stopped("engine supervisor exited before the model became ready"),
             }),
         }
     }
@@ -1934,26 +1955,32 @@ impl Inner {
     /// `Ok`, entry gone (load failed / unloaded) → the recorded failure, or
     /// a timeout mirroring the loader's own budget.
     async fn await_engine_ready(&self, key: &EngineKey) -> Result<(), AppError> {
+        #[cfg(feature = "test-support")]
+        self.local.pause_in_join_window().await;
         let budget = self.local.ready_timeout();
         let deadline = std::time::Instant::now() + budget;
         loop {
             if self.local.ready_engine(&key.0, &key.1).is_some() {
+                #[cfg(feature = "test-support")]
+                self.local.pause_in_join_window().await;
                 return Ok(());
             }
             if !self.local.engine_present(key) {
-                let message = self
+                let failure = self
                     .local
                     .failures
                     .lock()
                     .expect("failures lock")
                     .get(key)
-                    .map(|f| f.message.clone())
-                    .unwrap_or_else(|| "the engine load was cancelled".into());
-                return Err(AppError::LocalModel { message });
+                    .map(|f| f.failure.clone())
+                    .unwrap_or_else(|| load_stopped("the engine load was cancelled"));
+                return Err(AppError::LocalEngine { failure });
             }
             if std::time::Instant::now() >= deadline {
-                return Err(AppError::LocalModel {
-                    message: format!("engine did not become ready within {}s", budget.as_secs()),
+                return Err(AppError::LocalEngine {
+                    failure: LocalModelFailure::EngineStillLoading {
+                        seconds: budget.as_secs(),
+                    },
                 });
             }
             tokio::time::sleep(ENGINE_POLL_INTERVAL).await;
@@ -2129,16 +2156,18 @@ async fn run_download(
     file_name: &str,
     entry: &DownloadEntry,
     bus: &BroadcastSource,
-) -> Result<Option<String>, AppError> {
+) -> Result<Option<String>, LocalModelFailure> {
     use futures_util::StreamExt;
     use sha2::Digest;
     use tokio::io::AsyncWriteExt;
 
+    let not_saved = |step: SaveStep, e: std::io::Error| LocalModelFailure::DownloadNotSaved {
+        step,
+        detail: e.to_string(),
+    };
     tokio::fs::create_dir_all(dir)
         .await
-        .map_err(|e| AppError::LocalModel {
-            message: format!("failed to create models directory: {e}"),
-        })?;
+        .map_err(|e| not_saved(SaveStep::CreateFolder, e))?;
     let part_path = dir.join(format!("{file_name}.part"));
     let final_path = dir.join(file_name);
 
@@ -2147,11 +2176,8 @@ async fn run_download(
         Cancelled,
         Stalled,
     }
-    let stalled = || AppError::LocalModel {
-        message: format!(
-            "download stalled: nothing received for {}s",
-            DOWNLOAD_STALL_TIMEOUT.as_secs()
-        ),
+    let stalled = || LocalModelFailure::DownloadStalled {
+        seconds: DOWNLOAD_STALL_TIMEOUT.as_secs(),
     };
     let mut cancelled = entry.cancel.subscribe();
 
@@ -2162,19 +2188,19 @@ async fn run_download(
         sent = client.get(url).send() => Ok(sent),
     };
     let response = match sent {
-        Ok(sent) => sent.map_err(|e| AppError::LocalModel {
+        Ok(sent) => sent.map_err(|e| LocalModelFailure::DownloadFailed {
             // Never `{e}`: a request-phase `crate::transport::Error` prints the URL it
             // was fetching, and this one carries the caller's authorization —
             // see [`crate::error::request_error_text`].
-            message: format!("download failed: {}", crate::error::request_error_text(e)),
+            detail: crate::error::request_error_text(e).to_string(),
         })?,
         // Nothing was created yet, so there is nothing to clean up.
         Err(Interrupted::Cancelled) => return Ok(None),
         Err(Interrupted::Stalled) => return Err(stalled()),
     };
     if !response.status().is_success() {
-        return Err(AppError::LocalModel {
-            message: format!("download failed: HTTP {}", response.status().as_u16()),
+        return Err(LocalModelFailure::DownloadRefused {
+            status: response.status().as_u16(),
         });
     }
     if let Some(len) = response.content_length() {
@@ -2188,9 +2214,7 @@ async fn run_download(
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
-            return Err(AppError::LocalModel {
-                message: format!("failed to create file: {e}"),
-            });
+            return Err(not_saved(SaveStep::CreateFile, e));
         }
     }
     let mut file = tokio::fs::OpenOptions::new()
@@ -2198,9 +2222,7 @@ async fn run_download(
         .create_new(true)
         .open(&part_path)
         .await
-        .map_err(|e| AppError::LocalModel {
-            message: format!("failed to create file: {e}"),
-        })?;
+        .map_err(|e| not_saved(SaveStep::CreateFile, e))?;
 
     let mut stream = response.bytes_stream();
     let mut hasher = sha2::Sha256::new();
@@ -2234,11 +2256,8 @@ async fn run_download(
             Err(e) => {
                 drop(file);
                 remove_partial(&part_path).await;
-                return Err(AppError::LocalModel {
-                    message: format!(
-                        "download interrupted: {}",
-                        crate::error::request_error_text(e)
-                    ),
+                return Err(LocalModelFailure::DownloadInterrupted {
+                    detail: crate::error::request_error_text(e).to_string(),
                 });
             }
         };
@@ -2246,9 +2265,7 @@ async fn run_download(
         if let Err(e) = file.write_all(&bytes).await {
             drop(file);
             remove_partial(&part_path).await;
-            return Err(AppError::LocalModel {
-                message: format!("failed to write file: {e}"),
-            });
+            return Err(not_saved(SaveStep::Write, e));
         }
         entry
             .received
@@ -2262,9 +2279,7 @@ async fn run_download(
     if let Err(e) = file.sync_all().await {
         drop(file);
         remove_partial(&part_path).await;
-        return Err(AppError::LocalModel {
-            message: format!("failed to flush file: {e}"),
-        });
+        return Err(not_saved(SaveStep::Flush, e));
     }
     drop(file);
 
@@ -2272,18 +2287,13 @@ async fn run_download(
     // download's to replace.
     if tokio::fs::symlink_metadata(&final_path).await.is_ok() {
         remove_partial(&part_path).await;
-        return Err(AppError::LocalModel {
-            message: format!(
-                "`{file_name}` appeared in the models directory while it downloaded — it was \
-                 left as it is"
-            ),
+        return Err(LocalModelFailure::DownloadNameTaken {
+            file_name: file_name.to_string(),
         });
     }
     tokio::fs::rename(&part_path, &final_path)
         .await
-        .map_err(|e| AppError::LocalModel {
-            message: format!("failed to finalize download: {e}"),
-        })?;
+        .map_err(|e| not_saved(SaveStep::Finalize, e))?;
     Ok(Some(detect::hex(&hasher.finalize())))
 }
 
@@ -2312,6 +2322,12 @@ async fn await_exits(
 /// then wait for shutdown or unexpected exit. `key_file` is removed once the
 /// load has ended, whichever way. Every state
 /// transition updates the engines map and emits [`Change::LocalModels`].
+fn load_stopped(message: &str) -> LocalModelFailure {
+    LocalModelFailure::EngineLoadStopped {
+        message: message.into(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn supervise_engine(
     mut command: tokio::process::Command,
@@ -2321,7 +2337,7 @@ async fn supervise_engine(
     http: crate::transport::Client,
     mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
     exited: tokio::sync::oneshot::Sender<()>,
-    ready_tx: tokio::sync::oneshot::Sender<Result<(), String>>,
+    ready_tx: tokio::sync::oneshot::Sender<Result<(), LocalModelFailure>>,
     bus: BroadcastSource,
     local: Arc<LocalRuntime>,
     key: EngineKey,
@@ -2335,8 +2351,8 @@ async fn supervise_engine(
     // registered its engine under the same `(backend, slug)`, and a stale
     // supervisor must not mark that replacement ready or delete it while
     // reporting its own child's death. See [`EngineInstance`].
-    let fail = |message: &str| {
-        local.fail_instance(&key, instance, message.to_string());
+    let fail = |failure: &LocalModelFailure| {
+        local.fail_instance(&key, instance, failure.clone());
     };
 
     // **Every** emission in this supervisor goes through here, and it is
@@ -2378,17 +2394,19 @@ async fn supervise_engine(
     let spawned = match local.spawn_if_still_registered(&key, instance, || command.spawn()) {
         Ok(spawned) => spawned,
         Err(message) => {
-            let _ = ready_tx.send(Err(message.into()));
+            let _ = ready_tx.send(Err(load_stopped(message)));
             return;
         }
     };
     let mut child = match spawned {
         Ok(c) => c,
         Err(e) => {
-            let message = format!("failed to start llama-server: {e}");
-            fail(&message);
+            let failure = LocalModelFailure::EngineNotStarted {
+                detail: e.to_string(),
+            };
+            fail(&failure);
             emit();
-            let _ = ready_tx.send(Err(message));
+            let _ = ready_tx.send(Err(failure));
             return;
         }
     };
@@ -2429,7 +2447,7 @@ async fn supervise_engine(
         Shutdown,
         Exited(Option<i32>),
         TimedOut,
-        Unguarded(String),
+        Unguarded(LocalModelFailure),
     }
     let end = loop {
         let slept = tokio::select! {
@@ -2482,7 +2500,7 @@ async fn supervise_engine(
         match ready {
             Ok(true) => break LoadEnd::Ready,
             Ok(false) => {}
-            Err(message) => break LoadEnd::Unguarded(message),
+            Err(failure) => break LoadEnd::Unguarded(failure),
         }
     };
     // The engine read its key while starting, before it answered anything.
@@ -2495,38 +2513,37 @@ async fn supervise_engine(
             let _ = child.wait().await;
             // Map entry was already removed by `unload`.
             emit();
-            let _ = ready_tx.send(Err("load cancelled".into()));
+            let _ = ready_tx.send(Err(load_stopped("load cancelled")));
             return;
         }
         LoadEnd::Exited(code) => {
-            let message = format!(
-                "llama-server exited during load (status {code:?}). Last output:\n{}",
-                tail_text(),
-            );
-            fail(&message);
+            let failure = LocalModelFailure::EngineExitedLoading {
+                status: code,
+                output: tail_text(),
+            };
+            fail(&failure);
             emit();
-            let _ = ready_tx.send(Err(message));
+            let _ = ready_tx.send(Err(failure));
             return;
         }
         LoadEnd::TimedOut => {
             let _ = child.start_kill();
             let _ = child.wait().await;
-            let message = format!(
-                "llama-server did not become ready within {}s. Last output:\n{}",
-                ready_timeout.as_secs(),
-                tail_text(),
-            );
-            fail(&message);
+            let failure = LocalModelFailure::EngineTimedOut {
+                seconds: ready_timeout.as_secs(),
+                output: tail_text(),
+            };
+            fail(&failure);
             emit();
-            let _ = ready_tx.send(Err(message));
+            let _ = ready_tx.send(Err(failure));
             return;
         }
-        LoadEnd::Unguarded(message) => {
+        LoadEnd::Unguarded(failure) => {
             let _ = child.start_kill();
             let _ = child.wait().await;
-            fail(&message);
+            fail(&failure);
             emit();
-            let _ = ready_tx.send(Err(message));
+            let _ = ready_tx.send(Err(failure));
             return;
         }
     }
@@ -2540,7 +2557,7 @@ async fn supervise_engine(
     if !still_wanted {
         let _ = child.start_kill();
         let _ = child.wait().await;
-        let _ = ready_tx.send(Err("unloaded during startup".into()));
+        let _ = ready_tx.send(Err(load_stopped("unloaded during startup")));
         return;
     }
     emit();
@@ -2560,11 +2577,11 @@ async fn supervise_engine(
         }
         Some(exit) => {
             let code = exit.ok().and_then(|s| s.code());
-            let message = format!(
-                "llama-server exited unexpectedly (status {code:?}). Last output:\n{}",
-                tail_text(),
-            );
-            fail(&message);
+            let failure = LocalModelFailure::EngineExited {
+                status: code,
+                output: tail_text(),
+            };
+            fail(&failure);
             emit();
         }
     }
@@ -2621,17 +2638,16 @@ async fn check_engine_key(
     client: &crate::transport::Client,
     port: u16,
     secret: &EngineSecret,
-) -> Result<bool, String> {
+) -> Result<bool, LocalModelFailure> {
     let url = format!("http://127.0.0.1:{port}/props");
     let Ok(anonymous) = client.get(&url).off_record(READINESS_POLL).send().await else {
         return Ok(false);
     };
     let status = anonymous.status();
     if status != http::StatusCode::UNAUTHORIZED {
-        return Err(format!(
-            "llama-server answered a request without its API key (status {status}); \
-             not serving from an engine other accounts on this machine could use"
-        ));
+        return Err(LocalModelFailure::EngineUnguarded {
+            status: status.to_string(),
+        });
     }
     let keyed = crate::with_authorization(
         client.get(&url).off_record(READINESS_POLL),
@@ -2644,9 +2660,9 @@ async fn check_engine_key(
     };
     let status = keyed.status();
     if !status.is_success() {
-        return Err(format!(
-            "llama-server refused the API key it was started with (status {status})"
-        ));
+        return Err(LocalModelFailure::EngineRefusedKey {
+            status: status.to_string(),
+        });
     }
     Ok(true)
 }
@@ -2722,13 +2738,13 @@ mod tests {
 
         // Can't fit even after the idle eviction: refuse, naming the hold.
         let err = plan_evictions(8 * GIB, 16 * GIB, &loaded).unwrap_err();
-        assert!(err.contains("pinned or in-use"), "got {err}");
+        assert!(err.to_string().contains("pinned or in-use"), "got {err}");
     }
 
     #[test]
     fn plan_refuses_models_larger_than_the_budget() {
         let err = plan_evictions(20 * GIB, 16 * GIB, &[]).unwrap_err();
-        assert!(err.contains("memory budget"), "got {err}");
+        assert!(err.to_string().contains("memory budget"), "got {err}");
     }
 
     #[test]
@@ -2738,7 +2754,7 @@ mod tests {
         let mut warming = usage("warming", 6 * GIB, 1, false, 0);
         warming.warming = true;
         let err = plan_evictions(6 * GIB, 10 * GIB, &[warming]).unwrap_err();
-        assert!(err.contains("held"), "got {err}");
+        assert!(err.to_string().contains("held"), "got {err}");
     }
 
     #[test]
@@ -2776,7 +2792,7 @@ mod tests {
                 UNNAMED_TEST_WEIGHTS,
             )
             .unwrap_err();
-        assert!(err.contains("held"), "got {err}");
+        assert!(err.to_string().contains("held"), "got {err}");
         assert!(
             !runtime.engine_present(&key_b),
             "a refused reservation must leave nothing behind"
@@ -2932,7 +2948,7 @@ mod tests {
                 UNNAMED_TEST_WEIGHTS,
             )
             .unwrap_err();
-        assert!(err.contains("shutting down"), "got {err}");
+        assert!(err.to_string().contains("shutting down"), "got {err}");
         assert!(
             !runtime.engine_present(&key),
             "a refused reservation leaves nothing to spawn against"
@@ -3074,7 +3090,14 @@ mod tests {
         );
 
         // ...and then its child's death is reported.
-        runtime.fail_instance(&key, first, "llama-server exited".into());
+        runtime.fail_instance(
+            &key,
+            first,
+            LocalModelFailure::EngineExited {
+                status: Some(1),
+                output: String::new(),
+            },
+        );
         assert!(
             runtime.engine_present(&key),
             "a stale instance may not delete the engine that replaced it"
@@ -3103,7 +3126,14 @@ mod tests {
             runtime.ready_engine(&key.0, &key.1),
             Some(("http://127.0.0.1:5002".to_string(), LOCAL_CONTEXT_TOKENS))
         );
-        runtime.fail_instance(&key, second, "llama-server exited".into());
+        runtime.fail_instance(
+            &key,
+            second,
+            LocalModelFailure::EngineExited {
+                status: Some(1),
+                output: String::new(),
+            },
+        );
         assert!(!runtime.engine_present(&key));
         assert!(
             runtime
@@ -3138,7 +3168,7 @@ mod tests {
         let err = runtime
             .reserve_engine(&key, 6001, GIB, tx, epoch, UNNAMED_TEST_WEIGHTS)
             .unwrap_err();
-        assert!(err.contains("changed while"), "got {err}");
+        assert!(err.to_string().contains("changed while"), "got {err}");
         assert!(
             !runtime.engine_present(&key),
             "a refused reservation leaves nothing to spawn against"
@@ -3211,7 +3241,14 @@ mod tests {
         // The user unloads: the entry goes, and nothing takes its place.
         assert!(runtime.take_engine(&key).is_some());
 
-        runtime.fail_instance(&key, instance, "llama-server exited unexpectedly".into());
+        runtime.fail_instance(
+            &key,
+            instance,
+            LocalModelFailure::EngineExited {
+                status: Some(1),
+                output: String::new(),
+            },
+        );
         assert!(
             !runtime
                 .failures
@@ -3234,15 +3271,27 @@ mod tests {
         let other_backend = ("my-box".to_string(), "engine".to_string());
         {
             let mut failures = runtime.failures.lock().expect("failures lock");
-            failures.insert(engine_failed.clone(), EngineFailure::load("exited"));
+            failures.insert(
+                engine_failed.clone(),
+                EngineFailure::load(LocalModelFailure::EngineExited {
+                    status: Some(1),
+                    output: String::new(),
+                }),
+            );
             failures.insert(
                 download_failed.clone(),
                 EngineFailure {
-                    message: "download failed".into(),
+                    failure: LocalModelFailure::DownloadRefused { status: 500 },
                     source_url: Some("https://example.com/x.gguf".into()),
                 },
             );
-            failures.insert(other_backend.clone(), EngineFailure::load("exited"));
+            failures.insert(
+                other_backend.clone(),
+                EngineFailure::load(LocalModelFailure::EngineExited {
+                    status: Some(1),
+                    output: String::new(),
+                }),
+            );
         }
 
         let (entries, reports) = runtime.take_backend_engines("local");
@@ -3572,10 +3621,10 @@ mod tests {
 
         let open = props_server(false, secret.expose().to_string()).await;
         let err = check_engine_key(&client, open, &secret).await.unwrap_err();
-        assert!(err.contains("without its API key"), "{err}");
+        assert!(err.to_string().contains("without its API key"), "{err}");
 
         let other = props_server(true, EngineSecret::generate().expose().to_string()).await;
         let err = check_engine_key(&client, other, &secret).await.unwrap_err();
-        assert!(err.contains("refused the API key"), "{err}");
+        assert!(err.to_string().contains("refused the API key"), "{err}");
     }
 }

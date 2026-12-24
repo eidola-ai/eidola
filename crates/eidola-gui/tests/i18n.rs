@@ -158,8 +158,7 @@ fn without_the_global_every_lookup_answers_in_english(cx: &mut TestAppContext) {
 ///
 /// This observes the trigger rather than the effect: gpui's test platform does
 /// not record a window title (`PlatformWindow::get_title` keeps its empty
-/// default there) and `Window::a11y` is crate-private, so the title itself is
-/// not readable from a test.
+/// default there), so the title itself is not readable from a test.
 #[gpui::test]
 fn a_locale_change_notifies_global_observers(cx: &mut TestAppContext) {
     use std::cell::Cell;
@@ -193,10 +192,8 @@ fn a_locale_change_notifies_global_observers(cx: &mut TestAppContext) {
 /// **A bundle is built once per locale, not once per lookup.**
 ///
 /// Building one re-parses every embedded FTL resource — the source locale's and
-/// the requested one's. That was affordable while `format_in`'s only caller was
-/// the startup alert; it stopped being affordable when a *rendered* surface
-/// began naming its locale (`plans::PlanLabels` under Settings ▸ Account, once
-/// per label per row per frame). The resources are compile-time constants, so a
+/// the requested one's — too much for a rendered surface that names its locale
+/// (`network_copy`, once per message per frame). The resources are compile-time constants, so a
 /// built bundle can never go stale and the cache is never invalidated.
 #[gpui::test]
 fn an_explicit_locale_builds_its_bundle_once(cx: &mut TestAppContext) {
@@ -328,7 +325,7 @@ fn a_translated_message_can_reference_an_untranslated_one(cx: &mut TestAppContex
         assert_eq!(msg::about_window_title(cx).as_ref(), "Acerca de Eidola");
 
         i18n::apply("fr", cx);
-        assert_eq!(msg::about_window_title(cx).as_ref(), "À propos d'Eidola");
+        assert_eq!(msg::about_window_title(cx).as_ref(), "À propos d’Eidola");
     });
 }
 
@@ -344,121 +341,30 @@ fn a_locale_we_do_not_ship_leaves_the_active_one_alone(cx: &mut TestAppContext) 
 
 /// Every message the codegen generated an accessor for formats in every shipped
 /// locale — the runtime half of the build-time contract, and what catches a
-/// translation whose pattern is well-formed but unresolvable.
+/// translation whose pattern is well-formed but unresolvable. The arguments come
+/// from the generated `MESSAGE_VARS`, so a new message is covered as it stands.
 #[gpui::test]
 fn every_message_formats_in_every_shipped_locale(cx: &mut TestAppContext) {
     cx.update(|cx| {
         i18n::install(cx);
         for tag in i18n::available_locales() {
             i18n::apply(tag, cx);
-            for id in i18n::MESSAGE_IDS {
-                let mut args = i18n::Args::new();
-                // **Every variable any message reads, in one bag.** Passing an
-                // argument a message does not read is harmless in Fluent; a
-                // *missing* one is what shows up as an unresolved placeable in
-                // the output — so a new variable joins this list or the message
-                // fails here rather than on a reader's screen.
-                args.set("version", "0.0.0");
-                args.set("versions", "0.0.1, 0.0.2");
-                args.set("model", "Gemma 4 27B");
-                args.set("depth", 4);
-                args.set("limit", 4);
-                args.set("reason", "upstream");
-                args.set("byline", "Sofia");
-                args.set("snippet", "the opening of what it says");
-                args.set("space", "Tides and the moon");
-                args.set("label", "Sofia, in another space");
-                args.set("parent", "Tides and the moon");
-                args.set("n", 2);
-                args.set("index", 1);
-                args.set("total", 3);
-                args.set("name", "Privacy Policy");
-                args.set("credits", "1,250");
-                // A plural selector reads this as a number, so it is one — a
-                // string here would select `*[other]` in every locale and the
-                // `[one]` variants would never be exercised at all.
-                args.set("count", 1);
-                args.set("unlinkability", "https://example.invalid/unlinkability");
-                args.set("line", "5,000,000 credits, expire one year after purchase");
-                // The upstream's own interval name — selected on, never shown.
-                args.set("interval", "month");
-                args.set("amount", "10.00 USD");
-                args.set("description", "the seller's own words");
-                args.set("address", "127.0.0.1:11437");
-                args.set("backend", "Eidola");
-                args.set("value", "my-laptop.local");
-                args.set("subject", "Address");
-                args.set("message", "The proxy needs a port.");
-                args.set("tag", "mimo-v2.6-flash");
-                args.set("date", "2027-06-01");
-                args.set("hash", "a13d92b1d4bd…");
-                args.set("source", "example/fixture@4444444");
-                args.set("url", "https://www.eidola.ai/docs/model-identity/");
-                args.set("choice", "Auto");
-                args.set("percent", "100%");
-                args.set("dir", "/usr/local/bin");
-                args.set(
-                    "target",
-                    "/Applications/Eidola.app/Contents/MacOS/eidola-cli",
-                );
-                args.set(
-                    "path",
-                    "/home/reader/.config/eidola/account-recovery-1.toml",
-                );
-                // The network pane's: tokens a message selects on (`$kind`,
-                // `$transport`, `$route`, `$refusal`, `$credentials`, `$unit` —
-                // a value no variant names selects the default, which is
-                // what a token this build does not know must do) and the
-                // phrases and figures worded into them.
-                args.set("via", "Tor");
-                args.set("transport", "tor");
-                args.set("route", "socks5h");
-                args.set("how", "over Tor");
-                args.set("kind", "starting");
-                args.set("progress", 40);
-                args.set("why", "Tor was still starting");
-                args.set("proxy", "se-sto-wg-socks5-001.relays.mullvad.net:1080");
-                args.set("max", "4294967294");
-                args.set("code", 5);
-                args.set("refusal", "not-https");
-                args.set("credentials", "set");
-                args.set("username", "reader");
-                args.set("unit", "minutes");
-                // The Backends pane's: counts a selector reads as numbers, and
-                // the sizes, hashes, paths and lists worded into its lines.
-                args.set("loaded", 1);
-                args.set("list", "base URL, trusted measurements");
-                args.set("summary", "112233…667788 · aabbcc…778899");
-                args.set("pin", "https://eidola.example/v1");
-                args.set("chord", "⇧⌘L");
-                args.set("received", "1.80 GB");
-                args.set("hashed", "1.80 GB");
-                args.set("port", "51432");
-                args.set("place", "/Users/reader/models/phi-4-mini-Q4_K_M.gguf");
-                args.set("found", "sha256:9e1d0c3b7a2f…");
-                args.set("accepted", "sha256:4f2b9c0e1d7a…");
-                args.set("models", "qwen3-8b, llama3:latest");
-                args.set("error", "permission denied");
-                args.set("row", "Base URL");
-                args.set("status", "Built-in pin");
-                // An added gateway's holdings, as a clause.
-                args.set("holdings", "an account, 1,250 credits");
-                // A direct engine's: the GPUs a measurement attests, a number
-                // a selector reads.
-                args.set("gpus", 1);
-                let formatted = i18n::format(cx, id, Some(&args));
-                assert!(
-                    !formatted.is_empty() && !formatted.contains('{'),
-                    "`{id}` did not resolve in `{tag}`: {formatted:?}"
-                );
-                // The pre-gpui twin resolves the same message in the same
-                // locale — the surfaces that have no `cx` are not a second,
-                // weaker path (`msg_in`, `i18n::format_in`).
-                let explicit = i18n::format_in(tag, id, Some(&args));
-                assert_eq!(
-                    explicit, formatted,
-                    "`{id}` differs between the `App` and explicit-locale paths in `{tag}`"
-                );
+            for (id, vars) in i18n::MESSAGE_VARS {
+                for args in eidola_i18n::runtime::sample_args(vars) {
+                    let formatted = i18n::format(cx, id, Some(&args));
+                    assert!(
+                        !formatted.is_empty() && !formatted.contains('{'),
+                        "`{id}` did not resolve in `{tag}`: {formatted:?}"
+                    );
+                    // The pre-gpui twin resolves the same message in the same
+                    // locale — the surfaces that have no `cx` are not a second,
+                    // weaker path (`msg_in`, `i18n::format_in`).
+                    let explicit = i18n::format_in(tag, id, Some(&args));
+                    assert_eq!(
+                        explicit, formatted,
+                        "`{id}` differs between the `App` and explicit-locale paths in `{tag}`"
+                    );
+                }
             }
         }
     });
@@ -615,6 +521,239 @@ fn a_missing_translation_is_not_a_build_error() {
     let en = parse("en", "hello = Hello\ngoodbye = Goodbye\n");
     let fr = parse("fr", "hello = Bonjour\n");
     codegen::check_translation(&en, &fr).expect("a partial translation is allowed");
+}
+
+/// **Every message is translated into every locale**, unless its English comment
+/// says with a reason that it reads the same in all of them.
+#[test]
+fn every_message_is_translated_or_marked_as_deliberately_not() {
+    assert!(
+        i18n::MISSING_TRANSLATIONS.is_empty(),
+        "these messages render in English in these locales. Translate them, or put \
+         `# untranslated: <reason>` in the message's comment in `locales/en/`: {:#?}",
+        i18n::MISSING_TRANSLATIONS
+    );
+}
+
+/// How each locale is written, in both apps' files: French punctuation and
+/// apostrophes, the polite form in French and the familiar one in Chinese, and
+/// one Chinese script per locale.
+#[test]
+fn every_shipped_translation_keeps_its_locales_style() {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut faults = Vec::new();
+    for app in ["eidola-gui-common", "eidola-mobile"] {
+        for tag in ["fr", "zh-Hans", "zh-Hant"] {
+            let dir = crates.join(app).join("locales").join(tag);
+            let mut files: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "ftl"))
+                .collect();
+            files.sort();
+            assert!(!files.is_empty(), "{} has no messages", dir.display());
+            for file in files {
+                let source = std::fs::read_to_string(&file).unwrap();
+                let name = file.file_name().unwrap().to_string_lossy();
+                for (line, text, fault) in style_faults(tag, &source) {
+                    faults.push(format!(
+                        "crates/{app}/locales/{tag}/{name}:{line}: {fault}: {text}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(faults.is_empty(), "\n{}", faults.join("\n"));
+}
+
+#[test]
+fn a_style_fault_is_found_in_displayed_text_only() {
+    let faults = |tag: &str, source: &str| -> Vec<(usize, String)> {
+        style_faults(tag, source)
+            .into_iter()
+            .map(|(line, _, fault)| (line, fault))
+            .collect()
+    };
+    for bad in [
+        "a = L'app",
+        "a = Oui : non",
+        "a = { $name } : non",
+        "a = Oui ; non",
+        "a = Oui !",
+        "a = Oui ?",
+        "a = 5 %",
+        "a = « oui\u{a0}»",
+        "a = «\u{a0}oui »",
+        "a = Tu peux",
+        "a = Je t’écris",
+        "a = Ouvre ton compte",
+    ] {
+        assert_eq!(faults("fr", bad).len(), 1, "{bad}");
+    }
+    assert_eq!(
+        faults(
+            "fr",
+            "# l'app\na =\n    { $n ->\n        [one] un\n       *[other] d'eux\n    } : fin\n"
+        )
+        .iter()
+        .map(|(line, _)| *line)
+        .collect::<Vec<_>>(),
+        [5, 6]
+    );
+    for good in [
+        "# Tu n'as rien : « ! »",
+        "a = L’app\u{a0}: «\u{a0}{ $x }\u{a0}»\u{a0}; répond-il\u{a0}? A-t-il fini\u{a0}!",
+        "a = Lancez `it's : ton`, voir https://a.example/l'app?x",
+        "a = Voir [le guide]({ $url }) à 10:30, hôte:port",
+        "a = { $n ->\n    [one] une\n   *[other] des\n}",
+    ] {
+        assert_eq!(faults("fr", good), [], "{good}");
+    }
+    for (tag, bad) in [
+        ("zh-Hans", "a = 您好"),
+        ("zh-Hant", "a = 您好"),
+        ("zh-Hans", "a = 開始"),
+        ("zh-Hant", "a = 开始"),
+    ] {
+        assert_eq!(faults(tag, bad).len(), 1, "{tag}: {bad}");
+    }
+    assert_eq!(faults("zh-Hans", "# 開始\na = 开始"), []);
+    assert_eq!(faults("zh-Hant", "# 开始\na = 開始"), []);
+}
+
+/// Common characters written differently in the two Chinese scripts, each
+/// simplified form followed by its traditional one. A form the other script
+/// also uses (后, 里, 台, 著) is left out.
+const SCRIPT_PAIRS: &str = "个個们們这這说說时時会會来來对對为為过過还還没沒开開关關设設备備账帳户戶\
+    选選择擇网網络絡错錯误誤请請问問题題认認证證书書签簽项項务務动動态態运運连連传傳输輸载載读讀\
+    写寫将將应應该該当當经經给給让讓与與无無从從两兩长長间間门門见見现現实實点點额額费費购購买買\
+    级級线線组組终終结結统統维維语語话話词詞详詳试試计計订訂记記许許论論评評识識调調谁誰变變单單\
+    价價仅僅优優众眾体體余餘决決则則刚剛创創删刪历歷双雙启啟员員响響场場声聲处處复複够夠头頭学學\
+    审審层層属屬带帶库庫废廢异異归歸录錄强強总總执執扩擴护護报報损損换換据據数數断斷旧舊显顯暂暫\
+    术術机機权權条條标標样樣检檢测測浏瀏状狀独獨环環画畫确確码碼离離种種称稱笔筆类類紧緊约約细細\
+    绑綁绝絕继繼续續缓緩编編缩縮节節获獲补補装裝规規视視览覽触觸译譯败敗质質贴貼转轉轮輪较較边邊\
+    达達迁遷远遠适適释釋钟鐘钥鑰链鏈锁鎖键鍵闭閉阅閱随隨隐隱难難静靜页頁顶頂须須预預频頻颜顏验驗";
+
+/// Every style fault in one locale file: its line, the line's text, and what is
+/// wrong with it.
+fn style_faults(tag: &str, source: &str) -> Vec<(usize, String, String)> {
+    let mut faults = Vec::new();
+    for (index, line) in source.lines().enumerate() {
+        let text = displayed_text(line);
+        let mut fault = |what: String| faults.push((index + 1, line.trim().to_string(), what));
+        if tag == "fr" {
+            if text.contains('\'') {
+                fault("straight apostrophe".into());
+            }
+            if [":", ";", "!", "?", "%", "»"]
+                .iter()
+                .any(|mark| text.contains(&format!(" {mark}")) || text.starts_with(mark))
+            {
+                fault("no no-break space before the punctuation".into());
+            }
+            if text.contains("« ") || text.ends_with('«') {
+                fault("no no-break space after «".into());
+            }
+            // "A-t-il" is one word here, and "t’" keeps its apostrophe.
+            let lower = text.to_lowercase();
+            let familiar = lower
+                .split(|c: char| !c.is_alphabetic() && c != '-' && c != '’')
+                .find(|word| {
+                    word.starts_with("t’")
+                        || word
+                            .split(['-', '’'])
+                            .any(|w| ["tu", "te", "toi", "ton", "ta", "tes"].contains(&w))
+                });
+            if let Some(word) = familiar {
+                fault(format!("\"{word}\" addresses the reader as \"tu\""));
+            }
+        } else {
+            if text.contains('您') {
+                fault("您 where the app says 你".into());
+            }
+            let foreign: String = SCRIPT_PAIRS
+                .chars()
+                .skip(usize::from(tag == "zh-Hans"))
+                .step_by(2)
+                .filter(|c| text.contains(*c))
+                .collect();
+            if !foreign.is_empty() {
+                fault(format!("{foreign} from the other script"));
+            }
+        }
+    }
+    faults
+}
+
+/// The words of one FTL line a reader sees. Comments, message ids and variant
+/// keys go; each placeable, code span and URL leaves one `□`, so the
+/// punctuation after it is still judged.
+fn displayed_text(line: &str) -> String {
+    if line.starts_with('#') {
+        return String::new();
+    }
+    // A message's id starts in the first column; its text is always indented.
+    let mut rest = match line.split_once('=') {
+        Some((_, text)) if line.starts_with(|c: char| c == '-' || c.is_ascii_alphabetic()) => text,
+        _ => line,
+    }
+    .trim();
+    let key = rest.strip_prefix('*').unwrap_or(rest);
+    if let Some((_, text)) = key.strip_prefix('[').and_then(|key| key.split_once(']'))
+        && !text.starts_with('(')
+    {
+        rest = text.trim_start();
+    }
+    let mut text = String::new();
+    while let Some(c) = rest.chars().next() {
+        let skipped = match c {
+            // A selector opens on one line and closes on a later one.
+            '{' => rest.find('}').map_or(rest.len(), |end| end + 1),
+            '}' => 1,
+            '`' => rest[1..].find('`').map_or(rest.len(), |end| end + 2),
+            _ if rest.starts_with("https://") || rest.starts_with("http://") => rest
+                .find(|c: char| c.is_whitespace() || c == ')')
+                .unwrap_or(rest.len()),
+            _ => {
+                text.push(c);
+                rest = &rest[c.len_utf8()..];
+                continue;
+            }
+        };
+        text.push('□');
+        rest = &rest[skipped..];
+    }
+    text
+}
+
+#[test]
+fn a_missing_translation_is_reported_unless_the_source_marks_it() {
+    let en = parse(
+        "en",
+        "# The wordmark.\n# untranslated: a name\nbrand = Eidola\n\
+         # untranslated: speaks for a message, so not for `hello` below\n\n\
+         hello = Hello\nbye = Bye { $name }\n",
+    );
+    assert_eq!(
+        en.message("brand").unwrap().untranslated.as_deref(),
+        Some("a name")
+    );
+    let fr = parse("fr", "bye = Au revoir { $name }\n");
+    assert_eq!(codegen::missing_translations(&en, &fr), ["hello"]);
+
+    let generated = codegen::generate(&en, &[en.clone(), fr]).expect("should generate");
+    assert!(generated.contains("(\"fr\", \"hello\"),"), "{generated}");
+    assert!(!generated.contains("(\"fr\", \"brand\")"), "{generated}");
+    assert!(generated.contains("(\"bye\", &[\"name\"]),"), "{generated}");
+
+    // Translated and marked untranslatable: one of the two is wrong.
+    let es = parse("es", "brand = Éidola\n");
+    let err = codegen::check_translation(&en, &es).expect_err("should refuse");
+    assert!(err.contains("brand") && err.contains("a name"), "{err}");
+
+    let err = codegen::parse_locale("en", "# untranslated:\nbrand = Eidola\n")
+        .expect_err("a marker needs a reason");
+    assert!(err.contains("reason"), "{err}");
 }
 
 #[test]
@@ -1093,5 +1232,14 @@ fn every_shipped_locale_validates_the_whole_view() {
     for locale in &parsed {
         let base = (locale.tag != "en").then_some(en);
         codegen::check_locale(locale, base).unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+/// A locale ships only with rules of its own for figures, dates and lists:
+/// without them it would write its numbers as English does.
+#[test]
+fn every_shipped_locale_has_its_own_figure_rules() {
+    for (tag, _) in i18n::LOCALES {
+        assert!(eidola_i18n::fmt::has_rules(tag), "`{tag}` has no rules");
     }
 }

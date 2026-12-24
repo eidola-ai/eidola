@@ -823,13 +823,6 @@ impl SpaceView {
             let handle = editor.read(cx).focus_handle.clone();
             editor.update(cx, |e, cx| e.append_at_end(ch, cx));
             handle.focus(window, cx);
-            // `activate_draft` seeds the accessible value from the draft *as it
-            // stood* — which here is before the character that started the
-            // session. Re-seed after the append, or the composer reports its
-            // pre-keystroke text until focus leaves it (the §4 freeze rule
-            // means nothing else refreshes a focused composer's value, which is
-            // exactly what makes a stale seed stick).
-            self.seed_composer_aria_value(&draft_id, cx);
         }
         cx.notify();
         true
@@ -964,7 +957,7 @@ impl SpaceView {
     ///
     /// **A transient overlay borrows the keyboard; it does not end the level.**
     /// A context menu, a band menu or the highlight picker takes the window's
-    /// focus while it is open — and, at this pin, does *not* hand it back when
+    /// focus while it is open, and leaves it to this method to hand back when
     /// it closes. Reading that as "the conversation lost focus" would silently
     /// consume a rung of the decided Escape chain (the menu answers the first
     /// press, the focus levels the ones after). So the observation parks while

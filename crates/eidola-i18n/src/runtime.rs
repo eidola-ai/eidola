@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use fluent_bundle::{FluentArgs, FluentBundle, FluentResource};
+use fluent_bundle::{FluentArgs, FluentBundle, FluentResource, FluentValue};
 use unic_langid::LanguageIdentifier;
 
 pub use crate::SOURCE_LOCALE;
@@ -101,6 +101,25 @@ pub fn format(
     }
     debug_assert!(false, "localization: the `{tag}` bundle has no `{id}`");
     id.to_string()
+}
+
+/// Argument bags that exercise a message reading `vars` (its entry in the
+/// generated `MESSAGE_VARS`): one per plural category the shipped locales
+/// tell apart, and one of plain text, which selects every default variant.
+/// For tests.
+#[doc(hidden)]
+pub fn sample_args(vars: &[&'static str]) -> Vec<FluentArgs<'static>> {
+    // French counts 0 as `one`. No shipped locale has a `many` category in the
+    // plural rules this links (CLDR 37), so a million selects `other`.
+    let mut values: Vec<FluentValue> = [0i64, 1, 2, 5, 1_000_000]
+        .into_iter()
+        .map(FluentValue::from)
+        .collect();
+    values.push(FluentValue::from("sample text"));
+    values
+        .into_iter()
+        .map(|value| vars.iter().map(|var| (*var, value.clone())).collect())
+        .collect()
 }
 
 /// Pick a shipped locale for one OS-reported language tag.

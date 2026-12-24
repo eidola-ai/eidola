@@ -292,6 +292,7 @@ pub fn manual_command(
 /// existing link is removed only when its text names an Eidola bundle's CLI
 /// (the [`is_bundle_cli`] shape), anything else exits 3, and `ln -s` without
 /// `-f` refuses whatever might appear in between.
+// not localized: a shell script
 pub const INSTALL_SCRIPT: &str = r#"dir=$1 src=$2 dst=$3
 /bin/mkdir -p -- "$dir" || exit 1
 if [ -L "$dst" ]; then
@@ -313,6 +314,7 @@ const USER_CANCELED: i32 = -128;
 /// `argv` and is shell-quoted by `quoted form of`; nothing is interpolated
 /// into source. `privileged` adds the authorization clause — the only
 /// difference between what ships and what the tests run.
+// not localized: AppleScript source
 pub fn applescript(privileged: bool) -> String {
     format!(
         "on run argv\n\
@@ -335,6 +337,8 @@ pub enum InstallFailure {
     Declined,
     /// Something that is not an Eidola link is at the path. Nothing changed.
     Refused,
+    /// The install stopped without an answer. Whether it finished is unknown.
+    Interrupted,
     /// Anything else, in the words of whatever failed.
     Failed(String),
 }

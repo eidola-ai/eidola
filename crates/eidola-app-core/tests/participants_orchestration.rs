@@ -1577,6 +1577,78 @@ fn a_router_whose_model_left_the_catalog_degrades_without_substituting() {
     });
 }
 
+/// **A router whose engine does not come up degrades to the mechanical set**,
+/// as any router failure does: one that exits as it loads, and one unloaded
+/// after it is ready and before the router has it. Nothing is asked in its
+/// place, and nothing but the engine's own state changes.
+#[cfg(feature = "desktop")]
+#[test]
+fn a_router_whose_engine_does_not_come_up_degrades_to_the_mechanical_set() {
+    for unloaded in [false, true] {
+        run(move || {
+            let (mock, core, _dir) = chat_harness::core_for(MockConfig::default());
+            with_account(&core);
+            let (space, post) = space_with_two_candidates(&core);
+            core.runtime().block_on(async {
+                core.test_add_local_model(chat_harness::ROUTER_SLUG)
+                    .await
+                    .expect("add the router's model");
+                core.set_space_router_model(space.clone(), Some(chat_harness::ROUTER_MODEL.into()))
+                    .await
+                    .expect("set router model");
+            });
+            core.set_llama_server_path(Some("/usr/bin/false".into()))
+                .expect("engine path");
+            let port = mock.port();
+            if unloaded {
+                core.test_register_warming_local_model("local", chat_harness::ROUTER_SLUG, port);
+            }
+            let mut window = unloaded.then(|| core.test_open_engine_join_window());
+            let mechanical = mechanical_turns(&core, &space, &post);
+
+            let mut rx = core.subscribe_changes();
+            let (plan, ()) = core.runtime().block_on(async {
+                tokio::join!(
+                    core.plan_notifications(space.clone(), post.clone()),
+                    async {
+                        let Some(window) = &mut window else { return };
+                        let resume = window.recv().await.expect("the router joins the load");
+                        core.test_register_loaded_local_model(
+                            "local",
+                            chat_harness::ROUTER_SLUG,
+                            port,
+                            chat_harness::ANY_WEIGHTS,
+                        );
+                        resume.send(()).expect("the router waits");
+                        let resume = window.recv().await.expect("the router sees it ready");
+                        core.unload_local_model(chat_harness::ROUTER_MODEL.into())
+                            .await
+                            .expect("unload");
+                        resume.send(()).expect("the router waits");
+                    }
+                )
+            });
+            assert_eq!(plan.expect("plan"), NotificationPlan::Turns(mechanical));
+            assert_eq!(
+                core.test_engine_spawn_count(),
+                u64::from(!unloaded),
+                "the router's engine was the one asked for"
+            );
+            let changes = drain(&mut rx);
+            assert!(!changes.is_empty(), "the engine's state moved");
+            assert!(
+                changes
+                    .iter()
+                    .all(|c| matches!(c, eidola_app_core::changes::Change::LocalModels)),
+                "{changes:?}"
+            );
+            assert_eq!(mock.chat_hits(), 0, "nothing was sent");
+            assert_eq!(mock.issuance_requests(), 0, "and nothing bought");
+            assert!(core.running_engines().is_empty());
+        });
+    }
+}
+
 /// The router picks *who answers*, so a post whose meaning lives in a quoted
 /// passage has to reach it as that passage — the same `post_body` rendering
 /// `read_thread` gives a model, not the literal `{{ embed N }}` marker (which

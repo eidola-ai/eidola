@@ -27,6 +27,9 @@
 //!   what keeps the first run from opening at the next launch; setting up an
 //!   account later (Settings ▸ Account) turns it back on.
 //! - **Failures are held as values** and worded at render.
+//!
+//! A page is this screen's, not the stack's, so turning one moves the focus
+//! here: to the page's words, which say more than the title they share.
 
 use eidola_app_core::error::AppError;
 use eidola_app_core::{TermsAcceptance, TermsDocument};
@@ -40,14 +43,17 @@ use gpui_component::{ActiveTheme as _, Icon};
 use gpui_kit_assets::IconName;
 
 use super::account_view::format_credits;
-use super::i18n::msg;
+use super::i18n::{fmt, msg};
 use super::nav::{Dest, NavEvent};
-use super::probe::Probe as _;
+use super::shell_copy;
 use super::stores::Stores;
 use super::widgets::{
-    Pill, Prose, TextField, copy_row, error_note, header, keep_keyboard, note, pill, text_field,
+    Pill, Prose, TextField, copy_row, error_note, focus_screen, header_focusing, keep_keyboard,
+    note, pill, screen_focus, spoken_status, status_note, text_field,
 };
-use super::{GUTTER, TOUCH};
+use super::{GUTTER, TOUCH, scaled};
+use crate::protocol::ShellError;
+use eidola_gui_common::probe::Probe as _;
 
 /// The published policies, linked when the server names no documents.
 const TERMS_URL: &str = "https://www.eidola.ai/terms/";
@@ -81,6 +87,21 @@ pub enum Page {
     AcceptTerms,
 }
 
+impl Page {
+    fn key(self) -> &'static str {
+        match self {
+            Page::About => "about",
+            Page::Responsibility => "responsibility",
+            Page::GetStarted => "get-started",
+            Page::CreateAccount => "create-account",
+            Page::NewAccount => "new-account",
+            Page::ExistingAccount => "existing-account",
+            Page::Purchase => "purchase",
+            Page::AcceptTerms => "accept-terms",
+        }
+    }
+}
+
 pub struct OnboardingView {
     stores: Stores,
     start: OnboardingStart,
@@ -88,6 +109,11 @@ pub struct OnboardingView {
     pages: Vec<Page>,
     prose: Entity<Prose>,
     scroll: ScrollHandle,
+    /// The page turned, or lost its form, since the last frame: focus goes to
+    /// its words.
+    page_turned: bool,
+    /// The last link's account was verified, as of the store's last change.
+    linked: bool,
     /// The `(document, sha256)` pairs on screen when the box was ticked.
     agreed_to: Option<Vec<(String, String)>>,
     /// This screen asked for the creation the store is running, and moves
@@ -99,7 +125,7 @@ pub struct OnboardingView {
     missing_credentials: bool,
     leaving: Option<Task<()>>,
     open_task: Option<Task<()>>,
-    open_error: Option<String>,
+    open_error: Option<ShellError>,
 }
 
 impl EventEmitter<NavEvent> for OnboardingView {}
@@ -143,12 +169,19 @@ impl OnboardingView {
             {
                 this.secret_field.update(cx, |f, cx| f.clear(cx));
             }
+            let linked = matches!(account.read(cx).link_outcome(), Some(Ok(_)));
+            if linked && !this.linked && this.page() == Page::ExistingAccount {
+                // The form goes, and the focus it held with it.
+                this.page_turned = true;
+            }
+            this.linked = linked;
             if this.awaiting_create && matches!(account.read(cx).create_outcome(), Some(Ok(_))) {
                 this.awaiting_create = false;
                 // The new account's credentials, wherever in the account
                 // steps the reader is now: they are what to save.
                 if this.page() != Page::NewAccount {
                     this.pages.push(Page::NewAccount);
+                    this.page_turned = true;
                 }
             }
             cx.notify();
@@ -174,6 +207,8 @@ impl OnboardingView {
             start,
             pages: vec![first],
             scroll: ScrollHandle::new(),
+            page_turned: false,
+            linked: false,
             agreed_to: None,
             // A creation still running from an earlier visit lands here.
             awaiting_create: creating,
@@ -197,6 +232,7 @@ impl OnboardingView {
             });
         }
         self.pages.push(page);
+        self.page_turned = true;
         self.open_error = None;
         self.scroll.set_offset(gpui::point(px(0.), px(0.)));
         window.dismiss_virtual_keyboard();
@@ -206,6 +242,7 @@ impl OnboardingView {
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.pages.len() > 1 {
             self.pages.pop();
+            self.page_turned = true;
             self.open_error = None;
             window.dismiss_virtual_keyboard();
             cx.notify();
@@ -378,11 +415,12 @@ fn link_row(
         .min_h(TOUCH)
         .flex()
         .items_center()
-        .text_size(px(16.))
+        .text_size(scaled(cx, 16.))
         .text_color(cx.theme().link)
         .on_mouse_down(MouseButton::Left, keep_keyboard)
         .on_click(cx.listener(move |this, _, _, cx| this.open(url.clone(), cx)))
-        .child(text)
+        // A flex item of its own, so that a long line wraps.
+        .child(div().min_w_0().child(text))
 }
 
 /// A document's link label: its published name and the version acceptance
@@ -495,11 +533,11 @@ impl OnboardingView {
                             .items_center()
                             .justify_center()
                             .text_center()
-                            .text_size(px(15.))
+                            .text_size(scaled(cx, 15.))
                             .text_color(cx.theme().muted_foreground)
                             .on_mouse_down(MouseButton::Left, keep_keyboard)
                             .on_click(cx.listener(|this, _, _, cx| this.skip_account(cx)))
-                            .child(msg::onboarding_cta_skip_account(cx))
+                            .child(div().min_w_0().child(msg::onboarding_cta_skip_account(cx)))
                             .into_any_element(),
                     );
                 }
@@ -599,7 +637,7 @@ impl OnboardingView {
             out.push(
                 error_note(
                     "onboarding/error/open",
-                    msg::account_door_failed(cx, e.clone()),
+                    msg::account_door_failed(cx, shell_copy::text(e, cx).to_string()),
                     cx,
                 )
                 .into_any_element(),
@@ -652,15 +690,12 @@ impl OnboardingView {
                 }
             }
             None if terms.error().is_none() => out.push(
-                div()
-                    .id("onboarding-terms-loading")
-                    .probe(
-                        "onboarding/terms/loading",
-                        Role::Label,
-                        msg::onboarding_terms_loading(cx),
-                    )
-                    .child(note(msg::onboarding_terms_loading(cx), cx))
-                    .into_any_element(),
+                status_note(
+                    "onboarding/terms/loading",
+                    msg::onboarding_terms_loading(cx),
+                    cx,
+                )
+                .into_any_element(),
             ),
             None => {}
         }
@@ -668,7 +703,7 @@ impl OnboardingView {
             out.push(
                 error_note(
                     "onboarding/error/terms",
-                    SharedString::from(e.to_string()),
+                    eidola_gui_common::error_copy::text(e, cx),
                     cx,
                 )
                 .into_any_element(),
@@ -707,6 +742,7 @@ impl OnboardingView {
                 .when(have_documents, |d| {
                     d.on_click(cx.listener(move |this, _, _, cx| this.set_agreement(!agreed, cx)))
                 })
+                .probe_disabled(!have_documents)
                 .when(!have_documents, |d| d.opacity(0.5))
                 .child(
                     div()
@@ -734,8 +770,8 @@ impl OnboardingView {
                 .child(
                     div()
                         .flex_1()
-                        .text_size(px(16.))
-                        .line_height(px(22.))
+                        .text_size(scaled(cx, 16.))
+                        .line_height(scaled(cx, 22.))
                         .child(consent),
                 )
                 .into_any_element(),
@@ -763,6 +799,15 @@ impl OnboardingView {
             )
             .into_any_element(),
         );
+        if creating {
+            out.push(
+                spoken_status(
+                    "onboarding/create/pending",
+                    msg::onboarding_cta_create_pending(cx),
+                )
+                .into_any_element(),
+            );
+        }
 
         let outcome = self.stores.account.read(cx).create_outcome().cloned();
         match outcome.as_ref().and_then(|o| o.as_ref().err()) {
@@ -798,18 +843,17 @@ impl OnboardingView {
                 if let Some(path) = &account.recovery_file {
                     let line = msg::onboarding_create_recovery_file(cx, path.display().to_string());
                     out.push(
-                        div()
-                            .id("onboarding-recovery-file")
-                            .probe("onboarding/create/recovery-file", Role::Label, line.clone())
-                            .child(note(line, cx))
-                            .into_any_element(),
+                        status_note("onboarding/create/recovery-file", line, cx).into_any_element(),
                     );
                 }
             }
             Some(e) => out.push(
                 error_note(
                     "onboarding/error/create",
-                    msg::onboarding_create_failed(cx, e.to_string()),
+                    msg::onboarding_create_failed(
+                        cx,
+                        eidola_gui_common::error_copy::text(e, cx).to_string(),
+                    ),
                     cx,
                 )
                 .into_any_element(),
@@ -823,6 +867,34 @@ impl OnboardingView {
         let mut out: Vec<AnyElement> = Vec::new();
         let outcome = self.stores.account.read(cx).link_outcome().cloned();
         let linked = matches!(outcome, Some(Ok(_)));
+        // What is wrong, shown beneath the button and said with the field it
+        // is about: an empty one, or both when the server refused the pair.
+        let missing = self
+            .missing_credentials
+            .then(|| msg::onboarding_verify_missing_credentials(cx));
+        let refused = match &outcome {
+            Some(Err(e)) if !self.missing_credentials => Some(match e {
+                // The server answers "no such account" and "wrong secret"
+                // alike, so the words name both.
+                AppError::Server {
+                    status: 401 | 403, ..
+                } => (msg::onboarding_verify_unverifiable(cx), true),
+                other => (
+                    msg::onboarding_verify_failed(
+                        cx,
+                        eidola_gui_common::error_copy::text(other, cx).to_string(),
+                    ),
+                    false,
+                ),
+            }),
+            _ => None,
+        };
+        let field_error = |field: &Entity<TextField>, cx: &App| match &refused {
+            Some((text, true)) => Some(text.clone()),
+            _ => missing
+                .clone()
+                .filter(|_| field.read(cx).value(cx).is_empty()),
+        };
         if !linked {
             out.push(
                 text_field(
@@ -830,6 +902,7 @@ impl OnboardingView {
                     "onboarding/input/account-id",
                     msg::onboarding_account_id(cx),
                     msg::onboarding_account_id_placeholder(cx),
+                    field_error(&self.id_field, cx),
                     cx,
                 )
                 .into_any_element(),
@@ -840,6 +913,7 @@ impl OnboardingView {
                     "onboarding/input/account-secret",
                     msg::onboarding_account_secret(cx),
                     msg::onboarding_account_secret_placeholder(cx),
+                    field_error(&self.secret_field, cx),
                     cx,
                 )
                 .into_any_element(),
@@ -860,29 +934,34 @@ impl OnboardingView {
                 )
                 .into_any_element(),
             );
+            if verifying {
+                out.push(
+                    spoken_status(
+                        "onboarding/verify/pending",
+                        msg::onboarding_cta_verify_pending(cx),
+                    )
+                    .into_any_element(),
+                );
+            }
         }
-        if self.missing_credentials && !linked {
-            out.push(
-                error_note(
-                    "onboarding/error/verify",
-                    msg::onboarding_verify_missing_credentials(cx),
-                    cx,
-                )
-                .into_any_element(),
-            );
+        if let Some(text) = missing.filter(|_| !linked) {
+            out.push(error_note("onboarding/error/verify", text, cx).into_any_element());
         }
         match &outcome {
             Some(Ok(available)) => {
-                let line =
-                    msg::onboarding_verified_balance(cx, *available, format_credits(*available));
+                let line = msg::onboarding_verified_balance(
+                    cx,
+                    *available,
+                    format_credits(cx, *available),
+                );
                 out.push(
                     div()
                         .id("onboarding-verified")
-                        .probe("onboarding/verified", Role::Label, line.clone())
+                        .probe("onboarding/verified", Role::Status, line.clone())
                         .px(GUTTER)
                         .py(px(8.))
                         .font_family(eidola_theme::FONT_FAMILY)
-                        .text_size(px(18.))
+                        .text_size(scaled(cx, 18.))
                         .child(line)
                         .into_any_element(),
                 );
@@ -909,18 +988,11 @@ impl OnboardingView {
                     .into_any_element(),
                 );
             }
-            Some(Err(e)) if !self.missing_credentials => {
-                let text = match e {
-                    // The server answers "no such account" and "wrong
-                    // secret" alike, so the words name both.
-                    AppError::Server {
-                        status: 401 | 403, ..
-                    } => msg::onboarding_verify_unverifiable(cx),
-                    other => msg::onboarding_verify_failed(cx, other.to_string()),
-                };
-                out.push(error_note("onboarding/error/verify", text, cx).into_any_element());
+            _ => {
+                if let Some((text, _)) = refused {
+                    out.push(error_note("onboarding/error/verify", text, cx).into_any_element());
+                }
             }
-            _ => {}
         }
         out
     }
@@ -950,17 +1022,20 @@ impl OnboardingView {
                 )
                 .into_any_element(),
             );
+            if accepting {
+                out.push(
+                    spoken_status(
+                        "onboarding/accept/pending",
+                        msg::onboarding_cta_record_agreement_pending(cx),
+                    )
+                    .into_any_element(),
+                );
+            }
         }
         match &outcome {
             Some(Ok(TermsAcceptance::Complete)) => {
                 let line = msg::onboarding_terms_recorded(cx);
-                out.push(
-                    div()
-                        .id("onboarding-terms-recorded")
-                        .probe("onboarding/terms-recorded", Role::Label, line.clone())
-                        .child(note(line, cx))
-                        .into_any_element(),
-                );
+                out.push(status_note("onboarding/terms-recorded", line, cx).into_any_element());
                 // Back to adding credit: in the first run, its page; from a
                 // refused checkout, the plans it came from.
                 let from_first_run = self.pages.len() > 1;
@@ -990,7 +1065,10 @@ impl OnboardingView {
             Some(Err(e)) => out.push(
                 error_note(
                     "onboarding/error/accept",
-                    msg::onboarding_accept_failed(cx, e.to_string()),
+                    msg::onboarding_accept_failed(
+                        cx,
+                        eidola_gui_common::error_copy::text(e, cx).to_string(),
+                    ),
                     cx,
                 )
                 .into_any_element(),
@@ -1015,18 +1093,31 @@ fn terms_standing(standing: &TermsAcceptance, cx: &App) -> Option<SharedString> 
                     other => other.replace('_', " "),
                 })
                 .collect();
-            Some(msg::onboarding_terms_outstanding(cx, names.join(", ")))
+            Some(msg::onboarding_terms_outstanding(cx, fmt::list(cx, &names)))
         }
-        TermsAcceptance::Unknown { error } => {
-            Some(msg::onboarding_terms_unknown(cx, error.to_string()))
-        }
+        TermsAcceptance::Unknown { error } => Some(msg::onboarding_terms_unknown(
+            cx,
+            eidola_gui_common::error_copy::text(error, cx).to_string(),
+        )),
     }
 }
 
 impl Render for OnboardingView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.page_turned) {
+            window.dismiss_virtual_keyboard();
+            focus_screen(window, cx);
+        }
         let text = self.body_text(cx);
         self.prose.update(cx, |p, cx| p.sync(text, cx));
+        let title = self.prose.read(cx).title();
+        // Named by its page, so that turning one is a move to another element.
+        let page = format!("onboarding/page/{}", self.page().key());
+        let words = div()
+            .id(SharedString::from(page.clone()))
+            .probe(page, Role::Article, title)
+            .when_some(screen_focus(cx), |d, focus| d.track_focus(&focus))
+            .child(self.prose.clone());
         let back = self.can_go_back().then(|| {
             Box::new(cx.listener(|this, _, window, cx| this.back(window, cx)))
                 as super::widgets::OnClick
@@ -1044,15 +1135,16 @@ impl Render for OnboardingView {
             .size_full()
             .flex()
             .flex_col()
-            .child(header(
+            .child(header_focusing(
                 "onboarding",
                 msg::onboarding_title(cx),
                 back,
                 None,
+                None,
                 cx,
             ))
             .child(
-                div()
+                eidola_gui_common::reveal::follow_focus(div(), &self.scroll, px(0.), |_, _| {})
                     .id("onboarding-body")
                     .flex_1()
                     .min_h_0()
@@ -1060,7 +1152,7 @@ impl Render for OnboardingView {
                     .track_scroll(&self.scroll)
                     .pt(px(8.))
                     .pb(px(40.))
-                    .child(self.prose.clone())
+                    .child(words)
                     .child(div().flex().flex_col().gap_1().pt(px(8.)).children(extras)),
             )
             .when(!footer.is_empty(), |d| {

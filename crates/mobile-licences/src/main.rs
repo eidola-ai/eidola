@@ -60,7 +60,7 @@ struct Fork {
 }
 
 const GPUI_COMPONENT: &str = "acaf650dcd2ac3c78c31f994ec126856a4af2264";
-const GPUI_PRE: &str = "b6ca071170da00ad488a74e9c67dbd331e882646";
+const GPUI_PRE: &str = "53dad8ddc2daa548dc63451d4d5702e45cb9b4a0";
 const PULLDOWN_CMARK: &str = "fe50ea3ae3e4f1b3b5ab29f6a615814e0a6305c7";
 const TURSO: &str = "eeda62d8d665a8e591635ea49091555af66662ae";
 
@@ -90,19 +90,26 @@ const FORKS: &[Fork] = &[
         name: "gpui-pre",
         commit: GPUI_PRE,
         changes: Some(
-            "Eidola, Inc. changed Cargo.toml and src/app.rs of gpui-pre 0.3.15 as \
-             published: entity borrows use scopeguard in place of std::mem::DropGuard \
-             to preserve cleanup on Rust 1.97, including during panic unwinding.",
+            "Eidola, Inc. changed Cargo.toml, src/_accessibility.rs, src/app.rs, \
+             src/app/test_context.rs, src/elements/div.rs, src/gpui.rs, \
+             src/platform/test/window.rs, src/window.rs, src/window/a11y.rs and src/window/a11y/debug.rs of gpui-pre 0.3.15 as \
+             published, and added tests/accessibility.rs: entity borrows use scopeguard \
+             in place of std::mem::DropGuard to preserve cleanup on Rust 1.97, including \
+             during panic unwinding, the accessibility tree is built on the web and can \
+             be activated in tests, and elements can be live regions, disabled or \
+             invalid (aria_live, aria_disabled, aria_invalid).",
         ),
     },
     Fork {
         name: "gpui-pre-web",
         commit: GPUI_PRE,
         changes: Some(
-            "Eidola, Inc. changed src/events.rs and src/window.rs of gpui-pre-web 0.3.15 as published: a \
-             tap that opens the software keyboard leaves its touchend uncancelled, so \
-             WebKit on iOS shows the keyboard, and the compatibility mousedown iOS then \
-             emits is cancelled.",
+            "Eidola, Inc. changed Cargo.toml, src/events.rs, src/gpui_web.rs, \
+             src/ime_mirror.rs and src/window.rs of gpui-pre-web 0.3.15 as published, and \
+             added src/a11y_overlay.rs, src/a11y_tree.rs and src/a11y_tree_tests.rs: the \
+             accessibility tree is mirrored into the page's DOM, a tap that opens the \
+             software keyboard leaves its touchend uncancelled, so WebKit on iOS shows \
+             the keyboard, and the compatibility mousedown iOS then emits is cancelled.",
         ),
     },
     Fork {

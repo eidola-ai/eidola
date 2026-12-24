@@ -47,6 +47,14 @@ pub fn set_font_scale(scale: f32, cx: &mut App) {
 /// height. Applied at every `Input` site.
 pub const INPUT_PY: gpui::Rems = gpui::Rems(0.25);
 
+/// The ground of a failure card that floats over the page: the paper with a
+/// breath of the danger colour in it, opaque so that no text shows through.
+/// Its words are `foreground`; the danger colour itself is too dim on it at
+/// night.
+pub fn danger_ground(theme: &gpui_component::Theme) -> gpui::Hsla {
+    theme.background.blend(theme.danger.opacity(0.1))
+}
+
 /// The label of a default-size (Medium) gpui-component `Button`, at the 1rem
 /// the app's buttons are designed at. The component sets a Medium button's
 /// content to 0.875rem, which a `text_base()` on the button cannot reach, so
@@ -89,5 +97,59 @@ pub fn disclosure(expanded: bool) -> gpui::AnyElement {
     #[cfg(not(target_arch = "wasm32"))]
     {
         (if expanded { "▾" } else { "▸" }).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eidola_theme::{LightCharacter, circadian_day, circadian_night};
+    use gpui_component::Theme;
+
+    fn contrast(a: gpui::Hsla, b: gpui::Hsla) -> f32 {
+        let luminance = |color: gpui::Hsla| {
+            let c = color.to_rgb();
+            let linear = |v: f32| {
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// The cards, strips and panels that float over a conversation.
+    #[gpui::test]
+    fn floating_surfaces_are_opaque_and_legible_in_every_palette(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            for character in [
+                LightCharacter::Cool,
+                LightCharacter::Neutral,
+                LightCharacter::Warm,
+            ] {
+                for config in [circadian_day(character, 1.), circadian_night(character, 1.)] {
+                    let name = config.name.clone();
+                    Theme::global_mut(cx).apply_config(&std::rc::Rc::new(config));
+                    let theme = Theme::global(cx);
+                    for (ground, words) in [
+                        (danger_ground(theme), theme.foreground),
+                        (danger_ground(theme), theme.muted_foreground),
+                        (theme.muted, theme.muted_foreground),
+                        (theme.background, theme.muted_foreground),
+                        (theme.popover, theme.muted_foreground),
+                        (theme.popover, theme.foreground),
+                    ] {
+                        assert_eq!(ground.a, 1., "{name}");
+                        let contrast = contrast(ground, words);
+                        assert!(contrast >= 4.5, "{name}: {contrast} on {ground:?}");
+                    }
+                }
+            }
+        });
     }
 }

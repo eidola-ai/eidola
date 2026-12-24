@@ -821,6 +821,49 @@ fn a_failed_turn_is_reported_rather_than_swallowed() {
     });
 }
 
+/// A driven turn whose local engine does not come up ends the same way, as
+/// work that did not finish: what the engine said is this machine's, and
+/// reaches neither the report nor the model that writes it. A build with no
+/// engines at all ends it alike.
+#[test]
+fn a_driven_turn_whose_engine_does_not_come_up_is_reported_as_unfinished() {
+    run(|| {
+        let (mock, core, _dir) = setup();
+        let parent = parent_with_a_post(&core);
+        let owner = shared_agent(&core, &parent, "Navigator");
+        let helper = shared_agent(&core, &parent, "Surveyor");
+        let out = spawn(&core, &parent, &owner, vec![helper.clone()]);
+        core.runtime()
+            .block_on(core.test_add_local_model("tidewright"))
+            .expect("add the model");
+        core.set_llama_server_path(Some("/usr/bin/false".into()))
+            .expect("engine path");
+        set_model(&core, &helper, "tidewright@local");
+
+        drive(&core, &out.space.id).expect("a failed turn is not a failed drive");
+
+        assert_eq!(
+            tree(&core, &out.space.id).len(),
+            1,
+            "the failing turn wrote no post"
+        );
+        let report = report(&core, &parent).expect("failure is information, not silence");
+        assert_eq!(
+            report.references[0].delegation_end,
+            Some(DelegationEnd::TurnFailed {
+                reason: DelegationFailure::Unfinished
+            }),
+        );
+        let bodies = mock.chat_bodies();
+        assert_eq!(bodies.len(), 1, "only the report was asked for: {bodies:?}");
+        let sent = serde_json::to_string(&bodies[0]).expect("body");
+        assert!(
+            !sent.contains("tidewright") && !sent.contains("local model"),
+            "the raw failure text must not reach another model's context: {sent}"
+        );
+    });
+}
+
 /// **A planner failure is a reported ending, not a walk that dies.**
 /// `plan_and_refine` used to `?` out of the cascade, which skipped
 /// `stop_walk` and left the room outstanding with nothing to arm it until

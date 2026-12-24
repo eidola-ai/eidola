@@ -20,17 +20,17 @@
 //! separators.
 
 use gpui::{
-    AnyElement, App, AppContext, Bounds, BoxShadow, Context, Element, Entity, Focusable,
-    GlobalElementId, InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, LayoutId,
-    ParentElement, Pixels, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
-    TouchPhase, Window, div, hsla, linear_color_stop, linear_gradient, point,
-    prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext, Bounds, BoxShadow, Context, Element, Focusable, GlobalElementId,
+    InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, LayoutId, ParentElement,
+    Pixels, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, TouchPhase, Window, div,
+    hsla, linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{ActiveTheme, h_flex, v_flex};
 use gpui_markdown_editor::{MarkdownEditor, MarkdownEditorEvent, MarkdownEditorState};
 
 use std::collections::HashSet;
 
+use crate::i18n::msg;
 use crate::overlay::{Contain as _, Overlay};
 
 use super::context_menu::ContextTarget;
@@ -329,32 +329,11 @@ impl SpaceView {
         // recovered it.
         self.reader_takes_the_page();
         self.tail_pin = super::TailPin::Inactive;
-        // An editing session is beginning: seed the accessible value from the
-        // draft as it stands. This is the seam every session passes through —
-        // the band's Reply, a click on an inactive draft, the editor's own
-        // `Focus` event, the quote paths — which is why it is *here* and not at
-        // retirement. Without it a draft retired and re-opened (Escape, then
-        // clicking back in) reports its pre-typing text forever: retirement
-        // clears `active_draft` before any frame renders the composer
-        // unfocused, and re-opening focuses the *same* draft, so neither of
-        // `composer_aria_value`'s render-time conditions can ever fire.
-        self.seed_composer_aria_value(&id, cx);
         self.active_draft = Some(id);
         self.composer_scroll.set_offset(point(px(0.), px(0.)));
         self.composer_prev_off_y = 0.0;
         self.composer_dock_runway = None;
         cx.notify();
-    }
-
-    /// Write the draft's current buffer into the accessible-value snapshot.
-    /// A no-op when the id names no live draft (the caller's own guard clauses
-    /// already cover that; this just refuses to invent a value).
-    pub(crate) fn seed_composer_aria_value(&self, id: &gpui::SharedString, cx: &Context<Self>) {
-        let Some(draft) = self.drafts.iter().find(|d| d.id == *id) else {
-            return;
-        };
-        let text = SharedString::from(draft.editor.read(cx).value().to_string());
-        *self.composer_aria_value.borrow_mut() = (id.clone(), text);
     }
 
     /// Re-activate a persisted (inactive) draft by index — the same call the
@@ -632,9 +611,16 @@ impl SpaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Whichever surface asked is about to go.
+        let held = self.band_menu_focus.contains_focused(window, cx)
+            || self
+                .band_focus
+                .iter()
+                .any(|f| f.contains_focused(window, cx));
         self.band_menu = None;
         self.cascade_notice = None;
         self.error = None;
+        self.hand_back_focus(held, window, cx);
 
         // The tail-draft rule: discard an *empty* draft on the ask's target.
         let empty_draft = self
@@ -1044,49 +1030,6 @@ impl SpaceView {
         self.composer_resize = None;
     }
 
-    /// The composer's accessible value, **frozen while it holds keyboard
-    /// focus**.
-    ///
-    /// The composer is the one place in the app whose text changes on every
-    /// keystroke, and assistive technology re-reads a focused control's entire
-    /// value whenever it changes — so a value wired straight to the buffer
-    /// would re-speak the whole draft per character. Zed's own text field
-    /// freezes for exactly this reason, and the audit (§4) makes it the rule
-    /// for us.
-    ///
-    /// So it refreshes at settled moments only. Two are decided here: a frame
-    /// where the composer does **not** hold focus — precisely when a
-    /// screen-reader user is reviewing the draft rather than writing it — and
-    /// (as a backstop) a frame whose draft is not the one the snapshot names,
-    /// for any path that makes a draft active without going through
-    /// [`Self::activate_draft`]. The third and most important is decided
-    /// *there*: **activation seeds the snapshot**, which is what makes a
-    /// retired-and-re-opened draft report the text it actually holds.
-    fn composer_aria_value(
-        &self,
-        draft_id: &SharedString,
-        editor: &Entity<MarkdownEditorState>,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> SharedString {
-        let state = editor.read(cx);
-        let mut snapshot = self.composer_aria_value.borrow_mut();
-        if snapshot.0 != *draft_id || !state.focus_handle(cx).is_focused(window) {
-            snapshot.0 = draft_id.clone();
-            snapshot.1 = SharedString::from(state.value().to_string());
-        }
-        snapshot.1.clone()
-    }
-
-    /// The composer's current accessible value — the frozen snapshot
-    /// [`Self::composer_aria_value`] maintains. `aria_value` reaches the
-    /// emitted AccessKit tree, which is unobservable at this pin, so the freeze
-    /// itself is regression-tested through the computation.
-    #[doc(hidden)]
-    pub fn composer_aria_value_for_test(&self) -> SharedString {
-        self.composer_aria_value.borrow().1.clone()
-    }
-
     // -- The floating composer ---------------------------------------------
 
     /// The active draft's editor, pinned over the bottom and styled like a post.
@@ -1271,7 +1214,7 @@ impl SpaceView {
         // overlay below.
         let byline = super::post::byline_gutter(
             page_layout,
-            "You",
+            msg::chat_author_you(cx),
             theme.info,
             Some(super::post::DRAFT_BYLINE_OPACITY),
         )
@@ -1366,6 +1309,10 @@ impl SpaceView {
                     // (`clipped_tail`), so the rail lands on the *visible*
                     // edge instead of below it.
                     .style(prose_style(cx))
+                    .accessible(crate::editor_words::accessibility(
+                        msg::chat_composer(cx),
+                        cx,
+                    ))
                     .min_height(px((editor_body_h
                         - draft_rail_h
                         - bottom_breath()
@@ -1373,11 +1320,12 @@ impl SpaceView {
                         .max(0.0)))
                     // The editable context menu (Cut / Copy / Paste / Select All).
                     .on_context_menu(cx.listener(
-                        move |this, at: &gpui::Point<gpui::Pixels>, _, cx| {
+                        move |this, at: &gpui::Point<gpui::Pixels>, window, cx| {
                             this.open_context_menu(
                                 *at,
                                 menu_editor.clone(),
                                 ContextTarget::Editable,
+                                window,
                                 cx,
                             );
                         },
@@ -1449,11 +1397,11 @@ impl SpaceView {
                 crate::chrome::round_top_client_corners(d, window)
             })
             .id("space-composer")
-            .probe_value(
+            // The editor inside is the text field a screen reader finds.
+            .probe_bounds(
                 "space/composer",
-                gpui::Role::TextInput,
-                "Message composer",
-                self.composer_aria_value(&draft_id, &editor, window, cx),
+                gpui::Role::MultilineTextInput,
+                msg::chat_composer(cx),
             )
             .absolute()
             .left_0()
@@ -1482,9 +1430,8 @@ impl SpaceView {
                     // `context_menu_absorbs_escape`).
                     if this.context_menu_absorbs_escape() {
                         // absorbed
-                    } else if this.band_menu.is_some() {
-                        this.band_menu = None;
-                        cx.notify();
+                    } else if this.close_band_menu(window, cx) {
+                        // closed
                     } else {
                         this.deactivate_active_draft(cx);
                         window.focus(&this.focus_handle, cx);
@@ -1569,11 +1516,11 @@ impl SpaceView {
                                         .probe_bounds(
                                             "space/composer/byline",
                                             gpui::Role::Label,
-                                            "Draft byline",
+                                            msg::chat_author_you(cx),
                                         )
                                         .child(super::post::byline_gutter(
                                             page_layout,
-                                            "You",
+                                            msg::chat_author_you(cx),
                                             theme.info,
                                             Some(super::post::DRAFT_BYLINE_OPACITY),
                                         )),
@@ -1646,7 +1593,7 @@ impl SpaceView {
                     .probe(
                         "space/composer/resize",
                         gpui::Role::Slider,
-                        "Resize composer",
+                        msg::chat_composer_resize(cx),
                     )
                     // The slider's own values, so AT can read where the handle
                     // sits rather than only that it exists.
@@ -1866,7 +1813,11 @@ impl SpaceView {
         let hint_fg = theme.muted_foreground.opacity(0.7);
         h_flex()
             .id("space-post")
-            .probe("space/composer/post", gpui::Role::Button, "Post")
+            .probe(
+                "space/composer/post",
+                gpui::Role::Button,
+                msg::chat_composer_post(cx),
+            )
             .when(self.mobile, |d| {
                 d.min_w(px(44.)).min_h(px(40.)).justify_center()
             })
@@ -1880,7 +1831,7 @@ impl SpaceView {
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(fg)
             .hover(move |s| s.text_color(fg_hover).bg(bg_hover))
-            .child("Post")
+            .child(msg::chat_composer_post(cx))
             .when(hint && !self.mobile, |d| d.child(kbd_hint("⌘↩", hint_fg)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(id) = activate.clone() {
@@ -1914,7 +1865,7 @@ impl SpaceView {
             .probe(
                 "space/composer/post-quiet",
                 gpui::Role::Button,
-                "Post quietly — notify no one",
+                msg::chat_composer_post_quiet_label(cx),
             )
             .px_1()
             .ml_neg_1()
@@ -1925,7 +1876,7 @@ impl SpaceView {
             .text_sm()
             .text_color(fg)
             .hover(move |s| s.text_color(fg_hover).bg(bg_hover))
-            .child("Post quietly")
+            .child(msg::chat_composer_post_quiet(cx))
             .when(hint && !self.mobile, |d| d.child(kbd_hint("⇧⌘↩", hint_fg)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(id) = activate.clone() {
@@ -1947,7 +1898,11 @@ impl SpaceView {
         };
         div()
             .id("space-draft-home")
-            .probe("space/composer/home", gpui::Role::Button, "See in context")
+            .probe(
+                "space/composer/home",
+                gpui::Role::Button,
+                msg::chat_composer_home(cx),
+            )
             .px_1()
             .ml_neg_1()
             .rounded_md()
@@ -1957,7 +1912,7 @@ impl SpaceView {
             .hover(move |s| s.text_color(home_fg_hover).bg(home_bg_hover))
             .overflow_hidden()
             .text_ellipsis()
-            .child("See in context")
+            .child(msg::chat_composer_home(cx))
             .on_click(cx.listener(|this, _, window, cx| this.go_home(window, cx)))
     }
 

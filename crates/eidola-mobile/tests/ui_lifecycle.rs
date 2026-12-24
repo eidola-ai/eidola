@@ -119,10 +119,10 @@ impl eidola_mobile::ui::host::Host for NoShell {
         &self.hello
     }
     fn open_external(&self, _: String) -> Unanswered<()> {
-        Box::pin(async { Err("no shell".into()) })
+        Box::pin(async { Err(no_shell()) })
     }
     fn bundle_state(&self) -> Unanswered<eidola_app_core::updater::mobile::BundleState> {
-        Box::pin(async { Err("no shell".into()) })
+        Box::pin(async { Err(no_shell()) })
     }
     fn check_update(
         &self,
@@ -159,12 +159,23 @@ impl eidola_mobile::ui::host::Host for NoShell {
         unreachable!("nothing reverts")
     }
     fn reload(&self) {}
-    fn bundle_text(&self, _: &'static str) -> Unanswered<String> {
+    fn bundle_text(
+        &self,
+        _: &'static str,
+    ) -> futures_util::future::LocalBoxFuture<'static, Result<String, String>> {
         Box::pin(async { Err("no shell".into()) })
     }
 }
 
-type Unanswered<T> = futures_util::future::LocalBoxFuture<'static, Result<T, String>>;
+type Unanswered<T> =
+    futures_util::future::LocalBoxFuture<'static, Result<T, eidola_mobile::protocol::ShellError>>;
+
+fn no_shell() -> eidola_mobile::protocol::ShellError {
+    eidola_mobile::protocol::ShellError::Bridge {
+        method: "test",
+        message: "no shell".into(),
+    }
+}
 
 /// A real core over a temporary profile, its default agent on the mock.
 fn stores(cx: &mut TestAppContext, model: &Model) -> (Stores, tempfile::TempDir) {
@@ -616,6 +627,13 @@ fn a_post_refused_after_navigation_keeps_its_draft(cx: &mut TestAppContext) {
     wait_until(cx, "the post is refused", |cx| {
         shared.read_with(cx, |view, cx| view.error_for_test(cx).is_some())
     });
+    // The shared conversation speaks the phone's language, a failure included.
+    let english = shared.read_with(cx, |view, cx| view.error_for_test(cx).unwrap());
+    cx.update(|cx| eidola_mobile::ui::i18n::apply("es", cx));
+    let spanish = shared.read_with(cx, |view, cx| view.error_for_test(cx).unwrap());
+    assert_ne!(spanish, english);
+    assert!(spanish.contains("Detalles: «"), "{spanish}");
+    cx.update(|cx| eidola_mobile::ui::i18n::apply("en", cx));
     assert!(
         session
             .cache

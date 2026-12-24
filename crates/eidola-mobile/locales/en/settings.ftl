@@ -12,7 +12,7 @@ settings-purchase-detail = Plans and one-time credit, bought in your browser
 settings-wallet = Wallet
 settings-wallet-detail = The anonymous credits this device holds
 settings-appearance = Appearance
-settings-appearance-detail = Day and night, light, text size
+settings-appearance-detail = Day and night, light, text size, language
 settings-updates = Updates
 # Under the Updates row: the version running ($version).
 settings-updates-detail = Version { $version }

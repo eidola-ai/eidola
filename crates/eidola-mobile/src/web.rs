@@ -23,6 +23,8 @@ extern "C" {
     fn open_android(on_reply: &Closure<dyn FnMut(String)>) -> Result<(), JsValue>;
     #[wasm_bindgen(js_name = postAndroid, catch)]
     fn post_android(text: &str) -> Result<(), JsValue>;
+    #[wasm_bindgen(js_name = setDocumentLanguage)]
+    pub(crate) fn set_document_language(tag: &str);
     #[wasm_bindgen(js_name = preferredLanguages)]
     fn preferred_languages_json() -> String;
 }
@@ -37,6 +39,10 @@ extern "C" {
     fn fetch_text(path: &str) -> Result<js_sys::Promise, JsValue>;
     #[wasm_bindgen(js_name = watchVisibility)]
     fn watch_visibility(on_visible: &Closure<dyn FnMut()>);
+    #[wasm_bindgen(js_name = watchReducedMotion)]
+    fn watch_reduced_motion(on_change: &Closure<dyn FnMut(bool)>);
+    #[wasm_bindgen(js_name = watchTextSize)]
+    fn watch_text_size(on_change: &Closure<dyn FnMut(f32)>);
 }
 
 #[wasm_bindgen(module = "/js/nav.js")]
@@ -74,6 +80,44 @@ fn listen_for_back() {
     on_visible.forget();
 }
 
+/// Follow the device's reduced-motion setting for the page's lifetime: gpui's
+/// own flag, which its animations and the conversation's glides obey.
+fn follow_reduced_motion(cx: &mut gpui::App) {
+    let (changed, mut changes) = tokio::sync::mpsc::unbounded_channel();
+    let on_change = Closure::<dyn FnMut(bool)>::new(move |reduce| {
+        let _ = changed.send(reduce);
+    });
+    watch_reduced_motion(&on_change);
+    on_change.forget();
+    cx.spawn(async move |cx| {
+        while let Some(reduce) = changes.recv().await {
+            cx.update(|cx| cx.set_reduce_motion(reduce));
+        }
+    })
+    .detach();
+}
+
+/// Follow the device's text size for the page's lifetime
+/// ([`ui::theme::set_system_text_size`]).
+fn follow_text_size(cx: &mut gpui::App) {
+    let (changed, mut changes) = tokio::sync::mpsc::unbounded_channel();
+    let on_change = Closure::<dyn FnMut(f32)>::new(move |size| {
+        let _ = changed.send(size);
+    });
+    watch_text_size(&on_change);
+    on_change.forget();
+    // The size at launch, before the first frame.
+    while let Ok(size) = changes.try_recv() {
+        ui::theme::set_system_text_size(size, cx);
+    }
+    cx.spawn(async move |cx| {
+        while let Some(size) = changes.recv().await {
+            cx.update(|cx| ui::theme::set_system_text_size(size, cx));
+        }
+    })
+    .detach();
+}
+
 /// The page's own calls, for the interface's host.
 fn page() -> ui::host::Page {
     ui::host::Page {
@@ -88,19 +132,6 @@ fn page() -> ui::host::Page {
             })
         }),
     }
-}
-
-#[cfg(feature = "dev")]
-#[wasm_bindgen(module = "/js/probes.js")]
-extern "C" {
-    #[wasm_bindgen(js_name = syncProbes)]
-    fn sync_probes_js(json: &str);
-}
-
-/// Mirror the frame's probes into the page (`crate::ui::probe`).
-#[cfg(feature = "dev")]
-pub(crate) fn sync_probes(json: &str) {
-    sync_probes_js(json);
 }
 
 #[wasm_bindgen]
@@ -272,9 +303,7 @@ fn launch(dev: Option<DevConfig>) -> Result<(), JsValue> {
         };
         #[cfg(not(feature = "dev"))]
         let options = BootOptions::default();
-        let prepared = boot::prepare(ShellClient::new(transport), options)
-            .await
-            .map_err(|e| e.to_string())?;
+        let prepared = boot::prepare(ShellClient::new(transport), options).await?;
         log(&format!(
             "booted on the {} shell {} (contract {})",
             prepared.hello.platform, prepared.hello.shell, prepared.hello.contract
@@ -283,10 +312,8 @@ fn launch(dev: Option<DevConfig>) -> Result<(), JsValue> {
         if let Some(config) = &dev {
             crate::dev::seed(&prepared.core, config)
                 .await
-                .map_err(|e| format!("development server: {e}"))?;
-            boot::settle(&prepared.profile)
-                .await
-                .map_err(|e| e.to_string())?;
+                .map_err(boot::BootError::Profile)?;
+            boot::settle(&prepared.profile).await?;
         }
         #[cfg(not(feature = "dev"))]
         let _ = dev;
@@ -303,7 +330,7 @@ fn launch(dev: Option<DevConfig>) -> Result<(), JsValue> {
             Box::pin(async move {
                 match boot::confirm(&client, &profile).await {
                     Ok(_) => log("bundle confirmed after its first frame"),
-                    Err(e) if e.ends_session(&profile) => return Err(e.to_string()),
+                    Err(e) if e.ends_session(&profile) => return Err(e),
                     Err(e) => log(&format!("bundle.confirm failed: {e}")),
                 }
                 Ok(())
@@ -328,6 +355,8 @@ fn launch(dev: Option<DevConfig>) -> Result<(), JsValue> {
         .with_assets(ui::Icons)
         .run(move |cx| {
             ui::init(cx);
+            follow_reduced_motion(cx);
+            follow_text_size(cx);
             ui::open_window(boot, languages, cx);
         });
     Ok(())

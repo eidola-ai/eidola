@@ -23,31 +23,31 @@ account-pool-expiring =
         [one] { $credits } crédito, { $when }
        *[other] { $credits } créditos, { $when }
     }
-account-expired = caducado
-account-expires-today = caduca hoy
-account-expires-tomorrow = caduca mañana
+account-expired = con caducidad vencida
+account-expires-today = con caducidad hoy
+account-expires-tomorrow = con caducidad mañana
 account-expires-days =
     { $count ->
-        [one] caduca en { $count } día
-       *[other] caduca en { $count } días
+        [one] con caducidad en { $count } día
+       *[other] con caducidad en { $count } días
     }
 account-expires-weeks =
     { $count ->
-        [one] caduca en { $count } semana
-       *[other] caduca en { $count } semanas
+        [one] con caducidad en { $count } semana
+       *[other] con caducidad en { $count } semanas
     }
 account-expires-months =
     { $count ->
-        [one] caduca en { $count } mes
-       *[other] caduca en { $count } meses
+        [one] con caducidad en { $count } mes
+       *[other] con caducidad en { $count } meses
     }
 account-expires-years =
     { $count ->
-        [one] caduca en { $count } año
-       *[other] caduca en { $count } años
+        [one] con caducidad en { $count } año
+       *[other] con caducidad en { $count } años
     }
 account-balance-loading = Cargando…
-account-balance-failed = No se pudo leer el saldo: { $reason }
+account-balance-failed = No se pudo leer el saldo. { $reason }
 account-balance-stale = No se pudo volver a leer el saldo; se muestra el último. { $reason }
 account-refresh = Actualizar
 account-retry = Reintentar
@@ -68,13 +68,13 @@ account-billing = Facturación y recibos
 account-check-again = Volver a comprobar
 account-opening = Abriendo…
 account-stale-mint = La cuenta cambió mientras se preparaba, así que no se abrió nada. Inténtalo de nuevo.
-account-door-failed = No se pudo abrir: { $reason }
+account-door-failed = No se pudo abrir. { $reason }
 account-section-reset = Restablecer
 account-reset = Restablecer la cuenta…
 account-reset-warning = Esto olvida las claves de la cuenta en este dispositivo. El saldo restante queda inaccesible; el registro local de lo gastado se queda en este dispositivo.
 account-reset-confirm = Restablecer la cuenta
 account-reset-keep = Conservar la cuenta
-account-op-failed = No se pudo cambiar la cuenta: { $reason }
+account-op-failed = No se pudo cambiar la cuenta. { $reason }
 wallet-title = Monedero
 wallet-note = Las credenciales de gasto anónimas se generan solas a partir de tu saldo; el servidor no puede vincularlas con tu cuenta.
 wallet-empty = Aún no hay credenciales; aparecen cuando empiezas a conversar.
@@ -90,6 +90,8 @@ wallet-spent =
        *[other] gastada: { $credits } créditos cobrados
     }
 wallet-expired = caducada
-wallet-failed = No se pudo leer el monedero: { $reason }
+wallet-failed = No se pudo leer el monedero. { $reason }
 account-id = ID de la cuenta
 account-secret = Secreto de la cuenta
+account-secret-hidden = oculto
+wallet-other = con el estado «{ $state }»

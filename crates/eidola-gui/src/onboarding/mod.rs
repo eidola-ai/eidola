@@ -53,6 +53,7 @@ use std::time::{Duration, Instant};
 
 use eidola_app_core::error::AppError;
 use eidola_app_core::{CheckoutMint, SubscriptionState, TermsDocument};
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement,
     IntoElement, IsZero, ParentElement, Pixels, Render, ScrollHandle, SharedString,
@@ -68,6 +69,7 @@ use gpui_markdown_editor::MarkdownEditorState;
 
 use crate::actions::CloseWindow;
 use crate::plans;
+use crate::probe::Probe as _;
 use crate::space_view::TITLE_BAR_RESERVE;
 use crate::space_view::nav::{ease_out_cubic, proximity_snap_target, snap_duration};
 use crate::stores::Stores;
@@ -224,6 +226,9 @@ pub struct OnboardingView {
     checkout_task: Option<Task<()>>,
 
     // -- Scroll + snap -----------------------------------------------------
+    /// Each revealed slide's own focus, taken when the reader is brought to
+    /// it, so a screen reader reads the new slide and Tab starts within it.
+    slide_focus: std::collections::HashMap<Slide, FocusHandle>,
     page_scroll: ScrollHandle,
     /// The in-flight decaying glide to a slide boundary — our *own* momentum
     /// curve (an ease-out from the release position), started at finger-lift or
@@ -242,7 +247,7 @@ pub struct OnboardingView {
     /// The last finger-drag step (px) — the release velocity for the flick
     /// decision at lift.
     last_dy: Pixels,
-    /// A slide index to animate-scroll to on the next render (set when a slide
+    /// A slide index to bring the reader to on the next render (set when a slide
     /// is revealed; consumed in render where `window` is available).
     pending_scroll: Option<usize>,
 }
@@ -270,7 +275,8 @@ impl OnboardingView {
             cx.observe(&stores.config, |_, _, cx| cx.notify()),
         ];
 
-        window.focus(&focus_handle, cx);
+        let first = cx.focus_handle();
+        window.focus(&first, cx);
 
         Self {
             stores,
@@ -292,6 +298,7 @@ impl OnboardingView {
             checkout_pending: None,
             checkout_error: None,
             checkout_task: None,
+            slide_focus: [(Slide::Pause, first)].into(),
             page_scroll: ScrollHandle::new(),
             snap: None,
             owning: false,
@@ -317,7 +324,20 @@ impl OnboardingView {
     /// Public so behavior tests can drive the same path the arrow's click takes.
     #[doc(hidden)]
     pub fn scroll_to_slide(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.go_to(index, window, cx);
+    }
+
+    /// Bring the reader to a slide: the page glides to it and the keyboard goes
+    /// with it.
+    fn go_to(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.glide_to_index(index, window, cx);
+        if let Some(slide) = self.revealed.get(index) {
+            let focus = self
+                .slide_focus
+                .entry(*slide)
+                .or_insert_with(|| cx.focus_handle());
+            window.focus(focus, cx);
+        }
     }
 
     /// The resting offset the current glide lands on (test seam for the snap).
@@ -372,7 +392,7 @@ impl OnboardingView {
             Ok(available) => Some(crate::i18n::msg::onboarding_verified_balance(
                 cx,
                 *available,
-                plans::format_credits(*available),
+                plans::format_credits(cx, *available),
             )),
             Err(failure) => Some(verify_error_copy(failure, cx)),
         }
@@ -515,7 +535,7 @@ impl OnboardingView {
         self.owning = true;
         self.pinned_y = Some(to_y);
         let dist = (to_y - from_y).abs();
-        if dist < 0.5 {
+        if dist < 0.5 || cx.reduce_motion() {
             let off = self.page_scroll.offset();
             self.page_scroll.set_offset(point(off.x, px(to_y)));
             self.snap = None;
@@ -852,11 +872,6 @@ impl OnboardingView {
         Some((state.account_id.clone()?, state.account_secret.clone()?))
     }
 
-    /// The Account pane's guard, on the slide that makes the same money
-    /// decision (`AccountView::mint_is_current` carries the reasoning): the
-    /// mint says which credentials it signed with, and that is compared
-    /// against a fingerprint of the config read fresh here, past the
-    /// `ConfigStore` cache.
     /// Mint, refresh and prune the revealed slides' prose editors.
     ///
     /// **The body is pushed on every frame, never seeded once.** A slide's text
@@ -911,6 +926,11 @@ impl OnboardingView {
         secret_input.update(cx, |s, cx| s.set_placeholder(fresh.1, window, cx));
     }
 
+    /// The Account pane's guard, on the slide that makes the same money
+    /// decision (`AccountView::mint_is_current` carries the reasoning): the
+    /// mint says which credentials it signed with, and that is compared
+    /// against a fingerprint of the config read fresh here, past the
+    /// `ConfigStore` cache.
     fn mint_is_current(&self, minted_for: &str, cx: &App) -> bool {
         let fallback = self.cached_credentials(cx);
         self.stores.account.read(cx).mint_is_current(
@@ -940,30 +960,40 @@ impl Render for OnboardingView {
         // Kick off the animate-scroll to a freshly-revealed slide now that we
         // have `window` (the reveal itself just recorded the target index).
         if let Some(idx) = self.pending_scroll.take() {
-            self.glide_to_index(idx, window, cx);
+            self.go_to(idx, window, cx);
         }
 
         let revealed = self.revealed.clone();
         let slides = revealed.into_iter().enumerate().map(|(idx, slide)| {
             let inner = self.render_slide(slide, cx);
+            let step = crate::i18n::msg::onboarding_step(
+                cx,
+                (idx + 1) as i64,
+                slides::slide_title(slide, cx),
+            );
+            let region = div()
+                .id(("onboarding-slide", idx))
+                .when_some(self.slide_focus.get(&slide), |el, focus| {
+                    el.track_focus(focus)
+                })
+                .probe(format!("onboarding/slide/{idx}"), gpui::Role::Region, step)
+                .relative()
+                .w_full()
+                .flex_none();
             // Every slide past the first carries a visible up-chevron "back"
             // affordance (a discoverable alternative to the scroll-back
             // gesture) that glides to the previous slide. Flow sequencing —
             // forward *and* back — lives with the parent, so the back wiring
             // is here rather than on the stateless slide components.
             if idx == 0 {
-                inner
+                region.child(inner)
             } else {
                 let on_back: slides::OnClick = Box::new(cx.listener(move |this, _, window, cx| {
-                    this.glide_to_index(idx - 1, window, cx);
+                    this.go_to(idx - 1, window, cx);
                 }));
-                div()
-                    .relative()
-                    .w_full()
-                    .flex_none()
+                region
                     .child(inner)
                     .child(slides::back_button(idx, on_back, cx))
-                    .into_any_element()
             }
         });
 
@@ -984,88 +1014,106 @@ impl Render for OnboardingView {
                 // The scroll container *is* the slide column: the slides are its
                 // direct children so `page_scroll` tracks a per-slide child
                 // bound (the boundary offsets the proximity snap reads).
-                div()
-                    .id("onboarding-scroll")
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .items_stretch()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.page_scroll)
-                    // While the finger is down the page scrolls natively; at
-                    // lift we make a *proximity* decision: a rest near a slide
-                    // boundary (or a flick beside one) is driven home by our own
-                    // decaying glide with the trailing OS momentum suppressed
-                    // (each momentum `Moved` re-asserted back onto the glide so
-                    // it can't drift the page); a rest deep in a slide's content
-                    // simply releases to the native momentum so the reader keeps
-                    // their place. A fresh `Started` releases ownership.
-                    .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, window, cx| {
-                        match ev.touch_phase {
-                            TouchPhase::Started => {
+                crate::reveal::follow_focus(
+                    div(),
+                    &self.page_scroll,
+                    TITLE_BAR_RESERVE,
+                    // The page rests where the keyboard took it, so nothing
+                    // may pull it back to a slide's edge.
+                    {
+                        let view = cx.entity().downgrade();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
                                 this.owning = false;
                                 this.pinned_y = None;
                                 this.snap = None;
-                                this.last_dy = px(0.);
-                            }
-                            TouchPhase::Moved => {
-                                if this.owning {
-                                    // Post-lift momentum after a *snap* — keep the
-                                    // page on our glide/pin instead of drifting.
-                                    cx.stop_propagation();
-                                    this.reassert_scroll();
-                                } else {
-                                    // Active finger drag (or momentum after a
-                                    // *release*): let it scroll, and remember the
-                                    // release velocity for the flick decision.
-                                    let dy = ev.delta.pixel_delta(window.line_height()).y;
-                                    if !dy.is_zero() {
-                                        this.last_dy = dy;
-                                    }
-                                }
-                            }
-                            TouchPhase::Ended => {
-                                // Finger lifted: proximity decision. Near a
-                                // boundary (or a flick beside one) → glide onto
-                                // it, owning the scroll to suppress OS momentum;
-                                // deep in content → release, leaving the page to
-                                // rest under native momentum where the reader is.
-                                let content_h = crate::chrome::content_size(window).height.as_f32();
-                                if content_h > 0.0 {
-                                    let tops = this.slide_tops(window);
-                                    let viewport_top = -this.page_scroll.offset().y.as_f32();
-                                    let proximity = content_h * SNAP_PROXIMITY_FRACTION;
-                                    match proximity_snap_target(
-                                        &tops,
-                                        viewport_top,
-                                        this.last_dy.as_f32(),
-                                        proximity,
-                                    ) {
-                                        Some(idx) => this.glide_to_index(idx, window, cx),
-                                        None => {
-                                            // Stay put — release to native momentum.
-                                            this.owning = false;
-                                            this.pinned_y = None;
-                                            this.snap = None;
-                                            cx.notify();
-                                        }
-                                    }
-                                }
-                            }
-                            TouchPhase::Cancelled => {
-                                // The system took the gesture; it never
-                                // committed, so unwind rather than snap —
-                                // the same release the "stay put" decision
-                                // above performs, minus the proximity choice.
-                                this.owning = false;
-                                this.pinned_y = None;
-                                this.snap = None;
-                                this.last_dy = px(0.);
                                 cx.notify();
+                            })
+                            .ok();
+                        }
+                    },
+                )
+                .id("onboarding-scroll")
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_stretch()
+                .overflow_y_scroll()
+                .track_scroll(&self.page_scroll)
+                // While the finger is down the page scrolls natively; at
+                // lift we make a *proximity* decision: a rest near a slide
+                // boundary (or a flick beside one) is driven home by our own
+                // decaying glide with the trailing OS momentum suppressed
+                // (each momentum `Moved` re-asserted back onto the glide so
+                // it can't drift the page); a rest deep in a slide's content
+                // simply releases to the native momentum so the reader keeps
+                // their place. A fresh `Started` releases ownership.
+                .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, window, cx| {
+                    match ev.touch_phase {
+                        TouchPhase::Started => {
+                            this.owning = false;
+                            this.pinned_y = None;
+                            this.snap = None;
+                            this.last_dy = px(0.);
+                        }
+                        TouchPhase::Moved => {
+                            if this.owning {
+                                // Post-lift momentum after a *snap* — keep the
+                                // page on our glide/pin instead of drifting.
+                                cx.stop_propagation();
+                                this.reassert_scroll();
+                            } else {
+                                // Active finger drag (or momentum after a
+                                // *release*): let it scroll, and remember the
+                                // release velocity for the flick decision.
+                                let dy = ev.delta.pixel_delta(window.line_height()).y;
+                                if !dy.is_zero() {
+                                    this.last_dy = dy;
+                                }
                             }
                         }
-                    }))
-                    .children(slides),
+                        TouchPhase::Ended => {
+                            // Finger lifted: proximity decision. Near a
+                            // boundary (or a flick beside one) → glide onto
+                            // it, owning the scroll to suppress OS momentum;
+                            // deep in content → release, leaving the page to
+                            // rest under native momentum where the reader is.
+                            let content_h = crate::chrome::content_size(window).height.as_f32();
+                            if content_h > 0.0 {
+                                let tops = this.slide_tops(window);
+                                let viewport_top = -this.page_scroll.offset().y.as_f32();
+                                let proximity = content_h * SNAP_PROXIMITY_FRACTION;
+                                match proximity_snap_target(
+                                    &tops,
+                                    viewport_top,
+                                    this.last_dy.as_f32(),
+                                    proximity,
+                                ) {
+                                    Some(idx) => this.glide_to_index(idx, window, cx),
+                                    None => {
+                                        // Stay put — release to native momentum.
+                                        this.owning = false;
+                                        this.pinned_y = None;
+                                        this.snap = None;
+                                        cx.notify();
+                                    }
+                                }
+                            }
+                        }
+                        TouchPhase::Cancelled => {
+                            // The system took the gesture; it never
+                            // committed, so unwind rather than snap —
+                            // the same release the "stay put" decision
+                            // above performs, minus the proximity choice.
+                            this.owning = false;
+                            this.pinned_y = None;
+                            this.snap = None;
+                            this.last_dy = px(0.);
+                            cx.notify();
+                        }
+                    }
+                }))
+                .children(slides),
             )
             // A right-edge scroll indicator that appears only while scrolling
             // (`ScrollbarMode::Scrolling`) — the built-in gpui-component
@@ -1241,11 +1289,8 @@ impl OnboardingView {
 ///
 /// The server collapses "no such account" and "wrong secret" into one `401`
 /// (so the endpoint cannot be used to discover which account ids exist), so
-/// those are indistinguishable here and share one message. Everything else
-/// surfaces the typed error's own text, which is written for a log and is
-/// English in every locale — the same accepted residual `SpaceView::error_copy`
-/// carries, and for the same reason: app-core is locale-free, and inventing a
-/// sentence per variant is a decision this surface does not get to make alone.
+/// those are indistinguishable here and share one message. Everything else is
+/// worded by the shared copy ([`crate::error_copy`]).
 pub(crate) fn verify_error_copy(failure: &VerifyFailure, cx: &App) -> SharedString {
     match failure {
         VerifyFailure::MissingCredentials => {
@@ -1254,29 +1299,20 @@ pub(crate) fn verify_error_copy(failure: &VerifyFailure, cx: &App) -> SharedStri
         VerifyFailure::Refused(AppError::Server {
             status: 401 | 403, ..
         }) => crate::i18n::msg::onboarding_verify_unverifiable(cx),
-        // A transport's refusal has words of its own (`network_copy`): the
-        // account calls go over Tor or the SOCKS pool when the Eidola service
-        // is set to.
-        VerifyFailure::Refused(other) => {
-            crate::network_copy::error_or_display(other, crate::network_copy::Voice::Active, cx)
-        }
+        VerifyFailure::Refused(other) => crate::error_copy::text(other, cx),
     }
 }
 
-/// What a refused account creation says, in the reader's locale where this
-/// surface has the words. An account the server created but this profile could
-/// not keep gets its own sentence (the rows beneath it hold the credential);
-/// every other refusal is the typed error's own text, the recorded residual at
-/// the app-core boundary.
+/// What a refused account creation says, in the reader's locale. An account the
+/// server created but this profile could not keep gets its own sentence (the
+/// rows beneath it hold the credential); every other refusal is worded by the
+/// shared copy.
 pub(super) fn create_error_copy(error: &AppError, cx: &App) -> String {
     match error {
         AppError::AccountNotSaved { reason, .. } => {
             crate::i18n::msg::onboarding_create_not_saved(cx, reason.as_str()).to_string()
         }
-        other => {
-            crate::network_copy::error_or_display(other, crate::network_copy::Voice::Active, cx)
-                .to_string()
-        }
+        other => crate::error_copy::text(other, cx).to_string(),
     }
 }
 
@@ -1294,15 +1330,12 @@ pub(super) fn create_recovery_file_copy(error: &AppError, cx: &App) -> Option<Sh
     ))
 }
 
-/// Turn a refused checkout into the sentence a reader sees. Same shape, same
-/// residual as [`verify_error_copy`]: the one case this layer has words of its
-/// own for is the stale mint, which is a decision *this* surface made rather
-/// than a failure app-core reported.
+/// Turn a refused checkout, or a refused billing portal, into the sentence a
+/// reader sees. The stale mint has words of its own: it is a decision the
+/// surface made rather than a failure app-core reported.
 pub(crate) fn checkout_error_copy(failure: &CheckoutFailure, cx: &App) -> SharedString {
     match failure {
         CheckoutFailure::StaleMint => crate::i18n::msg::onboarding_checkout_stale_mint(cx),
-        CheckoutFailure::Refused(e) => {
-            crate::network_copy::error_or_display(e, crate::network_copy::Voice::Active, cx)
-        }
+        CheckoutFailure::Refused(e) => crate::error_copy::text(e, cx),
     }
 }

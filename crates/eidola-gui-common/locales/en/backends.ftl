@@ -6,8 +6,7 @@
 # missing from another locale falls back to English at runtime; a message that
 # exists only in another locale is a build error.
 #
-# The pane's *nav* label is deliberately not here: it is an English literal
-# beside the others, and the nav row's probe name derives from it.
+# The pane's nav label is with the other panes', in menus.ftl.
 
 ## The list
 
@@ -227,6 +226,51 @@ backends-local-refused-missing = Nothing is at { $path } any more.
 # TRANSLATORS: $model is the model's id. Leave it as is.
 backends-local-refused-not-added = { $model } isn't one of the models added here.
 
+# A model's last download or load failed, on its row. What the system, the
+# server or the engine said follows in quotation marks (error-with-detail).
+# TRANSLATORS: $code is an HTTP status, such as 404. $seconds is a count.
+# $file is a file name: leave it as is. The "engine" is the program that runs
+# models on this computer.
+backends-local-failure-download = The model couldn't be downloaded.
+backends-local-failure-status = The model couldn't be downloaded: the server answered HTTP { $code }.
+backends-local-failure-interrupted = The download was cut off partway.
+backends-local-failure-stalled =
+    The download was stopped: nothing arrived for { $seconds ->
+        [one] 1 second
+       *[other] { $seconds } seconds
+    }.
+backends-local-failure-save = The download couldn't be saved.
+backends-local-failure-name-taken = Another file named { $file } appeared in the models folder during the download. It was left as it is, and the download was dropped.
+backends-local-failure-not-added = The model was downloaded but couldn't be added.
+backends-local-failure-start = The engine couldn't start.
+backends-local-failure-exited-loading = The engine stopped while loading the model.
+backends-local-failure-timeout =
+    The engine still wasn't ready after { $seconds ->
+        [one] 1 second
+       *[other] { $seconds } seconds
+    }, so it was stopped.
+backends-local-failure-exited = The engine stopped unexpectedly.
+backends-local-failure-unguarded = The engine answered without asking for its key, so other accounts on this computer could have used it. It was stopped.
+backends-local-failure-key = The engine refused the key it was started with, so it was stopped.
+# The load was called off: the model was unloaded, or the app is quitting.
+backends-local-failure-stopped = The engine was stopped before the model finished loading.
+
+# A load was refused before any engine started. $needed, $budget and $held are
+# sizes ("3.20 GB"), $backend and $model names, $file a file name. "Pin" and
+# "unload" are the verbs on a loaded model's row. What the system said follows
+# in quotation marks (error-with-detail).
+backends-load-refused-unsupported = This version of Eidola can't run models on this device.
+backends-load-refused-no-engine = This version of Eidola doesn't include an engine, so it can't run models on this computer.
+backends-load-refused-wrong-backend = { $backend } doesn't run models on this computer.
+backends-load-refused-backend-changed = { $backend } changed while the model was loading. Try again.
+backends-load-refused-model-changed = { $model } changed while its file was being checked. Try again.
+backends-load-refused-unreadable = The model's file { $file } couldn't be read.
+backends-load-refused-too-large = This model needs about { $needed } of memory, more than the { $budget } that models may use on this computer.
+backends-load-refused-no-room = This model needs about { $needed } of memory, but models that are pinned or in use hold about { $held }. Unpin or unload one in Settings ▸ Backends.
+backends-load-refused-no-port = The engine couldn't be given a port on this computer.
+backends-load-refused-key-file = The engine's key couldn't be saved, so the engine wasn't started.
+backends-load-refused-quitting = Eidola is quitting, so the model wasn't loaded.
+
 ## Detection
 
 backends-local-detected = On this computer
@@ -291,9 +335,12 @@ backends-gateway-disabled = This gateway is off: nothing is sent to it, not even
 backends-eidola-url-gateway = This gateway's address. Eidola's own is { $pin }.
 
 # What a gateway holds, as a removal would keep it. $count is a number;
-# $credits a figure already grouped ("1,250").
+# $credits is $count already grouped for reading ("1,250").
 backends-holding-account = An account
-backends-holding-credits = { $credits } credits
+backends-holding-credits = { $count ->
+        [one] { $credits } credit
+       *[other] { $credits } credits
+    }
 backends-holding-spending = { $count ->
         [one] 1 request in flight or refund still to come
        *[other] { $count } requests in flight or refunds still to come
@@ -330,8 +377,8 @@ backends-removal-cancel-name = Keep { $name }
 # above.
 backends-refused-held = { $backend } holds { $holdings } now. Open it and choose Remove again to see what a removal would keep.
 backends-refused-restorable = A removed backend named { $backend } still holds { $holdings }. Restore it to bring them back, or add this one under another name.
-# A request met a gateway that is turned off. "Settings ▸ Backends" is a menu
-# path and stays as written in every locale.
+# A request met a gateway that is turned off. For
+# "Settings ▸ Backends", use the words menus.ftl has.
 backends-refused-disabled = { $backend } is off, so nothing was sent to it. Turn it on in Settings ▸ Backends to use it; its account and wallet are kept, and credentials left in flight come back once it is on.
 # A backend's models could not be listed; $reason is why.
 backends-models-failed = { $backend }'s models couldn't be listed: { $reason }

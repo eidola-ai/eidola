@@ -52,8 +52,8 @@
 //!
 //! **The hazard hoisting introduces is `disabled`**, and it is the one thing a
 //! call site must remember: the widget's disabled state no longer guards the
-//! keyboard, so a wrapper around a dynamically-disabled control adds
-//! `.tab_stop(false)` while it is disabled. (The *pointer* is still refused
+//! keyboard, so a wrapper around a dynamically-disabled control calls
+//! [`crate::probe::Probe::probe_disabled`], which also says so. (The *pointer* is still refused
 //! inside the widget, which stops propagation on mouse-down when disabled, so
 //! the wrapper never arms a click.) Pinned by
 //! `a_disabled_control_is_not_a_tab_stop`.
@@ -232,6 +232,26 @@ thread_local! {
 /// read by `probe`, which is where a role becomes a stop.
 pub fn tab_stops_suppressed() -> bool {
     COVERED.with(|c| c.get())
+}
+
+/// Where a key moves the cursor of a vertical set of `len` items that is one
+/// tab stop: a menu, or a column of tabs. Up and Down wrap around, Home and End
+/// go to the ends. `None` for any other key, and for one held with a modifier.
+///
+/// The set gives each item a [`gpui::FocusHandle`] of its own and leaves the
+/// tab stop on the item the cursor is at, so the focused item, its ring and what
+/// assistive technology reports are one thing.
+pub fn roving_target(keystroke: &gpui::Keystroke, current: usize, len: usize) -> Option<usize> {
+    if len == 0 || keystroke.modifiers.modified() {
+        return None;
+    }
+    match keystroke.key.as_str() {
+        "down" => Some((current + 1) % len),
+        "up" => Some((current + len - 1) % len),
+        "home" => Some(0),
+        "end" => Some(len - 1),
+        _ => None,
+    }
 }
 
 /// **A surface that covers the window takes the tab order with it.**

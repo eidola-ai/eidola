@@ -14,8 +14,8 @@ use chat_harness::{ChatBehavior, MockConfig, with_account};
 use eidola_app_core::changes::{Change, ChangeEvent};
 use eidola_app_core::error::AppError;
 use eidola_app_core::{
-    AppCore, ChatStreamEvent, LocalModelIntegrity, LocalModelSource, LocalModelSpec,
-    LocalModelStatus,
+    AppCore, ChatStreamEvent, LoadRefusal, LocalModelFailure, LocalModelIntegrity,
+    LocalModelSource, LocalModelSpec, LocalModelStatus,
 };
 
 fn run<F>(f: F)
@@ -1094,6 +1094,15 @@ fn on_demand_load_evicts_lru_idle_but_not_pinned() {
             .block_on(core.load_local_model("wanted@local".into()))
             .expect_err("/usr/bin/false exits — the load fails after eviction");
         assert!(err.to_string().contains("exited during load"), "got {err}");
+        assert!(
+            matches!(
+                err,
+                AppError::LocalEngine {
+                    failure: LocalModelFailure::EngineExitedLoading { .. }
+                }
+            ),
+            "got {err:?}"
+        );
 
         let state = core
             .runtime()
@@ -1149,6 +1158,18 @@ fn on_demand_load_refuses_without_evicting_when_pins_hold_the_memory() {
             .block_on(core.load_local_model("wanted@local".into()))
             .expect_err("must refuse");
         assert!(err.to_string().contains("pinned or in-use"), "got {err}");
+        assert!(
+            matches!(
+                err,
+                AppError::LocalEngine {
+                    failure: LocalModelFailure::EngineLoadRefused {
+                        refusal: LoadRefusal::NoRoom { .. },
+                        ..
+                    }
+                }
+            ),
+            "got {err:?}"
+        );
         // Nothing was unloaded: the idle engine still serves.
         let state = core
             .runtime()

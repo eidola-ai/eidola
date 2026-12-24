@@ -15,10 +15,15 @@
 //! that does not resolve is a panic. The chrome is therefore set in the prose
 //! face, Newsreader ([`UI_FAMILY`]), and code in KaTeX Typewriter
 //! ([`MONO_FAMILY`]), which the markdown editor already embeds for math.
+//!
+//! **Text is sized by two settings at once**: the app's own (Appearance ▸ Text
+//! size, the profile's `font_scale`) times the device's, which the page
+//! measures ([`set_system_text_size`]) and nothing stores.
 
 use std::rc::Rc;
 use std::time::Duration;
 
+use eidola_app_core::config::{FONT_SCALE_MAX, FONT_SCALE_MIN};
 use eidola_theme::{
     AppearanceSetting, DayPhases, LightCharacter, ThemeSettings, TimeOfDayTint, circadian_day,
     circadian_night, resolve,
@@ -32,8 +37,14 @@ pub const UI_FAMILY: &str = eidola_theme::FONT_FAMILY;
 /// The code face: KaTeX Typewriter, embedded with the editor's math fonts.
 pub const MONO_FAMILY: &str = "KaTeX_Typewriter";
 
+/// What the page's text sample measures at the device's default text size:
+/// iOS's body text, and the size the sample is given elsewhere.
+const SYSTEM_TEXT_SIZE_DEFAULT: f32 = 17.;
+
 struct ThemeState {
     settings: ThemeSettings,
+    /// The device's text size as a factor, 1 at its default.
+    system_text: f32,
     applied: Option<(ThemeMode, LightCharacter)>,
 }
 
@@ -61,6 +72,7 @@ pub fn install(cx: &mut App) {
                 character: LightCharacter::Neutral,
                 font_scale: eidola_app_core::config::FONT_SCALE_DEFAULT,
             },
+            system_text: 1.,
             applied: None,
         });
     }
@@ -74,6 +86,30 @@ pub fn set_settings(settings: ThemeSettings, cx: &mut App) {
         state.settings = settings;
         apply(None, cx);
     }
+}
+
+/// The device's text size, as the page's sample measures it in px.
+pub fn set_system_text_size(size: f32, cx: &mut App) {
+    let factor = system_text_factor(size);
+    let state = cx.global_mut::<ThemeState>();
+    if state.system_text != factor {
+        state.system_text = factor;
+        apply(None, cx);
+    }
+}
+
+/// `size` against the default, kept to the range the app's own setting has. A
+/// size that is no size leaves text as it is.
+fn system_text_factor(size: f32) -> f32 {
+    if !size.is_finite() || size <= 0. {
+        return 1.;
+    }
+    (size / SYSTEM_TEXT_SIZE_DEFAULT).clamp(FONT_SCALE_MIN, FONT_SCALE_MAX)
+}
+
+/// The two settings together, kept to the range every screen is laid out for.
+fn combined_scale(own: f32, system: f32) -> f32 {
+    (own * system).clamp(FONT_SCALE_MIN, FONT_SCALE_MAX)
 }
 
 /// The settings a config snapshot carries.
@@ -90,6 +126,7 @@ pub fn settings_of(state: &eidola_app_core::ConfigState) -> ThemeSettings {
 /// install the palettes. The one path the theme changes through.
 pub fn apply(window: Option<&mut Window>, cx: &mut App) {
     let settings = cx.global::<ThemeState>().settings;
+    let scale = font_scale(cx);
     let system_is_dark = ThemeMode::from(
         window
             .as_ref()
@@ -100,8 +137,8 @@ pub fn apply(window: Option<&mut Window>, cx: &mut App) {
     let (mode, character) = resolve(settings, system_is_dark, local_minutes(), DayPhases::Clock);
     {
         let theme = Theme::global_mut(cx);
-        theme.light_theme = Rc::new(circadian_day(character, settings.font_scale));
-        theme.dark_theme = Rc::new(circadian_night(character, settings.font_scale));
+        theme.light_theme = Rc::new(circadian_day(character, scale));
+        theme.dark_theme = Rc::new(circadian_night(character, scale));
     }
     Theme::change(mode, window, cx);
     use_bundled_faces(cx);
@@ -167,10 +204,10 @@ pub fn observe_window_appearance(window: &mut Window) {
         .detach();
 }
 
-/// The type-scale factor in force.
+/// The type-scale factor in force: the app's setting and the device's.
 pub fn font_scale(cx: &App) -> f32 {
     cx.try_global::<ThemeState>()
-        .map(|s| s.settings.font_scale)
+        .map(|s| combined_scale(s.settings.font_scale, s.system_text))
         .unwrap_or(eidola_app_core::config::FONT_SCALE_DEFAULT)
 }
 
@@ -195,6 +232,7 @@ pub fn prose_style(cx: &App) -> MarkdownStyle {
         });
     style.mono_font_family = MONO_FAMILY.into();
     style.inline_code_font_family = MONO_FAMILY.into();
+    style.alert_titles = eidola_gui_common::editor_words::alert_titles(cx);
     style
 }
 
@@ -213,5 +251,31 @@ fn local_minutes() -> f32 {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         ((secs % 86_400) / 60) as f32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_devices_text_size_is_a_factor_in_range() {
+        assert_eq!(system_text_factor(17.), 1.);
+        // Android at 1.3, as its WebView reports it.
+        assert!((system_text_factor(22.1) - 1.3).abs() < 1e-3);
+        // iOS's smallest and its largest accessibility size.
+        assert!((system_text_factor(14.) - 0.8235).abs() < 1e-3);
+        assert_eq!(system_text_factor(53.), FONT_SCALE_MAX);
+        for not_a_size in [0., -1., f32::NAN, f32::INFINITY] {
+            assert_eq!(system_text_factor(not_a_size), 1.);
+        }
+    }
+
+    #[test]
+    fn the_two_settings_multiply_within_range() {
+        assert_eq!(combined_scale(1.25, 1.), 1.25);
+        assert!((combined_scale(1.25, 1.3) - 1.625).abs() < 1e-3);
+        assert_eq!(combined_scale(1.5, 1.5), FONT_SCALE_MAX);
+        assert_eq!(combined_scale(0.8, 0.8), FONT_SCALE_MIN);
     }
 }

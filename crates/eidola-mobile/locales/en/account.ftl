@@ -54,8 +54,8 @@ account-expires-years =
        *[other] expires in { $count } years
     }
 account-balance-loading = Loading…
-# $reason is the error's own text (English).
-account-balance-failed = Couldn’t read the balance: { $reason }
+# $reason is why, one or two sentences in the reader's language.
+account-balance-failed = Couldn’t read the balance. { $reason }
 account-balance-stale = Couldn’t re-read the balance — showing the last one. { $reason }
 account-refresh = Refresh
 account-retry = Try again
@@ -81,15 +81,15 @@ account-opening = Opening…
 # The link came back for an account that is no longer the configured one, so
 # it was not opened.
 account-stale-mint = The account changed while that was being prepared, so nothing was opened. Try again.
-# $reason is the error's own text (English).
-account-door-failed = Couldn’t open that: { $reason }
+# $reason is why, one or two sentences in the reader's language.
+account-door-failed = Couldn’t open that. { $reason }
 account-section-reset = Reset
 account-reset = Reset account…
 # The armed warning of the two-step reset.
 account-reset-warning = This forgets the account keys on this device. Remaining balance becomes unreachable; the local record of what was spent stays on this device.
 account-reset-confirm = Reset account
 account-reset-keep = Keep account
-account-op-failed = Couldn’t change the account: { $reason }
+account-op-failed = Couldn’t change the account. { $reason }
 
 # The wallet (read-only).
 wallet-title = Wallet
@@ -108,4 +108,10 @@ wallet-spent =
        *[other] spent — { $credits } credits charged
     }
 wallet-expired = expired
-wallet-failed = Couldn’t read the wallet: { $reason }
+wallet-failed = Couldn’t read the wallet. { $reason }
+
+# Read out in place of the masked secret.
+account-secret-hidden = hidden
+
+# A state this app has no words for. $state is the core's own word for it.
+wallet-other = reported as “{ $state }”

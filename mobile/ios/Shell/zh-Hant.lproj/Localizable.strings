@@ -1,0 +1,9 @@
+"Running bundle" = "執行中的套件";
+"Version: %1$@ (confirmed)" = "版本：%1$@（已確認）";
+"Version: %1$@ (on trial)" = "版本：%1$@（試用中）";
+"SHA-256 digest:" = "SHA-256 摘要：";
+"(computing)" = "（正在計算）";
+"Next launch: %1$@" = "下次啟動：%1$@";
+"Shell %1$@, contract %2$@" = "外殼 %1$@，契約 %2$@";
+"Copy digest" = "複製摘要";
+"Done" = "完成";

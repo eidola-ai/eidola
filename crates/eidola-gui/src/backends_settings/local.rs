@@ -32,7 +32,7 @@ use super::{
 };
 use crate::i18n::msg;
 use crate::loadable::Loadable;
-use crate::probe::Probe as _;
+use crate::probe::{Probe as _, readable};
 use crate::stores::{LocalModelsStore, LocalOp};
 
 const INSTALLED: &str = "settings/backends/local/installed";
@@ -242,10 +242,10 @@ impl BackendsSettingsView {
             div()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(match store.engine_path() {
+                .child(readable(match store.engine_path() {
                     Some(p) => msg::backends_local_engine(cx, p),
                     None => msg::backends_local_no_engine(cx),
-                })
+                }))
                 .into_any_element(),
         );
 
@@ -256,11 +256,11 @@ impl BackendsSettingsView {
                 out.push(
                     div()
                         .w_full()
-                        .track_focus(&self.row_focus(STATE_RETRY_KEY, cx))
+                        .track_focus(&self.row_focus(STATE_RETRY_KEY, cx).tab_stop(false))
                         .child(crate::participants::load_error_panel(
                             "settings/backends/local/retry",
                             msg::backends_local_load_failed(cx),
-                            &error.to_string(),
+                            &crate::error_copy::text(error, cx),
                             msg::backends_retry(cx),
                             cx,
                             cx.listener(|this, _, window, cx| this.retry_local_state(window, cx)),
@@ -272,7 +272,7 @@ impl BackendsSettingsView {
                 div()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(msg::backends_local_loading(cx))
+                    .child(readable(msg::backends_local_loading(cx)))
                     .into_any_element(),
             ),
             Loadable::Loaded { .. } | Loadable::Failed { prior: Some(_), .. } => {
@@ -382,7 +382,7 @@ impl BackendsSettingsView {
                                 .text_sm()
                                 .italic()
                                 .text_color(theme.muted_foreground)
-                                .child(msg::local_model_retry_starting(cx)),
+                                .child(readable(msg::local_model_retry_starting(cx))),
                         );
                     } else {
                         let id_r = id.clone();
@@ -549,12 +549,18 @@ impl BackendsSettingsView {
                             .items_baseline()
                             .flex_1()
                             .min_w_0()
-                            .child(div().child(SharedString::from(name.clone())))
-                            .child(div().text_sm().text_color(theme.muted_foreground).child(
-                                SharedString::from(
-                                    model.size_bytes.map(fmt_size).unwrap_or_default(),
-                                ),
-                            )),
+                            .child(gpui::text!(
+                                id = SharedString::from(format!("model-name-{id}")),
+                                name.clone()
+                            ))
+                            .children(model.size_bytes.map(|size| {
+                                div().text_sm().text_color(theme.muted_foreground).child(
+                                    gpui::text!(
+                                        id = SharedString::from(format!("model-size-{id}")),
+                                        fmt_size(size, cx)
+                                    ),
+                                )
+                            })),
                     )
                     .child(verbs),
             )
@@ -564,7 +570,10 @@ impl BackendsSettingsView {
                         .text_xs()
                         .truncate()
                         .text_color(theme.muted_foreground.opacity(0.8))
-                        .child(line),
+                        .child(gpui::text!(
+                            id = SharedString::from(format!("model-origin-{id}")),
+                            line
+                        )),
                 )
             })
             .child(
@@ -637,19 +646,14 @@ impl BackendsSettingsView {
             );
         }
 
-        if let Some(err) = &model.last_error {
-            let first_line = err.lines().next().unwrap_or(err).to_string();
+        if let Some(failed) = failure_text(model, cx) {
             row = row.child(
                 div()
                     .id(SharedString::from(format!("model-error-{id}")))
-                    .probe(
-                        format!("{base}/error"),
-                        gpui::Role::Alert,
-                        first_line.clone(),
-                    )
+                    .probe(format!("{base}/error"), gpui::Role::Alert, failed.clone())
                     .text_sm()
                     .text_color(theme.danger)
-                    .child(SharedString::from(first_line)),
+                    .child(failed),
             );
         }
 
@@ -694,7 +698,7 @@ impl BackendsSettingsView {
                         .text_sm()
                         .italic()
                         .text_color(theme.muted_foreground)
-                        .child(msg::backends_local_looking(cx))
+                        .child(readable(msg::backends_local_looking(cx)))
                         .into_any_element()
                 } else {
                     div()
@@ -726,7 +730,7 @@ impl BackendsSettingsView {
             div()
                 .text_xs()
                 .text_color(theme.muted_foreground.opacity(0.8))
-                .child(msg::backends_local_detected_lead(cx))
+                .child(readable(msg::backends_local_detected_lead(cx)))
                 .into_any_element(),
         );
 
@@ -750,7 +754,7 @@ impl BackendsSettingsView {
                 div()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(msg::backends_local_detected_none(cx))
+                    .child(readable(msg::backends_local_detected_none(cx)))
                     .into_any_element(),
             );
             return out;
@@ -772,7 +776,7 @@ impl BackendsSettingsView {
                         .text_xs()
                         .font_medium()
                         .text_color(theme.muted_foreground)
-                        .child(source_label(f.spec.source, cx)),
+                        .child(readable(source_label(f.spec.source, cx))),
                 );
             }
             list = list.child(self.detected_row(idx, f, store, cx));
@@ -784,6 +788,8 @@ impl BackendsSettingsView {
     /// Detection's failure, with a way to ask again.
     fn detect_failure(&self, error: &AppError, cx: &Context<Self>) -> gpui::AnyElement {
         let theme = cx.theme();
+        let failed =
+            msg::backends_local_detect_failed(cx, crate::error_copy::text(error, cx).to_string());
         h_flex()
             .w_full()
             .gap_3()
@@ -791,11 +797,17 @@ impl BackendsSettingsView {
             .track_focus(&self.row_focus(DETECT_RETRY_KEY, cx))
             .child(
                 div()
+                    .id("local-detect-error")
+                    .probe(
+                        "settings/backends/local/find/error",
+                        gpui::Role::Alert,
+                        failed.clone(),
+                    )
                     .flex_1()
                     .min_w_0()
                     .text_sm()
                     .text_color(theme.danger)
-                    .child(msg::backends_local_detect_failed(cx, error.to_string())),
+                    .child(failed),
             )
             .child(
                 quiet_verb("models-find-retry", msg::backends_retry(cx), cx)
@@ -822,7 +834,7 @@ impl BackendsSettingsView {
     ) -> gpui::AnyElement {
         let theme = cx.theme();
         let key = found_key(&found.spec);
-        let mut facts = vec![fmt_size(found.size_bytes)];
+        let mut facts = vec![fmt_size(found.size_bytes, cx)];
         if let Some(q) = &found.quantization {
             facts.push(q.clone());
         }
@@ -849,7 +861,7 @@ impl BackendsSettingsView {
                 .italic()
                 .text_color(theme.muted_foreground)
                 .flex_none()
-                .child(msg::backends_local_adding(cx))
+                .child(readable(msg::backends_local_adding(cx)))
                 .into_any_element()
         } else {
             let spec = found.spec.clone();
@@ -877,13 +889,10 @@ impl BackendsSettingsView {
                     .w_full()
                     .gap_4()
                     .items_baseline()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(SharedString::from(found.display_name.clone())),
-                    )
+                    .child(div().flex_1().min_w_0().truncate().child(gpui::text!(
+                        id = ("detected-name", idx),
+                        found.display_name.clone()
+                    )))
                     .child(action),
             )
             .child({
@@ -930,7 +939,7 @@ impl BackendsSettingsView {
             div()
                 .text_xs()
                 .text_color(theme.muted_foreground.opacity(0.8))
-                .child(msg::backends_local_folders_lead(cx))
+                .child(readable(msg::backends_local_folders_lead(cx)))
                 .into_any_element(),
         );
         if !folders.is_empty() {
@@ -951,7 +960,7 @@ impl BackendsSettingsView {
                                 .truncate()
                                 .text_sm()
                                 .font_family("Menlo")
-                                .child(SharedString::from(path.clone())),
+                                .child(readable(SharedString::from(path.clone()))),
                         )
                         .child(
                             quiet_verb(("folder-remove", i), msg::backends_remove(cx), cx)
@@ -995,7 +1004,7 @@ impl BackendsSettingsView {
                         .text_sm()
                         .italic()
                         .text_color(theme.muted_foreground)
-                        .child(msg::backends_local_folder_saving(cx))
+                        .child(readable(msg::backends_local_folder_saving(cx)))
                         .into_any_element()
                 } else {
                     div()
@@ -1038,7 +1047,7 @@ impl BackendsSettingsView {
             div()
                 .text_xs()
                 .text_color(theme.muted_foreground.opacity(0.8))
-                .child(msg::backends_local_url_lead(cx))
+                .child(readable(msg::backends_local_url_lead(cx)))
                 .into_any_element(),
         );
         let label = msg::backends_local_url_name(cx);
@@ -1136,7 +1145,7 @@ impl BackendsSettingsView {
         let theme = cx.theme();
         div()
             .id(probe_name)
-            .track_focus(&self.row_focus(focus_key, cx))
+            .track_focus(&self.verb_focus(focus_key, cx))
             .probe(probe_name, gpui::Role::Button, msg::backends_stale(cx))
             .cursor_pointer()
             .text_xs()
@@ -1166,18 +1175,22 @@ fn model_state(
     match &model.status {
         LocalModelStatus::Downloading { received, total } => match total {
             Some(t) if *t > 0 => (
-                msg::backends_local_state_downloading_of(cx, fmt_size(*received), fmt_size(*t)),
+                msg::backends_local_state_downloading_of(
+                    cx,
+                    fmt_size(*received, cx),
+                    fmt_size(*t, cx),
+                ),
                 Some((*received as f64 / *t as f64) as f32),
                 Tone::Quiet,
             ),
             _ => (
-                msg::backends_local_state_downloading(cx, fmt_size(*received)),
+                msg::backends_local_state_downloading(cx, fmt_size(*received, cx)),
                 None,
                 Tone::Quiet,
             ),
         },
         LocalModelStatus::Hashing { hashed, total } => (
-            msg::backends_local_state_hashing(cx, fmt_size(*hashed), fmt_size(*total)),
+            msg::backends_local_state_hashing(cx, fmt_size(*hashed, cx), fmt_size(*total, cx)),
             (*total > 0).then(|| (*hashed as f64 / *total as f64) as f32),
             Tone::Quiet,
         ),
@@ -1272,6 +1285,22 @@ fn local_band_key(op: &LocalOp) -> String {
     format!("local-error:{op:?}")
 }
 
+/// The words for a model's last failed download or load. A `last_error` that
+/// comes with no [`LocalModelInfo::failure`] this build knows is quoted whole.
+fn failure_text(model: &LocalModelInfo, cx: &App) -> Option<SharedString> {
+    let known = model.failure.as_ref().filter(|failure| failure.is_known());
+    match (known, &model.last_error) {
+        (Some(failure), _) => Some(crate::error_copy::local_model_failure(failure, cx)),
+        (None, Some(said)) => Some(crate::error_copy::text(
+            &AppError::LocalModel {
+                message: said.clone(),
+            },
+            cx,
+        )),
+        (None, None) => None,
+    }
+}
+
 /// Whether this row is a **standing failure with nothing behind it** — the row
 /// app-core synthesizes for a download that failed and left no file.
 ///
@@ -1308,6 +1337,7 @@ mod tests {
             source_url: None,
             status,
             last_error: last_error.map(str::to_string),
+            failure: None,
             on_disk,
             spec: None,
             origin: LocalModelOrigin::Managed,

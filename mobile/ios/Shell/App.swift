@@ -134,20 +134,33 @@ final class ShellViewController: UIViewController, WKNavigationDelegate {
     func showDigest() {
         guard presentedViewController == nil else { return }
         let (s, active) = store.servingInfo()
-        let digest = s.digest ?? "(computing)"
-        let grouped = stride(from: 0, to: digest.count, by: 16).map { i -> String in
-            let a = digest.index(digest.startIndex, offsetBy: i)
-            return String(digest[a..<digest.index(a, offsetBy: min(16, digest.count - i))])
-        }.joined(separator: "\n")
+        let grouped = s.digest.map { digest in
+            stride(from: 0, to: digest.count, by: 16).map { i -> String in
+                let a = digest.index(digest.startIndex, offsetBy: i)
+                return String(digest[a..<digest.index(a, offsetBy: min(16, digest.count - i))])
+            }.joined(separator: "\n")
+        }
         var lines = [
-            "Version: \(s.version) (\(s.confirmed ? "confirmed" : "on trial"))", "", "SHA-256 digest:", grouped, "",
+            words(s.confirmed ? "Version: %1$@ (confirmed)" : "Version: %1$@ (on trial)", s.version), "",
+            words("SHA-256 digest:"), grouped ?? words("(computing)"), "",
         ]
-        if active != s.version { lines.append("Next launch: \(active)") }
-        lines.append("Shell \(shellVersion), contract \(contractVersion)")
-        let alert = UIAlertController(title: "Running bundle", message: lines.joined(separator: "\n"), preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "Copy digest", style: .default) { _ in UIPasteboard.general.string = s.digest })
-        alert.addAction(UIAlertAction(title: "Done", style: .cancel))
+        if active != s.version { lines.append(words("Next launch: %1$@", active)) }
+        lines.append(words("Shell %1$@, contract %2$@", shellVersion, String(contractVersion)))
+        let alert = UIAlertController(
+            title: words("Running bundle"), message: lines.joined(separator: "\n"), preferredStyle: .alert)
+        let copy = UIAlertAction(title: words("Copy digest"), style: .default) { _ in
+            UIPasteboard.general.string = s.digest
+        }
+        copy.isEnabled = s.digest != nil
+        alert.addAction(copy)
+        alert.addAction(UIAlertAction(title: words("Done"), style: .cancel))
         present(alert, animated: true)
+    }
+
+    /// The shell's words in the reader's language (`<language>.lproj/Localizable.strings`), found by the
+    /// English, with `values` in their places.
+    private func words(_ english: String, _ values: String...) -> String {
+        String(format: NSLocalizedString(english, comment: ""), arguments: values)
     }
 }
 

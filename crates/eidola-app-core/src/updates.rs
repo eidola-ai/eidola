@@ -455,7 +455,62 @@ pub enum UpdateCheckResult {
     },
     /// The check itself failed (network, API, malformed feed). Not a
     /// security signal — shown quietly, retried next cycle.
-    CheckFailed { message: String },
+    CheckFailed {
+        /// What happened, in English.
+        message: String,
+        #[serde(default)]
+        cause: CheckFailure,
+    },
+}
+
+/// Why a check reached no verdict, for a surface that speaks the reader's
+/// language to word. Every `reason` is the system's own, to be quoted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CheckFailure {
+    /// The request got no answer, or its answer broke off.
+    Unreachable { reason: String },
+    /// The server was silent for this long.
+    Silent { seconds: u64 },
+    /// The server answered with an error status.
+    Status { status: u16 },
+    /// What answered is not a release feed this build can read.
+    Unreadable,
+    /// Tor carries this app's requests and could not be set up.
+    TorSetup { reason: String },
+    /// The SOCKS pool carries this app's requests and holds no proxy.
+    NoProxies,
+    /// The client that asks could not be made ready.
+    Setup { reason: String },
+    /// Anything else, in the words of the result's `message`.
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+impl CheckFailure {
+    /// What kept the updater's client from being made ready
+    /// (`Inner::update_client`).
+    pub(crate) fn of_client(error: &crate::error::AppError) -> Self {
+        use crate::error::AppError;
+        match error {
+            AppError::Tor { failure } => Self::TorSetup {
+                reason: match failure {
+                    crate::tor::TorFailure::Setup { message } => message.clone(),
+                    other => other.to_string(),
+                },
+            },
+            AppError::Socks {
+                failure: crate::socks::SocksFailure::EmptyPool,
+            } => Self::NoProxies,
+            AppError::Database { message } | AppError::Update { message } => Self::Setup {
+                reason: message.clone(),
+            },
+            other => Self::Setup {
+                reason: other.to_string(),
+            },
+        }
+    }
 }
 
 /// A release that passed every check [`crate::updater::verify_release`]
@@ -649,6 +704,102 @@ pub struct AcceptedClaims {
 // Rule 8 derives unaffirmed claims from the pinned template and validates optional notes.
 pub const VERDICT_RULES: u32 = 8;
 
+/// Why this install is not one the updater replaces. A surface that speaks the
+/// reader's language words these; the status carries the English beside it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InstallRefusal {
+    /// macOS runs the app from a temporary location (App Translocation).
+    Translocated,
+    /// A Nix profile installed it.
+    Nix,
+    /// The mobile app's web bundle.
+    MobileBundle,
+    /// A development build or an unpacked archive.
+    Unmanaged,
+    /// No release is published for this processor architecture.
+    Architecture { arch: String },
+    /// The release publishes nothing for this kind of install.
+    Unpublished { version: String },
+    /// A reason this build has no kind for.
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+/// What stopped an install, for a surface that speaks the reader's language to
+/// word. What the system or the verifier reported is the status's `message`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InstallFailure {
+    /// The last check offers no verified update.
+    NothingOffered,
+    /// The release found now is not the one the last check offered.
+    OfferChanged { found: String, offered: String },
+    /// This install cannot take the release.
+    Refused { refusal: InstallRefusal },
+    /// The release could not be fetched. Not a security signal.
+    Unreachable,
+    /// The release did not verify.
+    Rejected,
+    /// A file of the release could not be downloaded.
+    Download,
+    /// What was downloaded is not what the release records, or does not
+    /// reconstruct the signed app.
+    Unsound,
+    /// The download could not be written to this computer.
+    Storage,
+    /// It needs an administrator's password, and none was given. `command`
+    /// does the same from a terminal.
+    Declined { command: Option<String> },
+    /// It needs an administrator, and there is no `pkexec` to ask for one.
+    NoAuthorizer { command: String },
+    /// This user may not write in the directory the program is in. `url` is
+    /// the file to put there by hand.
+    NotWritable { directory: String, url: String },
+    /// Tor carries this app's requests and could not be set up, for the
+    /// system's `reason`, so the release was never asked for.
+    TorSetup { reason: String },
+    /// The SOCKS pool carries this app's requests and holds no proxy.
+    NoProxies,
+    /// The client that fetches a release could not be made ready, for the
+    /// system's `reason`.
+    Setup { reason: String },
+    /// Nothing is installed at `path` any more, so there was nothing to
+    /// replace.
+    Missing { path: String },
+    /// The update is a macOS app, and this is not macOS.
+    WrongPlatform,
+    /// The verified update could not be put in place, for the system's
+    /// `reason`, in its own words. `command` installs it from a terminal.
+    NotReplaced {
+        reason: String,
+        command: Option<String>,
+    },
+    /// The task ended without an answer.
+    Interrupted,
+    /// The update is in place, but this process could not restart into it.
+    Restart,
+    /// Anything else, in the words of `message`.
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+#[cfg(feature = "desktop")]
+impl InstallFailure {
+    /// What kept the updater's client from being made ready
+    /// (`Inner::update_client`).
+    pub(crate) fn of_client(error: &crate::error::AppError) -> Self {
+        match CheckFailure::of_client(error) {
+            CheckFailure::TorSetup { reason } => Self::TorSetup { reason },
+            CheckFailure::NoProxies => Self::NoProxies,
+            CheckFailure::Setup { reason } => Self::Setup { reason },
+            _ => Self::Other,
+        }
+    }
+}
+
 /// Where installing the offered update stands, in this process.
 ///
 /// Held in memory by the process that downloads and installs (the app, or a
@@ -662,6 +813,9 @@ pub enum InstallStatus {
     /// This install is not one the updater replaces (a Nix profile, a
     /// development build, an app macOS is running from a temporary location).
     NotInstallable {
+        #[serde(default)]
+        refusal: InstallRefusal,
+        /// The refusal in English.
         reason: String,
     },
     Downloading {
@@ -682,6 +836,9 @@ pub enum InstallStatus {
     },
     Failed {
         version: Option<String>,
+        #[serde(default)]
+        cause: InstallFailure,
+        /// What happened, in English.
         message: String,
     },
 }
@@ -931,11 +1088,14 @@ pub async fn check_outcome(client: &crate::transport::Client, ctx: &CheckContext
             error,
         })
         | Err(updater::DiscoveryError {
-            error: error @ updater::ReleaseCheckError::Unreachable(_),
+            error:
+                error @ (updater::ReleaseCheckError::Unreachable(_)
+                | updater::ReleaseCheckError::Unanswered { .. }),
             ..
         }) => {
             return settled(UpdateCheckResult::CheckFailed {
                 message: error.message().to_string(),
+                cause: error.check_failure(),
             });
         }
         Err(updater::DiscoveryError {
@@ -3318,6 +3478,7 @@ mod tests {
             checked_at_ms: 2,
             result: UpdateCheckResult::CheckFailed {
                 message: "offline".into(),
+                cause: CheckFailure::default(),
             },
         });
         assert_eq!(
@@ -3375,6 +3536,7 @@ mod tests {
             checked_at_ms: 2,
             result: UpdateCheckResult::CheckFailed {
                 message: "offline".into(),
+                cause: CheckFailure::default(),
             },
         });
         assert_eq!(state.last, Some(alert));
@@ -3393,6 +3555,7 @@ mod tests {
             checked_at_ms: 2,
             result: UpdateCheckResult::CheckFailed {
                 message: "offline".into(),
+                cause: CheckFailure::default(),
             },
         };
         state.absorb(failed.clone());
@@ -3410,5 +3573,68 @@ mod tests {
         let json = serde_json::to_string(&result).unwrap();
         let parsed: UpdateCheckResult = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, result);
+    }
+
+    /// What kept the updater's client from being made ready keeps its kind, and
+    /// only what the system said is left to quote.
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn a_client_that_was_not_made_ready_says_why() {
+        use crate::error::AppError;
+        let of = |error| InstallFailure::of_client(&error);
+        assert_eq!(
+            of(AppError::Tor {
+                failure: crate::tor::TorFailure::Setup {
+                    message: "permission denied".into()
+                }
+            }),
+            InstallFailure::TorSetup {
+                reason: "permission denied".into()
+            }
+        );
+        assert_eq!(
+            of(AppError::Socks {
+                failure: crate::socks::SocksFailure::EmptyPool
+            }),
+            InstallFailure::NoProxies
+        );
+        assert_eq!(
+            of(AppError::Database {
+                message: "disk full".into()
+            }),
+            InstallFailure::Setup {
+                reason: "disk full".into()
+            }
+        );
+    }
+
+    /// A check saved before its cause was recorded, or by a build that knows
+    /// more causes, still reads, with its English.
+    #[test]
+    fn a_failed_check_reads_without_a_cause_known_here() {
+        let read = |cause: Option<serde_json::Value>| -> UpdateCheckResult {
+            let mut value = serde_json::json!({ "kind": "check_failed", "message": "offline" });
+            if let Some(cause) = cause {
+                value["cause"] = cause;
+            }
+            serde_json::from_value(value).unwrap()
+        };
+        let plain = UpdateCheckResult::CheckFailed {
+            message: "offline".into(),
+            cause: CheckFailure::Other,
+        };
+        assert_eq!(read(None), plain);
+        assert_eq!(
+            read(Some(serde_json::json!({ "kind": "eclipse", "moon": 1 }))),
+            plain
+        );
+        let status = CheckFailure::Status { status: 503 };
+        assert_eq!(
+            read(Some(serde_json::to_value(&status).unwrap())),
+            UpdateCheckResult::CheckFailed {
+                message: "offline".into(),
+                cause: status,
+            }
+        );
     }
 }

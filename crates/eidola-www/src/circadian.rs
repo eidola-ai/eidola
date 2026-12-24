@@ -43,8 +43,8 @@ const SLOTS: &[(&str, &str, &str)] = &[
     // GFM alert blockquotes (site.css `.markdown-alert-*`).
     ("info", "#3a6f8c", "#7fa4bf"),
     ("success", "#3f7d4a", "#7eae8a"),
-    ("warning", "#a3741a", "#d2a45a"),
-    ("danger", "#b3401a", "#d2664b"),
+    ("warning", "#8f6516", "#d2a45a"),
+    ("danger", "#b3401a", "#d97359"),
 ];
 
 /// Day slots that take only `DAY_PAPER_TINT_FACTOR` of the tint, so the
@@ -219,10 +219,10 @@ mod tests {
             "--info: #7fa4bf;",
             "--success: #3f7d4a;",
             "--success: #7eae8a;",
-            "--warning: #a3741a;",
+            "--warning: #8f6516;",
             "--warning: #d2a45a;",
             "--danger: #b3401a;",
-            "--danger: #d2664b;",
+            "--danger: #d97359;",
         ] {
             assert!(css.contains(pinned), "missing {pinned}");
         }

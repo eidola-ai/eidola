@@ -23,14 +23,19 @@ use gpui::{
 };
 use gpui_component::ActiveTheme as _;
 
-use super::GUTTER;
 use super::account_view::format_credits;
-use super::i18n::msg;
+use super::i18n::{fmt, msg};
 use super::loadable::Loadable;
 use super::nav::{Dest, NavEvent};
-use super::probe::Probe as _;
+use super::shell_copy;
 use super::stores::Stores;
-use super::widgets::{Pill, error_note, header, keep_keyboard, note, pill, section, value_row};
+use super::widgets::{
+    Pill, error_note, header, keep_keyboard, note, pill, section, spoken_status, status_note,
+    value_row,
+};
+use super::{GUTTER, scaled};
+use crate::protocol::ShellError;
+use eidola_gui_common::probe::Probe as _;
 
 /// The plans a surface may offer: with a subscription in force, the
 /// one-time top-ups only (the desktop's `plans::offered_plans`).
@@ -46,7 +51,7 @@ pub fn offered_plans(prices: &[PriceInfo], subscribed: bool) -> Vec<PriceInfo> {
 enum CheckoutFailure {
     StaleMint,
     Refused(AppError),
-    Shell(String),
+    Shell(ShellError),
 }
 
 pub struct PurchaseView {
@@ -147,7 +152,7 @@ fn price_line(price: &PriceInfo, cx: &App) -> SharedString {
 
 /// The credits a plan carries and when they expire.
 fn credits_line(price: &PriceInfo, cx: &App) -> SharedString {
-    let credits = format_credits(price.credits);
+    let credits = format_credits(cx, price.credits);
     let line = if price.cadence == PriceCadence::OneTime {
         msg::plans_credits_one_time(cx, price.credits, credits)
     } else {
@@ -178,15 +183,16 @@ impl Render for PurchaseView {
         let theme = cx.theme().clone();
         let back = Box::new(cx.listener(|_, _, _, cx| cx.emit(NavEvent::Back)));
 
-        let mut body = div()
-            .id("purchase-body")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .pb(px(32.))
-            .child(note(msg::purchase_intro(cx), cx))
-            .child(note(msg::purchase_checkout_note(cx), cx));
+        let mut body =
+            eidola_gui_common::reveal::follow_focus(div(), &self.scroll, px(0.), |_, _| {})
+                .id("purchase-body")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .pb(px(32.))
+                .child(note(msg::purchase_intro(cx), cx))
+                .child(note(msg::purchase_checkout_note(cx), cx));
         if !has_account {
             body = body.child(note(msg::account_none(cx), cx));
         } else {
@@ -196,7 +202,7 @@ impl Render for PurchaseView {
                 body = body.child(value_row(
                     "purchase/balance",
                     msg::account_balance(cx),
-                    msg::account_credits(cx, available, format_credits(available)),
+                    msg::account_credits(cx, available, format_credits(cx, available)),
                     false,
                     cx,
                 ));
@@ -207,13 +213,20 @@ impl Render for PurchaseView {
             body = body.child(section(msg::plans_list(cx), cx));
             match &prices {
                 Loadable::NotLoaded | Loadable::Loading => {
-                    body = body.child(note(msg::purchase_loading(cx), cx));
+                    body = body.child(status_note(
+                        "purchase/loading",
+                        msg::purchase_loading(cx),
+                        cx,
+                    ));
                 }
                 Loadable::Failed { prior: None, error } => {
                     body = body
                         .child(error_note(
                             "purchase/error",
-                            msg::purchase_failed(cx, error.to_string()),
+                            msg::purchase_failed(
+                                cx,
+                                eidola_gui_common::error_copy::text(error, cx).to_string(),
+                            ),
                             cx,
                         ))
                         .child(div().px(GUTTER).child(pill(
@@ -258,7 +271,10 @@ impl Render for PurchaseView {
                                 .probe(
                                     format!("purchase/plan/{ix}"),
                                     Role::Button,
-                                    format!("{}, {line}, {credits}", price.product_name),
+                                    fmt::enumeration(
+                                        cx,
+                                        &[price.product_name.as_str(), &line, &credits],
+                                    ),
                                 )
                                 .w_full()
                                 .min_h(px(64.))
@@ -272,6 +288,7 @@ impl Render for PurchaseView {
                                 .active(|s| s.bg(theme.secondary))
                                 .on_mouse_down(MouseButton::Left, keep_keyboard)
                                 .when(!busy, |d| d.on_click(on_click))
+                                .probe_disabled(busy)
                                 .child(
                                     div()
                                         .flex()
@@ -282,20 +299,31 @@ impl Render for PurchaseView {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .font_family(eidola_theme::FONT_FAMILY)
-                                                .text_size(px(18.))
+                                                .text_size(scaled(cx, 18.))
                                                 .child(price.product_name.clone()),
                                         )
-                                        .child(div().flex_none().text_size(px(15.)).child(line)),
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .text_size(scaled(cx, 15.))
+                                                .child(line),
+                                        ),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(14.))
+                                        .text_size(scaled(cx, 14.))
                                         .text_color(theme.muted_foreground)
                                         .child(credits),
                                 ),
                         );
                     }
                 }
+            }
+            if self.pending.is_some() {
+                body = body.child(spoken_status(
+                    "purchase/opening",
+                    msg::plans_opening_checkout(cx),
+                ));
             }
             // A checkout refused for want of the terms: the way to agree is
             // offered here, for this account.
@@ -326,18 +354,18 @@ impl Render for PurchaseView {
             } else if let Some(failure) = &self.failure {
                 let text = match failure {
                     CheckoutFailure::StaleMint => msg::account_stale_mint(cx),
-                    CheckoutFailure::Refused(e) => msg::account_door_failed(cx, e.to_string()),
-                    CheckoutFailure::Shell(e) => msg::account_door_failed(cx, e.clone()),
+                    CheckoutFailure::Refused(e) => msg::account_door_failed(
+                        cx,
+                        eidola_gui_common::error_copy::text(e, cx).to_string(),
+                    ),
+                    CheckoutFailure::Shell(e) => {
+                        msg::account_door_failed(cx, shell_copy::text(e, cx).to_string())
+                    }
                 };
                 body = body.child(error_note("purchase/checkout-error", text, cx));
             }
             if self.opened {
-                body = body.child(
-                    div()
-                        .id("purchase-opened")
-                        .probe("purchase/opened", Role::Label, msg::purchase_opened(cx))
-                        .child(note(msg::purchase_opened(cx), cx)),
-                );
+                body = body.child(status_note("purchase/opened", msg::purchase_opened(cx), cx));
             }
         }
         div()

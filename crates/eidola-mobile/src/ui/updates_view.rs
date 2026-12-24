@@ -21,13 +21,17 @@ use gpui::{
 };
 use gpui_component::ActiveTheme as _;
 
-use super::GUTTER;
-use super::i18n::msg;
+use super::i18n::{fmt, msg};
 use super::nav::NavEvent;
-use super::probe::Probe as _;
+use super::shell_copy;
 use super::stores::Stores;
 use super::update_store::{Offer, UpdateDisplay};
-use super::widgets::{Pill, error_note, grouped_digest, header, note, pill, section, value_row};
+use super::widgets::{
+    Pill, error_note, grouped_digest, header, note, pill, section, spoken_status, status_note,
+    value_row,
+};
+use super::{GUTTER, scaled};
+use eidola_gui_common::probe::Probe as _;
 
 fn note_text(note: Option<&str>, cx: &gpui::App) -> String {
     match note {
@@ -51,6 +55,7 @@ fn omission_warning(
         for claim in &att.unaffirmed {
             let title = msg::updates_unaffirmed(cx, omission_signer(&att.fingerprint_hex));
             warnings.push(format!(
+                // not localized: only the transparency log's name is written here
                 "{title}\n{} · Rekor #{}\n{}\n\n{}",
                 claim.claim_id,
                 att.rekor_log_index,
@@ -129,19 +134,24 @@ fn attested_by(offer: &Offer, cx: &gpui::App) -> SharedString {
         .filter(|a| a.unaffirmed.is_empty())
         .map(|a| format!("#{}", a.rekor_log_index))
         .collect();
-    msg::updates_attested_by(cx, names.join(", "), logs.join(", "))
+    msg::updates_attested_by(
+        cx,
+        fmt::enumeration(cx, &names),
+        fmt::enumeration(cx, &logs),
+    )
 }
 
+/// The check's outcome, which takes the place of "Checking…" by itself.
 fn status(name: &'static str, text: SharedString, cx: &gpui::App) -> impl IntoElement {
     div()
         .id(name)
-        .probe(name, Role::Label, text.clone())
+        .probe(name, Role::Status, text.clone())
         .px(GUTTER)
         .pt(px(14.))
         .pb(px(4.))
         .font_family(eidola_theme::FONT_FAMILY)
-        .text_size(px(20.))
-        .line_height(px(26.))
+        .text_size(scaled(cx, 20.))
+        .line_height(scaled(cx, 26.))
         .text_color(cx.theme().foreground)
         .child(text)
 }
@@ -157,22 +167,18 @@ impl UpdatesView {
         let version = offer.summary.version.clone();
         let mut col = div().flex().flex_col();
         if !offer.summary.skipped_versions.is_empty() {
-            let text = msg::updates_skipped_versions(cx, offer.summary.skipped_versions.join(", "));
-            col = col.child(
-                div()
-                    .id("updates-skipped-versions")
-                    .probe("updates/skipped-versions", Role::Label, text.clone())
-                    .child(note(text, cx)),
+            let text = msg::updates_skipped_versions(
+                cx,
+                fmt::enumeration(cx, &offer.summary.skipped_versions),
             );
+            col = col.child(status_note("updates/skipped-versions", text, cx));
         }
         if offer.summary.checkpoint {
-            let text = msg::updates_checkpoint(cx);
-            col = col.child(
-                div()
-                    .id("updates-checkpoint")
-                    .probe("updates/checkpoint", Role::Label, text.clone())
-                    .child(note(text, cx)),
-            );
+            col = col.child(status_note(
+                "updates/checkpoint",
+                msg::updates_checkpoint(cx),
+                cx,
+            ));
         }
         // Keep each omission visible even after the user accepts it.
         col = col.children(omission_warning(&offer.summary.attestations, cx));
@@ -219,7 +225,14 @@ impl UpdatesView {
                         .probe(
                             format!("updates/delta/{ix}"),
                             Role::Label,
-                            format!("{}: {expected} → {attested}", delta.key),
+                            fmt::enumeration(
+                                cx,
+                                &[
+                                    delta.key.as_str(),
+                                    &msg::updates_claim_expected(cx, expected.clone()),
+                                    &msg::updates_claim_attested(cx, attested.clone()),
+                                ],
+                            ),
                         )
                         .mx(GUTTER)
                         .my(px(4.))
@@ -230,16 +243,16 @@ impl UpdatesView {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(div().text_size(px(14.)).child(delta.key.clone()))
+                        .child(div().text_size(scaled(cx, 14.)).child(delta.key.clone()))
                         .child(
                             div()
-                                .text_size(px(13.))
+                                .text_size(scaled(cx, 13.))
                                 .text_color(theme.muted_foreground)
                                 .child(msg::updates_claim_expected(cx, expected)),
                         )
                         .child(
                             div()
-                                .text_size(px(13.))
+                                .text_size(scaled(cx, 13.))
                                 .text_color(theme.warning)
                                 .child(msg::updates_claim_attested(cx, attested)),
                         ),
@@ -310,6 +323,12 @@ impl UpdatesView {
                 })),
                 cx,
             )));
+        if installing {
+            col = col.child(spoken_status(
+                "updates/installing",
+                msg::updates_installing(cx),
+            ));
+        }
         col.into_any_element()
     }
 }
@@ -322,7 +341,9 @@ impl Render for UpdatesView {
         let busy = checking || store.installing() || store.reverting();
         let report = store.report().cloned();
         let can_revert = store.can_revert();
-        let revert_error = store.revert_error().map(|e| e.to_string());
+        let revert_error = store
+            .revert_error()
+            .map(|e| eidola_gui_common::error_copy::text(e, cx).to_string());
         let reverting = store.reverting();
         let back = Box::new(cx.listener(|_, _, _, cx| cx.emit(NavEvent::Back)));
 
@@ -366,7 +387,7 @@ impl Render for UpdatesView {
                     msg::updates_install_failed(
                         cx,
                         offer.summary.version.clone(),
-                        error.to_string(),
+                        eidola_gui_common::error_copy::text(error, cx).to_string(),
                     ),
                     cx,
                 ))
@@ -376,32 +397,40 @@ impl Render for UpdatesView {
                     "updates/insufficient",
                     msg::updates_insufficient(
                         cx,
-                        format!(
-                            "{} / {}\n\n{}",
-                            review.complete(),
-                            review.required,
-                            review.notes
-                        ),
+                        review.complete() as i64,
+                        i64::from(review.required),
                     ),
                     cx,
                 ))
+                // The release's own notes, as its signers wrote them.
+                .children(
+                    (!review.notes.trim().is_empty())
+                        .then(|| note(review.notes.clone().into(), cx)),
+                )
                 .children(omission_warning(&review.attestations, cx))
                 .into_any_element(),
             UpdateDisplay::Unverifiable { reason } => div()
                 .child(error_note(
                     "updates/security-warning",
-                    msg::updates_unverifiable(cx, reason.clone()),
+                    shell_copy::quoting(msg::updates_unverifiable(cx), reason, cx),
                     cx,
                 ))
                 .child(note(msg::updates_unverifiable_note(cx), cx))
                 .into_any_element(),
-            UpdateDisplay::CheckFailed { reason } => div()
+            UpdateDisplay::CheckFailed { cause, reason } => div()
                 .child(status(
                     "updates/check-failed",
                     msg::updates_check_failed(cx),
                     cx,
                 ))
-                .child(note(reason.clone().into(), cx))
+                .children(
+                    eidola_gui_common::error_copy::update_check_failure(cause, cx)
+                        .or_else(|| {
+                            (!reason.trim().is_empty())
+                                .then(|| msg::updates_check_detail(cx, reason.clone()))
+                        })
+                        .map(|why| note(why, cx)),
+                )
                 .into_any_element(),
         };
 
@@ -471,7 +500,7 @@ impl Render for UpdatesView {
             Some(Err(e)) => {
                 running = running.child(error_note(
                     "updates/report-error",
-                    msg::updates_report_failed(cx, e.clone()),
+                    msg::updates_report_failed(cx, shell_copy::text(e, cx).to_string()),
                     cx,
                 ));
             }
@@ -492,7 +521,11 @@ impl Render for UpdatesView {
             );
         }
         if reverting {
-            running = running.child(note(msg::updates_reverting(cx), cx));
+            running = running.child(status_note(
+                "updates/reverting",
+                msg::updates_reverting(cx),
+                cx,
+            ));
         }
         if let Some(e) = revert_error {
             running = running.child(error_note(
@@ -514,7 +547,7 @@ impl Render for UpdatesView {
                 cx,
             ))
             .child(
-                div()
+                eidola_gui_common::reveal::follow_focus(div(), &self.scroll, px(0.), |_, _| {})
                     .id("updates-body")
                     .flex_1()
                     .min_h_0()
@@ -537,6 +570,12 @@ impl Render for UpdatesView {
                         })),
                         cx,
                     )))
+                    // A check over a standing result shows only in the button.
+                    .children(
+                        (checking && !matches!(display, UpdateDisplay::Checking)).then(|| {
+                            spoken_status("updates/rechecking", msg::updates_checking(cx))
+                        }),
+                    )
                     .child(section(msg::updates_section_running(cx), cx))
                     .child(value_row(
                         "updates/version",

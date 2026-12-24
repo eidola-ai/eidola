@@ -210,10 +210,6 @@ const BODY_KEEP_MARGIN: f32 = 2.0 * RESULT_MARGIN;
 /// per wrapped line of its source, plus the card's own chrome. Replaced by the
 /// measurement the frame after it first paints, exactly as a post's estimate is.
 const FRAGMENT_CHROME_H: f32 = 24.0;
-/// How much of a fragment its accessible name carries. A card's whole text
-/// would be read aloud on every cursor move; the opening is what tells a reader
-/// which result this is, and Enter takes them to the passage itself.
-const FRAGMENT_LABEL_CHARS: usize = 120;
 /// The results column's own inset either side of a fragment card.
 const RESULTS_PAD: f32 = 16.0;
 
@@ -946,10 +942,10 @@ impl SpaceView {
         // them is the mirror of withholding the quote verbs, and settles the
         // class from the other end. The **inspector's** dropdowns are left
         // alone: that panel is a column beside the pane and stays visible.
-        self.close_context_menu(cx);
+        self.close_context_menu(window, cx);
         self.close_quote_destination(window, cx);
-        self.band_menu = None;
-        self.highlight_picker = None;
+        self.close_band_menu(window, cx);
+        self.close_highlight_picker(window, cx);
         let session = self.find.as_mut().expect("checked");
         session.overlay.open = true;
         // **A surface that takes the window takes the keyboard.** The results
@@ -2780,7 +2776,7 @@ impl SpaceView {
             )
             // Set position over the **data rows** — the fragments, which are
             // the only kind of row the count is about.
-            .aria_position_in_set(index + 1)
+            .aria_position_in_set(index)
             .aria_size_of_set(total)
             .aria_selected(on_cursor)
             .when(on_cursor, |d| d.aria_active_descendant())
@@ -2822,8 +2818,9 @@ impl SpaceView {
             .into_any_element()
     }
 
-    /// A fragment's accessible name: **who wrote it**, and the opening of what
-    /// it says — the minimap cell's shape, over the fragment's own text.
+    /// A fragment's accessible name: **who wrote it**, and all it says. The
+    /// card's editor is not described itself: the list's active descendant is
+    /// the card, and a reader is told its name alone.
     ///
     /// The attribution is part of the name rather than left to the group header
     /// beside it, because that header is a sibling `Label`: a reader met the
@@ -2841,7 +2838,7 @@ impl SpaceView {
             .unwrap_or_default();
         // No references: a fragment's own bytes are what it paints, and an
         // embed marker inside one is hidden there exactly as it is in the post.
-        let snippet = super::minimap::spoken_snippet(text, &[], FRAGMENT_LABEL_CHARS);
+        let snippet = super::minimap::spoken_text(text, &[]);
         crate::i18n::msg::find_result_name(cx, fragment.byline.to_string(), snippet)
     }
 

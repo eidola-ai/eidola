@@ -323,6 +323,15 @@
           # checks take it: a package source that included it would be an
           # input to the very hashes the manifest records (see above).
           || (wholeWorkspace && relPath == "/artifact-manifest.json")
+          # The property lists that declare the apps' languages, which the
+          # desktop app's tests hold to the locales each app ships.
+          || (
+            wholeWorkspace
+            && builtins.elem relPath [
+              "/crates/eidola-gui/Support/Info.plist"
+              "/mobile/ios/Info.plist"
+            ]
+          )
           # .sql files (include_str! in the CLI), .ttf font files
           # (include_bytes! in the GUI), .ftl localization files (read by the
           # GUI's build.rs, which emits them as string literals — every

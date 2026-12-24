@@ -127,6 +127,20 @@ async fn until_upstream_reached(mock: &MockServer, past: u64) {
     }
 }
 
+/// Wait until this core has started `count` engine processes: a load whose
+/// process is running is past its reservation and waits for it to be ready.
+#[cfg(feature = "desktop")]
+async fn until_engine_started(core: &AppCore, count: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while core.test_engine_spawn_count() < count {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the engine was never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
 /// The shared constructor is the only outer request shape app-core may send.
 /// Read every input from the harness-captured body, so a field added at either
 /// dispatch call site makes this exact-body comparison fail.
@@ -6487,6 +6501,537 @@ fn a_turn_its_transport_cannot_carry_to_an_external_backend_is_refused_unsent() 
         assert_eq!(messages.len(), 2, "both posts saved, no answer");
         assert_eq!(mock.chat_hits(), 0, "nothing was sent");
         assert_eq!(core.test_tor_constructions(), 0, "no Tor client was made");
+    });
+}
+
+// ===========================================================================
+// A local model's engine that does not come up. A turn starts the engine its
+// model needs, so the load's own endings are turn exits: the engine does not
+// start, the load is refused before a process runs, or somebody stops it. Each
+// is `AppError::LocalEngine`, naming what happened, and lands before anything
+// is sent.
+// ===========================================================================
+
+/// The model the engine-load tests ask, by slug.
+#[cfg(feature = "desktop")]
+const LOADED_ON_DEMAND: &str = "tides";
+
+/// An executable stand-in for `llama-server`, running `script`.
+#[cfg(feature = "desktop")]
+fn engine_script(dir: &std::path::Path, script: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("stand-in-llama-server");
+    std::fs::write(&path, script).expect("write the engine");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    path.to_string_lossy().into_owned()
+}
+
+/// An engine that starts and never becomes ready.
+#[cfg(feature = "desktop")]
+const NEVER_READY: &str = "#!/bin/sh\nexec sleep 600\n";
+
+/// A core with an account that could pay, and [`LOADED_ON_DEMAND`] added with
+/// no engine loaded for it: `script` is the engine a load starts.
+#[cfg(feature = "desktop")]
+fn core_loading(script: &str) -> (MockServer, std::sync::Arc<AppCore>, tempfile::TempDir) {
+    let (mock, core, dir) = setup(MockConfig::default());
+    with_account(&core);
+    core.runtime()
+        .block_on(core.test_add_local_model(LOADED_ON_DEMAND))
+        .expect("add the model");
+    core.set_llama_server_path(Some(engine_script(dir.path(), script)))
+        .expect("engine path");
+    (mock, std::sync::Arc::new(core), dir)
+}
+
+/// Ask [`LOADED_ON_DEMAND`] in `space`, blocking or streamed, running
+/// `meanwhile` beside the turn, and return the engine failure the turn ended
+/// with. Everything such an exit owes is asserted here: the reader's post
+/// saved once and answered by nothing, no text streamed, nothing sent or
+/// recorded, no credential held, bought or spent, and the bus saying the post
+/// and `engine_changes` changes of the engine's and nothing else.
+#[cfg(feature = "desktop")]
+fn turn_ended_by_its_engine<F>(
+    mock: &MockServer,
+    core: &std::sync::Arc<AppCore>,
+    space: Option<String>,
+    streamed: bool,
+    engine_changes: usize,
+    meanwhile: impl FnOnce(std::sync::Arc<AppCore>) -> F,
+) -> eidola_app_core::LocalModelFailure
+where
+    F: std::future::Future<Output = ()>,
+{
+    let texts = |space: &str| -> Vec<String> {
+        core.runtime()
+            .block_on(core.get_space_messages(space.to_string()))
+            .expect("messages")
+            .into_iter()
+            .map(|m| m.content)
+            .collect()
+    };
+    let mut expected = space.as_deref().map(texts).unwrap_or_default();
+    let prompt = format!("How do tides work? ({})", expected.len());
+    expected.push(prompt.clone());
+    let model = format!("{LOADED_ON_DEMAND}@local");
+    let sent = mock.chat_hits();
+    let recorded = |core: &AppCore| {
+        core.runtime()
+            .block_on(core.list_requests(100, 0))
+            .expect("record")
+            .len()
+    };
+    let recorded_before = recorded(core);
+
+    let mut rx = core.subscribe_changes();
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+    let error = core.runtime().block_on(async {
+        let turn = {
+            let (core, space) = (core.clone(), space.clone());
+            async move {
+                if streamed {
+                    core.chat_stream(prompt, model, space, tx).await.map(|_| ())
+                } else {
+                    core.chat(prompt, model, space).await.map(|_| ())
+                }
+            }
+        };
+        let (ended, ()) = tokio::join!(turn, meanwhile(core.clone()));
+        ended.expect_err("the engine never came up")
+    });
+    let AppError::LocalEngine { failure } = error else {
+        panic!("not the engine's failure: {error:?}");
+    };
+
+    let changes = drain(&mut rx);
+    let opened = space.is_none();
+    let space = space.unwrap_or_else(|| only_space(core));
+    assert_eq!(texts(&space), expected, "the post, once, and no answer");
+    assert_eq!(only_space(core), space, "in the one space");
+    assert!(events.try_recv().is_err(), "nothing was streamed");
+    assert!(
+        changes.contains(&Change::Space(space.clone())),
+        "the post was announced: {changes:?}"
+    );
+    assert!(
+        !opened || changes.contains(&Change::SpaceIndex),
+        "and the space it opened: {changes:?}"
+    );
+    assert_eq!(
+        changes
+            .iter()
+            .filter(|c| matches!(c, Change::LocalModels))
+            .count(),
+        engine_changes,
+        "{changes:?}"
+    );
+    assert!(
+        changes
+            .iter()
+            .all(|c| matches!(c, Change::SpaceIndex | Change::LocalModels)
+                || *c == Change::Space(space.clone())),
+        "no request row, wallet or account write, or other domain: {changes:?}"
+    );
+    assert_eq!(mock.chat_hits(), sent, "nothing was sent");
+    assert_eq!(recorded(core), recorded_before, "and nothing recorded");
+    assert_eq!(mock.issuance_requests(), 0, "no credential was bought");
+    assert!(wallet_states(core).is_empty(), "or held");
+    assert!(
+        core.running_engines().is_empty() || engine_changes == 0,
+        "the load left no engine behind"
+    );
+    failure
+}
+
+/// The model's row as the Backends page lists it.
+#[cfg(feature = "desktop")]
+fn listed_failure(core: &AppCore) -> Option<eidola_app_core::LocalModelFailure> {
+    let row = core
+        .runtime()
+        .block_on(core.local_models_state())
+        .expect("state")
+        .models
+        .into_iter()
+        .find(|m| m.slug == LOADED_ON_DEMAND)
+        .expect("the model is listed");
+    assert!(
+        matches!(row.status, eidola_app_core::LocalModelStatus::Available),
+        "a load that ended leaves the model to be loaded again: {:?}",
+        row.status
+    );
+    row.failure
+}
+
+/// **A turn whose engine does not start fails with the engine's own reason**:
+/// the system could not run it, it ran and exited, or it was still loading at
+/// the deadline. The same reason is left on the model's row, and the next turn
+/// tries again.
+#[cfg(feature = "desktop")]
+#[test]
+fn a_turn_whose_local_engine_does_not_start_ends_before_anything_is_sent() {
+    use eidola_app_core::LocalModelFailure as Failure;
+    type Expected = fn(&Failure) -> bool;
+    let cases: [(&'static str, Expected); 3] = [
+        ("#!/nonexistent/interpreter\n", |f| {
+            matches!(f, Failure::EngineNotStarted { .. })
+        }),
+        ("#!/bin/sh\nexit 3\n", |f| {
+            matches!(
+                f,
+                Failure::EngineExitedLoading {
+                    status: Some(3),
+                    ..
+                }
+            )
+        }),
+        // A deadline already passed when the engine is first looked at.
+        (NEVER_READY, |f| {
+            matches!(f, Failure::EngineTimedOut { seconds: 0, .. })
+        }),
+    ];
+    for (script, expected) in cases {
+        run(move || {
+            let (mock, core, _dir) = core_loading(script);
+            if script == NEVER_READY {
+                core.test_set_engine_ready_timeout(std::time::Duration::ZERO);
+            }
+            let mut space = None;
+            for (nth, streamed) in [(1, false), (2, true)] {
+                // The reservation, and the failure.
+                let failure =
+                    turn_ended_by_its_engine(&mock, &core, space.clone(), streamed, 2, |_| async {
+                    });
+                assert!(expected(&failure), "{script}: {failure:?}");
+                assert_eq!(listed_failure(&core), Some(failure));
+                assert_eq!(core.test_engine_spawn_count(), nth, "one attempt a turn");
+                space = Some(only_space(&core));
+            }
+        });
+    }
+}
+
+/// **A turn whose load is refused starts no process**: no engine to run, a
+/// model past the whole budget, a budget pinned engines hold, or an app that is
+/// quitting. The refusal says which, and nothing is unloaded to make it.
+#[cfg(feature = "desktop")]
+#[test]
+fn a_turn_whose_engine_load_is_refused_starts_nothing() {
+    use eidola_app_core::{LoadRefusal, LocalModelFailure};
+    const GIB: u64 = 1 << 30;
+    type Case = (
+        fn(&AppCore, &std::path::Path),
+        fn(&LoadRefusal) -> bool,
+        usize,
+    );
+    let cases: [Case; 4] = [
+        (
+            |core, dir| {
+                core.set_llama_server_path(Some(
+                    dir.join("no-such-engine").to_string_lossy().into_owned(),
+                ))
+                .expect("engine path");
+            },
+            |r| matches!(r, LoadRefusal::NoEngine),
+            0,
+        ),
+        (
+            |core, _| core.test_set_memory_budget(1),
+            |r| matches!(r, LoadRefusal::TooLarge { budget: 1, .. }),
+            0,
+        ),
+        (
+            |core, _| {
+                core.test_set_memory_budget(8 * GIB);
+                core.test_register_engine("local", "pinned", 1, 8 * GIB, true, 1);
+            },
+            |r| matches!(r, LoadRefusal::NoRoom { held, .. } if *held == 8 * GIB),
+            1,
+        ),
+        (
+            |core, _| {
+                core.shutdown_engines();
+            },
+            |r| matches!(r, LoadRefusal::Quitting),
+            0,
+        ),
+    ];
+    for (arrange, expected, running) in cases {
+        run(move || {
+            let (mock, core, dir) = core_loading(NEVER_READY);
+            arrange(&core, dir.path());
+            let mut space = None;
+            for streamed in [false, true] {
+                let failure =
+                    turn_ended_by_its_engine(&mock, &core, space.clone(), streamed, 0, |_| async {
+                    });
+                let LocalModelFailure::EngineLoadRefused { refusal, .. } = &failure else {
+                    panic!("not a refusal: {failure:?}");
+                };
+                assert!(expected(refusal), "{refusal:?}");
+                assert_eq!(listed_failure(&core), None, "a refusal is the turn's alone");
+                space = Some(only_space(&core));
+            }
+            assert_eq!(core.test_engine_spawn_count(), 0, "no process was started");
+            assert_eq!(core.running_engines().len(), running, "none was unloaded");
+        });
+    }
+}
+
+/// **A file the change gate cannot read ends the turn by name**: it moved
+/// since it was accepted, so the gate must hash it, and the system refuses.
+#[cfg(feature = "desktop")]
+#[test]
+fn a_turn_whose_model_file_cannot_be_read_is_refused_before_a_load() {
+    run(|| {
+        use eidola_app_core::{LoadRefusal, LocalModelFailure};
+        use std::os::unix::fs::PermissionsExt;
+        let (mock, core, _dir) = core_loading(NEVER_READY);
+        let (path, _) = core
+            .runtime()
+            .block_on(core.test_add_local_model(LOADED_ON_DEMAND))
+            .expect("the model's file");
+        std::fs::write(
+            &path,
+            b"GGUF, and longer than the accepted file was, by a lot",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut space = None;
+        for streamed in [false, true] {
+            // The check starting, and ending.
+            let failure =
+                turn_ended_by_its_engine(&mock, &core, space.clone(), streamed, 2, |_| async {});
+            assert!(
+                matches!(
+                    &failure,
+                    LocalModelFailure::EngineLoadRefused {
+                        refusal: LoadRefusal::Unreadable { file, .. },
+                        ..
+                    } if *file == path.display().to_string()
+                ),
+                "{failure:?}"
+            );
+            space = Some(only_space(&core));
+        }
+        assert_eq!(core.test_engine_spawn_count(), 0);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    });
+}
+
+/// **Unloading a model while it loads for a turn ends the turn as stopped.**
+/// The turn that started the load and one that joined another's end alike, and
+/// no failure is filed against the model: somebody asked for this. An unload
+/// landing once the engine is ready and before the turn has it is the same
+/// ending, never a turn sent to an engine that is gone.
+#[cfg(feature = "desktop")]
+#[test]
+fn a_turn_whose_engine_is_unloaded_while_it_loads_ends_as_stopped() {
+    use eidola_app_core::LocalModelFailure;
+    let stopped = |core: &AppCore, failure: LocalModelFailure| {
+        assert!(
+            matches!(failure, LocalModelFailure::EngineLoadStopped { .. }),
+            "{failure:?}"
+        );
+        assert_eq!(listed_failure(core), None, "a stop is not a failure");
+    };
+    async fn unload(core: &AppCore) {
+        core.unload_local_model(format!("{LOADED_ON_DEMAND}@local"))
+            .await
+            .expect("unload");
+    }
+
+    // The turn's own load.
+    run(move || {
+        let (mock, core, _dir) = core_loading(NEVER_READY);
+        let mut space = None;
+        for (nth, streamed) in [(1, false), (2, true)] {
+            // The reservation, the unload, and the engine's exit.
+            let failure = turn_ended_by_its_engine(
+                &mock,
+                &core,
+                space.clone(),
+                streamed,
+                3,
+                |core| async move {
+                    until_engine_started(&core, nth).await;
+                    unload(&core).await;
+                },
+            );
+            stopped(&core, failure);
+            space = Some(only_space(&core));
+        }
+    });
+
+    // A load the turn joined: unloaded as it loads, and once it is ready.
+    for ready in [false, true] {
+        run(move || {
+            let (mock, core, _dir) = core_loading(NEVER_READY);
+            let mut space = None;
+            for streamed in [false, true] {
+                let port = mock.port();
+                core.test_register_warming_local_model("local", LOADED_ON_DEMAND, port);
+                let mut window = core.test_open_engine_join_window();
+                let failure = turn_ended_by_its_engine(
+                    &mock,
+                    &core,
+                    space.clone(),
+                    streamed,
+                    1,
+                    |core| async move {
+                        let mut resume = window.recv().await.expect("the turn joins the load");
+                        if ready {
+                            core.test_register_loaded_local_model(
+                                "local",
+                                LOADED_ON_DEMAND,
+                                port,
+                                chat_harness::ANY_WEIGHTS,
+                            );
+                            resume.send(()).expect("the turn waits");
+                            resume = window.recv().await.expect("the turn sees it ready");
+                        }
+                        unload(&core).await;
+                        resume.send(()).expect("the turn waits");
+                    },
+                );
+                stopped(&core, failure);
+                space = Some(only_space(&core));
+            }
+            assert_eq!(core.test_engine_spawn_count(), 0, "a join starts nothing");
+        });
+    }
+}
+
+/// **A turn that joins a load waits no longer than the load is given**: past
+/// that it says the engine is still loading, and leaves it to finish.
+#[cfg(feature = "desktop")]
+#[test]
+fn a_turn_that_outwaits_the_load_it_joined_leaves_it_loading() {
+    run(|| {
+        let (mock, core, _dir) = core_loading(NEVER_READY);
+        core.test_set_engine_ready_timeout(std::time::Duration::ZERO);
+        core.test_register_warming_local_model("local", LOADED_ON_DEMAND, mock.port());
+        let mut space = None;
+        for streamed in [false, true] {
+            let failure =
+                turn_ended_by_its_engine(&mock, &core, space.clone(), streamed, 0, |_| async {});
+            assert_eq!(
+                failure,
+                eidola_app_core::LocalModelFailure::EngineStillLoading { seconds: 0 }
+            );
+            space = Some(only_space(&core));
+        }
+        assert_eq!(core.running_engines().len(), 1, "the load goes on");
+    });
+}
+
+/// **A regeneration whose engine does not start keeps the answer it would have
+/// replaced**, writes nothing, and lets go of its claim: asking again fails for
+/// the engine's reason, not because one is in flight.
+#[cfg(feature = "desktop")]
+#[test]
+fn a_regeneration_whose_local_engine_does_not_start_keeps_the_answer() {
+    run(|| {
+        let (mock, core, _dir) = core_loading("#!/bin/sh\nexit 3\n");
+        let model = format!("{LOADED_ON_DEMAND}@local");
+        chat_harness::local_engine(&core, LOADED_ON_DEMAND, mock.port());
+        let answered = core
+            .runtime()
+            .block_on(core.chat("How do tides work?".into(), model.clone(), None))
+            .expect("the turn completes");
+        core.runtime()
+            .block_on(core.unload_local_model(model.clone()))
+            .expect("unload");
+        let actions = || {
+            core.runtime()
+                .block_on(core.test_space_actions(answered.space_id.clone()))
+                .expect("actions")
+                .into_iter()
+                .map(|a| (a.action_type, a.model_sha256))
+                .collect::<Vec<_>>()
+        };
+        let (before, sent) = (actions(), mock.chat_hits());
+
+        let mut rx = core.subscribe_changes();
+        for streamed in [false, true] {
+            let id = answered.response_action_id.clone().expect("an answer");
+            let (tx, _events) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+            let error = core
+                .runtime()
+                .block_on(async {
+                    if streamed {
+                        core.regenerate_stream(id, model.clone(), tx).await
+                    } else {
+                        core.regenerate(id, model.clone()).await
+                    }
+                })
+                .expect_err("the engine exits");
+            assert!(
+                matches!(
+                    error,
+                    AppError::LocalEngine {
+                        failure: eidola_app_core::LocalModelFailure::EngineExitedLoading { .. }
+                    }
+                ),
+                "{error:?}"
+            );
+        }
+        assert_eq!(actions(), before, "nothing was written");
+        assert_eq!(mock.chat_hits(), sent, "or sent");
+        let changes = drain(&mut rx);
+        assert!(
+            changes.iter().all(|c| matches!(c, Change::LocalModels)
+                || *c == Change::Space(answered.space_id.clone())),
+            "{changes:?}"
+        );
+        assert!(wallet_states(&core).is_empty());
+    });
+}
+
+/// **A build with no engines refuses a local turn as one that can never load
+/// it**, before anything is sent.
+#[cfg(not(feature = "desktop"))]
+#[test]
+fn a_local_turn_in_a_build_without_engines_is_refused_unsent() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        with_account(&core);
+        core.runtime()
+            .block_on(core.test_add_local_model("tides"))
+            .expect("add the model");
+        let mut rx = core.subscribe_changes();
+        let error = core
+            .runtime()
+            .block_on(core.chat("How do tides work?".into(), "tides@local".into(), None))
+            .expect_err("no engine in this build");
+        assert!(
+            matches!(
+                error,
+                AppError::LocalEngine {
+                    failure: eidola_app_core::LocalModelFailure::EngineLoadRefused {
+                        refusal: eidola_app_core::LoadRefusal::Unsupported,
+                        ..
+                    }
+                }
+            ),
+            "{error:?}"
+        );
+        let space = only_space(&core);
+        let changes = drain(&mut rx);
+        assert!(changes.contains(&Change::SpaceIndex), "{changes:?}");
+        assert!(
+            changes
+                .iter()
+                .all(|c| *c == Change::SpaceIndex || *c == Change::Space(space.clone())),
+            "{changes:?}"
+        );
+        let messages = core
+            .runtime()
+            .block_on(core.get_space_messages(space))
+            .expect("messages");
+        assert_eq!(messages.len(), 1, "the post, once, and no answer");
+        assert_eq!(mock.chat_hits(), 0);
+        assert_eq!(mock.issuance_requests(), 0);
+        assert!(wallet_states(&core).is_empty());
     });
 }
 

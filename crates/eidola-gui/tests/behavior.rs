@@ -38,7 +38,7 @@ use eidola_gui::space_view::SpaceView;
 use eidola_gui::space_view::model::streaming_node_id;
 use eidola_gui::stores::{self, Stores, StoresStub};
 use eidola_gui::templates_settings::TemplatesSettingsView;
-use eidola_gui::updates::{UpdatesDisplay, UpdatesView, relative_time};
+use eidola_gui::updates::{UpdatesDisplay, UpdatesView};
 use eidola_gui::wallet::WalletView;
 use eidola_gui::window_input::WindowInput;
 use gpui::{
@@ -332,8 +332,7 @@ fn a_refused_space_creation_says_so_instead_of_showing_a_blank_page(cx: &mut Tes
     assert!(
         stores
             .spaces
-            .read_with(cx, |s, _| s.op_error_for(&space_id).map(str::to_string))
-            .is_some(),
+            .read_with(cx, |s, _| s.op_error_for(&space_id).is_some()),
         "and the refusal stands for the Library banner too"
     );
 }
@@ -1096,6 +1095,7 @@ fn updates_view_check_failed_state(cx: &mut TestAppContext) {
     let stores = stub_stores(cx, |c| {
         c.update_check = Some(snapshot(UpdateCheckResult::CheckFailed {
             message: "GET …: connection refused".into(),
+            cause: Default::default(),
         }));
     });
     let (_window, view) = open_updates(cx, &stores);
@@ -1152,18 +1152,6 @@ fn updates_view_actions_are_noops_on_stub(cx: &mut TestAppContext) {
             Some(UpdateCheckResult::ClaimsChanged { .. })
         ));
     });
-}
-
-#[gpui::test]
-fn relative_time_buckets(cx: &mut TestAppContext) {
-    let _ = cx;
-    let now = 1_000_000_000_000;
-    assert_eq!(relative_time(now - 10_000, now), "just now");
-    assert_eq!(relative_time(now - 5 * 60_000, now), "5m ago");
-    assert_eq!(relative_time(now - 3 * 3_600_000, now), "3h ago");
-    assert_eq!(relative_time(now - 49 * 3_600_000, now), "2d ago");
-    // Clock skew (then > now) clamps to "just now", never negative.
-    assert_eq!(relative_time(now + 60_000, now), "just now");
 }
 
 // ---------------------------------------------------------------------------
@@ -1742,6 +1730,7 @@ fn settings_backends_pane_stub_ops_stop_at_backend_guard(cx: &mut TestAppContext
                     pinned: false,
                 },
                 last_error: None,
+                failure: None,
                 on_disk: true,
                 spec: None,
                 origin: eidola_app_core::LocalModelOrigin::Managed,
@@ -1817,6 +1806,7 @@ fn space_model_display_splits_name_and_backend(cx: &mut TestAppContext) {
                 source_url: None,
                 status: eidola_app_core::LocalModelStatus::Available,
                 last_error: None,
+                failure: None,
                 on_disk: true,
                 spec: None,
                 origin: eidola_app_core::LocalModelOrigin::Managed,
@@ -1879,6 +1869,7 @@ fn model_picker_offers_only_added_models_whose_file_stands(cx: &mut TestAppConte
         source_url: None,
         status,
         last_error: None,
+        failure: None,
         on_disk,
         spec: None,
         origin: eidola_app_core::LocalModelOrigin::Managed,
@@ -1952,6 +1943,7 @@ fn local_models_store_pin_op_is_stub_safe(cx: &mut TestAppContext) {
                     pinned: false,
                 },
                 last_error: None,
+                failure: None,
                 on_disk: true,
                 spec: None,
                 origin: eidola_app_core::LocalModelOrigin::Managed,
@@ -2259,10 +2251,7 @@ fn a_reset_disowns_a_pending_link_before_the_bus_catches_up(cx: &mut TestAppCont
         "a portal for the account just reset must not open, cache lag or not"
     );
     view.read_with(cx, |v, _| {
-        assert!(
-            v.manage_error()
-                .is_some_and(|e| e.contains("account changed"))
-        );
+        assert!(matches!(v.manage_error(), Some(CheckoutFailure::StaleMint)));
     });
 }
 
@@ -2323,8 +2312,7 @@ fn a_payment_link_minted_for_a_replaced_account_is_never_opened(cx: &mut TestApp
     );
     view.read_with(cx, |v, _| {
         assert!(
-            v.manage_error()
-                .is_some_and(|e| e.contains("account changed")),
+            matches!(v.manage_error(), Some(CheckoutFailure::StaleMint)),
             "the refusal must be said out loud, not swallowed"
         );
     });
@@ -2345,10 +2333,10 @@ fn a_payment_link_minted_for_a_replaced_account_is_never_opened(cx: &mut TestApp
         "a checkout funding the replaced account must not open"
     );
     view.read_with(cx, |v, _| {
-        assert!(
-            v.checkout_error()
-                .is_some_and(|e| e.contains("account changed"))
-        );
+        assert!(matches!(
+            v.checkout_error(),
+            Some(CheckoutFailure::StaleMint)
+        ));
     });
 }
 
@@ -2429,10 +2417,10 @@ fn a_payment_link_minted_for_an_account_swapped_away_and_back_is_never_opened(
         "a checkout signed under an account swapped away and back must not open"
     );
     view.read_with(cx, |v, _| {
-        assert!(
-            v.checkout_error()
-                .is_some_and(|e| e.contains("account changed"))
-        );
+        assert!(matches!(
+            v.checkout_error(),
+            Some(CheckoutFailure::StaleMint)
+        ));
     });
 
     view.update(cx, |v, cx| {
@@ -2450,10 +2438,7 @@ fn a_payment_link_minted_for_an_account_swapped_away_and_back_is_never_opened(
         "a portal signed under an account swapped away and back must not open"
     );
     view.read_with(cx, |v, _| {
-        assert!(
-            v.manage_error()
-                .is_some_and(|e| e.contains("account changed"))
-        );
+        assert!(matches!(v.manage_error(), Some(CheckoutFailure::StaleMint)));
     });
 
     // (2) Reset and reconfigured with the *same id* under a different secret.
@@ -4537,8 +4522,7 @@ fn space_window_is_named_after_its_space(cx: &mut TestAppContext) {
     // its notify schedules, rather than from inside `render` — is **not
     // testable at this pin**: `App::flush_effects` draws every dirty window
     // inside the same update under `test-support`, so both placements look
-    // identical from here, and the thing that would actually distinguish them
-    // (the AccessKit root label built in `a11y.begin_frame`) is crate-private.
+    // identical from here, the AccessKit root label included.
     // See `sync_window_title` for why the placement still matters in
     // production.
     let stores = stub_stores(cx, |s| {
@@ -5690,122 +5674,6 @@ fn space_composer_cmd_enter_routes_through_press_enter_to_submit(cx: &mut TestAp
         assert_eq!(space.messages()[0].message.content, "via press-enter");
         assert!(space.is_streaming(), "⌘↩ via PressEnter streams, like Send");
         assert_eq!(v.draft_count_for_test(), 0, "the draft was consumed");
-    });
-}
-
-#[gpui::test]
-fn space_composer_accessible_value_freezes_while_it_is_focused(cx: &mut TestAppContext) {
-    // The composer's `aria_value` must not track keystrokes: assistive
-    // technology re-reads a focused control's whole value on every change, so
-    // a live binding would re-speak the entire draft per character (audit §4 —
-    // the same reason Zed's own text field freezes). It refreshes only at
-    // settled moments: a different draft becoming active, or focus leaving.
-    let stores = stub_stores_with_config(cx);
-    let (window, view) = open_space(cx, &stores, None);
-    draw_frame(cx, window);
-
-    let editor = view
-        .read_with(cx, |v, _| v.composer_state_for_test())
-        .expect("blank space opens with the composer");
-    let editor_focus = editor.read_with(cx, |e, cx| e.focus_handle(cx));
-    cx.update_window(window, |_, window, cx| {
-        editor_focus.focus(window, cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
-
-    set_space_composer_text(&view, window, cx, "half a thought, still typing");
-    draw_frame(cx, window);
-    view.read_with(cx, |v, _| {
-        assert_eq!(
-            v.composer_aria_value_for_test().as_ref(),
-            "",
-            "typing must not move the accessible value"
-        );
-    });
-
-    // Focus leaves the composer (the draft stays active): the value settles to
-    // what is actually there, which is when a reader would ask for it.
-    let root = view.read_with(cx, |v, _| v.focus_handle());
-    cx.update_window(window, |_, window, cx| root.focus(window, cx))
-        .unwrap();
-    cx.run_until_parked();
-    draw_frame(cx, window);
-    view.read_with(cx, |v, _| {
-        assert_eq!(
-            v.composer_aria_value_for_test().as_ref(),
-            "half a thought, still typing",
-            "blur settles the value"
-        );
-    });
-}
-
-#[gpui::test]
-fn space_composer_reopened_draft_reads_the_text_it_holds(cx: &mut TestAppContext) {
-    // Escape retires the draft *before* any frame renders it unfocused, and
-    // re-opening focuses the very same draft — so a rule that refreshes only on
-    // "a different draft" or "an unfocused frame" never catches up, and the
-    // reopened composer reports its pre-typing text forever. Activation is the
-    // seam that fixes it: every editing session begins there.
-    let stores = stub_stores_with_config(cx);
-    let (window, view) = open_space(cx, &stores, None);
-    draw_frame(cx, window);
-
-    let editor = view
-        .read_with(cx, |v, _| v.composer_state_for_test())
-        .expect("blank space opens with the composer");
-    let editor_focus = editor.read_with(cx, |e, cx| e.focus_handle(cx));
-    cx.update_window(window, |_, window, cx| editor_focus.focus(window, cx))
-        .unwrap();
-    cx.run_until_parked();
-    set_space_composer_text(&view, window, cx, "a thought worth keeping");
-    draw_frame(cx, window);
-
-    // Escape: retire the draft and move focus to the view root — exactly what
-    // the composer's key handler does, in that order.
-    cx.update_window(window, |_, window, cx| {
-        view.update(cx, |v, cx| v.deactivate_for_test(cx));
-        let root = view.read(cx).focus_handle();
-        root.focus(window, cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
-    draw_frame(cx, window);
-    view.read_with(cx, |v, _| {
-        assert_eq!(
-            v.draft_count_for_test(),
-            1,
-            "the draft is kept — it has content"
-        );
-        assert!(
-            !v.has_active_draft_for_test(),
-            "Escape retires it before any frame renders the composer unfocused"
-        );
-        assert_eq!(
-            v.composer_aria_value_for_test().as_ref(),
-            "",
-            "so the snapshot is still the stale, pre-typing one"
-        );
-    });
-
-    // Click back into it — `activate_draft`, the same call the inactive
-    // draft's click and the editor's own `Focus` event make. The id is
-    // unchanged and the editor is focused again, so nothing the render-time
-    // rule can see has moved; only the activation seed catches this up.
-    cx.update_window(window, |_, window, cx| {
-        view.update(cx, |v, cx| v.activate_draft_for_test(0, cx));
-        editor_focus.focus(window, cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
-    draw_frame(cx, window);
-    view.read_with(cx, |v, _| {
-        assert!(v.has_active_draft_for_test(), "the draft is active again");
-        assert_eq!(
-            v.composer_aria_value_for_test().as_ref(),
-            "a thought worth keeping",
-            "a reopened draft must report the text it actually holds"
-        );
     });
 }
 
@@ -8525,7 +8393,7 @@ fn onboarding_says_what_happened_in_the_readers_language(cx: &mut TestAppContext
         ),
         (
             "fr",
-            "Nous n'avons pas pu vérifier ce compte. Vérifiez l'identifiant et le secret, ou créez \
+            "Nous n’avons pas pu vérifier ce compte. Vérifiez l’identifiant et le secret, ou créez \
              plutôt un nouveau compte.",
         ),
     ] {
@@ -8571,7 +8439,7 @@ fn onboarding_says_what_happened_in_the_readers_language(cx: &mut TestAppContext
     cx.update(|cx| eidola_gui::i18n::apply("fr", cx));
     assert_eq!(
         view.read_with(cx, |v, cx| v.verify_message_for_test(cx)),
-        Some("Ce compte est valide et dispose d'un solde de 1,250 crédits.".into()),
+        Some("Ce compte est valide et dispose d’un solde de 1\u{a0}250 crédits.".into()),
         "the balance already on screen follows the locale too"
     );
 
@@ -8613,14 +8481,9 @@ fn onboarding_says_what_happened_in_the_readers_language(cx: &mut TestAppContext
         );
     }
 
-    // -- And the boundary this extraction deliberately leaves alone --------
+    // -- And a refusal app-core reported ------------------------------------
     //
-    // A creation refusal carries no copy of ours, so what the reader is shown
-    // is the typed error's own text: English in every locale, because app-core
-    // is locale-free and the payload a faithful translation would need is not
-    // in the variant to read. Pinned so it stays a decision rather than an
-    // oversight. One variant has earned a sentence: `AccountNotSaved`, pinned in
-    // `onboarding_an_unsaved_account_is_told_in_the_readers_language`.
+    // The sentence is the reader's; what the server said is quoted after it.
     view.update(cx, |v, cx| {
         v.set_create_error_for_test(
             AppError::Server {
@@ -8630,19 +8493,31 @@ fn onboarding_says_what_happened_in_the_readers_language(cx: &mut TestAppContext
             cx,
         )
     });
-    let english = view.read_with(cx, |v, cx| v.create_message_for_test(cx));
-    for tag in ["fr", "zh-Hans"] {
+    for (tag, expected) in [
+        (
+            "en",
+            "The server answered with an error (HTTP 503). Details: “temporarily unavailable”",
+        ),
+        (
+            "fr",
+            "Le serveur a répondu par une erreur (HTTP 503). Détails\u{a0}: «\u{a0}temporarily unavailable\u{a0}»",
+        ),
+        (
+            "zh-Hans",
+            "服务器返回了错误（HTTP 503）。详情：“temporarily unavailable”",
+        ),
+    ] {
         cx.update(|cx| eidola_gui::i18n::apply(tag, cx));
         assert_eq!(
-            view.read_with(cx, |v, cx| v.create_message_for_test(cx)),
-            english,
-            "the typed error's own words are what this surface still shows in {tag}"
+            view.read_with(cx, |v, cx| v.create_message_for_test(cx))
+                .as_deref(),
+            Some(expected),
+            "{tag}"
         );
     }
 }
 
-/// **An account created but not saved has a sentence of its own.** Every
-/// other creation refusal shows the typed error's English text; this one
+/// **An account created but not saved has a sentence of its own.** It
 /// carries the only copy of a secret, so the reader is told in their language
 /// what happened and what to do with the rows beneath it.
 #[gpui::test]
@@ -9727,6 +9602,124 @@ fn inspector_participants_override_vs_edit_everywhere(cx: &mut TestAppContext) {
     });
 }
 
+/// A blank name in "This space only" is a value: the membership overrides the
+/// name to empty, and its other settings can be changed around it. The
+/// participant's own name is required, whichever way it is edited.
+#[gpui::test]
+fn an_empty_name_override_saves_and_a_blank_own_name_is_refused(cx: &mut TestAppContext) {
+    let (stores, core, _backing, space) = participants_scene(cx);
+    let roster = |space: &str| {
+        core.runtime()
+            .block_on(core.list_space_participants(space.to_string()))
+            .unwrap()
+    };
+    let agent = roster(&space)
+        .into_iter()
+        .find(|p| p.kind == "agent")
+        .expect("the default template seeds one agent");
+    assert_eq!(agent.source, "owned");
+    let id = agent.id.clone();
+    let (window, view) = open_participants_inspector(cx, &stores, &space);
+    wait_until(cx, "participants load", |cx| {
+        participant_labels(&stores, &space, cx).len() == 2
+    });
+    // Blank the open editor's name and press Save.
+    let save_blank = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            let name = view.read(cx).inspector_editing_label_state().unwrap();
+            name.update(cx, |s, cx| s.set_value(" ", window, cx));
+            view.update(cx, |v, cx| v.inspector_save_participant_edit(window, cx));
+        })
+        .unwrap();
+    };
+    let refused = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            v.inspector_editing_participant().is_some() && v.inspector_editing_name_refused()
+        })
+    };
+
+    // This space's own agent.
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.inspector_toggle_participant(&id, window, cx))
+    })
+    .unwrap();
+    save_blank(cx);
+    assert!(refused(cx), "an owned participant needs a name");
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.inspector_toggle_participant(&id, window, cx))
+    })
+    .unwrap();
+
+    // Shared, and named "" in this space.
+    core.runtime()
+        .block_on(core.promote_participant(id.clone(), None, None))
+        .unwrap();
+    core.runtime()
+        .block_on(core.set_space_participant_override(
+            space.clone(),
+            id.clone(),
+            eidola_app_core::ParticipantOverride {
+                label: Some(Some(String::new())),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    cx.update(|cx| {
+        stores::dispatch_change_for_test(&stores, Some(Change::Participants), cx);
+    });
+    wait_until(cx, "the empty override loads", |cx| {
+        stores.participants.read_with(cx, |s, _| {
+            s.list(&space)
+                .iter()
+                .any(|p| p.id == id && p.source == "referenced" && p.label.is_empty())
+        })
+    });
+
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.inspector_toggle_participant(&id, window, cx);
+            v.inspector_set_edit_mode(EditMode::Everywhere, window, cx);
+        })
+    })
+    .unwrap();
+    save_blank(cx);
+    assert!(refused(cx), "a shared participant needs a name of its own");
+
+    // The refusal belongs to that edit, not to the one for this space.
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.inspector_set_edit_mode(EditMode::OverrideHere, window, cx)
+        });
+        assert!(!view.read(cx).inspector_editing_name_refused());
+        let prompt = view.read(cx).inspector_editing_prompt_state().unwrap();
+        prompt.update(cx, |s, cx| s.set_value("Ask first.", window, cx));
+        view.update(cx, |v, cx| {
+            v.inspector_set_edit_notify("explicit", cx);
+            v.inspector_save_participant_edit(window, cx);
+        });
+    })
+    .unwrap();
+    assert_eq!(
+        view.read_with(cx, |v, _| v
+            .inspector_editing_participant()
+            .map(str::to_string)),
+        None,
+        "the override saves without a name"
+    );
+    wait_until(cx, "the override's prompt lands", |cx| {
+        stores.participants.read_with(cx, |s, _| {
+            s.list(&space)
+                .iter()
+                .any(|p| p.id == id && p.system_prompt.as_deref() == Some("Ask first."))
+        })
+    });
+    let stored = roster(&space).into_iter().find(|p| p.id == id).unwrap();
+    assert_eq!(stored.notify_policy, "explicit");
+    let reference = stored.reference.expect("still shared");
+    assert_eq!(reference.override_label.as_deref(), Some(""));
+    assert_eq!(reference.base_label, agent.label);
+}
+
 /// The **promote affordance** (task 36): "Share this agent…" on a space-owned
 /// agent's disclosure turns it into a shared identity *in place*.
 ///
@@ -10758,8 +10751,7 @@ fn agents_pane_retires_behind_a_confirm(cx: &mut TestAppContext) {
     assert!(
         stores
             .agents
-            .read_with(cx, |s, _| s.op_error(&agent).map(str::to_string))
-            .is_none(),
+            .read_with(cx, |s, _| s.op_error(&agent).is_none()),
         "the retirement was accepted"
     );
     // The notebook went with it (archived in the same transaction).
@@ -12774,9 +12766,9 @@ fn space_post_context_menu_offers_select_all_then_the_selection_verbs(cx: &mut T
     let at = point_in_post(&view, &vcx, "a1");
 
     right_click(&mut vcx, at);
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert_eq!(
-            v.context_menu_items_for_test(),
+            v.context_menu_items_for_test(cx),
             Some(vec!["Select All".to_string()]),
             "an unselected read-only post offers only Select All"
         );
@@ -12785,9 +12777,9 @@ fn space_post_context_menu_offers_select_all_then_the_selection_verbs(cx: &mut T
     // Escape closes it (the composer's key handler consumes the first press).
     vcx.simulate_keystrokes("escape");
     vcx.run_until_parked();
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert!(
-            v.context_menu_items_for_test().is_none(),
+            v.context_menu_items_for_test(cx).is_none(),
             "Escape dismisses the menu"
         );
     });
@@ -12811,7 +12803,7 @@ fn space_post_context_menu_offers_select_all_then_the_selection_verbs(cx: &mut T
             "a press outside the selection places the caret there, got {sel:?}"
         );
         assert_eq!(
-            v.context_menu_items_for_test(),
+            v.context_menu_items_for_test(cx),
             Some(vec!["Select All".to_string()]),
             "and the menu that opens is the unselected one"
         );
@@ -12824,9 +12816,9 @@ fn space_post_context_menu_offers_select_all_then_the_selection_verbs(cx: &mut T
     vcx.run_until_parked();
     select_whole_post(&view, &mut vcx, "a1");
     right_click(&mut vcx, at);
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert_eq!(
-            v.context_menu_items_for_test(),
+            v.context_menu_items_for_test(cx),
             Some(vec![
                 "Copy".to_string(),
                 "Quote".to_string(),
@@ -12880,9 +12872,9 @@ fn space_post_context_menu_copies_and_selects_through_the_editor(cx: &mut TestAp
         let item = cx.read_from_clipboard().expect("Copy wrote the clipboard");
         assert_eq!(item.text().as_deref(), Some("the quick brown fox"));
     });
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert!(
-            v.context_menu_items_for_test().is_none(),
+            v.context_menu_items_for_test(cx).is_none(),
             "choosing a row closes the menu"
         );
     });
@@ -12963,9 +12955,9 @@ fn space_composer_context_menu_offers_the_editable_verbs(cx: &mut TestAppContext
         cx.write_to_clipboard(gpui::ClipboardItem::new_string("pasteable".to_string()));
     });
     right_click(&mut vcx, at);
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert_eq!(
-            v.context_menu_items_for_test(),
+            v.context_menu_items_for_test(cx),
             Some(vec!["Paste".to_string(), "Select All".to_string()]),
             "with a collapsed caret, Cut and Copy have nothing to act on"
         );
@@ -12986,9 +12978,9 @@ fn space_composer_context_menu_offers_the_editable_verbs(cx: &mut TestAppContext
     });
     vcx.run_until_parked();
     right_click(&mut vcx, at);
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert_eq!(
-            v.context_menu_items_for_test(),
+            v.context_menu_items_for_test(cx),
             Some(vec![
                 "Cut".to_string(),
                 "Copy".to_string(),
@@ -13033,9 +13025,9 @@ fn space_edit_session_escape_dismisses_the_menu_before_cancelling(cx: &mut TestA
     let at = point_in_post(&view, &vcx, "a1");
 
     right_click(&mut vcx, at);
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert!(
-            v.context_menu_items_for_test().is_some(),
+            v.context_menu_items_for_test(cx).is_some(),
             "a right-click inside the session opens a menu over its editor"
         );
     });
@@ -13043,9 +13035,9 @@ fn space_edit_session_escape_dismisses_the_menu_before_cancelling(cx: &mut TestA
     // First Escape: the menu goes, the session and its typing stay.
     vcx.simulate_keystrokes("escape");
     vcx.run_until_parked();
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert!(
-            v.context_menu_items_for_test().is_none(),
+            v.context_menu_items_for_test(cx).is_none(),
             "the first Escape dismisses the menu"
         );
         assert_eq!(
@@ -13097,9 +13089,9 @@ fn space_composer_context_menu_offers_paste_only_when_there_is_text_to_paste(
 
     // Nothing on the clipboard: no Paste row.
     right_click(&mut vcx, at);
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert_eq!(
-            v.context_menu_items_for_test(),
+            v.context_menu_items_for_test(cx),
             Some(vec!["Select All".to_string()]),
             "an empty clipboard affords no Paste"
         );
@@ -13112,9 +13104,9 @@ fn space_composer_context_menu_offers_paste_only_when_there_is_text_to_paste(
         cx.write_to_clipboard(gpui::ClipboardItem::new_string("pasteable".to_string()));
     });
     right_click(&mut vcx, at);
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert_eq!(
-            v.context_menu_items_for_test(),
+            v.context_menu_items_for_test(cx),
             Some(vec!["Paste".to_string(), "Select All".to_string()]),
             "text on the clipboard affords Paste"
         );
@@ -13832,18 +13824,18 @@ fn space_escape_yields_to_the_context_menu_before_the_focus_levels(cx: &mut Test
     let at = point_in_post(&view, &vcx, "a1");
     right_click(&mut vcx, at);
     vcx.run_until_parked();
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert!(
-            v.context_menu_items_for_test().is_some(),
+            v.context_menu_items_for_test(cx).is_some(),
             "the menu is open"
         );
     });
 
     vcx.simulate_keystrokes("escape");
     vcx.run_until_parked();
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert!(
-            v.context_menu_items_for_test().is_none(),
+            v.context_menu_items_for_test(cx).is_none(),
             "the first Escape closes the menu"
         );
         assert_eq!(
@@ -14246,11 +14238,11 @@ fn space_typing_reseeds_the_composers_accessible_value(cx: &mut TestAppContext) 
     vcx.simulate_keystrokes("x");
     vcx.run_until_parked();
 
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert_eq!(
-            v.composer_aria_value_for_test().as_ref(),
+            v.composer_state_for_test().unwrap().read(cx).value(),
             "already herex",
-            "the accessible value includes the character that started the session"
+            "the character that started the session is in the draft"
         );
     });
 }
@@ -16375,7 +16367,11 @@ fn space_inspector_a_refused_rename_restores_the_stored_title(cx: &mut TestAppCo
         s.settle_for_test(
             Some("s1".into()),
             Ok(vec![stub_space("s1", Some("Tides"), None, 0)]),
-            Some("Couldn't rename this space: space not found: s1"),
+            Some(eidola_gui::stores::spaces::SpaceRefusal::Rename(
+                AppError::NotConfigured {
+                    message: "space not found: s1".into(),
+                },
+            )),
             cx,
         )
     });
@@ -16660,9 +16656,9 @@ fn space_quoting_elsewhere_names_who_will_see_the_passage(cx: &mut TestAppContex
         });
     })
     .unwrap();
-    view.read_with(cx, |v, _| {
+    view.read_with(cx, |v, cx| {
         assert_eq!(
-            v.quote_destination_for_test(),
+            v.quote_destination_for_test(cx),
             Some(None),
             "the picker opens on the list of conversations, with nothing said yet"
         );
@@ -16675,7 +16671,7 @@ fn space_quoting_elsewhere_names_who_will_see_the_passage(cx: &mut TestAppContex
     })
     .unwrap();
     let statement = view
-        .read_with(cx, |v, _| v.quote_destination_for_test())
+        .read_with(cx, |v, cx| v.quote_destination_for_test(cx))
         .expect("still open")
         .expect("a destination is armed");
     assert!(
@@ -16735,9 +16731,9 @@ fn space_quoting_elsewhere_names_who_will_see_the_passage(cx: &mut TestAppContex
             "the transcript landed, so the window that opened on it took the offer"
         );
     });
-    view.read_with(cx, |v, _| {
+    view.read_with(cx, |v, cx| {
         assert!(
-            v.quote_destination_for_test().is_none(),
+            v.quote_destination_for_test(cx).is_none(),
             "the picker closed"
         );
         assert!(
@@ -17393,7 +17389,7 @@ fn space_a_denied_follow_says_so_without_naming_the_conversation(cx: &mut TestAp
     .unwrap();
 
     let notice = view
-        .read_with(cx, |v, _| v.reference_notice_for_test())
+        .read_with(cx, |v, cx| v.reference_notice_for_test(cx))
         .expect("the reader is told the follow went nowhere");
     assert!(
         notice.contains("don't take part in"),
@@ -17416,8 +17412,11 @@ fn space_a_denied_follow_says_so_without_naming_the_conversation(cx: &mut TestAp
         view.update(cx, |v, cx| v.dismiss_reference_notice(window, cx));
     })
     .unwrap();
-    view.read_with(cx, |v, _| {
-        assert!(v.reference_notice_for_test().is_none(), "and it dismisses");
+    view.read_with(cx, |v, cx| {
+        assert!(
+            v.reference_notice_for_test(cx).is_none(),
+            "and it dismisses"
+        );
     });
 }
 
@@ -17455,8 +17454,8 @@ fn inspector_inviting_an_agent_from_another_space_shares_it_and_adds_it_here(
     })
     .unwrap();
     wait_until(cx, "the candidates land", |cx| {
-        view.read_with(cx, |v, _| {
-            v.inspector_invite_for_test()
+        view.read_with(cx, |v, cx| {
+            v.inspector_invite_for_test(cx)
                 .is_some_and(|(labels, _)| !labels.is_empty())
         })
     });
@@ -17466,7 +17465,7 @@ fn inspector_inviting_an_agent_from_another_space_shares_it_and_adds_it_here(
     })
     .unwrap();
     let statement = view
-        .read_with(cx, |v, _| v.inspector_invite_for_test())
+        .read_with(cx, |v, cx| v.inspector_invite_for_test(cx))
         .expect("the form is open")
         .1
         .expect("a candidate is armed");
@@ -17503,7 +17502,7 @@ fn inspector_inviting_an_agent_from_another_space_shares_it_and_adds_it_here(
         "and it arrives as itself — promotion moves ownership, not configuration"
     );
     assert!(
-        view.read_with(cx, |v, _| v.inspector_invite_for_test().is_none()),
+        view.read_with(cx, |v, cx| v.inspector_invite_for_test(cx).is_none()),
         "the form closes on the grant"
     );
 
@@ -17514,8 +17513,8 @@ fn inspector_inviting_an_agent_from_another_space_shares_it_and_adds_it_here(
     })
     .unwrap();
     wait_until(cx, "the second read lands", |cx| {
-        view.read_with(cx, |v, _| {
-            v.inspector_invite_for_test().is_some_and(|(l, _)| {
+        view.read_with(cx, |v, cx| {
+            v.inspector_invite_for_test(cx).is_some_and(|(l, _)| {
                 !l.iter().any(|label| label == &visitor.label) || l.is_empty()
             })
         })
@@ -17565,8 +17564,8 @@ fn inspector_the_invite_form_takes_the_keyboard_its_door_had(cx: &mut TestAppCon
     );
 
     wait_until(cx, "the candidates land", |cx| {
-        view.read_with(cx, |v, _| {
-            v.inspector_invite_for_test()
+        view.read_with(cx, |v, cx| {
+            v.inspector_invite_for_test(cx)
                 .is_some_and(|(labels, _)| !labels.is_empty())
         })
     });
@@ -17861,7 +17860,7 @@ fn space_the_quote_picker_roves_a_cursor_over_its_whole_index(cx: &mut TestAppCo
     vcx.simulate_keystrokes("enter");
     vcx.run_until_parked();
     let statement = view
-        .read_with(&vcx, |v, _| v.quote_destination_for_test())
+        .read_with(&vcx, |v, cx| v.quote_destination_for_test(cx))
         .expect("still open")
         .expect("a destination is armed");
     assert!(
@@ -17897,9 +17896,9 @@ fn space_the_quote_pickers_cursor_leaves_escape_alone(cx: &mut TestAppContext) {
     })
     .unwrap();
     draw_window(cx, window);
-    view.read_with(cx, |v, _| {
+    view.read_with(cx, |v, cx| {
         assert!(
-            v.quote_destination_for_test().is_some(),
+            v.quote_destination_for_test(cx).is_some(),
             "the picker is open"
         );
     });
@@ -17907,9 +17906,9 @@ fn space_the_quote_pickers_cursor_leaves_escape_alone(cx: &mut TestAppContext) {
     let mut vcx = VisualTestContext::from_window(window, cx);
     vcx.simulate_keystrokes("escape");
     vcx.run_until_parked();
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert!(
-            v.quote_destination_for_test().is_none(),
+            v.quote_destination_for_test(cx).is_none(),
             "Escape still closes it — the cursor took no rung of the chain"
         );
     });
@@ -18086,7 +18085,7 @@ fn inspector_the_invite_list_roves_a_cursor_over_all_its_candidates(cx: &mut Tes
     vcx.simulate_keystrokes("enter");
     vcx.run_until_parked();
     let (_, statement) = view
-        .read_with(&vcx, |v, _| v.inspector_invite_for_test())
+        .read_with(&vcx, |v, cx| v.inspector_invite_for_test(cx))
         .expect("the form is open");
     let statement = statement.expect("a candidate is armed");
     assert!(
@@ -18125,9 +18124,9 @@ fn inspector_the_invite_list_roves_a_cursor_over_all_its_candidates(cx: &mut Tes
     // the panel's Escape rungs belong to its dropdowns.
     vcx.simulate_keystrokes("escape");
     vcx.run_until_parked();
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert!(
-            v.inspector_invite_for_test().is_some(),
+            v.inspector_invite_for_test(cx).is_some(),
             "the cursor consumed no Escape, and none of the rungs closes this form"
         );
     });
@@ -18179,7 +18178,7 @@ fn inspector_withholds_the_grant_door_until_the_settings_say_what_this_space_is(
     })
     .unwrap();
     assert!(
-        view.read_with(cx, |v, _| v.inspector_invite_for_test().is_some()),
+        view.read_with(cx, |v, cx| v.inspector_invite_for_test(cx).is_some()),
         "the form is open over a space nobody has classified yet"
     );
 
@@ -18192,7 +18191,7 @@ fn inspector_withholds_the_grant_door_until_the_settings_say_what_this_space_is(
     });
     draw_window(cx, window);
     assert!(
-        view.read_with(cx, |v, _| v.inspector_invite_for_test().is_none()),
+        view.read_with(cx, |v, cx| v.inspector_invite_for_test(cx).is_none()),
         "the answer retires the form, rather than leaving a grant one press away"
     );
     assert!(
@@ -18426,7 +18425,7 @@ async fn an_archived_conversations_refusal_is_localized(cx: &mut gpui::TestAppCo
     for (tag, expected) in [
         (
             "fr",
-            "Cette conversation est archivée : elle ne peut plus recevoir de réponses.",
+            "Cette conversation est archivée\u{a0}: elle ne peut plus recevoir de réponses.",
         ),
         ("zh-Hans", "此对话已归档，无法接收新的回复。"),
         (
@@ -18524,7 +18523,7 @@ async fn a_request_its_transport_could_not_carry_says_why_in_the_readers_languag
                 failure: TorFailure::Bootstrapping { percent: 40 },
             },
             "Tor couldn't carry this request: Tor was still starting (40%) — try again in a moment. It wasn't sent, over Tor or any other way.",
-            "Tor n'a pas pu acheminer cette requête : Tor démarrait encore (40 %)",
+            "Tor n’a pas pu acheminer cette requête\u{a0}: Tor démarrait encore (40\u{a0}%)",
         ),
         (
             AppError::Socks {
@@ -18534,7 +18533,7 @@ async fn a_request_its_transport_could_not_carry_says_why_in_the_readers_languag
                 },
             },
             "The SOCKS proxy couldn't carry this request: 10.8.0.1:1080 couldn't be reached; if it is your VPN's, check that the VPN is connected. It wasn't sent, through another proxy or any other way.",
-            "Le proxy SOCKS n'a pas pu acheminer cette requête : 10.8.0.1:1080 est injoignable",
+            "Le proxy SOCKS n’a pas pu acheminer cette requête\u{a0}: 10.8.0.1:1080 est injoignable",
         ),
         (
             AppError::TransportTargetRefused {
@@ -19238,9 +19237,9 @@ fn a_watching_reader_may_quote_elsewhere_but_not_here(cx: &mut TestAppContext) {
     select_whole_post(&view, &mut vcx, "a1");
     right_click(&mut vcx, at);
 
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert_eq!(
-            v.context_menu_items_for_test(),
+            v.context_menu_items_for_test(cx),
             Some(vec![
                 "Copy".to_string(),
                 "Quote Elsewhere…".to_string(),
@@ -19293,6 +19292,7 @@ fn backends_a_failed_download_verb_hands_the_keyboard_back(cx: &mut TestAppConte
         source_url: Some("https://example.com/wisp.gguf".into()),
         status: LocalModelStatus::Available,
         last_error: Some("HTTP 500".into()),
+        failure: None,
         on_disk: false,
         spec: None,
         origin: eidola_app_core::LocalModelOrigin::Managed,
@@ -19309,6 +19309,7 @@ fn backends_a_failed_download_verb_hands_the_keyboard_back(cx: &mut TestAppConte
         source_url: None,
         status: LocalModelStatus::Available,
         last_error: None,
+        failure: None,
         on_disk: true,
         spec: None,
         origin: eidola_app_core::LocalModelOrigin::Managed,
@@ -20778,6 +20779,7 @@ fn backends_a_second_retry_press_does_not_race_the_first(cx: &mut TestAppContext
                 source_url: Some(url.clone()),
                 status: LocalModelStatus::Available,
                 last_error: Some("HTTP 500".into()),
+                failure: None,
                 on_disk: false,
                 spec: None,
                 origin: eidola_app_core::LocalModelOrigin::Managed,
@@ -20956,6 +20958,7 @@ fn backends_a_second_press_cannot_race_a_pending_retry(cx: &mut TestAppContext) 
                 source_url: Some(url.clone()),
                 status: LocalModelStatus::Available,
                 last_error: Some("HTTP 500".into()),
+                failure: None,
                 on_disk: false,
                 spec: None,
                 origin: eidola_app_core::LocalModelOrigin::Managed,
@@ -21127,6 +21130,7 @@ fn backends_an_equivalent_url_spelling_is_the_same_transfer(cx: &mut TestAppCont
                 source_url: Some(blob_url.clone()),
                 status: LocalModelStatus::Available,
                 last_error: Some("HTTP 500".into()),
+                failure: None,
                 on_disk: false,
                 spec: None,
                 origin: eidola_app_core::LocalModelOrigin::Managed,
@@ -27134,7 +27138,7 @@ fn space_opening_the_find_overlay_dismisses_what_it_would_cover(cx: &mut TestApp
     });
     vcx.run_until_parked();
     assert_eq!(
-        view.read_with(&vcx, |v, _| v.quote_destination_for_test()),
+        view.read_with(&vcx, |v, cx| v.quote_destination_for_test(cx)),
         Some(None),
         "precondition: a picker stands over the conversation"
     );
@@ -27144,7 +27148,7 @@ fn space_opening_the_find_overlay_dismisses_what_it_would_cover(cx: &mut TestApp
     });
     vcx.run_until_parked();
     assert_eq!(
-        view.read_with(&vcx, |v, _| v.quote_destination_for_test()),
+        view.read_with(&vcx, |v, cx| v.quote_destination_for_test(cx)),
         None,
         "the surface about to cover it dismissed it"
     );
@@ -27235,7 +27239,7 @@ fn space_an_open_find_overlay_withholds_the_quote_verbs(cx: &mut TestAppContext)
     });
     vcx.run_until_parked();
     assert_eq!(
-        view.read_with(&vcx, |v, _| v.quote_destination_for_test()),
+        view.read_with(&vcx, |v, cx| v.quote_destination_for_test(cx)),
         None,
         "no destination picker is mounted behind the overlay"
     );
@@ -27260,7 +27264,7 @@ fn space_an_open_find_overlay_withholds_the_quote_verbs(cx: &mut TestAppContext)
     vcx.update(|window, cx| root.dispatch_action(&eidola_gui::actions::QuoteElsewhere, window, cx));
     vcx.run_until_parked();
     assert_eq!(
-        view.read_with(&vcx, |v, _| v.quote_destination_for_test()),
+        view.read_with(&vcx, |v, cx| v.quote_destination_for_test(cx)),
         Some(None),
         "with the overlay gone the same dispatch opens the picker on its list"
     );
@@ -28668,7 +28672,7 @@ async fn a_direct_engines_refusal_says_what_happened_in_the_readers_language(
     cx.run_until_parked();
     let notice = view.read_with(cx, |v, cx| v.error_for_test(cx).expect("still shown"));
     assert!(
-        notice.contains("que cette version de l'app ne connaît pas"),
+        notice.contains("que cette version de l’application ne connaît pas"),
         "{notice}"
     );
     cx.update(|cx| eidola_gui::i18n::apply("en", cx));

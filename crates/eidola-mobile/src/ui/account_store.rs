@@ -215,6 +215,14 @@ impl AccountStore {
         cx.notify();
     }
 
+    /// The plans as the server would answer them.
+    #[doc(hidden)]
+    pub fn set_prices_for_test(&mut self, prices: Vec<PriceInfo>, cx: &mut Context<Self>) {
+        self.prices_task = None;
+        self.prices = Loadable::NotLoaded.resolve(Ok(prices));
+        cx.notify();
+    }
+
     pub fn refresh_prices(&mut self, cx: &mut Context<Self>) {
         self.prices = std::mem::replace(&mut self.prices, Loadable::NotLoaded).to_loading();
         let core = self.core.clone();
@@ -396,22 +404,33 @@ impl AccountStore {
                 core.link_verified_account(EIDOLA_BACKEND, id, secret).await
             }
             .await;
-            this.update(cx, |this, cx| {
-                this.link_task = None;
-                match result {
-                    Ok(balances) => {
-                        this.link_outcome = Some(Ok(balances.available));
-                        this.identity_changed(cx);
-                        this.set_balances(balances, cx);
-                    }
-                    Err(e) => this.link_outcome = Some(Err(e)),
-                }
-                cx.notify();
-            })
-            .ok();
+            this.update(cx, |this, cx| this.land_link(result, cx)).ok();
         }));
         cx.notify();
         true
+    }
+
+    fn land_link(&mut self, result: Result<BalancesResult, AppError>, cx: &mut Context<Self>) {
+        self.link_task = None;
+        match result {
+            Ok(balances) => {
+                self.link_outcome = Some(Ok(balances.available));
+                self.identity_changed(cx);
+                self.set_balances(balances, cx);
+            }
+            Err(e) => self.link_outcome = Some(Err(e)),
+        }
+        cx.notify();
+    }
+
+    /// Settle the running link as if the server had answered `result`.
+    #[cfg(feature = "dev")]
+    pub fn land_link_for_test(
+        &mut self,
+        result: Result<BalancesResult, AppError>,
+        cx: &mut Context<Self>,
+    ) {
+        self.land_link(result, cx);
     }
 
     pub fn linking(&self) -> bool {

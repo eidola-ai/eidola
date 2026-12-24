@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use eidola_app_core::AppCore;
-use eidola_app_core::updates::{InstallStatus, UpdateCheckSnapshot};
+use eidola_app_core::updates::{InstallFailure, InstallStatus, UpdateCheckSnapshot};
 use gpui::{Context, Task};
 
 pub struct UpdateStore {
@@ -90,6 +90,13 @@ impl UpdateStore {
         cx.notify();
     }
 
+    /// Test seam: where installing stands.
+    #[doc(hidden)]
+    pub fn set_install_status_for_test(&mut self, status: InstallStatus, cx: &mut Context<Self>) {
+        self.install_status = status;
+        cx.notify();
+    }
+
     /// Test seam: the install has finished, and this window asked for it.
     #[doc(hidden)]
     pub fn installed_for_test(&mut self, cx: &mut Context<Self>) {
@@ -127,6 +134,7 @@ impl UpdateStore {
                         this.relaunching = false;
                         this.install_status = InstallStatus::Failed {
                             version: None,
+                            cause: InstallFailure::Restart,
                             message: e.to_string(),
                         };
                         cx.notify();

@@ -19,6 +19,8 @@ use std::sync::Arc;
 use eidola_app_core::{AppCore, CredentialInfo, CredentialLifecycleInfo};
 use gpui::{Context, Task};
 
+use eidola_app_core::error::AppError;
+
 use crate::bridge::bridge;
 use crate::loadable::Loadable;
 
@@ -198,7 +200,8 @@ impl WalletStore {
         &mut self,
         backend: &str,
         cx: &mut Context<Self>,
-        on_done: impl FnOnce(&mut WalletStore, Vec<String>, &mut Context<WalletStore>) + 'static,
+        on_done: impl FnOnce(&mut WalletStore, Result<Vec<String>, AppError>, &mut Context<WalletStore>)
+        + 'static,
     ) {
         let Some(core) = self.app_core.clone() else {
             return;
@@ -217,14 +220,13 @@ impl WalletStore {
             let _ = this.update(cx, |this, cx| {
                 let cells = this.cells(&key);
                 cells.recover_task = None;
-                if let Ok((recovered, lifecycle, active)) = result {
+                let outcome = result.map(|(recovered, lifecycle, active)| {
                     cells.lifecycle = Loadable::loaded(lifecycle);
                     cells.credentials = Loadable::loaded(active);
-                    cx.notify();
-                    on_done(this, recovered, cx);
-                } else {
-                    cx.notify();
-                }
+                    recovered
+                });
+                cx.notify();
+                on_done(this, outcome, cx);
             });
         }));
         cx.notify();

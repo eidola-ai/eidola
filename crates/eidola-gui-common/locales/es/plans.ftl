@@ -1,7 +1,7 @@
 # The shared plans rows (src/plans.rs), Spanish.
 
 plans-list = Planes disponibles
-plans-opening-checkout = Abriendo el pago…
+plans-opening-checkout = Abriendo la página de pago…
 
 plans-free = Gratis
 plans-price-cadence =
@@ -35,3 +35,4 @@ plans-credits-recurring =
        *[other] { $credits } créditos, caducan al final de cada periodo de facturación
     }
 plans-credits-described = { $line } — { $description }
+plans-option-name = { $name } — { $price }

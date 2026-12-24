@@ -2272,7 +2272,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     }
                     Ok(())
                 }
-                InstallStatus::NotInstallable { reason } => {
+                InstallStatus::NotInstallable { reason, .. } => {
                     eprintln!(
                         "This install cannot update itself: {}",
                         terminal::err(reason)
@@ -2942,7 +2942,7 @@ fn print_update_check(
                 comparison.expected.len(),
             );
         }
-        UpdateCheckResult::CheckFailed { message } => {
+        UpdateCheckResult::CheckFailed { message, .. } => {
             println!("Couldn't check for updates (offline?).");
             println!("  {}", terminal::out(message));
         }
@@ -4397,6 +4397,7 @@ mod tests {
             source_url: None,
             status,
             last_error: None,
+            failure: None,
             on_disk: true,
             spec: Some(eidola_app_core::LocalModelSpec {
                 source: eidola_app_core::LocalModelSource::Store,
@@ -4416,6 +4417,7 @@ mod tests {
         LocalModelInfo {
             size_bytes: None,
             last_error: last_error.map(str::to_string),
+            failure: None,
             on_disk: false,
             spec: None,
             path: None,
