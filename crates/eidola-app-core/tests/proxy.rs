@@ -8198,3 +8198,343 @@ fn a_direct_engines_refusals_reach_a_tool_as_what_they_are() {
         }
     });
 }
+
+// ---------------------------------------------------------------------------
+// The catalog a keyed route keeps
+// ---------------------------------------------------------------------------
+
+/// [`eidola_app_core::proxy::route::KEPT_CATALOG_FOR`], in the cache clock's
+/// milliseconds.
+fn kept_catalog_ms() -> i64 {
+    i64::try_from(eidola_app_core::proxy::route::KEPT_CATALOG_FOR.as_millis()).expect("millis")
+}
+
+/// A keyed body for MODEL under the caller's cache key `s`.
+fn keyed_body() -> String {
+    completion_body(
+        &serde_json::json!([{"role": "user", "content": "hello"}]),
+        serde_json::json!({"prompt_cache_key": "s"}),
+    )
+}
+
+/// How many catalog fetches `act` made.
+fn fetches(mock: &chat_harness::MockServer, act: impl FnOnce()) -> u64 {
+    let before = mock.models_hits();
+    act();
+    mock.models_hits() - before
+}
+
+/// **A lineage reads the gateway's catalog once while it keeps it, and an
+/// unkeyed request reads it every time.** The lineage's first request fetches
+/// the catalog over the lineage's client, and its later ones are priced and
+/// pinned by the copy kept there until it is [`kept_catalog_ms`] old. An
+/// unkeyed request keeps nothing for another.
+#[test]
+fn a_lineage_reads_the_catalog_once_while_it_keeps_it() {
+    run(|| {
+        let (mock, core, _dir) = core_for(caching_config(ChatBehavior::OkBlocking));
+        with_account(&core);
+        core.test_hold_cache_clock();
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let unkeyed = completion_body(
+            &serde_json::json!([{"role": "user", "content": "hello"}]),
+            serde_json::json!({}),
+        );
+        for _ in 0..2 {
+            let fetched = fetches(&mock, || {
+                complete(&core, &key, &unkeyed);
+            });
+            assert_eq!(fetched, 1, "an unkeyed request reads its own catalog");
+        }
+        let fetched = fetches(&mock, || {
+            complete(&core, &key, &keyed_body());
+        });
+        assert_eq!(fetched, 1, "the lineage's first request reads it");
+        core.test_advance_cache_clock(kept_catalog_ms() - 1);
+        let fetched = fetches(&mock, || {
+            for _ in 0..2 {
+                complete(&core, &key, &keyed_body());
+            }
+        });
+        assert_eq!(fetched, 0, "later ones use the kept copy");
+        let fetched = fetches(&mock, || {
+            complete(&core, &key, &unkeyed);
+        });
+        assert_eq!(fetched, 1, "an unkeyed request never uses a lineage's");
+        core.test_advance_cache_clock(1);
+        let fetched = fetches(&mock, || {
+            complete(&core, &key, &keyed_body());
+        });
+        assert_eq!(fetched, 1, "and it is read again once the copy is old");
+        assert_eq!(mock.chat_hits(), 7);
+        assert_eq!(mock.hold_mismatches(), 0);
+    });
+}
+
+/// **A kept catalog goes with its client**: a write to the backend's row
+/// (its endpoint, pins or trust bundle) retires the lineage's client, and
+/// the key's idle limit replaces it; either way the next request reads the
+/// catalog again over the fresh one.
+#[test]
+fn a_kept_catalog_goes_with_its_client() {
+    run(|| {
+        let (mock, core, _dir) = core_for(caching_config(ChatBehavior::OkBlocking));
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        complete(&core, &key, &keyed_body());
+        core.runtime()
+            .block_on(core.set_base_url("eidola", mock.base_url.clone()))
+            .expect("rewrite the endpoint");
+        let fetched = fetches(&mock, || {
+            complete(&core, &key, &keyed_body());
+        });
+        assert_eq!(fetched, 1, "a configuration write");
+        core.test_advance_cache_clock(chat_harness::CACHE_IDLE_TTL_SECS * 1000);
+        let fetched = fetches(&mock, || {
+            complete(&core, &key, &keyed_body());
+        });
+        assert_eq!(fetched, 1, "a key replaced once idle");
+        let keys = sent_keys(&mock);
+        assert_eq!(keys.len(), 3);
+        assert_ne!(keys[1], keys[2], "the fresh key rode the fresh client");
+    });
+}
+
+/// **A refused request drops the kept catalog and is never sent again.** The
+/// gateway refusing it (here `503`, as for weights with nothing serving them)
+/// answers the tool, which pays the request fee for it, and the lineage's
+/// next request reads the catalog again.
+#[test]
+fn a_refusal_drops_the_kept_catalog_and_is_not_replayed() {
+    for streaming in [false, true] {
+        run(move || {
+            let behavior = if streaming {
+                ChatBehavior::OkStreaming
+            } else {
+                ChatBehavior::OkBlocking
+            };
+            let config = caching_config(behavior);
+            let fail = config.fail_next_chat.clone();
+            let (mock, core, _dir) = core_for(config);
+            with_account(&core);
+            let key = armed(&core);
+            let core = Arc::new(core);
+            let body = completion_body(
+                &serde_json::json!([{"role": "user", "content": "hello"}]),
+                serde_json::json!({"prompt_cache_key": "s", "stream": streaming}),
+            );
+            let ask = |core: &Arc<AppCore>| {
+                core.runtime()
+                    .block_on(exchange(core, &post("/v1/chat/completions", &key, &body)))
+            };
+            assert_eq!(ask(&core).0, 200);
+            *fail.lock().expect("fail") = Some(503);
+            let hits = mock.chat_hits();
+            let fetched = fetches(&mock, || {
+                let (status, answer) = ask(&core);
+                assert_ne!(status, 200, "{answer}");
+            });
+            assert_eq!(fetched, 0, "priced by the kept copy");
+            assert_eq!(
+                mock.chat_hits(),
+                hits + 1,
+                "sent once (streaming: {streaming})"
+            );
+            let fetched = fetches(&mock, || assert_eq!(ask(&core).0, 200));
+            assert_eq!(fetched, 1, "read again after the refusal");
+            assert_eq!(spending(&core), 0, "every hold settled");
+        });
+    }
+}
+
+/// **A price changed while a lineage keeps the catalog** is refused once by
+/// the gateway, which requires the hold to be exactly the worst case at its
+/// own price: the request pays the request fee, is never replayed at the new
+/// price, and the next request reads the new price and is held at it.
+#[test]
+fn a_price_changed_within_the_kept_catalog_is_refused_once() {
+    run(|| {
+        let config = caching_config(ChatBehavior::OkBlocking);
+        let bump = config.completion_rate_bump.clone();
+        let (mock, core, _dir) = core_for(config);
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        complete(&core, &key, &keyed_body());
+        bump.store(1, std::sync::atomic::Ordering::SeqCst);
+        let hits = mock.chat_hits();
+        let (status, answer) = core.runtime().block_on(exchange(
+            &core,
+            &post("/v1/chat/completions", &key, &keyed_body()),
+        ));
+        assert_eq!(status, 400, "{answer}");
+        assert_eq!(mock.hold_mismatches(), 1, "held at the kept price");
+        assert_eq!(mock.chat_hits(), hits + 1, "and never sent again");
+        let fetched = fetches(&mock, || {
+            complete(&core, &key, &keyed_body());
+        });
+        assert_eq!(fetched, 1, "the next request reads the new price");
+        assert_eq!(mock.hold_mismatches(), 1, "and is held at it");
+        assert_eq!(spending(&core), 0, "every hold settled");
+    });
+}
+
+/// **A tag moved while a lineage keeps the catalog** does not move the
+/// lineage: its requests go on naming the weights its key is bound to, which
+/// the release left listed, until the kept copy is old; the next one reads
+/// the tag's new weights and is sent under a key of their own.
+#[test]
+fn a_tag_moved_within_the_kept_catalog_keeps_the_keys_weights() {
+    run(|| {
+        let config = caching_config(ChatBehavior::OkBlocking);
+        let (published, untagged) = (
+            config.published_sha256.clone(),
+            config.untagged_sha256.clone(),
+        );
+        let (old, new) = ("a".repeat(64), "b".repeat(64));
+        *published.lock().unwrap() = Some(old.clone());
+        let (mock, core, _dir) = core_for(config);
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        complete(&core, &key, &keyed_body());
+        *published.lock().unwrap() = Some(new.clone());
+        *untagged.lock().unwrap() = Some(old.clone());
+        complete(&core, &key, &keyed_body());
+        core.test_advance_cache_clock(kept_catalog_ms());
+        complete(&core, &key, &keyed_body());
+
+        let named: Vec<String> = mock
+            .chat_bodies()
+            .iter()
+            .map(|b| b["model"].as_str().expect("a model").to_string())
+            .collect();
+        let pinned = |sha: &str| format!("{MODEL}@sha256:{sha}");
+        assert_eq!(named, [pinned(&old), pinned(&old), pinned(&new)]);
+        let keys = sent_keys(&mock);
+        assert_eq!(keys[0], keys[1], "one key for the old weights");
+        assert_ne!(keys[1], keys[2], "another for the new");
+    });
+}
+
+/// **A kept catalog that would refuse the model is not trusted to.** One
+/// that lists it as unavailable is read again before the request is
+/// refused, so a model that came back is served without waiting for the copy
+/// to age, and only a refusal by a fresh read announces the catalog
+/// (`Change::Catalog`).
+#[test]
+fn a_kept_catalog_that_would_refuse_the_model_is_read_again() {
+    run(|| {
+        let unavailable = chat_harness::catalog_omissions();
+        let (mock, core, _dir) = core_for(MockConfig {
+            catalog_unavailable: unavailable.clone(),
+            ..caching_config(ChatBehavior::OkBlocking)
+        });
+        with_account(&core);
+        let key = armed(&core);
+        core.set_catalog_notice_interval_for_test(std::time::Duration::ZERO);
+        let core = Arc::new(core);
+        let mut changes = core.subscribe_changes();
+        let mut announced = move || {
+            let mut out = Vec::new();
+            while let Ok(event) = changes.try_recv() {
+                if matches!(event.change, Change::Catalog(_)) {
+                    out.push(event.change);
+                }
+            }
+            out
+        };
+        complete(&core, &key, &keyed_body());
+        unavailable.lock().unwrap().push(MODEL.into());
+        core.test_advance_cache_clock(kept_catalog_ms());
+        let hits = mock.chat_hits();
+        let (status, answer) = core.runtime().block_on(exchange(
+            &core,
+            &post("/v1/chat/completions", &key, &keyed_body()),
+        ));
+        assert_eq!(status, 503, "{answer}");
+        assert_eq!(mock.chat_hits(), hits, "refused before sending");
+        assert_eq!(
+            announced(),
+            [Change::Catalog("eidola".into())],
+            "the fresh read's refusal is announced"
+        );
+        unavailable.lock().unwrap().clear();
+        let fetched = fetches(&mock, || {
+            complete(&core, &key, &keyed_body());
+        });
+        assert_eq!(fetched, 1, "the copy saying unavailable was read again");
+        assert_eq!(announced(), [], "and the kept copy announced nothing");
+    });
+}
+
+/// **Unkeyed requests never share an inference connection, nor a catalog
+/// fetch's**, over real attestation: each opens and attests a connection of
+/// its own, which carries its catalog fetch and its completion and nothing
+/// else. A lineage's requests share one connection, which carried the one
+/// catalog fetch they were priced by.
+#[test]
+fn unkeyed_requests_never_share_a_connection_or_a_catalog() {
+    run(|| {
+        let (mock, shim, core, _dir) =
+            chat_harness::core_behind_shim(caching_config(ChatBehavior::OkBlocking));
+        with_account(&core);
+        core.test_hold_cache_clock();
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let unkeyed = |n: usize| {
+            completion_body(
+                &serde_json::json!([{"role": "user", "content": format!("hello {n}")}]),
+                serde_json::json!({}),
+            )
+        };
+        let rows = |core: &AppCore, path: &str| -> Vec<String> {
+            let mut rows = core
+                .runtime()
+                .block_on(core.list_requests(1000, 0))
+                .expect("requests");
+            rows.retain(|r| r.path == path);
+            rows.reverse();
+            rows.into_iter()
+                .map(|r| r.attestation_hash.expect("an attested connection"))
+                .collect()
+        };
+        // The first request also converts credit, over connections of its
+        // own; the ones counted below find the wallet funded.
+        complete(&core, &key, &unkeyed(0));
+        let (chats_before, models_before) = (
+            rows(&core, "/v1/chat/completions").len(),
+            rows(&core, "/v1/models").len(),
+        );
+        for n in 1..4 {
+            let opened = shim.attestations();
+            complete(&core, &key, &unkeyed(n));
+            assert_eq!(shim.attestations(), opened + 1, "a connection of its own");
+        }
+        let chats = rows(&core, "/v1/chat/completions")[chats_before..].to_vec();
+        let catalogs = rows(&core, "/v1/models")[models_before..].to_vec();
+        assert_eq!(chats.len(), 3);
+        assert_eq!(
+            catalogs, chats,
+            "each read its catalog on its own: {chats:?}"
+        );
+        let distinct: std::collections::BTreeSet<_> = chats.iter().collect();
+        assert_eq!(distinct.len(), 3, "{chats:?}");
+
+        let opened = shim.attestations();
+        let fetched = fetches(&mock, || {
+            for _ in 0..3 {
+                complete(&core, &key, &keyed_body());
+            }
+        });
+        assert_eq!(shim.attestations(), opened + 1, "one for the lineage");
+        assert_eq!(fetched, 1, "which read the catalog once");
+        let chats = rows(&core, "/v1/chat/completions");
+        let lineage = &chats[chats_before + 3..];
+        assert!(lineage.iter().all(|h| *h == lineage[0]), "{lineage:?}");
+        assert!(!distinct.contains(&lineage[0]), "never an unkeyed one's");
+        assert_eq!(rows(&core, "/v1/models").last(), Some(&lineage[0]));
+    });
+}

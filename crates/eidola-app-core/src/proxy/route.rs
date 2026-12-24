@@ -88,12 +88,28 @@ fn model_list_timeout() -> std::time::Duration {
     MODEL_LIST_TIMEOUT
 }
 
+/// [`KEPT_CATALOG_FOR`], in the cache clock's milliseconds.
+fn kept_catalog_ms() -> i64 {
+    i64::try_from(KEPT_CATALOG_FOR.as_millis()).unwrap_or(i64::MAX)
+}
+
 /// Test-only: shorten the per-backend catalog deadline. `0` restores it.
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub fn set_model_list_timeout_for_test(millis: u64) {
     MODEL_LIST_TIMEOUT_MS.store(millis, std::sync::atomic::Ordering::Relaxed);
 }
+
+/// How long a keyed route keeps the gateway catalog its lineage's client
+/// fetched ([`client_pool::TurnClient::kept_catalog`]), so the lineage's next
+/// requests are priced and pinned without asking again.
+///
+/// A few of the gateway's engine probe intervals: availability it publishes
+/// is live, and a price or a tag moves only with a release. A request priced
+/// or pinned by a catalog the gateway has moved past is refused and pays the
+/// request fee, once per lineage: any refusal drops the kept catalog, and a
+/// kept catalog that would refuse the model locally is fetched again first.
+pub const KEPT_CATALOG_FOR: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How long a streamed answer waits for its caller to make room for the next
 /// event before taking the caller as gone ([`deliver`]). The gateway gives this
@@ -863,6 +879,19 @@ struct ProxyPreflight {
 }
 
 impl ProxyRoute {
+    /// Drop the catalog kept on this route's lineage client after the
+    /// upstream answered anything but a success: a price, a tag or an
+    /// availability the gateway has moved past is refused, paying the request
+    /// fee, and is never replayed; the lineage's next request reads the
+    /// catalog again.
+    fn forget_kept_catalog(&self, status: http::StatusCode) {
+        if !status.is_success()
+            && let Some(client) = &self.turn_client
+        {
+            client.forget_catalog();
+        }
+    }
+
     /// How long this route's open stream may say nothing at all: a direct
     /// engine's idle bound, the gateway's ([`GATEWAY_STREAM_IDLE`]), and
     /// `None` for a backend whose stream carries no padding, which may be
@@ -1290,6 +1319,9 @@ impl Inner {
                     ))
                     .await;
                 }
+                // Its own isolation group, which carries its catalog fetch
+                // and nothing kept for another request
+                // ([`Self::open_keyed_eidola_route`]).
                 let client = self.build_client(&eidola).await?;
                 // **The same deadline the listing takes.** Opening a route is
                 // its own catalog fetch — pricing has to be read before a hold
@@ -1365,7 +1397,13 @@ impl Inner {
     /// is handed. So a lineage's requests share one isolation group, its
     /// connections and (over Tor or a SOCKS pool) one circuit or proxy, while
     /// they share a key, and no others ride it. The catalog fetch rides it
-    /// too, as a turn's does.
+    /// too, as a turn's does, and a gateway's catalog is kept on the client
+    /// for the lineage's next requests ([`KEPT_CATALOG_FOR`]).
+    ///
+    /// An unkeyed request keeps nothing: it opens an isolation group of its
+    /// own, and fetches the catalog over it. A catalog shared between such
+    /// requests would make a connection that skipped the fetch a sign that
+    /// the same client asked moments before.
     ///
     /// Whether the request is keyed is known only from the catalog: a model
     /// that declares no prefix cache is sent no key, on a client of its own
@@ -1391,17 +1429,41 @@ impl Inner {
             Some(client) => client,
             None => self.fresh_turn_client(&eidola).await?,
         };
+        // **A gateway's catalog is fetched once for the lineage's client and
+        // kept on it** ([`KEPT_CATALOG_FOR`]), so it goes out only over the
+        // isolation group the lineage's requests already share. A kept one
+        // that would refuse this model is not trusted to: the model may have
+        // come back, so it is fetched again, and a refusal (and its
+        // announcement) only ever comes from that fresh read
+        // ([`Inner::catalog_entry_for_new_work`]).
+        let kept = match eidola.role {
+            crate::backends::EidolaRole::Gateway => client
+                .kept_catalog(self.cache_clock.now_ms(), kept_catalog_ms())
+                .filter(|models| {
+                    crate::catalog_notice::entry_for_new_work(
+                        &models.data,
+                        &target.model,
+                        &target.canonical,
+                    )
+                    .is_ok()
+                }),
+            crate::backends::EidolaRole::Engine => None,
+        };
         // **The same deadline every other catalog read takes.** A direct
         // engine says which weights it serves instead, over the same client.
         let listed = async {
+            if let Some(models) = kept {
+                return Ok::<_, AppError>((models, None));
+            }
             match eidola.role {
-                crate::backends::EidolaRole::Gateway => Ok::<_, AppError>((
-                    fetch_models(client.client(), &eidola.base_url).await?,
-                    None,
-                )),
+                crate::backends::EidolaRole::Gateway => {
+                    let models = Arc::new(fetch_models(client.client(), &eidola.base_url).await?);
+                    client.keep_catalog(Arc::clone(&models), self.cache_clock.now_ms());
+                    Ok((models, None))
+                }
                 crate::backends::EidolaRole::Engine => {
                     let (route, _) = self.open_engine_route(&eidola, client.client()).await?;
-                    Ok((self.engine_listing(&route), Some(Arc::new(route))))
+                    Ok((Arc::new(self.engine_listing(&route)), Some(Arc::new(route))))
                 }
             }
         };
@@ -2113,6 +2175,7 @@ impl Inner {
             };
             let record_id = response.record_id();
             let status = response.status();
+            route.forget_kept_catalog(status);
             // **An answer that did not arrive whole is the failure it is**: a
             // read that failed, or an assembled stream cut short. The exchange
             // happened, so the hold settles on the refunds it delivered (recovery
@@ -2377,6 +2440,7 @@ impl Inner {
             };
             let record_id = response.record_id();
             let status = response.status();
+            route.forget_kept_catalog(status);
             if !status.is_success() {
                 // Bounded like every other blocking read on this path: an error
                 // body is a body, and an intermediary's is the one most likely to
