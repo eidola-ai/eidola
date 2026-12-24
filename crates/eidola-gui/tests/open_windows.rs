@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use eidola_app_core::AppCore;
 use eidola_app_core::open_windows::{OpenWindow, WindowContent, WindowFrame, WindowState};
-use eidola_gui::actions::{NewSpace, OpenLibrary, OpenSettings};
+use eidola_gui::actions::{NewSpace, OpenLibrary, OpenRecord, OpenSettings};
 use eidola_gui::open_windows::{listed_for_test, set_aside};
 use eidola_gui::stores::Stores;
 use gpui::{Action, AnyWindowHandle, AppContext, TestAppContext};
@@ -114,13 +114,51 @@ fn front(cx: &mut TestAppContext) -> AnyWindowHandle {
 }
 
 /// ⌘Q behind a status item, as `status_item::quit_or_retire` carries it out.
+fn go_away(cx: &mut gpui::App) {
+    eidola_gui::abandon_window_opens(cx);
+    set_aside(cx);
+    eidola_gui::lifecycle::close_all_windows(cx);
+}
+
 fn retire(cx: &mut TestAppContext) {
-    cx.update(|cx| {
-        set_aside(cx);
-        eidola_gui::lifecycle::close_all_windows(cx);
-    });
+    cx.update(go_away);
     cx.run_until_parked();
     assert!(cx.update(|cx| cx.windows().is_empty()));
+}
+
+/// A window the last run left, `x` from the display's left edge.
+fn saved_at(kind: WindowContent, x: f64) -> OpenWindow {
+    OpenWindow {
+        kind,
+        display: None,
+        frame: WindowFrame {
+            x,
+            y: 40.,
+            width: 640.,
+            height: 480.,
+        },
+        state: WindowState::Windowed,
+        active_draft_id: None,
+        inspector_open: false,
+    }
+}
+
+/// Run the app's tasks one at a time until `pred` holds.
+fn step_until(
+    cx: &mut TestAppContext,
+    what: &str,
+    mut pred: impl FnMut(&mut TestAppContext) -> bool,
+) {
+    while !pred(cx) {
+        assert!(cx.executor().tick(), "ran out of work before {what}");
+    }
+}
+
+fn record_section(cx: &mut TestAppContext) -> eidola_gui::record::RecordSection {
+    let view = cx
+        .update(eidola_gui::record_view_for_test)
+        .expect("the Record is open");
+    view.read_with(cx, |view, _| view.section())
 }
 
 /// ⌘N, some typing, ⌘Q, and back in: the same space — which nobody has posted
@@ -494,4 +532,171 @@ fn futures_ready<T: 'static>(task: &mut std::pin::Pin<Box<gpui::Task<T>>>) -> Op
         std::task::Poll::Ready(value) => Some(value),
         std::task::Poll::Pending => None,
     }
+}
+
+/// Going away while windows are on their way back builds none of them, and
+/// keeps every one of them for the next time.
+#[gpui::test]
+fn going_away_while_windows_come_back_builds_none_of_them(cx: &mut TestAppContext) {
+    let scene = scene(cx);
+    let saved = vec![
+        saved_at(WindowContent::Settings, 300.),
+        saved_at(WindowContent::Library, 0.),
+    ];
+    scene.install(saved.clone(), cx);
+    let closed = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = closed.clone();
+    let _closing = cx.update(|cx| cx.on_window_closed(move |_, _| count.set(count.get() + 1)));
+    cx.update(|cx| {
+        eidola_gui::reactivate_app(cx);
+        go_away(cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|cx| cx.windows().is_empty()));
+    assert_eq!(closed.get(), 0, "no window was built to be closed again");
+    assert_eq!(cx.update(|cx| listed_for_test(cx).1), saved);
+
+    cx.update(eidola_gui::reactivate_app);
+    cx.run_until_parked();
+    assert_eq!(contents(&on_screen(cx)), contents(&saved));
+}
+
+/// A window asked for again after going away opens, though the first ask
+/// never got as far as a window.
+#[gpui::test]
+fn a_window_asked_for_again_after_going_away_opens(cx: &mut TestAppContext) {
+    let scene = scene(cx);
+    scene.install(Vec::new(), cx);
+    cx.update(|cx| {
+        cx.dispatch_action(&OpenSettings);
+        go_away(cx);
+        cx.dispatch_action(&OpenSettings);
+    });
+    cx.run_until_parked();
+    assert_eq!(contents(&on_screen(cx)), [WindowContent::Settings]);
+}
+
+/// The window asked for comes back in front of the others coming back with
+/// it, wherever it was in the stack.
+#[gpui::test]
+fn the_window_asked_for_comes_back_in_front(cx: &mut TestAppContext) {
+    let scene = scene(cx);
+    scene.install(
+        vec![
+            saved_at(WindowContent::Settings, 300.),
+            saved_at(WindowContent::Library, 0.),
+        ],
+        cx,
+    );
+    dispatch(cx, OpenLibrary);
+    assert_eq!(
+        contents(&on_screen(cx)),
+        [WindowContent::Library, WindowContent::Settings]
+    );
+}
+
+/// Asked twice while the windows are still coming back, the app opens none of
+/// its own beside them.
+#[gpui::test]
+fn asking_again_while_windows_come_back_opens_nothing_else(cx: &mut TestAppContext) {
+    let scene = scene(cx);
+    scene.install(vec![saved_at(WindowContent::Settings, 0.)], cx);
+    cx.update(|cx| {
+        eidola_gui::reactivate_app(cx);
+        eidola_gui::reactivate_app(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(contents(&on_screen(cx)), [WindowContent::Settings]);
+}
+
+/// Going away halfway back keeps each window as it was and where it was in
+/// the stack, two windows on one space among them.
+#[gpui::test]
+fn going_away_halfway_back_keeps_every_window_in_its_place(cx: &mut TestAppContext) {
+    let scene = scene(cx);
+    let space = WindowContent::Space("01900000-0000-7000-8000-000000000002".into());
+    let saved = vec![saved_at(space.clone(), 300.), saved_at(space, 0.)];
+    scene.install(saved.clone(), cx);
+    cx.update(eidola_gui::reactivate_app);
+    step_until(cx, "the back window is built", |cx| {
+        cx.update(|cx| !cx.windows().is_empty())
+    });
+    assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+    let aside = cx.update(|cx| {
+        go_away(cx);
+        listed_for_test(cx).1
+    });
+    let frames = |list: &[OpenWindow]| list.iter().map(|w| w.frame.x).collect::<Vec<_>>();
+    assert_eq!(frames(&aside), frames(&saved));
+}
+
+/// A link into the Record that comes as the window opens is shown in it,
+/// whether it comes before the window is built or in the turn after.
+#[gpui::test]
+fn a_link_into_the_record_as_it_opens_is_shown(cx: &mut TestAppContext) {
+    use eidola_gui::record::RecordSection;
+    let scene = scene(cx);
+    scene.install(Vec::new(), cx);
+    cx.update(|cx| {
+        cx.dispatch_action(&OpenRecord);
+        eidola_gui::open_record_request(cx, "req-1".into());
+    });
+    step_until(cx, "the Record's view exists", |cx| {
+        cx.update(eidola_gui::record_view_for_test).is_some()
+    });
+    assert_eq!(record_section(cx), RecordSection::Requests);
+    let view = cx.update(eidola_gui::record_view_for_test).unwrap();
+    assert_eq!(
+        view.read_with(cx, |v, _| v.detail_pending().map(str::to_owned)),
+        Some("req-1".to_owned())
+    );
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        let window = *cx.windows().last().unwrap();
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    });
+    cx.run_until_parked();
+    cx.update(|cx| cx.dispatch_action(&OpenRecord));
+    step_until(cx, "the Record's view exists", |cx| {
+        cx.update(eidola_gui::record_view_for_test).is_some()
+    });
+    cx.update(|cx| eidola_gui::open_record_request(cx, "req-2".into()));
+    cx.run_until_parked();
+    assert_eq!(record_section(cx), RecordSection::Requests);
+}
+
+/// A link into a Record that never opened is not followed by the next Record
+/// that does.
+#[gpui::test]
+fn a_link_into_a_record_that_never_opened_is_forgotten(cx: &mut TestAppContext) {
+    use eidola_gui::record::RecordSection;
+    let scene = scene(cx);
+    scene.install(Vec::new(), cx);
+    cx.update(|cx| {
+        eidola_gui::open_record_request(cx, "req-1".into());
+        go_away(cx);
+    });
+    cx.run_until_parked();
+    dispatch(cx, OpenRecord);
+    assert_eq!(record_section(cx), RecordSection::Attestations);
+    let view = cx.update(eidola_gui::record_view_for_test).unwrap();
+    assert_eq!(
+        view.read_with(cx, |v, _| v.detail_pending().map(str::to_owned)),
+        None
+    );
+}
+
+/// A window asked for in the same turn as going away, just before it, is not
+/// built behind the app's back.
+#[gpui::test]
+fn a_window_asked_for_just_before_going_away_is_not_built(cx: &mut TestAppContext) {
+    let scene = scene(cx);
+    scene.install(Vec::new(), cx);
+    cx.update(|cx| {
+        cx.defer(|cx| cx.dispatch_action(&OpenSettings));
+        eidola_gui::retire_windows(cx, |_| {});
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|cx| cx.windows().is_empty()));
 }

@@ -2121,10 +2121,10 @@ fn main() {
         // Initialize the markdown editor key bindings.
         gpui_markdown_editor::init(cx);
 
-        // Open an initial window. `cx` here is `&mut App`, so the window opens
-        // synchronously (no `cx.spawn`, which would hand back an `AsyncApp`
-        // that `WindowBounds::centered` can't take).
-        cx.open_window(
+        // Open an initial window. The bounds are worked out here, with `cx` an
+        // `&mut App`: `WindowBounds::centered` can't take the `AsyncApp` a
+        // spawned task has.
+        let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::centered(None, size(px(900.), px(680.)), cx)),
                 titlebar: Some(TitlebarOptions {
@@ -2140,7 +2140,10 @@ fn main() {
                 let view = cx.new(|cx| SpaceView::new(window, cx));
                 cx.new(|cx| Root::new(view, window, cx))
             },
-        )
-        .expect("Failed to open window.");
+        );
+        // The example's only window: the opening has no owner to outlive, and
+        // dropping it would cancel the window.
+        cx.spawn(async move |_| opening.await.expect("Failed to open window."))
+            .detach();
     });
 }

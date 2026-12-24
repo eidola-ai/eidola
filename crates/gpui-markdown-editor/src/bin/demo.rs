@@ -324,28 +324,31 @@ fn main() {
             gpui_markdown_editor::init(cx);
 
             let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
-            let window = cx
-                .open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        ..Default::default()
-                    },
-                    |window, cx| {
-                        let demo = cx.new(|cx| DemoApp::new(window, cx));
-                        cx.new(|cx| Root::new(demo, window, cx))
-                    },
-                )
-                .expect("open window");
+            let opening = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    let demo = cx.new(|cx| DemoApp::new(window, cx));
+                    cx.new(|cx| Root::new(demo, window, cx))
+                },
+            );
 
-            window
-                .update(cx, |root, window, cx| {
-                    if let Ok(demo) = root.view().clone().downcast::<DemoApp>() {
-                        let editor = demo.read(cx).editor_state.clone();
-                        let focus = editor.read(cx).focus_handle.clone();
-                        window.focus(&focus, cx);
-                    }
-                    cx.activate(true);
+            cx.spawn(async move |cx| {
+                let window = opening.await.expect("open window");
+                cx.update(|cx| {
+                    window.update(cx, |root, window, cx| {
+                        if let Ok(demo) = root.view().clone().downcast::<DemoApp>() {
+                            let editor = demo.read(cx).editor_state.clone();
+                            let focus = editor.read(cx).focus_handle.clone();
+                            window.focus(&focus, cx);
+                        }
+                        cx.activate(true);
+                    })
                 })
                 .expect("focus editor");
+            })
+            .detach();
         });
 }

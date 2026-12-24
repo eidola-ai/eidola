@@ -43,7 +43,7 @@ use eidola_gui::wallet::WalletView;
 use eidola_gui::window_input::WindowInput;
 use gpui::{
     AnyWindowHandle, AppContext, Entity, Focusable, Modifiers, Point, TestAppContext,
-    VisualTestContext, WindowOptions, px,
+    VisualTestContext, px,
 };
 use gpui_component::{Root, Theme};
 
@@ -3167,17 +3167,18 @@ fn open_view<V: gpui::Render + 'static>(
         gpui_component::init(cx);
         eidola_gui::theme::install(cx);
         eidola_gui::install_host_services(cx);
-
-        let mut inner: Option<Entity<V>> = None;
-        let window = cx
-            .open_window(WindowOptions::default(), |window, cx| {
-                let view = build(window, cx);
-                inner = Some(view.clone());
-                cx.new(|cx| Root::new(view, window, cx))
-            })
-            .expect("open test window");
-        (window.into(), inner.expect("build closure produced a view"))
-    })
+    });
+    let mut inner: Option<Entity<V>> = None;
+    // The size a default window takes on the test display.
+    let window = cx.open_window(
+        gpui::size(gpui::px(1536.), gpui::px(1080.)),
+        |window, cx| {
+            let view = build(window, cx);
+            inner = Some(view.clone());
+            Root::new(view, window, cx)
+        },
+    );
+    (window.into(), inner.expect("build closure produced a view"))
 }
 
 /// Force a paint so element bounds (child scroll bounds, probe rects) populate.
@@ -8107,6 +8108,44 @@ fn onboarding_skip_account_disables_eidola_and_hands_off_to_a_space(cx: &mut Tes
     );
 }
 
+/// Leaving onboarding hands off to the space without the app ever being left
+/// with no window, which is when Linux quits.
+#[gpui::test]
+fn onboarding_leaving_its_only_window_never_leaves_the_app_without_one(cx: &mut TestAppContext) {
+    let stores = stub_stores(cx, |_| {});
+    // The test platform's quit does nothing, so the moment gpui would quit is
+    // watched for instead: a window closing with none left.
+    let emptied = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = emptied.clone();
+    let _closing = cx.update(|cx| {
+        cx.on_window_closed(move |cx, _| seen.set(seen.get() || cx.windows().is_empty()))
+    });
+    let (window, view) = open_onboarding(cx, &stores);
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.skip_account(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        !emptied.get(),
+        "onboarding closed before the space was there"
+    );
+    let windows = cx.update(|cx| cx.windows());
+    assert_eq!(windows.len(), 1, "the space window opened");
+    assert!(!windows.contains(&window), "and onboarding closed");
+
+    // Asked to leave twice before the space is there, it opens one.
+    let (window, view) = open_onboarding(cx, &stores);
+    cx.update_window(window, |_, window, cx| {
+        windows[0].update(cx, |_, w, _| w.remove_window()).ok();
+        view.update(cx, |v, cx| v.skip_account(window, cx));
+        view.update(cx, |v, cx| v.skip_account(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+}
+
 #[gpui::test]
 fn onboarding_leaving_with_a_window_behind_opens_no_extra_space(cx: &mut TestAppContext) {
     // The hand-off is for the launch case, where onboarding is the only
@@ -8199,29 +8238,17 @@ fn onboarding_slides_size_to_content_and_grow_on_small_windows(cx: &mut TestAppC
     // A deliberately small window so the long narrative slides overflow it (the
     // default test window is far taller than any slide's content).
     let stores2 = stores.clone();
-    let (window, view) = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_component::init(cx);
         eidola_gui::theme::install(cx);
-        let mut inner: Option<Entity<OnboardingView>> = None;
-        let bounds = gpui::Bounds {
-            origin: gpui::point(px(0.), px(0.)),
-            size: gpui::size(px(680.), px(440.)),
-        };
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    let view = cx.new(|cx| OnboardingView::new(stores2.clone(), window, cx));
-                    inner = Some(view.clone());
-                    cx.new(|cx| Root::new(view, window, cx))
-                },
-            )
-            .expect("open small onboarding window");
-        (window.into(), inner.expect("view"))
     });
+    let mut inner: Option<Entity<OnboardingView>> = None;
+    let window = cx.open_window(gpui::size(px(680.), px(440.)), |window, cx| {
+        let view = cx.new(|cx| OnboardingView::new(stores2.clone(), window, cx));
+        inner = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let (window, view): (AnyWindowHandle, _) = (window.into(), inner.expect("view"));
     reveal(&view, cx, Slide::Pause, Slide::Tool);
     reveal(&view, cx, Slide::Tool, Slide::Control);
     reveal(&view, cx, Slide::Control, Slide::Responsibility);

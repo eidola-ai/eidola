@@ -12,9 +12,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    AnyWindowHandle, AppContext, Bounds, Entity, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, TestAppContext, VisualTestContext, WindowBounds, WindowOptions,
-    point, px, size,
+    AnyWindowHandle, AppContext, Entity, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, TestAppContext, VisualTestContext, point, px, size,
 };
 use gpui_markdown_editor::{
     EditorEvent, EditorState, HighlightLayer, MarkdownEditor, MarkdownEditorState, Selection,
@@ -39,21 +38,18 @@ fn open_editor(
     cx: &mut TestAppContext,
     state: EditorState,
 ) -> (AnyWindowHandle, Entity<MarkdownEditorState>) {
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        let mut inner: Option<Entity<MarkdownEditorState>> = None;
-        let window = cx
-            .open_window(WindowOptions::default(), |window, cx| {
-                let editor = cx.new(|cx| MarkdownEditorState::with_state(state, window, cx));
-                inner = Some(editor.clone());
-                let harness = cx.new(|_| EditorHarness {
-                    state: editor.clone(),
-                });
-                cx.new(|cx| gpui_component::Root::new(harness, window, cx))
-            })
-            .expect("open window");
-        (window.into(), inner.expect("editor built"))
-    })
+    cx.update(gpui_component::init);
+    let mut inner: Option<Entity<MarkdownEditorState>> = None;
+    // The size a default window takes on the test display.
+    let window = cx.open_window(size(px(1536.), px(1080.)), |window, cx| {
+        let editor = cx.new(|cx| MarkdownEditorState::with_state(state, window, cx));
+        inner = Some(editor.clone());
+        let harness = cx.new(|_| EditorHarness {
+            state: editor.clone(),
+        });
+        gpui_component::Root::new(harness, window, cx)
+    });
+    (window.into(), inner.expect("editor built"))
 }
 
 fn apply(cx: &mut TestAppContext, editor: &Entity<MarkdownEditorState>, event: EditorEvent) {
@@ -320,32 +316,19 @@ fn open_click_harness_in(
     let clicked: Rc<Cell<Option<Vec<u64>>>> = Rc::new(Cell::new(None));
     let clicked_in = clicked.clone();
     let state = EditorState::with_markdown(markdown);
-    let (handle, editor): (AnyWindowHandle, Entity<MarkdownEditorState>) = cx.update(|cx| {
-        gpui_component::init(cx);
-        let mut inner: Option<Entity<MarkdownEditorState>> = None;
-        let bounds = Bounds {
-            origin: point(px(0.), px(0.)),
-            size: size(px(560.), px(600.)),
-        };
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    let editor = cx.new(|cx| MarkdownEditorState::with_state(state, window, cx));
-                    inner = Some(editor.clone());
-                    let harness = cx.new(|_| ClickHarness {
-                        state: editor.clone(),
-                        clicked: clicked_in,
-                    });
-                    cx.new(|cx| gpui_component::Root::new(harness, window, cx))
-                },
-            )
-            .expect("open window");
-        (window.into(), inner.expect("editor built"))
+    cx.update(gpui_component::init);
+    let mut inner: Option<Entity<MarkdownEditorState>> = None;
+    let window = cx.open_window(size(px(560.), px(600.)), |window, cx| {
+        let editor = cx.new(|cx| MarkdownEditorState::with_state(state, window, cx));
+        inner = Some(editor.clone());
+        let harness = cx.new(|_| ClickHarness {
+            state: editor.clone(),
+            clicked: clicked_in,
+        });
+        gpui_component::Root::new(harness, window, cx)
     });
+    let (handle, editor): (AnyWindowHandle, Entity<MarkdownEditorState>) =
+        (window.into(), inner.expect("editor built"));
     cx.update(|cx| {
         editor.update(cx, |e, cx| e.set_highlights_in(layer, highlights, cx));
     });

@@ -9,10 +9,7 @@
 //! window layout, using the editor's own scroll-into-view seam
 //! (`content_y_for_offset`) as the measuring instrument.
 
-use gpui::{
-    AppContext, Bounds, Entity, TestAppContext, VisualTestContext, WindowBounds, WindowOptions,
-    point, px, size,
-};
+use gpui::{AppContext, Entity, TestAppContext, VisualTestContext, px, size};
 use gpui_component::Root;
 use gpui_markdown_editor::{EditorState, MarkdownEditor, MarkdownEditorState, Selection};
 
@@ -56,31 +53,17 @@ fn open_editor(
         selection: Selection::Cursor(0),
         ..Default::default()
     };
-    let (handle, editor) = cx.update(|cx| {
-        gpui_component::init(cx);
-        let mut inner: Option<Entity<MarkdownEditorState>> = None;
-        let bounds = Bounds {
-            origin: point(px(0.), px(0.)),
-            size: size(px(420.), px(900.)),
-        };
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    let editor = cx.new(|cx| MarkdownEditorState::with_state(state, window, cx));
-                    inner = Some(editor.clone());
-                    let harness = cx.new(|_| EditorHarness {
-                        state: editor.clone(),
-                    });
-                    cx.new(|cx| Root::new(harness, window, cx))
-                },
-            )
-            .expect("open window");
-        (window.into(), inner.expect("editor built"))
+    cx.update(gpui_component::init);
+    let mut inner: Option<Entity<MarkdownEditorState>> = None;
+    let window = cx.open_window(size(px(420.), px(900.)), |window, cx| {
+        let editor = cx.new(|cx| MarkdownEditorState::with_state(state, window, cx));
+        inner = Some(editor.clone());
+        let harness = cx.new(|_| EditorHarness {
+            state: editor.clone(),
+        });
+        Root::new(harness, window, cx)
     });
+    let (handle, editor) = (window.into(), inner.expect("editor built"));
     let vcx = VisualTestContext::from_window(handle, cx);
     vcx.run_until_parked();
     (vcx, editor)

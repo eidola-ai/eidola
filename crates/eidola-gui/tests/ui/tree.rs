@@ -11,7 +11,7 @@ use eidola_gui::stores::{Stores, StoresStub};
 use eidola_gui_common::probe::Probe;
 use gpui::{
     AnyWindowHandle, AppContext, Context, InteractiveElement, IntoElement, ParentElement, Render,
-    Role, SharedString, TestAppContext, Window, WindowOptions, div,
+    Role, SharedString, TestAppContext, Window, div,
 };
 use gpui_component::Root;
 
@@ -30,17 +30,20 @@ fn a_screen_reader_can_dismiss_the_librarys_error(cx: &mut TestAppContext) {
     stores.spaces.update(cx, |store, cx| {
         store.settle_for_test(Some("s1".into()), Ok(spaces), Some(refused()), cx)
     });
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        eidola_gui::theme::install(cx);
+        eidola_gui::install_host_services(cx);
+    });
+    // The size a default window takes on the test display.
     let window: AnyWindowHandle = cx
-        .update(|cx| {
-            gpui_component::init(cx);
-            eidola_gui::theme::install(cx);
-            eidola_gui::install_host_services(cx);
-            cx.open_window(WindowOptions::default(), |window, cx| {
+        .open_window(
+            gpui::size(gpui::px(1536.), gpui::px(1080.)),
+            |window, cx| {
                 let library = cx.new(|cx| LibraryView::new(stores, window, cx));
-                cx.new(|cx| Root::new(library, window, cx))
-            })
-        })
-        .expect("open test window")
+                Root::new(library, window, cx)
+            },
+        )
         .into();
 
     let refusal = cx.update(|cx| eidola_gui::error_copy::space_refusal(&refused(), cx));

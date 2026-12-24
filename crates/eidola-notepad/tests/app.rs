@@ -31,6 +31,7 @@ fn a_file_takes_the_place_of_an_untouched_untitled_document(cx: &mut TestAppCont
     let dir = tempfile::tempdir().unwrap();
     start(cx, dir.path());
     cx.update(eidola_notepad::new_document);
+    cx.run_until_parked();
     assert_eq!(titles(cx), ["Untitled"]);
 
     let a = note(dir.path(), "a.md");
@@ -81,6 +82,7 @@ fn quitting_with_unsaved_work_asks_and_cancel_stays(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     start(cx, dir.path());
     cx.update(eidola_notepad::new_document);
+    cx.run_until_parked();
     let doc = cx.update(|cx| eidola_notepad::documents(cx)[0].clone());
     cx.update(|cx| {
         doc.read(cx)
@@ -145,4 +147,50 @@ fn a_document_edited_during_the_quit_review_is_asked_about_too(cx: &mut TestAppC
     cx.simulate_prompt_answer("Don’t Save");
     cx.run_until_parked();
     assert!(cx.pending_prompt().is_none(), "nothing left to review");
+}
+
+#[gpui::test]
+fn a_file_asked_for_twice_at_once_opens_one_window(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    start(cx, dir.path());
+    let a = note(dir.path(), "a.md");
+    cx.update(|cx| eidola_notepad::open_paths(vec![a.clone(), a.clone()], cx));
+    cx.run_until_parked();
+    assert_eq!(titles(cx), ["a.md"], "one batch");
+
+    let b = note(dir.path(), "b.md");
+    cx.update(|cx| {
+        eidola_notepad::open_paths(vec![b.clone()], cx);
+        eidola_notepad::open_paths(vec![b], cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(titles(cx), ["a.md", "b.md"], "two at once");
+}
+
+#[gpui::test]
+fn a_dock_click_while_a_window_opens_adds_none(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    start(cx, dir.path());
+    cx.update(|cx| {
+        eidola_notepad::new_document(cx);
+        eidola_notepad::reopen(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(titles(cx), ["Untitled"]);
+}
+
+#[gpui::test]
+fn a_refusal_while_a_window_opens_is_said_on_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    start(cx, dir.path());
+    let bin = dir.path().join("photo.md");
+    std::fs::write(&bin, [0xff, 0xfe, 0x00]).unwrap();
+    cx.update(|cx| {
+        eidola_notepad::new_document(cx);
+        eidola_notepad::open_paths(vec![bin], cx);
+    });
+    cx.run_until_parked();
+    let (message, _) = cx.pending_prompt().expect("the refusal says why");
+    assert!(message.contains("photo.md"), "{message}");
+    assert_eq!(titles(cx), ["Untitled"]);
 }

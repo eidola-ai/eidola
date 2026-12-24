@@ -364,7 +364,9 @@ pub fn install_shutdown(
         //
         // 0. **The windows are set aside**, before anything here can close
         //    one: gpui takes them down as soon as the observers return, and a
-        //    window closed by a quit is to be reopened, not forgotten.
+        //    window closed by a quit is to be reopened, not forgotten. Those
+        //    still on their way are dropped, so none is built while the app
+        //    quits; those that were coming back are kept with the rest.
         // 1. **The control socket, first.** Everything below is teardown, and
         //    a caller still being served can dispatch `chat.stream` while it
         //    runs — billed remote work started after the process decided to
@@ -380,6 +382,7 @@ pub fn install_shutdown(
         // Then the returned future yields, because signalling is not reaping
         // and a save that has started has not finished.
         crate::open_windows::set_aside(cx);
+        crate::abandon_window_opens(cx);
         close_door();
         bridge.quiesce();
         let windows = crate::open_windows::save_now(cx);

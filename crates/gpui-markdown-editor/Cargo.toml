@@ -18,17 +18,19 @@ path = "src/bin/demo.rs"
 [dependencies]
 # The same exact pins as eidola-gui, so the workspace resolves one gpui (see
 # eidola-gui's AGENTS.md → gpui / gpui-component pinning).
-gpui = { package = "gpui-pre", version = "=0.3.15" }
-gpui-component = "=0.12.0"
-gpui-kit-assets = "=0.12.0"
+gpui = "=0.3.0"
+gpui-component = "=1.1.0"
+gpui-kit-assets = "=1.1.0"
 
 # Our fork's `eidola` branch (upstream main + our feature commits, rebased):
 # exposes `Options::ENABLE_EMPTY_NESTED_LISTS` — we need pulldown to parse
 # `  - \n` (and similar empty-nested-item shapes) as a list item rather than
 # lazy-continuation text so the editor's chain query stays correct mid-typing
-# — plus block display math. Switch back to crates.io once the upstream PRs
-# land. `std` is required (the fork's default disables it via
-# `default-features = false`); we don't need `html` or `getopts`.
+# — plus block display math (a line holding only `$$` opens or closes a
+# display math block). Upstream pulldown-cmark has neither feature; the fork
+# can give way to the crates.io release only if it gains both.
+# `default-features = false` drops `html` and `getopts`, which we don't need,
+# so `std` is enabled explicitly.
 pulldown-cmark = { git = "https://github.com/eidola-ai/pulldown-cmark", branch = "eidola", default-features = false, features = ["std"] }
 # RaTeX — parse + lay out LaTeX math expressions into a DisplayList of
 # absolute-coordinate drawing commands. We walk the DisplayList and
@@ -47,11 +49,11 @@ unicode-segmentation = "1"
 # platform its host runs. Native-only, so the library builds for wasm32 (the
 # mobile app) without the platform crate's default multi-threaded web backend.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["font-kit"] }
+gpui_platform = { version = "=0.3.0", features = ["font-kit"] }
 
 [dev-dependencies]
-gpui = { package = "gpui-pre", version = "=0.3.15", features = ["test-support"] }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["test-support", "font-kit"] }
+gpui = { version = "=0.3.0", features = ["test-support"] }
+gpui_platform = { version = "=0.3.0", features = ["test-support", "font-kit"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde_json = "1"
 

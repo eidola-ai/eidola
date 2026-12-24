@@ -15,8 +15,8 @@ desktop = ["eidola-app-core/desktop", "tokio/signal", "tokio/time", "tokio/net",
 eidola-app-core = { path = "../eidola-app-core", default-features = false }
 eidola-theme = { path = "../eidola-theme" }
 eidola-i18n = { path = "../eidola-i18n", features = ["runtime"] }
-gpui = { package = "gpui-pre", version = "=0.3.15" }
-gpui-component = "=0.12.0"
+gpui = "=0.3.0"
+gpui-component = "=1.1.0"
 gpui-markdown-editor = { path = "../gpui-markdown-editor" }
 fluent-bundle = "0.16"
 # gpui-component's own translation layer: `src/i18n/component.rs` answers it.
@@ -36,12 +36,12 @@ eidola-i18n = { path = "../eidola-i18n", default-features = false, features = ["
 
 [dev-dependencies]
 eidola-app-core = { path = "../eidola-app-core", default-features = false, features = ["test-support"] }
-gpui = { package = "gpui-pre", version = "=0.3.15", features = ["test-support"] }
+gpui = { version = "=0.3.0", features = ["test-support"] }
 
 # Standalone native tests use the same shader path as the desktop app and
 # mobile tests; testing this crate must not depend on building the GUI too.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["runtime_shaders"] }
+gpui_platform = { version = "=0.3.0", features = ["runtime_shaders"] }
 
 [package.metadata.eidola]
 licence = "LicenseRef-Eidola-GPL-3.0-only-with-app-store-permission"

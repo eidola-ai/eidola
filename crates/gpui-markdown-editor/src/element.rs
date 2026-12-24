@@ -6063,13 +6063,21 @@ mod tests {
     use crate::parser::parse;
     use crate::render::render;
     use crate::state::{EditorState, Selection};
-    use gpui::{AppContext, Context, Render, TestAppContext, WindowOptions};
+    use gpui::{AnyWindowHandle, AppContext, Context, Render, TestAppContext, px, size};
 
     struct EmptyRoot;
     impl Render for EmptyRoot {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
             gpui::div()
         }
+    }
+
+    /// An empty window, at the size a window takes by default on the test
+    /// display.
+    fn open_empty_window(cx: &mut TestAppContext) -> AnyWindowHandle {
+        cx.update(gpui_component::init);
+        cx.open_window(size(px(1536.), px(1080.)), |_, _| EmptyRoot)
+            .into()
     }
 
     /// Render `src` end-to-end, then shape each block through
@@ -6086,13 +6094,9 @@ mod tests {
         let blocks = render(&state, &tree).blocks;
         let src_owned = src.to_string();
 
-        let handle = cx.update(|cx| {
-            gpui_component::init(cx);
-            cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyRoot))
-                .expect("open window")
-        });
+        let handle = open_empty_window(cx);
 
-        cx.update_window(handle.into(), |_, window, cx| {
+        cx.update_window(handle, |_, window, cx| {
             let style = MarkdownStyle::from_theme(cx);
             blocks
                 .iter()
@@ -6121,13 +6125,9 @@ mod tests {
         let blocks = render(&state, &tree).blocks;
         let src_owned = src.to_string();
 
-        let handle = cx.update(|cx| {
-            gpui_component::init(cx);
-            cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyRoot))
-                .expect("open window")
-        });
+        let handle = open_empty_window(cx);
 
-        cx.update_window(handle.into(), |_, window, cx| {
+        cx.update_window(handle, |_, window, cx| {
             let style = MarkdownStyle::from_theme(cx);
             for b in &blocks {
                 let font_size = font_size_for_block(&b.kind, &style);
@@ -6181,12 +6181,8 @@ mod tests {
         let tree = parse(src);
         let blocks = render(&state, &tree).blocks;
         let src_owned = src.to_string();
-        let handle = cx.update(|cx| {
-            gpui_component::init(cx);
-            cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyRoot))
-                .expect("open window")
-        });
-        cx.update_window(handle.into(), |_, window, cx| {
+        let handle = open_empty_window(cx);
+        cx.update_window(handle, |_, window, cx| {
             let style = MarkdownStyle::from_theme(cx);
             let block = blocks
                 .iter()
@@ -6240,13 +6236,9 @@ mod tests {
         let blocks = render(&state, &tree).blocks;
         let src_owned = src.to_string();
 
-        let handle = cx.update(|cx| {
-            gpui_component::init(cx);
-            cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyRoot))
-                .expect("open window")
-        });
+        let handle = open_empty_window(cx);
 
-        cx.update_window(handle.into(), |_, window, cx| {
+        cx.update_window(handle, |_, window, cx| {
             let style = MarkdownStyle::from_theme(cx);
             let block = blocks
                 .iter()
@@ -6296,13 +6288,9 @@ mod tests {
         let blocks = render(&state, &tree).blocks;
         let src_owned = src.to_string();
 
-        let handle = cx.update(|cx| {
-            gpui_component::init(cx);
-            cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyRoot))
-                .expect("open window")
-        });
+        let handle = open_empty_window(cx);
 
-        cx.update_window(handle.into(), |_, window, cx| {
+        cx.update_window(handle, |_, window, cx| {
             let style = MarkdownStyle::from_theme(cx);
             let block = blocks
                 .iter()
@@ -6469,12 +6457,8 @@ mod tests {
         cx: &mut TestAppContext,
         f: impl FnOnce(&mut Window, &MarkdownStyle) -> R,
     ) -> R {
-        let handle = cx.update(|cx| {
-            gpui_component::init(cx);
-            cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyRoot))
-                .expect("open window")
-        });
-        cx.update_window(handle.into(), |_, window, cx| {
+        let handle = open_empty_window(cx);
+        cx.update_window(handle, |_, window, cx| {
             let style = MarkdownStyle::from_theme(cx);
             f(window, &style)
         })
@@ -7114,13 +7098,9 @@ mod tests {
         let src_owned = src.to_string();
         let probes = probes.to_vec();
 
-        let handle = cx.update(|cx| {
-            gpui_component::init(cx);
-            cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyRoot))
-                .expect("open window")
-        });
+        let handle = open_empty_window(cx);
 
-        cx.update_window(handle.into(), |_, window, cx| {
+        cx.update_window(handle, |_, window, cx| {
             let style = MarkdownStyle::from_theme(cx);
             let block = blocks
                 .iter()
@@ -7453,13 +7433,9 @@ mod tests {
         let blocks = render(&state, &tree).blocks;
         let src_owned = src.to_string();
 
-        let handle = cx.update(|cx| {
-            gpui_component::init(cx);
-            cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyRoot))
-                .expect("open window")
-        });
+        let handle = open_empty_window(cx);
 
-        cx.update_window(handle.into(), |_, window, cx| {
+        cx.update_window(handle, |_, window, cx| {
             let style = MarkdownStyle::from_theme(cx);
             let block = blocks
                 .iter()
@@ -7760,12 +7736,8 @@ $$
             ..Default::default()
         };
         let blocks = render(&state, &parse(src)).blocks;
-        let handle = cx.update(|cx| {
-            gpui_component::init(cx);
-            cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyRoot))
-                .expect("open window")
-        });
-        cx.update_window(handle.into(), |_, window, cx| {
+        let handle = open_empty_window(cx);
+        cx.update_window(handle, |_, window, cx| {
             let style = MarkdownStyle::from_theme(cx);
             check(
                 window,

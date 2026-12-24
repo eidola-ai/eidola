@@ -19,7 +19,7 @@ Arti client (Eidola fork), Turso directory store (`src/store.rs`), and `tinfoil_
 
 ## Fork and dependencies
 
-- `arti-client`, `tor-rtcompat`, `fs-mistrust` pin one `rev` on `github.com/eidola-ai/arti` (`eidola`) — **bump all three together**.
+- `arti-client`, `tor-rtcompat`, `fs-mistrust` pin one `rev` on `github.com/eidola-ai/arti` (`eidola-2.9.0`) — **bump all three together**.
 - Features strictly `tokio`, `rustls`, `custom-dir-store` — never `sqlite`, `compression`, `native-tls`, `experimental`, `full` (`deny.toml` bans `native-tls`, `openssl-sys`, `libsqlite3-sys`, `rusqlite`, `ring`).
 
 ## Tests
