@@ -41,6 +41,7 @@ pub mod trust_root;
 pub mod updater;
 pub mod updates;
 pub mod utility;
+pub mod wallet_expiry;
 mod whole_answer;
 
 use rt::{SystemTime, UNIX_EPOCH};
@@ -6266,6 +6267,13 @@ impl Inner {
                 spend_amount: r.spend_amount,
             })
             .collect())
+    }
+
+    async fn wallet_expiry(&self, backend: &str) -> Result<wallet_expiry::WalletExpiry, AppError> {
+        let db_conn = self.db_conn().await?;
+        Ok(wallet_expiry::WalletExpiry {
+            keys: db::wallet_value_by_key(&db_conn, backend).await?,
+        })
     }
 
     // --- The Record: read-only queries over the local trail -----------------
@@ -15754,6 +15762,20 @@ impl AppCore {
         let backend = backend.to_string();
         self.runtime
             .spawn(async move { inner.wallet_lifecycle(&backend).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// `backend`'s wallet value by issuer key and deadline, read from local
+    /// rows alone ([`wallet_expiry`]).
+    pub async fn wallet_expiry(
+        &self,
+        backend: &str,
+    ) -> Result<wallet_expiry::WalletExpiry, AppError> {
+        let inner = self.inner.clone();
+        let backend = backend.to_string();
+        self.runtime
+            .spawn(async move { inner.wallet_expiry(&backend).await })
             .await
             .map_err(join_err)?
     }

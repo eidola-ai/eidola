@@ -33,6 +33,7 @@
 use std::sync::Arc;
 
 use eidola_app_core::error::AppError;
+use eidola_app_core::wallet_expiry::WalletExpiry;
 use eidola_app_core::{
     AppCore, BalancesResult, CheckoutMint, ConfigState, CredentialLifecycleInfo, PortalMint,
     PriceInfo, SubscriptionInfo, TermsAcceptance, TermsDocument,
@@ -546,11 +547,18 @@ impl AccountStore {
     }
 }
 
-/// The wallet's credentials and where each stands (read-only).
+/// The wallet's credentials and where each stands, and its value by
+/// deadline (read-only).
 pub struct WalletStore {
     core: Arc<AppCore>,
     lifecycle: Loadable<Vec<CredentialLifecycleInfo>>,
+    /// Read with the listing; a failed re-read keeps the last one.
+    expiry: Option<WalletExpiry>,
     task: Option<Task<()>>,
+    /// Notifies at `expiry`'s next change against the clock (a deadline, or
+    /// a notice window opening), so a screen left open reclassifies without a
+    /// read. Replace = cancel.
+    tick: Option<Task<()>>,
 }
 
 impl WalletStore {
@@ -558,7 +566,9 @@ impl WalletStore {
         Self {
             core,
             lifecycle: Loadable::NotLoaded,
+            expiry: None,
             task: None,
+            tick: None,
         }
     }
 
@@ -566,20 +576,66 @@ impl WalletStore {
         &self.lifecycle
     }
 
+    /// The wallet's value by issuer key and deadline, once read.
+    pub fn expiry(&self) -> Option<&WalletExpiry> {
+        self.expiry.as_ref()
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.lifecycle = std::mem::replace(&mut self.lifecycle, Loadable::NotLoaded).to_loading();
         let core = self.core.clone();
         self.task = Some(cx.spawn(async move |this, cx| {
-            let result = core.wallet_lifecycle(EIDOLA_BACKEND).await;
+            let result = match core.wallet_lifecycle(EIDOLA_BACKEND).await {
+                Ok(lifecycle) => core
+                    .wallet_expiry(EIDOLA_BACKEND)
+                    .await
+                    .map(|expiry| (lifecycle, expiry)),
+                Err(e) => Err(e),
+            };
             this.update(cx, |this, cx| {
                 this.task = None;
+                let (lifecycle, expiry) = match result {
+                    Ok((lifecycle, expiry)) => (Ok(lifecycle), Some(expiry)),
+                    Err(e) => (Err(e), this.expiry.take()),
+                };
+                this.expiry = expiry;
+                this.arm_tick(cx);
                 this.lifecycle =
-                    std::mem::replace(&mut this.lifecycle, Loadable::NotLoaded).resolve(result);
+                    std::mem::replace(&mut this.lifecycle, Loadable::NotLoaded).resolve(lifecycle);
                 cx.notify();
             })
             .ok();
         }));
         cx.notify();
+    }
+
+    /// Test-only: seat an expiry summary, as a read would.
+    #[doc(hidden)]
+    pub fn set_expiry_for_test(&mut self, expiry: WalletExpiry, cx: &mut Context<Self>) {
+        self.expiry = Some(expiry);
+        self.arm_tick(cx);
+        cx.notify();
+    }
+
+    /// Notify at the expiry summary's next boundary, replacing any earlier
+    /// tick.
+    fn arm_tick(&mut self, cx: &mut Context<Self>) {
+        let now = super::now_ms();
+        self.tick = self
+            .expiry
+            .as_ref()
+            .and_then(|e| e.next_change(now))
+            .map(|at| {
+                let wait = std::time::Duration::from_millis(u64::try_from(at - now).unwrap_or(0));
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    this.update(cx, |this, cx| {
+                        this.arm_tick(cx);
+                        cx.notify();
+                    })
+                    .ok();
+                })
+            });
     }
 
     /// Re-read only if something is on screen or was asked for.

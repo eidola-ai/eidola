@@ -109,3 +109,41 @@ wallet-spent =
     }
 wallet-expired = expired
 wallet-failed = Couldn’t read the wallet: { $reason }
+
+# The wallet's expiry summary: when its value must be spent by, and what
+# already expired unspent, read from this device alone. $credits is grouped
+# for reading; $count is the same number unformatted, for agreement. $when is a
+# deadline as a UTC date and time; $days is how far ahead the notice looks.
+# Names the summary to a screen reader.
+wallet-expiry-heading = Expiry
+wallet-expiry-notice =
+    { $count ->
+        [one] { $credits } credit expires within { $days } days, the first at { $when }. Credit unspent at its deadline is lost.
+       *[other] { $credits } credits expire within { $days } days, the first at { $when }. Credit unspent at its deadline is lost.
+    }
+# $left is one of the account-expires-* phrases.
+wallet-expiry-row =
+    { $count ->
+        [one] { $credits } credit · spend by { $when } ({ $left })
+       *[other] { $credits } credits · spend by { $when } ({ $left })
+    }
+wallet-expiry-settling =
+    { $count ->
+        [one] including at least { $credits } credit still settling
+       *[other] including at least { $credits } credits still settling
+    }
+wallet-expiry-converting =
+    { $count ->
+        [one] plus { $credits } credit if a conversion awaiting its answer went through
+       *[other] plus { $credits } credits if a conversion awaiting its answer went through
+    }
+wallet-expired-total =
+    { $count ->
+        [one] { $credits } credit expired unspent, most recently at { $when }.
+       *[other] { $credits } credits expired unspent, most recently at { $when }.
+    }
+wallet-expired-converting =
+    { $count ->
+        [one] Up to { $credits } more credit was in a conversion still unanswered at its deadline.
+       *[other] Up to { $credits } more credits were in conversions still unanswered at their deadline.
+    }

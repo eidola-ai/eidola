@@ -506,6 +506,61 @@ fn the_account_steps_turn_the_gateway_on_and_off_again(cx: &mut TestAppContext) 
     assert!(!enabled(&core), "the late read left it off");
 }
 
+/// The wallet store reads the expiry summary with the listing, from the
+/// profile alone, and notifies when a deadline in it passes, so a wallet
+/// screen left open moves that value to what expired without a read.
+#[gpui::test]
+fn the_wallet_store_notifies_when_a_deadline_passes(cx: &mut TestAppContext) {
+    use eidola_app_core::wallet_expiry::{KeyValue, WalletExpiry};
+    let model = Model::start(Duration::ZERO);
+    let (stores, _dir) = stores(cx, &model);
+
+    stores.wallet.update(cx, |w, cx| w.refresh(cx));
+    wait_until(cx, "the wallet read settles", |cx| {
+        stores.wallet.read_with(cx, |w, _| w.expiry().is_some())
+    });
+    stores.wallet.read_with(cx, |w, _| {
+        assert_eq!(
+            w.expiry(),
+            Some(&WalletExpiry::default()),
+            "an empty profile holds nothing"
+        );
+    });
+
+    let imminent = eidola_app_core::now_ms() + 1_500;
+    stores.wallet.update(cx, |w, cx| {
+        w.set_expiry_for_test(
+            WalletExpiry {
+                keys: vec![KeyValue {
+                    issuer_key_id: "k".into(),
+                    spend_until: imminent,
+                    unspent: 100_000,
+                    settling: 0,
+                    converting: 0,
+                }],
+            },
+            cx,
+        )
+    });
+    let notified = Rc::new(std::cell::Cell::new(0));
+    let _watch = cx.update(|cx| {
+        let notified = notified.clone();
+        cx.observe(&stores.wallet, move |_, _| notified.set(notified.get() + 1))
+    });
+    std::thread::sleep(Duration::from_millis(1_600));
+    cx.executor().advance_clock(Duration::from_millis(1_600));
+    cx.run_until_parked();
+    assert!(notified.get() > 0, "the deadline passed without a notify");
+    stores.wallet.read_with(cx, |w, _| {
+        let expiry = w.expiry().unwrap();
+        assert_eq!(expiry.upcoming(eidola_app_core::now_ms()).count(), 0);
+        assert_eq!(
+            expiry.lapsed_total(eidola_app_core::now_ms()).credits,
+            100_000
+        );
+    });
+}
+
 /// **The onboarding screen going away leaves the account steps, whatever
 /// took it away.** Opened on the agreement page with the gateway off, the
 /// screen's terms read turns it on; the screen then goes without any of its

@@ -6,7 +6,8 @@ use eidola_app_core::error::AppError;
 use eidola_app_core::ipc::{
     AccountCheckoutResult, AccountPricesResult, BackendModelsResult, Call, Done, ModelAddResult,
     ModelDownloadResult, ModelListResult, ModelScanResult, SpacesArchiveResult, SpacesListResult,
-    WalletLifecycleResult, WalletRecoverResult, WalletSpendingResult, WalletTimingsResult,
+    WalletExpiryResult, WalletLifecycleResult, WalletRecoverResult, WalletSpendingResult,
+    WalletTimingsResult,
 };
 use eidola_app_core::updates::UpdateCheckSnapshot;
 use eidola_app_core::{
@@ -323,6 +324,22 @@ impl Session {
             })
             .await?;
         Ok(r.credentials)
+    }
+
+    /// The wallet's value by issuer key and deadline.
+    pub async fn wallet_expiry(
+        &self,
+        backend: Option<&str>,
+    ) -> Result<eidola_app_core::wallet_expiry::WalletExpiry, Failure> {
+        let client = self.client()?;
+        let r: WalletExpiryResult = client
+            .lock()
+            .await
+            .call(&Call::WalletExpiry {
+                backend: backend.map(str::to_string),
+            })
+            .await?;
+        Ok(r.expiry)
     }
 
     pub async fn wallet_spending_credentials(

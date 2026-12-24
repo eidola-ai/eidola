@@ -391,6 +391,11 @@ fn every_message_formats_in_every_shipped_locale(cx: &mut TestAppContext) {
                 args.set("message", "The proxy needs a port.");
                 args.set("tag", "mimo-v2.6-flash");
                 args.set("date", "2027-06-01");
+                // The wallet's expiry summary: a deadline, how long until it,
+                // and how far ahead the notice looks.
+                args.set("when", "2027-06-02 23:50 UTC");
+                args.set("left", "in 2 days");
+                args.set("days", 3);
                 args.set("hash", "a13d92b1d4bd…");
                 args.set("source", "example/fixture@4444444");
                 args.set("url", "https://www.eidola.ai/docs/model-identity/");
