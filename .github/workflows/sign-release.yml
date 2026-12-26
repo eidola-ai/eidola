@@ -134,18 +134,15 @@ jobs:
             --yes
           test -s "$RUNNER_TEMP/artifact-manifest.json.sigstore"
           # Refuse to publish a signature no client accepts.
-          python3 - "$RUNNER_TEMP/artifact-manifest.json.sigstore" <<'PY'
-          import base64, json, subprocess, sys
-          bundle = json.load(open(sys.argv[1]))
-          digest = bundle["messageSignature"]["messageDigest"]["algorithm"]
-          if digest != "SHA2_384":
-              sys.exit(f"cosign signed over {digest}, not SHA2_384")
-          leaf = base64.b64decode(bundle["verificationMaterial"]["certificate"]["rawBytes"])
-          text = subprocess.run(["openssl", "x509", "-inform", "DER", "-noout", "-text"],
-                                input=leaf, capture_output=True, check=True).stdout.decode()
-          if "NIST CURVE: P-384" not in text:
-              sys.exit("the Fulcio leaf is not an ECDSA P-384 key")
-          PY
+          bundle="$RUNNER_TEMP/artifact-manifest.json.sigstore"
+          jq -se 'length == 1 and .[0].messageSignature.messageDigest.algorithm == "SHA2_384"' \
+            "$bundle" > /dev/null || {
+            echo "::error::cosign did not sign over SHA2_384"; exit 1; }
+          jq -er '.verificationMaterial.certificate.rawBytes | strings' "$bundle" \
+            | base64 -d > "$RUNNER_TEMP/leaf.der"
+          leaf="$(openssl x509 -inform DER -in "$RUNNER_TEMP/leaf.der" -noout -text)"
+          [[ "$leaf" == *"NIST CURVE: P-384"* ]] || {
+            echo "::error::the Fulcio leaf is not an ECDSA P-384 key"; exit 1; }
           # Handed to `attach-signature` as an output, so attaching needs no
           # artifact store and this job runs no action past cosign.
           echo "bundle=$(base64 -w0 "$RUNNER_TEMP/artifact-manifest.json.sigstore")" >> "$GITHUB_OUTPUT"

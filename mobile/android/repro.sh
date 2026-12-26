@@ -25,7 +25,7 @@ for x in a b; do
   SRC="$HERE"
   [[ $x == b ]] && SRC="$T/elsewhere/mobile/android"
   KEYSTORE="$T/key.p12" "$SRC/build.sh" "${ARGS[@]}" --aab --out "$T/$x" >/dev/null
-  python3 "$HERE/tools/strip_apk_signature.py" "$T/$x/eidola-shell-signed.apk" "$T/$x/stripped.apk"
+  python3 -I "$HERE/tools/strip_apk_signature.py" "$T/$x/eidola-shell-signed.apk" "$T/$x/stripped.apk"
 done
 cmp "$T/a/eidola-shell-unsigned.apk" "$T/b/eidola-shell-unsigned.apk"
 cmp "$T/a/stripped.apk" "$T/a/eidola-shell-unsigned.apk"
@@ -38,7 +38,7 @@ cmp "$T/a/eidola-shell-unsigned.aab" "$T/b/eidola-shell-unsigned.aab"
 java -jar "$BUNDLETOOL" build-apks --bundle "$T/a/eidola-shell-unsigned.aab" --output "$T/universal.apks" \
   --mode=universal --ks "$T/key.p12" --ks-pass pass:android --ks-key-alias shell 2>/dev/null
 unzip -q "$T/universal.apks" universal.apk -d "$T"
-python3 "$HERE/tools/compare_apk_contents.py" "$T/a/eidola-shell-unsigned.apk" "$T/universal.apk" \
+python3 -I "$HERE/tools/compare_apk_contents.py" "$T/a/eidola-shell-unsigned.apk" "$T/universal.apk" \
   --require classes.dex --require assets/ >"$T/compare.txt" || { cat "$T/compare.txt" >&2; exit 1; }
 GOT="$(sha256 "$T/a/eidola-shell-unsigned.apk" | cut -d' ' -f1)"
 GOT_AAB="$(sha256 "$T/a/eidola-shell-unsigned.aab" | cut -d' ' -f1)"

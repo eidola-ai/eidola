@@ -179,7 +179,7 @@ check_manifest() {
     exit 2
   fi
   if ! out="$(
-    python3 -c '
+    python3 -I -c '
 import hashlib
 import json
 import re

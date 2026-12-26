@@ -38,6 +38,7 @@ Doctrine for `.github/workflows/` and `.github/scripts/`. See `crates/measure-en
 
 ## Toolchains, dependencies & other workflows
 
+- **Python in CI:** Standard library only, and release steps and gates run it as `python3 -I`; never `pip`, `uv` or `setup-python`. The one tool with packages is `signapple`, a check pinned by `flake.nix`. The two signing jobs (`sign` in `sign-release.yml`, `macos-sign` in `artifacts.yml`) run no Python.
 - **StageX (`oci/*/Containerfile`):** Keep all StageX images on one release (`oci/pallet-rust`), pinned by **linux/amd64 manifest digest** (not index). Move `oci/pallet-rust`, all `pallet-rust` pins, `rust-toolchain.toml`, and `flake.nix`'s `rustToolchainSha256` together (plus musl/LLVM in `eidola-cli-arm64` and OpenSSL/glibc in `eidola-server-engine`). Update `oci/eidola-server-engine/Containerfile` (`AS kernels`) in the same commit as kernel image changes (`just engine-kernels-image`).
 - **Nix:** `apple` pins Nix 2.32.4 due to macOS's 65535-byte sandbox profile limit on Crane's vendor derivation; verify a sandboxed macOS universal build before bumping.
 - **Licenses & scheduled drift checks:** Keep `deny.toml` (`ring` banned — RustCrypto only) aligned with `dependency-review.yml`. `advisories.yml` and `platform-endorsements-drift.yml` run daily. Dependabot ignores major bumps of `der`, `spki`, `x509-cert`, `rsa`, and `ed25519-dalek` so RustCrypto moves together.

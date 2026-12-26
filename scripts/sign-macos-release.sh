@@ -151,19 +151,13 @@ check_unsigned() {
   [ -f "$unsigned" ] || die "no such file: $unsigned"
   [ -f "$manifest" ] || die "no such file: $manifest"
   local recorded actual
-  recorded="$(python3 -I - "$manifest" "$MANIFEST_KEY" <<'PY'
-import json, re, sys
-with open(sys.argv[1], "rb") as f:
-    manifest = json.load(f)
-row = manifest.get("artifacts", {}).get(sys.argv[2])
-if not isinstance(row, dict):
-    sys.exit("artifact-manifest.json records no `{}` row".format(sys.argv[2]))
-value = row.get("sha256")
-if not isinstance(value, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", value):
-    sys.exit("`{}`'s sha256 is not `sha256:<64 lowercase hex>`: {!r}".format(sys.argv[2], value))
-print(value[len("sha256:"):])
-PY
-  )" || die "cannot read the $MANIFEST_KEY row from $manifest"
+  # \A and \z, not ^ and $: $ also matches before a trailing newline.
+  recorded="$(jq -rs --arg key "$MANIFEST_KEY" '
+    if length == 1 then .[0].artifacts[$key] else error("expected one JSON document") end
+    | if type == "object" then .sha256 else error("no \($key) row") end
+    | if type == "string" and test("\\Asha256:[0-9a-f]{64}\\z") then .[7:]
+      else error("the sha256 of \($key) is not sha256:<64 lowercase hex>") end
+  ' "$manifest")" || die "cannot read the $MANIFEST_KEY row from $manifest"
   actual="$(sha256_of "$unsigned")"
   if [ "$actual" != "$recorded" ]; then
     die "$unsigned has sha256 $actual, but $manifest records $recorded for $MANIFEST_KEY"
@@ -339,8 +333,8 @@ sign_release() {
   xcrun notarytool submit "$work/notarize.zip" "${args[@]}" \
     --wait --timeout 2h --output-format json >"$work/notary.json" || submitted=$?
   local status id
-  status="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get("status", ""))' "$work/notary.json" 2>/dev/null || true)"
-  id="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get("id", ""))' "$work/notary.json" 2>/dev/null || true)"
+  status="$(jq -rs 'if length == 1 then .[0].status // "" else "" end' "$work/notary.json" 2>/dev/null || true)"
+  id="$(jq -rs 'if length == 1 then .[0].id // "" else "" end' "$work/notary.json" 2>/dev/null || true)"
   echo "notarization ${id:-(no id)}: ${status:-(no status)}"
   if [ "$submitted" -ne 0 ] || [ "$status" != Accepted ]; then
     cat "$work/notary.json" >&2 || true

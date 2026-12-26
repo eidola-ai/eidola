@@ -14,7 +14,7 @@ chmod -R u+w "$DIFF_ROOT/Fixture.app"
 "$SIGNAPPLE" apply --no-verify \
   "$DIFF_ROOT/Fixture.app" "$FIXTURE/detached/Fixture.app" >/dev/null
 
-classification="$(python3 "$REPO_ROOT/scripts/apple_linkedit_diff.py" \
+classification="$(python3 -I "$REPO_ROOT/scripts/apple_linkedit_diff.py" \
   "$FIXTURE/signed/Fixture.app/Contents/MacOS/Fixture" \
   "$DIFF_ROOT/Fixture.app/Contents/MacOS/Fixture" | head -1)"
 if [[ "$classification" != "linkedit-vmsize-only" ]]; then

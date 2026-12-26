@@ -116,4 +116,4 @@ WASM_OUT="$OUT/eidola_mobile_bg.wasm"
 echo "bundle: $OUT"
 echo "wasm:   $(wc -c <"$WASM_OUT" | tr -d ' ') bytes, gzip -9 $(gzip -9n -c "$WASM_OUT" | wc -c | tr -d ' ')$(
   command -v brotli >/dev/null && echo ", brotli $(brotli -q 11 -c "$WASM_OUT" | wc -c | tr -d ' ')")"
-echo "digest: $(python3 "$HERE/tools/bundle_digest.py" "$OUT")"
+echo "digest: $(python3 -I "$HERE/tools/bundle_digest.py" "$OUT")"
