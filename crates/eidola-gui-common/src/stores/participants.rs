@@ -25,6 +25,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use eidola_app_core::error::AppError;
 use eidola_app_core::{
     AppCore, ExpectedScope, NewParticipant, ParticipantInfo, ParticipantOverride, ParticipantUpdate,
 };
@@ -57,7 +58,7 @@ pub struct ParticipantsStore {
     /// slots are. Space-keying alone cross-contaminated two open windows; adding
     /// the participant is what lets two refusals in *one* space both stand,
     /// which the section's band lists (see [`Self::op_errors_for`]).
-    op_errors: HashMap<(String, String), String>,
+    op_errors: HashMap<(String, String), AppError>,
 }
 
 /// The slot key an **add** writes under. A creation has no participant id yet,
@@ -117,7 +118,7 @@ impl ParticipantsStore {
         self.spaces.insert(
             space_id.to_string(),
             Loadable::Failed {
-                error: eidola_app_core::error::AppError::Config {
+                error: AppError::Config {
                     message: error.to_string(),
                 },
                 prior: None,
@@ -137,7 +138,7 @@ impl ParticipantsStore {
             .spaces
             .entry(space_id.to_string())
             .or_insert(Loadable::NotLoaded);
-        *entry = std::mem::take(entry).resolve(Err(eidola_app_core::error::AppError::Config {
+        *entry = std::mem::take(entry).resolve(Err(AppError::Config {
             message: error.to_string(),
         }));
     }
@@ -149,7 +150,7 @@ impl ParticipantsStore {
             .unwrap_or(&[])
     }
 
-    /// Every standing refusal in `space_id`, as `(participant_id, message)`,
+    /// Every standing refusal in `space_id`, as `(participant_id, error)`,
     /// ordered by participant so the surface is stable frame to frame.
     ///
     /// **All of them, not the newest.** Two independent writes can both be
@@ -159,12 +160,12 @@ impl ParticipantsStore {
     /// store picking one and dropping the other. That is the same conclusion
     /// `AgentsStore` reached with per-row bands; only the surface differs,
     /// because a compact roster of disclosures has no row to hang a band under.
-    pub fn op_errors_for(&self, space_id: &str) -> Vec<(String, String)> {
-        let mut out: Vec<(String, String)> = self
+    pub fn op_errors_for(&self, space_id: &str) -> Vec<(String, AppError)> {
+        let mut out: Vec<(String, AppError)> = self
             .op_errors
             .iter()
             .filter(|((space, _), _)| space == space_id)
-            .map(|((_, pid), message)| (pid.clone(), message.clone()))
+            .map(|((_, pid), error)| (pid.clone(), error.clone()))
             .collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
@@ -285,7 +286,7 @@ impl ParticipantsStore {
         cx: &mut Context<Self>,
         op: F,
     ) where
-        F: FnOnce(Arc<AppCore>) -> crate::bridge::BoxFuture<Result<(), String>>
+        F: FnOnce(Arc<AppCore>) -> crate::bridge::BoxFuture<Result<(), AppError>>
             + crate::bridge::MaybeSend
             + 'static,
     {
@@ -320,8 +321,8 @@ impl ParticipantsStore {
                             return;
                         }
                         this.op_tasks.remove(&key);
-                        if let Err(message) = op_result {
-                            this.op_errors.insert(key.clone(), message);
+                        if let Err(error) = op_result {
+                            this.op_errors.insert(key.clone(), error);
                         }
                         if !this.writes_in_flight(&space_id) {
                             this.refresh(space_id.clone(), cx);
@@ -344,7 +345,6 @@ impl ParticipantsStore {
                 })
                 .await
                 .map(|_| ())
-                .map_err(|e| e.to_string())
             })
         });
     }
@@ -384,7 +384,6 @@ impl ParticipantsStore {
                         .map(|_| ())
                 })
                 .await
-                .map_err(|e| e.to_string())
             })
         });
     }
@@ -414,7 +413,6 @@ impl ParticipantsStore {
                         .await
                 })
                 .await
-                .map_err(|e| e.to_string())
             })
         });
     }
@@ -437,7 +435,6 @@ impl ParticipantsStore {
                         .await
                 })
                 .await
-                .map_err(|e| e.to_string())
             })
         });
     }
@@ -490,7 +487,6 @@ impl ParticipantsStore {
                 })
                 .await
                 .map(|_| ())
-                .map_err(|e| e.to_string())
             })
         });
     }
@@ -513,7 +509,6 @@ impl ParticipantsStore {
                 })
                 .await
                 .map(|_| ())
-                .map_err(|e| e.to_string())
             })
         });
     }
@@ -534,7 +529,6 @@ impl ParticipantsStore {
                     c.dismiss_model_update(s, participant_id).await
                 })
                 .await
-                .map_err(|e| e.to_string())
             })
         });
     }
@@ -550,7 +544,6 @@ impl ParticipantsStore {
                 })
                 .await
                 .map(|_| ())
-                .map_err(|e| e.to_string())
             })
         });
     }

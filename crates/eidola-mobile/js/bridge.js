@@ -37,6 +37,11 @@ export function postAndroid(text) {
   else queued.push(text);
 }
 
+/** The language of what the page says, as a BCP 47 tag. */
+export function setDocumentLanguage(tag) {
+  document.documentElement.lang = tag;
+}
+
 /** The webview's preferred languages (they follow the device's), as JSON. */
 export function preferredLanguages() {
   const list = globalThis.navigator?.languages ?? [globalThis.navigator?.language];

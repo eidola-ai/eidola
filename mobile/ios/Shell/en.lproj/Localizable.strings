@@ -1,0 +1,21 @@
+/* The shell's own words, keyed by the English. The same strings, in the same languages, are in
+   mobile/android/res/values-<language>/strings.xml. */
+
+/* The sheet's title. */
+"Running bundle" = "Running bundle";
+/* The version of the bundle in use, which has started successfully before. */
+"Version: %1$@ (confirmed)" = "Version: %1$@ (confirmed)";
+/* The version of the bundle in use, which has yet to start successfully. */
+"Version: %1$@ (on trial)" = "Version: %1$@ (on trial)";
+/* Above the digest, which is in hexadecimal. */
+"SHA-256 digest:" = "SHA-256 digest:";
+/* In the digest's place while it is computed. */
+"(computing)" = "(computing)";
+/* The version the next launch uses, when it is another one. */
+"Next launch: %1$@" = "Next launch: %1$@";
+/* The shell's version, and the version of its contract with the app. */
+"Shell %1$@, contract %2$@" = "Shell %1$@, contract %2$@";
+/* A button. */
+"Copy digest" = "Copy digest";
+/* The button that closes the sheet. */
+"Done" = "Done";

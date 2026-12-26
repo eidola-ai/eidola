@@ -18,7 +18,7 @@ use eidola_app_core::updater::mobile::{
 use futures_util::future::LocalBoxFuture;
 
 use crate::client::{ShellClient, Transport};
-use crate::protocol::Hello;
+use crate::protocol::{Hello, ShellError};
 use crate::update;
 
 /// Where the update check looks. A release bundle always asks the real
@@ -32,9 +32,9 @@ pub trait Host: 'static {
     /// The shell's handshake, as it answered at boot.
     fn hello(&self) -> &Hello;
     /// Hand an `https:` URL to the system browser (`shell.openExternal`).
-    fn open_external(&self, url: String) -> LocalBoxFuture<'static, Result<(), String>>;
+    fn open_external(&self, url: String) -> LocalBoxFuture<'static, Result<(), ShellError>>;
     /// `bundle.state`.
-    fn bundle_state(&self) -> LocalBoxFuture<'static, Result<BundleState, String>>;
+    fn bundle_state(&self) -> LocalBoxFuture<'static, Result<BundleState, ShellError>>;
     /// Find and verify the next release; stages nothing.
     fn check_update(
         &self,
@@ -52,7 +52,7 @@ pub trait Host: 'static {
     /// whichever bundle is active.
     fn reload(&self);
     /// A text file of the bundle this document was served from, by its
-    /// bundle path (the licences).
+    /// bundle path (the licences). An error is the browser's own words for it.
     fn bundle_text(&self, path: &'static str) -> LocalBoxFuture<'static, Result<String, String>>;
 }
 
@@ -95,14 +95,14 @@ impl<T: Transport> Host for ShellHost<T> {
         &self.hello
     }
 
-    fn open_external(&self, url: String) -> LocalBoxFuture<'static, Result<(), String>> {
+    fn open_external(&self, url: String) -> LocalBoxFuture<'static, Result<(), ShellError>> {
         let client = self.client.clone();
-        Box::pin(async move { client.open_external(&url).await.map_err(|e| e.to_string()) })
+        Box::pin(async move { client.open_external(&url).await })
     }
 
-    fn bundle_state(&self) -> LocalBoxFuture<'static, Result<BundleState, String>> {
+    fn bundle_state(&self) -> LocalBoxFuture<'static, Result<BundleState, ShellError>> {
         let client = self.client.clone();
-        Box::pin(async move { client.bundle_state().await.map_err(|e| e.to_string()) })
+        Box::pin(async move { client.bundle_state().await })
     }
 
     fn check_update(

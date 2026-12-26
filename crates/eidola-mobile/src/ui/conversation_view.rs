@@ -11,15 +11,16 @@ use eidola_gui_common::window_input::WindowInput;
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, div, px,
+    Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{ActiveTheme as _, Icon};
 use gpui_kit_assets::IconName;
 
 use super::i18n::msg;
-use super::probe::Probe as _;
 use super::stores::Stores;
-use super::{HEADER_HEIGHT, TOUCH};
+use super::widgets::screen_focus;
+use super::{HEADER_HEIGHT, TOUCH, scaled};
+use eidola_gui_common::probe::Probe as _;
 
 pub enum ConversationViewEvent {
     Back,
@@ -134,11 +135,16 @@ impl Render for ConversationView {
             )
             .child(
                 div()
+                    .id("conversation-title")
+                    .probe("conversation/title", Role::Label, title.clone())
+                    .when_some(screen_focus(cx), |d, focus| d.track_focus(&focus))
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .font_family(eidola_theme::FONT_FAMILY)
-                    .text_size(px(19.))
+                    .text_size(scaled(cx, 19.))
+                    // The space below is laid out for this header's height.
+                    .line_height(scaled(cx, 24.))
                     .child(title),
             )
             .child(
@@ -147,8 +153,9 @@ impl Render for ConversationView {
                     .probe(
                         "conversation/inspector",
                         Role::Button,
-                        msg::library_settings(cx),
+                        msg::conversation_details(cx),
                     )
+                    .aria_expanded(self.view.read(cx).is_inspector_open())
                     .size(TOUCH)
                     .flex()
                     .items_center()

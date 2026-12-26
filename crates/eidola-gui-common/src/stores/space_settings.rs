@@ -32,6 +32,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use eidola_app_core::error::AppError;
 use eidola_app_core::{AppCore, SpaceSettings};
 use gpui::{Context, Task};
 
@@ -51,7 +52,7 @@ pub struct SpaceSettingsStore {
     refresh_pending: HashSet<String>,
     /// The last write error, keyed per space (two inspectors on two spaces
     /// must never show each other's refusal).
-    op_errors: HashMap<String, String>,
+    op_errors: HashMap<String, AppError>,
 }
 
 const NOT_LOADED: Loadable<SpaceSettings> = Loadable::NotLoaded;
@@ -90,8 +91,8 @@ impl SpaceSettingsStore {
     }
 
     /// The last write error for `space_id`, if any.
-    pub fn op_error(&self, space_id: &str) -> Option<&str> {
-        self.op_errors.get(space_id).map(String::as_str)
+    pub fn op_error(&self, space_id: &str) -> Option<&AppError> {
+        self.op_errors.get(space_id)
     }
 
     pub fn clear_op_error(&mut self, space_id: &str, cx: &mut Context<Self>) {
@@ -114,9 +115,8 @@ impl SpaceSettingsStore {
     /// to be refused by — and it is what a *standing* refusal (one nothing has
     /// cleared) is made of.
     #[doc(hidden)]
-    pub fn set_op_error_for_test(&mut self, space_id: &str, message: &str) {
-        self.op_errors
-            .insert(space_id.to_string(), message.to_string());
+    pub fn set_op_error_for_test(&mut self, space_id: &str, error: AppError) {
+        self.op_errors.insert(space_id.to_string(), error);
     }
 
     /// Test-only: force a space's cell into `Failed` (no prior), to exercise
@@ -126,7 +126,7 @@ impl SpaceSettingsStore {
         self.spaces.insert(
             space_id.to_string(),
             Loadable::Failed {
-                error: eidola_app_core::error::AppError::Config {
+                error: AppError::Config {
                     message: error.to_string(),
                 },
                 prior: None,
@@ -154,7 +154,7 @@ impl SpaceSettingsStore {
             .spaces
             .entry(space_id.to_string())
             .or_insert(Loadable::NotLoaded);
-        *entry = std::mem::take(entry).resolve(Err(eidola_app_core::error::AppError::Config {
+        *entry = std::mem::take(entry).resolve(Err(AppError::Config {
             message: error.to_string(),
         }));
     }
@@ -245,7 +245,7 @@ impl SpaceSettingsStore {
         advance: impl FnOnce(&mut SpaceSettings),
         op: F,
     ) where
-        F: FnOnce(Arc<AppCore>) -> crate::bridge::BoxFuture<Result<(), String>>
+        F: FnOnce(Arc<AppCore>) -> crate::bridge::BoxFuture<Result<(), AppError>>
             + crate::bridge::MaybeSend
             + 'static,
     {
@@ -304,7 +304,6 @@ impl SpaceSettingsStore {
                         c.set_space_cascade_limit(s, limit).await
                     })
                     .await
-                    .map_err(|e| e.to_string())
                 })
             },
         );
@@ -331,7 +330,6 @@ impl SpaceSettingsStore {
                         c.set_space_router_model(s, router_model).await
                     })
                     .await
-                    .map_err(|e| e.to_string())
                 })
             },
         );

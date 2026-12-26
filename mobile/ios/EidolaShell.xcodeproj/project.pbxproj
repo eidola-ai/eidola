@@ -16,6 +16,8 @@
 		E1D0000000000000000000B8 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = E1D0000000000000000000F9 /* AppIcon.icon */; };
 		E1D0000000000000000000B7 /* ContractUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1D0000000000000000000F8 /* ContractUITests.swift */; };
 		E1D0000000000000000000B9 /* PhoneUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1D0000000000000000000FA /* PhoneUITests.swift */; };
+		E1D0000000000000000000BA /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = E1D0000000000000000000V1 /* Localizable.strings */; };
+		E1D0000000000000000000BB /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = E1D0000000000000000000V2 /* InfoPlist.strings */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -41,6 +43,16 @@
 		E1D0000000000000000000FA /* PhoneUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneUITests.swift; sourceTree = "<group>"; };
 		E1D0000000000000000000P1 /* EidolaShell.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = EidolaShell.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		E1D0000000000000000000P2 /* EidolaShellUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = EidolaShellUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		E1D0000000000000000000I1 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/Localizable.strings; sourceTree = "<group>"; };
+		E1D0000000000000000000I2 /* es */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = es; path = es.lproj/Localizable.strings; sourceTree = "<group>"; };
+		E1D0000000000000000000I3 /* fr */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = fr; path = fr.lproj/Localizable.strings; sourceTree = "<group>"; };
+		E1D0000000000000000000I4 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
+		E1D0000000000000000000I5 /* zh-Hant */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hant"; path = "zh-Hant.lproj/Localizable.strings"; sourceTree = "<group>"; };
+		E1D0000000000000000000J1 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		E1D0000000000000000000J2 /* es */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = es; path = es.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		E1D0000000000000000000J3 /* fr */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = fr; path = fr.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		E1D0000000000000000000J4 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
+		E1D0000000000000000000J5 /* zh-Hant */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hant"; path = "zh-Hant.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -81,6 +93,8 @@
 				E1D0000000000000000000F5 /* BundleStore.swift */,
 				E1D0000000000000000000F3 /* Files.swift */,
 				E1D0000000000000000000F4 /* Pipe.swift */,
+				E1D0000000000000000000V1 /* Localizable.strings */,
+				E1D0000000000000000000V2 /* InfoPlist.strings */,
 			);
 			path = Shell;
 			sourceTree = "<group>";
@@ -162,6 +176,10 @@
 			knownRegions = (
 				en,
 				Base,
+				es,
+				fr,
+				"zh-Hans",
+				"zh-Hant",
 			);
 			mainGroup = E1D0000000000000000000G0;
 			productRefGroup = E1D0000000000000000000G3 /* Products */;
@@ -181,6 +199,8 @@
 			files = (
 				E1D0000000000000000000B8 /* AppIcon.icon in Resources */,
 				E1D0000000000000000000B6 /* bundle in Resources */,
+				E1D0000000000000000000BA /* Localizable.strings in Resources */,
+				E1D0000000000000000000BB /* InfoPlist.strings in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -217,6 +237,33 @@
 			targetProxy = E1D0000000000000000000C1 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
+
+/* Begin PBXVariantGroup section */
+		E1D0000000000000000000V1 /* Localizable.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				E1D0000000000000000000I1 /* en */,
+				E1D0000000000000000000I2 /* es */,
+				E1D0000000000000000000I3 /* fr */,
+				E1D0000000000000000000I4 /* zh-Hans */,
+				E1D0000000000000000000I5 /* zh-Hant */,
+			);
+			name = Localizable.strings;
+			sourceTree = "<group>";
+		};
+		E1D0000000000000000000V2 /* InfoPlist.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				E1D0000000000000000000J1 /* en */,
+				E1D0000000000000000000J2 /* es */,
+				E1D0000000000000000000J3 /* fr */,
+				E1D0000000000000000000J4 /* zh-Hans */,
+				E1D0000000000000000000J5 /* zh-Hant */,
+			);
+			name = InfoPlist.strings;
+			sourceTree = "<group>";
+		};
+/* End PBXVariantGroup section */
 
 /* Begin XCBuildConfiguration section */
 		E1D000000000000000000PD1 /* Debug */ = {

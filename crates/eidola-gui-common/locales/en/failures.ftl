@@ -41,9 +41,9 @@ space-drafts-unsaved-retry-label = Retry saving your draft
 space-drafts-unread-retry = Couldn't load your drafts — retry
 space-drafts-unread-retry-label = Retry loading your drafts
 
-# The startup-failure alert, raised before there is a window. The *body* is the
-# typed error's own text and is deliberately not here: app-core stays
-# locale-free, so what it reports arrives already worded.
+# The startup-failure alert, raised before there is a window. The *body* is not
+# here: in English it is app-core's own text, and in any other language the
+# failure's sentence from errors.ftl with that text quoted after it.
 startup-title-already-open = Eidola is already open
 startup-title-failed = Eidola can’t start
 # The alert's only button. Dismissing it ends the process, so it says so.

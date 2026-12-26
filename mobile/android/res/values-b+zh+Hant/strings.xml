@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="bundle_digest">套件摘要</string>
+    <string name="running_bundle">執行中的套件</string>
+    <string name="version_confirmed">版本：%1$s（已確認）</string>
+    <string name="version_on_trial">版本：%1$s（試用中）</string>
+    <string name="digest_heading">SHA-256 摘要：</string>
+    <string name="digest_computing">（正在計算）</string>
+    <string name="next_launch">下次啟動：%1$s</string>
+    <string name="shell_line">外殼 %1$s，契約 %2$s</string>
+    <string name="copy_digest">複製摘要</string>
+    <string name="done">完成</string>
+</resources>

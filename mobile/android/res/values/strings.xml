@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The shell's own words: the shortcut and the bundle sheet. The same strings, in the same languages, are
+     in mobile/ios/Shell/<language>.lproj. -->
+<resources>
+    <!-- The home-screen shortcut and the sheet it opens. The app names it: about-sheet-pointer in crates/eidola-mobile/locales. -->
+    <string name="bundle_digest">Bundle digest</string>
+    <!-- The sheet's title. -->
+    <string name="running_bundle">Running bundle</string>
+    <!-- The version of the bundle in use, which has started successfully before. -->
+    <string name="version_confirmed">Version: %1$s (confirmed)</string>
+    <!-- The version of the bundle in use, which has yet to start successfully. -->
+    <string name="version_on_trial">Version: %1$s (on trial)</string>
+    <!-- Above the digest, which is in hexadecimal. -->
+    <string name="digest_heading">SHA-256 digest:</string>
+    <!-- In the digest's place while it is computed. -->
+    <string name="digest_computing">(computing)</string>
+    <!-- The version the next launch uses, when it is another one. -->
+    <string name="next_launch">Next launch: %1$s</string>
+    <!-- The shell's version, and the version of its contract with the app. -->
+    <string name="shell_line">Shell %1$s, contract %2$s</string>
+    <!-- A button. -->
+    <string name="copy_digest">Copy digest</string>
+    <!-- The button that closes the sheet. -->
+    <string name="done">Done</string>
+</resources>

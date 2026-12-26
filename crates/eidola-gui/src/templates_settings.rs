@@ -28,9 +28,9 @@
 
 use eidola_app_core::{NewTemplateParticipant, ReasoningEffort, SpaceTemplateInfo};
 use gpui::{
-    AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div,
-    prelude::FluentBuilder,
+    AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    div, prelude::FluentBuilder,
 };
 use gpui_component::{
     ActiveTheme, StyledExt, h_flex,
@@ -38,10 +38,12 @@ use gpui_component::{
     v_flex,
 };
 
+use crate::i18n::{fmt, msg};
 use crate::participants::{
-    DEFAULT_AGENT_SYSTEM_PROMPT, NOTIFY_POLICIES, RouterField, error_banner, field_label,
-    ghost_button, ghost_button_labeled, load_error_panel, mode_chip, model_display, model_field,
-    notify_label, picker_value, reasoning_field, router_field,
+    CASCADE_LIMITS, DEFAULT_AGENT_SYSTEM_PROMPT, RouterField, cascade_stepper, error_banner,
+    field_label, ghost_button, ghost_button_labeled, load_error_panel, model_display, model_field,
+    name_field, notify_field, picker_value, quiet_line, reasoning_field, router_field,
+    sync_placeholder,
 };
 use crate::probe::Probe as _;
 use crate::space::display_name_for_participant;
@@ -51,12 +53,9 @@ use crate::stores::{ConfigStore, Stores, TemplatesStore};
 /// A remote router bills an inference per post in every space this template
 /// makes; an engine-served one is genuinely free (the zero-spend path). Always
 /// visible, never a tooltip.
-pub const ROUTER_REMOTE_COST_NOTE: &str = "Every post in spaces from this template is routed through this model, \
-     billed per call. Local models route free.";
-
-/// What the router picker does, said once under the row.
-const ROUTER_HELP: &str = "A small model that decides which participants a post is worth waking. When off, \
-     notifications simply follow each participant's notify setting.";
+pub fn router_remote_cost_note(cx: &gpui::App) -> SharedString {
+    msg::templates_router_cost(cx)
+}
 
 /// One agent participant being edited inside a template draft.
 struct ParticipantDraft {
@@ -81,6 +80,11 @@ struct TemplateDraft {
     /// `None` while creating a brand-new template.
     id: Option<String>,
     title: Entity<InputState>,
+    /// Save was pressed over a blank name: the field says so.
+    title_refused: bool,
+    /// The editor subtree's focus handle — the handback asks containment of it
+    /// (see [`TemplatesSettingsView::hand_back_focus`]).
+    focus: FocusHandle,
     cascade_limit: i64,
     /// The may-decline router reference; `None` = Off (the default).
     router_model: Option<String>,
@@ -102,6 +106,9 @@ pub struct TemplatesSettingsView {
     /// field on the inspector's Participants section) — one handle, reset to
     /// the top on each open, since at most one picker is open at a time.
     picker_scroll: ScrollHandle,
+    /// Where the keyboard goes when the control or form holding it goes away —
+    /// the pane's own root.
+    focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -123,6 +130,7 @@ impl TemplatesSettingsView {
             config,
             draft: None,
             picker_scroll: ScrollHandle::new(),
+            focus_handle: cx.focus_handle(),
             _subscriptions: subs,
         }
     }
@@ -203,10 +211,11 @@ impl TemplatesSettingsView {
         cx: &mut Context<Self>,
     ) -> ParticipantDraft {
         let label_state = cx.new(|cx| InputState::new(window, cx).default_value(&seed.label));
+        let placeholder = msg::participants_prompt_placeholder(cx);
         let prompt_state = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 8)
-                .placeholder("A short instruction for how this participant behaves.")
+                .placeholder(placeholder)
                 .default_value(seed.system_prompt.unwrap_or_default())
         });
         ParticipantDraft {
@@ -224,6 +233,7 @@ impl TemplatesSettingsView {
         let default_model = self.stores.config.read(cx).default_model();
         self.new_participant_draft(
             NewTemplateParticipant {
+                // not localized: a stored name, the one the default template gives its agent
                 label: "Assistant".into(),
                 model_ref: Some(default_model),
                 system_prompt: Some(DEFAULT_AGENT_SYSTEM_PROMPT.to_string()),
@@ -236,7 +246,8 @@ impl TemplatesSettingsView {
     }
 
     pub fn begin_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let title = cx.new(|cx| InputState::new(window, cx).placeholder("Template name"));
+        let placeholder = msg::templates_name(cx);
+        let title = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         // A reveal focuses what it revealed — see `backends_settings`'s
         // `begin_edit_base_url` for why an unfocused reveal strands the reader.
         title.update(cx, |s, cx| s.focus(window, cx));
@@ -244,6 +255,8 @@ impl TemplatesSettingsView {
         self.draft = Some(TemplateDraft {
             id: None,
             title,
+            title_refused: false,
+            focus: cx.focus_handle(),
             cascade_limit: 4,
             router_model: None,
             router_original: None,
@@ -279,6 +292,8 @@ impl TemplatesSettingsView {
         self.draft = Some(TemplateDraft {
             id: Some(t.id.clone()),
             title,
+            title_refused: false,
+            focus: cx.focus_handle(),
             cascade_limit: t.cascade_limit,
             router_model: t.router_model.clone(),
             router_original: t.router_model.clone(),
@@ -286,6 +301,38 @@ impl TemplatesSettingsView {
             picker: None,
         });
         cx.notify();
+    }
+
+    /// Whether the keyboard is anywhere inside the open editor.
+    fn editor_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.draft
+            .as_ref()
+            .is_some_and(|d| d.focus.contains_focused(window, cx))
+    }
+
+    /// Give the keyboard back to the pane when what was holding it (`held`,
+    /// observed before the change) is no longer on screen.
+    fn hand_back_focus(&mut self, held: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if held && !self.editor_focused(window, cx) {
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
+    fn cancel_and_hand_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let held = self.editor_focused(window, cx);
+        self.cancel_edit(cx);
+        self.hand_back_focus(held, window, cx);
+    }
+
+    /// Save, and send the keyboard where it is wanted: to the name that has to
+    /// be filled in, or back to the pane once the editor has gone.
+    fn save_and_hand_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let held = self.editor_focused(window, cx);
+        self.save(cx);
+        match &self.draft {
+            Some(draft) => draft.title.update(cx, |s, cx| s.focus(window, cx)),
+            None => self.hand_back_focus(held, window, cx),
+        }
     }
 
     pub fn cancel_edit(&mut self, cx: &mut Context<Self>) {
@@ -381,17 +428,20 @@ impl TemplatesSettingsView {
 
     pub fn cascade_inc(&mut self, delta: i64, cx: &mut Context<Self>) {
         if let Some(draft) = self.draft.as_mut() {
-            draft.cascade_limit = (draft.cascade_limit + delta).clamp(1, 99);
+            draft.cascade_limit =
+                (draft.cascade_limit + delta).clamp(*CASCADE_LIMITS.start(), *CASCADE_LIMITS.end());
         }
         cx.notify();
     }
 
     pub fn save(&mut self, cx: &mut Context<Self>) {
-        let Some(draft) = self.draft.take() else {
+        let Some(mut draft) = self.draft.take() else {
             return;
         };
         let title = draft.title.read(cx).value().trim().to_string();
         if title.is_empty() {
+            draft.title_refused = true;
+            cx.notify();
             self.draft = Some(draft);
             return;
         }
@@ -452,21 +502,58 @@ impl TemplatesSettingsView {
 }
 
 impl Render for TemplatesSettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(draft) = &self.draft {
+            if draft.id.is_none() {
+                let name = msg::templates_name(cx);
+                sync_placeholder(&draft.title, name, window, cx);
+            }
+            for p in &draft.participants {
+                let prompt = msg::participants_prompt_placeholder(cx);
+                sync_placeholder(&p.system_prompt, prompt, window, cx);
+            }
+        }
+        let theme = cx.theme().clone();
         let templates = self.templates(cx);
         let default_id = self.default_template_id(cx);
-        let op_error = self.templates_store.read(cx).op_error().map(str::to_string);
+        let op_error = self
+            .templates_store
+            .read(cx)
+            .op_error()
+            .map(|e| crate::error_copy::text(e, cx).to_string());
         // A failed initial registry load must not read as a plausible-empty
         // registry (Default "missing") — `op_error` only covers writes.
         let (load_error, has_value) = {
             let cell = self.templates_store.read(cx).templates();
-            (cell.error().map(|e| e.to_string()), cell.has_value())
+            (
+                cell.error()
+                    .map(|e| crate::error_copy::text(e, cx).to_string()),
+                cell.has_value(),
+            )
         };
         let load_failed_blank = load_error.is_some() && !has_value && self.draft.is_none();
 
         let mut col = v_flex()
             .id("templates-pane")
+            // The handback target has to be a node for focus to be reported on,
+            // and a node needs a role; `Region` is a landmark and no tab stop.
+            .track_focus(&self.focus_handle)
+            .probe(
+                "settings/templates/pane",
+                gpui::Role::Region,
+                msg::templates_title(cx),
+            )
+            // Escape closes an open model list and nothing else: the editor
+            // holds typing, so leaving it stays a deliberate Cancel.
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape"
+                    && let Some(draft) = this.draft.as_mut()
+                    && draft.picker.take().is_some()
+                {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .px_6()
             .py_5()
             .gap_3()
@@ -476,25 +563,21 @@ impl Render for TemplatesSettingsView {
                     .text_color(theme.muted_foreground)
                     .text_sm()
                     .font_medium()
-                    .child("Space Templates"),
+                    .child(msg::templates_title(cx)),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground.opacity(0.8))
-                    .child(
-                        "Templates decide who is in a new space. New Space uses the default; \
-                         the Space menu lists the rest.",
-                    ),
-            );
+            .child(quiet_line(
+                "settings/templates/lead",
+                msg::templates_lead(cx),
+                cx,
+            ));
 
         if load_failed_blank {
             let err = load_error.clone().unwrap_or_default();
             col = col.child(load_error_panel(
                 "settings/templates/retry",
-                "Couldn't load your space templates.",
+                msg::templates_load_failed(cx),
                 &err,
-                "Retry",
+                msg::participants_retry(cx),
                 cx,
                 cx.listener(|this, _, _, cx| this.retry_load(cx)),
             ));
@@ -510,21 +593,36 @@ impl Render for TemplatesSettingsView {
         }
 
         if self.draft.is_some() {
-            col = col.child(self.render_editor(cx));
+            col = col.child(self.render_editor(window, cx));
         } else {
-            for t in &templates {
-                col = col.child(self.render_row(t, default_id.as_deref(), cx));
+            let count = templates.len();
+            let mut list = v_flex()
+                .id("templates-list")
+                .probe(
+                    "settings/templates/list",
+                    gpui::Role::List,
+                    msg::templates_title(cx),
+                )
+                .w_full()
+                .gap_3();
+            for (i, t) in templates.iter().enumerate() {
+                list = list.child(self.render_row(t, default_id.as_deref(), (i, count), cx));
             }
+            col = col.child(list);
             col = col.child(
                 div()
                     .id("templates-new")
-                    .probe("settings/templates/new", gpui::Role::Button, "New template")
+                    .probe(
+                        "settings/templates/new",
+                        gpui::Role::Button,
+                        msg::templates_new_name(cx),
+                    )
                     .mt_1()
                     .cursor_pointer()
                     .text_sm()
                     .text_color(theme.link)
                     .hover(|s| s.text_color(theme.foreground))
-                    .child("New template…")
+                    .child(msg::templates_new(cx))
                     .on_click(cx.listener(|this, _, window, cx| this.begin_create(window, cx))),
             );
         }
@@ -538,13 +636,17 @@ impl Render for TemplatesSettingsView {
             col = col.child(
                 div()
                     .id("templates-retry")
-                    .probe("settings/templates/retry", gpui::Role::Button, "Retry")
+                    .probe(
+                        "settings/templates/retry",
+                        gpui::Role::Button,
+                        msg::participants_refresh_failed(cx),
+                    )
                     .mt_1()
                     .cursor_pointer()
                     .text_xs()
                     .text_color(theme.link)
                     .hover(|s| s.text_color(theme.foreground))
-                    .child("Couldn't refresh — retry")
+                    .child(msg::participants_refresh_failed(cx))
                     .on_click(cx.listener(|this, _, _, cx| this.retry_load(cx))),
             );
         }
@@ -571,6 +673,7 @@ impl TemplatesSettingsView {
         &self,
         t: &SpaceTemplateInfo,
         default_id: Option<&str>,
+        position: (usize, usize),
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
@@ -588,7 +691,7 @@ impl TemplatesSettingsView {
         let mut names: Vec<String> = t
             .referenced
             .iter()
-            .map(|r| display_name_for_participant(&r.kind, &r.label))
+            .map(|r| display_name_for_participant(&r.kind, &r.label, cx))
             .collect();
         names.extend(t.participants.iter().map(|p| p.label.clone()));
         // A router that bills per post shouldn't be hidden a click deep, so the
@@ -598,26 +701,26 @@ impl TemplatesSettingsView {
         // `gemma4-31b@eidola` bills an inference on every post where a
         // same-named on-device model is free, and the model name alone cannot
         // tell those apart. Off says nothing — it is the default.
-        let router = t.router_model.as_deref().map(|r| {
-            let (name, backend) = model_display(&self.stores, r, cx);
-            format!("router {} · ", picker_value(&name, Some(&backend)))
-        });
-        let summary = SharedString::from(format!(
-            "cascade {} · {}{}",
-            t.cascade_limit,
-            router.unwrap_or_default(),
-            if names.is_empty() {
-                "no agents".to_string()
-            } else {
-                names.join(", ")
+        let names = if names.is_empty() {
+            msg::templates_no_agents(cx).to_string()
+        } else {
+            fmt::enumeration(cx, &names)
+        };
+        let limit = fmt::number(cx, t.cascade_limit);
+        let summary = match t.router_model.as_deref() {
+            Some(r) => {
+                let (name, backend) = model_display(&self.stores, r, cx);
+                let router = picker_value(&name, Some(&backend)).to_string();
+                msg::templates_summary_router(cx, limit, router, names)
             }
-        ));
+            None => msg::templates_summary(cx, limit, names),
+        };
         // A settled row: the title names it (and says when it is the one ⌘N
         // uses), the summary line is its content — which is where the router
         // and its backend live, so a screen reader hears the billing
         // difference the sighted reader can see.
         let spoken_name = if is_default {
-            SharedString::from(format!("{subject} — the default template"))
+            msg::templates_default_name(cx, subject.clone())
         } else {
             SharedString::from(subject.clone())
         };
@@ -630,6 +733,8 @@ impl TemplatesSettingsView {
                 spoken_name,
                 summary.clone(),
             )
+            .aria_position_in_set(position.0)
+            .aria_size_of_set(position.1)
             .w_full()
             .py_2()
             .gap_3()
@@ -658,7 +763,7 @@ impl TemplatesSettingsView {
                                         .bg(theme.sidebar_accent)
                                         .text_xs()
                                         .text_color(theme.sidebar_accent_foreground)
-                                        .child("default"),
+                                        .child(msg::templates_default_tag(cx)),
                                 )
                             }),
                     )
@@ -680,18 +785,22 @@ impl TemplatesSettingsView {
                             SharedString::from(format!(
                                 "settings/templates/{id_default}/set-default"
                             )),
-                            "Set as default",
-                            format!("Set {subject} as the default template"),
+                            msg::templates_set_default(cx),
+                            msg::templates_set_default_name(cx, subject.clone()),
                             false,
                             cx,
-                            cx.listener(move |this, _, _, cx| this.set_default(&id_default, cx)),
+                            // The button goes once this template is the default.
+                            cx.listener(move |this, _, window, cx| {
+                                this.set_default(&id_default, cx);
+                                window.focus(&this.focus_handle, cx);
+                            }),
                         ))
                     })
                     .child(ghost_button_labeled(
                         SharedString::from(format!("tmpl-edit-{id_edit}")),
                         SharedString::from(format!("settings/templates/{id_edit}/edit")),
-                        "Edit",
-                        format!("Edit {subject}"),
+                        msg::participants_edit(cx),
+                        msg::participants_edit_name(cx, subject.clone()),
                         false,
                         cx,
                         cx.listener(move |this, _, window, cx| {
@@ -702,24 +811,37 @@ impl TemplatesSettingsView {
                         el.child(ghost_button_labeled(
                             SharedString::from(format!("tmpl-remove-{id_remove}")),
                             SharedString::from(format!("settings/templates/{id_remove}/remove")),
-                            "Remove",
-                            format!("Remove {subject}"),
+                            msg::participants_remove(cx),
+                            msg::participants_remove_name(cx, subject.clone()),
                             false,
                             cx,
-                            cx.listener(move |this, _, _, cx| this.remove_template(&id_remove, cx)),
+                            // The row goes, and this button with it.
+                            cx.listener(move |this, _, window, cx| {
+                                this.remove_template(&id_remove, cx);
+                                window.focus(&this.focus_handle, cx);
+                            }),
                         ))
                     }),
             )
     }
 
-    fn render_editor(&self, cx: &Context<Self>) -> gpui::AnyElement {
-        let theme = cx.theme();
+    fn render_editor(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme().clone();
         let Some(draft) = self.draft.as_ref() else {
             return div().into_any_element();
         };
 
+        let name = match draft.id.as_deref() {
+            Some(id) => {
+                let title = self.templates(cx).into_iter().find(|t| t.id == id);
+                msg::templates_editor_name(cx, title.map(|t| t.title).unwrap_or_default())
+            }
+            None => msg::templates_new_name(cx),
+        };
         let mut card = v_flex()
             .id("template-editor")
+            .probe("settings/templates/editor", gpui::Role::Group, name)
+            .track_focus(&draft.focus)
             .w_full()
             .p_3()
             .gap_3()
@@ -727,69 +849,50 @@ impl TemplatesSettingsView {
             .border_1()
             .border_color(theme.border)
             .bg(theme.secondary.opacity(0.3))
-            .child(field_label("Template name", cx))
-            .child(
-                div()
-                    .id("template-title-wrap")
-                    .probe_bounds(
-                        "settings/templates/editor/title",
-                        gpui::Role::TextInput,
-                        "Template name",
-                    )
-                    .child(
-                        Input::new(&draft.title)
-                            .aria_label("Template name")
-                            .py(crate::theme::INPUT_PY),
-                    ),
-            );
+            .child(name_field(
+                &draft.title,
+                msg::templates_name(cx),
+                draft.title_refused,
+                "template-title-wrap",
+                "settings/templates/editor/title",
+                cx,
+            ));
 
         // Cascade limit — a small +/- stepper.
-        card = card.child(field_label("Cascade limit", cx)).child(
-            h_flex()
-                .gap_2()
-                .items_center()
-                .child(ghost_button_labeled(
-                    "cascade-dec".into(),
-                    "settings/templates/editor/cascade/dec".into(),
-                    "−",
-                    "Decrease cascade limit",
-                    false,
-                    cx,
-                    cx.listener(|this, _, _, cx| this.cascade_inc(-1, cx)),
-                ))
-                .child(
-                    div()
-                        .min_w(gpui::px(24.))
-                        .text_center()
-                        .text_sm()
-                        .child(SharedString::from(draft.cascade_limit.to_string())),
-                )
-                .child(ghost_button_labeled(
-                    "cascade-inc".into(),
-                    "settings/templates/editor/cascade/inc".into(),
-                    "+",
-                    "Increase cascade limit",
-                    false,
-                    cx,
-                    cx.listener(|this, _, _, cx| this.cascade_inc(1, cx)),
-                ))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground.opacity(0.8))
-                        .child("How many agent replies in a row before a space pauses."),
-                ),
-        );
+        card = card
+            .child(field_label(&msg::participants_cascade(cx), cx))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(cascade_stepper(
+                        draft.cascade_limit,
+                        "cascade",
+                        "settings/templates/editor/cascade",
+                        cx,
+                        |delta, this: &mut Self, cx| this.cascade_inc(delta, cx),
+                    ))
+                    .child(quiet_line(
+                        "settings/templates/editor/cascade/help",
+                        msg::templates_cascade_help(cx),
+                        cx,
+                    )),
+            );
 
         // Router model — Off by default, with the per-call cost stated inline
         // whenever a remote reference is chosen.
         card = card
-            .child(field_label("Router model", cx))
-            .child(self.render_router_field(draft, cx));
+            .child(field_label(&msg::participants_router_label(cx), cx))
+            .child(self.render_router_field(draft, window, cx));
 
         // Participants. The referenced globals render from the **live store
         // snapshot** (see `editor_referenced`), the owned agents from the draft.
-        card = card.child(field_label("Participants", cx));
+        card = card.child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(gpui::text!(msg::templates_participants(cx))),
+        );
         for (idx, r) in self.editor_referenced(draft, cx).iter().enumerate() {
             card = card.child(self.render_referenced(idx, r, cx));
         }
@@ -798,6 +901,7 @@ impl TemplatesSettingsView {
                 idx,
                 p,
                 draft.picker == Some(OpenPicker::Participant(idx)),
+                window,
                 cx,
             ));
         }
@@ -807,13 +911,13 @@ impl TemplatesSettingsView {
                 .probe(
                     "settings/templates/editor/add-participant",
                     gpui::Role::Button,
-                    "Add participant",
+                    msg::templates_add_participant_name(cx),
                 )
                 .cursor_pointer()
                 .text_sm()
                 .text_color(theme.link)
                 .hover(|s| s.text_color(theme.foreground))
-                .child("Add participant…")
+                .child(msg::templates_add_participant(cx))
                 .on_click(cx.listener(|this, _, window, cx| this.add_participant(window, cx))),
         );
 
@@ -824,18 +928,18 @@ impl TemplatesSettingsView {
                 .child(ghost_button(
                     "template-editor-cancel".into(),
                     "settings/templates/editor/cancel".into(),
-                    "Cancel",
+                    msg::participants_cancel(cx),
                     false,
                     cx,
-                    cx.listener(|this, _, _, cx| this.cancel_edit(cx)),
+                    cx.listener(|this, _, window, cx| this.cancel_and_hand_back(window, cx)),
                 ))
                 .child(ghost_button(
                     "template-editor-save".into(),
                     "settings/templates/editor/save".into(),
-                    "Save template",
+                    msg::templates_save(cx),
                     true,
                     cx,
-                    cx.listener(|this, _, _, cx| this.save(cx)),
+                    cx.listener(|this, _, window, cx| this.save_and_hand_back(window, cx)),
                 )),
         )
         .into_any_element()
@@ -844,7 +948,12 @@ impl TemplatesSettingsView {
     /// The router-model row — the shared [`router_field`] with this surface's
     /// ids, probes, and cost wording (a template's router bills in *every*
     /// space it makes).
-    fn render_router_field(&self, draft: &TemplateDraft, cx: &Context<Self>) -> gpui::AnyElement {
+    fn render_router_field(
+        &self,
+        draft: &TemplateDraft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         router_field(
             &self.stores,
             RouterField {
@@ -852,11 +961,12 @@ impl TemplatesSettingsView {
                 probe_prefix: "settings/templates/editor/router",
                 selection: draft.router_model.as_deref(),
                 open: draft.picker == Some(OpenPicker::Router),
-                cost_note: ROUTER_REMOTE_COST_NOTE,
-                help: ROUTER_HELP,
+                cost_note: router_remote_cost_note(cx),
+                help: msg::participants_router_help(cx),
                 picker_scroll: &self.picker_scroll,
                 scrollbar_id: "router-picker-scrollbar",
             },
+            window,
             cx,
             |this, _, _, cx| this.toggle_router_picker(cx),
             |id, this: &mut Self, cx| this.set_router_model(id, cx),
@@ -900,16 +1010,18 @@ impl TemplatesSettingsView {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
-        let display_name = display_name_for_participant(&r.kind, &r.label);
+        let display_name = display_name_for_participant(&r.kind, &r.label, cx);
+        let policy = r.notify_policy.clone();
         let detail = match r.model_ref.as_deref() {
             Some(m) => {
                 let (name, backend) = model_display(&self.stores, m, cx);
-                format!(
-                    "{name} · {backend} · responds {}",
-                    notify_label(&r.notify_policy)
+                msg::templates_shared_model(
+                    cx,
+                    policy,
+                    picker_value(&name, Some(&backend)).to_string(),
                 )
             }
-            None => format!("Responds {}", notify_label(&r.notify_policy)),
+            None => msg::templates_shared_responds(cx, policy),
         };
         // Its effective system prompt is real config a template can carry (a
         // space→template projection preserves a per-membership override), so it
@@ -923,7 +1035,7 @@ impl TemplatesSettingsView {
             .map(str::to_string);
         let spoken = match &prompt {
             Some(p) => format!("{detail} · {p}"),
-            None => detail.clone(),
+            None => detail.to_string(),
         };
         h_flex()
             .id(SharedString::from(format!("template-referenced-{idx}")))
@@ -932,7 +1044,7 @@ impl TemplatesSettingsView {
             .probe_value(
                 format!("settings/templates/editor/referenced/{idx}"),
                 gpui::Role::Label,
-                format!("{display_name} — shared participant"),
+                msg::templates_shared_name(cx, display_name.clone()),
                 spoken,
             )
             .w_full()
@@ -956,7 +1068,7 @@ impl TemplatesSettingsView {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(SharedString::from(detail)),
+                            .child(detail),
                     )
                     .when_some(prompt, |el, p| {
                         el.child(
@@ -974,7 +1086,7 @@ impl TemplatesSettingsView {
                     .bg(theme.secondary)
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("shared"),
+                    .child(msg::participants_shared_tag(cx)),
             )
     }
 
@@ -983,11 +1095,30 @@ impl TemplatesSettingsView {
         idx: usize,
         p: &ParticipantDraft,
         picker_open: bool,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let theme = cx.theme();
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        // The fields repeat for every member, so each one's group (and its
+        // Remove) says whose they are: by name, or by place while it has none.
+        let name = p.label.read(cx).value().trim().to_string();
+        let number = fmt::number(cx, idx as i64 + 1);
+        let (group, remove) = if name.is_empty() {
+            (
+                msg::templates_participant_number(cx, number.clone()),
+                msg::templates_remove_participant_number(cx, number),
+            )
+        } else {
+            let remove = msg::participants_remove_name(cx, name.clone());
+            (SharedString::from(name), remove)
+        };
         v_flex()
             .id(SharedString::from(format!("template-participant-{idx}")))
+            .probe(
+                format!("settings/templates/participant/{idx}"),
+                gpui::Role::Group,
+                group,
+            )
             .w_full()
             .p_2p5()
             .gap_2()
@@ -1005,22 +1136,28 @@ impl TemplatesSettingsView {
                             .probe_bounds(
                                 format!("settings/templates/participant/{idx}/name"),
                                 gpui::Role::TextInput,
-                                "Name",
+                                msg::participants_name(cx),
                             )
                             .child(
                                 Input::new(&p.label)
-                                    .aria_label("Name")
+                                    .aria_label(msg::participants_name(cx))
                                     .py(crate::theme::INPUT_PY),
                             ),
                     )
                     .child(ghost_button_labeled(
                         SharedString::from(format!("tp-remove-{idx}")),
                         SharedString::from(format!("settings/templates/participant/{idx}/remove")),
-                        "Remove",
-                        format!("Remove participant {}", idx + 1),
+                        msg::participants_remove(cx),
+                        remove,
                         false,
                         cx,
-                        cx.listener(move |this, _, _, cx| this.remove_participant(idx, cx)),
+                        // The member's fields go, and this button with them.
+                        cx.listener(move |this, _, window, cx| {
+                            this.remove_participant(idx, cx);
+                            if let Some(draft) = &this.draft {
+                                window.focus(&draft.focus, cx);
+                            }
+                        }),
                     )),
             )
             .child(model_field(
@@ -1029,6 +1166,7 @@ impl TemplatesSettingsView {
                 picker_open,
                 SharedString::from(format!("settings/templates/participant/{idx}/model")),
                 &self.picker_scroll,
+                window,
                 cx,
                 move |this, _, _, cx| this.toggle_participant_picker(idx, cx),
                 move |id, this, cx| this.set_participant_model(idx, id, cx),
@@ -1048,33 +1186,26 @@ impl TemplatesSettingsView {
                     .probe_bounds(
                         format!("settings/templates/participant/{idx}/system-prompt"),
                         gpui::Role::TextInput,
-                        "System prompt",
+                        msg::participants_prompt(cx),
                     )
-                    .child(Textarea::new(&p.system_prompt).aria_label("System prompt")),
+                    .child(
+                        Textarea::new(&p.system_prompt).aria_label(msg::participants_prompt(cx)),
+                    ),
             )
-            .child({
-                let mut row = h_flex().gap_2().items_center().child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("Responds"),
-                );
-                for (value, label) in NOTIFY_POLICIES {
-                    let active = p.notify_policy == value;
-                    row = row.child(mode_chip(
-                        SharedString::from(format!("tp-notify-{idx}-{value}")),
-                        SharedString::from(format!(
-                            "settings/templates/participant/{idx}/notify/{value}"
-                        )),
-                        SharedString::from(label),
-                        active,
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(field_label(&msg::participants_responds(cx), cx))
+                    .child(notify_field(
+                        &p.notify_policy,
+                        &format!("tp-{idx}"),
+                        &format!("settings/templates/participant/{idx}"),
                         cx,
-                        cx.listener(move |this, _, _, cx| {
-                            this.set_participant_notify(idx, value, cx)
-                        }),
-                    ));
-                }
-                row
-            })
+                        move |policy, this: &mut Self, cx| {
+                            this.set_participant_notify(idx, policy, cx)
+                        },
+                    )),
+            )
     }
 }

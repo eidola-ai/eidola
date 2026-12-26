@@ -3,8 +3,8 @@
 # engine.rs), and the words every other surface uses for it.
 #
 # TRANSLATORS: "SEV-SNP", "TDX", "JSON" and "ASCII" are names; leave them as
-# they are. "Settings ▸ Backends" stays as written: the Settings navigation is
-# still English.
+# they are. For "Settings ▸ Backends", use the words menus.ftl has. $error is
+# always the engine's or the system's own words, so it stays in quotation marks.
 
 ## The kind, the add flow and the list row
 
@@ -71,11 +71,11 @@ engines-refused = { $refusal ->
         [weights-mismatch] The engine serves other weights than the ones it described. If checking again gives the same answer, the node is misconfigured.
         [no-model] The engine doesn't serve the model it described.
         [overloaded] The engine is busy with other requests.
-        [failed] The engine's answer failed partway ({ $error }).
+        [failed] The engine's answer failed partway (“{ $error }”).
         [unresponsive] The engine stopped answering in time.
-        [unreachable] Couldn't reach the engine: { $error }
-        [attestation] The engine's attestation didn't match the measurements it is checked against, so nothing was sent: { $error }
-       *[other] { $error }
+        [unreachable] Couldn't reach the engine: “{ $error }”
+        [attestation] The engine's attestation didn't match the measurements it is checked against, so nothing was sent: “{ $error }”
+       *[other] “{ $error }”
     }
 
 engines-pins = Trusted measurements
@@ -114,7 +114,7 @@ engines-pins-add-hint = Paste the whole pin as JSON: its launch identity, the ma
 engines-pins-add-submit-name = Trust this measurement
 engines-pins-add-cancel-name = Cancel trusting a measurement
 # TRANSLATORS: $error is the parser's own words; leave it as is.
-engines-pins-refused = That pin was refused: { $error }
+engines-pins-refused = That pin was refused: “{ $error }”
 # The band's accessible name: what is overridden, and what that means.
 engines-warning-name = { $summary } This engine is no longer checked against the measurements built into this version of the app.
 engines-warning-body = This engine is no longer checked against the measurements built into this version of the app: you vouch for the deployment, and any model this build knows is accepted from it. Revert unless you know exactly why these are set.
@@ -137,7 +137,7 @@ space-error-engine = { $refusal ->
         [weights-mismatch] { $backend } serves other weights than the ones it described, so nothing was answered. Check it again in Settings ▸ Backends ▸ { $backend }.
         [no-model] { $backend } doesn't serve the model it was asked for, so nothing was answered. Check it again in Settings ▸ Backends ▸ { $backend }.
         [overloaded] { $backend } is busy with other requests, so nothing was answered. Try again in a moment.
-        [failed] { $backend }'s answer failed partway ({ $error }), so it wasn't kept. Try again.
+        [failed] { $backend }'s answer failed partway (“{ $error }”), so it wasn't kept. Try again.
         [unresponsive] { $backend } stopped answering in time, so its answer wasn't kept. Try again, or check that it is running.
-       *[other] { $backend } refused the request: { $error }
+       *[other] { $backend } refused the request: “{ $error }”
     }

@@ -14,7 +14,8 @@ Personal macOS markdown editor (one window per file) sharing `gpui-markdown-edit
 - **Atomic saves:** Serialized writes use an exclusive sibling temp file (preserving mode/group), refuse ACLs/probe failures, write through symlinks, and rename atomically. Save As appends `.md` and prompts on collision.
 - **Dirty & close:** Dirty is `buffer != saved_text`. Close paths use `review_unsaved`; ⌘Q loops dirty windows (Dock Quit / logout bypasses menu).
 - **External changes & edit rules:** Activation checks mtime (silent reload if clean, prompt if dirty). First edit promotes lone mid-paragraph newlines (byte-0 frontmatter exempt).
-- **Launch & menus:** Launch `on_open_urls` **must run in a spawned `update`**, never bare `run`. Follow `eidola-gui` menu rules (`bind_keys` before `set_menus`, `"Window"` menu, clipboard `os_action`s, settled-value a11y probe).
+- **Launch & menus:** Launch `on_open_urls` **must run in a spawned `update`**, never bare `run`. Follow `eidola-gui` menu rules (`bind_keys` before `set_menus`, `"Window"` menu, clipboard `os_action`s)
+- **Accessibility:** The editor owns the document's text-field node (`MarkdownEditor::accessible`); its wrapper is `probe_bounds` only, or the text is read twice.
 
 ## Build & test
 

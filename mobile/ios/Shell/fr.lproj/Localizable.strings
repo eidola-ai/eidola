@@ -1,0 +1,9 @@
+"Running bundle" = "Paquet en cours d’exécution";
+"Version: %1$@ (confirmed)" = "Version : %1$@ (confirmée)";
+"Version: %1$@ (on trial)" = "Version : %1$@ (à l’essai)";
+"SHA-256 digest:" = "Empreinte SHA-256 :";
+"(computing)" = "(calcul en cours)";
+"Next launch: %1$@" = "Prochain lancement : %1$@";
+"Shell %1$@, contract %2$@" = "Shell %1$@, contrat %2$@";
+"Copy digest" = "Copier l’empreinte";
+"Done" = "Terminé";

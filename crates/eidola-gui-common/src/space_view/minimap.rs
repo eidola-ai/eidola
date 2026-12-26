@@ -18,6 +18,7 @@ use gpui::{
 use gpui_component::{ActiveTheme, h_flex, v_flex};
 
 use crate::focus::TabRegion as _;
+use crate::i18n::{fmt, msg};
 use crate::overlay::{Contain as _, Overlay};
 use crate::probe::Probe as _;
 
@@ -115,8 +116,7 @@ const LABEL_MAX_CHARS: usize = 56;
 /// assistive technology, and they were `content.chars().take(56)` — raw. So
 /// VoiceOver read the wire format aloud ("You: That's the sentence I keep
 /// snagging on: {{ embed 1 }} If") and cut mid-word with no ellipsis. Post
-/// bodies now carry their own text ([`spoken_text`], wave C); this stays the
-/// map's short form.
+/// bodies carry their own text; this is the map's short form.
 ///
 /// Deliberately *not* a markdown renderer: it drops the delimiters that are
 /// pure punctuation to the ear (block markers at a line's head, emphasis runs,
@@ -140,9 +140,8 @@ pub(crate) fn spoken_snippet(
 }
 
 /// A settled post's **whole** text as a screen reader should hear it — the
-/// same pipeline as [`spoken_snippet`] with no truncation. This is what a post
-/// row carries as its `aria_value` (wave C), so the conversation is readable
-/// rather than merely enumerable.
+/// same pipeline as [`spoken_snippet`] with no truncation. A post row carries
+/// it as its `aria_value` while it has no editor to say its text.
 ///
 /// Two consequences worth knowing, both deliberate: line structure folds to
 /// single spaces (an accessible value is one string, and the snippet pipeline
@@ -150,7 +149,7 @@ pub(crate) fn spoken_snippet(
 /// passage belongs to the post it was quoted from and is reachable through the
 /// footnote rail, so replaying it inside the quoting post's value would read
 /// the same passage twice.
-pub(crate) fn spoken_text(content: &str, references: &[eidola_app_core::PostReference]) -> String {
+pub fn spoken_text(content: &str, references: &[eidola_app_core::PostReference]) -> String {
     spoken_snippet(content, references, usize::MAX)
 }
 
@@ -493,7 +492,7 @@ impl SpaceView {
     /// A screen-reader / table-of-contents label for a map column: the post's
     /// byline plus a short snippet ("You: I keep circling back to…"), or "Draft"
     /// / "Eidola, responding" for the overlays.
-    fn node_label(&self, node: &TreeNode, cx: &gpui::App) -> String {
+    fn node_label(&self, node: &TreeNode, cx: &gpui::App) -> SharedString {
         match node.src {
             NodeSrc::Streaming(seq) => {
                 // The responding participant's label, resolved live like the
@@ -506,18 +505,18 @@ impl SpaceView {
                     .iter()
                     .find(|t| t.seq == seq)
                     .and_then(|t| t.participant_id.clone());
-                format!("{}, responding", self.participant_label(pid.as_deref(), cx))
+                msg::chat_map_responding(cx, self.participant_label(pid.as_deref(), cx).to_string())
             }
-            NodeSrc::Draft => "Draft".to_string(),
+            NodeSrc::Draft => msg::chat_map_draft(cx),
             NodeSrc::Msg(i) => {
                 let Some(p) = self.posts.get(i) else {
-                    return "Post".to_string();
+                    return msg::chat_map_post(cx);
                 };
                 let snippet = spoken_snippet(&p.content, &p.references, LABEL_MAX_CHARS);
                 if snippet.is_empty() {
-                    p.byline.to_string()
+                    p.byline.clone()
                 } else {
-                    format!("{}: {}", p.byline, snippet)
+                    msg::chat_map_node(cx, p.byline.to_string(), snippet)
                 }
             }
         }
@@ -562,7 +561,7 @@ impl SpaceView {
             // `AXLandmarkNavigation`, so AT can jump straight to it — which is
             // what makes its position at the end of the reading order right
             // rather than a burial (see AGENTS.md → Accessibility).
-            .probe("space/minimap", gpui::Role::Navigation, "Conversation map")
+            .probe("space/minimap", gpui::Role::Navigation, msg::chat_map(cx))
             .tab_region(crate::focus::region::AUX)
             .absolute()
             .top_0()
@@ -715,10 +714,11 @@ impl SpaceView {
                             // source, so this is a string change on a node that
                             // has a role, a name and a listener already.
                             match branch_count {
-                                Some(n) => format!(
-                                    "{}. {}",
-                                    self.node_label(sib, cx),
-                                    crate::i18n::msg::find_branch_count(cx, n)
+                                Some(n) => msg::chat_map_node_matches(
+                                    cx,
+                                    self.node_label(sib, cx).to_string(),
+                                    msg::find_branch_count(cx, fmt::number(cx, n as i64))
+                                        .to_string(),
                                 ),
                                 None => self.node_label(sib, cx),
                             },
@@ -771,7 +771,7 @@ impl SpaceView {
                                 .justify_center()
                                 .text_xs()
                                 .text_color(count_fg)
-                                .child(SharedString::from(n.to_string()))
+                                .child(fmt::number(cx, n as i64))
                         }));
                     if interactive {
                         // Snapshot this cell's rendered geometry (its level's

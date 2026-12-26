@@ -18,9 +18,11 @@
 //! attestation documents, and the request log live in the Record window
 //! (⇧⌘L); the panes here summarize and link there.
 
+use std::collections::HashMap;
+
 use gpui::{
-    AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement,
-    Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px,
+    App, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_component::{ActiveTheme, h_flex, v_flex};
 
@@ -30,6 +32,7 @@ use crate::agents_settings::AgentsSettingsView;
 use crate::backends_settings::BackendsSettingsView;
 use crate::focus::TabRegion as _;
 use crate::general::GeneralView;
+use crate::i18n::msg;
 use crate::network_settings::NetworkSettingsView;
 use crate::probe::Probe as _;
 use crate::proxy_settings::ProxySettingsView;
@@ -42,10 +45,10 @@ use crate::wallet::WalletView;
 /// window controls sit on empty chrome rather than over the first nav item.
 const NAV_TOP_RESERVE: gpui::Pixels = crate::titlebar::DRAG_BAND_HEIGHT;
 
-/// Width of the nav band. Narrow on purpose — three words, not a sidebar.
+/// Width of the nav band. Narrow on purpose — a few words, not a sidebar.
 const NAV_WIDTH: gpui::Pixels = gpui::px(132.);
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum SettingsPane {
     General,
     Backends,
@@ -58,16 +61,32 @@ pub enum SettingsPane {
 }
 
 impl SettingsPane {
-    fn label(self) -> &'static str {
+    /// The pane's name in the nav, in the active locale.
+    pub fn label(self, cx: &App) -> SharedString {
         match self {
-            SettingsPane::General => "General",
-            SettingsPane::Backends => "Backends",
-            SettingsPane::Network => "Network",
-            SettingsPane::Templates => "Templates",
-            SettingsPane::Agents => "Agents",
-            SettingsPane::Proxy => "Proxy",
-            SettingsPane::Account => "Account",
-            SettingsPane::Wallet => "Wallet",
+            SettingsPane::General => msg::settings_general(cx),
+            SettingsPane::Backends => msg::settings_backends(cx),
+            SettingsPane::Network => msg::settings_network(cx),
+            SettingsPane::Templates => msg::settings_templates(cx),
+            SettingsPane::Agents => msg::settings_agents(cx),
+            SettingsPane::Proxy => msg::settings_proxy(cx),
+            SettingsPane::Account => msg::settings_account(cx),
+            SettingsPane::Wallet => msg::settings_wallet(cx),
+        }
+    }
+
+    /// What the pane's nav item is called in code (its element id and probe),
+    /// the same in every locale.
+    fn key(self) -> &'static str {
+        match self {
+            SettingsPane::General => "general",
+            SettingsPane::Backends => "backends",
+            SettingsPane::Network => "network",
+            SettingsPane::Templates => "templates",
+            SettingsPane::Agents => "agents",
+            SettingsPane::Proxy => "proxy",
+            SettingsPane::Account => "account",
+            SettingsPane::Wallet => "wallet",
         }
     }
 
@@ -102,6 +121,10 @@ pub struct SettingsView {
     /// to be in the dispatch path, so we `focus()` the handle on
     /// construction.
     focus_handle: FocusHandle,
+    /// Each nav item's own handle, minted when it is first drawn. The nav is
+    /// one tab stop — the selected item — and the arrow keys move both the
+    /// selection and the focus ([`SettingsView::nav_key`]).
+    nav_focus: HashMap<SettingsPane, FocusHandle>,
     /// Tracks the content column's scroll so the right-edge overlay indicator
     /// (shown only while scrolling) can bind to it. One handle for every pane —
     /// switching panes resets to the top, which the shared container does.
@@ -147,6 +170,7 @@ impl SettingsView {
             wallet,
             backends_store,
             focus_handle,
+            nav_focus: HashMap::new(),
             body_scroll: ScrollHandle::new(),
         };
         this.sync_active_pane(cx);
@@ -301,29 +325,65 @@ impl SettingsView {
         self.proxy.clone()
     }
 
+    /// The arrow keys, Home and End, with the focus on the nav: show the pane
+    /// they land on and take the focus to it. Returns whether the key was one.
+    fn nav_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let panes = self.visible_panes(cx);
+        let shown = self.effective_selected(cx);
+        let current = panes.iter().position(|p| *p == shown).unwrap_or(0);
+        let Some(target) = crate::focus::roving_target(&event.keystroke, current, panes.len())
+        else {
+            return false;
+        };
+        let pane = panes[target];
+        self.select(pane, cx);
+        self.nav_handle(pane, cx).focus(window, cx);
+        true
+    }
+
+    fn nav_handle(&mut self, pane: SettingsPane, cx: &mut App) -> FocusHandle {
+        self.nav_focus
+            .entry(pane)
+            .or_insert_with(|| cx.focus_handle())
+            .clone()
+    }
+
     fn nav_item(
-        &self,
+        &mut self,
         pane: SettingsPane,
         active_pane: SettingsPane,
+        (position, total): (usize, usize),
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let theme = cx.theme();
         let active = active_pane == pane;
+        let label = pane.label(cx);
+        let handle = self
+            .nav_handle(pane, cx)
+            .tab_stop(active && !crate::focus::tab_stops_suppressed());
+        let theme = cx.theme();
         let mut item = div()
-            .id(pane.label())
+            .id(pane.key())
+            .track_focus(&handle)
             .probe(
-                format!("settings/nav/{}", pane.label().to_lowercase()),
+                format!("settings/nav/{}", pane.key()),
                 gpui::Role::Tab,
-                pane.label(),
+                label.clone(),
             )
             .aria_selected(active)
+            .aria_position_in_set(position)
+            .aria_size_of_set(total)
             .w_full()
             .px_2p5()
             .py_1()
             .rounded(px(6.))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.select(pane, cx)))
-            .child(pane.label());
+            .child(label);
         if active {
             item = item
                 .bg(theme.sidebar_accent)
@@ -361,9 +421,15 @@ impl Render for SettingsView {
         // `theme` borrow below, so the mutable-cx loop and the theme's
         // immutable borrow don't overlap.
         let mut nav_items: Vec<gpui::AnyElement> = Vec::with_capacity(visible.len());
-        for pane in visible {
-            nav_items.push(self.nav_item(pane, effective, cx).into_any_element());
+        let total = visible.len();
+        for (i, pane) in visible.into_iter().enumerate() {
+            nav_items.push(
+                self.nav_item(pane, effective, (i, total), cx)
+                    .into_any_element(),
+            );
         }
+        let sections = msg::settings_sections(cx);
+        let content = msg::settings_content(cx, effective.label(cx).as_str());
 
         let theme = cx.theme();
         crate::chrome::round_client_corners(h_flex(), window)
@@ -385,9 +451,14 @@ impl Render for SettingsView {
                 // The band's items are already `Role::Tab`; naming their
                 // container makes them a set rather than loose tabs
                 // hanging off the window root.
-                .probe("settings/nav", gpui::Role::TabList, "Settings sections")
+                .probe("settings/nav", gpui::Role::TabList, sections)
                 .tab_region(crate::focus::region::NAV)
                 .aria_orientation(gpui::Orientation::Vertical)
+                .on_key_down(cx.listener(|this, event, window, cx| {
+                    if this.nav_key(event, window, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
                 .w(NAV_WIDTH)
                 .h_full()
                 .flex_none()
@@ -412,24 +483,25 @@ impl Render for SettingsView {
                     // The pane's landmark, named for the pane it holds — the
                     // one place AT can jump past the nav band to the settings
                     // themselves.
-                    .probe(
-                        "settings/content",
-                        gpui::Role::Main,
-                        format!("{} settings", effective.label()),
-                    )
+                    .probe("settings/content", gpui::Role::Main, content)
                     .tab_region(crate::focus::region::MAIN)
                     .relative()
                     .flex_1()
                     .h_full()
                     .min_w_0()
                     .child(
-                        div()
-                            .id("settings-body")
-                            .w_full()
-                            .flex_1()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.body_scroll)
-                            .child(body),
+                        crate::reveal::follow_focus(
+                            div(),
+                            &self.body_scroll,
+                            NAV_TOP_RESERVE,
+                            |_, _| {},
+                        )
+                        .id("settings-body")
+                        .w_full()
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.body_scroll)
+                        .child(body),
                     )
                     // Overlay indicator: a sibling of the scroll container, so
                     // it tracks the viewport's right edge without scrolling off.

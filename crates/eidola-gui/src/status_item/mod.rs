@@ -74,8 +74,9 @@
 mod macos;
 
 use eidola_app_core::{LocalModelInfo, LocalModelStatus, LocalModelsState, RunningEngine};
-use gpui::App;
+use gpui::{App, SharedString};
 
+use crate::i18n::msg_in;
 use crate::lifecycle::LaunchOptions;
 use crate::loadable::Loadable;
 use crate::stores::Stores;
@@ -126,11 +127,12 @@ pub enum StatusCommand {
 }
 
 impl StatusCommand {
-    pub fn title(self) -> &'static str {
+    /// The item's title in `locale`.
+    pub fn title(self, locale: &str) -> SharedString {
         match self {
-            Self::Open => "Open Eidola",
-            Self::NewSpace => "New Space",
-            Self::Quit => "Quit Eidola",
+            Self::Open => msg_in::status_open(locale),
+            Self::NewSpace => msg_in::menu_new_space(locale),
+            Self::Quit => msg_in::status_quit(locale),
         }
     }
 
@@ -174,7 +176,7 @@ pub enum StatusRow {
     Command(StatusCommand),
     /// A read-only readout (the engine lines). Rendered disabled — it is a
     /// label, not an affordance.
-    Info(String),
+    Info(EngineLine),
     Separator,
 }
 
@@ -201,13 +203,47 @@ pub fn menu_rows(
     rows
 }
 
+/// One line of the engine section. A value: the menu words it in the locale
+/// that is active when it opens ([`EngineLine::text`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineLine {
+    Engine(EngineState),
+    /// Nothing is up, from a source that would know.
+    NoneRunning,
+    /// Neither source has answered yet.
+    Checking,
+    /// The installed-model listing could not be read.
+    Unlisted,
+}
+
 /// One engine of the readout, after the two sources have been reconciled.
-struct EngineLine {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineState {
     name: String,
     ready: bool,
     /// The live registry holds this engine, but the installed-model listing
     /// does not know it — its backing `.gguf` has gone while the engine runs.
     orphaned: bool,
+}
+
+impl EngineLine {
+    /// The line's words in `locale`.
+    pub fn text(&self, locale: &str) -> SharedString {
+        match self {
+            Self::Engine(e) => {
+                let name = e.name.as_str();
+                match (e.ready, e.orphaned) {
+                    (true, false) => msg_in::status_engine_running(locale, name),
+                    (true, true) => msg_in::status_engine_running_file_missing(locale, name),
+                    (false, false) => msg_in::status_engine_loading(locale, name),
+                    (false, true) => msg_in::status_engine_loading_file_missing(locale, name),
+                }
+            }
+            Self::NoneRunning => msg_in::status_engines_none(locale),
+            Self::Checking => msg_in::status_engines_checking(locale),
+            Self::Unlisted => msg_in::status_engines_unlisted(locale),
+        }
+    }
 }
 
 /// The engine section: one line per engine that is up or coming up.
@@ -253,14 +289,10 @@ struct EngineLine {
 pub fn engine_lines(
     running: Option<&[RunningEngine]>,
     installed: &Loadable<LocalModelsState>,
-) -> Vec<String> {
-    let mut lines: Vec<String> = reconcile(running, installed)
+) -> Vec<EngineLine> {
+    let mut lines: Vec<EngineLine> = reconcile(running, installed)
         .into_iter()
-        .map(|e| {
-            let state = if e.ready { "running" } else { "loading…" };
-            let lost = if e.orphaned { " (file missing)" } else { "" };
-            format!("{} — {state}{lost}", e.name)
-        })
+        .map(EngineLine::Engine)
         .collect();
 
     if lines.is_empty() {
@@ -268,15 +300,15 @@ pub fn engine_lines(
         // told us. The registry always can; the listing can when it has a
         // value. With neither, the honest word is that we do not know yet.
         if running.is_some() || installed.has_value() {
-            lines.push("No models running".to_string());
+            lines.push(EngineLine::NoneRunning);
         } else if installed.error().is_none() {
-            lines.push("Checking on-device engines…".to_string());
+            lines.push(EngineLine::Checking);
         }
     }
     if installed.error().is_some() {
         // Quiet, and always — even beside a full engine list, because a
         // failed scan is why those names may be bare slugs.
-        lines.push("Couldn't list installed models".to_string());
+        lines.push(EngineLine::Unlisted);
     }
     lines
 }
@@ -305,7 +337,7 @@ pub fn engine_lines(
 fn reconcile(
     running: Option<&[RunningEngine]>,
     installed: &Loadable<LocalModelsState>,
-) -> Vec<EngineLine> {
+) -> Vec<EngineState> {
     let state = installed.value();
     let Some(running) = running else {
         // Nothing to ask (no core — the stub stores). The listing is all
@@ -313,11 +345,11 @@ fn reconcile(
         return state.map(listing_lines).unwrap_or_default();
     };
 
-    let mut out: Vec<EngineLine> = running
+    let mut out: Vec<EngineState> = running
         .iter()
         .map(|engine| {
             let listed = state.and_then(|s| find_listed(s, &engine.id));
-            EngineLine {
+            EngineState {
                 // The registry has no display name — that lives in a sidecar
                 // beside the file, which is exactly what may have gone. The
                 // slug is the truest name left.
@@ -362,7 +394,7 @@ fn find_listed<'a>(state: &'a LocalModelsState, id: &str) -> Option<&'a LocalMod
 
 /// The listing's own view of what is up. Reachable only with no registry to
 /// ask, which off the test stubs means no `AppCore` at all.
-fn listing_lines(state: &LocalModelsState) -> Vec<EngineLine> {
+fn listing_lines(state: &LocalModelsState) -> Vec<EngineState> {
     listed_models(state)
         .filter_map(|m| {
             let ready = match m.status {
@@ -370,7 +402,7 @@ fn listing_lines(state: &LocalModelsState) -> Vec<EngineLine> {
                 LocalModelStatus::Loading => false,
                 _ => return None,
             };
-            Some(EngineLine {
+            Some(EngineState {
                 name: m.display_name.clone(),
                 ready,
                 orphaned: false,
@@ -447,6 +479,7 @@ mod tests {
             source_url: None,
             status,
             last_error: None,
+            failure: None,
             on_disk: true,
             spec: None,
             origin: eidola_app_core::LocalModelOrigin::Managed,
@@ -454,6 +487,17 @@ mod tests {
             sha256: Some("a".repeat(64)),
             integrity: Some(eidola_app_core::LocalModelIntegrity::Intact),
         }
+    }
+
+    /// The engine section as an English reader sees it.
+    fn engine_text(
+        running: Option<&[RunningEngine]>,
+        installed: &Loadable<LocalModelsState>,
+    ) -> Vec<String> {
+        engine_lines(running, installed)
+            .iter()
+            .map(|line| line.text("en").to_string())
+            .collect()
     }
 
     fn state(models: Vec<LocalModelInfo>) -> LocalModelsState {
@@ -536,7 +580,7 @@ mod tests {
         ];
         // Named by the listing (capitalised), ordered by that name.
         assert_eq!(
-            engine_lines(Some(&running), &Loadable::loaded(s)),
+            engine_text(Some(&running), &Loadable::loaded(s)),
             vec![
                 "Coming — loading…".to_string(),
                 "Gemma — running".to_string(),
@@ -554,7 +598,7 @@ mod tests {
         let listing = Loadable::loaded(state(vec![]));
         let running = [engine("ghost", "local", true)];
         assert_eq!(
-            engine_lines(Some(&running), &listing),
+            engine_text(Some(&running), &listing),
             vec!["ghost — running (file missing)"],
             "named from the slug, and honest about why it is not in Settings"
         );
@@ -579,7 +623,7 @@ mod tests {
         let listing = Loadable::loaded(state(vec![fetching]));
         let running = [engine("ghost", "local", true)];
         assert_eq!(
-            engine_lines(Some(&running), &listing),
+            engine_text(Some(&running), &listing),
             vec!["Ghost — running (file missing)"],
             "named by the row, honest about the file"
         );
@@ -591,7 +635,7 @@ mod tests {
         failed.last_error = Some("connection reset".into());
         let listing = Loadable::loaded(state(vec![failed]));
         assert_eq!(
-            engine_lines(Some(&running), &listing),
+            engine_text(Some(&running), &listing),
             vec!["Ghost — running (file missing)"]
         );
     }
@@ -612,7 +656,7 @@ mod tests {
             prior: Some(stale.clone()),
         };
         assert_eq!(
-            engine_lines(Some(&[]), &listing),
+            engine_text(Some(&[]), &listing),
             vec!["No models running", "Couldn't list installed models"],
             "the registry vetoes a row its own emptiness contradicts"
         );
@@ -620,7 +664,7 @@ mod tests {
         // Same veto without any failure in play: a merely stale `Loaded`
         // snapshot beside an empty registry.
         assert_eq!(
-            engine_lines(Some(&[]), &Loadable::loaded(stale)),
+            engine_text(Some(&[]), &Loadable::loaded(stale)),
             vec!["No models running"]
         );
     }
@@ -637,7 +681,7 @@ mod tests {
 
         let agreeing = Loadable::loaded(state(vec![model("warming", LocalModelStatus::Loading)]));
         assert_eq!(
-            engine_lines(Some(&running), &agreeing),
+            engine_text(Some(&running), &agreeing),
             vec!["Warming — loading…"],
             "named by the listing, status from the registry"
         );
@@ -646,7 +690,7 @@ mod tests {
         // listing here simply has nothing to say about that id yet.
         let behind = Loadable::loaded(state(vec![]));
         assert_eq!(
-            engine_lines(Some(&running), &behind),
+            engine_text(Some(&running), &behind),
             vec!["warming — loading… (file missing)"]
         );
     }
@@ -667,7 +711,7 @@ mod tests {
             engine("moose", "local", true),
         ];
         assert_eq!(
-            engine_lines(Some(&running), &listing),
+            engine_text(Some(&running), &listing),
             vec![
                 "Aardvark — running".to_string(),
                 "Moose — running".to_string(),
@@ -691,7 +735,7 @@ mod tests {
             },
         ] {
             assert!(
-                engine_lines(Some(&running), &listing).contains(&"ghost — running".to_string()),
+                engine_text(Some(&running), &listing).contains(&"ghost — running".to_string()),
                 "no (file missing) claim without a listing to contradict it"
             );
         }
@@ -712,12 +756,12 @@ mod tests {
         // With the registry present, the running truth is still answered —
         // the failure only costs the installed listing.
         assert_eq!(
-            engine_lines(Some(&[]), &failed),
+            engine_text(Some(&[]), &failed),
             vec!["No models running", "Couldn't list installed models"]
         );
         // With neither source, the failure is the whole answer, and it never
         // reads as a spinner.
-        let lines = engine_lines(None, &failed);
+        let lines = engine_text(None, &failed);
         assert_eq!(lines, vec!["Couldn't list installed models"]);
         assert!(!lines.iter().any(|l| l.contains("Checking")));
     }
@@ -726,16 +770,16 @@ mod tests {
     fn an_idle_or_unknown_engine_section_says_so_rather_than_going_blank() {
         // Nothing can answer yet: honest, and it resolves on the next notify.
         assert_eq!(
-            engine_lines(None, &Loadable::NotLoaded),
+            engine_text(None, &Loadable::NotLoaded),
             vec!["Checking on-device engines…"]
         );
         // The registry can always answer, even with no listing at all.
         assert_eq!(
-            engine_lines(Some(&[]), &Loadable::NotLoaded),
+            engine_text(Some(&[]), &Loadable::NotLoaded),
             vec!["No models running"]
         );
         assert_eq!(
-            engine_lines(
+            engine_text(
                 None,
                 &Loadable::loaded(state(vec![model("idle", LocalModelStatus::Available)]))
             ),
@@ -752,11 +796,23 @@ mod tests {
                 StatusRow::Command(StatusCommand::Open),
                 StatusRow::Command(StatusCommand::NewSpace),
                 StatusRow::Separator,
-                StatusRow::Info("Checking on-device engines…".into()),
+                StatusRow::Info(EngineLine::Checking),
                 StatusRow::Separator,
                 StatusRow::Command(StatusCommand::Quit),
             ]
         );
+    }
+
+    #[test]
+    fn the_menu_speaks_the_locale_it_is_opened_in() {
+        let running = [engine("ghost", "local", true)];
+        let lines = engine_lines(Some(&running), &Loadable::loaded(state(vec![])));
+        assert_eq!(
+            lines[0].text("fr"),
+            "ghost — en cours d’exécution (fichier manquant)"
+        );
+        assert_eq!(StatusCommand::Quit.title("es"), "Salir de Eidola");
+        assert_eq!(StatusCommand::NewSpace.title("zh-Hans"), "新建空间");
     }
 
     #[test]

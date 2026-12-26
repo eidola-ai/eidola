@@ -1,0 +1,4 @@
+/* Info.plist's own words. The first is what iOS says when it asks to use the local network. */
+"NSLocalNetworkUsageDescription" = "Eidola connects to servers on your local network when you point it at one.";
+/* The home-screen shortcut and the sheet it opens. The app names it: about-sheet-pointer in crates/eidola-mobile/locales. */
+"Bundle digest" = "Bundle digest";

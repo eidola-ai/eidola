@@ -9,9 +9,12 @@ pub mod backends_settings;
 pub use eidola_gui_common::bridge;
 pub mod chrome;
 pub mod cli_link;
+mod copied;
+pub use eidola_gui_common::error_copy;
 pub use eidola_gui_common::focus;
 pub mod gateway_switch;
 pub mod general;
+mod heading;
 pub use eidola_gui_common::i18n;
 /// The local control socket. Unix-only: the transport is a Unix domain socket,
 /// and the platforms this app ships on are macOS and Linux (a Windows port
@@ -23,6 +26,7 @@ pub mod lifecycle;
 pub use eidola_gui_common::loadable;
 pub mod login_item;
 pub use eidola_gui_common::network_copy;
+mod motion;
 pub mod network_settings;
 pub mod onboarding;
 pub mod open_windows;
@@ -34,6 +38,7 @@ pub use eidola_gui_common::probe;
 /// TCP rather than a Unix socket, because the point is that another tool
 /// reaches it the way it reaches any OpenAI-compatible server.
 pub use eidola_gui_common::proxy;
+pub use eidola_gui_common::reveal;
 pub mod proxy_settings;
 pub mod record;
 pub use eidola_gui_common::scrollbar;
@@ -136,6 +141,7 @@ pub fn install_windows_for_test(stores: &Stores, saved: Vec<OpenWindow>, cx: &mu
     install_host_services(cx);
     cx.set_global(AppGlobal::new(stores.clone()));
     install_action_handlers(cx);
+    follow_language(cx);
     open_windows::install(stores, saved, cx);
 }
 
@@ -201,6 +207,7 @@ pub fn run_with(opts: LaunchOptions) {
         // pass-through, so the opt-out needs no platform gate.
         gpui_component::set_window_border_enabled(false, cx);
         theme::install(cx);
+        motion::install(cx);
         // The source locale until `i18n::wire_config` below resolves the real
         // one — the same install-then-wire shape the theme uses.
         i18n::install(cx);
@@ -333,15 +340,7 @@ pub fn run_with(opts: LaunchOptions) {
         cx.observe(&stores.templates, |_, cx| install_menus(cx))
             .detach();
 
-        // Re-apply the localized OS window titles when the active locale
-        // moves. A title is set once, at open, and lives outside any view's
-        // render — so unlike everything a view draws, it does not follow a
-        // locale change on its own. `i18n::apply` is the single path a locale
-        // changes through and it replaces the global, so observing the global
-        // catches every change without this file knowing how one is decided.
-        // App-lifetime observation (the sanctioned detach).
-        cx.observe_global::<i18n::Localization>(retitle_windows)
-            .detach();
+        follow_language(cx);
 
         // The menu-bar face — and, because it exists, the thing ⌘Q retires
         // *into* (task 17 waves 3/3b). After the action handlers, because
@@ -454,27 +453,77 @@ pub fn reactivate_app(cx: &mut App) {
     });
 }
 
+/// The menu bar, dock menu and Window-menu registration, in the active locale.
+///
+/// Idempotent, and called again whenever something the menus show moves (the
+/// templates, the locale). Keybindings must be installed first: each build
+/// snapshots the key equivalents from the keymap.
 fn install_menus(cx: &mut App) {
-    cx.set_menus(vec![
+    cx.set_menus(app_menus(cx));
+    register_window_menu();
+    cx.set_dock_menu(dock_menu(cx));
+}
+
+/// Where [`app_menus`] puts the Window menu.
+const WINDOW_MENU_INDEX: usize = 4;
+
+/// Tell AppKit which menu is the Window menu.
+///
+/// gpui does this itself, but finds the menu by the literal name "Window", so a
+/// translated one would lose the list of open windows and AppKit would treat
+/// the app as only partly wired up — which matters for key equivalents with no
+/// key window, or on ⌘Tab back to the app. This registers it by position, in
+/// every language. A no-op with no main menu (tests).
+#[cfg(target_os = "macos")]
+fn register_window_menu() {
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return;
+    };
+    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    if let Some(menu) = app.mainMenu().and_then(|bar| window_menu(&bar)) {
+        app.setWindowsMenu(Some(&menu));
+    }
+}
+
+/// The Window menu of `bar`, if the bar reaches that far.
+#[cfg(target_os = "macos")]
+fn window_menu(bar: &objc2_app_kit::NSMenu) -> Option<objc2::rc::Retained<objc2_app_kit::NSMenu>> {
+    let index = WINDOW_MENU_INDEX as isize;
+    // AppKit raises on an index past the last item, which would end the app.
+    if index >= bar.numberOfItems() {
+        return None;
+    }
+    bar.itemAtIndex(index)?.submenu()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn register_window_menu() {}
+
+/// The menu bar in the active locale. Public so tests can read it: gpui's test
+/// platform keeps no menus.
+#[doc(hidden)]
+pub fn app_menus(cx: &App) -> Vec<Menu> {
+    use i18n::msg;
+    let menus = vec![
         Menu {
             name: "Eidola".into(),
             items: vec![
-                MenuItem::action("About Eidola", About),
-                MenuItem::action("Check for Updates…", CheckForUpdates),
+                MenuItem::action(msg::menu_about(cx), About),
+                MenuItem::action(msg::menu_check_updates(cx), CheckForUpdates),
                 MenuItem::Separator,
-                MenuItem::action("Get Started", GetStarted),
-                MenuItem::action("Settings…", OpenSettings),
+                MenuItem::action(msg::menu_get_started(cx), GetStarted),
+                MenuItem::action(msg::menu_settings(cx), OpenSettings),
                 MenuItem::Separator,
-                MenuItem::action("Library…", OpenLibrary),
-                MenuItem::action("Record…", OpenRecord),
+                MenuItem::action(msg::menu_library(cx), OpenLibrary),
+                MenuItem::action(msg::menu_record(cx), OpenRecord),
                 MenuItem::separator(),
-                MenuItem::action("Start/Stop Proxy", ToggleProxy),
+                MenuItem::action(msg::menu_proxy(cx), ToggleProxy),
                 MenuItem::Separator,
-                MenuItem::action("Hide Eidola", Hide),
-                MenuItem::action("Hide Others", HideOthers),
-                MenuItem::action("Show All", ShowAll),
+                MenuItem::action(msg::menu_hide(cx), Hide),
+                MenuItem::action(msg::menu_hide_others(cx), HideOthers),
+                MenuItem::action(msg::menu_show_all(cx), ShowAll),
                 MenuItem::Separator,
-                MenuItem::action("Quit", Quit),
+                MenuItem::action(msg::menu_quit(cx), Quit),
             ],
             disabled: false,
         },
@@ -484,9 +533,9 @@ fn install_menus(cx: &mut App) {
         // the Eidola app menu. Future space-scoped items (space settings,
         // export, …) land here.
         Menu {
-            name: "Space".into(),
+            name: msg::menu_space(cx),
             items: vec![
-                MenuItem::action("New Space", NewSpace),
+                MenuItem::action(msg::menu_new_space(cx), NewSpace),
                 new_space_from_template_submenu(cx),
                 MenuItem::Separator,
                 // The inspector's only doors are this item and its ⌥⌘I
@@ -494,9 +543,9 @@ fn install_menus(cx: &mut App) {
                 // 2026-08-01). The label states both directions because
                 // `cx.set_menus` builds a static bar: gpui rebuilds it only
                 // when we ask it to, and the answer would differ per window.
-                MenuItem::action("Show/Hide Inspector", ToggleInspector),
+                MenuItem::action(msg::menu_inspector(cx), ToggleInspector),
                 MenuItem::Separator,
-                MenuItem::action("Close Window", CloseWindow),
+                MenuItem::action(msg::menu_close_window(cx), CloseWindow),
             ],
             disabled: false,
         },
@@ -507,17 +556,25 @@ fn install_menus(cx: &mut App) {
         // `handleGPUIMenuItem:` because gpui-macos disables the OS undo:/redo:
         // selectors when there's no NSTextView/NSTextField responder.
         Menu {
-            name: "Edit".into(),
+            name: msg::menu_edit(cx),
             items: vec![
-                MenuItem::action("Undo", gpui_component::input::Undo),
-                MenuItem::action("Redo", gpui_component::input::Redo),
+                MenuItem::action(msg::menu_undo(cx), gpui_component::input::Undo),
+                MenuItem::action(msg::menu_redo(cx), gpui_component::input::Redo),
                 MenuItem::Separator,
-                MenuItem::os_action("Cut", gpui_component::input::Cut, OsAction::Cut),
-                MenuItem::os_action("Copy", gpui_component::input::Copy, OsAction::Copy),
-                MenuItem::os_action("Paste", gpui_component::input::Paste, OsAction::Paste),
+                MenuItem::os_action(msg::menu_cut(cx), gpui_component::input::Cut, OsAction::Cut),
+                MenuItem::os_action(
+                    msg::menu_copy(cx),
+                    gpui_component::input::Copy,
+                    OsAction::Copy,
+                ),
+                MenuItem::os_action(
+                    msg::menu_paste(cx),
+                    gpui_component::input::Paste,
+                    OsAction::Paste,
+                ),
                 MenuItem::Separator,
                 MenuItem::os_action(
-                    "Select All",
+                    msg::menu_select_all(cx),
                     gpui_component::input::SelectAll,
                     OsAction::SelectAll,
                 ),
@@ -525,15 +582,15 @@ fn install_menus(cx: &mut App) {
                 // Find acts on the focused conversation, like the standard
                 // Edit-menu Find of any document app. Registered
                 // per-`SpaceView`, so macOS greys it with no space window.
-                MenuItem::action("Find in Conversation", FindInSpace),
+                MenuItem::action(msg::menu_find(cx), FindInSpace),
                 MenuItem::Separator,
                 // Quoting is an Edit-menu verb because it acts on the
                 // *selection*, like Cut/Copy. Both handlers are registered
                 // per-`SpaceView` and only while a quotable post selection
                 // exists, so macOS greys them the rest of the time.
-                MenuItem::action("Quote", Quote),
-                MenuItem::action("Quote in Reply", QuoteInReply),
-                MenuItem::action("Quote in Another Conversation…", QuoteElsewhere),
+                MenuItem::action(msg::menu_quote(cx), Quote),
+                MenuItem::action(msg::menu_quote_in_reply(cx), QuoteInReply),
+                MenuItem::action(msg::menu_quote_elsewhere(cx), QuoteElsewhere),
             ],
             disabled: false,
         },
@@ -542,36 +599,36 @@ fn install_menus(cx: &mut App) {
         // just these items so it doesn't collide with the concurrent File/app
         // menu restructuring — this file only ever adds a View menu.
         Menu {
-            name: "View".into(),
+            name: msg::menu_view(cx),
             items: vec![
-                MenuItem::action("Actual Size", ActualSize),
-                MenuItem::action("Zoom In", ZoomIn),
-                MenuItem::action("Zoom Out", ZoomOut),
+                MenuItem::action(msg::menu_actual_size(cx), ActualSize),
+                MenuItem::action(msg::menu_zoom_in(cx), ZoomIn),
+                MenuItem::action(msg::menu_zoom_out(cx), ZoomOut),
             ],
             disabled: false,
         },
-        // Naming this menu "Window" causes gpui_macos to call
-        // `app.setWindowsMenu_(menu)`, which tells AppKit "this is the
-        // canonical macOS Window menu". AppKit auto-populates it with the
-        // open-window switcher and treats the app as fully wired up — which
-        // matters for keystroke / menu-equivalent dispatch in edge cases
-        // like ⌘Tab back to the app or having no window key.
+        // `register_window_menu` makes this AppKit's own Window menu, which
+        // fills in the open windows.
         Menu {
-            name: "Window".into(),
+            name: msg::menu_window(cx),
             items: vec![
-                MenuItem::action("Minimize", Minimize),
-                MenuItem::action("Zoom", Zoom),
+                MenuItem::action(msg::menu_minimize(cx), Minimize),
+                MenuItem::action(msg::menu_zoom(cx), Zoom),
             ],
             disabled: false,
         },
-    ]);
+    ];
+    debug_assert_eq!(menus[WINDOW_MENU_INDEX].name, msg::menu_window(cx));
+    menus
+}
 
-    // Standard macOS dock menu: right-click the dock icon → "New Space" /
-    // "Library…".
-    cx.set_dock_menu(vec![
-        MenuItem::action("New Space", NewSpace),
-        MenuItem::action("Library…", OpenLibrary),
-    ]);
+/// The dock icon's menu: "New Space" / "Library…".
+#[doc(hidden)]
+pub fn dock_menu(cx: &App) -> Vec<MenuItem> {
+    vec![
+        MenuItem::action(i18n::msg::menu_new_space(cx), NewSpace),
+        MenuItem::action(i18n::msg::menu_library(cx), OpenLibrary),
+    ]
 }
 
 /// The "New Space from Template ▸" submenu, built from the live template
@@ -598,7 +655,7 @@ fn new_space_from_template_submenu(cx: &App) -> MenuItem {
         })
         .collect();
     MenuItem::Submenu(Menu {
-        name: "New Space from Template".into(),
+        name: i18n::msg::menu_new_space_from_template(cx),
         items,
         disabled: false,
     })
@@ -1016,27 +1073,46 @@ fn base_window_options(
 #[cfg(not(target_os = "macos"))]
 const APP_ID: &str = "ai.eidola.app";
 
-/// Re-apply the localized OS window titles of the open singleton windows.
+/// Rebuild the menus and re-apply the OS window titles when the active locale
+/// moves. Both are handed to the system once and live outside any view's
+/// render — so unlike everything a view draws, they do not follow a locale
+/// change on their own. `i18n::apply` is the single path a locale changes
+/// through and it replaces the global, so observing the global catches every
+/// change without this file knowing how one is decided. App-lifetime
+/// observation (the sanctioned detach).
+fn follow_language(cx: &mut App) {
+    cx.observe_global::<i18n::Localization>(|cx| {
+        install_menus(cx);
+        retitle_windows(cx);
+    })
+    .detach();
+}
+
+/// Re-apply the OS window titles of the open singleton windows.
 ///
-/// Only the About window is localized today; every other `open_*_window` still
-/// sets an English title, and each joins here as its surface is converted. A
-/// window that is not open is simply skipped — the next open reads the title
-/// from the accessor, so it is correct by construction.
+/// A window that is not open is skipped: the next open reads its title from
+/// the accessor. A space window names itself after its space.
 fn retitle_windows(cx: &mut App) {
-    if !cx.has_global::<AppGlobal>() {
+    let Some(global) = cx.try_global::<AppGlobal>() else {
         return;
-    }
-    if let Some(handle) = cx.global::<AppGlobal>().about_window {
-        let title = i18n::msg::about_window_title(cx);
-        handle
-            .update(cx, |_, window, _| window.set_window_title(&title))
-            .ok();
-    }
-    if let Some(handle) = cx.global::<AppGlobal>().onboarding_window {
-        let title = i18n::msg::onboarding_window_title(cx);
-        handle
-            .update(cx, |_, window, _| window.set_window_title(&title))
-            .ok();
+    };
+    let titles = [
+        (global.about_window, i18n::msg::about_window_title(cx)),
+        (
+            global.onboarding_window,
+            i18n::msg::onboarding_window_title(cx),
+        ),
+        (global.library_window, i18n::msg::window_title_library(cx)),
+        (global.record_window, i18n::msg::window_title_record(cx)),
+        (global.settings_window, i18n::msg::window_title_settings(cx)),
+        (global.updates_window, i18n::msg::window_title_updates(cx)),
+    ];
+    for (handle, title) in titles {
+        if let Some(handle) = handle {
+            handle
+                .update(cx, |_, window, _| window.set_window_title(&title))
+                .ok();
+        }
     }
 }
 
@@ -1192,7 +1268,7 @@ fn open_library_window(cx: &mut App, saved: Option<&OpenWindow>) {
     let handle = cx.open_window(opts, |window, cx| {
         theme::observe_window_appearance(window);
         open_windows::track(WindowContent::Library, None, window, cx);
-        window.set_window_title("Library");
+        window.set_window_title(&i18n::msg::window_title_library(cx));
         let view = cx.new(|cx| LibraryView::new(stores.clone(), window, cx));
         let view = chrome::ChromeRoot::wrap(view.into(), cx);
         cx.new(|cx| chrome::themed_root(view, window, cx))
@@ -1213,7 +1289,7 @@ fn open_updates_window(cx: &mut App) {
 
     let handle = cx.open_window(opts, |window, cx| {
         theme::observe_window_appearance(window);
-        window.set_window_title("Updates");
+        window.set_window_title(&i18n::msg::window_title_updates(cx));
         let view = cx.new(|cx| UpdatesView::new(stores.clone(), window, cx));
         let view = chrome::ChromeRoot::wrap(view.into(), cx);
         cx.new(|cx| chrome::themed_root(view, window, cx))
@@ -1242,7 +1318,7 @@ fn open_record_window(cx: &mut App, saved: Option<&OpenWindow>) {
     let handle = cx.open_window(opts, |window, cx| {
         theme::observe_window_appearance(window);
         open_windows::track(WindowContent::Record, None, window, cx);
-        window.set_window_title("The Record");
+        window.set_window_title(&i18n::msg::window_title_record(cx));
         let view = cx.new(|cx| RecordView::new(stores.clone(), window, cx));
         *sink.borrow_mut() = Some(view.downgrade());
         let view = chrome::ChromeRoot::wrap(view.into(), cx);
@@ -1313,7 +1389,7 @@ fn open_settings_window(cx: &mut App, saved: Option<&OpenWindow>) {
     let handle = cx.open_window(opts, |window, cx| {
         theme::observe_window_appearance(window);
         open_windows::track(WindowContent::Settings, None, window, cx);
-        window.set_window_title("Settings");
+        window.set_window_title(&i18n::msg::window_title_settings(cx));
         let view = cx.new(|cx| SettingsView::new(stores.clone(), window, cx));
         let view = chrome::ChromeRoot::wrap(view.into(), cx);
         cx.new(|cx| chrome::themed_root(view, window, cx))
@@ -1339,4 +1415,30 @@ fn install_host_services_with_args(cx: &mut App, relaunch_args: Vec<String>) {
         keeps_space: std::rc::Rc::new(open_windows::keeps_space),
         save_all: std::rc::Rc::new(lifecycle::save_all),
     });
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod window_menu_tests {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSMenu, NSMenuItem};
+
+    use super::{WINDOW_MENU_INDEX, window_menu};
+
+    /// AppKit raises, which ends the process, on an index past the last item.
+    #[test]
+    fn a_menu_bar_too_short_for_a_window_menu_has_none() {
+        // SAFETY: these menus belong to this test alone and are never installed
+        // or shown, so no other thread can reach them.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let bar = NSMenu::new(mtm);
+        for _ in 0..WINDOW_MENU_INDEX {
+            assert!(window_menu(&bar).is_none());
+            bar.addItem(&NSMenuItem::new(mtm));
+        }
+        assert!(window_menu(&bar).is_none());
+        let item = NSMenuItem::new(mtm);
+        item.setSubmenu(Some(&NSMenu::new(mtm)));
+        bar.addItem(&item);
+        assert!(window_menu(&bar).is_some());
+    }
 }

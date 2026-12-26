@@ -46,6 +46,7 @@ use gpui::{App, QuitMode};
 use crate::stores::{BusBridge, Stores};
 
 /// Usage text for the GUI binary.
+// not localized: the command line speaks English
 pub const USAGE: &str = "\
 Eidola — a native client for confidential inference.
 
@@ -78,6 +79,7 @@ impl LaunchOptions {
     /// (`-psn_0_…` from LaunchServices, `-NSDocumentRevisionsDebugMode` from
     /// Xcode), and refusing to start over one of those would be a bug, not
     /// rigour.
+    // not localized: the command line speaks English
     pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Self, &'static str> {
         let mut opts = Self::default();
         let mut args = args.iter().map(AsRef::as_ref);

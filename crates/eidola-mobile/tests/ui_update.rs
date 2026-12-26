@@ -20,7 +20,8 @@ use eidola_app_core::updater::mobile::{
     ActivatedBundle, BundleState, BundleUpdate, EMBEDDED, PendingBundleUpdate, ServingBundle,
 };
 use eidola_app_core::updater::{ReleaseCheckError, ReleaseEvidence, ReleaseIndex, ReleaseSummary};
-use eidola_mobile::protocol::Hello;
+use eidola_app_core::updates::CheckFailure;
+use eidola_mobile::protocol::{Hello, ShellError};
 use eidola_mobile::ui::host::Host;
 use eidola_mobile::ui::update_store::{UpdateDisplay, UpdateStore};
 use futures_util::future::LocalBoxFuture;
@@ -126,10 +127,10 @@ impl Host for CountingHost {
     fn hello(&self) -> &Hello {
         &self.hello
     }
-    fn open_external(&self, _: String) -> LocalBoxFuture<'static, Result<(), String>> {
+    fn open_external(&self, _: String) -> LocalBoxFuture<'static, Result<(), ShellError>> {
         Box::pin(async { Ok(()) })
     }
-    fn bundle_state(&self) -> LocalBoxFuture<'static, Result<BundleState, String>> {
+    fn bundle_state(&self) -> LocalBoxFuture<'static, Result<BundleState, ShellError>> {
         Box::pin(async { Ok(state(EMBEDDED)) })
     }
     fn check_update(
@@ -298,6 +299,21 @@ fn an_unreachable_feed_is_quiet(cx: &mut TestAppContext) {
     f.store.update(cx, |s, cx| s.check_now(cx));
     cx.run_until_parked();
     assert!(matches!(display(&f, cx), UpdateDisplay::CheckFailed { .. }));
+
+    let cause = CheckFailure::Status { status: 503 };
+    let f = fixture(
+        cx,
+        Err(ReleaseCheckError::Unanswered {
+            cause: cause.clone(),
+            message: "release.json returned HTTP 503".into(),
+        }),
+    );
+    f.store.update(cx, |s, cx| s.check_now(cx));
+    cx.run_until_parked();
+    assert!(matches!(
+        display(&f, cx),
+        UpdateDisplay::CheckFailed { cause: shown, .. } if shown == cause
+    ));
 }
 
 /// An offer on screen, its claims accepted: one tap from an install.

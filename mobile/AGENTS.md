@@ -21,7 +21,7 @@ Generated from `brand/` via `just update-brand` (macOS) into `ios/AppIcon.icon` 
 
 ## Platform notes
 
-- **iOS**: Hand-written `EidolaShell.xcodeproj`; sync `ios/Info.plist` `CFBundleLocalizations` with `crates/eidola-mobile/locales/`. `F_FULLFSYNC` (file + dir), no backup; IDs `ai.eidola.app.ios` / `.dev` (`IOS_TEAM` for `--device`); not reproducibly verifiable (Apple re-signs).
+- **iOS**: Hand-written `EidolaShell.xcodeproj`; sync `ios/Info.plist` `CFBundleLocalizations`, the project's `knownRegions` and `*.lproj` with `crates/eidola-mobile/locales/`. `F_FULLFSYNC` (file + dir), no backup; IDs `ai.eidola.app.ios` / `.dev` (`IOS_TEAM` for `--device`); not reproducibly verifiable (Apple re-signs).
 - **Android**: `aapt2` -> `kotlinc -no-jdk` -> R8 -> stored zip -> `zipalign` -> `apksigner` v2+v3 (`--aab` for Play). `android/tools.sh` SHA-256-checks pinned tools and unpacks fresh (no local SDK). Unsigned APKs match `android/reproducible.sha256` (macOS/Linux); signed strip back (`android/tools/strip_apk_signature.py`). IDs `ai.eidola.app.android` (permanent) / `.dev`; manual signing (`releases/README.md`).
 
 ## Commands

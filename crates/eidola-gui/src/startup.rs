@@ -30,15 +30,11 @@ use crate::i18n::msg_in;
 
 /// The alert's title and body for a construction failure, in `locale`.
 ///
-/// **The body is the error's own `Display` and nothing else** — and that is
-/// also why it is the one part of this surface that stays English: app-core is
-/// locale-free by the layering rule (typed errors out, the presentation layer
-/// localizes), and the payload a faithful translation would need is not in the
-/// variant to read. `DatabaseInUse` carries a pid and a prose message with the
-/// database path inside it, not the path itself, so a localized body would
-/// either lose the path or restate a fact this layer cannot check. Re-wording it
-/// here would put a second, staler account of the same failure in the one place
-/// a reader has no way to compare it against.
+/// **In the source locale the body is the error's own `Display` and nothing
+/// else**: it names the process and the path, and says what to do. In any other
+/// language it is the shared sentence for the failure
+/// ([`crate::error_copy::text_in`]) with that same text quoted after it, so no
+/// path, process id or instruction is lost to the translation.
 ///
 /// The title is what this layer decides, because "already open" and "cannot
 /// start" are different situations to walk into — the first is a thing the
@@ -51,7 +47,12 @@ pub fn dialog_text(locale: &str, error: &AppError) -> (SharedString, String) {
         AppError::DatabaseInUse { .. } => msg_in::startup_title_already_open(locale),
         _ => msg_in::startup_title_failed(locale),
     };
-    (title, error.to_string())
+    let body = if locale == crate::i18n::SOURCE_LOCALE {
+        error.to_string()
+    } else {
+        crate::error_copy::text_in(error, locale).to_string()
+    };
+    (title, body)
 }
 
 /// The locale this surface speaks, resolved **without gpui**.
@@ -196,15 +197,15 @@ mod tests {
     /// the `msg_in` accessors take the tag instead, and the tag is resolved by a
     /// pure path that still answers when the core could not be built.
     ///
-    /// The body stays the typed error's own words in every locale: app-core is
-    /// locale-free, which is the layering, not an omission.
+    /// The body says what failed in that language, and quotes app-core's own
+    /// text, which says how to fix it.
     #[test]
     fn the_titles_and_the_button_speak_the_readers_language() {
         let in_use = in_use();
         for (tag, already_open, cannot_start, quit) in [
             (
                 "es",
-                "Eidola ya est\u{e1} abierto",
+                "Eidola ya est\u{e1} abierta",
                 "Eidola no puede iniciarse",
                 "Salir",
             ),
@@ -229,10 +230,13 @@ mod tests {
         ] {
             let (title, message) = dialog_text(tag, &in_use);
             assert_eq!(title, already_open, "{tag}");
-            assert_eq!(
-                message,
-                in_use.to_string(),
-                "{tag}: the body is app-core's, and app-core is locale-free"
+            assert!(
+                message.starts_with(&*msg_in::error_database_in_use(tag)),
+                "{tag}: {message:?}"
+            );
+            assert!(
+                message.contains(&in_use.to_string()),
+                "{tag}: the way out is quoted whole: {message:?}"
             );
             let (title, _) = dialog_text(
                 tag,

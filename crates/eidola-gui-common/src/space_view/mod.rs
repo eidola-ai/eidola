@@ -50,7 +50,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use eidola_app_core::error::{AppError, IssuerKeyRefusal};
+use eidola_app_core::error::AppError;
 use gpui::{
     AnyElement, AppContext, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     InteractiveElement, IntoElement, IsZero, Overflow, ParentElement, Pixels, Render, Role,
@@ -62,9 +62,12 @@ use gpui_markdown_editor::{MarkdownEditorState, MarkdownStyle};
 
 use crate::actions::CloseWindow;
 use crate::focus::TabRegion as _;
+use crate::i18n::{self, fmt, msg};
 use crate::overlay::{Contain as _, Overlay};
 use crate::probe::Probe as _;
-use crate::space::{ChatMessageView, Space, SpaceEvent, is_retryable};
+use crate::space::{
+    Author, ChatMessageView, Space, SpaceEvent, display_name_for_participant, is_retryable,
+};
 use crate::stores::Stores;
 use crate::theme;
 use crate::window_input::WindowInput;
@@ -222,6 +225,7 @@ pub(crate) const SELECTION_AUTOSCROLL_MAX_SPEED: f32 = 32.0;
 /// ([`eidola_theme::prose::prose_style`]) at this app's type scale.
 pub fn prose_style(cx: &gpui::App) -> MarkdownStyle {
     let mut style = eidola_theme::prose::prose_style(cx, theme::font_scale(cx));
+    style.alert_titles = crate::editor_words::alert_titles(cx);
     if let Some(family) = theme::prose_monospace(cx) {
         style.mono_font_family = family.clone();
         style.inline_code_font_family = family;
@@ -229,22 +233,28 @@ pub fn prose_style(cx: &gpui::App) -> MarkdownStyle {
     style
 }
 
-/// Format a unix-millis timestamp to a clock time ("10:03 AM") for the gutter
-/// byline. Empty for a missing/zero timestamp (synthetic rows). Uses the UTC
-/// time-of-day (no timezone dependency); the value only needs to read as a time.
-pub(crate) fn fmt_clock(ms: i64) -> String {
+/// A unix-millis timestamp as a clock time in the reader's convention ("10:03
+/// AM") for the gutter byline. Empty for a missing/zero timestamp (synthetic
+/// rows). Uses the UTC time-of-day (no timezone dependency); the value only
+/// needs to read as a time.
+pub(crate) fn fmt_clock(ms: i64, cx: &gpui::App) -> String {
     if ms <= 0 {
         return String::new();
     }
-    let tod = ms.div_euclid(1000).rem_euclid(86_400);
-    let (mut h, m) = (tod / 3600, (tod % 3600) / 60);
-    let am = h < 12;
-    if h == 0 {
-        h = 12;
-    } else if h > 12 {
-        h -= 12;
-    }
-    format!("{h}:{m:02} {}", if am { "AM" } else { "PM" })
+    fmt::time(cx, fmt::DateTime::utc(ms), fmt::Clock::Minutes)
+}
+
+/// How many ended replies stay in the tree. Replies asked for together can end
+/// in one frame, and each has to be there to be spoken.
+const MAX_ANNOUNCEMENTS: usize = 4;
+
+/// How a turn ended, as [`SpaceView::announce_ending`] tells a screen reader.
+enum ReplyEnding {
+    Replied(SharedString),
+    /// It stopped at its length allowance.
+    CutOff(SharedString),
+    /// The participant chose not to post.
+    NoReply,
 }
 
 /// An unsent draft reply — a local UI node with its own editor. It renders
@@ -378,6 +388,12 @@ pub(crate) struct HighlightPicker {
     /// close itself over an edit that changed nothing about it (Codex review,
     /// PR #327). The item is the half that does not move.
     pub(crate) choices: Vec<(String, i64)>,
+    /// Whether the choices quote more than one passage of the post, which is
+    /// what the picker is named for.
+    pub(crate) several_passages: bool,
+    /// One handle per choice, in order: the painted rows take them from the
+    /// front, so the arrows can move over them.
+    pub(crate) rows: Vec<FocusHandle>,
 }
 
 /// An in-progress inline edit of a persisted post: the post's own body editor
@@ -389,6 +405,9 @@ pub(crate) struct EditingPost {
     /// The tree node id keying [`SpaceView::bodies`] (the action id for
     /// persisted posts).
     pub(crate) node_id: SharedString,
+    /// The post's row while it is edited, to ask whether anything in it — the
+    /// body, Save, a footnote's button — has the keyboard.
+    pub(crate) row: FocusHandle,
     /// The pre-edit markdown, restored on Escape.
     pub(crate) original: String,
     /// The space's copy of this edit, once something is changed.
@@ -650,6 +669,11 @@ pub struct SpaceView {
     /// The separator band whose Reply-or-Ask menu is open (by node id), if
     /// any. Window-local; dismissed by click-out, a choice, or Escape.
     pub(crate) band_menu: Option<SharedString>,
+    /// The band the menu was last opened on. That band's "+" and its menu take
+    /// turns on screen and share [`Self::band_menu_focus`], so the keyboard
+    /// stays put when either replaces the other.
+    pub(crate) band_menu_home: Option<SharedString>,
+    pub(crate) band_menu_focus: FocusHandle,
     /// The window-local cascade-paused notice, if showing.
     pub(crate) cascade_notice: Option<CascadeNotice>,
     /// The post whose action gutter currently reveals its hover affordances
@@ -698,17 +722,6 @@ pub struct SpaceView {
     /// an entity update; only ever set for the active draft, so an off-screen /
     /// inline edit never triggers a composer scroll.
     pub(crate) composer_caret_scroll_pending: Cell<bool>,
-    /// The composer's accessible **value** — `(draft id, text)`, the draft as
-    /// assistive technology last read it.
-    ///
-    /// It is refreshed at two settled moments and at no other: when a
-    /// *different* draft becomes the active one (so re-opening a saved draft
-    /// reads its real text), and on any frame where the composer does **not**
-    /// hold keyboard focus. It therefore never tracks keystrokes: AT re-reads a
-    /// focused control's whole value on every change, which would turn typing
-    /// into a stutter of the entire draft (audit §4; Zed's own text field
-    /// freezes for the same reason).
-    pub(crate) composer_aria_value: RefCell<(SharedString, SharedString)>,
 
     /// Vertical scroll of the whole page.
     pub(crate) page_scroll: ScrollHandle,
@@ -836,7 +849,12 @@ pub struct SpaceView {
     /// in. Its own field rather than `error`'s, because a refusal is not a
     /// failure — nothing broke, there is nothing to retry, and the band it
     /// renders in is the muted one.
-    pub(crate) reference_notice: Option<SharedString>,
+    pub(crate) reference_notice: bool,
+    /// How the latest replies ended, for a screen reader: each is spoken once,
+    /// when it is mounted under a number no earlier one had. Newest last, and
+    /// only the last few, so replies that end together are all heard.
+    announcements: Vec<(u64, ReplyEnding)>,
+    announced: u64,
     /// The posts this window watched stop at their **length allowance**.
     ///
     /// Not the marker's whole state — the durable one is `PostData::truncated`,
@@ -856,6 +874,13 @@ pub struct SpaceView {
     /// handler asks its handle for containment first and hands the keyboard
     /// back ([`SpaceView::continue_answer`]).
     pub(crate) continue_focus: std::cell::RefCell<HashMap<SharedString, FocusHandle>>,
+    /// The keyboard handle each settled post's reasoning toggle tracks, by post
+    /// node, and each streaming reply's, by turn. A reply that settles passes
+    /// its handle to its post (`SpaceEvent::TurnEnded`), so a reader on the
+    /// toggle stays on it; [`SpaceView::sync_reasoning_focus`] answers for a
+    /// toggle that has nowhere to go.
+    pub(crate) reasoning_focus: std::cell::RefCell<HashMap<SharedString, FocusHandle>>,
+    pub(crate) streaming_reasoning_focus: std::cell::RefCell<HashMap<u64, FocusHandle>>,
     /// The generations this window asked to regenerate and was told were
     /// already being regenerated elsewhere (see
     /// `SpaceEvent::RegenerationCollided`).
@@ -998,6 +1023,11 @@ impl SpaceView {
         view
     }
 
+    /// Whether the inspector is showing, for a host whose own control shows it.
+    pub fn is_inspector_open(&self) -> bool {
+        self.inspector_open
+    }
+
     /// Keep a mobile navigation session while it owns unsaved work or a turn.
     pub fn needs_keeping(&self, cx: &gpui::App) -> bool {
         let space = self.space.read(cx);
@@ -1108,9 +1138,9 @@ impl SpaceView {
             // reverse index no longer carries, which is where an invalidation
             // of that index lands (see
             // `SpaceView::close_highlight_picker_if_empty`).
-            cx.observe(&space, |this: &mut Self, _, cx| {
+            cx.observe_in(&space, window, |this: &mut Self, _, window, cx| {
                 this.rebuild(cx);
-                this.close_highlight_picker_if_empty(cx);
+                this.close_highlight_picker_if_empty(window, cx);
                 cx.notify();
             }),
             cx.subscribe_in(&space, window, Self::on_space_event),
@@ -1124,6 +1154,13 @@ impl SpaceView {
             // written *before* the frame this notify schedules — see
             // `sync_window_title`.
             cx.observe_in(&stores.spaces, window, |this, _, window, cx| {
+                this.sync_window_title(window, cx);
+                cx.notify();
+            }),
+            // The bylines and times live in the rebuilt snapshot and the title
+            // on the window, so a change of language has to reword both.
+            cx.observe_global_in::<i18n::Localization>(window, |this, window, cx| {
+                this.rebuild(cx);
                 this.sync_window_title(window, cx);
                 cx.notify();
             }),
@@ -1226,6 +1263,8 @@ impl SpaceView {
             slot_bounds: Rc::new(RefCell::new(HashMap::new())),
             scroll_owner: None,
             band_menu: None,
+            band_menu_home: None,
+            band_menu_focus: cx.focus_handle(),
             cascade_notice: None,
             hovered_post: None,
             editing: None,
@@ -1234,7 +1273,6 @@ impl SpaceView {
             affordance_slots: Vec::new(),
             overlay_borrowed_focus: None,
             composer_caret_scroll_pending: Cell::new(false),
-            composer_aria_value: RefCell::new((SharedString::default(), SharedString::default())),
             page_scroll: ScrollHandle::new(),
             scroll_min_y: Cell::new(0.0),
             follow_anchor: Cell::new(0.0),
@@ -1262,9 +1300,13 @@ impl SpaceView {
             minimap_bounds: Rc::new(Cell::new(None)),
             minimap_drag: None,
             error: None,
-            reference_notice: None,
+            reference_notice: false,
+            announcements: Vec::new(),
+            announced: 0,
             truncated_posts: HashSet::new(),
             continue_focus: std::cell::RefCell::new(HashMap::new()),
+            reasoning_focus: std::cell::RefCell::new(HashMap::new()),
+            streaming_reasoning_focus: std::cell::RefCell::new(HashMap::new()),
             regenerating_elsewhere: HashSet::new(),
             marks_seen: HashSet::new(),
             find: None,
@@ -2307,7 +2349,7 @@ impl SpaceView {
                 // Assistant rows carry the raw model selection id as their
                 // participant label; split it into the human display pair
                 // (model name over backend name) for the gutter. Everything
-                // else ("You", "Error") passes through with no sub-line.
+                // else (the reader, an error) passes through with no sub-line.
                 //
                 // **A recorded model is what earns that chrome**, not the
                 // column. An agent-authored `brief` renders as an assistant
@@ -2318,14 +2360,15 @@ impl SpaceView {
                 // author's own label for one). It keeps the column and its
                 // author's plain byline. The accessible label and the backend
                 // chip both derive from `byline_backend`, so both follow.
+                let author = m.author.byline(cx);
                 let (byline, byline_backend) = if m.message.role == "assistant" && m.model.is_some()
                 {
-                    let (name, backend) = self.model_display(&m.byline, cx);
+                    let (name, backend) = self.model_display(&author, cx);
                     (name, Some(backend))
                 } else {
-                    (SharedString::from(m.byline.clone()), None)
+                    (author, None)
                 };
-                post_data_from(m, byline, byline_backend)
+                post_data_from(m, byline, byline_backend, cx)
             })
             .collect();
         self.ensure_viewer_gate(cx);
@@ -2499,7 +2542,7 @@ impl SpaceView {
                 // The singletons' seeded names, for scenes where the
                 // registry snapshot hasn't loaded (or stub fixtures).
                 eidola_app_core::EIDOLA_BACKEND_ID => "Eidola".to_string(),
-                eidola_app_core::LOCAL_BACKEND_ID => "Local".to_string(),
+                eidola_app_core::LOCAL_BACKEND_ID => msg::chat_backend_local(cx).to_string(),
                 other => other.to_string(),
             });
         let local = self.stores.local_models.read(cx);
@@ -2544,9 +2587,13 @@ impl SpaceView {
         }
     }
 
-    /// The space's **agent** participants — `(id, label)` pairs feeding the
+    /// The space's **agent** participants — `(id, name)` pairs feeding the
     /// separator Ask menus, the cascade notice's ask affordances, and the
     /// streaming bylines. Empty until the participant list has loaded.
+    ///
+    /// The name is the one shown for the agent everywhere else, which an empty
+    /// label also has ([`Author::of`]). It is for display: anything that acts
+    /// on the agent goes by its id.
     pub(crate) fn space_agents(&self, cx: &gpui::App) -> Vec<(String, String)> {
         let space_id = self.space.read(cx).id();
         self.stores
@@ -2555,7 +2602,10 @@ impl SpaceView {
             .list(space_id)
             .iter()
             .filter(|p| p.kind == "agent")
-            .map(|p| (p.id.clone(), p.label.clone()))
+            .map(|p| {
+                let name = display_name_for_participant(&p.kind, &p.label, cx);
+                (p.id.clone(), name)
+            })
             .collect()
     }
 
@@ -2567,13 +2617,13 @@ impl SpaceView {
         cx: &gpui::App,
     ) -> SharedString {
         let Some(pid) = participant_id else {
-            return "Eidola".into();
+            return Author::Eidola.byline(cx);
         };
         self.space_agents(cx)
             .into_iter()
             .find(|(id, _)| id == pid)
             .map(|(_, label)| SharedString::from(label))
-            .unwrap_or_else(|| "Eidola".into())
+            .unwrap_or_else(|| Author::Eidola.byline(cx))
     }
 
     /// Whether a streaming turn is waiting on its **engine**, not on the model:
@@ -2673,6 +2723,14 @@ impl SpaceView {
                 // onto the post it wrote; the leaf is already gone (see
                 // `follow_completed_turn`).
                 self.follow_completed_turn(*seq, response_action_id.as_deref());
+                if let Some(id) = response_action_id
+                    && let Some(handle) = self.streaming_reasoning_focus.get_mut().remove(seq)
+                {
+                    self.reasoning_focus
+                        .get_mut()
+                        .insert(SharedString::from(id.clone()), handle);
+                }
+                self.announce_ending(response_action_id.as_deref(), *truncated);
             }
             SpaceEvent::Failed(e) => {
                 self.error = Some(e.clone());
@@ -2713,6 +2771,61 @@ impl SpaceView {
             }
         }
         cx.notify();
+    }
+
+    /// Say that a turn ended: who replied, or that nobody did. A reply whose
+    /// post is not here is one whose reload failed, which the failure notice
+    /// says for itself.
+    fn announce_ending(&mut self, response_action_id: Option<&str>, truncated: bool) {
+        let ending = match response_action_id {
+            None => ReplyEnding::NoReply,
+            Some(id) => {
+                let Some(post) = self
+                    .posts
+                    .iter()
+                    .find(|p| p.action_id.as_deref() == Some(id))
+                else {
+                    return;
+                };
+                let name = post.byline.clone();
+                if truncated || post.truncated {
+                    ReplyEnding::CutOff(name)
+                } else {
+                    ReplyEnding::Replied(name)
+                }
+            }
+        };
+        self.announced += 1;
+        self.announcements.push((self.announced, ending));
+        let stale = self.announcements.len().saturating_sub(MAX_ANNOUNCEMENTS);
+        self.announcements.drain(..stale);
+    }
+
+    /// The endings [`Self::announce_ending`] recorded, one node each. Nothing is
+    /// painted: a sighted reader sees the reply itself.
+    fn render_announcements(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+        self.announcements
+            .iter()
+            .enumerate()
+            .map(|(i, (n, ending))| {
+                let sentence = match ending {
+                    ReplyEnding::Replied(name) => msg::chat_announce_replied(cx, name.to_string()),
+                    ReplyEnding::CutOff(name) => msg::chat_announce_cut_off(cx, name.to_string()),
+                    ReplyEnding::NoReply => msg::chat_announce_no_reply(cx),
+                };
+                div()
+                    .id(("space-announcement", *n))
+                    .absolute()
+                    .size_0()
+                    .probe_value(
+                        format!("space/announcement/{i}"),
+                        Role::Status,
+                        sentence.clone(),
+                        sentence,
+                    )
+                    .into_any_element()
+            })
+            .collect()
     }
 
     // -- Editor & scroller bookkeeping (run in render, has `window`) -------
@@ -2793,10 +2906,8 @@ impl SpaceView {
         }
         // An edit session whose post vanished (transcript reshaped under it)
         // has nothing to commit into — drop it with the editor.
-        if let Some(ed) = &self.editing
-            && !live.contains(&ed.node_id)
-        {
-            self.editing = None;
+        if let Some(ed) = self.editing.take_if(|ed| !live.contains(&ed.node_id)) {
+            self.release_edit_focus(&ed, window, cx);
         }
         // Keep height-cache entries for live posts, live drafts, and any
         // in-flight streaming turn (their ids share the streaming prefix).
@@ -2934,6 +3045,7 @@ fn post_data_from(
     m: &ChatMessageView,
     byline: SharedString,
     byline_backend: Option<SharedString>,
+    cx: &gpui::App,
 ) -> PostData {
     PostData {
         action_id: m.action_id.clone().map(SharedString::from),
@@ -2942,7 +3054,7 @@ fn post_data_from(
         role: m.message.role.clone().into(),
         byline,
         byline_backend,
-        time: fmt_clock(m.created_at).into(),
+        time: fmt_clock(m.created_at, cx).into(),
         content: m.message.content.clone().into(),
         model: m.model.clone().map(SharedString::from),
         generation_count: m.generation_count,
@@ -2972,90 +3084,11 @@ fn collect_scrollers(
     }
 }
 
-/// Window-facing copy for a typed submit failure (Phase 1 minimal surface;
-/// onboarding is a later, separate window).
-///
-/// **`SpaceArchived` is the first arm read from the localization resources**,
-/// and it is the pattern the rest of this function is waiting for: match the
-/// typed variant, and answer with a message the reader's locale defines. It
-/// takes `cx` for no other reason.
-///
-/// The two arms above it are English literals and the fallback prints
-/// `AppError`'s own `Display`, which is written for a log rather than for a
-/// reader and is English in every locale. That is a **known, accepted
-/// residual** owned by the localization extraction sweep, not something this
-/// arm is exempt from — app-core ships no user-facing strings by doctrine, so
-/// every one of these belongs here eventually. See the localization section of
-/// this crate's AGENTS.md.
+/// The recovery notice's words for a refused turn: the shared error copy, in
+/// the reader's language ([`crate::error_copy`]), except for one case only
+/// this window can tell apart.
 fn error_copy(e: &AppError, stores: &Stores, cx: &gpui::App) -> String {
     match e {
-        AppError::NoAccount => "No account yet — create one to start a conversation.".to_string(),
-        AppError::InsufficientBalance { .. } => {
-            "Not enough credits to send. Add credits to continue.".to_string()
-        }
-        // Not a balance problem, and the copy must not send the reader to buy
-        // credit that would not help: the request's worst case is past what
-        // this app pays without issuing a credential sized to it, so what
-        // lifts it is a smaller request. No figures.
-        AppError::HoldExceedsDenomination { .. } => {
-            crate::i18n::msg::space_error_hold_exceeds_denomination(cx).to_string()
-        }
-        AppError::SpaceArchived { .. } => crate::i18n::msg::space_error_archived(cx).to_string(),
-        // The account service's terms gate, met at a conversion this request
-        // needed: only the owner can lift it, and the Account pane is where.
-        AppError::TermsAcceptanceRequired { .. } => {
-            crate::i18n::msg::space_error_terms_required(cx).to_string()
-        }
-        AppError::UncachedRetryUnfunded => {
-            crate::i18n::msg::space_error_uncached_retry_unfunded(cx).to_string()
-        }
-        AppError::NotJoined { .. } => crate::i18n::msg::space_error_not_joined(cx).to_string(),
-        // The model this turn would have used has left its backend's catalog.
-        // The variant carries the selection and no sentence, so the copy is
-        // built here — and it names the model, because the reader's only way
-        // out is to change it, and says nothing answered in its place, because
-        // that is the promise the refusal exists to keep.
-        AppError::ModelUnavailable { model } => {
-            crate::i18n::msg::space_error_model_unavailable(cx, model.clone()).to_string()
-        }
-        // Still listed, with nothing serving it now: the same promise, and
-        // waiting is a way out as well as choosing another model.
-        AppError::ModelNotServing { model } => {
-            crate::i18n::msg::space_error_model_not_serving(cx, model.clone()).to_string()
-        }
-        // An on-device model this profile has not added, one whose file went
-        // away, and one whose file changed: each says what is true now and
-        // that nothing was sent.
-        AppError::LocalModelNotDownloaded { model } => {
-            crate::i18n::msg::space_error_local_model_not_added(cx, model.clone()).to_string()
-        }
-        AppError::LocalModelMissing { model, path } => {
-            crate::i18n::msg::space_error_local_model_missing(cx, model.clone(), path.clone())
-                .to_string()
-        }
-        AppError::LocalModelChanged { model, .. } => {
-            crate::i18n::msg::space_error_local_model_changed(cx, model.clone()).to_string()
-        }
-        // The server's issuer key failed a check this client makes for
-        // itself. Worded as what the reader needs: they were protected,
-        // nothing was charged, held credits still work, and (for a second
-        // key) waiting for the next epoch is what clears it.
-        AppError::IssuerKeyRefused { refusal } => match refusal {
-            IssuerKeyRefusal::NotOnCalendar => {
-                crate::i18n::msg::space_error_issuer_key_off_calendar(cx).to_string()
-            }
-            IssuerKeyRefusal::SecondKeyForEpoch { .. } => {
-                crate::i18n::msg::space_error_issuer_key_second_for_epoch(cx).to_string()
-            }
-            IssuerKeyRefusal::OneKeyForSeveralEpochs { .. } => {
-                crate::i18n::msg::space_error_issuer_key_reused(cx).to_string()
-            }
-        },
-        // A direct engine that refused the turn, or whose answer this app
-        // refused: what happened, that nothing was answered, and where in
-        // Settings the reader can act on it.
-        AppError::EngineRefused { .. } => crate::network_copy::engine_space_error_copy(e, true, cx)
-            .unwrap_or_else(|| e.to_string()),
         // A direct engine that is off holds no account or wallet, so the
         // gateway's sentence about them is not its own.
         AppError::BackendDisabled { backend }
@@ -3065,16 +3098,9 @@ fn error_copy(e: &AppError, stores: &Stores, cx: &gpui::App) -> String {
                 .get(backend)
                 .is_some_and(crate::stores::models::is_engine) =>
         {
-            crate::network_copy::engine_space_error_copy(e, true, cx)
-                .unwrap_or_else(|| e.to_string())
+            crate::network_copy::engine_disabled(backend, cx).to_string()
         }
-        // A request its transport could not carry — Tor, the SOCKS pool, or
-        // an external server the chosen transport cannot reach — has words of
-        // its own, shared with every surface that can meet one.
-        other => {
-            crate::network_copy::error_or_display(other, crate::network_copy::Voice::Active, cx)
-                .to_string()
-        }
+        other => crate::error_copy::text(other, cx).to_string(),
     }
 }
 
@@ -3135,6 +3161,10 @@ impl Render for SpaceView {
         // Tree focus is *observed*, not merely bookkept: see
         // `keyboard::sync_tree_focus`.
         self.sync_tree_focus(window, cx);
+        self.sync_picker_focus(window, cx);
+        self.sync_quote_destination_focus(window, cx);
+        self.sync_band_focus(window, cx);
+        self.sync_reasoning_focus(window, cx);
         self.ensure_affordance_slots(cx);
 
         // Window resize: branch offsets are absolute pixels but pages are a
@@ -3421,7 +3451,11 @@ impl Render for SpaceView {
                             // absolute canvas can't reach into the scrollable
                             // extent. What it *contains* is Wave C's job —
                             // today it is the branch dots, bands and asks.
-                            .probe("space/conversation", gpui::Role::Main, "Conversation")
+                            .probe(
+                                "space/conversation",
+                                gpui::Role::Main,
+                                msg::chat_conversation(cx),
+                            )
                             .tab_region(crate::focus::region::MAIN)
                             .w_full()
                             .pt(px(doc_reserve))
@@ -3475,6 +3509,7 @@ impl Render for SpaceView {
             // The quote destination picker + its visibility statement: the
             // same layer as the highlight picker — a choice, not a state.
             .children(self.render_quote_destination(cx))
+            .children(self.render_announcements(cx))
             .child(self.render_reference_notice(cx))
             .child(self.render_cascade_band(cx))
             .child(self.render_error_band(cx))
@@ -3498,7 +3533,19 @@ impl Render for SpaceView {
             // the minimap and the floating composer included.
             .children(self.render_context_menu(window, cx));
 
+        // The view holds the keyboard whenever no post, editor or panel does,
+        // opening included, so it is where a screen reader first lands: named
+        // for the conversation, as the window is.
+        let name = self.space_title(cx).unwrap_or_else(|| {
+            if self.mobile {
+                msg::chat_page_untitled(cx)
+            } else {
+                msg::chat_window_untitled(cx)
+            }
+        });
         crate::chrome::round_client_corners(div(), window)
+            .id("space-view")
+            .probe_delegating("space/view", Role::Group, name)
             .track_focus(&self.focus_handle)
             .key_context("SpaceView")
             .on_action(cx.listener(Self::submit))
@@ -3594,7 +3641,14 @@ impl Render for SpaceView {
                     let covered = this.inspector_covers_pane(window);
                     // Rung 1 of the Escape chain (see `keyboard`): the menu
                     // wins, and consumes the press.
-                    if !covered && this.close_context_menu(cx) {
+                    if !covered && this.close_context_menu(window, cx) {
+                        return;
+                    }
+                    if !covered && this.close_band_menu(window, cx) {
+                        return;
+                    }
+                    // The posts quoting a passage.
+                    if !covered && this.close_highlight_picker(window, cx) {
                         return;
                     }
                     // Then the inspector's own dropdown — the same
@@ -3665,6 +3719,12 @@ impl Render for SpaceView {
                 // same shape — `if !result.propagate { return true }`, else
                 // `input_handler.dispatch_input(...)` — which is what makes
                 // "the press was consumed" assertable here at all.
+                if context_menu::asks_for_context_menu(&ev.keystroke)
+                    && this.open_context_menu_from_keyboard(window, cx)
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.handle_conversation_key(ev, window, cx) {
                     cx.stop_propagation();
                 }
@@ -4140,7 +4200,7 @@ impl SpaceView {
     /// below instead, and a space known not to exist says so through the error
     /// band — a retry there could only refuse.
     fn render_transcript_failure(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let detail = self.space.read(cx).transcript_load_failure()?.to_string();
+        let detail = crate::error_copy::text(self.space.read(cx).transcript_load_failure()?, cx);
         Some(
             v_flex()
                 .w_full()
@@ -4283,20 +4343,20 @@ impl SpaceView {
         // Formatted here, every frame, from the typed value — so a locale
         // change repaints this band in the new language without anything
         // having to invalidate a cache.
-        let msg = error_copy(err, &self.stores, cx);
+        let text = error_copy(err, &self.stores, cx);
         let theme = cx.theme();
         let can_retry = self.space.read(cx).can_retry();
-        let to_copy = msg.clone();
+        let to_copy = text.clone();
 
         // A quiet text action chip (Retry / Copy), matching the app's calm
         // hover-reveal verbs (cf. post.rs's action gutter).
         let chip = |id: SharedString,
                     probe: SharedString,
-                    label: &'static str,
+                    label: SharedString,
                     aria: SharedString,
                     accent: bool| {
             let base = if accent {
-                theme.danger
+                theme.foreground
             } else {
                 theme.muted_foreground
             };
@@ -4321,8 +4381,8 @@ impl SpaceView {
                 chip(
                     "space-error-retry".into(),
                     "space/error/retry".into(),
-                    "Retry",
-                    "Re-request a response".into(),
+                    msg::chat_retry(cx),
+                    msg::chat_retry_label(cx),
                     true,
                 )
                 .on_click(cx.listener(|this, _, window, cx| this.retry_failed(window, cx))),
@@ -4332,8 +4392,8 @@ impl SpaceView {
             chip(
                 "space-error-copy".into(),
                 "space/error/copy".into(),
-                "Copy",
-                "Copy the error message".into(),
+                msg::chat_copy(cx),
+                msg::chat_copy_error_label(cx),
                 false,
             )
             .on_click(move |_, _, cx| {
@@ -4360,15 +4420,15 @@ impl SpaceView {
                     // would swallow clicks nowhere near the notice) — see
                     // `crate::overlay`.
                     .contain_mouse(Overlay::Popover)
-                    // The notice was three unexplained buttons to a screen
-                    // reader — "Dismiss", "Copy", "Retry" — because the message
-                    // itself was a node-less `div`. The message rides as the
-                    // **value**, not the label: the macOS adapter announces a
-                    // live region from a node's value and re-announces only when
-                    // that value changes, so this is the shape that starts
-                    // speaking the day `aria_live` exists upstream (audit §7,
-                    // U1). Until then it is at least perceivable.
-                    .probe_value("space/error", Role::Alert, "Request failed", msg.clone())
+                    // The label names the state and the message is the **value**;
+                    // the probe announces both, when the notice appears and
+                    // when either changes.
+                    .probe_value(
+                        "space/error",
+                        Role::Alert,
+                        msg::chat_error_name(cx),
+                        text.clone(),
+                    )
                     .max_w(rems(34.))
                     .gap_2()
                     .px_4()
@@ -4376,7 +4436,7 @@ impl SpaceView {
                     .rounded_lg()
                     .border_1()
                     .border_color(theme.danger.opacity(0.35))
-                    .bg(theme.danger.opacity(0.1))
+                    .bg(crate::theme::danger_ground(theme))
                     .child(
                         h_flex()
                             .items_start()
@@ -4387,13 +4447,17 @@ impl SpaceView {
                                     .flex_1()
                                     .min_w_0()
                                     .text_sm()
-                                    .text_color(theme.danger)
-                                    .child(msg),
+                                    .text_color(theme.foreground)
+                                    .child(text),
                             )
                             .child(
                                 div()
                                     .id("space-error-dismiss")
-                                    .probe("space/error/dismiss", Role::Button, "Dismiss")
+                                    .probe(
+                                        "space/error/dismiss",
+                                        Role::Button,
+                                        msg::chat_dismiss(cx),
+                                    )
                                     .flex_none()
                                     .size_5()
                                     .flex()
@@ -4470,6 +4534,38 @@ impl SpaceView {
         self.band_focus[slot].contains_focused(window, cx)
     }
 
+    /// A notice can go with nobody dismissing it: what failed is recovered from,
+    /// or a more urgent notice takes its place. One that had the keyboard gives
+    /// it back.
+    fn sync_band_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let error = self.error.is_some();
+        let gone = [
+            (Self::BAND_ERROR, !error),
+            (Self::BAND_REFERENCE, error || !self.reference_notice),
+            (
+                Self::BAND_CASCADE,
+                error || self.reference_notice || self.cascade_notice.is_none(),
+            ),
+        ];
+        let held = gone
+            .into_iter()
+            .any(|(slot, gone)| gone && self.band_holds_focus(slot, window, cx));
+        self.hand_back_focus(held, window, cx);
+    }
+
+    /// Close a band's inline menu, and say whether one was open. The "+" it
+    /// turns back into has the keyboard if anything in the menu did.
+    pub(crate) fn close_band_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.band_menu.take().is_none() {
+            return false;
+        }
+        if self.band_menu_focus.contains_focused(window, cx) {
+            window.focus(&self.band_menu_focus, cx);
+        }
+        cx.notify();
+        true
+    }
+
     /// Give the keyboard back where a closing surface's keyboard belongs — the
     /// reader's place in the conversation if they have one, else the view root
     /// ([`Self::keyboard_home`]) — and only from a surface that was holding it,
@@ -4494,9 +4590,11 @@ impl SpaceView {
         // out gone. `can_retry` makes the refusal unreachable from the button,
         // but an affordance that *can* be refused must not spend the state its
         // refusal depends on.
+        let held = self.band_holds_focus(Self::BAND_ERROR, window, cx);
         let seq = self.space.update(cx, |s, cx| s.retry(cx));
         if seq.is_some() {
             self.error = None;
+            self.hand_back_focus(held, window, cx);
         }
         // Select the branch the retried turn's streaming node lands on — not
         // whatever branch the user navigated to after the failure (PR #218
@@ -4512,7 +4610,7 @@ impl SpaceView {
     /// Dismiss the "that quote leads somewhere you're not" notice.
     pub fn dismiss_reference_notice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let held = self.band_holds_focus(Self::BAND_REFERENCE, window, cx);
-        self.reference_notice = None;
+        self.reference_notice = false;
         self.hand_back_focus(held, window, cx);
         cx.notify();
     }
@@ -4528,8 +4626,8 @@ impl SpaceView {
     /// What the reference notice says right now (behavior tests read it here
     /// rather than through the painted band).
     #[doc(hidden)]
-    pub fn reference_notice_for_test(&self) -> Option<SharedString> {
-        self.reference_notice.clone()
+    pub fn reference_notice_for_test(&self, cx: &gpui::App) -> Option<SharedString> {
+        self.reference_notice.then(|| msg::chat_quote_elsewhere(cx))
     }
 
     /// Slots in [`SpaceView::band_focus`] — the failure notice, the denied-follow
@@ -4544,9 +4642,15 @@ impl SpaceView {
     /// membership the reader would have to be given. It carries no Copy either:
     /// the sentence is ours, fixed, and says all there is to say.
     fn render_reference_notice(&self, cx: &Context<Self>) -> AnyElement {
-        let Some(notice) = self.reference_notice.clone() else {
+        if !self.reference_notice {
             return div().into_any_element();
-        };
+        }
+        // It may confirm that the passage came from somewhere — existence is
+        // public **within this conversation**, which is the one the reader is
+        // in — and names nothing else: no title, no participants, not a byte of
+        // what is there. The wording is ours rather than the refusal's, so no
+        // change to a typed error's `Display` can widen what this says.
+        let notice = msg::chat_quote_elsewhere(cx);
         // The failure band still wins: an error is the more urgent state, and
         // both bottom-anchor.
         if self.error.is_some() {
@@ -4566,14 +4670,15 @@ impl SpaceView {
                     .id("space-reference-notice")
                     .track_focus(&self.band_focus[Self::BAND_REFERENCE])
                     .contain_mouse(Overlay::Popover)
-                    // The sentence rides as the **value** — the announcement
-                    // channel, the shape the other two notices already use.
+                    // The sentence rides as the **value**, the shape the other
+                    // two notices use.
                     .probe_value(
                         "space/reference-notice",
                         Role::Alert,
-                        "Quote leads elsewhere",
+                        msg::chat_quote_elsewhere_name(cx),
                         notice.clone(),
                     )
+                    .aria_live(gpui::Live::Polite)
                     .max_w(rems(34.))
                     .gap_2()
                     .px_4()
@@ -4601,7 +4706,7 @@ impl SpaceView {
                                     .probe(
                                         "space/reference-notice/dismiss",
                                         Role::Button,
-                                        "Dismiss",
+                                        msg::chat_dismiss(cx),
                                     )
                                     .flex_none()
                                     .size_5()
@@ -4644,16 +4749,12 @@ impl SpaceView {
         // The failure notice takes precedence over the pause notice — both
         // bottom-anchor, and an error is the more urgent state. So does the
         // reference notice, which answers a click the reader **just made**.
-        if self.error.is_some() || self.reference_notice.is_some() {
+        if self.error.is_some() || self.reference_notice {
             return div().into_any_element();
         }
         let theme = cx.theme();
         let agents = self.askable_agents(cx);
-        let notice_text = SharedString::from(format!(
-            "Replies paused — the conversation reached its cascade limit ({}). \
-             Ask to continue.",
-            notice.limit
-        ));
+        let notice_text = msg::chat_paused(cx, fmt::number(cx, notice.limit));
 
         let mut actions = h_flex().items_center().gap_1().flex_wrap();
         for (i, (pid, label)) in agents.iter().enumerate() {
@@ -4668,7 +4769,7 @@ impl SpaceView {
                     .probe(
                         format!("space/cascade/ask/{i}"),
                         Role::Button,
-                        SharedString::from(format!("Ask {label} to continue")),
+                        msg::chat_ask_continue_label(cx, label.clone()),
                     )
                     .px_2()
                     .py_0p5()
@@ -4677,7 +4778,7 @@ impl SpaceView {
                     .text_sm()
                     .text_color(fg)
                     .hover(move |s| s.text_color(hover_fg).bg(hover_bg))
-                    .child(SharedString::from(format!("Ask {label}")))
+                    .child(msg::chat_ask(cx, label.clone()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.ask_participant(pid.clone(), target.clone(), window, cx);
                     })),
@@ -4700,14 +4801,14 @@ impl SpaceView {
                     // the failure notice above and `crate::overlay`).
                     .contain_mouse(Overlay::Popover)
                     // Same shape as the failure notice: the sentence is the
-                    // value (the announcement channel), the label names the
-                    // state. Muted, not danger — nothing failed.
+                    // value, the label names the state. Muted, not danger — nothing failed.
                     .probe_value(
                         "space/cascade",
                         Role::Alert,
-                        "Replies paused",
+                        msg::chat_paused_name(cx),
                         notice_text.clone(),
                     )
+                    .aria_live(gpui::Live::Polite)
                     .max_w(rems(34.))
                     .gap_2()
                     .px_4()
@@ -4732,7 +4833,11 @@ impl SpaceView {
                             .child(
                                 div()
                                     .id("space-cascade-dismiss")
-                                    .probe("space/cascade/dismiss", Role::Button, "Dismiss")
+                                    .probe(
+                                        "space/cascade/dismiss",
+                                        Role::Button,
+                                        msg::chat_dismiss(cx),
+                                    )
                                     .flex_none()
                                     .size_5()
                                     .flex()
@@ -4788,7 +4893,7 @@ impl SpaceView {
     fn sync_window_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let title = self
             .space_title(cx)
-            .unwrap_or_else(|| SharedString::from("New Space"));
+            .unwrap_or_else(|| msg::chat_window_untitled(cx));
         if self.window_title.as_ref() == Some(&title) {
             return;
         }

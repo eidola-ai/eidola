@@ -14,7 +14,9 @@ about-shell-value = { $platform } shell { $shell }, contract { $contract }
 about-bundle-version = Bundle
 about-bundle-digest = Bundle digest
 about-digest-computing = Still being computed
-# Where the shell shows the digest itself, out of this app's reach.
+# Where the shell shows the digest itself, out of this app's reach. "Bundle
+# digest" is the name the shell gives it in its menu, which is the same as
+# mobile/ios/Shell/<language>.lproj and mobile/android/res/values-<language> say.
 about-sheet-pointer = The shell shows the digest in a sheet of its own, outside this app: touch and hold the Eidola icon on your home screen and choose Bundle digest. Compare it with the release’s published digest.
 about-section-source = Source
 about-licences = Licences
@@ -25,7 +27,7 @@ about-source = View the source ↗
 licences-title = Licences
 licences-intro = Eidola for phones is built from the components below, under their own licences. Tap one for its licence text.
 licences-loading = Loading…
-licences-failed = Couldn’t read the licences: { $reason }
+licences-failed = Couldn’t read the licences.
 licences-kind-app = this app
 licences-kind-crate = Rust crate
 licences-kind-font = font

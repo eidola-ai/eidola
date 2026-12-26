@@ -13,7 +13,7 @@ use gpui_component::{ActiveTheme, h_flex, v_flex};
 
 use crate::actions::CloseWindow;
 use crate::i18n::msg;
-use crate::probe::Probe as _;
+use crate::probe::{Probe as _, readable};
 use crate::theme;
 
 /// The version string baked in at compile time.
@@ -59,10 +59,7 @@ impl Render for AboutView {
             .gap_3()
             .items_center()
             .child(
-                div()
-                    .id("about-title")
-                    .probe("about/title", gpui::Role::Heading, msg::about_title(cx))
-                    .aria_level(1)
+                crate::heading::title(div().id("about-title"), "about/title", msg::about_title(cx))
                     // The wordmark and the purpose copy are the page's
                     // narrative, so they take the prose face the welcome page's
                     // title treatment uses. The theme deliberately leaves
@@ -102,8 +99,8 @@ impl Render for AboutView {
             .font_family(theme::FONT_FAMILY)
             .text_sm()
             .text_color(theme.muted_foreground)
-            .child(msg::about_purpose_lead(cx))
-            .child(msg::about_purpose_attestation(cx));
+            .child(readable(msg::about_purpose_lead(cx)))
+            .child(readable(msg::about_purpose_attestation(cx)));
 
         // Source note. Deliberately no license claim: the repository does
         // not yet carry a LICENSE file, and the About page must not assert
@@ -112,7 +109,7 @@ impl Render for AboutView {
         let license = div()
             .text_xs()
             .text_color(theme.muted_foreground)
-            .child(msg::about_source_note(cx));
+            .child(readable(msg::about_source_note(cx)));
 
         // "View on GitHub" link — `cx.open_url` opens the default browser. The
         // accessible name is the bare verb; the visible text adds the arrow that

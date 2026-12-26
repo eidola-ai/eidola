@@ -17,3 +17,29 @@ library-row-parent-open = Open { $parent }, the conversation this was delegated 
 # Stands in for the parent's name where that conversation has never been named.
 # A noun phrase, because it is composed into the two messages above.
 library-row-parent-untitled = an untitled conversation
+
+# The window's heading.
+library-title = Library
+# Names the list of conversations to a screen reader.
+library-list = Spaces
+# Stands in for a space with neither a title nor a first message.
+library-row-untitled = Untitled space
+# The row's two buttons are icons, so these are their names. $name is the space's
+# title, or what stands in for it.
+library-row-rename = Rename { $name }
+library-row-archive = Archive { $name }
+# Names the field a space's title is edited in.
+library-rename-field = Rename space
+
+library-loading = Loading your spaces…
+# $chord is the keyboard shortcut for a new space ("⌘N"); leave it as it is.
+library-empty = Nothing here yet — { $chord } starts a new space.
+library-failed = Couldn't load your spaces.
+library-retry = Retry
+# A failed refresh over a list that stays on screen; pressing it tries again.
+library-stale-retry = Couldn't refresh — retry
+# The same failure said in full to a screen reader. $reason is what went wrong, a
+# sentence of its own.
+library-refresh-failed = Couldn't refresh your spaces. { $reason }
+# Closes the message about a rename, an archive or a new space that was refused.
+library-error-dismiss = Dismiss

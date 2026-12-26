@@ -44,9 +44,10 @@ use eidola_app_core::error::AppError;
 use eidola_app_core::{DelegationEnd, DelegationFailure};
 
 use crate::actions::{Quote, QuoteInReply};
-use crate::i18n::msg;
+use crate::i18n::{fmt, msg};
 use crate::overlay::{Contain as _, Overlay};
 use crate::probe::Probe as _;
+use crate::space::Author;
 
 use super::model::{NodeSrc, TreeNode};
 use super::{GUTTER_GAP, PendingReference, SpaceView};
@@ -89,19 +90,6 @@ impl PostSelection {
         }
     }
 }
-
-/// What a reader is told when a quote points into a conversation they take no
-/// part in (task 37's denial, the human arm).
-///
-/// It may confirm that the passage came from somewhere — existence is public
-/// **within this conversation**, which is the one the reader is in — and names
-/// nothing else: no title, no participants, not a byte of what is there. The
-/// wording is ours rather than the error's, so no future change to a typed
-/// error's `Display` can widen what this surface says.
-pub(crate) const FOLLOW_DENIED_HERE: SharedString = SharedString::new_static(
-    "That passage was quoted from a conversation you don't take part in, so there is nowhere \
-     to go from here.",
-);
 
 /// The open "quote into another conversation" picker (task 37's creation UI).
 ///
@@ -150,23 +138,19 @@ const DESTINATION_LIST_MAX_H: gpui::Pixels = gpui::px(220.);
 /// generations and are never remapped, so what leaves this conversation is
 /// exactly the bytes chosen, once).
 ///
-/// Pure, so the wording is asserted directly rather than through a painted
-/// band, and so no destination can ever be shown without it.
-pub(crate) fn visibility_statement(title: &str) -> SharedString {
-    SharedString::from(format!(
-        "This passage will be visible to everyone in {title}. Quoting copies it — later edits \
-         here won't change it there."
-    ))
+/// One function, so no destination can ever be shown without it.
+pub(crate) fn visibility_statement(title: &str, cx: &gpui::App) -> SharedString {
+    msg::chat_quote_into_meaning(cx, title)
 }
 
 /// How a conversation reads in the destination picker — the Library's own
 /// rule (title, else the opening line, else "Untitled space"), so the two
 /// surfaces name the same conversation the same way.
-fn space_label(space: &eidola_app_core::SpaceInfo) -> SharedString {
+fn space_label(space: &eidola_app_core::SpaceInfo, cx: &gpui::App) -> SharedString {
     match (&space.title, &space.snippet) {
         (Some(t), _) => SharedString::from(t.clone()),
         (None, Some(s)) => SharedString::from(s.clone()),
-        (None, None) => SharedString::from("Untitled space"),
+        (None, None) => msg::chat_space_untitled(cx),
     }
 }
 
@@ -452,7 +436,9 @@ pub(crate) enum FootnoteBody {
 /// It still tells the reader the one true thing left — the passage came from
 /// outside what is on screen — where a blank would leave the row's rule and its
 /// gap standing over nothing.
-const ELSEWHERE: &str = "another space";
+fn elsewhere(cx: &gpui::App) -> SharedString {
+    msg::chat_author_elsewhere(cx)
+}
 
 /// How much of a footnote row the attribution may claim.
 ///
@@ -511,11 +497,16 @@ pub(crate) fn strip_embed_blocks(
             .iter()
             .filter_map(|r| Some((u64::try_from(r.ordinal).ok()?, r.snippet.clone()?))),
     );
+    strip_embeds(content, &map)
+}
+
+/// [`strip_embed_blocks`], for text whose references are a draft's.
+pub(crate) fn strip_embeds(content: &str, map: &gpui_markdown_editor::EmbedMap) -> String {
     if map.is_empty() {
         return content.to_string();
     }
     let mut out = content.to_string();
-    for block in gpui_markdown_editor::embed::embed_blocks(content, &map)
+    for block in gpui_markdown_editor::embed::embed_blocks(content, map)
         .into_iter()
         .rev()
     {
@@ -1290,7 +1281,7 @@ impl SpaceView {
             .probe(
                 "space/quote-destination",
                 gpui::Role::Group,
-                "Quote into another conversation",
+                msg::chat_quote_into_name(cx),
             )
             // An opaque popover over the page (see `crate::overlay`).
             .contain_mouse(Overlay::Popover)
@@ -1310,7 +1301,7 @@ impl SpaceView {
 
         if let Some((_, title)) = dest.confirming.clone() {
             // The mandatory statement, naming the destination.
-            let statement = visibility_statement(&title);
+            let statement = visibility_statement(&title, cx);
             col = col
                 .child(
                     div()
@@ -1322,7 +1313,7 @@ impl SpaceView {
                         .probe_value(
                             "space/quote-destination/note",
                             gpui::Role::Label,
-                            "What quoting there means",
+                            msg::chat_quote_into_meaning_name(cx),
                             statement.clone(),
                         )
                         .child(statement),
@@ -1338,7 +1329,7 @@ impl SpaceView {
                                 .probe(
                                     "space/quote-destination/confirm",
                                     gpui::Role::Button,
-                                    SharedString::from(format!("Quote into {title}")),
+                                    msg::chat_quote_into_confirm_label(cx, title.to_string()),
                                 )
                                 .px_2()
                                 .py_0p5()
@@ -1347,7 +1338,7 @@ impl SpaceView {
                                 .cursor_pointer()
                                 .text_color(theme.foreground)
                                 .hover(|s| s.bg(theme.muted))
-                                .child("Quote there")
+                                .child(msg::chat_quote_into_confirm(cx))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.send_quote_to_destination(window, cx);
                                 })),
@@ -1358,7 +1349,7 @@ impl SpaceView {
                                 .probe(
                                     "space/quote-destination/cancel",
                                     gpui::Role::Button,
-                                    "Cancel",
+                                    msg::chat_quote_into_cancel(cx),
                                 )
                                 .px_2()
                                 .py_0p5()
@@ -1367,7 +1358,7 @@ impl SpaceView {
                                 .cursor_pointer()
                                 .text_color(theme.muted_foreground)
                                 .hover(|s| s.bg(theme.muted))
-                                .child("Cancel")
+                                .child(msg::chat_quote_into_cancel(cx))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.close_quote_destination(window, cx);
                                 })),
@@ -1382,7 +1373,7 @@ impl SpaceView {
                 .pb_0p5()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("Quote into"),
+                .child(msg::chat_quote_into_heading(cx)),
         );
 
         // **The index has states, and this surface has to read all of them**
@@ -1394,34 +1385,32 @@ impl SpaceView {
         // re-read only on a bus signal or an `OpenLibrary`.
         let (load_error, has_listing) = {
             let cell = self.stores.spaces.read(cx).index();
-            (cell.error().map(|e| e.to_string()), cell.has_value())
+            (cell.error().is_some(), cell.has_value())
         };
         let destinations = self.quote_destination_count(&here, cx);
 
         if destinations == 0 {
-            let (line, retry) = match (&load_error, has_listing) {
+            let (line, retry) = match (load_error, has_listing) {
                 // A failed *initial* read: say so, and offer the door back. The
                 // quiet retry line rather than the full `load_error_panel` — a
                 // 320px popover is the Library's "couldn't refresh" idiom, not
                 // its centred panel.
-                (Some(_), false) => ("Couldn't load your conversations.", true),
+                (true, false) => (msg::chat_quote_into_failed(cx), true),
                 // Nothing has answered yet. A read in flight knows nothing, and
                 // an unanswered index is not an empty one.
-                (None, false) => ("Loading…", false),
+                (false, false) => (msg::chat_quote_into_loading(cx), false),
                 // Genuinely empty (or empty-but-stale, which the retry says).
-                _ => ("No other conversations yet.", load_error.is_some()),
+                _ => (msg::chat_quote_into_empty(cx), load_error),
             };
             col = col.child(
                 div()
                     .id("space-quote-destination-empty")
-                    // A static readout rides its own `Label` node (the a11y
-                    // rule): three states, three sentences, and which one is
-                    // showing is the whole point of Finding C.
+                    // Three states, three sentences, each said as it comes.
                     .probe_value(
                         "space/quote-destination/empty",
-                        gpui::Role::Label,
-                        "Conversations",
-                        line,
+                        gpui::Role::Status,
+                        msg::chat_quote_into_list(cx),
+                        line.clone(),
                     )
                     .px_1()
                     .py_0p5()
@@ -1470,7 +1459,7 @@ impl SpaceView {
                 .probe(
                     "space/quote-destination/list",
                     gpui::Role::List,
-                    "Conversations",
+                    msg::chat_quote_into_list(cx),
                 )
                 // The single tab stop lives on the element carrying the role
                 // (see `QuoteDestination::list_focus`), and the roving key map
@@ -1492,7 +1481,7 @@ impl SpaceView {
         // A failed *refresh* over a listing we still hold keeps the rows — they
         // are honest as of the last read — and says the last read is no longer
         // the last word.
-        if load_error.is_some() {
+        if load_error {
             col = col.child(self.quote_destination_retry(cx));
         }
         Some(col.into_any_element())
@@ -1553,7 +1542,7 @@ impl SpaceView {
                         .iter()
                         .filter(|s| here != s.id)
                         .nth(cursor)
-                        .map(|s| (s.id.clone(), space_label(s)))
+                        .map(|s| (s.id.clone(), space_label(s, cx)))
                 };
                 if let Some((id, label)) = picked {
                     self.arm_quote_destination(id, label, window, cx);
@@ -1652,7 +1641,7 @@ impl SpaceView {
                 .clone()
                 .skip(range.start)
                 .take(range.len())
-                .map(|s| (s.id.clone(), space_label(s)))
+                .map(|s| (s.id.clone(), space_label(s, cx)))
                 .collect();
             (rows.count(), visible)
         };
@@ -1679,7 +1668,7 @@ impl SpaceView {
                     // **Set position on a virtualized row**: AT sees six of six
                     // hundred otherwise, and the index is over the *data* rows
                     // (there are no other kinds here).
-                    .aria_position_in_set(i + 1)
+                    .aria_position_in_set(i)
                     .aria_size_of_set(total)
                     // The a11y state is not modality-gated: the cursor is where
                     // the keyboard is whether or not the last press was one.
@@ -1750,15 +1739,23 @@ impl SpaceView {
         let theme = cx.theme();
         div()
             .id("space-quote-destination-retry")
-            .probe("space/quote-destination/retry", gpui::Role::Button, "Retry")
+            .probe(
+                "space/quote-destination/retry",
+                gpui::Role::Button,
+                msg::chat_quote_into_retry_label(cx),
+            )
             .px_1()
             .py_0p5()
             .text_xs()
             .cursor_pointer()
             .text_color(theme.muted_foreground)
             .hover(|s| s.text_color(theme.foreground))
-            .child("Couldn't refresh — retry")
-            .on_click(cx.listener(|this, _, _, cx| {
+            .child(msg::chat_quote_into_retry(cx))
+            .on_click(cx.listener(|this, _, window, cx| {
+                // The press takes this line away; the panel keeps the keyboard.
+                if let Some(dest) = &this.quote_destination {
+                    window.focus(&dest.focus, cx);
+                }
                 this.stores.spaces.update(cx, |s, cx| s.refresh(cx));
             }))
             .into_any_element()
@@ -1879,9 +1876,9 @@ impl SpaceView {
                             format!("space/post/{i}/footnote/{}/remove", row.index),
                             gpui::Role::Button,
                             if marked {
-                                "Keep this reference"
+                                msg::chat_reference_keep(cx)
                             } else {
-                                "Remove this reference"
+                                msg::chat_reference_remove(cx)
                             },
                         )
                         .flex_none()
@@ -1893,7 +1890,11 @@ impl SpaceView {
                             cx.theme().muted_foreground
                         })
                         .cursor_pointer()
-                        .child(if marked { "undo" } else { "×" })
+                        .child(if marked {
+                            msg::chat_reference_undo(cx)
+                        } else {
+                            "×".into()
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.toggle_reference_removal(ordinal, cx);
                         })),
@@ -1959,7 +1960,7 @@ impl SpaceView {
             let row = FootnoteRow {
                 index: idx + 1,
                 ordinal: r.ordinal as i64,
-                byline: r.byline.clone(),
+                byline: self.draft_reference_byline(r, cx),
                 body: FootnoteBody::Quote(footnote_snippet(&r.snippet).into()),
                 antecedent_action_id: r.spec.antecedent_action_id.clone(),
                 // A draft quotes what a reader chose; a delegation's ending is
@@ -1996,7 +1997,7 @@ impl SpaceView {
                         .probe(
                             format!("space/draft/footnote/{}/embed", row.index),
                             gpui::Role::Button,
-                            "Embed this quote in the draft",
+                            msg::chat_reference_embed_label(cx),
                         )
                         .flex_none()
                         .px_1()
@@ -2004,7 +2005,7 @@ impl SpaceView {
                         .text_color(cx.theme().muted_foreground)
                         .cursor_pointer()
                         .hover(|s| s.text_color(cx.theme().foreground))
-                        .child("embed")
+                        .child(msg::chat_reference_embed(cx))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.embed_draft_reference(&draft_id, ordinal, window, cx);
                         })),
@@ -2020,7 +2021,7 @@ impl SpaceView {
                     .probe(
                         format!("space/draft/footnote/{}/remove", row.index),
                         gpui::Role::Button,
-                        "Remove this quote",
+                        msg::chat_reference_drop(cx),
                     )
                     .flex_none()
                     .px_1()
@@ -2029,8 +2030,16 @@ impl SpaceView {
                     .cursor_pointer()
                     .hover(|s| s.text_color(cx.theme().foreground))
                     .child("×")
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.remove_draft_reference(&draft_id, ordinal, cx);
+                        // The row went with the press, so a reader working from
+                        // the keyboard goes on in the draft it was quoted into.
+                        if window.last_input_was_keyboard()
+                            && let Some(draft) = this.drafts.iter().find(|d| d.id == draft_id)
+                        {
+                            let focus = draft.editor.read(cx).focus_handle(cx);
+                            window.focus(&focus, cx);
+                        }
                     })),
             );
             rail = rail.child(el);
@@ -2107,12 +2116,12 @@ impl SpaceView {
             // Honest states: we say what we know, never a guess at what the
             // passage says now.
             FootnoteBody::Unresolvable => (
-                SharedString::from("quoted an earlier version"),
+                msg::chat_reference_earlier(cx),
                 false,
                 theme.muted_foreground.opacity(0.75),
             ),
             FootnoteBody::Backlink => (
-                SharedString::from("referenced"),
+                msg::chat_reference_whole(cx),
                 false,
                 theme.muted_foreground.opacity(0.75),
             ),
@@ -2124,9 +2133,16 @@ impl SpaceView {
         let note = row.delegation.map(|end| delegation_note(end, cx));
         // The ending joins the accessible name where it joins the line: a
         // reader who cannot see the row is owed the same clause.
+        let index = fmt::number(cx, row.index as i64);
         let aria = match &note {
-            Some(note) => format!("Reference {}: {} — {note} — {text}", row.index, row.byline),
-            None => format!("Reference {}: {} — {}", row.index, row.byline, text),
+            Some(note) => msg::chat_reference_ended(
+                cx,
+                index,
+                row.byline.to_string(),
+                note.to_string(),
+                text.to_string(),
+            ),
+            None => msg::chat_reference(cx, index, row.byline.to_string(), text.to_string()),
         };
         h_flex()
             .id(SharedString::from(element_id))
@@ -2188,7 +2204,7 @@ impl SpaceView {
     /// **The in-space post's gutter byline wins where there is one.** It is the
     /// name this window already shows for that post a few inches up the page,
     /// and it is not always the effective participant label the edge carries:
-    /// `space::byline_for_participant` answers "You"/"Eidola"/"System" for an
+    /// `crate::space::Author::of` answers "You"/"Eidola"/"System" for an
     /// unnamed participant, and an assistant row's byline is resolved again
     /// through [`SpaceView::model_display`]. Two names for one person
     /// inside one window would be worse than the attribution this repairs.
@@ -2197,7 +2213,7 @@ impl SpaceView {
     /// very same rule: `(antecedent_author_kind, antecedent_author_label)` — the
     /// source space's effective pair for that author, joined on the
     /// *antecedent's* space rather than this one — handed to
-    /// [`crate::space::byline_for_participant`], which is what the gutter above
+    /// [`crate::space::Author::of`], which is what the gutter above
     /// resolves a post's own identity with. It is the only thing that can name a
     /// passage quoted out of a conversation this window never loaded, and going
     /// through the shared rule is what makes the draft rail and the persisted
@@ -2223,7 +2239,7 @@ impl SpaceView {
     /// rather than guessed at per label. The kind is the rail's reading of the
     /// gutter's `role == "assistant"`: an agent authors inferences.
     ///
-    /// **`ELSEWHERE` only when nothing names anyone.** A per-space override of
+    /// **[`elsewhere`] only when nothing names anyone.** A per-space override of
     /// `''` is "override to empty" under the schema's NULL-inherits rule, so an
     /// effective label really can be blank — and where the kind supplies no
     /// fallback either, a blank byline would be a row indented past a gap that
@@ -2241,6 +2257,21 @@ impl SpaceView {
         )
     }
 
+    /// The byline of a draft's quote. The post's own where this window has it,
+    /// so it follows the reader's language with the rest of the page; otherwise
+    /// the stored author's; otherwise what the window it was quoted in showed.
+    fn draft_reference_byline(&self, r: &super::PendingReference, cx: &gpui::App) -> SharedString {
+        let action_id = &r.spec.antecedent_action_id;
+        match &r.author {
+            Some((kind, label)) => self.author_byline(action_id, kind, label, cx),
+            None => self
+                .posts
+                .iter()
+                .find(|p| p.action_id.as_deref() == Some(action_id.as_str()))
+                .map_or_else(|| r.byline.clone(), |p| p.byline.clone()),
+        }
+    }
+
     /// [`Self::reference_byline`] for a quote that is not a posted reference
     /// yet: a saved draft's.
     pub(crate) fn author_byline(
@@ -2256,15 +2287,15 @@ impl SpaceView {
             .map(|p| p.byline.clone())
             .filter(|byline| !byline.trim().is_empty())
             .or_else(|| {
-                crate::space::byline_for_participant(kind, label).map(|byline| {
+                Author::of(kind, label).name(cx).map(|byline| {
                     if kind == "agent" {
                         self.model_display(&byline, cx).0
                     } else {
-                        SharedString::from(byline)
+                        byline
                     }
                 })
             })
-            .unwrap_or_else(|| SharedString::from(ELSEWHERE))
+            .unwrap_or_else(|| elsewhere(cx))
     }
 
     // -- Navigation ---------------------------------------------------------
@@ -2360,7 +2391,7 @@ impl SpaceView {
     fn report_navigation_failure(&mut self, err: AppError, cx: &mut Context<Self>) {
         match err {
             AppError::NotAParticipant { .. } => {
-                self.reference_notice = Some(FOLLOW_DENIED_HERE);
+                self.reference_notice = true;
             }
             other => self.error = Some(other),
         }
@@ -2468,6 +2499,166 @@ impl SpaceView {
             .collect()
     }
 
+    /// [`Self::highlight_ranges`] of post `node_id`; none if it is not here.
+    pub(crate) fn highlights_of(
+        &self,
+        node_id: &SharedString,
+        cx: &gpui::App,
+    ) -> Vec<(Range<usize>, u64)> {
+        self.posts
+            .iter()
+            .position(|p| p.action_id.as_deref() == Some(node_id.as_ref()))
+            .map(|i| self.highlight_ranges(i, cx))
+            .unwrap_or_default()
+    }
+
+    /// Open the picker over every highlighted passage of post `node_id`: the way
+    /// to them without a pointer. `by_keyboard` puts the keyboard on the first
+    /// row, and on the post when the picker closes. One quoting post is a list
+    /// of one, so the reader hears where they would go before going.
+    pub(crate) fn open_quoted_by(
+        &mut self,
+        node_id: &SharedString,
+        by_keyboard: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let highlights = self.highlights_of(node_id, cx);
+        let Some((first, _)) = highlights.first() else {
+            return;
+        };
+        let several_passages = highlights.iter().any(|(range, _)| range != first);
+        let incoming = self.space.read(cx).incoming_references(node_id);
+        let choices: Vec<_> = highlights
+            .iter()
+            .filter_map(|(_, key)| incoming.get(*key as usize))
+            .map(|r| (r.item_id.clone(), r.ordinal))
+            .collect();
+        let rows: Vec<_> = choices.iter().map(|_| cx.focus_handle()).collect();
+        if by_keyboard && let Some(row) = rows.first() {
+            // The post is what `sync_tree_focus` goes back to.
+            self.focus_post(node_id.clone(), window, cx);
+            window.focus(row, cx);
+        }
+        self.highlight_picker = Some(super::HighlightPicker {
+            anchor_action_id: node_id.to_string(),
+            choices,
+            several_passages,
+            rows,
+        });
+        cx.notify();
+    }
+
+    /// Close the picker of quoting posts, and say whether it was open. A reader
+    /// who was on a row with the keyboard goes back to the quoted post; one who
+    /// already has a place in the conversation is returned to it by
+    /// [`SpaceView::sync_tree_focus`].
+    pub(crate) fn close_highlight_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(picker) = self.highlight_picker.take() else {
+            return false;
+        };
+        let held = picker.rows.iter().any(|row| row.is_focused(window));
+        if held && self.tree_focus.is_none() {
+            let anchor = SharedString::from(picker.anchor_action_id);
+            if self
+                .posts
+                .iter()
+                .any(|p| p.action_id.as_ref() == Some(&anchor))
+            {
+                self.focus_post(anchor, window, cx);
+            } else {
+                self.hand_back_focus(true, window, cx);
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    /// The conversations to quote into can empty while their list holds the
+    /// keyboard; the panel around it is still there.
+    pub(crate) fn sync_quote_destination_focus(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dest) = &self.quote_destination else {
+            return;
+        };
+        if dest.list_focus.is_focused(window) && self.quote_destination_cursor(cx).is_none() {
+            let focus = dest.focus.clone();
+            window.focus(&focus, cx);
+        }
+    }
+
+    /// Keep the keyboard on a row of the open picker when the row it was on is
+    /// gone: an edit elsewhere can withdraw a quote while the picker stands.
+    pub(crate) fn sync_picker_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picker) = &self.highlight_picker else {
+            return;
+        };
+        let Some(at) = picker.rows.iter().position(|row| row.is_focused(window)) else {
+            return;
+        };
+        let last = self.picker_rows(window, cx).len().checked_sub(1);
+        if let Some(last) = last.filter(|last| at > *last) {
+            let row = picker.rows[last].clone();
+            window.focus(&row, cx);
+        }
+    }
+
+    /// The picker's keys: ↑/↓ wrap over its rows, Home/End go to the ends.
+    /// Returns whether it took the press. Enter and Space are the row's own,
+    /// Escape the view root's.
+    fn handle_picker_key(
+        &mut self,
+        ev: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(picker) = &self.highlight_picker else {
+            return false;
+        };
+        let count = self.picker_rows(window, cx).len();
+        if count == 0 || ev.keystroke.modifiers.modified() {
+            return false;
+        }
+        let at = picker.rows.iter().position(|row| row.is_focused(window));
+        let to = match (ev.keystroke.key.as_str(), at) {
+            ("home", _) | ("down", None) => 0,
+            ("end", _) | ("up", None) => count - 1,
+            ("down", Some(i)) => (i + 1) % count,
+            ("up", Some(i)) => (i + count - 1) % count,
+            _ => return false,
+        };
+        let row = picker.rows[to].clone();
+        window.focus(&row, cx);
+        cx.notify();
+        true
+    }
+
+    /// Follow a picker row. A reader who was on it with the keyboard lands on
+    /// the post it leads to when that is in this conversation, and otherwise
+    /// stays on the quoted one.
+    fn choose_picker_row(&mut self, target: String, window: &mut Window, cx: &mut Context<Self>) {
+        let held = self
+            .highlight_picker
+            .as_ref()
+            .is_some_and(|p| p.rows.iter().any(|row| row.is_focused(window)));
+        let here = self
+            .posts
+            .iter()
+            .any(|p| p.action_id.as_deref() == Some(target.as_str()));
+        self.close_highlight_picker(window, cx);
+        self.navigate_to_action(target.clone(), window, cx);
+        if held && here {
+            self.focus_post(target.into(), window, cx);
+        }
+    }
+
     /// A plain click on highlighted text in post `node_id`: one referencing
     /// post navigates straight there; several open the picker so the choice is
     /// the user's rather than a guess.
@@ -2506,6 +2697,8 @@ impl SpaceView {
                         .iter()
                         .map(|r| (r.item_id.clone(), r.ordinal))
                         .collect(),
+                    several_passages: false,
+                    rows: many.iter().map(|_| cx.focus_handle()).collect(),
                 });
                 cx.notify();
             }
@@ -2525,7 +2718,7 @@ impl SpaceView {
     /// where this window has the post, otherwise the edge's carried author
     /// identity — `(author_kind, author_label)`, the *referring* space's
     /// effective naming of that participant — read through
-    /// [`crate::space::byline_for_participant`] and, for an agent, the second
+    /// [`crate::space::Author::of`] and, for an agent, the second
     /// pass through [`SpaceView::model_display`] the gutter takes. The picker
     /// is the surface a **cross-space** backlink is most likely to appear on
     /// (a same-space referrer is on the page), and "A post in another space"
@@ -2568,13 +2761,12 @@ impl SpaceView {
             .as_deref()
             .map(str::trim)
             .filter(|t| !t.is_empty());
-        match crate::space::byline_for_participant(&reference.author_kind, &reference.author_label)
-        {
+        match Author::of(&reference.author_kind, &reference.author_label).name(cx) {
             Some(byline) => {
                 let byline = if reference.author_kind == "agent" {
                     self.model_display(&byline, cx).0
                 } else {
-                    SharedString::from(byline)
+                    byline
                 };
                 match space {
                     Some(space) => {
@@ -2681,7 +2873,11 @@ impl SpaceView {
     /// good — the picker then pending forever, invisible, still owning the
     /// keyboard. Asking here is idempotent and makes "pending" true only while
     /// something is actually going to answer.
-    pub(crate) fn close_highlight_picker_if_empty(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close_highlight_picker_if_empty(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(anchor) = self
             .highlight_picker
             .as_ref()
@@ -2696,17 +2892,15 @@ impl SpaceView {
             return;
         }
         if !self.any_choice_resolves(cx) {
-            self.highlight_picker = None;
-            cx.notify();
+            self.close_highlight_picker(window, cx);
         }
     }
 
     /// Whether any of the open picker's chosen edges is still in the index.
     ///
     /// The question the close path actually has, asked without composing a
-    /// single word: wording needs the reader's locale *and* the row's measure,
-    /// and the space observer this runs from has no window to measure in.
-    /// Whether a row exists at all is a fact about the index alone.
+    /// single word: whether a row exists at all is a fact about the index
+    /// alone.
     fn any_choice_resolves(&self, cx: &gpui::App) -> bool {
         let Some(picker) = self.highlight_picker.as_ref() else {
             return false;
@@ -2729,7 +2923,7 @@ impl SpaceView {
         window: &Window,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        self.highlight_picker.as_ref()?;
+        let picker = self.highlight_picker.as_ref()?;
         // Rows come from the live index. An empty resolution is *closed* by
         // `close_highlight_picker_if_empty` before a frame that would show it;
         // this stays as the guard that no interleaving paints an empty
@@ -2744,8 +2938,17 @@ impl SpaceView {
             .probe(
                 "space/highlight/picker",
                 gpui::Role::Group,
-                msg::space_highlight_picker_group(cx),
+                if picker.several_passages {
+                    msg::space_highlight_picker_group_post(cx)
+                } else {
+                    msg::space_highlight_picker_group(cx)
+                },
             )
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                if this.handle_picker_key(ev, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             // An opaque popover over the page (see `crate::overlay`): a click
             // on a row must not also land in the post beneath it.
             .contain_mouse(Overlay::Popover)
@@ -2759,9 +2962,8 @@ impl SpaceView {
             .border_1()
             .border_color(theme.border)
             .bg(theme.popover)
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.highlight_picker = None;
-                cx.notify();
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                this.close_highlight_picker(window, cx);
             }))
             .child(
                 div()
@@ -2781,6 +2983,13 @@ impl SpaceView {
                         gpui::Role::Button,
                         row.accessible,
                     )
+                    .when_some(picker.rows.get(idx), |d, focus| {
+                        d.track_focus(
+                            &focus
+                                .clone()
+                                .tab_stop(!crate::focus::tab_stops_suppressed()),
+                        )
+                    })
                     .w_full()
                     .px_1()
                     .py_0p5()
@@ -2813,7 +3022,7 @@ impl SpaceView {
                             .child(msg::space_highlight_picker_ordinal(cx, n))
                     }))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.navigate_to_action(target.clone(), window, cx);
+                        this.choose_picker_row(target.clone(), window, cx);
                     })),
             );
         }
@@ -2825,12 +3034,12 @@ impl SpaceView {
     /// Whether the quote-destination picker is open, and the statement it is
     /// showing (`None` while it is still a list of conversations).
     #[doc(hidden)]
-    pub fn quote_destination_for_test(&self) -> Option<Option<SharedString>> {
+    pub fn quote_destination_for_test(&self, cx: &gpui::App) -> Option<Option<SharedString>> {
         let dest = self.quote_destination.as_ref()?;
         Some(
             dest.confirming
                 .as_ref()
-                .map(|(_, title)| visibility_statement(title)),
+                .map(|(_, title)| visibility_statement(title, cx)),
         )
     }
 

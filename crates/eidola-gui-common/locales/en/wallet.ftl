@@ -15,8 +15,8 @@ wallet-expiry-explainer = Each credential can be spent until a deadline set by t
 # looks; $when is a deadline as a date and time.
 wallet-expiry-notice =
     { $count ->
-        [one] { $credits } credit expires within { $days } days, the first at { $when }. Credit unspent at its deadline is lost.
-       *[other] { $credits } credits expire within { $days } days, the first at { $when }. Credit unspent at its deadline is lost.
+        [one] { $credits } credit expires within { $days } days, the first on { $when }. Credit unspent at its deadline is lost.
+       *[other] { $credits } credits expire within { $days } days, the first on { $when }. Credit unspent at its deadline is lost.
     }
 
 # One deadline and what the wallet holds for it. $when is the deadline as a
@@ -60,8 +60,8 @@ wallet-expiry-nothing-held = No credit is waiting to be spent.
 # What was lost: everything left unspent under keys whose deadline has passed.
 wallet-expired-total =
     { $count ->
-        [one] { $credits } credit expired unspent, most recently at { $when }.
-       *[other] { $credits } credits expired unspent, most recently at { $when }.
+        [one] { $credits } credit expired unspent, most recently on { $when }.
+       *[other] { $credits } credits expired unspent, most recently on { $when }.
     }
 wallet-expired-converting =
     { $count ->

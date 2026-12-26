@@ -32,8 +32,14 @@
 //! 5. **A translation may not need a variable English does not pass** — not in
 //!    its own body and not through anything it references. The call site has no
 //!    such argument, so it could only fail at runtime.
-//! 6. **A missing translation is fine** — it renders as English (see the merge
-//!    in `runtime::bundle_for`).
+//! 6. **A missing translation builds, and is reported.** It renders as English
+//!    (see the merge in `runtime::bundle_for`), so a half-translated tree still
+//!    runs; the generated `MISSING_TRANSLATIONS` names every one, and each app's
+//!    tests require it to be empty. A message that is deliberately the same in
+//!    every language says so in its English comment, with the reason
+//!    ([`UNTRANSLATED_MARKER`]), and is then left out of that list. A marker
+//!    without a reason is refused, and so is a translation of a marked message:
+//!    one of the two is wrong.
 //!
 //! *What a pattern may contain*
 //!
@@ -107,6 +113,18 @@ use fluent_syntax::parser;
 /// same scope and add to the same total.
 pub const MAX_PLACEABLES: u32 = 100;
 
+/// The line in a source message's comment that says translations leave it out on
+/// purpose, followed by the reason:
+///
+/// ```ftl
+/// # untranslated: the product name is the same in every language
+/// about-title = Eidola
+/// ```
+///
+/// It has to be in the comment attached to the message (no blank line between),
+/// because it speaks for that one message.
+pub const UNTRANSLATED_MARKER: &str = "untranslated:";
+
 /// A pattern's resolved placeable count, kept as a *sum of parts* because what a
 /// reference costs depends on which locale's merged view resolves it.
 ///
@@ -147,6 +165,9 @@ pub struct MessageDef {
     pub preview: String,
     /// This message's resolved placeable count, unevaluated (see [`Cost`]).
     pub cost: Cost,
+    /// Why this message is the same in every language, from its comment's
+    /// [`UNTRANSLATED_MARKER`] line. Only the source locale's is read.
+    pub untranslated: Option<String>,
 }
 
 /// One term of a locale. A term body may not read variables or reference
@@ -352,6 +373,8 @@ pub fn parse_locale(tag: &str, source: &str) -> Result<LocaleDef, String> {
                 let mut refs = Refs::default();
                 walk_pattern(pattern, &mut refs)
                     .map_err(|e| format!("{tag}: message `{id}`: {e}"))?;
+                let untranslated = untranslated_reason(message.comment.as_ref())
+                    .map_err(|e| format!("{tag}: message `{id}`: {e}"))?;
                 messages.push(MessageDef {
                     id,
                     vars: refs.vars,
@@ -359,6 +382,7 @@ pub fn parse_locale(tag: &str, source: &str) -> Result<LocaleDef, String> {
                     terms: refs.terms,
                     preview: preview(pattern),
                     cost: cost_of_pattern(pattern),
+                    untranslated,
                 });
             }
             ast::Entry::Term(term) => {
@@ -423,6 +447,35 @@ pub fn parse_locale(tag: &str, source: &str) -> Result<LocaleDef, String> {
         messages,
         terms,
     })
+}
+
+/// The reason on a comment's [`UNTRANSLATED_MARKER`] line, if it has one.
+fn untranslated_reason(comment: Option<&ast::Comment<&str>>) -> Result<Option<String>, String> {
+    let Some(reason) = comment.and_then(|c| {
+        c.content
+            .iter()
+            .find_map(|line| line.trim().strip_prefix(UNTRANSLATED_MARKER))
+    }) else {
+        return Ok(None);
+    };
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Err(format!(
+            "`{UNTRANSLATED_MARKER}` needs a reason after it — say why every language \
+             reads this message as it is written here"
+        ));
+    }
+    Ok(Some(reason.to_string()))
+}
+
+/// The source messages `other` leaves untranslated without the source saying
+/// that is deliberate, in source order.
+pub fn missing_translations<'a>(en: &'a LocaleDef, other: &LocaleDef) -> Vec<&'a str> {
+    en.messages
+        .iter()
+        .filter(|m| m.untranslated.is_none() && other.message(&m.id).is_none())
+        .map(|m| m.id.as_str())
+        .collect()
 }
 
 /// Follow a term through the merged view: it must exist, and so must everything
@@ -664,6 +717,14 @@ pub fn check_translation(en: &LocaleDef, other: &LocaleDef) -> Result<(), String
                 other.tag, message.id
             ));
         };
+        if let Some(reason) = &source.untranslated {
+            return Err(format!(
+                "{}: message `{}` is marked `{UNTRANSLATED_MARKER} {reason}` in the `en` \
+                 source, but this locale translates it — remove the marker or the \
+                 translation.",
+                other.tag, message.id
+            ));
+        }
         // What the call site actually passes: the source message's own resolved
         // variables, which is what the generated accessor's parameters are.
         let passed = resolve_vars(&source.id, en, None)?;
@@ -725,6 +786,35 @@ pub fn generate(en: &LocaleDef, locales: &[LocaleDef]) -> Result<String, String>
     );
     for message in &en.messages {
         out.push_str(&format!("    {:?},\n", message.id));
+    }
+    out.push_str("];\n\n");
+
+    out.push_str(
+        "/// Every source message's variables, resolved through its references: what\n\
+         /// its accessor takes, in the accessor's order. Same order as `MESSAGE_IDS`.\n\
+         #[allow(dead_code)]\n\
+         pub const MESSAGE_VARS: &[(&str, &[&str])] = &[\n",
+    );
+    for message in &en.messages {
+        out.push_str(&format!(
+            "    ({:?}, &{:?}),\n",
+            message.id,
+            resolve_vars(&message.id, en, None)?
+        ));
+    }
+    out.push_str("];\n\n");
+
+    out.push_str(
+        "/// Every `(locale, message id)` that renders in English because the locale\n\
+         /// does not translate it and the source does not say that is deliberate\n\
+         /// (`# untranslated: <reason>` in the message's comment).\n\
+         #[allow(dead_code)]\n\
+         pub const MISSING_TRANSLATIONS: &[(&str, &str)] = &[\n",
+    );
+    for locale in locales.iter().filter(|l| l.tag != en.tag) {
+        for id in missing_translations(en, locale) {
+            out.push_str(&format!("    ({:?}, {id:?}),\n", locale.tag));
+        }
     }
     out.push_str("];\n\n");
 

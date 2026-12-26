@@ -13,6 +13,7 @@
 //!                                              BlockElement (gpui Element, one per block)
 //! ```
 
+pub mod accessibility;
 pub mod analysis;
 pub mod cjk;
 pub mod editor;
@@ -34,6 +35,7 @@ pub mod syntax;
 pub mod table;
 pub mod update;
 
+pub use accessibility::{Accessibility, AccessibilityWords};
 pub use editor::{
     Backspace, ContextMenuHandler, Copy, Cut, Delete, DeleteToLineEnd, DeleteToLineStart,
     DeleteWordBackward, DeleteWordForward, DocumentEnd, DocumentStart, Down, EditorCommand,
@@ -63,6 +65,6 @@ pub use render_spec::{
     Substitution,
 };
 pub use state::{EditorState, Selection};
-pub use style::MarkdownStyle;
+pub use style::{AlertTitles, MarkdownStyle};
 pub use syntax::{Alert, AlertKind, NodeKind, SyntaxNode, TableAlignment};
 pub use update::update;

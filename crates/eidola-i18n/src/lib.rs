@@ -9,6 +9,8 @@
 //!   rewrite security-critical text.
 //! - [`runtime`] (feature `runtime`): the merged-bundle fallback, formatting,
 //!   and locale negotiation (Chinese by script).
+//! - [`fmt`]: figures, dates, relative times and lists as each locale writes
+//!   them.
 //!
 //! The generated module calls `super::format`, `super::format_in`,
 //! `super::Args` and `super::Arg`, so each app's `i18n` module defines those
@@ -22,5 +24,6 @@ pub const SOURCE_LOCALE: &str = "en";
 pub mod build_script;
 #[cfg(feature = "codegen")]
 pub mod codegen;
+pub mod fmt;
 #[cfg(feature = "runtime")]
 pub mod runtime;

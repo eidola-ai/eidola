@@ -33,26 +33,18 @@ use gpui::{
 };
 use gpui_component::{
     ActiveTheme, StyledExt as _, h_flex,
-    input::{Input, InputState, Textarea, TextareaState},
+    input::{InputState, Textarea, TextareaState},
     v_flex,
 };
 
+use crate::i18n::msg;
 use crate::participants::{
-    NOTIFY_POLICIES, error_banner, field_label, ghost_button, ghost_button_labeled,
-    load_error_panel, mode_chip, model_display, model_field, notify_label, reasoning_field,
-    seed_field,
+    error_banner, field_label, ghost_button, ghost_button_labeled, load_error_panel, model_display,
+    model_field, name_field, notify_field, picker_value, quiet_line, reasoning_field, seed_field,
+    sync_placeholder,
 };
 use crate::probe::Probe as _;
 use crate::stores::{AgentsStore, Stores};
-
-/// The placeholder the charter field carries, so an empty one reads as a choice
-/// rather than a missing value. (Same wording as the inspector's.)
-const PROMPT_PLACEHOLDER: &str = "A short instruction for how this participant behaves.";
-
-/// What retirement does, said in full before it is done — it reaches past the
-/// library into the agent's notebook, and there is no un-retire.
-const RETIRE_NOTE: &str = "Retiring takes this agent out of the library and archives its notebook. \
-     What it has written stays where it is, and this can't be undone.";
 
 /// The in-progress edit of one shared agent — a working copy, saved whole.
 struct AgentDraft {
@@ -70,6 +62,8 @@ struct AgentDraft {
     /// Save was pressed over a seed that is not one: the field says so, and
     /// nothing is written until it is.
     seed_refused: bool,
+    /// Save was pressed over a blank name: the field says so.
+    name_refused: bool,
     /// The editor subtree's own focus handle — what the handback question is
     /// asked of. **Containment, not an enumeration of fields**: the editor holds
     /// more than its two inputs, and a predicate that lists them answers "not
@@ -223,13 +217,14 @@ impl AgentsSettingsView {
         let label = cx.new(|cx| InputState::new(window, cx).default_value(&agent.label));
         // A reveal focuses what it revealed (the Settings idiom's rule).
         label.update(cx, |s, cx| s.focus(window, cx));
+        let placeholder = msg::participants_prompt_placeholder(cx);
         let system_prompt = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 8)
-                .placeholder(PROMPT_PLACEHOLDER)
+                .placeholder(placeholder)
                 .default_value(agent.system_prompt.clone().unwrap_or_default())
         });
-        let random = crate::i18n::msg::participants_seed_placeholder(cx);
+        let random = msg::participants_seed_placeholder(cx);
         let seed = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(random)
@@ -241,6 +236,7 @@ impl AgentsSettingsView {
             system_prompt,
             seed,
             seed_refused: false,
+            name_refused: false,
             focus: cx.focus_handle(),
             model_ref: agent.model_ref.clone(),
             notify_policy: agent.notify_policy.clone(),
@@ -307,6 +303,20 @@ impl AgentsSettingsView {
         }
     }
 
+    /// Escape closes what is open over the pane and nothing else: the model
+    /// list, then an armed retirement. An open editor holds typing, so leaving
+    /// it stays a deliberate Cancel.
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.draft.as_ref().is_some_and(|d| d.picker_open) {
+            self.toggle_picker(cx);
+        } else if self.retiring.is_some() {
+            self.cancel_retire(window, cx);
+        } else {
+            return false;
+        }
+        true
+    }
+
     pub fn select_model(&mut self, model_id: &str, cx: &mut Context<Self>) {
         if let Some(draft) = self.draft.as_mut() {
             draft.model_ref = Some(model_id.to_string());
@@ -326,7 +336,10 @@ impl AgentsSettingsView {
         if label.is_empty() {
             // Keep the editor open; app-core would refuse an empty label, and
             // not sending saves the round trip.
+            draft.name_refused = true;
+            draft.label.update(cx, |s, cx| s.focus(window, cx));
             self.draft = Some(draft);
+            cx.notify();
             return;
         }
         // A seed that is not one keeps the editor open, saying so, and writes
@@ -334,6 +347,7 @@ impl AgentsSettingsView {
         let Some(seed) = eidola_app_core::parse_participant_seed(&draft.seed.read(cx).value())
         else {
             draft.seed_refused = true;
+            draft.seed.update(cx, |s, cx| s.focus(window, cx));
             self.draft = Some(draft);
             cx.notify();
             return;
@@ -415,8 +429,14 @@ impl Render for AgentsSettingsView {
         // head of `render` for the same reason the inspector's editor is: the
         // unmount is not a verb anyone pressed.
         self.sync_open_forms(window, cx);
+        if let Some(draft) = &self.draft {
+            let charter = msg::participants_prompt_placeholder(cx);
+            sync_placeholder(&draft.system_prompt, charter, window, cx);
+            let random = msg::participants_seed_placeholder(cx);
+            sync_placeholder(&draft.seed, random, window, cx);
+        }
 
-        let theme = cx.theme();
+        let theme = cx.theme().clone();
         let agents = self.agents(cx);
         // Refusals are keyed per agent and render under their own rows — except
         // in the failed-load branch below, which owns the whole body and would
@@ -425,12 +445,20 @@ impl Render for AgentsSettingsView {
             let store = self.agents_store.read(cx);
             agents
                 .iter()
-                .filter_map(|a| store.op_error(&a.id).map(|e| (a.clone(), e.to_string())))
+                .filter_map(|a| {
+                    store
+                        .op_error(&a.id)
+                        .map(|e| (a.clone(), crate::error_copy::text(e, cx).to_string()))
+                })
                 .collect()
         };
         let (load_error, has_value) = {
             let cell = self.agents_store.read(cx).agents();
-            (cell.error().map(|e| e.to_string()), cell.has_value())
+            (
+                cell.error()
+                    .map(|e| crate::error_copy::text(e, cx).to_string()),
+                cell.has_value(),
+            )
         };
 
         let mut col = v_flex()
@@ -445,7 +473,16 @@ impl Render for AgentsSettingsView {
             // reader lost the pane. The same fix the Backends pane carries,
             // whose shape this borrowed: a landmark it was owed anyway.
             // `Region` is a container role, so it adds no tab stop.
-            .probe("settings/agents/pane", gpui::Role::Region, "Agents")
+            .probe(
+                "settings/agents/pane",
+                gpui::Role::Region,
+                msg::agents_title(cx),
+            )
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" && this.escape(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .px_6()
             .py_5()
             .gap_3()
@@ -455,18 +492,9 @@ impl Render for AgentsSettingsView {
                     .text_color(theme.muted_foreground)
                     .text_sm()
                     .font_medium()
-                    .child("Agents"),
+                    .child(msg::agents_title(cx)),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground.opacity(0.8))
-                    .child(
-                        "Agents you have shared are one colleague across every space they join. \
-                         What you set here they carry everywhere; a space can still override it \
-                         for itself.",
-                    ),
-            );
+            .child(quiet_line("settings/agents/lead", msg::agents_lead(cx), cx));
 
         // "Failed is not empty": a failed *initial* read must not render as an
         // empty library with a plausible "share one from a space" invitation —
@@ -475,9 +503,9 @@ impl Render for AgentsSettingsView {
             let err = load_error.clone().unwrap_or_default();
             col = col.child(load_error_panel(
                 "settings/agents/retry",
-                "Couldn't load your shared agents.",
+                msg::agents_load_failed(cx),
                 &err,
-                "Retry",
+                msg::participants_retry(cx),
                 cx,
                 cx.listener(|this, _, _, cx| this.retry_load(cx)),
             ));
@@ -497,13 +525,7 @@ impl Render for AgentsSettingsView {
         // readout is the Participants section's idiom, matched here.
         if !has_value {
             return col.child(
-                div()
-                    .id("agents-loading")
-                    .probe("settings/agents/loading", gpui::Role::Label, "Loading…")
-                    .py_4()
-                    .text_xs()
-                    .text_color(theme.muted_foreground.opacity(0.8))
-                    .child("Loading…"),
+                quiet_line("settings/agents/loading", msg::participants_loading(cx), cx).py_4(),
             );
         }
 
@@ -514,7 +536,7 @@ impl Render for AgentsSettingsView {
                     .probe(
                         "settings/agents/empty",
                         gpui::Role::Label,
-                        "No shared agents yet",
+                        msg::agents_empty(cx),
                     )
                     .py_4()
                     .text_sm()
@@ -522,15 +544,23 @@ impl Render for AgentsSettingsView {
                     // The invitation names the actual door, since there is no
                     // "new agent" here: an agent becomes shared by being shared
                     // *from a conversation it already works in*.
-                    .child(
-                        "No shared agents yet. Open a space's inspector and choose \
-                         “Share this agent…” to give one a life beyond that conversation.",
-                    ),
+                    .child(msg::agents_empty(cx)),
             );
-        }
-
-        for agent in &agents {
-            col = col.child(self.render_row(agent, cx));
+        } else {
+            let count = agents.len();
+            let mut list = v_flex()
+                .id("agents-list")
+                .probe(
+                    "settings/agents/list",
+                    gpui::Role::List,
+                    msg::agents_list(cx),
+                )
+                .w_full()
+                .gap_3();
+            for (i, agent) in agents.iter().enumerate() {
+                list = list.child(self.render_row(agent, (i, count), window, cx));
+            }
+            col = col.child(list);
         }
 
         // A refresh failure over rows we still hold: keep them, say so quietly.
@@ -538,13 +568,17 @@ impl Render for AgentsSettingsView {
             col = col.child(
                 div()
                     .id("agents-retry")
-                    .probe("settings/agents/retry", gpui::Role::Button, "Retry")
+                    .probe(
+                        "settings/agents/retry",
+                        gpui::Role::Button,
+                        msg::participants_refresh_failed(cx),
+                    )
                     .mt_1()
                     .cursor_pointer()
                     .text_xs()
                     .text_color(theme.link)
                     .hover(|s| s.text_color(theme.foreground))
-                    .child("Couldn't refresh — retry")
+                    .child(msg::participants_refresh_failed(cx))
                     .on_click(cx.listener(|this, _, _, cx| this.retry_load(cx))),
             );
         }
@@ -637,7 +671,7 @@ impl AgentsSettingsView {
             .probe(
                 SharedString::from(format!("settings/agents/{id}/error")),
                 gpui::Role::Alert,
-                SharedString::from(format!("{subject}: {err}")),
+                crate::error_copy::about(subject.clone(), err.to_string(), cx),
             )
             .w_full()
             .gap_2()
@@ -650,7 +684,7 @@ impl AgentsSettingsView {
                     .probe(
                         SharedString::from(format!("settings/agents/{id}/error/dismiss")),
                         gpui::Role::Button,
-                        SharedString::from(format!("Dismiss the message about {subject}")),
+                        msg::agents_dismiss_name(cx, subject),
                     )
                     .cursor_pointer()
                     .text_color(theme.muted_foreground)
@@ -665,8 +699,15 @@ impl AgentsSettingsView {
     }
 
     /// One agent: the resting row, plus whichever of its two forms is open.
-    fn render_row(&self, agent: &GlobalAgentInfo, cx: &Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+    /// `position` is its zero-based place in the list and the list's length.
+    fn render_row(
+        &self,
+        agent: &GlobalAgentInfo,
+        position: (usize, usize),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
         let id = agent.id.clone();
         let subject = agent.label.clone();
         let editing = self.editing_agent() == Some(id.as_str());
@@ -676,17 +717,14 @@ impl AgentsSettingsView {
         // it answers. `model · backend` comes from the shared helper, so the
         // backend — the billing difference — is named at rest here exactly as it
         // is in a space.
-        let model = match agent.model_ref.as_deref() {
+        let policy = agent.notify_policy.clone();
+        let summary = match agent.model_ref.as_deref() {
             Some(m) => {
                 let (name, backend) = model_display(&self.stores, m, cx);
-                format!("{name} · {backend}")
+                msg::agents_summary(cx, policy, picker_value(&name, Some(&backend)).to_string())
             }
-            None => "no model set".to_string(),
+            None => msg::agents_summary_no_model(cx, policy),
         };
-        let summary = SharedString::from(format!(
-            "{model} · responds {}",
-            notify_label(&agent.notify_policy)
-        ));
 
         let mut wrap = v_flex()
             .w_full()
@@ -703,6 +741,8 @@ impl AgentsSettingsView {
                         SharedString::from(subject.clone()),
                         summary.clone(),
                     )
+                    .aria_position_in_set(position.0)
+                    .aria_size_of_set(position.1)
                     .w_full()
                     .gap_3()
                     .items_start()
@@ -727,7 +767,7 @@ impl AgentsSettingsView {
             );
 
         if editing {
-            wrap = wrap.child(self.render_editor(agent, cx));
+            wrap = wrap.child(self.render_editor(agent, window, cx));
         }
         if retiring {
             wrap = wrap.child(self.render_retire_confirm(agent, cx));
@@ -737,7 +777,7 @@ impl AgentsSettingsView {
             .agents_store
             .read(cx)
             .op_error(&agent.id)
-            .map(str::to_string)
+            .map(|e| crate::error_copy::text(e, cx).to_string())
         {
             wrap = wrap.child(self.render_op_error(agent, &err, cx));
         }
@@ -752,6 +792,7 @@ impl AgentsSettingsView {
         editing: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        let retiring = self.retiring.as_deref() == Some(agent.id.as_str());
         let id_edit = agent.id.clone();
         let id_retire = agent.id.clone();
         let subject = agent.label.clone();
@@ -770,44 +811,64 @@ impl AgentsSettingsView {
                 el.child(ghost_button_labeled(
                     SharedString::from(format!("agent-notebook-{notebook_probe}")),
                     SharedString::from(format!("settings/agents/{notebook_probe}/notebook")),
-                    "Notebook",
-                    format!("Open {subject_notebook}'s notebook"),
+                    msg::agents_notebook(cx),
+                    msg::agents_notebook_name(cx, subject_notebook),
                     false,
                     cx,
                     cx.listener(move |this, _, _, cx| this.open_notebook(space_id.clone(), cx)),
                 ))
             })
-            .child(ghost_button_labeled(
-                SharedString::from(format!("agent-edit-{id_edit}")),
-                SharedString::from(format!("settings/agents/{id_edit}/edit")),
-                if editing { "Close" } else { "Edit" },
-                if editing {
-                    format!("Close {subject}")
-                } else {
-                    format!("Edit {subject}")
-                },
-                false,
-                cx,
-                cx.listener(move |this, _, window, cx| this.toggle_edit(&id_edit, window, cx)),
-            ))
-            .child(ghost_button_labeled(
-                SharedString::from(format!("agent-retire-{id_retire}")),
-                SharedString::from(format!("settings/agents/{id_retire}/retire")),
-                "Retire",
-                format!("Retire {subject_retire}"),
-                false,
-                cx,
-                cx.listener(move |this, _, window, cx| this.arm_retire(&id_retire, window, cx)),
-            ))
+            .child(
+                ghost_button_labeled(
+                    SharedString::from(format!("agent-edit-{id_edit}")),
+                    SharedString::from(format!("settings/agents/{id_edit}/edit")),
+                    if editing {
+                        msg::agents_close(cx)
+                    } else {
+                        msg::participants_edit(cx)
+                    },
+                    if editing {
+                        msg::agents_close_name(cx, subject)
+                    } else {
+                        msg::participants_edit_name(cx, subject)
+                    },
+                    false,
+                    cx,
+                    cx.listener(move |this, _, window, cx| this.toggle_edit(&id_edit, window, cx)),
+                )
+                .aria_expanded(editing),
+            )
+            .child(
+                ghost_button_labeled(
+                    SharedString::from(format!("agent-retire-{id_retire}")),
+                    SharedString::from(format!("settings/agents/{id_retire}/retire")),
+                    msg::agents_retire(cx),
+                    msg::agents_retire_name(cx, subject_retire),
+                    false,
+                    cx,
+                    cx.listener(move |this, _, window, cx| this.arm_retire(&id_retire, window, cx)),
+                )
+                .aria_expanded(retiring),
+            )
     }
 
-    fn render_editor(&self, agent: &GlobalAgentInfo, cx: &Context<Self>) -> gpui::AnyElement {
-        let theme = cx.theme();
+    fn render_editor(
+        &self,
+        agent: &GlobalAgentInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = cx.theme().clone();
         let Some(draft) = self.draft.as_ref() else {
             return div().into_any_element();
         };
         v_flex()
             .id("agent-editor")
+            .probe(
+                "settings/agents/editor",
+                gpui::Role::Group,
+                msg::agents_editor_name(cx, agent.label.clone()),
+            )
             .track_focus(&draft.focus)
             .w_full()
             .p_3()
@@ -816,35 +877,29 @@ impl AgentsSettingsView {
             .border_1()
             .border_color(theme.border)
             .bg(theme.secondary.opacity(0.3))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground.opacity(0.8))
-                    // The one thing an editor here has to say that a space's
-                    // does not: this reaches every space.
-                    .child(
-                        "These are the agent's own settings — every space it is in follows them, \
-                         except where that space set its own.",
-                    ),
-            )
-            .child(field_label("Name", cx))
-            .child(
-                div()
-                    .id("agent-name-wrap")
-                    .probe_bounds("settings/agents/editor/name", gpui::Role::TextInput, "Name")
-                    .child(
-                        Input::new(&draft.label)
-                            .aria_label("Name")
-                            .py(crate::theme::INPUT_PY),
-                    ),
-            )
-            .child(field_label("Model", cx))
+            // The one thing an editor here has to say that a space's does not:
+            // this reaches every space.
+            .child(quiet_line(
+                "settings/agents/editor/lead",
+                msg::agents_editor_lead(cx),
+                cx,
+            ))
+            .child(name_field(
+                &draft.label,
+                msg::participants_name(cx),
+                draft.name_refused,
+                "agent-name-wrap",
+                "settings/agents/editor/name",
+                cx,
+            ))
+            .child(field_label(&msg::participants_model_label(cx), cx))
             .child(model_field(
                 &self.stores,
                 draft.model_ref.as_deref(),
                 draft.picker_open,
                 "settings/agents/editor/model".into(),
                 &self.picker_scroll,
+                window,
                 cx,
                 |this: &mut Self, _, _, cx| this.toggle_picker(cx),
                 |id, this: &mut Self, cx| this.select_model(id, cx),
@@ -865,19 +920,25 @@ impl AgentsSettingsView {
                 "settings/agents/editor",
                 cx,
             ))
-            .child(field_label("Charter", cx))
+            .child(field_label(&msg::agents_charter(cx), cx))
             .child(
                 div()
                     .id("agent-prompt-wrap")
                     .probe_bounds(
                         "settings/agents/editor/system-prompt",
                         gpui::Role::TextInput,
-                        "Charter",
+                        msg::agents_charter(cx),
                     )
-                    .child(Textarea::new(&draft.system_prompt).aria_label("Charter")),
+                    .child(Textarea::new(&draft.system_prompt).aria_label(msg::agents_charter(cx))),
             )
-            .child(field_label("Responds", cx))
-            .child(self.render_notify(&draft.notify_policy, cx))
+            .child(field_label(&msg::participants_responds(cx), cx))
+            .child(notify_field(
+                &draft.notify_policy,
+                "agent",
+                "settings/agents/editor",
+                cx,
+                |policy, this: &mut Self, cx| this.set_draft_notify(policy, cx),
+            ))
             .child(
                 h_flex()
                     .gap_2()
@@ -885,7 +946,7 @@ impl AgentsSettingsView {
                     .child(ghost_button(
                         "agent-editor-cancel".into(),
                         "settings/agents/editor/cancel".into(),
-                        "Cancel",
+                        msg::participants_cancel(cx),
                         false,
                         cx,
                         cx.listener(|this, _, window, cx| this.cancel_edit(window, cx)),
@@ -893,29 +954,14 @@ impl AgentsSettingsView {
                     .child(ghost_button_labeled(
                         "agent-editor-save".into(),
                         "settings/agents/editor/save".into(),
-                        "Save",
-                        format!("Save {}", agent.label),
+                        msg::participants_save(cx),
+                        msg::agents_save_name(cx, agent.label.clone()),
                         true,
                         cx,
                         cx.listener(|this, _, window, cx| this.save_edit(window, cx)),
                     )),
             )
             .into_any_element()
-    }
-
-    fn render_notify(&self, current: &str, cx: &Context<Self>) -> impl IntoElement {
-        let mut row = h_flex().gap_1().flex_wrap();
-        for (value, label) in NOTIFY_POLICIES {
-            row = row.child(mode_chip(
-                SharedString::from(format!("agent-notify-{value}")),
-                SharedString::from(format!("settings/agents/editor/notify/{value}")),
-                SharedString::from(label),
-                current == value,
-                cx,
-                cx.listener(move |this, _, _, cx| this.set_draft_notify(value, cx)),
-            ));
-        }
-        row
     }
 
     /// The two-step retire confirm (the Account pane's shape — an armed
@@ -930,6 +976,11 @@ impl AgentsSettingsView {
         let subject = agent.label.clone();
         v_flex()
             .id("agent-retire-confirm")
+            .probe(
+                format!("settings/agents/{}/retire/form", agent.id),
+                gpui::Role::Group,
+                msg::agents_retire_name(cx, subject.clone()),
+            )
             .track_focus(&self.retire_focus)
             .w_full()
             .p_3()
@@ -944,11 +995,11 @@ impl AgentsSettingsView {
                     .probe(
                         format!("settings/agents/{}/retire/note", agent.id),
                         gpui::Role::Label,
-                        RETIRE_NOTE,
+                        msg::agents_retire_note(cx),
                     )
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(RETIRE_NOTE),
+                    .child(msg::agents_retire_note(cx)),
             )
             .child(
                 h_flex()
@@ -957,8 +1008,8 @@ impl AgentsSettingsView {
                     .child(ghost_button_labeled(
                         "agent-retire-cancel".into(),
                         SharedString::from(format!("settings/agents/{}/retire/cancel", agent.id)),
-                        "Keep",
-                        format!("Keep {subject}"),
+                        msg::agents_retire_cancel(cx),
+                        msg::agents_retire_cancel_name(cx, subject),
                         false,
                         cx,
                         cx.listener(|this, _, window, cx| this.cancel_retire(window, cx)),
@@ -966,8 +1017,8 @@ impl AgentsSettingsView {
                     .child(ghost_button_labeled(
                         "agent-retire-confirm-button".into(),
                         SharedString::from(format!("settings/agents/{}/retire/confirm", agent.id)),
-                        "Retire",
-                        format!("Retire {}", agent.label),
+                        msg::agents_retire(cx),
+                        msg::agents_retire_name(cx, agent.label.clone()),
                         true,
                         cx,
                         cx.listener(|this, _, window, cx| this.confirm_retire(window, cx)),

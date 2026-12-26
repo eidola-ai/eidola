@@ -76,6 +76,26 @@ impl RecentDocuments {
     }
 }
 
+/// What the menu calls each of `paths`: its file name, and its folder too
+/// where two documents share a name.
+pub fn menu_names(paths: &[PathBuf]) -> Vec<String> {
+    let name = |path: &Path| match path.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => path.display().to_string(),
+    };
+    paths
+        .iter()
+        .map(|path| {
+            let own = name(path);
+            let shared = paths.iter().filter(|other| name(other) == own).count() > 1;
+            match path.parent() {
+                Some(folder) if shared => format!("{own} — {}", folder.display()),
+                _ => own,
+            }
+        })
+        .collect()
+}
+
 fn parse(s: &str) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     for line in s.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -91,6 +111,15 @@ fn parse(s: &str) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn documents_that_share_a_name_are_told_apart_by_folder() {
+        let paths = ["/work/todo.md", "/home/todo.md", "/home/a.md"].map(PathBuf::from);
+        assert_eq!(
+            menu_names(&paths),
+            ["todo.md — /work", "todo.md — /home", "a.md"]
+        );
+    }
 
     #[test]
     fn the_newest_document_leads_and_a_reopen_moves_it_up() {

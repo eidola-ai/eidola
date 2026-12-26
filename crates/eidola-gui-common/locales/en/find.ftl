@@ -18,9 +18,8 @@ find-next = Next match
 # Closes the bar and clears the highlights.
 find-close = Close find
 # The index readout beside the arrows. It is an index rather than a running
-# total because stepping wraps: 1 of 3 → 2 of 3 → 3 of 3 → 1 of 3. Digits are
-# unlocalized (nothing registers a Fluent NUMBER function — see the
-# localization doctrine).
+# total because stepping wraps: 1 of 3 → 2 of 3 → 3 of 3 → 1 of 3. Both
+# figures arrive already grouped for the reader's language.
 find-count = { $index } of { $total }
 # The same readout when the query matches nothing on the visible branch.
 # Deliberately not "0 of 0", which reads as a position that exists.

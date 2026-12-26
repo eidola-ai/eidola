@@ -3,8 +3,7 @@
 # not be carried the way it was set to go (src/network_copy.rs).
 #
 # English is the source locale: every message must exist here. The pane's nav
-# label is not here: it is an English literal beside the others, and the nav
-# row's probe name derives from it.
+# label is with the other panes', in menus.ftl.
 #
 # Several messages select on a token rather than taking a translated word:
 # `$route` and `$transport` are `direct`, `tor` or `socks5h`; `$kind`,

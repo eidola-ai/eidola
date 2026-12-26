@@ -21,9 +21,9 @@ crate-type = ["cdylib", "rlib"]
 self-test = ["dep:sha2"]
 # Development bundles only (`mobile/build-bundle.sh --dev-backend URL`): seat
 # the default agent on an OpenAI-compatible server the developer names
-# (`mobile/tools/openai_stub.py`), and mirror every probe into the page as an
-# invisible labelled element, so the UI tests (XCUITest, UIAutomator) can find
-# what they tap; and may take its update from a fixture release the UI tests
+# (`mobile/tools/openai_stub.py`), and expose every probe's name as its
+# accessibility id, so the UI tests (XCUITest, UIAutomator) can find what they
+# tap; and may take its update from a fixture release the UI tests
 # serve (`src/fixture.rs`). A release bundle carries none of it.
 dev = ["dep:sha2"]
 

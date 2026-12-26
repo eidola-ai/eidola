@@ -9,3 +9,4 @@ library-refresh-failed = 无法刷新——重试
 library-retry = 重试
 
 library-settings = 设置
+library-loading = 正在加载你的对话…

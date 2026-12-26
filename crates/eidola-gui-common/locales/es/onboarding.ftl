@@ -29,15 +29,15 @@ onboarding-control-body =
 
     Tú y solo tú tienes el control: ni nosotros, ni los operadores que gestionan el hardware:
 
-    - **Solo tú puedes leer, conservar o perfilar tus interacciones.** Tus datos se descifran únicamente dentro de enclaves sellados y atestiguados por hardware, que no conservan nada, y la parte de Eidola que gestiona el pago está separada criptográficamente de la que atiende tus solicitudes.
-    - **Solo tú puedes actualizar Eidola, tanto en tu equipo como en el servidor.** Nada cambia hasta que tu cliente verifica una nueva versión y tú decides confiar en ella.
+    - **Solo tú puedes leer o conservar tus interacciones, o elaborar un perfil a partir de ellas.** Tus datos se descifran únicamente dentro de enclaves sellados y atestiguados por hardware, que no conservan nada, y la parte de Eidola que gestiona el pago está separada criptográficamente de la que atiende tus solicitudes.
+    - **Solo tú puedes actualizar Eidola, tanto en tu dispositivo como en el servidor.** Nada cambia hasta que tu cliente verifica una nueva versión y tú decides confiar en ella.
 
     No confíes ciegamente en lo que decimos; compruébalo. Si no sabes cómo evaluar nuestro código y nuestra arquitectura, **pide la opinión de la persona más técnica en la que ya confíes**.
 
 onboarding-responsibility-body =
     ## *Tu* responsabilidad
 
-    Eidola es una herramienta que te facilita ejecutar modelos de IA sin conocimientos técnicos muy especializados ni hardware caro. Nadie está mirando por encima de tu hombro, así que es fundamental que entiendas lo siguiente:
+    Eidola es una herramienta que te facilita ejecutar modelos de IA sin conocimientos técnicos muy especializados ni hardware caro. Nadie supervisa lo que haces, así que es fundamental que entiendas lo siguiente:
 
     - Vas a ejecutar modelos de IA, que en el fondo son conjuntos de probabilidades. Los modelos que Eidola ejecuta se pueden descargar y usar libremente, con o sin Eidola.
     - Incluso los mejores modelos son falibles. Pueden ser asombrosamente útiles, pero cometen errores y pueden comportarse de forma inesperada. Es matemáticamente imposible evaluar cómo se comportará un modelo grande en todos los escenarios posibles.
@@ -48,7 +48,7 @@ onboarding-get-started-body =
 
     Necesitarás créditos para ejecutar modelos.
 
-    Tu cuenta no es más que un identificador aleatorio: comprar crédito es el único paso que toca un método de pago, e incluso entonces [no podemos, por construcción, vincular tus solicitudes con él]({ $unlinkability }).
+    Tu cuenta no es más que un identificador aleatorio: comprar crédito es el único paso en el que interviene un método de pago, e incluso entonces [no podemos, por construcción, vincular tus solicitudes con él]({ $unlinkability }).
 
 onboarding-create-account-body =
     ## Crear una cuenta
@@ -70,7 +70,7 @@ onboarding-purchase-body =
 
     Elige un plan o compra créditos directamente. Usamos Stripe para procesar los pagos.
 
-    Los créditos de suscripción duran su periodo de facturación; las compras puntuales duran un año. Los créditos no usados y no caducados son reembolsables si los solicitas.
+    Los créditos de suscripción duran su periodo de facturación; las compras puntuales duran un año. Los créditos no usados y no caducados son reembolsables si lo solicitas.
 
 onboarding-back = Ir a la diapositiva anterior
 
@@ -81,7 +81,7 @@ onboarding-cta-existing-account = Ya tengo una cuenta.
 onboarding-cta-skip-account = Continuar sin cuenta: solo modelos en el dispositivo.
 
 onboarding-consent-agree = Acepto los documentos { -fixed-terms-of-service } y { -fixed-privacy-policy }.
-onboarding-terms-loading = Comprobando los documentos actuales…
+onboarding-terms-loading = Comprobando los documentos vigentes…
 onboarding-terms-retry = Reintentar
 
 onboarding-link-external = { $label } ↗
@@ -98,13 +98,13 @@ onboarding-copy = Copiar
 onboarding-copy-label = Copiar { $label }
 onboarding-new-account-note = Solo sirve para añadir y consumir créditos. Si pierdes el secreto de la cuenta, no se puede recuperar y tendrás que crear una cuenta nueva.
 onboarding-cta-saved = Ya lo he guardado en algún sitio.
-onboarding-create-not-saved = Tu cuenta se creó, pero no se pudo guardar aquí ({ $reason }). Esta es la única copia de su secreto: copia ambos ahora y, cuando se resuelva, vincúlalos con «Ya tengo una cuenta.».
-onboarding-create-recovery-file = También se guardó una copia en { $path }. Borra ese archivo cuando hayas vinculado la cuenta.
+onboarding-create-not-saved = Tu cuenta se creó, pero no se pudo guardar aquí («{ $reason }»). Esta es la única copia de su secreto: copia ambos ahora y, cuando se resuelva, vincúlalos con «Ya tengo una cuenta.».
+onboarding-create-recovery-file = También se guardó una copia en { $path }. Elimina ese archivo cuando hayas vinculado la cuenta.
 
 onboarding-cta-verify = Consultar el saldo de la cuenta.
 onboarding-cta-verify-pending = Comprobando…
 onboarding-verify-missing-credentials = Introduce tanto el ID como el secreto de la cuenta.
-onboarding-verify-unverifiable = No hemos podido verificar esa cuenta. Comprueba el ID y el secreto, o crea una cuenta nueva.
+onboarding-verify-unverifiable = No se pudo verificar esa cuenta. Comprueba el ID y el secreto, o crea una cuenta nueva.
 onboarding-verified-balance =
     { $count ->
         [one] Esta cuenta es válida y tiene un saldo de { $credits } crédito.
@@ -113,10 +113,13 @@ onboarding-verified-balance =
 onboarding-cta-existing-purchase = Quiero comprar más créditos.
 onboarding-cta-existing-done = Esto me sirve.
 
-onboarding-purchase-checkout-note = El pago se abre en tu navegador; el crédito llega a esta cuenta.
-onboarding-purchase-subscribed-note = Esta cuenta ya tiene una suscripción: gestiónala en Settings ▸ Account. Aun así, aquí puedes añadir crédito puntual.
+onboarding-purchase-checkout-note = La página de pago se abre en tu navegador; el crédito llega a esta cuenta.
+onboarding-purchase-subscribed-note = Esta cuenta ya tiene una suscripción: gestiónala en Ajustes ▸ Cuenta. Aun así, aquí puedes añadir crédito puntual.
 onboarding-purchase-loading = Cargando planes…
 onboarding-purchase-none-topups = Ahora mismo no hay recargas puntuales disponibles.
 onboarding-purchase-none-plans = Ahora mismo no hay planes disponibles.
 onboarding-checkout-stale-mint = La cuenta cambió mientras se preparaba, así que no se abrió nada. Inténtalo de nuevo.
 onboarding-cta-purchase-later = Compraré créditos más adelante.
+
+onboarding-step = Paso { $number }: { $title }
+onboarding-link-unlinkability = Garantías de privacidad: desvinculación

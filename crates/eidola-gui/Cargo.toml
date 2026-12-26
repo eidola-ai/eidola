@@ -70,6 +70,7 @@ tokio = { version = "1", features = ["sync", "signal", "time", "net", "io-util",
 # pair, and the two coexist (both are just the Objective-C runtime). Versions
 # mirror what gpui's dependency tree already resolves, so cargo unifies.
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = [
     "NSAlert",
@@ -86,9 +87,22 @@ objc2-app-kit = { version = "0.3", features = [
     "NSStatusBarButton",
     "NSStatusItem",
     "NSView",
+    "NSWorkspace",
 ] }
-objc2-foundation = { version = "0.3", features = ["NSError", "NSString"] }
+objc2-foundation = { version = "0.3", features = [
+    "NSError",
+    "NSNotification",
+    "NSOperation",
+    "NSString",
+    "block2",
+] }
 objc2-service-management = { version = "0.3", features = ["SMAppService"] }
+
+# The desktop portal's reduced-motion setting (`src/motion.rs`), over the
+# connection library gpui already uses for the portal's appearance.
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "settings"] }
+futures-util = { version = "0.3", default-features = false }
 
 [dev-dependencies]
 # app-core's test seams for behavior tests over a real core (a fixture model
@@ -99,6 +113,10 @@ eidola-app-core = { path = "../eidola-app-core", features = ["test-support"] }
 # the build-error contract is asserted by tests rather than by committing
 # deliberately-broken FTL.
 eidola-i18n = { path = "../eidola-i18n", features = ["codegen", "runtime"] }
+# `tests/ui/hardcoded_strings.rs` parses the apps' source to find English written
+# into it; the span locations are how it names a line.
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "2", features = ["full", "visit"] }
 # Pulls in `VisualTestAppContext` and `Window::render_to_image`. Cargo unifies
 # this with the regular `gpui` dep, so feature flags merge for dev/test builds
 # — and for examples, which is how `examples/driver.rs` reaches the visual

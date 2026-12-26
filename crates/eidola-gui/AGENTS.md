@@ -34,11 +34,13 @@ Native gpui client. Read root `AGENTS.md`, `crates/eidola-app-core/AGENTS.md`, a
 
 - **Compile-time Fluent only — never runtime-loaded.** The shared crate's `build.rs` embeds its `locales/<tag>/*.ftl` as typed `i18n::msg::*` accessors (security boundary: binary hash is trust root).
 - `eidola-i18n` validates FTL, canonical tags, IDs, variables, cycles, and Fluent's 100-placeable limit; `-fixed-` terms cannot be overridden.
+- Every message ships in every locale: `# untranslated: <reason>` in the English comment is the only exception. `tests/ui/hardcoded_strings.rs` refuses English in app source unless `// not localized: <reason>` marks it; figures, dates, relative times, and lists go through `i18n::fmt`.
+- **Errors:** stores and views hold the typed `AppError`; render words it with `error_copy::text` (`crates/eidola-gui-common/src/error_copy.rs`), never `to_string()`.
 
 ## macOS UX & `.app` bundling
 
 - **Init order (`src/lib.rs`):** `gpui_component::init` → `install_keybindings` → `install_menus` (`set_menus` snapshots shortcuts; binding after `init` lets `secondary-f` beat `Input`'s `cmd-f`).
-- Use `secondary_key_binding`, keep a literal `"Window"` menu (`setWindowsMenu_`), `cx.defer` `Minimize`/`Zoom`, and register `CloseWindow` per-view.
+- Use `secondary_key_binding`, keep `WINDOW_MENU_INDEX` on the Window menu (`setWindowsMenu:` takes it by position; gpui only knows the English name), `cx.defer` `Minimize`/`Zoom`, and register `CloseWindow` per-view.
 - **`.app` bundle required:** Bare `cargo run -p eidola-gui` breaks shortcuts with no key window. Use `just build gui` / `just run gui` (`scripts/package-gui-app.sh`; `Contents/MacOS/` bundles `Eidola`, `eidola-cli`, `llama-server`; `ai.eidola.app.macos`).
 
 ## Linux Wayland-only CSD (`src/chrome.rs`)
@@ -49,7 +51,7 @@ Native gpui client. Read root `AGENTS.md`, `crates/eidola-app-core/AGENTS.md`, a
 
 ## `gpui` / `gpui-component` pinning
 
-- Exact `=` pins in lockstep with `gpui-markdown-editor` (`gpui-component`, `gpui-kit-assets`, `gpui-pre*`). `[patch.crates-io]` carries `eidola-ai/gpui-component` (border opt-out) and `eidola-ai/zed` (gpui-pre export: Rust 1.97 + iOS `touchend`); `pulldown-cmark` tracks `eidola-ai/pulldown-cmark` (`eidola`).
+- Exact `=` pins in lockstep with `gpui-markdown-editor` (`gpui-component`, `gpui-kit-assets`, `gpui-pre*`). `[patch.crates-io]` carries `eidola-ai/gpui-component` (border opt-out) and `eidola-ai/zed` (gpui-pre export: Rust 1.97, iOS `touchend`, web + test accessibility); `pulldown-cmark` tracks `eidola-ai/pulldown-cmark` (`eidola`).
 - On `gpui-pre*` bumps, hash-verify `.crate` files against Zed and run the editor suite in parallel.
 - **Fork tag rule:** Tag the locked SHA `pin-<shortsha>` before force-pushing any rebased `eidola-ai` fork branch (`gpui-component`, `zed`, `pulldown-cmark`, `turso`).
 
@@ -58,4 +60,4 @@ Native gpui client. Read root `AGENTS.md`, `crates/eidola-app-core/AGENTS.md`, a
 - **CI (`cargo test -p eidola-gui`):** `tests/behavior.rs`, `tests/stores.rs` (bind `Backing` guard to drain tokio), `tests/probe.rs` (AccessKit + opt-out scan).
 - **Local macOS:** `tests/visual.rs` (`just render-snapshots[-update]`), `examples/driver.rs` (`just driver`), `crates/eidola-gui/manual-verification.md`.
 - **Probes (`../eidola-gui-common/src/probe.rs`):** Annotate interactive UI with `.probe` (`probe_delegating`, `probe_value`, `probe_bounds`), derive shared IDs from `name_prefix`, and take the thread-local RAII guard.
-- **Widgets & caveats:** Hoisted (`Button`, `Checkbox`): `RoleOverride::Presentational` + `.tab_stop(false)` (`aria_toggled`). Focus-bearing (`Input`, `Textarea`, `Switch`): label right after construction inside `probe_bounds`. Never add `Role::Heading` (broken on `accesskit_macos`). Put `Role::List`/roving focus on `uniform_list`'s container with `aria_position_in_set`/`aria_size_of_set` on rows; hand focus back on unmount/prune.
+- **Widgets & caveats:** Hoisted (`Button`, `Checkbox`): `RoleOverride::Presentational` + `.tab_stop(false)` (`aria_toggled`). Focus-bearing (`Input`, `Textarea`, `Switch`): label right after construction inside `probe_bounds`. Never add `Role::Heading` (broken on `accesskit_macos`); a heading takes `gpui_markdown_editor::accessibility::roles::HEADING`. Put `Role::List`/roving focus on `uniform_list`'s container with `aria_position_in_set`/`aria_size_of_set` on rows; hand focus back on unmount/prune.

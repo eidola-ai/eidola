@@ -1,10 +1,7 @@
 # Choosing which Eidola gateway's account or wallet a pane shows
 # (src/gateway_switch.rs), drawn only while more than one gateway is enabled.
-#
-# Settings ▸ Account and Wallet are still English as a whole, so they render
-# these pinned to English for now; the translations are ready for the day those
-# panes are extracted.
 
+# Stands beside the choices, and names the group of them to a screen reader.
 gateway-switcher-label = Gateway
 # A choice's accessible name. $name is the gateway's own name.
 gateway-switcher-account-name = Show the account on { $name }

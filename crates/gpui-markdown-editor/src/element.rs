@@ -32,7 +32,7 @@ use crate::state::Selection;
 use crate::style::MarkdownStyle;
 
 pub struct BlockElement {
-    block: RenderBlock,
+    block: Rc<RenderBlock>,
     block_index: usize,
     is_last_block: bool,
     /// Source-range start of the block immediately after this one in
@@ -56,6 +56,9 @@ pub struct BlockElement {
     /// The whole document, shared by every block of the frame.
     source: Arc<str>,
     style: MarkdownStyle,
+    /// Where to leave this block's geometry for a description of the
+    /// document, on a frame that has one.
+    described: Option<Rc<crate::accessibility::Frame>>,
 }
 
 impl BlockElement {
@@ -72,7 +75,7 @@ impl BlockElement {
         style: MarkdownStyle,
     ) -> Self {
         Self {
-            block,
+            block: Rc::new(block),
             block_index,
             is_last_block,
             next_block_start,
@@ -81,7 +84,13 @@ impl BlockElement {
             editor,
             source,
             style,
+            described: None,
         }
+    }
+
+    pub(crate) fn described(mut self, frame: Option<Rc<crate::accessibility::Frame>>) -> Self {
+        self.described = frame;
+        self
     }
 }
 
@@ -176,7 +185,7 @@ impl LinePositions for WrappedLine {
 /// in shaping order whose index (or x) reaches the target" is a binary
 /// search over the running maximum of that field, which is the same glyph
 /// whatever order the shaper emitted them in.
-struct LineGlyphs<'a> {
+pub(crate) struct LineGlyphs<'a> {
     line: &'a WrappedLine,
     /// Each glyph's text index and x, in shaping order.
     index: Vec<usize>,
@@ -185,13 +194,13 @@ struct LineGlyphs<'a> {
     max_index: Vec<usize>,
     max_x: Vec<Pixels>,
     /// The text index and x of the glyph each soft wrap breaks before.
-    wraps: SmallVec<[(usize, Pixels); 4]>,
+    pub(crate) wraps: SmallVec<[(usize, Pixels); 4]>,
     /// Whether the row ends ascend, so a row can be found by search.
     wraps_sorted: bool,
 }
 
 impl<'a> LineGlyphs<'a> {
-    fn new(line: &'a WrappedLine) -> Self {
+    pub(crate) fn new(line: &'a WrappedLine) -> Self {
         let count = line.runs().iter().map(|r| r.glyphs.len()).sum();
         let mut index = Vec::with_capacity(count);
         let mut x = Vec::with_capacity(count);
@@ -237,7 +246,7 @@ impl<'a> LineGlyphs<'a> {
     }
 
     /// gpui's `LineLayout::x_for_index`.
-    fn x_for_index(&self, target: usize) -> Pixels {
+    pub(crate) fn x_for_index(&self, target: usize) -> Pixels {
         let p = self.max_index.partition_point(|&m| m < target);
         self.x
             .get(p)
@@ -339,6 +348,7 @@ impl LinePositions for LineGlyphs<'_> {
 }
 
 /// One shaped, possibly soft-wrapped, logical line.
+#[derive(Clone)]
 pub struct LaidOutLine {
     pub line: Arc<WrappedLine>,
     /// Top-left of the line's **first** visual row's text box. Caret and
@@ -661,7 +671,7 @@ struct InlineImagePaintSpec {
 /// substitutes (typically a regular-width space) — `measure_pad_advance`
 /// reads the actual shaped advance, so the math is sized to whatever
 /// the font produces, just with worse precision in the fallback case.
-const MATH_PAD_CHAR: char = '\u{202F}';
+pub(crate) const MATH_PAD_CHAR: char = '\u{202F}';
 
 /// Vertical reservation a single shaped line needs *beyond* the
 /// body line height to fit the tallest inline-math overlay sitting
@@ -2050,7 +2060,8 @@ fn layout_embed(
 ) -> EmbedLayoutOut {
     let state = crate::state::EditorState::with_markdown(content.to_string());
     let tree = crate::parser::parse(content);
-    let spec = crate::render::render_readonly(&state, &tree);
+    let mut spec = crate::render::render_readonly(&state, &tree);
+    style.title_alerts(&mut spec.blocks);
 
     let mut out = EmbedLayoutOut {
         pieces: Vec::new(),
@@ -3336,6 +3347,22 @@ impl Element for BlockElement {
         } else {
             None
         };
+
+        if let Some(frame) = &self.described {
+            let lines = if frame.wants_lines(&self.block, !self.editor.read(cx).disabled) {
+                laid_out.lines.clone()
+            } else {
+                Vec::new()
+            };
+            frame.blocks.borrow_mut().push(crate::accessibility::Block {
+                block: self.block.clone(),
+                bounds: Bounds::new(
+                    point(block_left, block_top),
+                    laid_out.block_bounds.size - size(container_indent, px(0.)),
+                ),
+                lines,
+            });
+        }
 
         PrepaintState {
             laid_out,
@@ -4864,7 +4891,7 @@ fn shape_marker_text(
 /// user has visual feedback when "editing" the marker. Ordered
 /// items always paint their digits — the numbers carry meaning and
 /// users expect them stable.
-fn list_marker_display_text(kind: ListItemKind, cursor_inside: bool) -> String {
+pub(crate) fn list_marker_display_text(kind: ListItemKind, cursor_inside: bool) -> String {
     match kind {
         // Task items, cursor outside: render a single checkbox
         // glyph in place of the bullet+brackets. The user sees a
@@ -5580,7 +5607,7 @@ impl BlockIndex {
     }
 
     /// The first substitution starting at `pos` that ends by `limit`.
-    fn substitution_at<'b>(
+    pub(crate) fn substitution_at<'b>(
         &self,
         block: &'b RenderBlock,
         pos: usize,
@@ -5595,13 +5622,13 @@ impl BlockIndex {
     }
 
     /// The start of the first substitution after `pos`.
-    fn next_substitution_after(&self, pos: usize) -> Option<usize> {
+    pub(crate) fn next_substitution_after(&self, pos: usize) -> Option<usize> {
         let after = self.subs.partition_point(|&(start, _)| start <= pos);
         self.subs.get(after).map(|&(start, _)| start)
     }
 
     /// The end of the hidden span covering `pos`, if one does.
-    fn hidden_end_at(&self, pos: usize) -> Option<usize> {
+    pub(crate) fn hidden_end_at(&self, pos: usize) -> Option<usize> {
         let covering = self.hidden.partition_point(|r| r.start <= pos);
         let span = &self.hidden[covering.checked_sub(1)?];
         (pos < span.end).then_some(span.end)
@@ -5962,7 +5989,10 @@ fn typeset_display_math_block(
     crate::math::typeset(&sanitized, crate::math::MathMode::Display).ok()
 }
 
-fn sanitize_latex<'a>(latex: &'a str, containers: &[Container]) -> std::borrow::Cow<'a, str> {
+pub(crate) fn sanitize_latex<'a>(
+    latex: &'a str,
+    containers: &[Container],
+) -> std::borrow::Cow<'a, str> {
     if containers.is_empty() {
         return std::borrow::Cow::Borrowed(latex);
     }

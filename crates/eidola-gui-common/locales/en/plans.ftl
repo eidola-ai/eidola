@@ -1,12 +1,6 @@
 # The shared plans rows (src/plans.rs) — the purchase choices the onboarding
 # window and Settings ▸ Account both render.
 #
-# **The component holds no strings; each caller brings its own** (the
-# `load_error_panel` rule). These messages are what a caller hands it, chosen in
-# whichever locale that caller names — so the onboarding slide reads them in the
-# reader's language while the Account pane, still English around them, pins them
-# to the source locale until its own extraction. One definition either way.
-#
 # English is the source locale: every message must exist here, and the build
 # script generates one typed accessor per message from this file.
 
@@ -26,9 +20,6 @@ plans-free = Free
 # owed even when the app cannot spell it.
 # TRANSLATORS: $count is how many intervals make one billing period (usually 1);
 # $interval is the upstream's own word and is never shown, only selected on.
-# The single-interval English is byte-for-byte what this app rendered before the
-# cadence was localized, so the surfaces still English around these rows did not
-# move; the multi-interval arm says it in words instead of the old "/2xmonth".
 plans-price-cadence =
     { $count ->
         [1]
@@ -73,3 +64,6 @@ plans-credits-recurring =
 # TRANSLATORS: $description is the product's own text, supplied by the server
 # and not translated here.
 plans-credits-described = { $line } — { $description }
+# A row's name to a screen reader: the plan's own name, then its price line (or
+# plans-opening-checkout). The credits line is read after it.
+plans-option-name = { $name } — { $price }

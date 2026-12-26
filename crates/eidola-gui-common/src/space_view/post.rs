@@ -12,6 +12,7 @@ use gpui::{
 use gpui_component::{ActiveTheme, h_flex, v_flex};
 use gpui_markdown_editor::MarkdownEditor;
 
+use crate::i18n::{fmt, msg};
 use crate::probe::Probe as _;
 
 use crate::overlay::{Contain as _, Overlay};
@@ -79,6 +80,9 @@ impl SpaceView {
         // being revised keeps the name and drops only the value — see
         // `article` below.
         let mut article: Option<(usize, SharedString, Option<SharedString>)> = None;
+        // A reply still being written is an article too, named for who is
+        // writing it and with no value: its editor says the text.
+        let mut streaming_leaf: Option<(u64, SharedString)> = None;
 
         let (byline, byline_backend, time, body): (
             SharedString,
@@ -136,10 +140,13 @@ impl SpaceView {
                     article = Some((
                         i,
                         article_label(&post.byline, post.byline_backend.as_deref(), &post.time),
-                        Some(SharedString::from(super::minimap::spoken_text(
-                            &post.content,
-                            &post.references,
-                        ))),
+                        // The body's editor says the text itself.
+                        (!self.bodies.contains_key(&node.id)).then(|| {
+                            SharedString::from(super::minimap::spoken_text(
+                                &post.content,
+                                &post.references,
+                            ))
+                        }),
                     ));
                     (
                         post.byline.clone(),
@@ -160,10 +167,11 @@ impl SpaceView {
                     .find(|t| t.seq == seq)
                     .and_then(|t| t.participant_id.clone());
                 let byline = self.participant_label(participant_id.as_deref(), cx);
+                streaming_leaf = Some((seq, msg::chat_map_responding(cx, byline.to_string())));
                 (
                     byline,
                     None,
-                    SharedString::from("now"),
+                    msg::chat_time_now(cx),
                     self.render_streaming_body(seq, bw, cx),
                 )
             }
@@ -185,6 +193,7 @@ impl SpaceView {
                 "space-post-{}-metadata",
                 node.id
             )))
+            // not localized: named in the driver's listing alone
             .probe_bounds(probe_base.clone(), gpui::Role::Label, "Post metadata row")
             .child(
                 byline_label(page_layout, byline.clone(), theme.foreground, None, true)
@@ -195,6 +204,7 @@ impl SpaceView {
                     .probe_bounds(
                         format!("{probe_base}/author"),
                         gpui::Role::Label,
+                        // not localized: named in the driver's listing alone
                         "Post author metadata",
                     ),
             );
@@ -208,6 +218,7 @@ impl SpaceView {
                     .probe_bounds(
                         format!("{probe_base}/backend"),
                         gpui::Role::Label,
+                        // not localized: named in the driver's listing alone
                         "Post backend metadata",
                     )
                     .text_xs()
@@ -227,6 +238,7 @@ impl SpaceView {
                 .probe_bounds(
                     format!("{probe_base}/time"),
                     gpui::Role::Label,
+                    // not localized: named in the driver's listing alone
                     "Post time metadata",
                 )
                 .text_xs()
@@ -254,19 +266,32 @@ impl SpaceView {
         })
         // The conversation itself, in the tree at last: each post is an
         // `Article` (`AXGroup` + `AXDocumentArticle`) named for its author and
-        // time. **The value is what a settled post adds**, and only a settled
-        // one: text that mutates every token would be re-read in full on every
-        // change, which is less usable than silence (audit §4). A post being
-        // revised keeps the node and its name, and goes quiet on the value
-        // alone — the row is already on screen and may hold the keyboard, so
-        // taking its node away is a different act from never giving one to a
-        // streaming leaf that has not appeared yet.
+        // time. **Its text is the editor's to say** (`render_post_body` opts
+        // it in), as structure under this node; the value stands in only while
+        // the post has no editor. A reply still arriving is its editor's to say
+        // too, a finished block at a time (`render_streaming_body`). A post
+        // being revised keeps the node and its name — the row is already on
+        // screen and may hold the keyboard.
+        .when_some(streaming_leaf, |d, (seq, label)| {
+            d.probe_delegating(format!("space/streaming/{seq}"), gpui::Role::Group, label)
+        })
         .when_some(article, |d, (i, label, value)| {
             let name = format!("space/post/{i}");
+            let view = cx.entity().downgrade();
+            let menu_node = node.id.clone();
             match value {
                 Some(value) => d.probe_value(name, gpui::Role::Article, label, value),
                 None => d.probe(name, gpui::Role::Article, label),
             }
+            .on_a11y_action(
+                gpui::accesskit::Action::ShowContextMenu,
+                move |_, window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.open_context_menu_on_post(&menu_node, window, cx);
+                    })
+                    .ok();
+                },
+            )
         })
         // Wave B: the *focused* post row tracks the view's single post
         // focus handle. `Role::Article` already made the row focusable and
@@ -280,6 +305,12 @@ impl SpaceView {
         .when(self.post_row_holds_focus(&node.id), |d| {
             d.track_focus(&self.post_focus)
         })
+        .when_some(
+            self.editing
+                .as_ref()
+                .filter(|e| e.node_id == node.id && !self.post_row_holds_focus(&node.id)),
+            |d, editing| d.track_focus(&editing.row),
+        )
         .relative()
         .w(page_width)
         .py(POST_PAD_Y)
@@ -302,9 +333,12 @@ impl SpaceView {
             // session then Escape-to-dismiss would otherwise throw the
             // unsaved edit away on the same press that closed the menu. The
             // root closes it; the next Escape reaches this handler.
+            // The press stops here: the root would read it as leaving the post
+            // the edit has just handed the keyboard to.
             row = row.on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" && !this.context_menu_absorbs_escape() {
                     this.cancel_edit(window, cx);
+                    cx.stop_propagation();
                 }
             }));
         }
@@ -346,7 +380,7 @@ impl SpaceView {
             col = col.rounded_sm().shadow(shadows);
         }
         if let Some(reasoning) = post.reasoning.clone() {
-            let (label, aria) = thinking_labels(false, post.reasoning_expanded);
+            let (label, aria) = thinking_labels(false, post.reasoning_expanded, cx);
             col = col.child(
                 verb_button(
                     SharedString::from(format!("space-post-reasoning-{}", node.id)),
@@ -356,18 +390,23 @@ impl SpaceView {
                     cx,
                 )
                 .aria_expanded(post.reasoning_expanded)
+                .track_focus(&reasoning_handle(
+                    &self.reasoning_focus,
+                    node.id.clone(),
+                    cx,
+                ))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.space
                         .update(cx, |s, cx| s.toggle_message_reasoning(i, cx));
                 })),
             );
             if post.reasoning_expanded {
-                col = col.child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(reasoning),
-                );
+                col = col.child(div().text_sm().text_color(theme.muted_foreground).child(
+                    gpui::text!(
+                        id = SharedString::from(format!("space-post-reasoning-text-{}", node.id)),
+                        reasoning
+                    ),
+                ));
             }
         }
         if let Some(editor) = self.bodies.get(&node.id) {
@@ -391,7 +430,15 @@ impl SpaceView {
             let body = MarkdownEditor::new(editor)
                 .style(prose_style(cx))
                 .disabled(!editing)
-                .hide_frontmatter(true);
+                .hide_frontmatter(true)
+                .accessible(crate::editor_words::accessibility(
+                    if editing {
+                        msg::editor_post_edit(cx)
+                    } else {
+                        msg::editor_post_body(cx)
+                    },
+                    cx,
+                ));
             let body = if editing {
                 body
             } else {
@@ -406,7 +453,7 @@ impl SpaceView {
                     this.on_highlight_click(node_id.clone(), keys, window, cx);
                 }))
                 .on_context_menu(cx.listener(
-                    move |this, at: &gpui::Point<gpui::Pixels>, _, cx| {
+                    move |this, at: &gpui::Point<gpui::Pixels>, window, cx| {
                         let target = if editing {
                             ContextTarget::Editable
                         } else {
@@ -414,7 +461,7 @@ impl SpaceView {
                                 node_id: Some(menu_node.clone()),
                             }
                         };
-                        this.open_context_menu(*at, menu_editor.clone(), target, cx);
+                        this.open_context_menu(*at, menu_editor.clone(), target, window, cx);
                     },
                 )),
             );
@@ -576,7 +623,7 @@ impl SpaceView {
         let verb = |slot: usize,
                     id: SharedString,
                     probe: String,
-                    label: &'static str,
+                    label: SharedString,
                     aria: SharedString| {
             let b = verb_button(id, probe, label, aria, cx);
             match self.affordance_slots.get(slot).filter(|_| holds_level) {
@@ -606,8 +653,8 @@ impl SpaceView {
                         0,
                         SharedString::from(format!("space-edit-save-{}", node.id)),
                         format!("space/post/{i}/save"),
-                        "Save",
-                        "Save edit".into(),
+                        msg::chat_post_save(cx),
+                        msg::chat_post_save_label(cx),
                     )
                     .on_click(cx.listener(|this, _, window, cx| this.commit_edit(window, cx))),
                 )
@@ -616,8 +663,8 @@ impl SpaceView {
                         1,
                         SharedString::from(format!("space-edit-cancel-{}", node.id)),
                         format!("space/post/{i}/cancel"),
-                        "Cancel",
-                        "Cancel edit".into(),
+                        msg::chat_post_cancel(cx),
+                        msg::chat_post_cancel_label(cx),
                     )
                     .on_click(cx.listener(|this, _, window, cx| this.cancel_edit(window, cx))),
                 );
@@ -640,8 +687,8 @@ impl SpaceView {
                         0,
                         SharedString::from(format!("space-edit-{}", node.id)),
                         format!("space/post/{i}/edit"),
-                        "Edit",
-                        "Edit this post".into(),
+                        msg::chat_post_edit(cx),
+                        msg::chat_post_edit_label(cx),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.begin_edit(id.clone(), window, cx)
@@ -661,8 +708,8 @@ impl SpaceView {
                         0,
                         SharedString::from(format!("space-regenerate-{}", node.id)),
                         format!("space/post/{i}/regenerate"),
-                        "Regenerate",
-                        "Regenerate this response".into(),
+                        msg::chat_post_regenerate(cx),
+                        msg::chat_post_regenerate_label(cx),
                     )
                     .on_click(
                         cx.listener(move |this, _, window, cx| this.regenerate(&id, window, cx)),
@@ -913,6 +960,7 @@ impl SpaceView {
         self.editing = Some(super::EditingPost {
             action_id,
             node_id: node_id.clone(),
+            row: cx.focus_handle(),
             original,
             shared: None,
             here: false,
@@ -955,6 +1003,7 @@ impl SpaceView {
             return;
         }
         let shared = ed.shared.as_ref().map(|s| s.id.clone());
+        let ed_node = ed.node_id.clone();
         let (accepted, sequence) = self.space.update(cx, |s, cx| {
             let accepted = s.edit(action_id, value, removals, cx);
             (accepted, s.post_sequence())
@@ -968,8 +1017,11 @@ impl SpaceView {
                     drafts.begin_post(&space_id, &shared, sequence, cx)
                 });
             }
-            self.editing = None;
-            self.leave_edit(window, cx);
+            let node_id = ed_node;
+            if let Some(editing) = self.editing.take() {
+                self.release_edit_focus(&editing, window, cx);
+            }
+            self.leave_edit(node_id, window, cx);
         }
     }
 
@@ -980,13 +1032,23 @@ impl SpaceView {
             return;
         };
         self.withdraw_edit(&ed, cx);
-        self.leave_edit(window, cx);
+        self.leave_edit(ed.node_id.clone(), window, cx);
     }
 
     /// The edit is over: the keyboard goes back to the conversation, unless a
-    /// draft has it.
-    fn leave_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_draft.is_none() {
+    /// draft has it — to the post that was edited for a reader working from the
+    /// keyboard, so the next arrow moves from there.
+    fn leave_edit(&mut self, node_id: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        // A draft can be docked while the keyboard was in the edited post, and
+        // `release_edit_focus` put it on the view root.
+        let held = self.focus_handle.is_focused(window);
+        if window.last_input_was_keyboard() && (held || self.active_draft.is_none()) {
+            self.tree_focus = Some(super::keyboard::TreeFocus {
+                node_id,
+                level: super::keyboard::FocusLevel::Post,
+            });
+            window.focus(&self.post_focus, cx);
+        } else if self.active_draft.is_none() {
             window.focus(&self.focus_handle, cx);
         }
         cx.notify();
@@ -1033,6 +1095,42 @@ impl SpaceView {
         cx.notify();
     }
 
+    /// Drop the reasoning toggles' handles that no longer have a toggle, and
+    /// move the keyboard off one that had it: to the post when the post is
+    /// still here, otherwise back to the reader's place.
+    pub(crate) fn sync_reasoning_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut held = None;
+        let space = self.space.read(cx);
+        let live: Vec<u64> = space.streams().iter().map(|t| t.seq).collect();
+        self.streaming_reasoning_focus.get_mut().retain(|seq, h| {
+            let kept = live.contains(seq);
+            if !kept && h.is_focused(window) {
+                held = Some(None);
+            }
+            kept
+        });
+        let posts = &self.posts;
+        let bodies = &self.bodies;
+        self.reasoning_focus.get_mut().retain(|id, h| {
+            let kept = posts
+                .iter()
+                .enumerate()
+                .any(|(i, p)| p.reasoning.is_some() && super::model::node_id(posts, i) == *id);
+            if !kept && h.is_focused(window) {
+                held = Some(bodies.contains_key(id).then(|| id.clone()));
+            }
+            kept
+        });
+        match held {
+            Some(Some(post)) => self.focus_post(post, window, cx),
+            Some(None) => {
+                let home = self.keyboard_home(cx);
+                window.focus(&home, cx);
+            }
+            None => {}
+        }
+    }
+
     /// **Continue** a cut-off answer (`Space::continue_post`): a new generation
     /// of the post that picks up where it stopped. Like [`Self::regenerate`],
     /// an accepted press takes the verb's own row away — the space stops
@@ -1077,14 +1175,10 @@ impl SpaceView {
         let screen_top = doc_y + self.clamped_scroll_y();
         let visible = self.warm_remaining.get() > 0
             || (screen_top + h > -VIRT_MARGIN && screen_top < window_h.as_f32() + VIRT_MARGIN);
-        let editor = self
-            .drafts
-            .iter()
-            .find(|d| d.id == node.id)
-            .map(|d| d.editor.clone());
-        let Some(editor) = editor else {
+        let Some(draft) = self.drafts.iter().find(|d| d.id == node.id) else {
             return div().w(page_width).h(px(h)).flex_none().into_any_element();
         };
+        let editor = draft.editor.clone();
         if !visible {
             return div().w(page_width).h(px(h)).flex_none().into_any_element();
         }
@@ -1125,7 +1219,12 @@ impl SpaceView {
         let editor_fill =
             px((slot_h - 2.0 * POST_PAD_Y.as_f32() - compact_top - bar_reserve).max(0.0));
 
-        let byline_el = byline_gutter(page_layout, "You", theme.info, Some(DRAFT_BYLINE_OPACITY));
+        let byline_el = byline_gutter(
+            page_layout,
+            msg::chat_author_you(cx),
+            theme.info,
+            Some(DRAFT_BYLINE_OPACITY),
+        );
 
         match page_layout.gutters {
             GutterPlacement::Sides => h_flex().justify_center().items_start().gap(GUTTER_GAP),
@@ -1151,7 +1250,18 @@ impl SpaceView {
         .probe(
             format!("space/draft/inactive/{}", node.id),
             gpui::Role::Button,
-            "Draft — open to edit",
+            // The draft's words are in its name, since a control is read by
+            // that alone; its quotes are read in the rail below them.
+            {
+                let embeds = gpui_markdown_editor::EmbedMap::new(draft.embed_map());
+                let text = super::references::strip_embeds(editor.read(cx).value(), &embeds);
+                let text = super::minimap::spoken_text(&text, &[]);
+                if text.is_empty() {
+                    msg::chat_draft_open(cx)
+                } else {
+                    msg::editor_draft_open(cx, text)
+                }
+            },
         )
         // Re-activate on click (byline/gutter clicks that miss the editor);
         // `on_click` (mouse-up) so the focus sticks — focusing during
@@ -1273,18 +1383,18 @@ impl SpaceView {
                     .probe(
                         format!("space/streaming/{seq}/loading"),
                         gpui::Role::Label,
-                        "Loading model…",
+                        msg::chat_loading_model(cx),
                     )
                     .self_start()
                     .px_1()
                     .ml_neg_1()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child("Loading model…"),
+                    .child(msg::chat_loading_model(cx)),
             );
         }
         if !streaming.reasoning.is_empty() {
-            let (label, aria) = thinking_labels(true, streaming.expanded);
+            let (label, aria) = thinking_labels(true, streaming.expanded, cx);
             col = col.child(
                 verb_button(
                     SharedString::from(format!("space-reasoning-toggle-{seq}")),
@@ -1294,6 +1404,7 @@ impl SpaceView {
                     cx,
                 )
                 .aria_expanded(streaming.expanded)
+                .track_focus(&reasoning_handle(&self.streaming_reasoning_focus, seq, cx))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.space
                         .update(cx, |s, cx| s.toggle_streaming_reasoning(seq, cx));
@@ -1302,6 +1413,18 @@ impl SpaceView {
             if streaming.expanded {
                 col = col.child(
                     div()
+                        .id(SharedString::from(format!("space-reasoning-text-{seq}")))
+                        // Read by finished lines, as the reply is by finished
+                        // blocks: a value changing with every token would
+                        // never be read through.
+                        .when_some(
+                            streaming.reasoning.rfind('\n').and_then(|end| {
+                                let finished = streaming.reasoning[..end].trim();
+                                (!finished.is_empty())
+                                    .then(|| SharedString::from(finished.to_owned()))
+                            }),
+                            |d, finished| d.role(gpui::Role::Label).aria_value(finished),
+                        )
                         .text_sm()
                         .text_color(theme.muted_foreground)
                         .child(SharedString::from(streaming.reasoning.clone())),
@@ -1318,6 +1441,9 @@ impl SpaceView {
                     .style(prose_style(cx))
                     .disabled(true)
                     .hide_frontmatter(true)
+                    .accessible(
+                        crate::editor_words::accessibility(msg::editor_post_body(cx), cx).growing(),
+                    )
                     // A streaming reply's links open as a settled post's do;
                     // with no post behind it yet there is nothing to scroll
                     // within, so an in-post target waits for the post.
@@ -1327,11 +1453,12 @@ impl SpaceView {
                         },
                     ))
                     .on_context_menu(cx.listener(
-                        move |this, at: &gpui::Point<gpui::Pixels>, _, cx| {
+                        move |this, at: &gpui::Point<gpui::Pixels>, window, cx| {
                             this.open_context_menu(
                                 *at,
                                 menu_editor.clone(),
                                 ContextTarget::Post { node_id: None },
+                                window,
                                 cx,
                             );
                         },
@@ -1393,17 +1520,31 @@ impl SpaceView {
         if count >= 2 {
             let active = self.active_child_index(&node.id, page_width, node.children.len());
             let dots = h_flex()
+                .id(SharedString::from(format!("space-dots-{parent_id}")))
+                .role(gpui::Role::Group)
+                .aria_label(msg::chat_branches(cx))
                 .gap_1()
                 .children(dot_children.iter().enumerate().map(|(i, child)| {
                     // A branch with an in-progress (non-empty) draft or a
                     // live streaming turn is tinted `info`; the active one is
                     // full-strength, the rest dimmed.
-                    let base = if matches!(child.src, NodeSrc::Streaming(_))
-                        || self.subtree_has_draft_content(child, cx)
-                    {
+                    let replying = matches!(child.src, NodeSrc::Streaming(_));
+                    let drafted = self.subtree_has_draft_content(child, cx);
+                    let base = if replying || drafted {
                         info
                     } else {
                         active_color
+                    };
+                    // The tint and the position are in the dot's name: neither
+                    // reaches a reader who hears the row.
+                    let n = fmt::number(cx, i as i64 + 1);
+                    let total = fmt::number(cx, count as i64);
+                    let name = if replying {
+                        msg::chat_branch_replying(cx, n, total)
+                    } else if drafted {
+                        msg::chat_branch_draft(cx, n, total)
+                    } else {
+                        msg::chat_branch(cx, n, total)
                     };
                     // The branch scroller indexes *all* children, so glide to and
                     // highlight this dot by its position among them.
@@ -1422,11 +1563,8 @@ impl SpaceView {
                     div()
                         .id(SharedString::from(selector.clone()))
                         .debug_selector(move || selector.clone())
-                        .probe(
-                            format!("space/band/dot/{i}"),
-                            gpui::Role::Button,
-                            SharedString::from(format!("Branch {}", i + 1)),
-                        )
+                        .probe(format!("space/band/dot/{i}"), gpui::Role::Button, name)
+                        .aria_selected(all_idx == active)
                         .flex_none()
                         .p(px(3.))
                         .when(self.mobile, |d| {
@@ -1480,17 +1618,19 @@ impl SpaceView {
                 .probe(
                     "space/band/menu",
                     gpui::Role::Group,
-                    "Reply or ask a participant",
+                    msg::chat_band_menu(cx),
                 )
+                .when(self.band_menu_home.as_ref() == Some(&parent_id), |d| {
+                    d.track_focus(&self.band_menu_focus.clone().tab_stop(false))
+                })
                 .contain_mouse(Overlay::Popover)
                 .items_center()
                 .gap_1()
                 .px_1()
                 .rounded_md()
                 .bg(theme.background.opacity(0.7))
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    this.band_menu = None;
-                    cx.notify();
+                .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                    this.close_band_menu(window, cx);
                 }));
             let chip_fg = theme.muted_foreground;
             let chip_fg_hover = theme.foreground;
@@ -1500,7 +1640,11 @@ impl SpaceView {
                 menu = menu.child(
                     h_flex()
                         .id(SharedString::from(format!("space-band-reply-{parent_id}")))
-                        .probe("space/band/menu/reply", gpui::Role::Button, "Reply here")
+                        .probe(
+                            "space/band/menu/reply",
+                            gpui::Role::Button,
+                            msg::chat_band_reply_label(cx),
+                        )
                         .px_1p5()
                         .py_0p5()
                         .rounded_md()
@@ -1508,7 +1652,7 @@ impl SpaceView {
                         .text_sm()
                         .text_color(chip_fg)
                         .hover(move |s| s.text_color(chip_fg_hover).bg(chip_bg_hover))
-                        .child("Reply")
+                        .child(msg::chat_band_reply(cx))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.band_menu = None;
                             this.create_draft(Some(add_id.clone()), window, cx);
@@ -1526,7 +1670,7 @@ impl SpaceView {
                         .probe(
                             format!("space/band/menu/ask/{i}"),
                             gpui::Role::Button,
-                            SharedString::from(format!("Ask {label} to respond here")),
+                            msg::chat_band_ask_label(cx, label.clone()),
                         )
                         .px_1p5()
                         .py_0p5()
@@ -1535,7 +1679,7 @@ impl SpaceView {
                         .text_sm()
                         .text_color(chip_fg)
                         .hover(move |s| s.text_color(chip_fg_hover).bg(chip_bg_hover))
-                        .child(SharedString::from(format!("Ask {label}")))
+                        .child(msg::chat_ask(cx, label.clone()))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.ask_participant(pid.clone(), target.to_string(), window, cx);
                         })),
@@ -1550,8 +1694,21 @@ impl SpaceView {
                     .probe(
                         "space/band/add",
                         gpui::Role::Button,
-                        if offer_reply { "Reply or ask" } else { "Ask" },
+                        if offer_reply {
+                            msg::chat_band_add(cx)
+                        } else {
+                            msg::chat_band_add_ask(cx)
+                        },
                     )
+                    .aria_expanded(false)
+                    .when(self.band_menu_home.as_ref() == Some(&parent_id), |d| {
+                        d.track_focus(
+                            &self
+                                .band_menu_focus
+                                .clone()
+                                .tab_stop(!crate::focus::tab_stops_suppressed()),
+                        )
+                    })
                     .size(if self.mobile { px(44.) } else { px(20.) })
                     .flex_none()
                     .rounded_full()
@@ -1563,8 +1720,10 @@ impl SpaceView {
                     .cursor_pointer()
                     .hover(move |s| s.bg(plus_bg_hover))
                     .child("+")
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.band_menu = Some(add_id.clone());
+                        this.band_menu_home = Some(add_id.clone());
+                        window.focus(&this.band_menu_focus, cx);
                         cx.notify();
                     })),
             );
@@ -1663,16 +1822,39 @@ pub(crate) fn verb_button(
         .child(label.into())
 }
 
+/// The handle a reasoning toggle tracks, minted where it is first drawn.
+fn reasoning_handle<K: std::hash::Hash + Eq>(
+    handles: &std::cell::RefCell<std::collections::HashMap<K, gpui::FocusHandle>>,
+    key: K,
+    cx: &gpui::App,
+) -> gpui::FocusHandle {
+    handles
+        .borrow_mut()
+        .entry(key)
+        .or_insert_with(|| cx.focus_handle())
+        .clone()
+        .tab_stop(!crate::focus::tab_stops_suppressed())
+}
+
 /// The thinking disclosure's label + accessible name, for the three states the
 /// control has: **live** (reasoning still arriving — "Thinking…", the state
 /// that says *something is happening*), **collapsed** (finished, hidden), and
 /// **expanded**. The accessible name always says what the click *does*, even
 /// while the visible label narrates the stream.
-pub(crate) fn thinking_labels(streaming: bool, expanded: bool) -> (&'static str, &'static str) {
-    match (streaming, expanded) {
-        (_, true) => ("Hide thinking", "Hide thinking"),
-        (true, false) => ("Thinking…", "Show thinking"),
-        (false, false) => ("Show thinking", "Show thinking"),
+pub(crate) fn thinking_labels(
+    streaming: bool,
+    expanded: bool,
+    cx: &gpui::App,
+) -> (SharedString, SharedString) {
+    let does = if expanded {
+        msg::chat_thinking_hide(cx)
+    } else {
+        msg::chat_thinking_show(cx)
+    };
+    if streaming && !expanded {
+        (msg::chat_thinking(cx), does)
+    } else {
+        (does.clone(), does)
     }
 }
 

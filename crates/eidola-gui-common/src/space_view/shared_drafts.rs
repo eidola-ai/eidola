@@ -303,7 +303,7 @@ impl SpaceView {
             .is_some_and(|d| d.editor.read(cx).focus_handle.is_focused(window));
         if self.active_draft.as_ref() == Some(id) {
             self.active_draft = None;
-            self.band_menu = None;
+            self.close_band_menu(window, cx);
             self.reset_composer_sizing();
         }
         self.delete_draft(id);

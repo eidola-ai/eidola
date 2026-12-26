@@ -5,6 +5,7 @@
 # missing from another locale falls back to English at runtime; a message that
 # exists only in another locale is a build error.
 
+# untranslated: the product name is the same in every language
 about-title = Eidola
 
 # The window's OS-level name. It paints nothing (the title bar is transparent

@@ -40,6 +40,7 @@ impl Render for AboutView {
 
         eidola_gui::chrome::round_client_corners(v_flex(), window)
             .id("notepad-about")
+            .probe("about", gpui::Role::Document, "About Eidola Notepad")
             .track_focus(&self.focus)
             .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()))
             .relative()
@@ -57,7 +58,7 @@ impl Render for AboutView {
                     .font_family(theme::FONT_FAMILY)
                     .text_size(px(28.))
                     .line_height(relative(1.2))
-                    .child("Eidola Notepad"),
+                    .child(gpui::text!("Eidola Notepad")),
             )
             .child(div().w(rems(3.)).h(px(1.)).bg(theme.border))
             .child(
@@ -80,7 +81,9 @@ impl Render for AboutView {
                     .text_sm()
                     .text_center()
                     .text_color(theme.muted_foreground)
-                    .child("Markdown files, written on Eidola’s writing surface."),
+                    .child(gpui::text!(
+                        "Markdown files, written on Eidola’s writing surface."
+                    )),
             )
             .child(eidola_gui::titlebar::make_draggable(
                 band,

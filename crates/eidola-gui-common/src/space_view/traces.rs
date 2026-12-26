@@ -40,6 +40,7 @@ use gpui::{
 };
 use gpui_component::{ActiveTheme, h_flex, v_flex};
 
+use crate::i18n::{active_locale, fmt::rules, msg, msg_in};
 use crate::probe::Probe as _;
 
 use super::SpaceView;
@@ -110,7 +111,7 @@ impl SpaceView {
         );
 
         let toggle_target = trace.id.clone();
-        let summary = summary_line(trace);
+        let summary = summary_line(active_locale(cx), trace);
         let mut col = v_flex().gap_1().child(
             h_flex()
                 .id(SharedString::from(format!("space-trace-{}-{t}", node.id)))
@@ -118,9 +119,9 @@ impl SpaceView {
                     format!("space/post/{i}/trace/{t}"),
                     gpui::Role::Button,
                     if expanded {
-                        "Hide what this turn did"
+                        msg::chat_trace_hide(cx)
                     } else {
-                        "Show what this turn did"
+                        msg::chat_trace_show(cx)
                     },
                     // The line itself is the content, and it has settled — the
                     // index is refetched wholesale on `Change::Space`, never
@@ -177,27 +178,32 @@ impl SpaceView {
                 result,
                 ..
             } => (
-                SharedString::from(if name.is_empty() {
-                    "(unnamed tool)".to_string()
+                if name.is_empty() {
+                    msg::chat_trace_unnamed(cx)
                 } else {
-                    name.clone()
-                }),
-                SharedString::from(tool_detail(arguments, result.as_deref())),
+                    SharedString::from(name.clone())
+                },
+                tool_detail(active_locale(cx), arguments, result.as_deref()),
                 result.is_none(),
                 request_id.clone(),
             ),
             TraceEntry::Declined { reason, .. } => (
-                SharedString::from("declined"),
-                SharedString::from(match reason {
-                    Some(r) => summarize(r),
-                    None => "no reason given".to_string(),
-                }),
+                msg::chat_trace_round_declined(cx),
+                match reason {
+                    Some(r) => SharedString::from(summarize(r)),
+                    None => msg::chat_trace_no_reason(cx),
+                },
                 reason.is_none(),
                 None,
             ),
         };
 
-        let aria = format!("Round {n}: {name} — {detail}");
+        let place = rules::number(active_locale(cx), n as i64);
+        let aria = if detail.is_empty() {
+            msg::chat_trace_round_bare(cx, place, name.to_string())
+        } else {
+            msg::chat_trace_round(cx, place, name.to_string(), detail.to_string())
+        };
         // Mobile has no raw Record screen yet; keep the trace readable without a dead link.
         let request_id = request_id.filter(|_| !self.mobile);
         let linked = request_id.is_some();
@@ -276,7 +282,7 @@ impl SpaceView {
 /// A turn that answered needs no byline — the post above carries it. A turn
 /// that left **no** post does, because the disclosure is then hanging under
 /// somebody else's post and "declined" with no name would be a riddle.
-fn summary_line(trace: &PostTrace) -> String {
+fn summary_line(tag: &str, trace: &PostTrace) -> SharedString {
     let calls: usize = trace
         .entries
         .iter()
@@ -287,35 +293,28 @@ fn summary_line(trace: &PostTrace) -> String {
         .iter()
         .any(|e| matches!(e, TraceEntry::Declined { .. }));
 
-    let mut parts: Vec<String> = Vec::new();
-    if declined {
-        parts.push("declined to respond".to_string());
-    }
-    if calls > 0 {
-        parts.push(format!(
-            "{calls} tool call{}",
-            if calls == 1 { "" } else { "s" }
-        ));
-    }
-    if trace.unanswered && !declined {
-        parts.push("no response".to_string());
-    }
-    if parts.is_empty() {
-        parts.push("activity".to_string());
-    }
-    let body = parts.join(" · ");
+    let figure = || rules::number(tag, calls as i64);
+    let unanswered = trace.unanswered && !declined;
+    let summary = match (declined, calls > 0, unanswered) {
+        (true, true, _) => msg_in::chat_trace_declined_calls(tag, calls, figure()),
+        (true, false, _) => msg_in::chat_trace_declined(tag),
+        (false, true, true) => msg_in::chat_trace_unanswered_calls(tag, calls, figure()),
+        (false, true, false) => msg_in::chat_trace_calls(tag, calls, figure()),
+        (false, false, true) => msg_in::chat_trace_unanswered(tag),
+        (false, false, false) => msg_in::chat_trace_activity(tag),
+    };
 
     let label = trace.participant_label.trim();
     if trace.unanswered && !label.is_empty() {
-        format!("{label} — {body}")
+        msg_in::chat_trace_by(tag, label, summary.to_string())
     } else {
-        body
+        summary
     }
 }
 
 /// A round's one-line detail: the arguments it was called with and what came
 /// back, both flattened and elided. Neither is a payload — the Record is.
-fn tool_detail(arguments: &str, result: Option<&str>) -> String {
+fn tool_detail(tag: &str, arguments: &str, result: Option<&str>) -> SharedString {
     let args = match summarize(arguments).as_str() {
         // A no-argument call ("{}") says nothing; printing it is noise in a
         // line whose whole job is to be scannable.
@@ -327,20 +326,20 @@ fn tool_detail(arguments: &str, result: Option<&str>) -> String {
         // tools) says so rather than showing a blank result.
         None => {
             if args.is_empty() {
-                "not run".to_string()
+                msg_in::chat_trace_not_run(tag)
             } else {
-                format!("{args} — not run")
+                msg_in::chat_trace_args_not_run(tag, args)
             }
         }
         Some(r) => {
             let out = summarize(r);
             match (args.is_empty(), out.is_empty()) {
-                (true, true) => String::new(),
+                (true, true) => SharedString::default(),
                 // The arrow stays even with nothing to its left, so every row
                 // in the rail reads the same way: what went in, what came back.
-                (true, false) => format!("→ {out}"),
-                (false, true) => args,
-                (false, false) => format!("{args} → {out}"),
+                (true, false) => format!("→ {out}").into(),
+                (false, true) => args.into(),
+                (false, false) => format!("{args} → {out}").into(),
             }
         }
     }
@@ -416,13 +415,13 @@ mod tests {
                 tool("list_branches", "{}", Some("2 branches")),
             ],
         );
-        assert_eq!(summary_line(&t), "2 tool calls");
+        assert_eq!(summary_line("en", &t), "2 tool calls");
     }
 
     #[test]
     fn one_call_is_singular() {
         let t = trace(false, "Gemma", vec![tool("echo", "{}", Some("hi"))]);
-        assert_eq!(summary_line(&t), "1 tool call");
+        assert_eq!(summary_line("en", &t), "1 tool call");
     }
 
     #[test]
@@ -437,13 +436,13 @@ mod tests {
                 reason: Some("not my area".into()),
             }],
         );
-        assert_eq!(summary_line(&t), "Gemma — declined to respond");
+        assert_eq!(summary_line("en", &t), "Gemma — declined to respond");
     }
 
     #[test]
     fn a_turn_that_ran_tools_and_left_no_post_says_so() {
         let t = trace(true, "Gemma", vec![tool("read_post", "{}", Some("ok"))]);
-        assert_eq!(summary_line(&t), "Gemma — 1 tool call · no response");
+        assert_eq!(summary_line("en", &t), "Gemma — 1 tool call · no response");
     }
 
     #[test]
@@ -471,30 +470,30 @@ mod tests {
             }],
         );
         assert_eq!(
-            summary_line(&mara),
+            summary_line("en", &mara),
             "Mara — declined to respond · 1 tool call"
         );
-        assert_eq!(summary_line(&ferris), "Ferris — declined to respond");
+        assert_eq!(summary_line("en", &ferris), "Ferris — declined to respond");
     }
 
     #[test]
     fn an_unexecuted_round_reads_as_not_run() {
-        assert_eq!(tool_detail("{\"a\":1}", None), "{\"a\":1} — not run");
-        assert_eq!(tool_detail("", None), "not run");
+        assert_eq!(tool_detail("en", "{\"a\":1}", None), "{\"a\":1} — not run");
+        assert_eq!(tool_detail("en", "", None), "not run");
     }
 
     #[test]
     fn a_round_shows_arguments_then_result() {
         assert_eq!(
-            tool_detail("{\"h\":\"x\"}", Some("4 posts")),
+            tool_detail("en", "{\"h\":\"x\"}", Some("4 posts")),
             "{\"h\":\"x\"} → 4 posts"
         );
     }
 
     #[test]
     fn a_no_argument_call_prints_only_its_result() {
-        assert_eq!(tool_detail("{}", Some("2 branches")), "→ 2 branches");
-        assert_eq!(tool_detail("  {} ", None), "not run");
+        assert_eq!(tool_detail("en", "{}", Some("2 branches")), "→ 2 branches");
+        assert_eq!(tool_detail("en", "  {} ", None), "not run");
     }
 
     #[test]

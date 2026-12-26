@@ -50,7 +50,8 @@ rm -rf "$W" && mkdir -p "$W/dex"
 #    ai.eidola.app.android.dev; the release package is the manifest's own, ai.eidola.app.android.
 DEBUG_MODE=()
 [[ $VARIANT == debug ]] && DEBUG_MODE=(--debug-mode --rename-manifest-package ai.eidola.app.android.dev)
-#    The only resources are the launcher icon's, generated from brand/ (just update-brand).
+#    The resources are the launcher icon's, generated from brand/ (just update-brand), and the shell's own
+#    words in each language (res/values*/strings.xml).
 mkdir -p "$W/res"
 for f in $(cd "$HERE/res" && find . -type f | LC_ALL=C sort); do
   "$BT/aapt2" compile -o "$W/res" "$HERE/res/$f"

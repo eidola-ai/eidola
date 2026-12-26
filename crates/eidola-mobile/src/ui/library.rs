@@ -12,10 +12,11 @@ use gpui_component::{ActiveTheme as _, Icon};
 use gpui_kit_assets::IconName;
 
 use super::i18n::msg;
-use super::probe::Probe as _;
 use super::stores::Stores;
-use super::{GUTTER, HEADER_HEIGHT, TOUCH, fmt_when};
+use super::widgets::{Pill, keep_keyboard, pill, screen_focus, spoken_status};
+use super::{GUTTER, HEADER_HEIGHT, TOUCH, fmt_when, scaled};
 use eidola_gui_common::loadable::Loadable;
+use eidola_gui_common::probe::Probe as _;
 
 #[derive(Clone, Debug)]
 pub enum LibraryEvent {
@@ -66,7 +67,8 @@ impl LibraryView {
         };
         let theme = cx.theme();
         let title = row_title(&info, cx);
-        let when = fmt_when(info.last_activity_at);
+        let when = fmt_when(cx, info.last_activity_at);
+        let rows = self.ids.len();
         // The first words, under a title that is not them already.
         let snippet = info
             .title
@@ -75,13 +77,14 @@ impl LibraryView {
             .filter(|s| Some(s.trim()) != info.title.as_deref().map(str::trim))
             .map(SharedString::from);
         let id = info.id.clone();
-        div()
+        let row = div()
             .id(("library-row", ix))
             .probe(
                 format!("library/row/{ix}"),
                 Role::Button,
                 msg::library_row_label(cx, title.to_string(), when.to_string()),
             )
+            .when_some(snippet.clone(), |d, snippet| d.aria_description(snippet))
             .w_full()
             .min_h(px(72.))
             .px(GUTTER)
@@ -104,26 +107,33 @@ impl LibraryView {
                             .flex_1()
                             .min_w_0()
                             .font_family(eidola_theme::FONT_FAMILY)
-                            .text_size(px(19.))
-                            .line_height(px(26.))
+                            .text_size(scaled(cx, 19.))
+                            .line_height(scaled(cx, 26.))
                             .truncate()
                             .child(title),
                     )
                     .child(
                         div()
                             .flex_none()
-                            .text_size(px(13.))
+                            .text_size(scaled(cx, 13.))
                             .text_color(theme.muted_foreground)
                             .child(when),
                     ),
             )
             .children(snippet.map(|s| {
                 div()
-                    .text_size(px(14.))
+                    .text_size(scaled(cx, 14.))
                     .text_color(theme.muted_foreground)
                     .truncate()
                     .child(s)
-            }))
+            }));
+        div()
+            .id(("library-item", ix))
+            .role(Role::ListItem)
+            .aria_position_in_set(ix)
+            .aria_size_of_set(rows)
+            .w_full()
+            .child(row)
             .into_any_element()
     }
 }
@@ -145,60 +155,78 @@ impl Render for LibraryView {
         }
 
         let header = div()
-            .h(HEADER_HEIGHT)
+            .min_h(HEADER_HEIGHT)
             .flex_none()
             .flex()
+            // Large text leaves the buttons no room beside the title: they
+            // take a line of their own.
+            .flex_wrap()
             .items_center()
-            .justify_between()
             .pl(GUTTER)
             .pr(px(8.))
             .child(
                 div()
+                    .id("library-title")
+                    .probe("library/title", Role::Label, msg::library_title(cx))
+                    .when_some(screen_focus(cx), |d, focus| d.track_focus(&focus))
                     .font_family(eidola_theme::FONT_FAMILY)
-                    .text_size(px(28.))
+                    .max_w_full()
+                    .truncate()
+                    .text_size(scaled(cx, 28.))
+                    .line_height(scaled(cx, 36.))
                     .child(msg::library_title(cx)),
             )
-            .child(div().flex_1())
             .child(
                 div()
-                    .id("library-settings")
-                    .probe("library/settings", Role::Button, msg::library_settings(cx))
-                    .size(TOUCH)
+                    .flex_none()
+                    .ml_auto()
                     .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .active(|s| s.bg(theme.secondary))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(LibraryEvent::Settings)))
                     .child(
-                        Icon::new(IconName::Settings)
-                            .size(px(22.))
-                            .text_color(theme.foreground),
-                    ),
-            )
-            .child(
-                div()
-                    .id("library-new")
-                    .probe("library/new", Role::Button, msg::library_new(cx))
-                    .size(TOUCH)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .active(|s| s.bg(theme.secondary))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(LibraryEvent::New)))
+                        div()
+                            .id("library-settings")
+                            .probe("library/settings", Role::Button, msg::library_settings(cx))
+                            .size(TOUCH)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .active(|s| s.bg(theme.secondary))
+                            .on_mouse_down(MouseButton::Left, keep_keyboard)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(LibraryEvent::Settings)))
+                            .child(
+                                Icon::new(IconName::Settings)
+                                    .size(px(22.))
+                                    .text_color(theme.foreground),
+                            ),
+                    )
                     .child(
-                        Icon::new(IconName::SquarePen)
-                            .size(px(22.))
-                            .text_color(theme.foreground),
+                        div()
+                            .id("library-new")
+                            .probe("library/new", Role::Button, msg::library_new(cx))
+                            .size(TOUCH)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .active(|s| s.bg(theme.secondary))
+                            .on_mouse_down(MouseButton::Left, keep_keyboard)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(LibraryEvent::New)))
+                            .child(
+                                Icon::new(IconName::SquarePen)
+                                    .size(px(22.))
+                                    .text_color(theme.foreground),
+                            ),
                     ),
             );
 
         let body = match &index {
-            Loadable::NotLoaded | Loadable::Loading => div().flex_1().into_any_element(),
+            // Blank rather than flashing words at every launch.
+            Loadable::NotLoaded | Loadable::Loading => div()
+                .flex_1()
+                .child(spoken_status("library/loading", msg::library_loading(cx)))
+                .into_any_element(),
             Loadable::Failed { prior: None, .. } => centered(
+                Role::Alert,
                 msg::library_load_failed(cx),
                 Some((
                     "library/retry",
@@ -207,16 +235,17 @@ impl Render for LibraryView {
                         this.stores.spaces.update(cx, |s, cx| s.refresh(cx));
                     }),
                 )),
-                &theme,
+                cx,
             ),
             _ if self.ids.is_empty() => centered(
+                Role::Label,
                 msg::library_empty(cx),
                 Some((
                     "library/start",
                     msg::library_empty_start(cx),
                     cx.listener(|_, _, _, cx| cx.emit(LibraryEvent::New)),
                 )),
-                &theme,
+                cx,
             ),
             _ => list(
                 self.list.clone(),
@@ -252,28 +281,42 @@ impl Render for LibraryView {
                         .justify_center()
                         .rounded_lg()
                         .bg(theme.secondary)
-                        .text_size(px(14.))
+                        .text_size(scaled(cx, 14.))
                         .text_color(theme.secondary_foreground)
+                        .on_mouse_down(MouseButton::Left, keep_keyboard)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.stores.spaces.update(cx, |s, cx| s.refresh(cx));
                         }))
-                        .child(msg::library_refresh_failed(cx)),
+                        .child(div().min_w_0().child(msg::library_refresh_failed(cx))),
                 )
             })
-            .child(div().flex_1().min_h_0().flex().flex_col().child(body))
+            .child(
+                eidola_gui_common::reveal::follow_focus_in_list(div(), &self.list)
+                    .id("library-list")
+                    .when(!self.ids.is_empty(), |d| {
+                        d.role(Role::List).aria_label(msg::library_title(cx))
+                    })
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(body),
+            )
     }
 }
 
 /// A centred line with an optional verb beneath it.
 fn centered(
+    role: Role,
     line: SharedString,
     verb: Option<(
         &'static str,
         SharedString,
         impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
     )>,
-    theme: &gpui_component::Theme,
+    cx: &gpui::App,
 ) -> gpui::AnyElement {
+    let theme = cx.theme();
     div()
         .flex_1()
         .flex()
@@ -284,26 +327,17 @@ fn centered(
         .px(GUTTER)
         .child(
             div()
+                .id("library-line")
+                .max_w_full()
+                .probe("library/line", role, line.clone())
                 .font_family(eidola_theme::FONT_FAMILY)
-                .text_size(px(19.))
+                .text_size(scaled(cx, 19.))
                 .text_color(theme.muted_foreground)
                 .text_center()
                 .child(line),
         )
         .children(verb.map(|(name, label, on_click)| {
-            div()
-                .id(name)
-                .probe(name, Role::Button, label.clone())
-                .min_h(TOUCH)
-                .px(px(20.))
-                .flex()
-                .items_center()
-                .rounded_full()
-                .bg(theme.primary)
-                .text_color(theme.primary_foreground)
-                .text_size(px(16.))
-                .on_click(on_click)
-                .child(label)
+            pill(name, label, Pill::Primary, true, Box::new(on_click), cx)
         }))
         .into_any_element()
 }

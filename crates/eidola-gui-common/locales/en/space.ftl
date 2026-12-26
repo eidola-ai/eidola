@@ -87,8 +87,8 @@ space-error-hold-exceeds-denomination = This reply could cost more than a single
 # (never added, or forgotten since). Says that nothing was sent, and the ways
 # on: add or download a model, or choose another one. Retry stays offered.
 # TRANSLATORS: $model is the model's id (e.g. "llama3:latest@local"). Leave it
-# verbatim. "Settings ▸ Backends ▸ Local" stays as written in every locale:
-# the Settings navigation it points through is still English.
+# verbatim. "Settings ▸ Backends" are the names those have in menus.ftl;
+# "Local" is the backend's own name and stays.
 space-error-local-model-not-added = { $model } runs on this computer but isn't one of the models added there, so nothing was sent. Add or download a model in Settings ▸ Backends ▸ Local, or pick a different one, then try again.
 # Shown when an added on-device model's file is no longer where it was added
 # from (deleted, moved, or its Ollama tag removed). Not a change: nothing was
@@ -123,6 +123,9 @@ space-continuing = Continuing…
 # opens when a clicked passage was quoted by more than one post, listing each
 # so the reader chooses the target rather than the app guessing.
 space-highlight-picker-group = Posts quoting this passage
+# The same list opened from the post's own menu, when what is quoted is several
+# passages of the post.
+space-highlight-picker-group-post = Posts quoting passages in this post
 space-highlight-picker-heading = Quoted by
 # A referrer this window holds: the byline the page already shows for that post,
 # plus the opening of what it says.
@@ -183,5 +186,5 @@ space-error-uncached-retry-unfunded = Eidola’s engine no longer had this conve
 # accepted the current version of the Terms of Service or Privacy Policy, so no
 # more credits can be converted until it does. Credits already held still pay;
 # this request needed a conversion. The way on is the Account pane.
-# TRANSLATORS: "Settings ▸ Account" stays as written in every locale.
+# TRANSLATORS: "Settings ▸ Account" are the names those have in menus.ftl.
 space-error-terms-required = The { -fixed-terms-of-service } or { -fixed-privacy-policy } changed, and no more credits can be converted until you accept the current version, so this request was not sent. Review and accept it in Settings ▸ Account.

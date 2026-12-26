@@ -20,3 +20,6 @@ library-refresh-failed = Couldn’t refresh — retry
 library-retry = Retry
 # The button that opens Settings (its accessible name).
 library-settings = Settings
+
+# While the list is read; a screen reader says it, the screen stays blank.
+library-loading = Loading your conversations…

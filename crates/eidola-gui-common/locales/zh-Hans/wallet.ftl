@@ -1,7 +1,7 @@
 # Settings ▸ Wallet: expiry of the wallet's value, Simplified Chinese.
 
 wallet-expiry-heading = 到期
-wallet-expiry-explainer = 每个凭证都可在其签发密钥设定的截止时间前使用，消费找回的余额沿用同一截止时间。截止时仍未使用的额度将会失效。
+wallet-expiry-explainer = 每个凭据都可在其签发密钥设定的截止时间前使用，消费找回的余额沿用同一截止时间。截止时仍未使用的额度将会失效。
 wallet-expiry-notice = { $credits } 点额度将在 { $days } 天内到期，最早一笔在 { $when }。截止时未使用的额度将会失效。
 wallet-expiry-row = { $credits } 点额度 · 请在 { $when } 前使用（{ $left }）
 wallet-expiry-in-days = { $count } 天后

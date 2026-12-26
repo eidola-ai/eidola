@@ -156,7 +156,6 @@ pub enum TorBlockReason {
 /// `message` is the English detail for a log.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-#[non_exhaustive]
 pub enum TorFailure {
     /// The Tor network no longer supports this version of Eidola; only an
     /// update helps.

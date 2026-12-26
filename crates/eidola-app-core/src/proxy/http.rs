@@ -920,6 +920,7 @@ pub(crate) fn error_answer(error: &AppError) -> ErrorAnswer {
             Disclosure::Fixed("This proxy could not verify its upstream."),
         ),
         AppError::LocalModel { .. }
+        | AppError::LocalEngine { .. }
         | AppError::LocalModelNotDownloaded { .. }
         | AppError::LocalModelMissing { .. }
         | AppError::LocalModelChanged { .. } => (

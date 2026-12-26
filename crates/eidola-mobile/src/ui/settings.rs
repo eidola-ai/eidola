@@ -4,7 +4,7 @@
 
 use gpui::{
     Context, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_component::ActiveTheme as _;
 
@@ -73,7 +73,7 @@ impl Render for SettingsView {
                 cx,
             ))
             .child(
-                div()
+                eidola_gui_common::reveal::follow_focus(div(), &self.scroll, px(0.), |_, _| {})
                     .id("settings-body")
                     .flex_1()
                     .min_h_0()

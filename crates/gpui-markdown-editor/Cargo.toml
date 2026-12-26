@@ -53,6 +53,7 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features =
 gpui = { package = "gpui-pre", version = "=0.3.15", features = ["test-support"] }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["test-support", "font-kit"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+serde_json = "1"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 rustix = { version = "1", features = ["time"] }
