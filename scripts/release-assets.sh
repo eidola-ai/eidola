@@ -131,7 +131,7 @@ fi
 # an empty report cannot be mistaken for a dead script.
 out="$(
   # shellcheck disable=SC2016 # the grader is Python source, not shell
-  python3 -c '
+  python3 -I -c '
 import hashlib
 import json
 import os

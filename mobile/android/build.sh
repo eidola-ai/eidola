@@ -37,10 +37,10 @@ if [[ -z "$BUNDLE" ]]; then
 fi
 test -f "$BUNDLE/index.html" || { echo "$BUNDLE has no index.html" >&2; exit 1; }
 # The digest tool refuses a file the shell would not serve; it prints the digest the shell will show.
-DIGEST="$(python3 "$HERE/../tools/bundle_digest.py" "$BUNDLE")"
+DIGEST="$(python3 -I "$HERE/../tools/bundle_digest.py" "$BUNDLE")"
 # The release version, from the workspace's Cargo.toml; the manifest's own values are placeholders.
-VERSION_NAME="$(python3 "$HERE/../../scripts/workspace-version.py")"
-VERSION_CODE="$(python3 "$HERE/../../scripts/workspace-version.py" --android-version-code)"
+VERSION_NAME="$(python3 -I "$HERE/../../scripts/workspace-version.py")"
+VERSION_CODE="$(python3 -I "$HERE/../../scripts/workspace-version.py" --android-version-code)"
 VERSION=(--version-name "$VERSION_NAME" --version-code "$VERSION_CODE" --replace-version)
 
 W="$OUT/stage"
@@ -93,11 +93,11 @@ if $AAB; then
     --manifest "$HERE/AndroidManifest.xml" -I "$ANDROID_JAR" --min-sdk-version "$MIN_SDK" \
     --target-sdk-version 36 --no-compress "${VERSION[@]}" \
     $(find "$W/res" -name '*.flat' | LC_ALL=C sort)
-  python3 "$HERE/tools/aab_module.py" "$W/base.zip" "$W/base-proto.apk" "$W/dex/classes.dex" "$BUNDLE"
+  python3 -I "$HERE/tools/aab_module.py" "$W/base.zip" "$W/base-proto.apk" "$W/dex/classes.dex" "$BUNDLE"
   rm -f "$W/deflated.aab"
   java -jar "$BUNDLETOOL" build-bundle --modules="$W/base.zip" --output="$W/deflated.aab"
   #  bundletool's entries are deflated by the JDK's zlib; stored, they depend on nothing but their contents.
-  python3 "$HERE/tools/zip_stored.py" "$W/deflated.aab" "$OUT/eidola-shell-unsigned.aab"
+  python3 -I "$HERE/tools/zip_stored.py" "$W/deflated.aab" "$OUT/eidola-shell-unsigned.aab"
 fi
 echo "bundle: $BUNDLE"
 echo "digest: $DIGEST"

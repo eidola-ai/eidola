@@ -26,7 +26,7 @@ if [[ -z "$BUNDLE" ]]; then
 fi
 test -f "$BUNDLE/index.html" || { echo "$BUNDLE has no index.html" >&2; exit 1; }
 # The digest tool refuses a file the shell would not serve; it prints the digest the shell will show.
-DIGEST="$(python3 "$HERE/../tools/bundle_digest.py" "$BUNDLE")"
+DIGEST="$(python3 -I "$HERE/../tools/bundle_digest.py" "$BUNDLE")"
 rm -rf "$HERE/build/bundle"
 mkdir -p "$HERE/build"
 cp -R "$BUNDLE" "$HERE/build/bundle"
@@ -40,7 +40,7 @@ else
 fi
 # The project's versions are the placeholder 0.0.0; the build carries the workspace version in
 # Cargo.toml, as both the marketing version and the build number.
-VERSION="$(python3 "$HERE/../../scripts/workspace-version.py")"
+VERSION="$(python3 -I "$HERE/../../scripts/workspace-version.py")"
 xcodebuild -project "$HERE/EidolaShell.xcodeproj" -scheme EidolaShell -configuration "$CONFIG" \
   -derivedDataPath "$HERE/build/DerivedData" "${SDK[@]}" \
   MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$VERSION" -quiet build
