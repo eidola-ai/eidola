@@ -58,6 +58,7 @@ fn funded(cx: &mut TestAppContext) -> Stores {
                 },
             ],
             terms_outstanding: Vec::new(),
+            terms_upcoming: Vec::new(),
         });
         s.subscription = Some(SubscriptionInfo {
             state: SubscriptionState::Active,
@@ -606,6 +607,7 @@ fn each_standing_and_each_expiry_says_what_it_is(cx: &mut TestAppContext) {
                     expires_at: Some(expires),
                 }],
                 terms_outstanding: Vec::new(),
+                terms_upcoming: Vec::new(),
             });
             s.subscription = Some(SubscriptionInfo {
                 state: SubscriptionState::Active,
@@ -697,6 +699,7 @@ fn owed_terms_are_a_standing_notice(cx: &mut TestAppContext) {
             available: 1,
             pools: Vec::new(),
             terms_outstanding: vec!["terms_of_service".into()],
+            terms_upcoming: Vec::new(),
         });
     });
     let (window, _view) = account(cx, stores);
@@ -706,6 +709,49 @@ fn owed_terms_are_a_standing_notice(cx: &mut TestAppContext) {
         assert_eq!(notice.role, Role::Status);
         assert!(!notice.label.is_empty());
     }
+}
+
+/// Terms not required yet are a quiet line each, dated as the reader's language
+/// writes a date.
+#[gpui::test]
+fn upcoming_terms_are_dated_in_the_readers_language(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(config());
+        s.balances = Some(BalancesResult {
+            available: 1,
+            pools: Vec::new(),
+            terms_outstanding: Vec::new(),
+            terms_upcoming: vec![eidola_app_core::UpcomingTerms {
+                document: "terms_of_service".into(),
+                version: 2,
+                required_at: eidola_app_core::iso_to_ms("2027-01-15T12:00:00Z").unwrap(),
+            }],
+        });
+    });
+    let (window, _view) = account(cx, stores);
+    let mut notes = Vec::new();
+    for (tag, date) in TAGS.into_iter().zip([
+        "Jan 15, 2027",
+        "15 ene 2027",
+        "15 janv. 2027",
+        "2027年1月15日",
+        "2027年1月15日",
+    ]) {
+        let entries = painted(cx, window, tag);
+        let note = entry(&entries, "settings/account/terms/upcoming");
+        assert_eq!(note.role, Role::Label);
+        notes.push(note.label.to_string());
+        let line = entry(&entries, "settings/account/terms/upcoming/terms-of-service");
+        assert!(
+            line.label.starts_with("Terms of Service") && line.label.contains(date),
+            "{tag}: {}",
+            line.label
+        );
+    }
+    notes.sort();
+    notes.dedup();
+    assert_eq!(notes.len(), TAGS.len(), "each language has its own words");
 }
 
 /// Which gateway a pane shows is a state of its choice, as in every other row

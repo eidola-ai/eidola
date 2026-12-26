@@ -1003,6 +1003,7 @@ fn verifying_an_account_leaves_focus_on_the_page(cx: &mut TestAppContext) {
                 available: 10,
                 pools: Vec::new(),
                 terms_outstanding: Vec::new(),
+                terms_upcoming: Vec::new(),
             }),
             cx,
         )

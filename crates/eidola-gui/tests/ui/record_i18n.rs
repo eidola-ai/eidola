@@ -351,6 +351,63 @@ fn library(
     })
 }
 
+/// The Library's terms notice names the pane it leads to by the name that pane
+/// has in the reader's language, and writes the date as that language does.
+#[gpui::test]
+fn the_librarys_terms_notice_reads_in_the_readers_language(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let gateway = eidola_app_core::BackendInfo {
+        id: "eidola".into(),
+        role: Some(eidola_app_core::EidolaRole::Gateway),
+        kind: eidola_app_core::BackendKind::Eidola,
+        display_name: "Eidola".into(),
+        enabled: true,
+        base_url: None,
+        has_api_key: false,
+        model_overrides: None,
+        transport: eidola_app_core::TransportSetting::DIRECT,
+        resolved_transport: eidola_app_core::BackendTransport::Direct,
+        created_at: 0,
+    };
+    let stores = stub_stores(cx, |s| s.backends = vec![gateway]);
+    stores.account.update(cx, |s, cx| {
+        let terms = eidola_app_core::AccountTerms {
+            required: false,
+            upcoming: vec![eidola_app_core::UpcomingTerms {
+                document: "terms_of_service".into(),
+                version: 2,
+                required_at: eidola_app_core::iso_to_ms("2027-01-15T12:00:00Z").unwrap(),
+            }],
+        };
+        s.set_account_terms_for_test("eidola", terms, cx)
+    });
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| LibraryView::new(stores, window, cx))
+    });
+    for (tag, date) in [
+        ("en", "Jan 15, 2027"),
+        ("es", "15 ene 2027"),
+        ("fr", "15 janv. 2027"),
+        ("zh-Hans", "2027年1月15日"),
+        ("zh-Hant", "2027年1月15日"),
+    ] {
+        let entries = painted(cx, window, tag);
+        let label = |name: &str| {
+            let (_, e) = entries.iter().find(|(n, _)| n == name).unwrap();
+            e.label.to_string()
+        };
+        let notice = label("library/terms");
+        assert!(notice.contains(date), "{tag}: {notice}");
+        let pane = cx.update(|cx| {
+            let settings = eidola_gui::i18n::msg::window_title_settings(cx);
+            let account = eidola_gui::i18n::msg::settings_account(cx);
+            format!("{settings} ▸ {account}")
+        });
+        let review = label("library/terms/review");
+        assert!(review.contains(&pane), "{tag}: {review}, not {pane}");
+    }
+}
+
 #[gpui::test]
 fn library_rows_say_when_and_their_verbs_say_which(cx: &mut TestAppContext) {
     let _guard = probes_on();

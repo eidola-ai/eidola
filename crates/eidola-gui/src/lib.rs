@@ -270,6 +270,15 @@ fn windows_opening(cx: &App) -> bool {
         })
 }
 
+/// The open Settings window's view, if there is one.
+#[doc(hidden)]
+pub fn settings_view_for_test(cx: &mut App) -> Option<gpui::Entity<SettingsView>> {
+    cx.try_global::<AppGlobal>()?
+        .settings_view
+        .as_ref()?
+        .upgrade()
+}
+
 /// The open Record window's view, if there is one.
 #[doc(hidden)]
 pub fn record_view_for_test(cx: &mut App) -> Option<gpui::Entity<RecordView>> {

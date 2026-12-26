@@ -1134,7 +1134,7 @@ fn upcoming_terms_are_a_note_with_the_date_and_the_same_control(cx: &mut TestApp
         &entries,
         "settings/account/terms/upcoming/terms-of-service",
         gpui::Role::Label,
-        "Terms of Service (version 5): acceptance required from 2027-01-15",
+        "Terms of Service (version 5): acceptance required from Jan 15, 2027",
     );
     for link in ["terms-of-service", "privacy-policy"] {
         assert!(
@@ -1163,7 +1163,7 @@ fn upcoming_terms_are_a_note_with_the_date_and_the_same_control(cx: &mut TestApp
     });
     let entries = fresh_entries(cx, window);
     let count = |name: &str| entries.iter().filter(|(n, _)| n == name).count();
-    assert_eq!(count("settings/account/terms"), 1, "the alert");
+    assert_eq!(count("settings/account/terms"), 1, "the refusal");
     assert_eq!(count("settings/account/terms/upcoming"), 1, "and the note");
     assert_eq!(
         count("settings/account/terms/accept"),
@@ -1252,7 +1252,7 @@ fn the_library_says_when_there_are_terms_to_accept(cx: &mut TestAppContext) {
         "library/terms",
         gpui::Role::Label,
         "The Terms of Service or Privacy Policy changed. Accept the new version before \
-         2027-01-15 to keep converting and buying credits.",
+         Jan 15, 2027 to keep converting and buying credits.",
     );
     assert_probe(
         &entries,
