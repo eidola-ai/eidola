@@ -16,7 +16,9 @@ ratex-types = "0.1.13"
 ratex-parser = "0.1.13"
 ratex-layout = "0.1.13"
 ratex-font = "0.1.13"
-ratex-katex-fonts = "0.1.13"
+# Held at 0.1.15: 0.1.16 embeds the faces but not their licence texts, which the
+# site publishes beside them (`src/math.rs`). The faces are identical.
+ratex-katex-fonts = "=0.1.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
