@@ -10,7 +10,7 @@ use axum::extract::{FromRequest, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Form, Json, Router};
-use deadpool_postgres::{Manager, Pool};
+use deadpool_postgres::Pool;
 use eidola_billing::BillingError;
 use eidola_billing::service::BillingService;
 use eidola_billing::store::{RefundRequest, Store};
@@ -161,7 +161,7 @@ impl Fixture {
         let mut config = eidola_billing::connection::parse_database_url(&url).unwrap();
         config.options(format!("-c search_path={schema},public"));
         config.application_name(&schema);
-        let pool = Pool::builder(Manager::new(config, tls))
+        let pool = eidola_billing::connection::pool_builder(config, tls)
             .max_size(8)
             .build()
             .unwrap();

@@ -10,7 +10,10 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, PoolError, RecyclingMethod};
+use deadpool_postgres::{
+    Hook, HookError, Manager, ManagerConfig, Object, Pool, PoolBuilder, PoolError, RecyclingMethod,
+    Runtime, TimeoutType,
+};
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use tokio_postgres::config::SslMode;
@@ -33,6 +36,16 @@ pub fn create_pool(
         pg_config.password(database_password);
     }
 
+    pool_builder(pg_config, tls)
+        .max_size(max_size.get())
+        .build()
+        .map_err(|e| format!("failed to build connection pool: {}", e))
+}
+
+/// A pool over `pg_config` with every time limit below applied; what
+/// [`create_pool`] builds, open to further hooks.
+pub fn pool_builder(mut pg_config: tokio_postgres::Config, tls: MakeRustlsConnect) -> PoolBuilder {
+    limit_transport(&mut pg_config);
     // `Verified` issues a cheap liveness check before handing a connection
     // out of the pool. It costs one round trip per checkout, and keeps a
     // socket the server has dropped (a managed database's resize, failover
@@ -43,16 +56,100 @@ pub fn create_pool(
     let manager = Manager::from_config(pg_config, tls, manager_config);
 
     Pool::builder(manager)
-        .max_size(max_size.get())
-        .build()
-        .map_err(|e| format!("failed to build connection pool: {}", e))
+        .runtime(Runtime::Tokio1)
+        .create_timeout(Some(CREATE_TIMEOUT))
+        .recycle_timeout(Some(RECYCLE_TIMEOUT))
+        .post_create(limit_statements())
 }
 
-/// Check a connection out of `pool`, recording how long that took
-/// (`db.pool.checkout.duration`): the wait for a free slot, plus a new
-/// connection's handshake or a pooled one's recycling check.
+// --- Time limits ---
+//
+// Every wait on the database is bounded, so that a request answers with an
+// error rather than waiting out an outage.
+//
+// The statement limit is the server's own `statement_timeout`: the server
+// cancels the statement and its transaction, so nothing it was doing lands.
+// It never cancels a commit, since the server stops the clock before it
+// commits. Nothing here gives up on a statement from this side while its
+// connection is alive: a commit abandoned that way could still land, with
+// its acknowledgement lost. A connection is given up only when its peer has
+// stopped answering at the TCP level, which loses an acknowledgement no more
+// than a partition already does.
+
+/// How long a checkout may take in all ([`checkout`]): the wait for a free
+/// connection, and the recycling checks and new connections that go into
+/// handing one out.
+pub const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a new connection may take: TCP, TLS, authentication and the
+/// session's settings.
+pub const CREATE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a TCP connection attempt may take, to each address.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long a pooled connection may take to answer the check made before it
+/// is handed out. One that takes longer is closed, and the checkout goes on
+/// to another.
+pub const RECYCLE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The server's limit on each statement, `statement_timeout`, set on every
+/// connection. A statement that may rightly take longer, such as pruning,
+/// sets its own limit for its transaction (`SET LOCAL`).
+pub const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// TCP keepalive on every connection: the first probe after this long without
+/// traffic, then one every [`KEEPALIVE_INTERVAL`], and the connection closed
+/// after [`KEEPALIVE_RETRIES`] go unanswered. A server that is only slow still
+/// answers probes, so this ends only a connection whose peer is gone.
+pub const KEEPALIVE_IDLE: Duration = Duration::from_secs(5);
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
+pub const KEEPALIVE_RETRIES: u32 = 3;
+
+/// How long data sent on a connection may go unacknowledged before the
+/// connection is closed (`TCP_USER_TIMEOUT`, Linux only). Keepalive covers a
+/// connection waiting for an answer; this covers one still sending.
+pub const TCP_USER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bound every connection's TCP connect and give it keepalives and a user
+/// timeout, whatever the connection string asks for.
+fn limit_transport(pg_config: &mut tokio_postgres::Config) {
+    pg_config
+        .connect_timeout(CONNECT_TIMEOUT)
+        .keepalives(true)
+        .keepalives_idle(KEEPALIVE_IDLE)
+        .keepalives_interval(KEEPALIVE_INTERVAL)
+        .keepalives_retries(KEEPALIVE_RETRIES)
+        .tcp_user_timeout(TCP_USER_TIMEOUT);
+}
+
+/// Set [`STATEMENT_TIMEOUT`] on each new connection, for its whole session.
+/// A session setting, rather than a startup option, so that it holds through
+/// any proxy in front of the server that passes a session through.
+fn limit_statements() -> Hook {
+    Hook::async_fn(|client, _| {
+        Box::pin(async move {
+            client
+                .batch_execute(&format!(
+                    "SET statement_timeout = {}",
+                    STATEMENT_TIMEOUT.as_millis()
+                ))
+                .await
+                .map_err(HookError::Backend)
+        })
+    })
+}
+
+/// Check a connection out of `pool` within [`CHECKOUT_TIMEOUT`], recording
+/// how long that took (`db.pool.checkout.duration`): the wait for a free
+/// slot, plus a new connection's handshake or a pooled one's recycling check.
 pub async fn checkout(pool: &Pool) -> Result<Object, PoolError> {
-    timed(pool.get(), crate::metrics::db_pool_checkout).await
+    let get = async {
+        tokio::time::timeout(CHECKOUT_TIMEOUT, pool.get())
+            .await
+            .unwrap_or(Err(PoolError::Timeout(TimeoutType::Wait)))
+    };
+    timed(get, crate::metrics::db_pool_checkout).await
 }
 
 /// Await a pool checkout, recording its duration through `record` exactly
@@ -181,6 +278,182 @@ mod tests {
             RECORDED.with(|recorded| recorded.take()),
             ["ok", "error", "canceled"]
         );
+    }
+
+    /// A TCP proxy in front of the test database that can hold every byte, both
+    /// ways and on new connections, until released: a database that has stopped
+    /// answering while its TCP still acknowledges (a hung server, or a partition
+    /// behind a proxy). Nothing on the TCP level notices such a database, so
+    /// only the time limits above can.
+    struct HoldingProxy {
+        port: u16,
+        upstream: tokio_postgres::Config,
+        held: tokio::sync::watch::Sender<bool>,
+    }
+
+    impl HoldingProxy {
+        /// A proxy to the database `database_url` names, passing traffic.
+        async fn start(database_url: &str) -> Self {
+            use tokio::net::{TcpListener, TcpStream};
+
+            let upstream = parse_database_url(database_url).unwrap();
+            let host = match &upstream.get_hosts()[0] {
+                tokio_postgres::config::Host::Tcp(host) => host.clone(),
+                #[cfg(unix)]
+                tokio_postgres::config::Host::Unix(_) => panic!("the test database must be on TCP"),
+            };
+            let port = upstream.get_ports().first().copied().unwrap_or(5432);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (held, gate) = tokio::sync::watch::channel(false);
+            let proxy = Self {
+                port: listener.local_addr().unwrap().port(),
+                upstream,
+                held,
+            };
+            tokio::spawn(async move {
+                while let Ok((inbound, _)) = listener.accept().await {
+                    let (host, mut gate) = (host.clone(), gate.clone());
+                    tokio::spawn(async move {
+                        if gate.wait_for(|held| !*held).await.is_err() {
+                            return;
+                        }
+                        let Ok(outbound) = TcpStream::connect((host.as_str(), port)).await else {
+                            return;
+                        };
+                        let (from_client, to_client) = inbound.into_split();
+                        let (from_server, to_server) = outbound.into_split();
+                        tokio::join!(
+                            Self::pipe(from_client, to_server, gate.clone()),
+                            Self::pipe(from_server, to_client, gate),
+                        );
+                    });
+                }
+            });
+            proxy
+        }
+
+        async fn pipe(
+            mut from: tokio::net::tcp::OwnedReadHalf,
+            mut to: tokio::net::tcp::OwnedWriteHalf,
+            mut gate: tokio::sync::watch::Receiver<bool>,
+        ) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let mut buffer = vec![0; 16 * 1024];
+            while let Ok(read @ 1..) = from.read(&mut buffer).await {
+                if gate.wait_for(|held| !*held).await.is_err()
+                    || to.write_all(&buffer[..read]).await.is_err()
+                {
+                    return;
+                }
+            }
+        }
+
+        /// A connection string for the database through this proxy: to the
+        /// proxy's address, with the database's host name for TLS.
+        fn url(&self) -> String {
+            let host = match &self.upstream.get_hosts()[0] {
+                tokio_postgres::config::Host::Tcp(host) => host.clone(),
+                #[cfg(unix)]
+                tokio_postgres::config::Host::Unix(_) => unreachable!(),
+            };
+            let mut url = format!(
+                "host={host} hostaddr=127.0.0.1 port={} user={} dbname={} sslmode=require",
+                self.port,
+                self.upstream.get_user().unwrap(),
+                self.upstream
+                    .get_dbname()
+                    .or(self.upstream.get_user())
+                    .unwrap(),
+            );
+            if let Some(password) = self.upstream.get_password() {
+                url.push_str(&format!(
+                    " password='{}'",
+                    std::str::from_utf8(password).unwrap()
+                ));
+            }
+            url
+        }
+
+        /// Hold every byte from now on, or pass them again.
+        fn hold(&self, held: bool) {
+            self.held.send_replace(held);
+        }
+    }
+
+    /// **Every wait on the database is bounded**, against Postgres: a
+    /// statement the server takes too long over is cancelled by the server
+    /// at [`STATEMENT_TIMEOUT`], and a checkout from a database that has
+    /// stopped answering fails at [`CHECKOUT_TIMEOUT`], however many pooled
+    /// connections it tries before a new one. Once it answers again, so does
+    /// the pool.
+    #[tokio::test]
+    #[ignore = "requires BILLING_TEST_DATABASE_URL"]
+    async fn every_database_wait_is_bounded() {
+        const POOLED: usize = 6;
+        let proxy = HoldingProxy::start(&std::env::var("BILLING_TEST_DATABASE_URL").unwrap()).await;
+        let pool = create_pool(
+            &proxy.url(),
+            None,
+            std::env::var("DATABASE_SSL_CERT").ok().as_deref(),
+            NonZeroUsize::new(POOLED).unwrap(),
+        )
+        .unwrap();
+        let margin = Duration::from_secs(3);
+        // Every pooled connection's check together takes longer than a
+        // checkout may.
+        assert!(RECYCLE_TIMEOUT * POOLED as u32 > CHECKOUT_TIMEOUT + margin);
+        let mut pooled = Vec::new();
+        for _ in 0..POOLED {
+            pooled.push(checkout(&pool).await.unwrap());
+        }
+        drop(pooled);
+        assert_eq!(pool.status().available, POOLED);
+
+        let client = checkout(&pool).await.unwrap();
+        let sleep = format!("SELECT pg_sleep({})", 3 * STATEMENT_TIMEOUT.as_secs());
+        let error = tokio::time::timeout(STATEMENT_TIMEOUT + margin, client.simple_query(&sleep))
+            .await
+            .expect("a statement ran past the statement limit")
+            .unwrap_err();
+        assert_eq!(
+            error.code(),
+            Some(&tokio_postgres::error::SqlState::QUERY_CANCELED)
+        );
+        drop(client);
+
+        proxy.hold(true);
+        let started = Instant::now();
+        let checkout_result = tokio::time::timeout(CHECKOUT_TIMEOUT + margin, checkout(&pool))
+            .await
+            .expect("a checkout waited past the checkout limit");
+        assert!(checkout_result.is_err());
+        assert!(started.elapsed() >= CHECKOUT_TIMEOUT);
+
+        proxy.hold(false);
+        checkout(&pool)
+            .await
+            .unwrap()
+            .simple_query("SELECT 1")
+            .await
+            .unwrap();
+    }
+
+    /// A connection string cannot loosen the transport's limits.
+    #[test]
+    fn the_transport_limits_hold_whatever_the_connection_string_says() {
+        let mut config = parse_database_url(
+            "postgres://u@db.example.com/d?connect_timeout=0&keepalives=0\
+             &keepalives_idle=7200&tcp_user_timeout=0",
+        )
+        .unwrap();
+        limit_transport(&mut config);
+        assert_eq!(config.get_connect_timeout(), Some(&CONNECT_TIMEOUT));
+        assert!(config.get_keepalives());
+        assert_eq!(config.get_keepalives_idle(), KEEPALIVE_IDLE);
+        assert_eq!(config.get_keepalives_interval(), Some(KEEPALIVE_INTERVAL));
+        assert_eq!(config.get_keepalives_retries(), Some(KEEPALIVE_RETRIES));
+        assert_eq!(config.get_tcp_user_timeout(), Some(&TCP_USER_TIMEOUT));
     }
 
     fn ssl_mode(url: &str) -> SslMode {

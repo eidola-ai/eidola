@@ -4840,6 +4840,209 @@ pub(crate) mod tests {
         );
     }
 
+    /// **A spend whose database work stalls ends within the time limits, and
+    /// takes the path of any database error**, against Postgres: recording
+    /// it, held by a lock past the statement limit or by a database that has
+    /// stopped answering past the checkout limit, fails with nothing
+    /// recorded and the spend no longer served, and its recovery is then the
+    /// share less the request fee; and settling one whose final refund's
+    /// write is held past the statement limit still answers with that refund.
+    ///
+    /// `DATABASE_URL` and `CREDENTIAL_MASTER_KEY` as `just test-integration`
+    /// sets them. It locks the nullifier table for a moment, so run it with
+    /// `--test-threads=1` beside the other database tests.
+    #[test]
+    #[ignore]
+    fn a_stalled_spend_ends_within_the_limits_and_recovery_settles_it() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(a_stalled_spend_ends_within_the_limits())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn a_stalled_spend_ends_within_the_limits() {
+        use crate::auth::ActSpend;
+        use crate::backend::Catalog;
+        use crate::handlers::{record_inputs, settle_inputs};
+        use anonymous_credits::p384::PreRefund;
+        use db::{CHECKOUT_TIMEOUT, STATEMENT_TIMEOUT};
+        use eidola_common::pricing::REQUEST_FEE_CREDITS;
+
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+        let proxy = db::HoldingProxy::start(&url).await;
+        let pool = db::create_pool(
+            &proxy.url(),
+            None,
+            db::test_ssl_cert().as_deref(),
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
+        )
+        .unwrap();
+        // Direct, past the proxy, for the locks that stall the gateway.
+        let direct = db::create_pool(
+            &url,
+            None,
+            db::test_ssl_cert().as_deref(),
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
+        )
+        .unwrap();
+        let master_key: [u8; 32] =
+            hex::decode(std::env::var("CREDENTIAL_MASTER_KEY").unwrap_or_else(|_| "00".repeat(32)))
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let cache: KeyCache = Arc::new(RwLock::new(HashMap::new()));
+        let key_hash = ensure_keys(&cache, &master_key, &pool).await.unwrap();
+        let key_id = hex::encode(key_hash);
+        let state = AppState::new(
+            Catalog::new(None).unwrap(),
+            None,
+            pool.clone(),
+            master_key,
+            cache.clone(),
+            None,
+            None,
+        );
+        let ck = client_key(7);
+        let margin = Duration::from_secs(3);
+
+        // A spend of 3,000 from a credential of 10,000, with its provisional
+        // refund and what completes the credential from a refund.
+        let spend = async || {
+            let cache = cache.read().await;
+            let key = cache.get(&key_hash).unwrap();
+            let pre = PreIssuance::random(OsRng);
+            let request = pre.request(params(), OsRng);
+            let response = key
+                .secret_key
+                .issue::<ACT_L>(
+                    params(),
+                    &request,
+                    credit_to_scalar::<ACT_L>(10_000).unwrap(),
+                    key.request_context_scalar,
+                    OsRng,
+                )
+                .unwrap();
+            let (proof, pre_refund) = pre
+                .to_credit_token::<ACT_L>(params(), key.secret_key.public(), &request, &response)
+                .unwrap()
+                .prove_spend::<ACT_L>(params(), credit_to_scalar::<ACT_L>(3_000).unwrap(), OsRng)
+                .unwrap();
+            let act = ActSpend {
+                challenge_digest: compute_challenge_digest(),
+                issuer_key_hash: key_hash,
+                spend_proof: proof,
+                refund_key: ck.clone(),
+                provisional: None,
+                live: None,
+            };
+            let provisional = verify_presented_spend(key, &act).unwrap();
+            (act, provisional, pre_refund)
+        };
+        let record = async |act: &ActSpend, provisional: SignedRefund, limit: Duration| {
+            tokio::time::timeout(
+                limit,
+                record_inputs(
+                    state.clone(),
+                    vec![act.clone()],
+                    vec![3_000],
+                    vec![provisional],
+                ),
+            )
+            .await
+            .expect("recording waited past its limit")
+        };
+        let credits = async |act: &ActSpend, pre_refund: &PreRefund, refund: &str| {
+            let refund = Refund::from_cbor(&URL_SAFE_NO_PAD.decode(refund).unwrap()).unwrap();
+            let cache = cache.read().await;
+            let key = cache.get(&key_hash).unwrap();
+            let next = pre_refund
+                .to_credit_token(params(), &act.spend_proof, &refund, key.secret_key.public())
+                .unwrap();
+            scalar_to_credit::<ACT_L>(&next.credits()).unwrap()
+        };
+        // A spend whose recording failed: nothing recorded, nothing served,
+        // and recovery records it as a refused request.
+        let recovered_as_refused = async |act: &ActSpend, pre_refund: &PreRefund| {
+            let nullifier = act.spend_proof.nullifier().to_bytes();
+            assert!(!state.live_spends.is_live(&key_id, &nullifier));
+            assert!(
+                db::get_refund_token(&pool, &key_id, &nullifier)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "a failed recording recorded the nullifier"
+            );
+            let Json(r) = recover_presented_refund(&state, act).await.unwrap();
+            assert!(!r.provisional);
+            assert_eq!(
+                credits(act, pre_refund, &r.refunds[0].refund).await,
+                10_000 - REQUEST_FEE_CREDITS as u128
+            );
+        };
+
+        // The nullifier table locked past the statement limit: the server
+        // cancels the insert.
+        let (act, provisional, pre_refund) = spend().await;
+        let mut locker = direct.get().await.unwrap();
+        let lock = locker.transaction().await.unwrap();
+        lock.batch_execute("LOCK TABLE nullifier IN EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        match record(&act, provisional, STATEMENT_TIMEOUT + margin).await {
+            Err(ServerError::Internal(_)) => {}
+            Err(e) => panic!("expected a database error, got {e:?}"),
+            Ok(_) => panic!("recorded under a lock"),
+        }
+        lock.rollback().await.unwrap();
+        recovered_as_refused(&act, &pre_refund).await;
+
+        // A recorded spend whose row is locked past the statement limit when
+        // it settles: the final refund is not stored, and is answered.
+        let (act, provisional, pre_refund) = spend().await;
+        let inputs = record(&act, provisional, margin).await.unwrap();
+        let lock = locker.transaction().await.unwrap();
+        lock.execute(
+            "SELECT 1 FROM nullifier WHERE issuer_key_id = $1 AND value = $2 FOR UPDATE",
+            &[&key_id, &act.spend_proof.nullifier().to_bytes().as_slice()],
+        )
+        .await
+        .unwrap();
+        let refunds = tokio::time::timeout(
+            STATEMENT_TIMEOUT + margin,
+            settle_inputs(&state, &inputs, 1_500),
+        )
+        .await
+        .expect("settlement waited past the statement limit");
+        lock.rollback().await.unwrap();
+        assert_eq!(refunds.len(), 1);
+        assert_eq!(
+            credits(&act, &pre_refund, &refunds[0].refund).await,
+            10_000 - 1_500
+        );
+        drop(inputs);
+
+        // A database that has stopped answering: recording fails at the
+        // checkout limit, and its read-back at the same limit again.
+        let (act, provisional, pre_refund) = spend().await;
+        proxy.hold(true);
+        match record(&act, provisional, 2 * CHECKOUT_TIMEOUT + margin).await {
+            Err(ServerError::Internal(_)) => {}
+            Err(e) => panic!("expected a database error, got {e:?}"),
+            Ok(_) => panic!("recorded through a held database"),
+        }
+        proxy.hold(false);
+        recovered_as_refused(&act, &pre_refund).await;
+    }
+
     /// **Recovery refuses a share of zero before it verifies or reads
     /// anything**, as the chat spend does: a valid proof of a zero charge,
     /// under a key that accepts spends, is answered 400 without reaching the
