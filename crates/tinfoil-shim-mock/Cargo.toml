@@ -25,19 +25,19 @@ eidola-tls = { path = "../eidola-tls" }
 
 # The TLS leaf's ephemeral ECDSA key: P-384 as the production shim's, or
 # P-256 for refusal tests (every certificate is built with x509-cert below)
-p256 = { version = "0.13", features = ["ecdsa", "arithmetic", "pkcs8"] }
+p256 = { version = "0.14", features = ["ecdsa", "arithmetic", "pkcs8"] }
 
 # Mock SEV-SNP certificate chain (RSA-PSS SHA-384)
-rsa = { version = "0.9", features = ["pem", "sha2"] }
-x509-cert = "0.2"
-der = { version = "0.7", features = ["alloc", "pem"] }
-spki = "0.7"
+rsa = "0.10"
+x509-cert = "0.3"
+der = { version = "0.8", features = ["alloc", "derive", "pem"] }
+spki = "0.8"
 
 # Attestation chain self-verification (same crate the verifier uses)
 sev = { version = "9", default-features = false, features = ["snp", "crypto_nossl"] }
 
 # Mock attestation report and the TLS leaf (ECDSA P-384)
-p384 = { version = "0.13", features = ["ecdsa", "arithmetic", "pkcs8"] }
+p384 = { version = "0.14", features = ["ecdsa", "arithmetic", "pkcs8"] }
 
 # Connection handling
 hyper = { version = "1", features = ["server", "http1", "http2"] }
@@ -53,7 +53,8 @@ tokio = { version = "1", features = ["full"] }
 
 # Crypto
 sha2 = "0.11"
-rand_core = { version = "0.6", features = ["getrandom"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+rand_core = "0.10"
 
 # Encoding
 base64 = "0.23"

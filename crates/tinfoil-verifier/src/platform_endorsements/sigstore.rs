@@ -531,14 +531,14 @@ mod cert {
         let cert = Certificate::from_der(leaf_der)
             .map_err(|e| format!("the Fulcio certificate does not parse: {e}"))?;
         let not_before = cert
-            .tbs_certificate
-            .validity
+            .tbs_certificate()
+            .validity()
             .not_before
             .to_unix_duration()
             .as_secs();
         let not_after = cert
-            .tbs_certificate
-            .validity
+            .tbs_certificate()
+            .validity()
             .not_after
             .to_unix_duration()
             .as_secs();
@@ -552,7 +552,7 @@ mod cert {
         {
             match walk_chain(&cert, &ca.chain_der) {
                 Ok(()) => {
-                    let spki = &cert.tbs_certificate.subject_public_key_info;
+                    let spki = &cert.tbs_certificate().subject_public_key_info();
                     let key = leaf_key(spki)?;
                     return Ok(Leaf {
                         spki_der: spki
@@ -581,7 +581,7 @@ mod cert {
         for parent_der in chain_der {
             let parent = Certificate::from_der(parent_der)
                 .map_err(|e| format!("a trusted-root certificate does not parse: {e}"))?;
-            if current.tbs_certificate.issuer != parent.tbs_certificate.subject {
+            if current.tbs_certificate().issuer() != parent.tbs_certificate().subject() {
                 return Err("an issuer name does not match its CA's subject".into());
             }
             verify_signed_by(&current, &parent)?;
@@ -615,19 +615,19 @@ mod cert {
 
     fn verify_signed_by(cert: &Certificate, signer: &Certificate) -> Result<()> {
         let tbs = cert
-            .tbs_certificate
+            .tbs_certificate()
             .to_der()
             .map_err(|e| format!("re-encoding a TBSCertificate: {e}"))?;
         let sig = cert
-            .signature
+            .signature()
             .as_bytes()
             .ok_or("a certificate signature is not whole bytes")?;
         let spki = signer
-            .tbs_certificate
-            .subject_public_key_info
+            .tbs_certificate()
+            .subject_public_key_info()
             .to_der()
             .map_err(|e| format!("re-encoding a CA key: {e}"))?;
-        let oid = cert.signature_algorithm.oid;
+        let oid = cert.signature_algorithm().oid;
         if oid == ECDSA_WITH_SHA256 {
             verify_p256(&spki, &Sha256::digest(&tbs), sig)
         } else if oid == ECDSA_WITH_SHA384 {
@@ -668,9 +668,9 @@ mod cert {
     pub fn check_identity(leaf: &Leaf, expected: &ExpectedIdentity<'_>) -> Result<()> {
         let extensions = leaf
             .cert
-            .tbs_certificate
-            .extensions
-            .as_deref()
+            .tbs_certificate()
+            .extensions()
+            .map(Vec::as_slice)
             .unwrap_or_default();
         let one = |oid: ObjectIdentifier| -> Result<Option<&[u8]>> {
             let mut found = extensions.iter().filter(|e| e.extn_id == oid);

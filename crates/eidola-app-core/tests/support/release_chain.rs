@@ -249,6 +249,30 @@ fn sign_p384(key: &p384::ecdsa::SigningKey, prehash: &[u8]) -> Vec<u8> {
     sig.to_der().as_bytes().to_vec()
 }
 
+/// RFC 5280 `TBSCertificate`, for encoding: `x509_cert`'s own type is
+/// read-only outside its builder.
+#[derive(der::Sequence)]
+struct Tbs {
+    #[asn1(context_specific = "0", tag_mode = "EXPLICIT")]
+    version: x509_cert::Version,
+    serial_number: x509_cert::serial_number::SerialNumber,
+    signature: spki::AlgorithmIdentifierOwned,
+    issuer: x509_cert::name::Name,
+    validity: x509_cert::time::Validity,
+    subject: x509_cert::name::Name,
+    subject_public_key_info: spki::SubjectPublicKeyInfoOwned,
+    #[asn1(context_specific = "3", tag_mode = "EXPLICIT", optional = "true")]
+    extensions: Option<x509_cert::ext::Extensions>,
+}
+
+/// RFC 5280 `Certificate`, for encoding.
+#[derive(der::Sequence)]
+struct SignedCertificate {
+    tbs_certificate: Tbs,
+    signature_algorithm: spki::AlgorithmIdentifierOwned,
+    signature: der::asn1::BitString,
+}
+
 /// A certificate for `subject_spki`, signed by the root key with
 /// ecdsa-with-SHA384.
 fn certificate(
@@ -269,23 +293,18 @@ fn certificate(
         oid: const_oid::db::rfc5912::ECDSA_WITH_SHA_384,
         parameters: None,
     };
-    let tbs = x509_cert::TbsCertificate {
+    let tbs = Tbs {
         version: x509_cert::Version::V3,
         serial_number: x509_cert::serial_number::SerialNumber::new(&[1]).unwrap(),
         signature: algorithm.clone(),
         issuer: x509_cert::name::Name::from_str("CN=local fulcio").unwrap(),
-        validity: x509_cert::time::Validity {
-            not_before: time(not_before),
-            not_after: time(not_after),
-        },
+        validity: x509_cert::time::Validity::new(time(not_before), time(not_after)),
         subject: x509_cert::name::Name::from_str(subject).unwrap(),
         subject_public_key_info: spki::SubjectPublicKeyInfoOwned::from_der(subject_spki).unwrap(),
-        issuer_unique_id: None,
-        subject_unique_id: None,
         extensions,
     };
     let signature = sign_p384(&fulcio_root_key(), &Sha384::digest(tbs.to_der().unwrap()));
-    x509_cert::Certificate {
+    SignedCertificate {
         tbs_certificate: tbs,
         signature_algorithm: algorithm,
         signature: der::asn1::BitString::from_bytes(&signature).unwrap(),

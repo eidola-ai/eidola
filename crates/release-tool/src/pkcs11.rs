@@ -264,7 +264,7 @@ fn spki_der(
 /// that return the bare point.
 fn unwrap_ec_point(raw: &[u8]) -> Vec<u8> {
     use der::Decode;
-    match der::asn1::OctetStringRef::from_der(raw) {
+    match <&der::asn1::OctetStringRef>::from_der(raw) {
         Ok(os) => os.as_bytes().to_vec(),
         Err(_) => raw.to_vec(),
     }

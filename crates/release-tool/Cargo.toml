@@ -20,7 +20,7 @@ base64 = "0.23"
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
 clap = { version = "4", features = ["derive", "env"] }
 cryptoki = "0.12.0"
-der = { version = "0.7", features = ["alloc"] }
+der = { version = "0.8", features = ["alloc"] }
 eidola-app-core = { path = "../eidola-app-core" }
 eidola-apple = { path = "../eidola-apple" }
 eidola-attestation = { path = "../eidola-attestation" }
@@ -33,13 +33,13 @@ semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-spki = { version = "0.7", features = ["alloc"] }
+spki = { version = "0.8", features = ["alloc"] }
 tempfile = "3"
 toml = "1"
 time = { version = "0.3", default-features = false, features = ["std", "formatting"] }
 # `publish` runs the updater's async verifier to completion on one thread.
 tokio = { version = "1", features = ["rt"] }
-x509-cert = { version = "0.2", features = ["pem"] }
+x509-cert = { version = "0.3", features = ["pem"] }
 zeroize = "1"
 
 [dev-dependencies]

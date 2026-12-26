@@ -67,6 +67,7 @@ use base64::Engine;
 use der::{Decode, Encode, asn1::BitString};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
+use p384::elliptic_curve::Generate;
 use rsa::sha2 as rsa_sha2;
 use rsa::signature::{RandomizedSigner, SignatureEncoding};
 use rustls::server::{ClientHello, ResolvesServerCert};
@@ -76,7 +77,6 @@ use spki::{AlgorithmIdentifierOwned, ObjectIdentifier, SubjectPublicKeyInfoOwned
 use tokio::net::TcpListener;
 use tower_service::Service;
 use tracing::{debug, info, warn};
-use x509_cert::Certificate;
 use x509_cert::Version;
 use x509_cert::crl::{CertificateList, TbsCertList};
 use x509_cert::serial_number::SerialNumber;
@@ -369,10 +369,10 @@ fn validity_from_now(
     let na = now + duration;
     let nb_dt = der::DateTime::from_unix_duration(nb)?;
     let na_dt = der::DateTime::from_unix_duration(na)?;
-    Ok(Validity {
-        not_before: Time::UtcTime(der::asn1::UtcTime::from_date_time(nb_dt)?),
-        not_after: Time::UtcTime(der::asn1::UtcTime::from_date_time(na_dt)?),
-    })
+    Ok(Validity::new(
+        Time::UtcTime(der::asn1::UtcTime::from_date_time(nb_dt)?),
+        Time::UtcTime(der::asn1::UtcTime::from_date_time(na_dt)?),
+    ))
 }
 
 /// Build an empty, complete v2 CRL signed by the mock ARK. Its AKI and CRL
@@ -382,7 +382,7 @@ fn build_empty_crl(ark: &PersistedCa) -> Result<Vec<u8>, Box<dyn std::error::Err
     let validity = validity_from_now(Duration::from_secs(365 * 24 * 60 * 60))?;
     let algorithm = rsa_pss_alg_id()?;
     let crl_extensions = vec![authority_key_id_ext(&ark.key_id)?, crl_number_ext(1)?];
-    let tbs = TbsCertList {
+    let tbs: TbsCertList = TbsCertList {
         version: Version::V2,
         signature: algorithm.clone(),
         issuer: ark.subject.clone(),
@@ -391,9 +391,7 @@ fn build_empty_crl(ark: &PersistedCa) -> Result<Vec<u8>, Box<dyn std::error::Err
         revoked_certificates: None,
         crl_extensions: Some(crl_extensions),
     };
-    let signature = ark
-        .signer
-        .sign_with_rng(&mut rand_core::OsRng, &tbs.to_der()?);
+    let signature = ark.signer.sign_with_rng(&mut os_rng(), &tbs.to_der()?);
     CertificateList {
         tbs_cert_list: tbs,
         signature_algorithm: algorithm,
@@ -401,6 +399,36 @@ fn build_empty_crl(ark: &PersistedCa) -> Result<Vec<u8>, Box<dyn std::error::Err
     }
     .to_der()
     .map_err(Into::into)
+}
+
+/// The operating system's generator; a failure panics.
+fn os_rng() -> rand_core::UnwrapErr<getrandom::SysRng> {
+    rand_core::UnwrapErr(getrandom::SysRng)
+}
+
+/// RFC 5280 `TBSCertificate`, for encoding. `x509_cert`'s own type is
+/// read-only outside its builder, which picks the algorithm identifiers
+/// itself; these certificates state exact ones.
+#[derive(der::Sequence)]
+struct Tbs {
+    #[asn1(context_specific = "0", tag_mode = "EXPLICIT")]
+    version: Version,
+    serial_number: SerialNumber,
+    signature: AlgorithmIdentifierOwned,
+    issuer: x509_cert::name::Name,
+    validity: Validity,
+    subject: x509_cert::name::Name,
+    subject_public_key_info: SubjectPublicKeyInfoOwned,
+    #[asn1(context_specific = "3", tag_mode = "EXPLICIT", optional = "true")]
+    extensions: Option<x509_cert::ext::Extensions>,
+}
+
+/// RFC 5280 `Certificate`, for encoding.
+#[derive(der::Sequence)]
+struct SignedCertificate {
+    tbs_certificate: Tbs,
+    signature_algorithm: AlgorithmIdentifierOwned,
+    signature: BitString,
 }
 
 /// Build an X.509 certificate signed with RSA PKCS#1 v1.5 SHA-384. Used for
@@ -419,7 +447,7 @@ fn build_rsa_pkcs1_cert(
 
     let sig_alg = rsa_pkcs1_sha384_alg_id()?;
 
-    let tbs = x509_cert::TbsCertificate {
+    let tbs = Tbs {
         version: x509_cert::Version::V3,
         serial_number: SerialNumber::new(&[serial])?,
         signature: sig_alg.clone(),
@@ -427,8 +455,6 @@ fn build_rsa_pkcs1_cert(
         validity,
         subject: subject.clone(),
         subject_public_key_info: spki,
-        issuer_unique_id: None,
-        subject_unique_id: None,
         extensions,
     };
 
@@ -437,7 +463,7 @@ fn build_rsa_pkcs1_cert(
     let signature: rsa::pkcs1v15::Signature = signer.sign(&tbs_der);
     let sig_bytes = signature.to_vec();
 
-    let cert = Certificate {
+    let cert = SignedCertificate {
         tbs_certificate: tbs,
         signature_algorithm: sig_alg,
         signature: BitString::from_bytes(&sig_bytes)?,
@@ -461,7 +487,7 @@ fn build_rsa_pss_cert(
 ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
     let sig_alg = rsa_pss_alg_id()?;
 
-    let tbs = x509_cert::TbsCertificate {
+    let tbs = Tbs {
         version: x509_cert::Version::V3,
         serial_number: SerialNumber::new(&[serial])?,
         signature: sig_alg.clone(),
@@ -469,17 +495,15 @@ fn build_rsa_pss_cert(
         validity,
         subject: subject.clone(),
         subject_public_key_info: spki,
-        issuer_unique_id: None,
-        subject_unique_id: None,
         extensions,
     };
 
     let tbs_der = tbs.to_der()?;
 
-    let signature: rsa::pss::Signature = signer.sign_with_rng(&mut rand_core::OsRng, &tbs_der);
+    let signature: rsa::pss::Signature = signer.sign_with_rng(&mut os_rng(), &tbs_der);
     let sig_bytes = signature.to_vec();
 
-    let cert = Certificate {
+    let cert = SignedCertificate {
         tbs_certificate: tbs,
         signature_algorithm: sig_alg,
         signature: BitString::from_bytes(&sig_bytes)?,
@@ -779,16 +803,16 @@ fn sign_report(report: &mut [u8; REPORT_SIZE], key: &p384::ecdsa::SigningKey) {
 fn load_or_generate_rsa_key(
     path: impl AsRef<Path>,
     label: &str,
-) -> Result<rsa::RsaPrivateKey, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<rsa::PrivateKey, Box<dyn std::error::Error + Send + Sync>> {
     let path = path.as_ref();
     if path.exists() {
         info!("Loading persistent {label} key from {}", path.display());
         let pem = fs::read_to_string(path)?;
         tighten_key_permissions(path);
-        Ok(<rsa::RsaPrivateKey as rsa::pkcs8::DecodePrivateKey>::from_pkcs8_pem(&pem)?)
+        Ok(<rsa::PrivateKey as rsa::pkcs8::DecodePrivateKey>::from_pkcs8_pem(&pem)?)
     } else {
         info!("Generating new {RSA_KEY_BITS}-bit {label} key...");
-        let key = rsa::RsaPrivateKey::new(&mut rand_core::OsRng, RSA_KEY_BITS)?;
+        let key = rsa::PrivateKey::new(&mut os_rng(), RSA_KEY_BITS)?;
         let pem = rsa::pkcs8::EncodePrivateKey::to_pkcs8_pem(&key, rsa::pkcs8::LineEnding::LF)?;
         write_private_key_pem(path, pem.as_bytes())?;
         Ok(key)
@@ -917,7 +941,7 @@ where
         );
         let pem = fs::read_to_string(cert_path)?;
         let cert = <x509_cert::Certificate as der::DecodePem>::from_pem(&pem)?;
-        let cert_spki_der = cert.tbs_certificate.subject_public_key_info.to_der()?;
+        let cert_spki_der = cert.tbs_certificate().subject_public_key_info().to_der()?;
         if cert_spki_der != pub_spki_der {
             return Err(format!(
                 "{label} cert at {} does not match its companion key on disk; \
@@ -1096,14 +1120,14 @@ fn build_tls_leaf(
 > {
     let (tls_spki_der, pkcs8) = match curve {
         LeafCurve::P384 => {
-            let key = p384::ecdsa::SigningKey::random(&mut rand_core::OsRng);
+            let key = p384::ecdsa::SigningKey::generate_from_rng(&mut os_rng());
             (
                 p384::pkcs8::EncodePublicKey::to_public_key_der(key.verifying_key())?,
                 p384::pkcs8::EncodePrivateKey::to_pkcs8_der(&key)?,
             )
         }
         LeafCurve::P256 => {
-            let key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
+            let key = p256::ecdsa::SigningKey::generate_from_rng(&mut os_rng());
             (
                 p256::pkcs8::EncodePublicKey::to_public_key_der(key.verifying_key())?,
                 p256::pkcs8::EncodePrivateKey::to_pkcs8_der(&key)?,
@@ -1269,7 +1293,7 @@ pub async fn start_with_tls(
 
     // ── 2. Generate the ephemeral VCEK (signed by ASK) ──────────────────
 
-    let vcek_signing_key = p384::ecdsa::SigningKey::random(&mut rand_core::OsRng);
+    let vcek_signing_key = p384::ecdsa::SigningKey::generate_from_rng(&mut os_rng());
     let vcek_pub_key = p384::PublicKey::from(vcek_signing_key.verifying_key());
     let vcek_pub_spki_der = p384::pkcs8::EncodePublicKey::to_public_key_der(&vcek_pub_key)?;
     let vcek_spki = SubjectPublicKeyInfoOwned::from_der(vcek_pub_spki_der.as_ref())?;
@@ -1335,8 +1359,8 @@ pub async fn start_with_tls(
 
     let parsed_tls = x509_cert::Certificate::from_der(&tls_cert_der)?;
     let tls_spki_der = parsed_tls
-        .tbs_certificate
-        .subject_public_key_info
+        .tbs_certificate()
+        .subject_public_key_info()
         .to_der()?;
     let tls_fingerprint: [u8; 32] = Sha256::digest(&tls_spki_der).into();
 
@@ -1352,7 +1376,7 @@ pub async fn start_with_tls(
     // carried chain to equal its separately configured mock ARK/ASK anchors.
 
     let mut hpke_key = [0u8; 32];
-    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut hpke_key);
+    rand_core::Rng::fill_bytes(&mut os_rng(), &mut hpke_key);
     let cert_chain_pem = format!(
         "{}{}",
         der_to_pem_cert(&ask.cert_der),

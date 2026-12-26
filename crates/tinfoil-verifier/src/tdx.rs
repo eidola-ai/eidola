@@ -30,7 +30,6 @@ use dcap_qvl::configs::RustCryptoConfig;
 use dcap_qvl::quote::{Quote, Report, TDReport10};
 use dcap_qvl::verify::QuoteVerifier;
 use dcap_qvl::{PckCertFlag, QuoteCollateralV3, QuotePolicy, TcbStatus};
-use der::Decode as _;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -409,8 +408,8 @@ fn decode_signature(value: &str, label: &str) -> Result<Vec<u8>, Error> {
 }
 
 fn check_crl_window(der: &[u8], label: &str, now: u64) -> Result<(), Error> {
-    let crl = x509_cert::crl::CertificateList::from_der(der)
-        .map_err(|e| Error::Quote(format!("parsing {label}: {e}")))?;
+    let crl: x509_cert::crl::CertificateList =
+        der::Decode::from_der(der).map_err(|e| Error::Quote(format!("parsing {label}: {e}")))?;
     let this_update = crate::sevsnp_crl::time_secs(crl.tbs_cert_list.this_update);
     let next_update = crl
         .tbs_cert_list
@@ -552,6 +551,7 @@ pub(crate) fn appraise(quote: &AuthenticatedQuote, pin: &CompiledTdxPin) -> Resu
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use der::Decode as _;
     use sha2::{Digest, Sha256};
 
     /// SHA-256 of the pinned Intel SGX root certificate.
@@ -566,8 +566,8 @@ pub(crate) mod tests {
         );
         let cert = x509_cert::Certificate::from_der(INTEL_SGX_ROOT_CA_DER).unwrap();
         assert!(
-            cert.tbs_certificate
-                .subject
+            cert.tbs_certificate()
+                .subject()
                 .to_string()
                 .contains("Intel SGX Root CA")
         );
@@ -1112,8 +1112,8 @@ pub(crate) mod tests {
         let leaf = pem::parse(&text[start..stop]).unwrap();
         let cert = x509_cert::Certificate::from_der(leaf.contents()).unwrap();
         assert!(
-            cert.tbs_certificate
-                .subject
+            cert.tbs_certificate()
+                .subject()
                 .to_string()
                 .contains("Intel SGX PCK Certificate"),
             "the first certificate is the PCK leaf"
@@ -1121,9 +1121,8 @@ pub(crate) mod tests {
         let sgx = ObjectIdentifier::new_unwrap("1.2.840.113741.1.13.1");
         let ppid_oid = ObjectIdentifier::new_unwrap(PPID_OID);
         let extension = cert
-            .tbs_certificate
-            .extensions
-            .as_ref()
+            .tbs_certificate()
+            .extensions()
             .unwrap()
             .iter()
             .find(|e| e.extn_id == sgx)

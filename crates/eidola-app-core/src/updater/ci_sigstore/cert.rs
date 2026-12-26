@@ -86,8 +86,8 @@ pub fn verify_chain_and_extract(
         message: format!("parsing Fulcio leaf cert: {e}"),
     })?;
 
-    let not_before = time_to_unix(leaf.tbs_certificate.validity.not_before);
-    let not_after = time_to_unix(leaf.tbs_certificate.validity.not_after);
+    let not_before = time_to_unix(leaf.tbs_certificate().validity().not_before);
+    let not_after = time_to_unix(leaf.tbs_certificate().validity().not_after);
 
     // Find a CA whose validity covers the leaf's notBefore. `valid_from` /
     // `valid_until` come from the trusted root JSON.
@@ -128,8 +128,8 @@ pub fn verify_chain_and_extract(
 
     // Extract the leaf's signing material + identity.
     let spki_der = leaf
-        .tbs_certificate
-        .subject_public_key_info
+        .tbs_certificate()
+        .subject_public_key_info()
         .to_der()
         .map_err(|e| AppError::Update {
             message: format!("re-encoding leaf SPKI: {e}"),
@@ -159,7 +159,7 @@ pub fn verify_chain_and_extract(
 /// workflow asks cosign for one). A P-256 leaf, the cosign default, is
 /// refused.
 fn require_p384_leaf(cert: &Certificate) -> Result<(), AppError> {
-    let spki = &cert.tbs_certificate.subject_public_key_info;
+    let spki = &cert.tbs_certificate().subject_public_key_info();
     if spki.algorithm.oid != oid::EC_PUBLIC_KEY {
         return Err(AppError::Update {
             message: format!(
@@ -197,23 +197,26 @@ fn require_p384_leaf(cert: &Certificate) -> Result<(), AppError> {
 
 fn verify_cert_signature(cert: &Certificate, signer: &Certificate) -> Result<(), AppError> {
     let tbs_der = cert
-        .tbs_certificate
+        .tbs_certificate()
         .to_der()
         .map_err(|e| AppError::Update {
             message: format!("re-encoding TBSCertificate: {e}"),
         })?;
-    let sig_bytes = cert.signature.as_bytes().ok_or_else(|| AppError::Update {
-        message: "cert signature BitString is not byte-aligned".into(),
-    })?;
+    let sig_bytes = cert
+        .signature()
+        .as_bytes()
+        .ok_or_else(|| AppError::Update {
+            message: "cert signature BitString is not byte-aligned".into(),
+        })?;
     let signer_spki = signer
-        .tbs_certificate
-        .subject_public_key_info
+        .tbs_certificate()
+        .subject_public_key_info()
         .to_der()
         .map_err(|e| AppError::Update {
             message: format!("re-encoding signer SPKI: {e}"),
         })?;
 
-    let alg_oid = &cert.signature_algorithm.oid;
+    let alg_oid = &cert.signature_algorithm().oid;
     if *alg_oid == oid::ECDSA_WITH_SHA256 {
         verify_p256_ecdsa(&signer_spki, &tbs_der, sig_bytes, HashAlg::Sha256)
     } else if *alg_oid == oid::ECDSA_WITH_SHA384 {
@@ -288,9 +291,8 @@ fn verify_p384_ecdsa(
 
 fn extract_san_uri(cert: &Certificate) -> Result<String, AppError> {
     let extensions = cert
-        .tbs_certificate
-        .extensions
-        .as_ref()
+        .tbs_certificate()
+        .extensions()
         .ok_or_else(|| AppError::Update {
             message: "leaf cert has no extensions (missing SAN)".into(),
         })?;
@@ -321,9 +323,9 @@ fn extract_san_uri(cert: &Certificate) -> Result<String, AppError> {
 /// the workflow digest and legacy GitHub SHA cannot stand in for the source.
 fn fulcio_text(cert: &Certificate, oid: ObjectIdentifier, label: &str) -> Result<String, AppError> {
     let mut matching = cert
-        .tbs_certificate
-        .extensions
-        .as_deref()
+        .tbs_certificate()
+        .extensions()
+        .map(Vec::as_slice)
         .unwrap_or_default()
         .iter()
         .filter(|ext| ext.extn_id == oid);
@@ -344,9 +346,8 @@ fn fulcio_text(cert: &Certificate, oid: ObjectIdentifier, label: &str) -> Result
 
 fn extract_oidc_issuer(cert: &Certificate) -> Result<String, AppError> {
     let extensions = cert
-        .tbs_certificate
-        .extensions
-        .as_ref()
+        .tbs_certificate()
+        .extensions()
         .ok_or_else(|| AppError::Update {
             message: "leaf cert has no extensions (missing OIDC issuer)".into(),
         })?;
