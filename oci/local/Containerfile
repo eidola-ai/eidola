@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1@sha256:a7f5ec8c4a35a7f8cd9e6e413f59fd1bfd33f8b623c26981c684f5065dfe3044
 # Development only, built on the Docker host's architecture. Release images
 # remain in their existing StageX Containerfiles and never build local_gateway.
-FROM rust:1-slim AS build
+FROM docker.io/library/rust:1-slim AS build
 WORKDIR /src
 COPY rust-toolchain.toml ./
 # Install only the host toolchain, at the workspace's exact version.
@@ -27,7 +27,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
        target/"$profile_dir"/eidola-server-accounts target/"$profile_dir"/eidola-billing-worker /out/ \
     && cp target/"$profile_dir"/examples/local_gateway /out/local-gateway
 
-FROM debian:trixie-slim
+FROM docker.io/library/debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/ /usr/local/bin/

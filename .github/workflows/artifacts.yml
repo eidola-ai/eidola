@@ -246,7 +246,7 @@ jobs:
           # downloading it fresh (it is release-signed by Docker) each run.
           cache-binary: false
           driver-opts: |
-            image=moby/buildkit:v0.28.0@sha256:60bfb07e39a6e524e78e6c4723114902c6b61ee36714493e357e39861bea753b
+            image=moby/buildkit:v0.28.0@sha256:37539dd4d60fc70968d164d3850d903a2c56f6402214a1953fbf9fcb81ada731
             network=host
           # docker.io pulls go to the input mirror proxy first (BuildKit falls
           # back to docker.io itself when it fails; the proxy's record is what
@@ -510,7 +510,7 @@ jobs:
           platforms: linux/amd64
           cache-binary: false
           driver-opts: |
-            image=moby/buildkit:v0.28.0@sha256:60bfb07e39a6e524e78e6c4723114902c6b61ee36714493e357e39861bea753b
+            image=moby/buildkit:v0.28.0@sha256:37539dd4d60fc70968d164d3850d903a2c56f6402214a1953fbf9fcb81ada731
             network=host
           # docker.io pulls go to the input mirror proxy first (BuildKit falls
           # back to docker.io itself when it fails; the proxy's record is what
@@ -763,7 +763,7 @@ jobs:
           platforms: linux/amd64
           cache-binary: false
           driver-opts: |
-            image=moby/buildkit:v0.28.0@sha256:60bfb07e39a6e524e78e6c4723114902c6b61ee36714493e357e39861bea753b
+            image=moby/buildkit:v0.28.0@sha256:37539dd4d60fc70968d164d3850d903a2c56f6402214a1953fbf9fcb81ada731
             network=host
           # docker.io pulls go to the input mirror proxy first (BuildKit falls
           # back to docker.io itself when it fails; the proxy's record is what
@@ -944,7 +944,7 @@ jobs:
           platforms: linux/amd64
           cache-binary: false
           driver-opts: |
-            image=moby/buildkit:v0.28.0@sha256:60bfb07e39a6e524e78e6c4723114902c6b61ee36714493e357e39861bea753b
+            image=moby/buildkit:v0.28.0@sha256:37539dd4d60fc70968d164d3850d903a2c56f6402214a1953fbf9fcb81ada731
             network=host
           # docker.io pulls go to the input mirror proxy first (BuildKit falls
           # back to docker.io itself when it fails; the proxy's record is what
@@ -1158,7 +1158,7 @@ jobs:
           platforms: linux/amd64
           cache-binary: false
           driver-opts: |
-            image=moby/buildkit:v0.28.0@sha256:60bfb07e39a6e524e78e6c4723114902c6b61ee36714493e357e39861bea753b
+            image=moby/buildkit:v0.28.0@sha256:37539dd4d60fc70968d164d3850d903a2c56f6402214a1953fbf9fcb81ada731
             network=host
           # docker.io pulls go to the input mirror proxy first (BuildKit falls
           # back to docker.io itself when it fails; the proxy's record is what
@@ -2136,7 +2136,7 @@ jobs:
           platforms: linux/amd64
           cache-binary: false
           driver-opts: |
-            image=moby/buildkit:v0.28.0@sha256:60bfb07e39a6e524e78e6c4723114902c6b61ee36714493e357e39861bea753b
+            image=moby/buildkit:v0.28.0@sha256:37539dd4d60fc70968d164d3850d903a2c56f6402214a1953fbf9fcb81ada731
             network=host
           # docker.io pulls go to the input mirror proxy first (BuildKit falls
           # back to docker.io itself when it fails; the proxy's record is what

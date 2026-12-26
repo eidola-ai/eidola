@@ -116,7 +116,7 @@ if ! git rev-parse --show-toplevel >/dev/null 2>&1; then
 fi
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
-BUILDKIT_IMAGE="moby/buildkit:v0.28.0@sha256:60bfb07e39a6e524e78e6c4723114902c6b61ee36714493e357e39861bea753b"
+BUILDKIT_IMAGE="moby/buildkit:v0.28.0@sha256:37539dd4d60fc70968d164d3850d903a2c56f6402214a1953fbf9fcb81ada731"
 
 # Pinned Nix runner image for cross-host Linux builds (see
 # build_linux_gui_via_docker). This is a deliberately *different* mechanism

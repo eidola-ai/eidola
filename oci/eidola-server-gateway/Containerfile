@@ -2,7 +2,7 @@
 
 # ── base ───────────────────────────────────────────────────────────────────────
 # Environment variables, pinned toolchain digest.
-FROM stagex/pallet-rust:sx2026.09.0@sha256:6033fb215dd7c87c885dd7b1c12de42464606dcc0323fc57339318d61f010a30 AS base
+FROM docker.io/stagex/pallet-rust:sx2026.09.0@sha256:6033fb215dd7c87c885dd7b1c12de42464606dcc0323fc57339318d61f010a30 AS base
 
 ARG CARGO_PROFILE=release
 
@@ -21,6 +21,7 @@ WORKDIR /src
 # artifacts baked into the layer (no cache mounts) so they persist via
 # BuildKit's layer cache across CI runs.
 FROM base AS fetch
+SHELL ["/bin/sh", "-l", "-c"]
 
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY --parents crates/*/Cargo.toml ./
@@ -58,6 +59,7 @@ RUN --network=none \
 # Cargo detects that external dependency rlibs are unchanged and only
 # recompiles workspace crates.
 FROM fetch AS build
+SHELL ["/bin/sh", "-l", "-c"]
 
 ARG CARGO_PROFILE=release
 

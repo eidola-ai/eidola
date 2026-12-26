@@ -24,10 +24,11 @@
 # The release bundle).
 
 # ── pinned inputs (StageX sx2026.09.0) ─────────────────────────────────────────
-FROM --platform=linux/amd64 stagex/pallet-rust:sx2026.09.0@sha256:6033fb215dd7c87c885dd7b1c12de42464606dcc0323fc57339318d61f010a30 AS pallet-rust
+FROM --platform=linux/amd64 docker.io/stagex/pallet-rust:sx2026.09.0@sha256:6033fb215dd7c87c885dd7b1c12de42464606dcc0323fc57339318d61f010a30 AS pallet-rust
 
 # ── toolchain ──────────────────────────────────────────────────────────────────
 FROM pallet-rust AS toolchain
+SHELL ["/bin/sh", "-l", "-c"]
 
 # oci/pallet-rust records the Rust this image ships, which
 # rust-toolchain.toml must name (scripts/check-rust-toolchain.sh); the record
@@ -63,6 +64,7 @@ ENV CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_LINKER=wasm-ld
 # rlib carries bitcode as well as object code (`embed-bitcode`), as a
 # distributed standard library does, so the app's fat LTO reaches into std.
 FROM toolchain AS std
+SHELL ["/bin/sh", "-l", "-c"]
 
 # Crates through the build-input mirror when CRATES names it
 # (oci/cargo-fetch.sh; docs/contributing/build-input-mirror.md).
@@ -99,6 +101,7 @@ EOF
 # lockfile that crate carries. Without default features: they add TLS to
 # `wasm-bindgen-test-runner`'s downloads, and the binding tool uses none of it.
 FROM toolchain AS wasm-bindgen
+SHELL ["/bin/sh", "-l", "-c"]
 
 # Empty, the inputs below are fetched from their hosts; CI points it at the
 # build-input mirror (docs/contributing/build-input-mirror.md). The checksums hold either way.
@@ -130,6 +133,7 @@ EOF
 # in a layer that only dependency changes invalidate (as in
 # oci/eidola-cli/Containerfile).
 FROM std AS fetch
+SHELL ["/bin/sh", "-l", "-c"]
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
@@ -171,6 +175,7 @@ RUN --network=none \
 # `eidola-app-core/build.rs` compiles in (the same files the client images
 # copy, for the same reasons).
 FROM fetch AS build
+SHELL ["/bin/sh", "-l", "-c"]
 
 COPY crates/ ./crates/
 COPY --parents docs/privacy-guarantees.md releases/trust/attestant-labels.json ./

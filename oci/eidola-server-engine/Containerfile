@@ -16,12 +16,12 @@
 # are checked against the committed manifest before they are shipped.
 
 # ── pinned inputs (StageX sx2026.09.0) ─────────────────────────────────────────
-FROM stagex/pallet-rust:sx2026.09.0@sha256:6033fb215dd7c87c885dd7b1c12de42464606dcc0323fc57339318d61f010a30 AS pallet-rust
-FROM stagex/core-cross-x86_64-gnu-gcc:sx2026.09.0@sha256:bb68a7fa3fda4391348173dc42682be9190d4e2299aae7f058ba9b429a4345c1 AS cross-gcc
-FROM stagex/user-glibc:sx2026.09.0@sha256:8118c98a77cdf237453b32babe141ebe5fe3108fd06e48e8ac162514ff3705f4 AS glibc
-FROM stagex/core-perl:sx2026.09.0@sha256:4068b2e68f617c3cc596954ce2635218582436dc2bc7e04f241343a20a391a65 AS perl
-FROM stagex/core-make:sx2026.09.0@sha256:90dacd49b2b7617676afcd50698dc95295ab8dcdbd29102c18441decad0ccbc7 AS make
-FROM stagex/user-jq:sx2026.09.0@sha256:e99ba7b4780fe0a17320a7813d19eb30d34d63ba7b6fb3db2ca3582c47b94ed5 AS jq
+FROM docker.io/stagex/pallet-rust:sx2026.09.0@sha256:6033fb215dd7c87c885dd7b1c12de42464606dcc0323fc57339318d61f010a30 AS pallet-rust
+FROM docker.io/stagex/core-cross-x86_64-gnu-gcc:sx2026.09.0@sha256:bb68a7fa3fda4391348173dc42682be9190d4e2299aae7f058ba9b429a4345c1 AS cross-gcc
+FROM docker.io/stagex/user-glibc:sx2026.09.0@sha256:8118c98a77cdf237453b32babe141ebe5fe3108fd06e48e8ac162514ff3705f4 AS glibc
+FROM docker.io/stagex/core-perl:sx2026.09.0@sha256:4068b2e68f617c3cc596954ce2635218582436dc2bc7e04f241343a20a391a65 AS perl
+FROM docker.io/stagex/core-make:sx2026.09.0@sha256:90dacd49b2b7617676afcd50698dc95295ab8dcdbd29102c18441decad0ccbc7 AS make
+FROM docker.io/stagex/user-jq:sx2026.09.0@sha256:e99ba7b4780fe0a17320a7813d19eb30d34d63ba7b6fb3db2ca3582c47b94ed5 AS jq
 
 # The GPU kernel images (`oci/eidola-engine-kernels/Containerfile`): `cubin/`,
 # `fatbin/` and the kernel build's `manifest.json`. This line is the one place
@@ -39,6 +39,7 @@ FROM ghcr.io/eidola-ai/eidola-engine-kernels@sha256:7043f2e207169e248c9e8bac5037
 # that prefix; nothing links against it: `--sysroot` and `-B` point every
 # link at /sysroot, which is also the glibc the image ships.
 FROM pallet-rust AS toolchain
+SHELL ["/bin/sh", "-l", "-c"]
 
 # oci/pallet-rust records the Rust this image ships, which
 # rust-toolchain.toml must name (scripts/check-rust-toolchain.sh); the record
@@ -81,6 +82,7 @@ ENV GNU_CFLAGS="--sysroot=/sysroot -isystem /sysroot/usr/include/x86_64-linux-gn
 # Rust panic traps instead of unwinding. With libunwind in the binary the
 # node needs no libgcc_s at all, and the image ships none.
 FROM toolchain AS std
+SHELL ["/bin/sh", "-l", "-c"]
 
 RUN --network=none <<-'EOF'
 	set -eux
@@ -142,6 +144,7 @@ EOF
 # same source (version, hash and configuration from StageX's core/openssl)
 # with the gnu cross compiler.
 FROM toolchain AS openssl
+SHELL ["/bin/sh", "-l", "-c"]
 
 COPY --from=perl / /
 COPY --from=make / /
@@ -189,6 +192,7 @@ EOF
 # Manifests and stub sources, so the dependency graph is fetched and compiled
 # in a layer that only dependency changes invalidate.
 FROM std AS fetch
+SHELL ["/bin/sh", "-l", "-c"]
 
 # Four compiler processes at most, so the build fits a 16 GiB builder. The
 # release profile is one codegen unit with fat LTO, so this does not reach
@@ -216,6 +220,7 @@ RUN --network=none \
 
 # ── build ──────────────────────────────────────────────────────────────────────
 FROM fetch AS build
+SHELL ["/bin/sh", "-l", "-c"]
 
 COPY crates/ ./crates/
 RUN find crates/ -name '*.rs' -exec touch {} +
@@ -227,6 +232,7 @@ RUN --network=none \
 # ── assemble ───────────────────────────────────────────────────────────────────
 # The image's root, checked as it is built.
 FROM toolchain AS assemble
+SHELL ["/bin/sh", "-l", "-c"]
 
 COPY --from=jq / /
 COPY --from=build /out/eidola-server-engine /rootfs/eidola-server-engine
