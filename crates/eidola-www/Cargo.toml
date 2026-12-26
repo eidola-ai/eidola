@@ -8,7 +8,7 @@ publish.workspace = true
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-merman = { version = "0.11", default-features = false, features = ["diagram-flowchart", "layout-elk"] }
+merman = { version = "0.12.5", default-features = false, features = ["diagram-flowchart", "layout-elk"] }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 # RaTeX — the LaTeX typesetter the app's editor uses, so math on the site is
 # laid out as it is in the app (`src/math.rs` writes its display list as SVG).
