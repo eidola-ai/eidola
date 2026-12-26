@@ -32,11 +32,12 @@ lock_nix_build_store() {
   _flock_nix_build_store LOCK_SH wait
 }
 
-# Collect VOLUME down to what its registered roots need, then release it.
+# Collect VOLUME down to what the latest build needs, then release it.
 #
-# The build registers what it produced as roots under
-# /nix/var/nix/gcroots/eidola. Collecting with keep-outputs and
-# keep-derivations then keeps everything needed to build those roots again
+# Each build registers what it produced as roots in a directory of its own
+# under /nix/var/nix/gcroots/eidola, since builds can register at the same
+# time. Only the newest directory is kept. Collecting with keep-outputs and
+# keep-derivations then keeps everything needed to build its roots again
 # (toolchains, fetched sources, dependency builds), and removes the rest.
 #
 # Pruning is housekeeping: it never fails the build that ran it, and it is
@@ -68,10 +69,15 @@ _collect_nix_build_store() {
   docker run --rm --platform "$platform" --network none \
     -v "$volume:/nix" "$image" sh -euc '
       # Without roots, everything the build needed would be collected.
-      if [ -z "$(ls -A /nix/var/nix/gcroots/eidola 2>/dev/null)" ]; then
+      cd /nix/var/nix/gcroots/eidola
+      latest="$(ls -t | head -n 1)"
+      if [ -z "$latest" ] || [ -z "$(ls -A "$latest")" ]; then
         echo "no build roots registered" >&2
         exit 1
       fi
+      for build in *; do
+        [ "$build" = "$latest" ] || rm -rf "$build"
+      done
       if ! nix-store --gc --option keep-outputs true --option keep-derivations true \
         >/tmp/gc.log 2>&1; then
         tail -n 20 /tmp/gc.log >&2

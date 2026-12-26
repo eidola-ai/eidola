@@ -1568,9 +1568,8 @@ filter-syscalls = false"
         # What scripts/nix-build-store.sh keeps. The flake inputs are
         # read by the evaluator and are not in any derivation, so they need
         # roots of their own.
-        roots=/nix/var/nix/gcroots/eidola
-        rm -rf "$roots"
-        mkdir -p "$roots"
+        mkdir -p /nix/var/nix/gcroots/eidola
+        roots="$(mktemp -d /nix/var/nix/gcroots/eidola/build.XXXXXX)"
         inputs="$(nix flake archive --json 2>/dev/null | grep -oE "/nix/store/[a-z0-9]{32}-[^\"]+" || true)"
         for path in ${out:-} ${archive:-} "$deb" $inputs; do
           ln -sfn "$path" "$roots/$(basename "$path")"

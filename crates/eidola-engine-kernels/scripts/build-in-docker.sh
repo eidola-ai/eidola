@@ -94,9 +94,8 @@ docker run --rm --platform "$platform" \
     readlink -f /tmp/result > /out/store-path
     # What nix-build-store.sh keeps. nixpkgs is read by the evaluator
     # and is not in any derivation, so it needs a root of its own.
-    roots=/nix/var/nix/gcroots/eidola
-    rm -rf \$roots
-    mkdir -p \$roots
+    mkdir -p /nix/var/nix/gcroots/eidola
+    roots=\$(mktemp -d /nix/var/nix/gcroots/eidola/build.XXXXXX)
     ln -s \$(readlink -f /tmp/result) \$roots/kernels
     nixpkgs=\$(nix-instantiate --eval --expr 'toString (import /src/nix { }).cuda.pkgs.path' | tr -d '\"') || true
     if [ -d \"\$nixpkgs\" ]; then ln -s \"\$nixpkgs\" \$roots/nixpkgs; fi
