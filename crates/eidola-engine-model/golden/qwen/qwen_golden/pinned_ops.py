@@ -1,6 +1,6 @@
 """The released model code's unspecified operations, pinned to the engine's rules.
 
-Transformers' `qwen3_5` modelling code (v5.23.0) states most of its rounding
+Transformers' `qwen3_5` modelling code (v5.26.0) states most of its rounding
 points itself: which tensors are BF16, where a norm casts, that β is the
 sigmoid of a BF16 tensor. What it leaves to PyTorch, the C library or a kernel
 is replaced here, in the namespaces the model code reads it from, with the rule

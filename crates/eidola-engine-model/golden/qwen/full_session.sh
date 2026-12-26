@@ -81,7 +81,7 @@ setup() {
         run nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
         [ -x "$GPU_PY" ] || run uv venv "$WORK/venv-gpu" --python 3.12
         run uv pip install --python "$GPU_PY" "torch==$TORCH_VERSION" --index-url "$TORCH_INDEX"
-        run uv pip install --python "$GPU_PY" transformers==5.23.0 numpy==2.3.4 kernels==0.18.3 \
+        run uv pip install --python "$GPU_PY" transformers==5.26.0 numpy==2.3.4 kernels==0.19.1 \
             flash-linear-attention==0.6.0
         run "$GPU_PY" -c 'import torch; assert torch.cuda.is_available(), "PyTorch sees no CUDA device"; print(torch.__version__, torch.version.cuda, torch.cuda.get_device_name(0))'
     fi

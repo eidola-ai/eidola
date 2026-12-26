@@ -53,7 +53,7 @@
     "mlp_only_layers": []
   },
   "tie_word_embeddings": true,
-  "transformers_version": "5.23.0",
+  "transformers_version": "5.26.0",
   "video_token_id": 511,
   "vision_config": {
     "deepstack_visual_indexes": [],
