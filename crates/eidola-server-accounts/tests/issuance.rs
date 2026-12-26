@@ -270,7 +270,9 @@ fn an_issuance_checks_out_one_connection_per_phase() {
                 sha256: "ab".repeat(32),
                 url: "https://example.invalid/terms".to_string(),
             };
-            db::record_required_document(&db.pool, &row).await.unwrap();
+            db::record_required_document(&db.pool, &row, None)
+                .await
+                .unwrap();
             db::insert_acceptance(&db.pool, account, document, 1, &row.sha256)
                 .await
                 .unwrap();
@@ -284,6 +286,64 @@ fn an_issuance_checks_out_one_connection_per_phase() {
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(db.checkouts.load(Ordering::SeqCst) - before, expected);
         }
+        assert_eq!(db.balance(account).await, 4_000);
+        db.finish().await;
+    });
+}
+
+/// A document version the account has not accepted leaves issuance alone
+/// until its date, and refuses it, with nothing debited, from then on.
+#[test]
+#[ignore = "requires BILLING_TEST_DATABASE_URL"]
+fn an_issuance_is_refused_only_once_a_versions_date_has_passed() {
+    on_large_stack(|| async {
+        let db = TestDb::new().await;
+        let state = AppState::new(
+            db.pool.clone(),
+            None,
+            Some(AuthorizationKey::from_bytes([0x11; 32])),
+            None,
+        )
+        .unwrap();
+        let account = db.funded_account(5_000).await;
+        let key_id = db.key(ISSUING.0, ISSUING.1, ISSUING.2).await;
+        let mut row = db::RequiredDocumentRow {
+            document: "terms_of_service".to_string(),
+            version: 1,
+            sha256: "ab".repeat(32),
+            url: "https://example.invalid/terms".to_string(),
+        };
+        db::record_required_document(&db.pool, &row, None)
+            .await
+            .unwrap();
+        db::insert_acceptance(&db.pool, account, &row.document, 1, &row.sha256)
+            .await
+            .unwrap();
+        row.version = 2;
+        row.sha256 = "cd".repeat(32);
+        let tomorrow = SystemTime::now() + Duration::from_secs(86_400);
+        db::record_required_document(&db.pool, &row, Some(tomorrow))
+            .await
+            .unwrap();
+        let cbor = blinded_request(&params());
+
+        let issue = async |idem: &str| {
+            post_issuance(&state, account, &cbor, 1_000, &idem.repeat(32), &key_id).await
+        };
+        let (status, body) = issue("3d").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        db.pool
+            .get()
+            .await
+            .unwrap()
+            .execute(
+                "UPDATE required_document_version SET first_required_at=now() WHERE version=2",
+                &[],
+            )
+            .await
+            .unwrap();
+        let (status, body) = issue("4e").await;
+        assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "{body}");
         assert_eq!(db.balance(account).await, 4_000);
         db.finish().await;
     });

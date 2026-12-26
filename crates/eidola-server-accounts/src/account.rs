@@ -100,8 +100,9 @@ pub struct CheckoutRequest {
     pub cancel_url: String,
 }
 
-/// A document whose current version must be accepted before purchases or
-/// credential issuance. `sha256` identifies the exact text (the markdown
+/// The latest version of a document: what a new account must accept before
+/// purchases or credential issuance, and an existing one by the deadline its
+/// balances report. `sha256` identifies the exact text (the markdown
 /// source, retrievable at `{url}source.md`), so acceptance binds to
 /// precise words rather than a mutable URL; `version` is the document's
 /// monotonically increasing front-matter version, which orders releases
@@ -118,20 +119,20 @@ pub struct RequiredDocument {
     pub sha256: String,
 }
 
-/// The documents (and versions) whose acceptance the server currently
-/// requires. Empty when no acceptance gate is configured.
+/// The latest version of every document an account must accept. Empty when no
+/// acceptance gate is configured.
 #[derive(Serialize, ToSchema)]
 pub struct TermsResponse {
     pub documents: Vec<RequiredDocument>,
 }
 
-/// Acceptance of one currently required document version.
+/// Acceptance of the latest version of one document.
 #[derive(Deserialize, ToSchema)]
 pub struct AcceptTermsRequest {
     /// `terms_of_service` or `privacy_policy`.
     pub document: String,
     /// Hex-encoded SHA-256 of the document text being accepted; must match
-    /// the currently required version from `GET /v1/terms`.
+    /// the version from `GET /v1/terms`.
     pub sha256: String,
 }
 
@@ -180,11 +181,28 @@ pub struct BalancesResponse {
     pub pools: Vec<BalancePool>,
     /// Unrecovered chargeback value, valued in the original payment currency.
     pub debts: Vec<CashDebt>,
-    /// The required documents (`terms_of_service`, `privacy_policy`) this
-    /// account has not accepted at their current versions. While any is
-    /// listed, purchases and credential issuance answer `428`; accept them
-    /// through `GET /v1/terms` and `POST /v1/account/terms`.
+    /// The documents (`terms_of_service`, `privacy_policy`) this account must
+    /// accept now. While any is listed, purchases and credential issuance
+    /// answer `428`; accept them through `GET /v1/terms` and
+    /// `POST /v1/account/terms`.
     pub terms_outstanding: Vec<String>,
+    /// The documents with a newer version this account has not accepted and
+    /// need not until `required_at`. Nothing is refused over them before
+    /// then; they are accepted the same way. No document is in both lists.
+    pub terms_upcoming: Vec<UpcomingDocument>,
+}
+
+/// A document whose latest version the account will have to accept.
+#[derive(Serialize, ToSchema)]
+pub struct UpcomingDocument {
+    /// `terms_of_service` or `privacy_policy`.
+    pub document: String,
+    /// The latest version, the one to accept.
+    pub version: i64,
+    /// When this account's purchases and credential issuance start to be
+    /// refused unless it has accepted, ISO-8601. Earlier than the latest
+    /// version's own date if the account also skipped a version due sooner.
+    pub required_at: String,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -348,54 +366,20 @@ fn require_stripe(stripe: &Option<StripeClient>) -> Result<&StripeClient, Server
         .ok_or_else(|| ServerError::ServiceUnavailable("stripe is not configured".to_string()))
 }
 
-/// The required documents the account has not accepted at (or above) their
-/// required versions. The `>=` comparison is what makes brief cross-instance
-/// requirement skew invisible to users: accepting version 6 satisfies an
-/// instance still requiring version 5. Pure so the gate logic is
-/// unit-testable without a database.
-pub(crate) fn missing_documents<'a>(
-    required: &'a [db::RequiredDocumentRow],
-    accepted_versions: &[(String, i64)],
-) -> Vec<&'a str> {
-    required
-        .iter()
-        .filter(|d| {
-            !accepted_versions
-                .iter()
-                .any(|(doc, version)| *doc == d.document && *version >= d.version)
-        })
-        .map(|d| d.document.as_str())
-        .collect()
-}
-
-/// The required documents `account_id` has not accepted at their required
-/// versions: what [`ensure_terms_accepted`] refuses on, and what the balance
-/// read reports so an owner learns of it before a conversion is refused.
-pub(crate) async fn outstanding_documents(
-    client: &deadpool_postgres::Object,
-    account_id: Uuid,
-) -> Result<Vec<String>, ServerError> {
-    let required = db::get_required_documents(client).await?;
-    if required.is_empty() {
-        return Ok(Vec::new());
-    }
-    let accepted = db::get_accepted_versions(client, account_id).await?;
-    Ok(missing_documents(&required, &accepted)
-        .into_iter()
-        .map(str::to_owned)
-        .collect())
-}
-
-/// Gate for purchases and credential issuance: the account must have
-/// accepted every required document at (or above) the cluster-wide
-/// required version (the `required_document_version` table, advanced by the
-/// terms-feed poller and/or the startup env seed). A no-op when the table
-/// is empty (gate disabled).
+/// Gate for purchases and credential issuance: refuses while any document
+/// blocks the account ([`db::get_unaccepted_documents`]), which the balance
+/// read reports as `terms_outstanding`. A no-op when no document version is
+/// recorded (gate disabled).
 pub(crate) async fn ensure_terms_accepted(
     client: &deadpool_postgres::Object,
     account_id: Uuid,
 ) -> Result<(), ServerError> {
-    let missing = outstanding_documents(client, account_id).await?;
+    let missing: Vec<String> = db::get_unaccepted_documents(client, account_id)
+        .await?
+        .into_iter()
+        .filter(|d| d.blocking)
+        .map(|d| d.document)
+        .collect();
     if missing.is_empty() {
         Ok(())
     } else {
@@ -444,7 +428,7 @@ pub async fn create_account(
     Ok((StatusCode::CREATED, Json(resp)))
 }
 
-/// GET /v1/terms — the document versions whose acceptance is required.
+/// GET /v1/terms — the latest version of every document to accept.
 ///
 /// Public, and necessarily so: a client fetches this *before* it has an
 /// account, to learn what it must accept. It takes no credential and returns
@@ -455,7 +439,7 @@ pub async fn create_account(
     path = "/v1/terms",
     tag = "Public",
     responses(
-        (status = 200, description = "Currently required document versions", body = TermsResponse)
+        (status = 200, description = "Latest document versions", body = TermsResponse)
     )
 )]
 pub async fn get_terms(State(state): State<AppState>) -> Result<Json<TermsResponse>, ServerError> {
@@ -483,7 +467,7 @@ pub async fn get_terms(State(state): State<AppState>) -> Result<Json<TermsRespon
     responses(
         (status = 204, description = "Acceptance recorded"),
         (status = 401, description = "Invalid credentials", body = crate::error::ErrorResponse),
-        (status = 409, description = "Not the currently required version", body = crate::error::ErrorResponse)
+        (status = 409, description = "Not the latest version", body = crate::error::ErrorResponse)
     )
 )]
 pub async fn accept_terms(
@@ -967,8 +951,19 @@ pub async fn get_balances(
     State(state): State<AppState>,
 ) -> Result<Json<BalancesResponse>, ServerError> {
     let (total, pools) = db::get_balance_pools(&state.db_pool, account_id).await?;
-    let terms_outstanding =
-        outstanding_documents(&db::checkout(&state.db_pool).await?, account_id).await?;
+    let mut terms_outstanding = Vec::new();
+    let mut terms_upcoming = Vec::new();
+    for d in db::get_unaccepted_documents(&db::checkout(&state.db_pool).await?, account_id).await? {
+        if d.blocking {
+            terms_outstanding.push(d.document);
+        } else {
+            terms_upcoming.push(UpcomingDocument {
+                document: d.document,
+                version: d.version,
+                required_at: system_time_to_iso(d.required_at)?,
+            });
+        }
+    }
 
     let pools = pools
         .into_iter()
@@ -999,6 +994,7 @@ pub async fn get_balances(
             })
             .collect(),
         terms_outstanding,
+        terms_upcoming,
     }))
 }
 
@@ -1187,61 +1183,5 @@ mod tests {
     fn a_real_payment_history_reads_as_lapsed_rather_than_absent() {
         let answer = subscription_standing(None, true);
         assert_eq!(answer.state, "inactive");
-    }
-
-    fn doc(document: &str, version: i64) -> db::RequiredDocumentRow {
-        db::RequiredDocumentRow {
-            document: document.to_string(),
-            version,
-            sha256: "a".repeat(64),
-            url: format!("https://www.eidola.ai/{document}/"),
-        }
-    }
-
-    #[test]
-    fn no_required_documents_means_nothing_missing() {
-        assert!(missing_documents(&[], &[]).is_empty());
-    }
-
-    #[test]
-    fn unaccepted_documents_are_missing() {
-        let required = [doc("terms_of_service", 1)];
-        assert_eq!(missing_documents(&required, &[]), vec!["terms_of_service"]);
-    }
-
-    #[test]
-    fn acceptance_of_current_version_satisfies() {
-        let required = [doc("terms_of_service", 2)];
-        let accepted = [("terms_of_service".to_string(), 2)];
-        assert!(missing_documents(&required, &accepted).is_empty());
-    }
-
-    #[test]
-    fn acceptance_of_newer_version_satisfies_a_lagging_requirement() {
-        // The cross-instance skew case: the user accepted version 6 via a
-        // fresh instance; this instance still requires version 5.
-        let required = [doc("terms_of_service", 5)];
-        let accepted = [("terms_of_service".to_string(), 6)];
-        assert!(missing_documents(&required, &accepted).is_empty());
-    }
-
-    #[test]
-    fn acceptance_of_old_version_does_not_satisfy() {
-        let required = [doc("terms_of_service", 3)];
-        let accepted = [("terms_of_service".to_string(), 2)];
-        assert_eq!(
-            missing_documents(&required, &accepted),
-            vec!["terms_of_service"]
-        );
-    }
-
-    #[test]
-    fn each_document_is_gated_independently() {
-        let required = [doc("terms_of_service", 1), doc("privacy_policy", 1)];
-        let accepted = [("terms_of_service".to_string(), 1)];
-        assert_eq!(
-            missing_documents(&required, &accepted),
-            vec!["privacy_policy"]
-        );
     }
 }

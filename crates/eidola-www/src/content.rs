@@ -22,9 +22,9 @@ pub struct FrontMatter {
     /// file's bytes increments this by exactly one
     /// (`scripts/check-legal-doc-versions.sh`).
     pub version: Option<i64>,
-    /// `YYYY-MM-DD` the version takes effect (versioned legal documents
-    /// only; optional while a document is in draft).
-    pub effective: Option<String>,
+    /// `YYYY-MM-DD` from which existing accounts must accept the version
+    /// (versioned legal documents only). Without it they must at once.
+    pub required_from: Option<String>,
 }
 
 /// Split a source file into front matter and markdown body. Files without
@@ -38,6 +38,14 @@ pub fn split_front_matter(src: &str) -> Result<(FrontMatter, &str), String> {
     };
     let matter: FrontMatter =
         toml::from_str(raw).map_err(|e| format!("invalid front matter: {e}"))?;
+    if let Some(date) = &matter.required_from {
+        if matter.version.is_none() {
+            return Err("required_from needs a version".into());
+        }
+        if !is_date(date) {
+            return Err(format!("required_from is not a YYYY-MM-DD date: {date:?}"));
+        }
+    }
     // Skip the remainder of the closing fence line.
     let body = body.strip_prefix('\n').unwrap_or(body);
     Ok((matter, body))
@@ -80,8 +88,9 @@ pub struct Page {
     pub source_path: Option<String>,
     /// Legal-document version from front matter (versioned pages only).
     pub version: Option<i64>,
-    /// `YYYY-MM-DD` the version takes effect (versioned pages only).
-    pub effective: Option<String>,
+    /// `YYYY-MM-DD` from which existing accounts must accept the version
+    /// (versioned pages only).
+    pub required_from: Option<String>,
     /// Hex SHA-256 of the exact source file bytes (versioned pages only) —
     /// the acceptance hash.
     pub source_sha256: Option<String>,
@@ -97,6 +106,29 @@ pub struct Page {
     /// Repo paths of the images the page shows, which the site publishes
     /// if the page is published.
     pub images: Vec<String>,
+}
+
+/// Whether `date` is a real `YYYY-MM-DD` date in this century.
+fn is_date(date: &str) -> bool {
+    let bytes = date.as_bytes();
+    let shaped = bytes.len() == 10
+        && bytes.iter().enumerate().all(|(i, b)| match i {
+            4 | 7 => *b == b'-',
+            _ => b.is_ascii_digit(),
+        });
+    if !shaped || !date.starts_with("20") {
+        return false;
+    }
+    let number = |r: std::ops::Range<usize>| date[r].parse::<u32>().unwrap_or(0);
+    let (year, month, day) = (number(0..4), number(5..7), number(8..10));
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        _ => 0,
+    };
+    (1..=days).contains(&day)
 }
 
 /// Derive the site route for a docs source path relative to `docs/`
@@ -151,6 +183,36 @@ mod tests {
     #[test]
     fn unknown_front_matter_keys_are_errors() {
         assert!(split_front_matter("+++\nttile = \"typo\"\n+++\n").is_err());
+    }
+
+    #[test]
+    fn required_from_is_a_real_date_on_a_versioned_document() {
+        let matter = |lines: &str| split_front_matter(&format!("+++\n{lines}\n+++\n")).map(|m| m.0);
+        for date in ["2027-01-01", "2028-02-29", "2000-02-29", "2027-12-31"] {
+            let m = matter(&format!("version = 2\nrequired_from = \"{date}\"")).unwrap();
+            assert_eq!(m.required_from.as_deref(), Some(date));
+        }
+        for date in [
+            "2027-02-29",
+            "2100-02-29",
+            "2027-04-31",
+            "2027-00-10",
+            "2027-13-01",
+            "2027-04-00",
+            "2027-4-1",
+            "2027/01/01",
+            "0227-01-01",
+            "2027-01-01T00:00:00Z",
+            "20é7-01-1",
+            "",
+        ] {
+            assert!(
+                matter(&format!("version = 2\nrequired_from = \"{date}\"")).is_err(),
+                "{date}"
+            );
+        }
+        assert!(matter("version = 2\nrequired_from = 2027-01-01").is_err());
+        assert!(matter("required_from = \"2027-01-01\"").is_err());
     }
 
     #[test]

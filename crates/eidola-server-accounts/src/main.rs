@@ -110,7 +110,7 @@ async fn run(env: &Env) -> Result<(), String> {
     // contradicts the recorded history is an operator error worth refusing to
     // start over.
     for doc in &terms_seed {
-        match db::record_required_document(&pool, doc)
+        match db::record_required_document(&pool, doc, None)
             .await
             .map_err(|e| e.to_string())?
         {
