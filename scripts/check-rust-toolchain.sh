@@ -2,7 +2,7 @@
 # One Rust version everywhere: the one the pinned StageX release builds the
 # release images with. Fails unless
 #   - oci/pallet-rust records exactly one `image` and one `rust` line;
-#   - every `FROM stagex/pallet-rust...` line in oci/*/Containerfile names
+#   - every `FROM docker.io/stagex/pallet-rust...` line in oci/*/Containerfile names
 #     that image (so the Containerfiles agree with each other); and
 #   - rust-toolchain.toml's channel is that Rust version, so the native
 #     toolchain that lints and tests the tree is the compiler that builds the
@@ -36,10 +36,10 @@ image="$(field image)"
 rust="$(field rust)"
 printf '%s\n' "$rust" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' \
   || fail "$record: \`rust\` is not a version: $rust"
-printf '%s\n' "$image" | grep -Eq '^stagex/pallet-rust:[^@[:space:]]+@sha256:[0-9a-f]{64}$' \
+printf '%s\n' "$image" | grep -Eq '^docker\.io/stagex/pallet-rust:[^@[:space:]]+@sha256:[0-9a-f]{64}$' \
   || fail "$record: \`image\` is not a tag and digest pin: $image"
 
-# A pin may name its platform (`FROM --platform=linux/amd64 stagex/…`), as
+# A pin may name its platform (`FROM --platform=linux/amd64 docker.io/stagex/…`), as
 # a cross-compiling Containerfile does; the flag is read past, not a way
 # around the check.
 found=0
@@ -48,7 +48,7 @@ for containerfile in "$root"/oci/*/Containerfile; do
     found=$((found + 1))
     [ "$ref" = "$image" ] \
       || fail "${containerfile#"$root/"} pins $ref, but oci/pallet-rust records $image"
-  done < <(grep -E '^FROM[[:space:]]+(--platform=[^[:space:]]+[[:space:]]+)?stagex/pallet-rust[:@]' "$containerfile" \
+  done < <(grep -E '^FROM[[:space:]]+(--platform=[^[:space:]]+[[:space:]]+)?(docker\.io/)?stagex/pallet-rust[:@]' "$containerfile" \
     | sed -E 's/^FROM[[:space:]]+(--platform=[^[:space:]]+[[:space:]]+)?([^[:space:]]+).*/\2/' || true)
 done
 [ "$found" -gt 0 ] || fail "no Containerfile pins stagex/pallet-rust; this check matched nothing"

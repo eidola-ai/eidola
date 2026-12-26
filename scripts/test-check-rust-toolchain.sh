@@ -52,11 +52,11 @@ edit "$work/tree/oci/pallet-rust" 's/^rust .*/rust 1.999.0/'
 expect fail "the recorded StageX Rust moved without the toolchain"
 
 fresh
-edit "$work/tree/oci/eidola-server-gateway/Containerfile" 's/(FROM stagex\/pallet-rust:[^@]*@sha256:)[0-9a-f]{64}/\10000000000000000000000000000000000000000000000000000000000000000/'
+edit "$work/tree/oci/eidola-server-gateway/Containerfile" 's/(FROM docker\.io\/stagex\/pallet-rust:[^@]*@sha256:)[0-9a-f]{64}/\10000000000000000000000000000000000000000000000000000000000000000/'
 expect fail "one Containerfile pins another pallet-rust"
 
 fresh
-edit "$work/tree/oci/eidola-cli-arm64/Containerfile" 's/(FROM --platform=[^ ]+ stagex\/pallet-rust:[^@]*@sha256:)[0-9a-f]{64}/\10000000000000000000000000000000000000000000000000000000000000000/'
+edit "$work/tree/oci/eidola-cli-arm64/Containerfile" 's/(FROM --platform=[^ ]+ docker\.io\/stagex\/pallet-rust:[^@]*@sha256:)[0-9a-f]{64}/\10000000000000000000000000000000000000000000000000000000000000000/'
 expect fail "a platform-pinned Containerfile pins another pallet-rust"
 
 fresh
@@ -69,7 +69,7 @@ expect fail "the record is missing"
 
 fresh
 for containerfile in "$work"/tree/oci/*/Containerfile; do
-  edit "$containerfile" '/^FROM (--platform=[^ ]+ )?stagex\/pallet-rust/d'
+  edit "$containerfile" '/^FROM (--platform=[^ ]+ )?docker\.io\/stagex\/pallet-rust/d'
 done
 expect fail "no Containerfile pins pallet-rust"
 

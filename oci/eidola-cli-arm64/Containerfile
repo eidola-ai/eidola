@@ -25,13 +25,14 @@
 # (`eidola-cli-linux-static-arm64`).
 
 # ── pinned inputs (StageX sx2026.09.0) ─────────────────────────────────────────
-FROM --platform=linux/amd64 stagex/pallet-rust:sx2026.09.0@sha256:6033fb215dd7c87c885dd7b1c12de42464606dcc0323fc57339318d61f010a30 AS pallet-rust
-FROM --platform=linux/amd64 stagex/core-make:sx2026.09.0@sha256:90dacd49b2b7617676afcd50698dc95295ab8dcdbd29102c18441decad0ccbc7 AS make
+FROM --platform=linux/amd64 docker.io/stagex/pallet-rust:sx2026.09.0@sha256:6033fb215dd7c87c885dd7b1c12de42464606dcc0323fc57339318d61f010a30 AS pallet-rust
+FROM --platform=linux/amd64 docker.io/stagex/core-make:sx2026.09.0@sha256:90dacd49b2b7617676afcd50698dc95295ab8dcdbd29102c18441decad0ccbc7 AS make
 
 # ── toolchain ──────────────────────────────────────────────────────────────────
 # rustc, cargo, clang and lld (x86-64 musl-hosted), with the aarch64 musl
 # sysroot the later stages build at $SYSROOT.
 FROM pallet-rust AS toolchain
+SHELL ["/bin/sh", "-l", "-c"]
 
 # oci/pallet-rust records the Rust this image ships, which
 # rust-toolchain.toml must name (scripts/check-rust-toolchain.sh); the record
@@ -63,6 +64,7 @@ ENV TARGET_CFLAGS="--target=aarch64-unknown-linux-musl --sysroot=/opt/aarch64-li
 # StageX additionally swaps musl's allocator for mimalloc, which it builds
 # for x86-64 only; this one keeps musl's own.
 FROM toolchain AS musl
+SHELL ["/bin/sh", "-l", "-c"]
 
 COPY --from=make / /
 # Empty, the inputs below are fetched from their hosts; CI points it at the
@@ -108,6 +110,7 @@ EOF
 #   - LLVM's libunwind, from the rust-src this rustc ships (the unwinder the
 #     standard library links statically for a `crt-static` musl target).
 FROM toolchain AS runtime
+SHELL ["/bin/sh", "-l", "-c"]
 
 COPY --from=musl $SYSROOT $SYSROOT
 # Empty, the inputs below are fetched from their hosts; CI points it at the
@@ -156,6 +159,7 @@ EOF
 # directory, which is where rustc looks for them when it links a static musl
 # executable, as it does with a standard Rust distribution.
 FROM toolchain AS std
+SHELL ["/bin/sh", "-l", "-c"]
 
 COPY --from=musl $SYSROOT $SYSROOT
 COPY --from=runtime /out /runtime
@@ -220,6 +224,7 @@ EOF
 # in a layer that only dependency changes invalidate (as in
 # oci/eidola-cli/Containerfile).
 FROM std AS fetch
+SHELL ["/bin/sh", "-l", "-c"]
 
 ARG CARGO_PROFILE=release
 
@@ -250,6 +255,7 @@ RUN --network=none \
 # `eidola-app-core/build.rs` compiles in (the same files the x86-64 image's
 # build copies, for the same reasons).
 FROM fetch AS build
+SHELL ["/bin/sh", "-l", "-c"]
 
 ARG CARGO_PROFILE=release
 
@@ -269,6 +275,7 @@ RUN --network=none \
 # The image's root, checked as it is built: one AArch64 executable that asks
 # the system for nothing — no program interpreter, no shared library.
 FROM toolchain AS assemble
+SHELL ["/bin/sh", "-l", "-c"]
 
 COPY --from=build /out/eidola /rootfs/eidola
 

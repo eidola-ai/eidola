@@ -14,7 +14,7 @@
 # ── inputs ─────────────────────────────────────────────────────────────────────
 # nixos/nix 2.32.4, the release the kernel build pins; the linux/amd64
 # manifest digest of the multi-arch index `build-in-docker.sh` names.
-FROM nixos/nix:2.32.4@sha256:59627baee1756479291d429a94fb60d2d4552d32ca61bcd70b853e476f9eb90e AS inputs
+FROM docker.io/nixos/nix:2.32.4@sha256:59627baee1756479291d429a94fb60d2d4552d32ca61bcd70b853e476f9eb90e AS inputs
 
 # The container is the isolation boundary: Nix's own sandbox needs privileges
 # a build container lacks, and its seccomp filter cannot be loaded under amd64

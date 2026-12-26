@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Hold every Containerfile fetch to the build-input mirror's templates.
+"""Hold every Containerfile to the build-input mirror's templates, and to
+what image builders other than BuildKit need.
 
 An `ADD` that fetches a URL must pin it and must be routable through the
 mirror (docs/contributing/build-input-mirror.md):
@@ -23,6 +24,17 @@ itself, in a stage that declares `ARG CRATES`:
 Unset, `CRATES` is empty and `cargo-fetch` is `cargo fetch`; CI sets it to the
 proxy's crates.io registry.
 
+A base image is named with its registry (`FROM docker.io/stagex/…`,
+`FROM docker.io/library/debian…`): Buildah does not assume Docker Hub.
+
+StageX's pallets set a login shell, whose profile configures the toolchain. A
+stage built from one, directly or through other stages, restates it before its
+first `RUN`, because Buildah's OCI format does not carry `SHELL` from one stage
+to the next:
+
+    FROM docker.io/stagex/pallet-rust:… AS base
+    SHELL ["/bin/sh", "-l", "-c"]
+
     scripts/check-containerfile-fetch.py [ROOT]   (default: the repository root)
     scripts/check-containerfile-fetch.py --pins [ROOT]
     scripts/check-containerfile-fetch.py --self-test
@@ -43,6 +55,8 @@ CHECKSUM = re.compile(r"^--checksum=sha256:[0-9a-f]{64}$")
 URL_SOURCE = re.compile(r"^\$\{FETCH\}https?://\S+$")
 HEREDOC = re.compile(r"<<(-?)[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?")
 CARGO_FETCH = re.compile(r"(^|[^\w-])cargo\s+fetch\b")
+LOGIN_SHELL = '["/bin/sh", "-l", "-c"]'
+PALLET = re.compile(r"(^|/)stagex/pallet-")
 HELPER = re.compile(r"(^|[^\w-])cargo-fetch\b")
 
 
@@ -77,12 +91,28 @@ def check_file(path, display):
     errors = []
     fetch_declared = False
     crates_declared = False
+    stages = {}  # name -> whether the stage descends from a StageX pallet
+    pallet = shell_set = False
     for number, instruction, body in instructions(path.read_text()):
         keyword, _, rest = instruction.partition(" ")
         keyword = keyword.upper()
         if keyword == "FROM":
             fetch_declared = False
             crates_declared = False
+            shell_set = False
+            words = [w for w in rest.split() if not w.startswith("--")]
+            image = words[0]
+            if image.lower() in stages:
+                pallet = stages[image.lower()]
+            else:
+                pallet = bool(PALLET.search(image))
+                registry, slash, _ = image.partition("/")
+                if image != "scratch" and not (slash and ("." in registry or ":" in registry)):
+                    errors.append(f"{display}:{number}: base image {image} does not name its registry (docker.io/…)")
+            if len(words) == 3:
+                stages[words[2].lower()] = pallet
+        elif keyword == "SHELL":
+            shell_set = rest.strip() == LOGIN_SHELL
         elif keyword == "ARG" and re.match(r"^FETCH(=|$)", rest.strip()):
             fetch_declared = True
         elif keyword == "ARG" and re.match(r"^CRATES(=|$)", rest.strip()):
@@ -92,6 +122,8 @@ def check_file(path, display):
                 line for line in (rest + "\n" + body).splitlines() if not line.lstrip().startswith("#")
             )
             where = f"{display}:{number}"
+            if pallet and not shell_set:
+                errors.append(f"{where}: RUN in a StageX pallet stage without `SHELL {LOGIN_SHELL}`")
             if CARGO_FETCH.search(commands):
                 errors.append(f"{where}: `cargo fetch`; fetch crates with `cargo-fetch` (oci/cargo-fetch.sh)")
             if HELPER.search(commands) and not crates_declared:
@@ -146,7 +178,9 @@ def pins(root):
     return sorted(found)
 
 
-GOOD = """FROM base AS fetch
+GOOD = """FROM docker.io/stagex/pallet-rust:1 AS base
+FROM --platform=linux/amd64 base AS fetch
+SHELL ["/bin/sh", "-l", "-c"]
 COPY a b
 ARG FETCH=""
 ADD --checksum=sha256:{h} \\
@@ -164,17 +198,23 @@ EOF
 """
 
 BAD = {
-    "no checksum": "FROM x\nARG FETCH=\"\"\nADD ${{FETCH}}https://example.org/a /a\n",
-    "no prefix": "FROM x\nARG FETCH=\"\"\nADD --checksum=sha256:{h} https://example.org/a /a\n",
-    "no ARG in stage": "ARG FETCH=\"\"\nFROM x\nADD --checksum=sha256:{h} ${{FETCH}}https://example.org/a /a\n",
-    "ARG in another stage": "FROM x AS one\nARG FETCH=\"\"\nFROM x AS two\nADD --checksum=sha256:{h} \\\n  ${{FETCH}}https://example.org/a /a\n",
-    "JSON form": "FROM x\nARG FETCH=\"\"\nADD [\"https://example.org/a\", \"/a\"]\n",
-    "short checksum": "FROM x\nARG FETCH=\"\"\nADD --checksum=sha256:abc ${{FETCH}}https://example.org/a /a\n",
-    "cargo fetch": "FROM x\nARG CRATES=\"\"\nRUN cargo fetch --locked\n",
-    "cargo fetch in a heredoc": "FROM x\nARG CRATES=\"\"\nRUN <<-'EOF'\n\tset -eux\n\tRUSTC_BOOTSTRAP=1 cargo fetch -Zbuild-std\nEOF\n",
-    "cargo fetch after &&": "FROM x\nRUN cd y && cargo  fetch\n",
-    "cargo-fetch without ARG CRATES": "FROM x\nRUN cargo-fetch --locked\n",
-    "ARG CRATES in another stage": "FROM x AS one\nARG CRATES=\"\"\nFROM one AS two\nRUN cargo-fetch --locked\n",
+    "no checksum": "FROM r.io/x\nARG FETCH=\"\"\nADD ${{FETCH}}https://example.org/a /a\n",
+    "no prefix": "FROM r.io/x\nARG FETCH=\"\"\nADD --checksum=sha256:{h} https://example.org/a /a\n",
+    "no ARG in stage": "ARG FETCH=\"\"\nFROM r.io/x\nADD --checksum=sha256:{h} ${{FETCH}}https://example.org/a /a\n",
+    "ARG in another stage": "FROM r.io/x AS one\nARG FETCH=\"\"\nFROM r.io/x AS two\nADD --checksum=sha256:{h} \\\n  ${{FETCH}}https://example.org/a /a\n",
+    "JSON form": "FROM r.io/x\nARG FETCH=\"\"\nADD [\"https://example.org/a\", \"/a\"]\n",
+    "short checksum": "FROM r.io/x\nARG FETCH=\"\"\nADD --checksum=sha256:abc ${{FETCH}}https://example.org/a /a\n",
+    "cargo fetch": "FROM r.io/x\nARG CRATES=\"\"\nRUN cargo fetch --locked\n",
+    "cargo fetch in a heredoc": "FROM r.io/x\nARG CRATES=\"\"\nRUN <<-'EOF'\n\tset -eux\n\tRUSTC_BOOTSTRAP=1 cargo fetch -Zbuild-std\nEOF\n",
+    "cargo fetch after &&": "FROM r.io/x\nRUN cd y && cargo  fetch\n",
+    "cargo-fetch without ARG CRATES": "FROM r.io/x\nRUN cargo-fetch --locked\n",
+    "ARG CRATES in another stage": "FROM r.io/x AS one\nARG CRATES=\"\"\nFROM one AS two\nRUN cargo-fetch --locked\n",
+    "Docker Hub short name": "FROM stagex/core-make:1\n",
+    "Docker Hub official short name": "FROM --platform=linux/amd64 debian:trixie AS x\n",
+    "pallet without SHELL": "FROM docker.io/stagex/pallet-rust:1\nRUN true\n",
+    "SHELL only in the parent stage": 'FROM docker.io/stagex/pallet-rust:1 AS a\nSHELL ["/bin/sh", "-l", "-c"]\nRUN true\nFROM a AS b\nRUN true\n',
+    "SHELL after RUN": 'FROM docker.io/stagex/pallet-rust:1\nRUN true\nSHELL ["/bin/sh", "-l", "-c"]\n',
+    "another SHELL": 'FROM docker.io/stagex/pallet-rust:1\nSHELL ["/bin/sh", "-c"]\nRUN true\n',
 }
 
 

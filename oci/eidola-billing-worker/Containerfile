@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1@sha256:a7f5ec8c4a35a7f8cd9e6e413f59fd1bfd33f8b623c26981c684f5065dfe3044
 
-FROM stagex/pallet-rust:sx2026.09.0@sha256:6033fb215dd7c87c885dd7b1c12de42464606dcc0323fc57339318d61f010a30 AS base
+FROM docker.io/stagex/pallet-rust:sx2026.09.0@sha256:6033fb215dd7c87c885dd7b1c12de42464606dcc0323fc57339318d61f010a30 AS base
 
 ARG CARGO_PROFILE=release
 ENV TARGET=x86_64-unknown-linux-musl
@@ -11,6 +11,7 @@ ENV RUSTFLAGS="-C target-feature=+crt-static -C debuginfo=0 -C target-cpu=generi
 WORKDIR /src
 
 FROM base AS fetch
+SHELL ["/bin/sh", "-l", "-c"]
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY --parents crates/*/Cargo.toml ./
 
@@ -32,6 +33,7 @@ RUN --network=none \
     cargo build --frozen --profile ${CARGO_PROFILE} --target ${TARGET} -p eidola-billing-worker
 
 FROM fetch AS build
+SHELL ["/bin/sh", "-l", "-c"]
 ARG CARGO_PROFILE=release
 COPY crates/ ./crates/
 
