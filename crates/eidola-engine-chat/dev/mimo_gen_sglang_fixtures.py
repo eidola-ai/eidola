@@ -82,6 +82,15 @@ def load_sglang(src):
     environ.envs = types.SimpleNamespace(SGLANG_FORWARD_UNKNOWN_TOOLS=_Flag())
     sys.modules[environ.__name__] = environ
 
+    # The modules import orjson at the top, for JSON detection the MiMo
+    # detector's one-shot parse never reaches: a call stops the run.
+    def orjson_loads(_text):
+        sys.exit("SGLang called orjson.loads, which is stubbed out")
+
+    orjson = types.ModuleType("orjson")
+    orjson.loads = orjson_loads
+    sys.modules[orjson.__name__] = orjson
+
     loaded = {}
     for name in ["core_types", "utils", "base_format_detector", "mimo_detector"]:
         full = f"sglang.srt.function_call.{name}"
