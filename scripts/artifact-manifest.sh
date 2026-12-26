@@ -1487,8 +1487,9 @@ build_linux_deb_artifact() {
 # A persistent /nix volume keyed to the image digest keeps the expensive
 # gpui/Mesa closure warm across runs (Docker auto-populates the fresh volume
 # from the image's own /nix on first use); only the first run is a cold,
-# emulated build. Bumping NIX_IMAGE keys a new volume so the store is never
-# stale relative to the pinned Nix.
+# emulated build. Each successful build prunes the volume to what the latest
+# build needs (scripts/prune-nix-build-store.sh). Bumping NIX_IMAGE keys a new
+# volume so the store is never stale relative to the pinned Nix.
 build_linux_gui_via_docker() {
   # The linux/amd64 run mirrors CI's Nix installable *and* its deb.
   run_linux_nix_container amd64 gui
@@ -1564,6 +1565,16 @@ filter-syscalls = false"
         deb="$(nix build .#eidola-linux-deb --no-link --print-out-paths --show-trace)"
         printf "DEBSHA=%s\n" "$(nix hash file --base16 --type sha256 "$deb")"
         if [ -n "$OUT_DIR" ]; then cp "$deb" "$OUT_DIR/$DEB_NAME"; fi
+        # What scripts/prune-nix-build-store.sh keeps. The flake inputs are
+        # read by the evaluator and are not in any derivation, so they need
+        # roots of their own.
+        roots=/nix/var/nix/gcroots/eidola
+        rm -rf "$roots"
+        mkdir -p "$roots"
+        inputs="$(nix flake archive --json 2>/dev/null | grep -oE "/nix/store/[a-z0-9]{32}-[^\"]+" || true)"
+        for path in ${out:-} ${archive:-} "$deb" $inputs; do
+          ln -sfn "$path" "$roots/$(basename "$path")"
+        done
   '
 
   echo "Building Linux ${what} in a ${platform} Nix container (first run is a cold build — this is slow)..." >&2
@@ -1603,6 +1614,8 @@ filter-syscalls = false"
     chmod -R u+w "$ARTIFACT_DIR"
     rm -rf "$container_out"
   fi
+
+  "$REPO_ROOT/scripts/prune-nix-build-store.sh" "$nix_store_volume" "$NIX_IMAGE" "$platform"
 
   local deb_sha
   deb_sha="$(printf '%s\n' "$hashes" | sed -n 's/^DEBSHA=//p')"

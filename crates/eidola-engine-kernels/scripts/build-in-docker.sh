@@ -22,7 +22,8 @@
 #
 # The Nix store lives in a named volume per architecture
 # (eidola-kernels-nix-<arch>) so the multi-gigabyte toolkit download
-# happens once.
+# happens once. Each successful build prunes it to what the latest build needs
+# (scripts/prune-nix-build-store.sh at the repository root).
 set -euo pipefail
 
 # nixos/nix 2.32.4, multi-arch index digest.
@@ -74,8 +75,9 @@ if [[ $check -eq 1 ]]; then
   check_cmd="nix-build --check /src/nix"
 fi
 
+store_volume="eidola-kernels-nix-$arch"
 docker run --rm --platform "$platform" \
-  -v "eidola-kernels-nix-$arch:/nix" \
+  -v "$store_volume:/nix" \
   -v "$crate_dir:/src:ro" \
   -v "$out:/out" \
   "$image" sh -euc "
@@ -87,8 +89,17 @@ docker run --rm --platform "$platform" \
     rm -rf /out/cubin /out/fatbin /out/inspect /out/manifest.json
     cp -r /tmp/stage/. /out/
     readlink -f /tmp/result > /out/store-path
+    # What prune-nix-build-store.sh keeps. nixpkgs is read by the evaluator
+    # and is not in any derivation, so it needs a root of its own.
+    roots=/nix/var/nix/gcroots/eidola
+    rm -rf \$roots
+    mkdir -p \$roots
+    ln -s \$(readlink -f /tmp/result) \$roots/kernels
+    nixpkgs=\$(nix-instantiate --eval --expr 'toString (import /src/nix { }).cuda.pkgs.path' | tr -d '\"') || true
+    if [ -d \"\$nixpkgs\" ]; then ln -s \"\$nixpkgs\" \$roots/nixpkgs; fi
   "
 echo "build output: $out"
+"$repo_dir/scripts/prune-nix-build-store.sh" "$store_volume" "$image" "$platform"
 
 committed="$crate_dir/kernels.manifest.json"
 case $mode in
