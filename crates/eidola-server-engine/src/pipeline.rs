@@ -291,6 +291,16 @@ fn render_mimo(
 /// request defaults (`EncodeOptions::from_request`: thinking on, effort `high`) when it
 /// sets nothing, chat mode for no reasoning, and otherwise thinking at the level the
 /// shared rules name (one of the encoder's own: `low`, `high`).
+///
+/// `drop_thinking` stays at the reference's `true`. In thinking mode without tools, a new
+/// user message drops the earlier turns' reasoning and reopens their answers with
+/// `</think>` where their prompts ended `<think>`, so the next prompt is this prompt but
+/// its final id, followed by more (`eidola-engine-chat`'s `tests/deepseek_prefix.rs`).
+/// That is all a client declares cached: an anchor prompt up to a quantum strictly below
+/// its last id, never the output (`engine_protocol::declarable_cached_tokens`). Keeping
+/// the reasoning would add no declarable prefix, only past reasoning billed again and
+/// held in the window on every later turn. Tools (which keep it all) and chat mode extend
+/// this prompt and its whole output.
 pub fn deepseek_options(thinks: Option<Thinks>) -> Result<EncodeOptions, ApiError> {
     Ok(match thinks {
         None => EncodeOptions::from_request(None, None).expect("the defaults are valid"),

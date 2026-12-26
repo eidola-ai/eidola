@@ -349,14 +349,16 @@ async fn a_plain_chat_is_what_the_engine_computes() {
 }
 
 /// A request that sets no thinking setting is rendered at the format's request default:
-/// thinking on, effort `high`. It begins with
-/// the BOS in its text, ends with the thinking-mode generation header, and is a
+/// thinking on, effort `high`, earlier turns' reasoning dropped without tools. It begins
+/// with the BOS in its text, ends with the thinking-mode generation header, and is a
 /// different prompt from chat mode's.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_prompt_thinks_at_the_default_effort() {
     let options = deepseek_options(None).unwrap();
     assert!(options.thinking);
     assert_eq!(options.reasoning_effort, ReasoningEffort::HIGH);
+    // The reference's default, which a declared prefix survives (`deepseek_options`).
+    assert!(options.drop_thinking);
     assert_eq!(
         options,
         EncodeOptions::from_request(
@@ -875,6 +877,151 @@ async fn a_cached_prefix_is_served_under_its_key_only() {
     let after = node.wait_for(wait, |s| s.in_engine == 0).await;
     assert_eq!(after.engine_steps, before.engine_steps, "a step ran for it");
     assert_eq!(after.prefix_refused, before.prefix_refused + 1);
+}
+
+/// What the client keeps of a lineage's last new-turn request: how many messages it
+/// sent and the prompt tokens the node reported (`eidola-app-core`'s `ResumePoint`).
+struct Anchor {
+    messages: usize,
+    prompt_tokens: u64,
+}
+
+/// One request of a conversation under `k`, declaring what `anchor` left by the
+/// client's rule (`eidola-app-core`'s `prefix_cache::declaration`): the anchor's prompt
+/// cached, and what the request's messages add after the anchor's priced by the byte
+/// contract. It is served, at least the declared tokens come from the cache, and the
+/// answer is the one the same request without a declaration gets. Returns the answer
+/// and the anchor this request leaves.
+async fn declared_turn(
+    node: &TestNode,
+    k: &str,
+    messages: &Value,
+    tools: Option<&Value>,
+    anchor: Option<&Anchor>,
+) -> (Value, Anchor) {
+    let mut b = body(messages.clone(), 6);
+    if let Some(tools) = tools {
+        b["tools"] = tools.clone();
+    }
+    b["cache_key"] = k.into();
+    let sent = messages.as_array().unwrap();
+    let request = match anchor {
+        None => b.clone(),
+        Some(anchor) => {
+            let added = eidola_common::prompt_charge(&sent[anchor.messages..], None);
+            let prefix = declared_prompt(
+                anchor.prompt_tokens,
+                added.total_content_bytes(),
+                added.message_count(),
+                WINDOW,
+            )
+            .expect("the anchor spans a quantum");
+            declaring(b.clone(), prefix)
+        }
+    };
+    let (status, answer) = node.chat_json(&request).await;
+    assert_eq!(status, 200, "{answer}");
+    if let Some(prefix) = request.get("cached_prefix") {
+        let declared = prefix["cached_tokens"].as_u64().unwrap();
+        let cached = answer["usage"]["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap();
+        assert!(cached >= declared, "{cached} cached, {declared} declared");
+        let (status, undeclared) = node.chat_json(&b).await;
+        assert_eq!(status, 200, "{undeclared}");
+        assert_eq!(answer["choices"], undeclared["choices"]);
+    }
+    let anchor = Anchor {
+        messages: sent.len(),
+        prompt_tokens: usage(&answer, "prompt_tokens"),
+    };
+    (answer, anchor)
+}
+
+/// The assistant message a client sends back for an answer: its reasoning and content
+/// as given out.
+fn returned(answer: &Value) -> Value {
+    let message = &answer["choices"][0]["message"];
+    json!({
+        "role": "assistant",
+        "reasoning_content": text_of(message, "reasoning_content"),
+        "content": text_of(message, "content"),
+    })
+}
+
+fn push(messages: &Value, more: &[Value]) -> Value {
+    let mut out = messages.as_array().unwrap().clone();
+    out.extend_from_slice(more);
+    Value::Array(out)
+}
+
+/// **A plain multi-turn chat declares each turn's anchor and is served.** No tools, at
+/// the default thinking setting: turn 2 declares turn 1's prompt and turn 3 declares
+/// turn 2's, each adding the answer before it and a new user message, and every
+/// declaration is served from the cache with the answer an undeclared request gets.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_multi_turn_chat_declares_each_anchor() {
+    let node = TestNode::start_deepseek(&[]).await;
+    let k = key(3);
+    let first = json!([{"role": "user", "content": LONG_TEXT.repeat(6)}]);
+    let (answer, anchor) = declared_turn(&node, &k, &first, None, None).await;
+    assert!(anchor.prompt_tokens > 256, "{answer}");
+    let second = push(
+        &first,
+        &[
+            returned(&answer),
+            json!({"role": "user", "content": LONG_TEXT.repeat(5)}),
+        ],
+    );
+    let (answer, next) = declared_turn(&node, &k, &second, None, Some(&anchor)).await;
+    assert!(next.prompt_tokens > 512, "{answer}");
+    let third = push(
+        &second,
+        &[
+            returned(&answer),
+            json!({"role": "user", "content": "And briefly?"}),
+        ],
+    );
+    declared_turn(&node, &k, &third, None, Some(&next)).await;
+}
+
+/// **A tool conversation declares each anchor too**: a tool round (the call the client
+/// sends back, with parallel calls, and their results) declares the prompt that drew
+/// the call, and the follow-up user turn declares the tool round's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_conversation_declares_each_anchor() {
+    let node = TestNode::start_deepseek(&[]).await;
+    let k = key(4);
+    let first = json!([
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": LONG_TEXT.repeat(6)},
+    ]);
+    let (answer, anchor) = declared_turn(&node, &k, &first, Some(&tools()), None).await;
+    assert!(anchor.prompt_tokens > 256, "{answer}");
+    // The dev model's gibberish calls nothing: the call is the one a model would make.
+    let call = |id: &str, query: &str| {
+        json!({"id": id, "type": "function", "function": {
+            "name": "lookup", "arguments": json!({"query": query}).to_string()}})
+    };
+    let second = push(
+        &first,
+        &[
+            json!({"role": "assistant", "reasoning_content": "Look both up.", "content": "",
+                   "tool_calls": [call("call_1", "fox"), call("call_2", "dog")]}),
+            json!({"role": "tool", "tool_call_id": "call_2", "content": LONG_TEXT.repeat(2)}),
+            json!({"role": "tool", "tool_call_id": "call_1", "content": LONG_TEXT.repeat(2)}),
+        ],
+    );
+    let (answer, next) = declared_turn(&node, &k, &second, Some(&tools()), Some(&anchor)).await;
+    assert!(next.prompt_tokens > 512, "{answer}");
+    let third = push(
+        &second,
+        &[
+            returned(&answer),
+            json!({"role": "user", "content": "And briefly?"}),
+        ],
+    );
+    declared_turn(&node, &k, &third, Some(&tools()), Some(&next)).await;
 }
 
 // ---------------------------------------------------------------------------------------
