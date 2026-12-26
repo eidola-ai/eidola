@@ -20747,9 +20747,15 @@ fn the_library_terms_notice_opens_the_account_it_is_about(cx: &mut TestAppContex
         "on the Account pane"
     );
 
+    let_requests_land(cx);
+    let before = gw_b.hits();
     review(cx);
     assert_eq!(cx.windows().len(), 2, "the same Settings window");
     let_requests_land(cx);
+    assert!(
+        gw_b.hits() > before,
+        "a pane already showing the account reads what the notice is about"
+    );
     assert_eq!((seeded.hits(), gw_a.hits()), (0, 0));
 
     core.runtime()

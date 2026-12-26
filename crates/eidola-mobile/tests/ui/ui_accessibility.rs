@@ -891,6 +891,8 @@ fn the_account_scrolls_to_where_the_keyboard_goes(cx: &mut TestAppContext) {
     let mut phone = Phone::start(cx, &["en"], Profile::Account);
     phone.tap("library/settings");
     phone.tap("settings/account");
+    // The refused read adds its Retry, which moves what is below it.
+    phone.wait_for("account/balance/retry");
     tab_through(&mut phone, "account", 4);
     phone.tap("account/purchase");
     phone.wait_for("purchase/error");

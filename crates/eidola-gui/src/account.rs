@@ -233,12 +233,18 @@ impl AccountView {
         cx.notify();
     }
 
-    /// Choose the gateway for a pane about to be shown. A hidden pane reads
-    /// nothing here: being shown reads the gateway chosen, and only that one.
+    /// Show `id`'s account to a reader who followed a notice about it. A
+    /// hidden pane reads nothing here: being shown reads the gateway chosen,
+    /// and only that one. A pane already showing it reads the balance again,
+    /// since the notice may be newer than the balance on screen.
     pub fn show_gateway(&mut self, id: &str, cx: &mut Context<Self>) {
         let mut step = self.selection.choose(id, self.backends.read(cx));
         if !self.selection.is_active() {
             step.read = None;
+        } else if step.read.is_none() {
+            let backend = self.backend(cx);
+            self.account
+                .update(cx, |s, cx| s.refresh_balances(&backend, cx));
         }
         self.take_step(step, cx);
         cx.notify();
