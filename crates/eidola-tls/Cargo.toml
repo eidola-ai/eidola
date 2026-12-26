@@ -11,7 +11,10 @@ publish.workspace = true
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-rustls = { version = "0.23", default-features = false, features = ["std"] }
+# Below 0.23.49, which counts `SecP384r1MLKEM1024` as a classical group when it
+# picks key shares, so the first ClientHello would carry other shares than
+# `src/lib.rs` describes (https://github.com/rustls/rustls/issues/3533).
+rustls = { version = "0.23, <0.23.49", default-features = false, features = ["std"] }
 # Cipher suites, signature verification and randomness.
 rustls-rustcrypto = "0.1.0-pre.0"
 # The key exchanges' components.
