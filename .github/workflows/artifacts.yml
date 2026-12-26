@@ -1629,7 +1629,7 @@ jobs:
         # fails it with "data object length 94456 exceeds maximum (65535)".
         # Move the pin only with a macOS build of `.#eidola-cli-macos-universal`
         # under the sandbox.
-        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
           install_url: https://releases.nixos.org/nix/nix-2.32.4/install
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
@@ -1796,7 +1796,7 @@ jobs:
           printf '%s\n' "$SERVER_ENCLAVE" > releases/trust/server-enclave.json
 
       - name: Install Nix
-        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
           # The same Nix as the apple job's.
           install_url: https://releases.nixos.org/nix/nix-2.32.4/install
@@ -1949,7 +1949,7 @@ jobs:
           printf '%s\n' "$SERVER_ENCLAVE" > releases/trust/server-enclave.json
 
       - name: Install Nix
-        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
           # The same Nix as the apple job's.
           install_url: https://releases.nixos.org/nix/nix-2.32.4/install
