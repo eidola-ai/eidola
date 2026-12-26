@@ -2756,18 +2756,16 @@ jobs:
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/$REPO/releases/tags/$TAG" > "$RUNNER_TEMP/release-view.json"
-          python3 -I - "$RUNNER_TEMP/release-view.json" "${TAG#v}" <<'PY'
-          import json, sys
-          names = {asset["name"] for asset in json.load(open(sys.argv[1]))["assets"]}
-          version = sys.argv[2]
-          present = names & {
-              "Eidola-{}-macos-universal.zip".format(version),
-              "eidola-gui-{}-macos-universal.sigbundle.zip".format(version),
-          }
-          if present:
-              sys.exit("the release already carries {}; delete both deliberately to sign again".format(
-                  ", ".join(sorted(present))))
-          PY
+          present="$(jq -rs --arg v "${TAG#v}" '
+            if length == 1 then .[0].assets else error("expected one release") end
+            | if type == "array" then . else error("the release lists no assets") end
+            | map(.name | if type == "string" then . else error("an asset has no name") end)
+            | map(select(. == "Eidola-\($v)-macos-universal.zip"
+                or . == "eidola-gui-\($v)-macos-universal.sigbundle.zip"))
+            | join(", ")
+          ' "$RUNNER_TEMP/release-view.json")"
+          [ -z "$present" ] || {
+            echo "::error::the release already carries $present; delete both deliberately to sign again"; exit 1; }
 
       - name: Download the unsigned build
         env:

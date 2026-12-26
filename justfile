@@ -649,12 +649,14 @@ release-tool-for tag:
       echo "error: the working tree has changes; the regenerated manifest must be the tagged one (git status)" >&2
       exit 1
     fi
-    previous="$(git show "$commit:artifact-manifest.json" | python3 -I -c '
-    import json, sys
-    previous = json.load(sys.stdin)["previous_release"]
-    if previous and previous["version"] == "0.1.1" and previous["git_commit"] != "e46bd4e59988d5891222513bff465f05159a19b8":
-        sys.exit("error: v0.1.1 does not name the pinned predecessor commit")
-    print("" if previous is None else "v" + previous["version"])
+    previous="$(git show "$commit:artifact-manifest.json" | jq -rs '
+      if length == 1 and (.[0] | has("previous_release")) then .[0].previous_release
+      else error("the manifest records no previous_release") end
+      | if . == null then ""
+        elif (.version | type) != "string" then error("previous_release has no version")
+        elif .version == "0.1.1" and .git_commit != "e46bd4e59988d5891222513bff465f05159a19b8" then
+          error("v0.1.1 does not name the pinned predecessor commit")
+        else "v" + .version end
     ')"
     source="${previous:-$tag}"
     if [ "$previous" = v0.1.1 ]; then
@@ -692,10 +694,12 @@ release-verify tag:
     set -euo pipefail
     tool="$({{ just_executable() }} release-tool-for '{{ tag }}')"
     "$tool" verify '{{ tag }}' --release-checkout "$(git rev-parse --show-toplevel)"
-    previous="$(git show '{{ tag }}:artifact-manifest.json' | python3 -I -c '
-    import json, sys
-    previous = json.load(sys.stdin)["previous_release"]
-    print("" if previous is None else previous["git_commit"])
+    previous="$(git show '{{ tag }}:artifact-manifest.json' | jq -rs '
+      if length == 1 and (.[0] | has("previous_release")) then .[0].previous_release
+      else error("the manifest records no previous_release") end
+      | if . == null then ""
+        elif (.git_commit | type) != "string" then error("previous_release has no git_commit")
+        else .git_commit end
     ')"
     if [ -n "$previous" ]; then
       git diff --stat "$previous" '{{ tag }}'
