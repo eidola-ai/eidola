@@ -1360,11 +1360,28 @@ impl StreamHold {
         self.0.gate.close();
     }
 
+    /// [`StreamHold::release`] when the returned guard drops, as it does when
+    /// a test fails while answers are held: the turns waiting on them finish,
+    /// so a scope joining their threads reports the failure instead of
+    /// waiting forever.
+    pub fn release_on_drop(&self) -> ReleaseOnDrop {
+        ReleaseOnDrop(self.clone())
+    }
+
     async fn hold(&self) {
         self.0.waiting.fetch_add(1, Ordering::SeqCst);
         // Closed is the release: `acquire` on a closed semaphore returns at once.
         let _ = self.0.gate.acquire().await;
         self.0.waiting.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// See [`StreamHold::release_on_drop`].
+pub struct ReleaseOnDrop(StreamHold);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.0.release();
     }
 }
 
@@ -2846,9 +2863,6 @@ async fn handle_conn(
             handle_refund(&mut stream, &issuer, &config, input, attempt).await?;
         }
         ("POST", "/v1/chat/completions") => {
-            // 1-based index of this chat request — the tool-calling
-            // behaviours script their answer per round.
-            let hit = chat_hits.fetch_add(1, Ordering::SeqCst) + 1;
             let parsed = serde_json::from_slice::<serde_json::Value>(&req.body).ok();
             let is_router = parsed
                 .as_ref()
@@ -2868,6 +2882,11 @@ async fn handle_conn(
                 .lock()
                 .unwrap()
                 .push(req.spends.iter().map(|(token, _)| token.clone()).collect());
+            // 1-based index of this chat request — the tool-calling
+            // behaviours script their answer per round. Counted once the
+            // request is recorded, so a test that sees the hit can read what
+            // it carried.
+            let hit = chat_hits.fetch_add(1, Ordering::SeqCst) + 1;
             // A spend travels in the body and nowhere else: one in a header,
             // or a `credentials` member that is not one or two well-formed
             // spends, is refused before anything is taken, as the gateway

@@ -16172,9 +16172,13 @@ fn assert_no_input_presented_twice(mock: &MockServer) {
 #[test]
 fn a_request_the_wallet_can_pay_is_not_queued_behind_one_waiting_for_a_refund() {
     run(|| {
+        // Every answer is held until the test lets them go, so the first
+        // turn's refund cannot come back before the short request is paid.
+        let answers = chat_harness::StreamHold::default();
         let (mock, core, _dir) = setup(MockConfig {
             balance: 0,
-            chat_delay_ms: 1_500,
+            chat: ChatBehavior::StreamingHeld,
+            stream_hold: answers.clone(),
             ..MockConfig::default()
         });
         with_account(&core);
@@ -16187,6 +16191,7 @@ fn a_request_the_wallet_can_pay_is_not_queued_behind_one_waiting_for_a_refund() 
         let long_prompt = format!("zq-long {}", "lorem ipsum ".repeat(4_000));
         let first_done = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|scope| {
+            let _release = answers.release_on_drop();
             let first = scope.spawn(|| {
                 let result =
                     core.runtime()
@@ -16205,7 +16210,6 @@ fn a_request_the_wallet_can_pay_is_not_queued_behind_one_waiting_for_a_refund() 
                     .block_on(core.chat(long_prompt.clone(), MODEL.into(), None))
             });
             until("the long turn waits", || waiting_now(&core) == 1);
-            std::thread::sleep(std::time::Duration::from_millis(200));
             let short = scope.spawn(|| {
                 core.runtime()
                     .block_on(core.chat("zq-short".into(), MODEL.into(), None))
@@ -16221,6 +16225,7 @@ fn a_request_the_wallet_can_pay_is_not_queued_behind_one_waiting_for_a_refund() 
                 upstream_order(&mock, &["zq-short", "zq-long"]),
                 ["zq-short", "zq-short"]
             );
+            answers.release();
             short.join().unwrap().expect("the short turn");
             first.join().unwrap().expect("the first turn");
             long.join()
@@ -16247,9 +16252,13 @@ fn a_request_the_wallet_can_pay_is_not_queued_behind_one_waiting_for_a_refund() 
 #[test]
 fn a_wallet_change_pays_the_waiter_it_can_while_an_older_one_waits() {
     run(|| {
+        // Every answer is held until the test lets them go, so the first
+        // turn's refund cannot come back before the short request is paid.
+        let answers = chat_harness::StreamHold::default();
         let (mock, core, _dir) = setup(MockConfig {
             balance: 0,
-            chat_delay_ms: 2_000,
+            chat: ChatBehavior::StreamingHeld,
+            stream_hold: answers.clone(),
             ..MockConfig::default()
         });
         with_account(&core);
@@ -16262,6 +16271,7 @@ fn a_wallet_change_pays_the_waiter_it_can_while_an_older_one_waits() {
         let long_prompt = format!("zq-long {}", "lorem ipsum ".repeat(4_000));
         let first_done = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|scope| {
+            let _release = answers.release_on_drop();
             let first = scope.spawn(|| {
                 let result =
                     core.runtime()
@@ -16278,7 +16288,6 @@ fn a_wallet_change_pays_the_waiter_it_can_while_an_older_one_waits() {
                     .block_on(core.chat(long_prompt.clone(), MODEL.into(), None))
             });
             until("the long turn waits", || waiting_now(&core) == 1);
-            std::thread::sleep(std::time::Duration::from_millis(150));
             let short = scope.spawn(|| {
                 core.runtime()
                     .block_on(core.chat("zq-short".into(), MODEL.into(), None))
@@ -16296,6 +16305,7 @@ fn a_wallet_change_pays_the_waiter_it_can_while_an_older_one_waits() {
                 upstream_order(&mock, &["zq-short", "zq-long"]),
                 ["zq-short", "zq-short"]
             );
+            answers.release();
             short.join().unwrap().expect("the short turn");
             first.join().unwrap().expect("the first turn");
             long.join()
@@ -16314,9 +16324,12 @@ fn a_wallet_change_pays_the_waiter_it_can_while_an_older_one_waits() {
 #[test]
 fn two_requests_waiting_for_one_refund_are_paid_in_arrival_order() {
     run(|| {
+        // Every answer is held until both wait.
+        let answers = chat_harness::StreamHold::default();
         let (mock, core, _dir) = setup(MockConfig {
             balance: 0,
-            chat_delay_ms: 1_200,
+            chat: ChatBehavior::StreamingHeld,
+            stream_hold: answers.clone(),
             ..MockConfig::default()
         });
         with_account(&core);
@@ -16328,15 +16341,16 @@ fn two_requests_waiting_for_one_refund_are_paid_in_arrival_order() {
                 .block_on(core.chat(prompt.into(), MODEL.into(), None))
         };
         std::thread::scope(|scope| {
+            let _release = answers.release_on_drop();
             let first = scope.spawn(|| chat("zq-turn-one"));
             until("the first turn reaches the upstream", || {
                 mock.chat_hits() == 1
             });
             let second = scope.spawn(|| chat("zq-turn-two"));
             until("the second turn waits", || waiting_now(&core) == 1);
-            std::thread::sleep(std::time::Duration::from_millis(150));
             let third = scope.spawn(|| chat("zq-turn-three"));
             until("both wait", || waiting_now(&core) == 2);
+            answers.release();
             first.join().unwrap().expect("the first turn");
             second.join().unwrap().expect("the second turn");
             third.join().unwrap().expect("the third turn");
@@ -16359,9 +16373,13 @@ fn two_requests_waiting_for_one_refund_are_paid_in_arrival_order() {
 #[test]
 fn a_request_given_up_while_waiting_leaves_nothing_behind() {
     run(|| {
+        // Every answer is held until the test lets them go, so the older
+        // request is still waiting whenever the test looks.
+        let answers = chat_harness::StreamHold::default();
         let (mock, core, _dir) = setup(MockConfig {
             balance: 0,
-            chat_delay_ms: 1_200,
+            chat: ChatBehavior::StreamingHeld,
+            stream_hold: answers.clone(),
             ..MockConfig::default()
         });
         with_account(&core);
@@ -16369,6 +16387,7 @@ fn a_request_given_up_while_waiting_leaves_nothing_behind() {
             .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
             .expect("the wallet's one credential");
         std::thread::scope(|scope| {
+            let _release = answers.release_on_drop();
             let first = scope.spawn(|| {
                 core.runtime()
                     .block_on(core.chat("zq-turn-one".into(), MODEL.into(), None))
@@ -16382,23 +16401,38 @@ fn a_request_given_up_while_waiting_leaves_nothing_behind() {
                     .block_on(core.chat("zq-turn-older".into(), MODEL.into(), None))
             });
             until("the older turn waits", || waiting_now(&core) == 1);
-            let given_up = core.runtime().block_on(core.test_hold_within(
-                "eidola",
-                hold,
-                std::time::Duration::from_millis(400),
-            ));
+            let (give_up, given_up_now) = tokio::sync::oneshot::channel::<()>();
+            let core_ref = &core;
+            let given_up = scope.spawn(move || {
+                core_ref
+                    .runtime()
+                    .block_on(core_ref.test_hold_until("eidola", hold, async {
+                        let _ = given_up_now.await;
+                    }))
+            });
+            // Given up only once it waits outside the gate, behind the older.
+            until("the younger one waits too", || waiting_now(&core) == 2);
+            let waited_before = core
+                .runtime()
+                .block_on(core.wallet_funding_timings("eidola"))
+                .expect("funding timings")
+                .waiting;
+            give_up.send(()).expect("the hold is still asked for");
+            let given_up = given_up.join().unwrap();
             assert!(
                 given_up.is_none(),
                 "it waited, and was given up: {given_up:?}"
             );
-            assert_eq!(waiting_now(&core), 1, "only the older one waits");
+            // Its wait counts, though it never came back in. The older one,
+            // still waiting for the first turn's refund, has recorded nothing.
             let waited = core
                 .runtime()
                 .block_on(core.wallet_funding_timings("eidola"))
                 .expect("funding timings")
                 .waiting;
+            assert_eq!(waited_before.count, 0, "{waited_before:?}");
             assert_eq!(waited.count, 1, "{waited:?}");
-            assert!(waited.max_ms >= 300, "{waited:?}");
+            answers.release();
             older
                 .join()
                 .unwrap()
@@ -16431,6 +16465,7 @@ fn a_request_given_up_while_waiting_leaves_nothing_behind() {
             "got {verdict:?}"
         );
         assert_eq!(mock.chat_hits(), 3);
+        assert_eq!(waiting_now(&core), 0, "nobody is counted as waiting");
         assert_no_input_presented_twice(&mock);
         assert!(spending_credentials(&core).is_empty());
     });
@@ -16447,8 +16482,11 @@ fn after_a_restart_a_pending_conversion_still_blocks_conversion_not_payment() {
             .enable_all()
             .build()
             .expect("mock runtime");
+        // Every answer is held until the second turn waits.
+        let answers = chat_harness::StreamHold::default();
         let config = MockConfig {
-            chat_delay_ms: 1_000,
+            chat: ChatBehavior::StreamingHeld,
+            stream_hold: answers.clone(),
             ..MockConfig::default()
         };
         let mock = mock_rt.block_on(chat_harness::start(config.clone()));
@@ -16478,6 +16516,7 @@ fn after_a_restart_a_pending_conversion_still_blocks_conversion_not_payment() {
         assert_eq!(timings.waiting_now, 0);
         let requests = mock.issuance_requests();
         std::thread::scope(|scope| {
+            let _release = answers.release_on_drop();
             let first = scope.spawn(|| {
                 core.runtime()
                     .block_on(core.chat("zq-turn-one".into(), MODEL.into(), None))
@@ -16485,8 +16524,15 @@ fn after_a_restart_a_pending_conversion_still_blocks_conversion_not_payment() {
             until("the first turn reaches the upstream", || {
                 mock.chat_hits() == 1
             });
-            core.runtime()
-                .block_on(core.chat("zq-turn-two".into(), MODEL.into(), None))
+            let second = scope.spawn(|| {
+                core.runtime()
+                    .block_on(core.chat("zq-turn-two".into(), MODEL.into(), None))
+            });
+            until("the second turn waits", || waiting_now(&core) == 1);
+            answers.release();
+            second
+                .join()
+                .unwrap()
                 .expect("paid by the first turn's refund");
             first.join().unwrap().expect("the first turn");
         });
@@ -16520,10 +16566,14 @@ fn after_a_restart_a_pending_conversion_still_blocks_conversion_not_payment() {
 fn wallet_changes_never_move_the_account_reads_of_a_wait() {
     run(|| {
         let read_takes = std::time::Duration::from_millis(300);
+        // Every answer is held until the wait has read the balance a few
+        // times, however slowly the machine runs.
+        let answers = chat_harness::StreamHold::default();
         let (mock, core, _dir) = setup(MockConfig {
             balance: 1,
             balances_delay: read_takes,
-            chat_delay_ms: 3_000,
+            chat: ChatBehavior::StreamingHeld,
+            stream_hold: answers.clone(),
             ..MockConfig::default()
         });
         with_account(&core);
@@ -16534,6 +16584,7 @@ fn wallet_changes_never_move_the_account_reads_of_a_wait() {
         };
         allocate(DEFAULT_ALLOCATION_CREDITS);
         let reads_before = std::thread::scope(|scope| {
+            let _release = answers.release_on_drop();
             let first = scope.spawn(|| {
                 core.runtime()
                     .block_on(core.chat("zq-turn-one".into(), MODEL.into(), None))
@@ -16547,7 +16598,6 @@ fn wallet_changes_never_move_the_account_reads_of_a_wait() {
                     .block_on(core.chat("zq-turn-two".into(), MODEL.into(), None))
             });
             until("the second turn waits", || waiting_now(&core) == 1);
-            std::thread::sleep(std::time::Duration::from_millis(150));
             let third = scope.spawn(|| {
                 core.runtime()
                     .block_on(core.chat("zq-turn-three".into(), MODEL.into(), None))
@@ -16558,6 +16608,10 @@ fn wallet_changes_never_move_the_account_reads_of_a_wait() {
                 std::thread::sleep(std::time::Duration::from_millis(40));
                 allocate(1);
             }
+            until("the wait reads the balance a few times", || {
+                mock.balance_reads().len() >= reads_before + 3
+            });
+            answers.release();
             first.join().unwrap().expect("the first turn");
             second
                 .join()
