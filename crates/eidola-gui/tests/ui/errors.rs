@@ -17,7 +17,7 @@ use eidola_gui::probe;
 use eidola_gui::record::{RecordError, RecordView, record_error_copy};
 use eidola_gui::stores::spaces::SpaceRefusal;
 use eidola_gui::stores::{Stores, StoresStub};
-use gpui::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, WindowOptions};
+use gpui::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 use gpui_component::Root;
 
 const TRANSLATED: [&str; 4] = ["es", "fr", "zh-Hans", "zh-Hant"];
@@ -489,13 +489,16 @@ fn open_view<V: gpui::Render + 'static>(
         gpui_component::init(cx);
         eidola_gui::theme::install(cx);
         eidola_gui::install_host_services(cx);
-        cx.open_window(WindowOptions::default(), |window, cx| {
+    });
+    // The size a default window takes on the test display.
+    cx.open_window(
+        gpui::size(gpui::px(1536.), gpui::px(1080.)),
+        |window, cx| {
             let view = build(window, cx);
-            cx.new(|cx| Root::new(view, window, cx))
-        })
-        .expect("open test window")
-        .into()
-    })
+            Root::new(view, window, cx)
+        },
+    )
+    .into()
 }
 
 /// The role and accessible name of one probe, drawn afresh.

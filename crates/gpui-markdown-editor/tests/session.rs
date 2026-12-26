@@ -30,7 +30,7 @@
 
 use std::path::PathBuf;
 
-use gpui::{AnyWindowHandle, AppContext, Entity, TestAppContext, WindowOptions};
+use gpui::{AnyWindowHandle, AppContext, Entity, TestAppContext, px, size};
 use gpui_component::Root;
 use gpui_markdown_editor::editor::{
     Backspace, Delete, Down, End, Enter, Home, Left, Right, ShiftLeft, ShiftRight, ShiftTab, Tab,
@@ -79,22 +79,18 @@ impl Session {
             ..Default::default()
         };
 
-        let (handle, editor) = cx.update(|cx| {
-            gpui_component::init(cx);
-            let mut inner: Option<Entity<MarkdownEditorState>> = None;
-            let window = cx
-                .open_window(WindowOptions::default(), |window, cx| {
-                    let editor =
-                        cx.new(|cx| MarkdownEditorState::with_state(editor_state, window, cx));
-                    inner = Some(editor.clone());
-                    let harness = cx.new(|_| EditorHarness {
-                        state: editor.clone(),
-                    });
-                    cx.new(|cx| Root::new(harness, window, cx))
-                })
-                .expect("open window");
-            (window.into(), inner.expect("editor built"))
+        cx.update(gpui_component::init);
+        let mut inner: Option<Entity<MarkdownEditorState>> = None;
+        // The size a default window takes on the test display.
+        let window = cx.open_window(size(px(1536.), px(1080.)), |window, cx| {
+            let editor = cx.new(|cx| MarkdownEditorState::with_state(editor_state, window, cx));
+            inner = Some(editor.clone());
+            let harness = cx.new(|_| EditorHarness {
+                state: editor.clone(),
+            });
+            Root::new(harness, window, cx)
         });
+        let (handle, editor) = (window.into(), inner.expect("editor built"));
 
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let out_dir = manifest

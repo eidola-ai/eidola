@@ -59,10 +59,10 @@ struct Fork {
     changes: Option<&'static str>,
 }
 
-const GPUI_COMPONENT: &str = "acaf650dcd2ac3c78c31f994ec126856a4af2264";
-const GPUI_PRE: &str = "53dad8ddc2daa548dc63451d4d5702e45cb9b4a0";
-const PULLDOWN_CMARK: &str = "fe50ea3ae3e4f1b3b5ab29f6a615814e0a6305c7";
-const TURSO: &str = "eeda62d8d665a8e591635ea49091555af66662ae";
+const GPUI_COMPONENT: &str = "773b147ba241d4b57b745eec08692c03554e2935";
+const GPUI: &str = "48a847a8b965c0c8d6d5618abe262e7cca7ebe4c";
+const PULLDOWN_CMARK: &str = "87fe4041d30fa64f660137a705251cc86fca0254";
+const TURSO: &str = "7dbb25cecbf776b290347c016189fb75d2654ba2";
 
 /// Every crate the bundle builds from a git source. A fork that moves fails
 /// the build until its entries are reviewed at the new commit.
@@ -72,7 +72,7 @@ const FORKS: &[Fork] = &[
         commit: GPUI_COMPONENT,
         changes: Some(
             "Eidola, Inc. changed src/lib.rs, src/root.rs and src/window_border.rs of \
-             gpui-component 0.12.0 as published: an application-wide switch turns the \
+             gpui-component 1.1.0 as published: an application-wide switch turns the \
              window border off (set_window_border_enabled, window_border_enabled).",
         ),
     },
@@ -87,37 +87,77 @@ const FORKS: &[Fork] = &[
         changes: None,
     },
     Fork {
-        name: "gpui-pre",
-        commit: GPUI_PRE,
+        name: "gpui",
+        commit: GPUI,
         changes: Some(
-            "Eidola, Inc. changed Cargo.toml, src/_accessibility.rs, src/app.rs, \
-             src/app/test_context.rs, src/elements/div.rs, src/gpui.rs, \
-             src/platform/test/window.rs, src/window.rs, src/window/a11y.rs and src/window/a11y/debug.rs of gpui-pre 0.3.15 as \
-             published, and added tests/accessibility.rs: entity borrows use scopeguard \
-             in place of std::mem::DropGuard to preserve cleanup on Rust 1.97, including \
-             during panic unwinding, the accessibility tree is built on the web and can \
-             be activated in tests, and elements can be live regions, disabled or \
-             invalid (aria_live, aria_disabled, aria_invalid).",
+            "Eidola, Inc. changed Cargo.toml, src/app.rs, src/app/test_context.rs, \
+             src/elements/div.rs, src/gpui.rs, src/platform/test/window.rs, src/window.rs, \
+             src/window/a11y.rs and src/window/a11y/debug.rs of gpui 0.3.0 as published, \
+             and added tests/accessibility.rs: entity borrows use scopeguard in place of \
+             std::mem::DropGuard to preserve cleanup on Rust 1.97, including during panic \
+             unwinding, the accessibility tree is built on the web and can be activated \
+             in tests, and elements can be live regions, disabled or invalid (aria_live, \
+             aria_disabled, aria_invalid).",
         ),
     },
     Fork {
-        name: "gpui-pre-web",
-        commit: GPUI_PRE,
+        name: "gpui_http_client",
+        commit: GPUI,
+        changes: None,
+    },
+    Fork {
+        name: "gpui_platform",
+        commit: GPUI,
+        changes: None,
+    },
+    Fork {
+        name: "gpui_platform_web",
+        commit: GPUI,
         changes: Some(
-            "Eidola, Inc. changed Cargo.toml, src/events.rs, src/gpui_web.rs, \
-             src/ime_mirror.rs and src/window.rs of gpui-pre-web 0.3.15 as published, and \
-             added src/a11y_overlay.rs, src/a11y_tree.rs and src/a11y_tree_tests.rs: the \
-             accessibility tree is mirrored into the page's DOM, a tap that opens the \
-             software keyboard leaves its touchend uncancelled, so WebKit on iOS shows \
-             the keyboard, and the compatibility mousedown iOS then emits is cancelled.",
+            "Eidola, Inc. changed Cargo.toml, src/events.rs, src/gpui_platform_web.rs, \
+             src/ime_mirror.rs and src/window.rs of gpui_platform_web 0.3.0 as published, \
+             and added src/a11y_overlay.rs, src/a11y_tree.rs and src/a11y_tree_tests.rs: \
+             the accessibility tree is mirrored into the page's DOM, a tap that opens the \
+             software keyboard leaves its touchend uncancelled, so WebKit on iOS shows the \
+             keyboard, and the compatibility mousedown iOS then emits is cancelled.",
         ),
+    },
+    Fork {
+        name: "gpui_refineable",
+        commit: GPUI,
+        changes: None,
+    },
+    Fork {
+        name: "gpui_renderer_wgpu",
+        commit: GPUI,
+        changes: None,
+    },
+    Fork {
+        name: "gpui_scheduler",
+        commit: GPUI,
+        changes: None,
+    },
+    Fork {
+        name: "gpui_shared_string",
+        commit: GPUI,
+        changes: None,
+    },
+    Fork {
+        name: "gpui_sum_tree",
+        commit: GPUI,
+        changes: None,
+    },
+    Fork {
+        name: "gpui_util",
+        commit: GPUI,
+        changes: None,
     },
     Fork {
         name: "pulldown-cmark",
         commit: PULLDOWN_CMARK,
         changes: Some(
             "Eidola, Inc. changed src/firstpass.rs, src/lib.rs and src/scanners.rs of \
-             pulldown-cmark at upstream commit 5cc24e8: an option parses empty nested list \
+             pulldown-cmark at upstream commit a9dc6d9: an option parses empty nested list \
              items (Options::ENABLE_EMPTY_NESTED_LISTS), and $$ lines delimit display math \
              blocks.",
         ),
@@ -132,8 +172,8 @@ const FORKS: &[Fork] = &[
         commit: TURSO,
         changes: Some(
             "Eidola, Inc. changed Cargo.toml, functions/datetime.rs and io/clock.rs of \
-             turso_core at upstream commit 20d141cb5: on wasm32-unknown-unknown the clock \
-             is read through the web-time crate.",
+             turso_core 0.8.4 as released (upstream commit 72eafab83): on \
+             wasm32-unknown-unknown the clock is read through the web-time crate.",
         ),
     },
     Fork {

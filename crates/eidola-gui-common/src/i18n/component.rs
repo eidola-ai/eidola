@@ -2,15 +2,14 @@
 //!
 //! The component library writes a few strings itself: the menu a text field
 //! opens on a right click or a long press, and nothing else in the widgets the
-//! apps use. It keeps them in a `rust-i18n` table that has no Spanish or
-//! French, and follows a process-wide locale of its own. So [`follow`] points
+//! apps use. It keeps them in a `rust-i18n` table of its own wording, and
+//! follows a process-wide locale of its own. So [`follow`] points
 //! that locale at ours, and [`Words`] is layered over the library's table to
 //! answer those strings from Fluent (`locales/*/component.ftl`), where they are
 //! held to the same rules as every other message.
 //!
 //! A widget added later that brings words of its own needs its keys in
-//! [`WORDS`]; until then it reads as the library's table has it, which is
-//! English for a Spanish or French reader.
+//! [`WORDS`]; until then it reads as the library's table has it.
 
 use std::borrow::Cow;
 use std::sync::Once;
@@ -124,7 +123,7 @@ mod tests {
         }
         // What we do not word is still the library's.
         assert_eq!(says("zh-Hant", "Dialog.cancel").as_deref(), Some("取消"));
-        assert_eq!(says("fr", "Dialog.cancel").as_deref(), Some("Cancel"));
+        assert_eq!(says("fr", "Dialog.cancel").as_deref(), Some("Annuler"));
     }
 
     /// A key the library no longer has would leave its string to the library.
