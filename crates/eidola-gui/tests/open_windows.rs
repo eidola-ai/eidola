@@ -687,6 +687,39 @@ fn a_link_into_a_record_that_never_opened_is_forgotten(cx: &mut TestAppContext) 
     );
 }
 
+/// The Library's way to an account, taken as Settings opens, shows that
+/// account's pane; taken for a Settings that never opened, it is not followed
+/// by the next one that does.
+#[gpui::test]
+fn a_link_to_an_account_is_shown_by_the_settings_it_opens(cx: &mut TestAppContext) {
+    use eidola_gui::settings::SettingsPane;
+    let scene = scene(cx);
+    scene.install(Vec::new(), cx);
+    let selected = |cx: &mut TestAppContext| {
+        step_until(cx, "the Settings view exists", |cx| {
+            cx.update(eidola_gui::settings_view_for_test).is_some()
+        });
+        cx.run_until_parked();
+        let view = cx.update(eidola_gui::settings_view_for_test).unwrap();
+        view.read_with(cx, |v, _| v.selected())
+    };
+    cx.update(|cx| {
+        eidola_gui::open_account_settings(cx, "eidola");
+        go_away(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|cx| cx.dispatch_action(&OpenSettings));
+    assert_ne!(selected(cx), SettingsPane::Account);
+    cx.update(|cx| {
+        let window = *cx.windows().last().unwrap();
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    });
+    cx.run_until_parked();
+
+    cx.update(|cx| eidola_gui::open_account_settings(cx, "eidola"));
+    assert_eq!(selected(cx), SettingsPane::Account);
+}
+
 /// A window asked for in the same turn as going away, just before it, is not
 /// built behind the app's back.
 #[gpui::test]

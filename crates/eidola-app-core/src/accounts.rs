@@ -370,6 +370,9 @@ impl Inner {
         self.refresh_registry_holding(&held, &conn).await;
         drop(held);
         if linked {
+            // A balance read that outlived a reset may have left the previous
+            // account's terms.
+            self.announce_terms(self.terms_holds.forget(backend));
             self.bus.emit(Change::Config);
             self.account_linked_after_setup(backend).await?;
         }
@@ -385,7 +388,7 @@ impl Inner {
         let reset = db::reset_account(&conn, backend, now_ms()).await?;
         self.refresh_registry_holding(&held, &conn).await;
         // The account the terms gate refused is no longer this profile's.
-        self.terms_holds.forget(backend);
+        self.announce_terms(self.terms_holds.forget(backend));
         if reset {
             self.bus.emit(Change::Config);
         }

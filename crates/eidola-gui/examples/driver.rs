@@ -3313,6 +3313,7 @@ mod driver {
                     },
                 ],
                 terms_outstanding: Vec::new(),
+                terms_upcoming: Vec::new(),
             });
             s.prices = prices();
             s.backends = backends();
@@ -3335,6 +3336,7 @@ mod driver {
                     expires_at: Some(eidola_app_core::now_ms() + 23 * 24 * 60 * 60 * 1000),
                 }],
                 terms_outstanding: Vec::new(),
+                terms_upcoming: Vec::new(),
             });
             s.prices = prices();
             s.backends = backends();

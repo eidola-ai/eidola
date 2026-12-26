@@ -96,6 +96,12 @@ struct AppGlobal {
     /// `try_focus_existing_singleton` checks the cached id against
     /// `cx.windows()` each time and self-heals a stale handle.
     settings_window: Singleton,
+    /// The open Settings window's view, weakly, for the same reason as
+    /// `record_view`: [`open_account_settings`] has to reach the pane.
+    settings_view: Option<gpui::WeakEntity<SettingsView>>,
+    /// The gateway whose account [`open_account_settings`] was asked for while
+    /// the Settings window was still opening; its opening shows it.
+    settings_request: Option<String>,
     /// The single Library window. Same singleton discipline as
     /// `settings_window`.
     library_window: Singleton,
@@ -186,6 +192,8 @@ impl AppGlobal {
             library_window: Singleton::Closed,
             updates_window: Singleton::Closed,
             record_window: Singleton::Closed,
+            settings_view: None,
+            settings_request: None,
             record_view: None,
             record_request: None,
             onboarding_window: Singleton::Closed,
@@ -221,6 +229,7 @@ pub fn abandon_window_opens(cx: &mut App) {
             }
         }
         global.record_request = None;
+        global.settings_request = None;
     }
     drop((others, singletons));
 }
@@ -259,6 +268,15 @@ fn windows_opening(cx: &App) -> bool {
             .into_iter()
             .any(|slot| matches!(slot, Singleton::Opening { .. }))
         })
+}
+
+/// The open Settings window's view, if there is one.
+#[doc(hidden)]
+pub fn settings_view_for_test(cx: &mut App) -> Option<gpui::Entity<SettingsView>> {
+    cx.try_global::<AppGlobal>()?
+        .settings_view
+        .as_ref()?
+        .upgrade()
 }
 
 /// The open Record window's view, if there is one.
@@ -1664,6 +1682,14 @@ fn open_settings_window(cx: &mut App, saved: Option<&open_windows::Reopen>) {
     let opts = open_windows::placed(opts, saved.map(|r| &r.window), cx);
     let reopen = saved.map(|r| r.token);
 
+    // Captured on the way out so a notice elsewhere can reach the view (see
+    // `AppGlobal::settings_view`).
+    let captured: std::rc::Rc<std::cell::RefCell<Option<gpui::WeakEntity<SettingsView>>>> =
+        Default::default();
+    // An account left by an open that never got as far as a window is not
+    // this one's to show.
+    cx.global_mut::<AppGlobal>().settings_request = None;
+    let sink = captured.clone();
     open_singleton(
         cx,
         |g| &mut g.settings_window,
@@ -1673,12 +1699,42 @@ fn open_settings_window(cx: &mut App, saved: Option<&open_windows::Reopen>) {
             open_windows::track(WindowContent::Settings, None, reopen, window, cx);
             window.set_window_title(&i18n::msg::window_title_settings(cx));
             let view = cx.new(|cx| SettingsView::new(stores, window, cx));
+            *sink.borrow_mut() = Some(view.downgrade());
             let view = chrome::ChromeRoot::wrap(view.into(), cx);
             cx.new(|cx| chrome::themed_root(view, window, cx))
         },
-        |_, _| {},
+        move |_, cx| {
+            let view = captured.borrow().clone();
+            let global = cx.global_mut::<AppGlobal>();
+            global.settings_view = view.clone();
+            let request = global.settings_request.take();
+            if let (Some(gateway), Some(view)) = (request, view.and_then(|w| w.upgrade())) {
+                view.update(cx, |view, cx| view.show_account(&gateway, cx));
+            }
+        },
         move |cx| open_windows::not_reopened(reopen, cx),
     );
+}
+
+/// Open Settings ▸ Account on `gateway`'s account: where the Library's terms
+/// notice leads. Raises the existing Settings window when there is one.
+pub fn open_account_settings(cx: &mut App, gateway: &str) {
+    if !cx.has_global::<AppGlobal>() {
+        return;
+    }
+    if !try_focus_existing_settings(cx) {
+        open_settings_window(cx, None);
+    }
+    let global = cx.global_mut::<AppGlobal>();
+    if let Singleton::Opening { .. } = global.settings_window {
+        // Shown by the window as it opens.
+        global.settings_request = Some(gateway.to_string());
+        return;
+    }
+    let view = global.settings_view.clone().and_then(|w| w.upgrade());
+    if let Some(view) = view {
+        view.update(cx, |view, cx| view.show_account(gateway, cx));
+    }
 }
 
 /// Install desktop navigation for the shared space UI (also used by UI harnesses).

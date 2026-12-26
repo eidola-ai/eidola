@@ -158,3 +158,12 @@ account-terms-loading = Checking the current documents…
 # Replaces the agreement control's label (onboarding-consent-agree, the same
 # sentence affirmed at account creation) while the acceptance is recorded.
 account-terms-accepting = Recording your acceptance…
+
+# Shown instead of (or beside) the alert when a newer version is published but
+# not required of this account yet: a quiet note, because nothing is refused
+# before the date. One account-terms-upcoming-document line per document
+# follows it, then the documents and the same agreement control.
+account-terms-upcoming = A new version of a document you accepted is published. Nothing changes for your account before its date, and you can review and accept it now.
+# TRANSLATORS: $name is the document's published title and does not
+# translate; $date is a date already written in the reader's language.
+account-terms-upcoming-document = { $name } (version { $version }): acceptance required from { $date }

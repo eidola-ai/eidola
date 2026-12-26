@@ -891,6 +891,8 @@ fn the_account_scrolls_to_where_the_keyboard_goes(cx: &mut TestAppContext) {
     let mut phone = Phone::start(cx, &["en"], Profile::Account);
     phone.tap("library/settings");
     phone.tap("settings/account");
+    // The refused read adds its Retry, which moves what is below it.
+    phone.wait_for("account/balance/retry");
     tab_through(&mut phone, "account", 4);
     phone.tap("account/purchase");
     phone.wait_for("purchase/error");
@@ -1003,6 +1005,7 @@ fn verifying_an_account_leaves_focus_on_the_page(cx: &mut TestAppContext) {
                 available: 10,
                 pools: Vec::new(),
                 terms_outstanding: Vec::new(),
+                terms_upcoming: Vec::new(),
             }),
             cx,
         )

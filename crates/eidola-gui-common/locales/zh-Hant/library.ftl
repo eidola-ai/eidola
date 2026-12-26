@@ -18,3 +18,7 @@ library-retry = 重試
 library-stale-retry = 無法重新整理——重試
 library-refresh-failed = 無法重新整理你的空間。{ $reason }
 library-error-dismiss = 忽略
+
+library-terms-upcoming = { -fixed-terms-of-service } 或 { -fixed-privacy-policy } 已更新。請在{ $date }之前接受新版本，以便繼續兌換和購買額度。
+library-terms-outstanding = { -fixed-terms-of-service } 或 { -fixed-privacy-policy } 已更新。在你接受新版本之前，無法再兌換或購買額度。
+library-terms-review = 在 設定 ▸ 帳戶 中檢視
