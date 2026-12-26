@@ -297,10 +297,23 @@ pub fn spoken_status(name: &'static str, text: SharedString) -> impl IntoElement
 
 /// A refusal, said where it happened.
 pub fn error_note(name: impl Into<SharedString>, text: SharedString, cx: &App) -> impl IntoElement {
-    let name = name.into();
+    danger_note(name.into(), Role::Alert, text, cx)
+}
+
+/// What stays refused until the reader acts: painted as an [`error_note`], but
+/// it stands for as long as that lasts, so it is said without interrupting.
+pub fn standing_refusal(
+    name: impl Into<SharedString>,
+    text: SharedString,
+    cx: &App,
+) -> impl IntoElement {
+    danger_note(name.into(), Role::Status, text, cx)
+}
+
+fn danger_note(name: SharedString, role: Role, text: SharedString, cx: &App) -> impl IntoElement {
     div()
         .id(name.clone())
-        .probe(name, Role::Alert, text.clone())
+        .probe(name, role, text.clone())
         .mx(GUTTER)
         .my(px(6.))
         .px(px(12.))
