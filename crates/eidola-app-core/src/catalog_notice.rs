@@ -91,7 +91,10 @@ impl Inner {
     }
 }
 
-fn entry_for_new_work<'a>(
+/// [`Inner::catalog_entry_for_new_work`] without the announcement: whether
+/// a catalog already in hand would serve new work, asked before deciding to
+/// read it again rather than refuse.
+pub(crate) fn entry_for_new_work<'a>(
     models: &'a [ModelListEntry],
     reference: &str,
     model: &str,

@@ -452,6 +452,10 @@ enum AccountCommand {
 
 #[derive(Subcommand)]
 enum WalletCommand {
+    /// Show how much the wallet holds by the deadline it must be spent by,
+    /// and how much expired unspent. Read from this profile alone; nothing
+    /// is asked of a server
+    Status,
     /// Manage credentials
     Credentials {
         #[command(subcommand)]
@@ -1620,6 +1624,13 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
         Some(Command::Wallet { backend, command }) => {
             let backend = backend.as_deref();
             match command {
+                WalletCommand::Status => {
+                    let expiry = session.wallet_expiry(backend).await?;
+                    for line in expiry_report(&expiry, eidola_app_core::now_ms()) {
+                        println!("{line}");
+                    }
+                    Ok(())
+                }
                 WalletCommand::Credentials { command } => match command {
                     CredentialsCommand::List => {
                         let wallet = wallet_listing(session, backend).await?;
@@ -2409,6 +2420,81 @@ fn wallet_sections(
         rows
     };
     (of("spending"), of("active"))
+}
+
+/// What `eidola wallet status` prints at `now`: each key still accepting
+/// spends with its deadline and what it holds, a notice when a meaningful
+/// amount lapses soon, and what already lapsed unspent.
+///
+/// Amounts are bare credit counts and deadlines RFC 3339-like UTC minutes, so
+/// the lines stay easy to read in a script.
+fn expiry_report(expiry: &eidola_app_core::wallet_expiry::WalletExpiry, now: i64) -> Vec<String> {
+    use eidola_app_core::wallet_expiry::{EXPIRY_NOTICE_WINDOW_MS, deadline_utc};
+    let mut lines = Vec::new();
+    let mut upcoming = expiry.upcoming(now).peekable();
+    if upcoming.peek().is_none() {
+        lines.push("nothing to spend".to_string());
+    } else {
+        lines.push("spend by:".to_string());
+    }
+    for key in upcoming {
+        let mut line = format!(
+            "  {} ({}): {} credits",
+            deadline_utc(key.spend_until),
+            time_left(key.spend_until - now),
+            key.held()
+        );
+        if key.settling > 0 {
+            line.push_str(&format!(
+                ", at least {} of them still settling",
+                key.settling
+            ));
+        }
+        lines.push(line);
+        if key.converting > 0 {
+            lines.push(format!(
+                "    plus {} credits if a conversion awaiting its answer went through",
+                key.converting
+            ));
+        }
+    }
+    if let Some(notice) = expiry.notice(now) {
+        lines.push(format!(
+            "notice: {} credits expire within {} days, the first at {}; \
+             credit left unspent at its deadline is lost",
+            notice.credits,
+            EXPIRY_NOTICE_WINDOW_MS / 86_400_000,
+            deadline_utc(notice.first_deadline)
+        ));
+    }
+    let lapsed = expiry.lapsed_total(now);
+    match lapsed.last_deadline {
+        None => lines.push("expired unspent: none".to_string()),
+        Some(last) => {
+            lines.push(format!(
+                "expired unspent: {} credits, most recently at {}",
+                lapsed.credits,
+                deadline_utc(last)
+            ));
+            if lapsed.converting > 0 {
+                lines.push(format!(
+                    "  plus up to {} credits in conversions still unanswered at their deadline",
+                    lapsed.converting
+                ));
+            }
+        }
+    }
+    lines
+}
+
+/// A positive span, roughly: whole days, else hours, else minutes.
+fn time_left(ms: i64) -> String {
+    let minutes = ms.max(0) / 60_000;
+    match minutes {
+        m if m >= 24 * 60 => format!("in {}d", m / (24 * 60)),
+        m if m >= 60 => format!("in {}h", m / 60),
+        m => format!("in {m}m"),
+    }
 }
 
 /// One in-flight credential's line.
@@ -4325,6 +4411,63 @@ mod tests {
             state: state.to_string(),
             spend_amount,
         }
+    }
+
+    /// `wallet status` names every deadline still ahead with what it holds,
+    /// warns about a meaningful amount lapsing within the notice window, and
+    /// totals what lapsed unspent, keeping conversions awaiting an answer
+    /// apart from value the wallet certainly holds.
+    #[test]
+    fn wallet_status_reports_deadlines_notice_and_lapsed_value() {
+        use eidola_app_core::wallet_expiry::{KeyValue, WalletExpiry};
+        const DAY: i64 = 86_400_000;
+        // 2030-03-17 17:46:40 UTC.
+        let now = 1_900_000_000_000;
+        let key = |id: &str, spend_until, unspent, settling, converting| KeyValue {
+            issuer_key_id: id.into(),
+            spend_until,
+            unspent,
+            settling,
+            converting,
+        };
+        let expiry = WalletExpiry {
+            keys: vec![
+                key("lost", now - 6 * DAY, 120_000, 3_000, 1_000_000),
+                key("soon", now + 2 * DAY + 3_600_000, 700_000, 150_000, 0),
+                key("later", now + 9 * DAY, 1_000_000, 0, 1_000_000),
+            ],
+        };
+        assert_eq!(
+            expiry_report(&expiry, now),
+            vec![
+                "spend by:",
+                "  2030-03-19 18:46 UTC (in 2d): 850000 credits, at least 150000 of them still settling",
+                "  2030-03-26 17:46 UTC (in 9d): 1000000 credits",
+                "    plus 1000000 credits if a conversion awaiting its answer went through",
+                "notice: 850000 credits expire within 3 days, the first at 2030-03-19 18:46 UTC; \
+                 credit left unspent at its deadline is lost",
+                "expired unspent: 123000 credits, most recently at 2030-03-11 17:46 UTC",
+                "  plus up to 1000000 credits in conversions still unanswered at their deadline",
+            ]
+        );
+
+        // A wallet with nothing near its deadline and nothing lost says so,
+        // with no notice.
+        let quiet = WalletExpiry {
+            keys: vec![key("later", now + 9 * DAY, 1_000_000, 0, 0)],
+        };
+        assert_eq!(
+            expiry_report(&quiet, now),
+            vec![
+                "spend by:",
+                "  2030-03-26 17:46 UTC (in 9d): 1000000 credits",
+                "expired unspent: none",
+            ]
+        );
+        assert_eq!(
+            expiry_report(&WalletExpiry::default(), now),
+            vec!["nothing to spend", "expired unspent: none"]
+        );
     }
 
     #[test]

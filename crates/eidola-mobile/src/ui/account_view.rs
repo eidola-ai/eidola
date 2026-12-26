@@ -19,6 +19,7 @@
 //!   (active, in flight, spent, expired).
 
 use eidola_app_core::error::AppError;
+use eidola_app_core::wallet_expiry::{EXPIRY_NOTICE_WINDOW_MS, WalletExpiry};
 use eidola_app_core::{CredentialLifecycleInfo, PortalMint, SubscriptionState};
 use gpui::{
     App, Context, EventEmitter, InteractiveElement as _, IntoElement, ListAlignment, ListState,
@@ -50,7 +51,12 @@ pub fn format_credits(cx: &App, credits: i64) -> String {
 
 /// A pool's expiry, in words.
 pub fn expiry_words(expires_ms: i64, cx: &App) -> SharedString {
-    match fmt::Future::until(expires_ms, now_ms()) {
+    ahead_words(fmt::Future::until(expires_ms, now_ms()), cx)
+}
+
+/// How far ahead an expiry is, in words; `None` is one that has passed.
+fn ahead_words(ahead: Option<fmt::Future>, cx: &App) -> SharedString {
+    match ahead {
         None => msg::account_expired(cx),
         Some(fmt::Future::Today) => msg::account_expires_today(cx),
         Some(fmt::Future::Tomorrow) => msg::account_expires_tomorrow(cx),
@@ -563,6 +569,9 @@ pub struct WalletView {
     stores: Stores,
     list: ListState,
     count: usize,
+    /// Rows above the credentials when `count` was set: the note, and the
+    /// expiry summary when it has something to say.
+    head: usize,
 }
 
 impl EventEmitter<NavEvent> for WalletView {}
@@ -575,12 +584,29 @@ impl WalletView {
             stores,
             list: ListState::new(0, ListAlignment::Top, px(600.)),
             count: 0,
+            head: 1,
         }
+    }
+
+    /// The expiry summary, when there is a deadline ahead or value lost.
+    fn shown_expiry(&self, cx: &App) -> Option<WalletExpiry> {
+        self.stores
+            .wallet
+            .read(cx)
+            .expiry()
+            .filter(|e| !e.keys.is_empty())
+            .cloned()
     }
 
     fn render_row(&mut self, ix: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
         if ix == 0 {
             return note(msg::wallet_note(cx), cx).into_any_element();
+        }
+        if self.head == 2 && ix == 1 {
+            return match self.shown_expiry(cx) {
+                Some(expiry) => expiry_summary(&expiry, now_ms(), cx).into_any_element(),
+                None => div().into_any_element(),
+            };
         }
         let Some(cred) = self
             .stores
@@ -588,13 +614,145 @@ impl WalletView {
             .read(cx)
             .lifecycle()
             .value()
-            .and_then(|rows| rows.get(ix - 1))
+            .and_then(|rows| rows.get(ix - self.head))
             .cloned()
         else {
             return div().into_any_element();
         };
-        wallet_row(ix - 1, &cred, cx).into_any_element()
+        wallet_row(ix - self.head, &cred, cx).into_any_element()
     }
+}
+
+/// What the wallet screen shows below its header.
+#[derive(Debug, PartialEq, Eq)]
+enum WalletBody {
+    /// No credentials: the note, the expiry summary when it has something to
+    /// say (a conversion awaiting its answer has value before any credential
+    /// exists), and the empty-wallet line.
+    Empty { expiry: bool },
+    /// A list of `count` rows: `head` of them (the note, then the expiry
+    /// summary when shown) above the credentials.
+    List { head: usize, count: usize },
+}
+
+fn wallet_body(credentials: usize, expiry: bool) -> WalletBody {
+    if credentials == 0 {
+        return WalletBody::Empty { expiry };
+    }
+    let head = 1 + usize::from(expiry);
+    WalletBody::List {
+        head,
+        count: credentials + head,
+    }
+}
+
+/// When the wallet's value must be spent by, and what expired unspent: a
+/// notice when a meaningful amount reaches its deadline within days, each
+/// deadline still ahead, and the total already lost.
+fn expiry_summary(expiry: &WalletExpiry, now: i64, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let mut lines: Vec<SharedString> = Vec::new();
+    let mut col = div().id("wallet-expiry").flex().flex_col().gap(px(4.));
+    let mut summary = div()
+        .px(GUTTER)
+        .py(px(10.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .border_b_1()
+        .border_color(theme.border);
+    if let Some(n) = expiry.notice(now) {
+        let text = msg::wallet_expiry_notice(
+            cx,
+            n.credits,
+            format_credits(cx, n.credits),
+            EXPIRY_NOTICE_WINDOW_MS / 86_400_000,
+            fmt::date_time_utc(cx, n.first_deadline),
+        );
+        summary = summary.child(
+            div()
+                .id("wallet-expiry-notice")
+                .probe("wallet/expiry/notice", Role::Alert, text.clone())
+                .px(px(12.))
+                .py(px(10.))
+                .rounded_lg()
+                .border_1()
+                .border_color(theme.warning)
+                .text_size(scaled(cx, 14.))
+                .text_color(theme.warning)
+                .child(text),
+        );
+    }
+    for key in expiry.upcoming(now) {
+        let held = key.held();
+        let line = msg::wallet_expiry_row(
+            cx,
+            held,
+            format_credits(cx, held),
+            fmt::date_time_utc(cx, key.spend_until),
+            // Whole days, which change only at instants the store's tick
+            // wakes for (`WalletExpiry::next_change`).
+            ahead_words(fmt::Future::until(key.spend_until, now), cx).to_string(),
+        );
+        lines.push(line.clone());
+        col = col.child(div().text_size(scaled(cx, 14.)).child(line));
+        let mut details = Vec::new();
+        if key.settling > 0 {
+            details.push(msg::wallet_expiry_settling(
+                cx,
+                key.settling,
+                format_credits(cx, key.settling),
+            ));
+        }
+        if key.converting > 0 {
+            details.push(msg::wallet_expiry_converting(
+                cx,
+                key.converting,
+                format_credits(cx, key.converting),
+            ));
+        }
+        for detail in details {
+            lines.push(detail.clone());
+            col = col.child(
+                div()
+                    .text_size(scaled(cx, 13.))
+                    .text_color(theme.muted_foreground)
+                    .child(detail),
+            );
+        }
+    }
+    let lapsed = expiry.lapsed_total(now);
+    if let Some(last) = lapsed.last_deadline {
+        let mut lost = vec![msg::wallet_expired_total(
+            cx,
+            lapsed.credits,
+            format_credits(cx, lapsed.credits),
+            fmt::date_time_utc(cx, last),
+        )];
+        if lapsed.converting > 0 {
+            lost.push(msg::wallet_expired_converting(
+                cx,
+                lapsed.converting,
+                format_credits(cx, lapsed.converting),
+            ));
+        }
+        for line in lost {
+            lines.push(line.clone());
+            col = col.child(
+                div()
+                    .text_size(scaled(cx, 13.))
+                    .text_color(theme.muted_foreground)
+                    .child(line),
+            );
+        }
+    }
+    // Every line is read as one text; the notice above it is announced apart.
+    summary.child(col.probe_value(
+        "wallet/expiry",
+        Role::Label,
+        msg::wallet_expiry_heading(cx),
+        lines.join("\n"),
+    ))
 }
 
 fn wallet_row(ix: usize, cred: &CredentialLifecycleInfo, cx: &App) -> impl IntoElement {
@@ -707,24 +865,30 @@ impl Render for WalletView {
                 .into_any_element(),
             _ => {
                 let rows = lifecycle.value().map(Vec::len).unwrap_or(0);
-                if rows == 0 {
-                    div()
+                let expiry = self.shown_expiry(cx);
+                match wallet_body(rows, expiry.is_some()) {
+                    WalletBody::Empty { expiry: shown } => div()
                         .flex_1()
                         .child(note(msg::wallet_note(cx), cx))
+                        .when_some(expiry.filter(|_| shown), |d, expiry| {
+                            d.child(expiry_summary(&expiry, now_ms(), cx))
+                        })
                         .child(note(msg::wallet_empty(cx), cx))
+                        .into_any_element(),
+                    WalletBody::List { head, count } => {
+                        if count != self.count || head != self.head {
+                            self.head = head;
+                            self.count = count;
+                            self.list.reset(self.count);
+                        }
+                        list(
+                            self.list.clone(),
+                            cx.processor(|this, ix, _, cx| this.render_row(ix, cx)),
+                        )
+                        .flex_1()
+                        .size_full()
                         .into_any_element()
-                } else {
-                    if rows + 1 != self.count {
-                        self.count = rows + 1;
-                        self.list.reset(self.count);
                     }
-                    list(
-                        self.list.clone(),
-                        cx.processor(|this, ix, _, cx| this.render_row(ix, cx)),
-                    )
-                    .flex_1()
-                    .size_full()
-                    .into_any_element()
                 }
             }
         };
@@ -740,5 +904,24 @@ impl Render for WalletView {
                 cx,
             ))
             .child(div().flex_1().min_h_0().flex().flex_col().child(body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The expiry summary is shown whenever it has something to say, with
+    /// credentials or without: an unanswered first conversion holds value
+    /// before any credential exists.
+    #[test]
+    fn the_expiry_summary_shows_with_or_without_credentials() {
+        assert_eq!(wallet_body(0, true), WalletBody::Empty { expiry: true });
+        assert_eq!(wallet_body(0, false), WalletBody::Empty { expiry: false });
+        assert_eq!(wallet_body(3, true), WalletBody::List { head: 2, count: 5 });
+        assert_eq!(
+            wallet_body(3, false),
+            WalletBody::List { head: 1, count: 4 }
+        );
     }
 }

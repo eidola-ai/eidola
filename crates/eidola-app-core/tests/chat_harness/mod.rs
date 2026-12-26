@@ -764,6 +764,10 @@ pub enum RefundMode {
 /// [`MockConfig::published_sha256`]).
 pub type PublishedSha = Arc<std::sync::Mutex<Option<String>>>;
 
+/// Credits added to [`MODEL`]'s completion rate (see
+/// [`MockConfig::completion_rate_bump`]).
+pub type RateBump = Arc<AtomicU64>;
+
 /// A one-shot non-2xx for the next chat request (see
 /// [`MockConfig::fail_next_chat`]).
 pub type FailNextChat = Arc<std::sync::Mutex<Option<u16>>>;
@@ -840,6 +844,10 @@ pub struct MockConfig {
     /// earlier ones are still served. Otherwise [`MODEL`]'s row. `None` — the
     /// default — lists none.
     pub untagged_sha256: PublishedSha,
+    /// Added to [`MODEL`]'s completion rate in the catalog and in the hold
+    /// the mock requires. Shared and interior-mutable so a test can change
+    /// the price between requests, as a release does. Zero by default.
+    pub completion_rate_bump: RateBump,
     /// When set, the **next** chat request is answered with this non-2xx
     /// status (an error document) and the setting clears, whatever `chat`
     /// says — so a test can fail one turn between ordinary ones.
@@ -1261,6 +1269,7 @@ impl Default for MockConfig {
             declared_max_output: None,
             published_sha256: PublishedSha::default(),
             untagged_sha256: PublishedSha::default(),
+            completion_rate_bump: RateBump::default(),
             fail_next_chat: FailNextChat::default(),
             close_switch: CloseSwitch::default(),
             stream_hold: StreamHold::default(),
@@ -5761,6 +5770,11 @@ fn models_body(config: &MockConfig) -> String {
             serde_json::json!({ "value": prompt, "scale_factor": 1_000_000u64 });
         primary["pricing"]["per_completion_token"] =
             serde_json::json!({ "value": completion, "scale_factor": 1_000_000u64 });
+    }
+    let bump = config.completion_rate_bump.load(Ordering::SeqCst);
+    if bump > 0 {
+        let rate = &mut primary["pricing"]["per_completion_token"]["value"];
+        *rate = serde_json::json!(rate.as_u64().unwrap_or(0) + bump);
     }
     if let Some((value, scale_factor)) = config.cached_prompt_price {
         primary["pricing"]["per_cached_prompt_token"] =

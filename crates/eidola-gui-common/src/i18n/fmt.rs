@@ -57,6 +57,12 @@ pub fn date_time(cx: &App, at: DateTime, clock: Clock) -> String {
     rules::date_time(active_locale(cx), at, clock)
 }
 
+/// An instant as a day and time in UTC, saying so: `Jun 1, 2027, 9:05 AM UTC`.
+pub fn date_time_utc(cx: &App, unix_ms: i64) -> String {
+    let at = DateTime::utc(unix_ms.max(0));
+    format!("{} UTC", date_time(cx, at, Clock::Minutes))
+}
+
 /// Items joined for a sentence: `A, B, and C`.
 pub fn list<S: AsRef<str>>(cx: &App, items: &[S]) -> String {
     rules::list(active_locale(cx), items)
@@ -120,6 +126,14 @@ mod tests {
                 date(cx, Date::parse_iso("2027-06-01").unwrap()),
                 "1 juin 2027"
             );
+            assert_eq!(
+                date_time_utc(cx, 1_811_883_900_000),
+                format!(
+                    "{} UTC",
+                    date_time(cx, DateTime::utc(1_811_883_900_000), Clock::Minutes)
+                )
+            );
+            assert_eq!(date_time_utc(cx, -5), "1 janv. 1970, 00:00 UTC");
             i18n::apply("es", cx);
             assert_eq!(percent(cx, 85), "85\u{a0}%");
             assert_eq!(list(cx, &["A", "B"]), "A y B");

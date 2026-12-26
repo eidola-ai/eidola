@@ -363,6 +363,68 @@ fn every_credential_is_a_row_with_its_worth_and_state(cx: &mut TestAppContext) {
     );
 }
 
+/// Deadlines, amounts and what was lost follow the reader's language, and each
+/// is read whole: its qualifications come with it.
+#[gpui::test]
+fn what_expires_is_told_in_the_readers_language(cx: &mut TestAppContext) {
+    use eidola_app_core::wallet_expiry::{KeyValue, WalletExpiry};
+    let _guard = probes_on();
+    let stores = wallet_stores(cx);
+    let now = eidola_app_core::now_ms();
+    let (soon, lost) = (now + 2 * DAY + DAY / 2, now - DAY);
+    let key = |id: &str, spend_until, unspent, settling| KeyValue {
+        issuer_key_id: id.into(),
+        spend_until,
+        unspent,
+        settling,
+        converting: 0,
+    };
+    stores.wallet.update(cx, |s, cx| {
+        let keys = vec![
+            key("lost", lost, 120_000, 0),
+            key("soon", soon, 700_000, 150_000),
+        ];
+        s.set_expiry_for_test("eidola", Loadable::loaded(WalletExpiry { keys }), cx)
+    });
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| WalletView::new(stores, window, cx))
+    });
+    let fr = painted(cx, window, "fr");
+    let (soon, lost) = cx.update(|cx| {
+        (
+            i18n::fmt::date_time_utc(cx, soon),
+            i18n::fmt::date_time_utc(cx, lost),
+        )
+    });
+    for (name, role, words) in [
+        (
+            "settings/wallet/expiry/notice",
+            Role::Alert,
+            format!(
+                "850\u{a0}000 crédits expirent dans les 3 prochains jours, le premier le {soon}. \
+                 Le crédit non dépensé à son échéance est perdu."
+            ),
+        ),
+        (
+            "settings/wallet/expiry/0",
+            Role::Label,
+            format!(
+                "850\u{a0}000 crédits · à dépenser avant le {soon} (dans 2 jours)\n\
+                 dont au moins 150\u{a0}000 crédits en cours de règlement"
+            ),
+        ),
+        (
+            "settings/wallet/expired",
+            Role::Label,
+            format!(
+                "120\u{a0}000 crédits ont expiré sans être dépensés, le plus récent le {lost}."
+            ),
+        ),
+    ] {
+        assert_node(&fr, name, role, &words, None);
+    }
+}
+
 #[gpui::test]
 fn an_empty_wallet_says_so_in_the_readers_language(cx: &mut TestAppContext) {
     let _guard = probes_on();

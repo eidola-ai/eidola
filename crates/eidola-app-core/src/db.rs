@@ -11402,6 +11402,68 @@ pub async fn list_credential_lifecycle(
     Ok(results)
 }
 
+/// `backend_id`'s wallet value by issuer key, soonest `spend_until` first,
+/// keys holding nothing left out ([`crate::wallet_expiry`]).
+///
+/// One statement, so a settlement or an issuance landing beside the read
+/// cannot be counted twice or not at all: a credential with no spend counts
+/// its balance; one whose spend has no successor yet counts its balance less
+/// the charge held; one already settled counts nothing (its successor is its
+/// own row, under the same key); and an issuance neither answered nor
+/// abandoned counts the credits it asked for.
+pub async fn wallet_value_by_key(
+    conn: &Connection,
+    backend_id: &str,
+) -> Result<Vec<crate::wallet_expiry::KeyValue>, AppError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT ik.id, ik.spend_until, \
+                 COALESCE(SUM(CASE WHEN v.kind = 'unspent' THEN v.credits END), 0), \
+                 COALESCE(SUM(CASE WHEN v.kind = 'settling' THEN v.credits END), 0), \
+                 COALESCE(SUM(CASE WHEN v.kind = 'converting' THEN v.credits END), 0) \
+             FROM ( \
+                 SELECT c.issuer_key_id AS key_id, \
+                     CASE WHEN pc.id IS NULL THEN 'unspent' ELSE 'settling' END AS kind, \
+                     CASE WHEN pc.id IS NULL THEN c.credits \
+                          ELSE MAX(c.credits - pc.spend_amount, 0) END AS credits \
+                 FROM credential c \
+                 LEFT JOIN pre_credential pc \
+                     ON pc.credential_nonce = c.nonce AND pc.type = 'refund' \
+                 WHERE c.backend_id = ?1 \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM credential n WHERE n.pre_credential_id = pc.id) \
+                 UNION ALL \
+                 SELECT pc.issuer_key_id AS key_id, 'converting' AS kind, pc.credits AS credits \
+                 FROM pre_credential pc \
+                 WHERE pc.backend_id = ?1 AND pc.type = 'issuance' \
+                   AND pc.abandoned_at IS NULL \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM credential c WHERE c.pre_credential_id = pc.id) \
+             ) v \
+             JOIN issuer_key ik ON ik.backend_id = ?1 AND ik.id = v.key_id \
+             GROUP BY ik.id, ik.spend_until \
+             HAVING SUM(v.credits) > 0 \
+             ORDER BY ik.spend_until, ik.id",
+        )
+        .await
+        .map_err(AppError::db)?;
+    let mut rows = stmt
+        .query((Value::Text(backend_id.to_string()),))
+        .await
+        .map_err(AppError::db)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await.map_err(AppError::db)? {
+        out.push(crate::wallet_expiry::KeyValue {
+            issuer_key_id: row.get::<String>(0).map_err(AppError::db)?,
+            spend_until: row.get::<i64>(1).map_err(AppError::db)?,
+            unspent: row.get::<i64>(2).map_err(AppError::db)?,
+            settling: row.get::<i64>(3).map_err(AppError::db)?,
+            converting: row.get::<i64>(4).map_err(AppError::db)?,
+        });
+    }
+    Ok(out)
+}
+
 // ---------------------------------------------------------------------------
 // Network settings
 // ---------------------------------------------------------------------------
@@ -14929,6 +14991,185 @@ mod tests {
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
         assert_eq!(row.get::<String>(0).unwrap(), "gateway-2");
+    }
+
+    /// The wallet's value by key counts each row once, in the state it is in:
+    /// an unspent balance, a spend's change while it is in flight (balance
+    /// less the hold), nothing for a settled spend (its successor counts,
+    /// under the spent token's key however late it arrived), and an
+    /// unanswered conversion apart from both. An abandoned conversion, a key
+    /// left holding nothing and another gateway's wallet are not counted.
+    #[tokio::test]
+    async fn wallet_value_is_grouped_by_key_and_state() {
+        let db = open_memory_fresh().await;
+        let conn = fk_conn(&db).await;
+        insert_backend(&conn, &second_gateway("gateway-2"))
+            .await
+            .unwrap();
+        let key = |id: &'static str, spend_until: i64| {
+            let conn = &conn;
+            async move {
+                upsert_issuer_key(
+                    conn,
+                    "eidola",
+                    id,
+                    "ph",
+                    b"pub",
+                    b"params",
+                    IssuerKeyDeadlines {
+                        spend_until,
+                        accept_until: spend_until + 600_000,
+                    },
+                    1,
+                )
+                .await
+                .unwrap();
+            }
+        };
+        // The older key's deadline comes first; the newer key is created
+        // first, so the order is the deadline's and not the insertion's.
+        key("newer", 2_000_000_000_000).await;
+        key("older", 1_000_000_000_000).await;
+        key("drained", 500_000_000_000).await;
+        let issuance = |id: &'static str, key: &'static str, credits: i64| {
+            let conn = &conn;
+            async move {
+                insert_pre_credential_issuance(
+                    conn,
+                    &PreIssuanceRecord {
+                        id,
+                        backend_id: "eidola",
+                        issuer_key_id: key,
+                        data: b"pre",
+                        credits,
+                        idempotency_key: &[7; 32],
+                        issuance_request: b"request",
+                        account_id: "account",
+                        created_at: 1,
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        };
+        let issued = |nonce: &'static str, key: &'static str, credits: i64| {
+            let conn = &conn;
+            async move {
+                let pc = format!("pc-{nonce}");
+                insert_pre_credential_issuance(
+                    conn,
+                    &PreIssuanceRecord {
+                        id: &pc,
+                        backend_id: "eidola",
+                        issuer_key_id: key,
+                        data: b"pre",
+                        credits,
+                        idempotency_key: &[7; 32],
+                        issuance_request: b"request",
+                        account_id: "account",
+                        created_at: 1,
+                    },
+                )
+                .await
+                .unwrap();
+                insert_credential(conn, nonce, &pc, key, b"cred", credits, 0, 2)
+                    .await
+                    .unwrap();
+            }
+        };
+        let spend = |nonce: &'static str, key: &'static str, hold: i64| {
+            let conn = &conn;
+            async move {
+                insert_pre_credential_refund(
+                    conn,
+                    "eidola",
+                    &format!("spend-{nonce}"),
+                    nonce,
+                    key,
+                    b"pre-refund",
+                    hold,
+                    b"proof",
+                    3,
+                )
+                .await
+                .unwrap();
+            }
+        };
+
+        // Older key: one unspent, one in flight, one settled into a successor
+        // that arrives after the newer key's credential.
+        issued("older-unspent", "older", 300_000).await;
+        issued("older-in-flight", "older", 250_000).await;
+        spend("older-in-flight", "older", 100_000).await;
+        issued("older-settled", "older", 1_000_000).await;
+        // Newer key: one unspent and one conversion awaiting its answer.
+        issued("newer-unspent", "newer", 1_000_000).await;
+        issuance("newer-converting", "newer", 1_000_000).await;
+        issuance("newer-abandoned", "newer", 1_000_000).await;
+        abandon_pre_credential_issuance(&conn, "newer-abandoned", 5)
+            .await
+            .unwrap();
+        spend("older-settled", "older", 700_000).await;
+        insert_credential(
+            &conn,
+            "older-successor",
+            "spend-older-settled",
+            "older",
+            b"succ",
+            400_000,
+            1,
+            9,
+        )
+        .await
+        .unwrap();
+        // A key whose only credential settled to nothing holds nothing.
+        issued("drained-spent", "drained", 5_000).await;
+        spend("drained-spent", "drained", 5_000).await;
+        insert_credential(
+            &conn,
+            "drained-successor",
+            "spend-drained-spent",
+            "drained",
+            b"succ",
+            0,
+            1,
+            9,
+        )
+        .await
+        .unwrap();
+        // Another gateway's credential is never this wallet's value.
+        issued_at(&conn, "gateway-2", 20_000).await;
+
+        let value = wallet_value_by_key(&conn, "eidola").await.unwrap();
+        assert_eq!(
+            value,
+            vec![
+                crate::wallet_expiry::KeyValue {
+                    issuer_key_id: "older".into(),
+                    spend_until: 1_000_000_000_000,
+                    unspent: 300_000 + 400_000,
+                    settling: 250_000 - 100_000,
+                    converting: 0,
+                },
+                crate::wallet_expiry::KeyValue {
+                    issuer_key_id: "newer".into(),
+                    spend_until: 2_000_000_000_000,
+                    unspent: 1_000_000,
+                    settling: 0,
+                    converting: 1_000_000,
+                },
+            ]
+        );
+        assert_eq!(
+            wallet_value_by_key(&conn, "gateway-2").await.unwrap(),
+            vec![crate::wallet_expiry::KeyValue {
+                issuer_key_id: "ik-gateway-2".into(),
+                spend_until: i64::MAX / 2,
+                unspent: 20_000,
+                settling: 0,
+                converting: 0,
+            }]
+        );
     }
 
     /// **A spend across backends is unrepresentable.** Inputs of one request

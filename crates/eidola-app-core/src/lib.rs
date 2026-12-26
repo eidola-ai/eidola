@@ -41,6 +41,7 @@ pub mod trust_root;
 pub mod updater;
 pub mod updates;
 pub mod utility;
+pub mod wallet_expiry;
 mod whole_answer;
 
 use rt::{SystemTime, UNIX_EPOCH};
@@ -6288,6 +6289,13 @@ impl Inner {
                 spend_amount: r.spend_amount,
             })
             .collect())
+    }
+
+    async fn wallet_expiry(&self, backend: &str) -> Result<wallet_expiry::WalletExpiry, AppError> {
+        let db_conn = self.db_conn().await?;
+        Ok(wallet_expiry::WalletExpiry {
+            keys: db::wallet_value_by_key(&db_conn, backend).await?,
+        })
     }
 
     // --- The Record: read-only queries over the local trail -----------------
@@ -15788,6 +15796,20 @@ impl AppCore {
             .map_err(join_err)?
     }
 
+    /// `backend`'s wallet value by issuer key and deadline, read from local
+    /// rows alone ([`wallet_expiry`]).
+    pub async fn wallet_expiry(
+        &self,
+        backend: &str,
+    ) -> Result<wallet_expiry::WalletExpiry, AppError> {
+        let inner = self.inner.clone();
+        let backend = backend.to_string();
+        self.runtime
+            .spawn(async move { inner.wallet_expiry(&backend).await })
+            .await
+            .map_err(join_err)?
+    }
+
     /// Ask the gateway again for the refund of every stranded hold (a
     /// credential left `spending` that no turn here is flying with), and
     /// return the nonces settled. Unlinked requests only: a lost issuance
@@ -18573,7 +18595,7 @@ impl ScaledPriceInfo {
 }
 
 #[derive(Deserialize)]
-struct ModelsResponseInfo {
+pub(crate) struct ModelsResponseInfo {
     data: Vec<ModelListEntry>,
 }
 

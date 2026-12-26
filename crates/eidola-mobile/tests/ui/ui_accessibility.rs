@@ -489,6 +489,48 @@ fn every_screen_reads_whole_in_traditional_chinese(cx: &mut TestAppContext) {
     read_every_screen(cx, "zh-TW");
 }
 
+/// The wallet's deadlines are told in the reader's language: the warning is an
+/// alert of its own, and the rest is one text under its heading.
+#[gpui::test]
+fn what_expires_is_told_in_the_readers_language(cx: &mut TestAppContext) {
+    use eidola_app_core::wallet_expiry::{KeyValue, WalletExpiry};
+    use eidola_gui_common::i18n::fmt;
+    const DAY: i64 = 86_400_000;
+    let mut phone = Phone::start(cx, &["zh-CN"], Profile::NoAccount);
+    phone.tap("library/settings");
+    phone.tap("settings/wallet");
+    // The screen's own read is over, so it cannot replace what is seated here.
+    phone.read("wallet", &[|cx| msg::wallet_empty(cx)]);
+
+    let app = phone.app.clone();
+    let soon = eidola_app_core::now_ms() + 2 * DAY + DAY / 2;
+    let when = phone.cx.update(|_, cx| {
+        let stores = app.read(cx).stores_for_test().unwrap();
+        let key = KeyValue {
+            issuer_key_id: "soon".into(),
+            spend_until: soon,
+            unspent: 700_000,
+            settling: 150_000,
+            converting: 0,
+        };
+        stores.wallet.update(cx, |wallet, cx| {
+            wallet.set_expiry_for_test(WalletExpiry { keys: vec![key] }, cx)
+        });
+        fmt::date_time_utc(cx, soon)
+    });
+    let notice = phone.wait_for("wallet/expiry/notice");
+    assert_eq!(notice.role, Role::Alert);
+    assert_eq!(
+        notice.label.as_ref(),
+        format!("850,000 点额度将在 3 天内到期，最早一笔在 {when}。截止时未使用的额度将会失效。")
+    );
+    let tree = phone.tree();
+    let summary = format!(
+        "到期\n850,000 点额度 · 请在 {when} 前使用（2 天后过期）\n其中至少 150,000 点额度仍在结算中"
+    );
+    assert!(says(&tree, &summary), "{summary:?} is not in:\n{tree}");
+}
+
 /// The form's error reaches the fields it is about, not only the line below.
 #[gpui::test]
 fn a_field_that_was_left_empty_says_what_is_wrong(cx: &mut TestAppContext) {

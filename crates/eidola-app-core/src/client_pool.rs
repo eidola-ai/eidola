@@ -129,6 +129,11 @@ pub(crate) struct TurnClient {
     /// How far ahead of a send its key must hold ([`SEND_SLACK_MS`]).
     send_margin_ms: i64,
     state: Mutex<State>,
+    /// The gateway catalog this client last fetched, with the clock reading
+    /// it was fetched at ([`TurnClient::kept_catalog`]). Only the desktop's
+    /// proxy keeps one.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    catalog: Mutex<Option<(Arc<crate::ModelsResponseInfo>, i64)>>,
 }
 
 impl TurnClient {
@@ -147,6 +152,7 @@ impl TurnClient {
             built_under: Some(built_under),
             send_margin_ms: budget_ms.saturating_add(SEND_SLACK_MS),
             state: Mutex::new(State::Unbound),
+            catalog: Mutex::new(None),
         })
     }
 
@@ -159,6 +165,7 @@ impl TurnClient {
             built_under: None,
             send_margin_ms: SEND_SLACK_MS,
             state: Mutex::new(State::Unbound),
+            catalog: Mutex::new(None),
         })
     }
 
@@ -172,6 +179,45 @@ impl TurnClient {
     /// request is written is not declared against either.
     pub(crate) fn send_margin_ms(&self) -> i64 {
         self.send_margin_ms
+    }
+
+    /// The catalog this client fetched less than `kept_for_ms` before `now`,
+    /// for a later request of its own to be priced and pinned by instead of
+    /// fetching it again; `None` once it is older, if the clock reads earlier
+    /// than the fetch, or once the client is retired.
+    ///
+    /// **Kept on the client, so it is shared exactly as the client is**: only
+    /// by requests of one proxy lineage under one key, which the key and the
+    /// connection already link. Whether a request fetched the catalog first
+    /// says nothing about any request outside that lineage, and the catalog
+    /// goes with the client when the key is replaced or the configuration it
+    /// was built under changes.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    pub(crate) fn kept_catalog(
+        &self,
+        now: i64,
+        kept_for_ms: i64,
+    ) -> Option<Arc<crate::ModelsResponseInfo>> {
+        if matches!(*self.state(), State::Retired(_)) {
+            return None;
+        }
+        let kept = self.catalog.lock().expect("catalog lock poisoned");
+        let (models, fetched_at) = kept.as_ref()?;
+        let age = now.checked_sub(*fetched_at)?;
+        (0..kept_for_ms).contains(&age).then(|| Arc::clone(models))
+    }
+
+    /// Keep `models`, fetched on this client at clock reading `fetched_at`.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    pub(crate) fn keep_catalog(&self, models: Arc<crate::ModelsResponseInfo>, fetched_at: i64) {
+        *self.catalog.lock().expect("catalog lock poisoned") = Some((models, fetched_at));
+    }
+
+    /// Drop the kept catalog: the gateway refused something priced or pinned
+    /// by it, so the next request fetches it again.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    pub(crate) fn forget_catalog(&self) {
+        *self.catalog.lock().expect("catalog lock poisoned") = None;
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
