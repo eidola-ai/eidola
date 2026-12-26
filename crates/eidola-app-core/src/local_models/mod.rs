@@ -130,9 +130,9 @@ impl EngineSecret {
     /// back verbatim from one line of its key file.
     #[cfg(any(feature = "desktop", feature = "test-support"))]
     pub(crate) fn generate() -> Self {
-        use rand_core::RngCore as _;
+        use rand_core::Rng as _;
         let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
-        rand_core::OsRng.fill_bytes(&mut bytes[..]);
+        anonymous_credits::OsRng.fill_bytes(&mut bytes[..]);
         let mut hex = String::with_capacity(64);
         for byte in bytes.iter() {
             hex.push(char::from_digit(u32::from(byte >> 4), 16).expect("nibble"));

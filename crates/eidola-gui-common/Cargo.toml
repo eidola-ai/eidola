@@ -24,7 +24,7 @@ rust-i18n = "4.2"
 sys-locale = "0.3"
 unic-langid = "0.9"
 serde_json = "1"
-rand_core = { version = "0.6", features = ["getrandom"] }
+getrandom = "0.4"
 tokio = { version = "1", default-features = false, features = ["sync", "io-util"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

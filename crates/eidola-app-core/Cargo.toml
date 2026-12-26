@@ -39,7 +39,7 @@ eidola-attestation = { path = "../eidola-attestation" }
 eidola-common = { path = "../eidola-common", features = ["spend-credentials", "chat-request"] }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 p384 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
-rand_core = { version = "0.6", features = ["getrandom"] }
+rand_core = "0.10"
 regex = "1"
 # HTTP over a host-dialed stream (`transport::pipe`, hyper's client
 # connection), and the local inference proxy's HTTP surface
@@ -58,6 +58,8 @@ url = "2"
 # Decodes a URL's userinfo into credentials, as reqwest does (`transport`).
 percent-encoding = "2"
 futures-util = { version = "0.3", default-features = false }
+# The prefix-cache key's bytes, from a call that can fail (`prefix_cache`).
+getrandom = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 eidola-tls = { path = "../eidola-tls" }
 semver = "1"
@@ -112,7 +114,7 @@ core-foundation-sys = { version = "0.8", optional = true }
 [target.'cfg(target_family = "wasm")'.dependencies]
 getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
 getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
-getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
 js-sys = "0.3"
 rustls-pki-types = { version = "1", features = ["web"] }
 uuid = { version = "1", features = ["js"] }

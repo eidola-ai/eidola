@@ -23,7 +23,8 @@ macro_rules! act_tests {
             use group::Group;
             use proptest::prelude::*;
             use rand_chacha::ChaCha20Rng;
-            use rand_core::{OsRng, SeedableRng};
+            use crate::OsRng;
+            use rand_core::SeedableRng;
             use std::collections::HashSet;
 
             type G = $G;
@@ -94,7 +95,7 @@ impl NullifierDb {
 
 #[test]
 fn issuance() {
-    use rand::{Rng, thread_rng};
+    use rand::{RngExt as _, rng};
 
     for _i in 0..100 {
         let private_key = PrivateKey::random(OsRng);
@@ -103,7 +104,7 @@ fn issuance() {
         let issuance_request = preissuance.request(&params, OsRng);
 
         // Random credit amount between 1 and 1000
-        let credit_amount = Scalar::from(thread_rng().gen_range(1..1000) as u64);
+        let credit_amount = Scalar::from(rng().random_range(1..1000) as u64);
 
         let issuance_response = private_key
             .issue::<128>(
@@ -127,7 +128,7 @@ fn issuance() {
 
 #[test]
 fn full_cycle() {
-    use rand::{Rng, thread_rng};
+    use rand::{RngExt as _, rng};
 
     let params = Params::new("test-org", "test-service", "test-env", "2024-01-01");
     for _i in 0..10 {
@@ -136,7 +137,7 @@ fn full_cycle() {
         let issuance_request = preissuance.request(&params, OsRng);
 
         // Random credit amount between 100 and 2000
-        let total_credits = thread_rng().gen_range(100..2000) as u64;
+        let total_credits = rng().random_range(100..2000) as u64;
         let credit_amount = Scalar::from(total_credits);
 
         let issuance_response = private_key
@@ -158,7 +159,7 @@ fn full_cycle() {
             .unwrap();
 
         // First charge: random amount between 1 and 1/2 of total credits
-        let first_charge = thread_rng().gen_range(1..=(total_credits / 2)) as u64;
+        let first_charge = rng().random_range(1..=(total_credits / 2)) as u64;
         let charge1 = Scalar::from(first_charge);
 
         let (spend_proof, prerefund) = credit_token1
@@ -189,7 +190,7 @@ fn full_cycle() {
 
 #[test]
 fn double_spend_prevention() {
-    use rand::{Rng, thread_rng};
+    use rand::{RngExt as _, rng};
 
     // Initialize nullifier database
     let mut nullifier_db = NullifierDb::new();
@@ -201,7 +202,7 @@ fn double_spend_prevention() {
     let issuance_request = preissuance.request(&params, OsRng);
 
     // Random credit amount between 100 and 1000
-    let total_credits = thread_rng().gen_range(100..1000) as u64;
+    let total_credits = rng().random_range(100..1000) as u64;
     let credit_amount = Scalar::from(total_credits);
 
     let issuance_response = private_key
@@ -223,7 +224,7 @@ fn double_spend_prevention() {
         .unwrap();
 
     // First spend is successful - random amount between 1 and 1/3 of total credits
-    let first_charge = thread_rng().gen_range(1..=(total_credits / 3)) as u64;
+    let first_charge = rng().random_range(1..=(total_credits / 3)) as u64;
     let charge1 = Scalar::from(first_charge);
 
     let (spend_proof1, prerefund1) = credit_token
@@ -252,7 +253,7 @@ fn double_spend_prevention() {
 
     // Attempt to use the same original token (double-spend attempt)
     // Use a different amount than the first spend
-    let second_charge = thread_rng().gen_range(1..=(total_credits / 2)) as u64;
+    let second_charge = rng().random_range(1..=(total_credits / 2)) as u64;
     let charge2 = Scalar::from(second_charge);
 
     let (spend_proof2, _) = credit_token
@@ -268,7 +269,7 @@ fn double_spend_prevention() {
 
     // Verify we can spend from the new token
     let remaining_credits = total_credits - first_charge;
-    let third_charge = thread_rng().gen_range(1..remaining_credits) as u64;
+    let third_charge = rng().random_range(1..remaining_credits) as u64;
     let charge3 = Scalar::from(third_charge);
 
     let (spend_proof3, _) = new_token
@@ -285,7 +286,7 @@ fn double_spend_prevention() {
 
 #[test]
 fn spend_exact_balance() {
-    use rand::{Rng, thread_rng};
+    use rand::{RngExt as _, rng};
 
     // Test spending the exact balance amount
     let private_key = PrivateKey::random(OsRng);
@@ -294,7 +295,7 @@ fn spend_exact_balance() {
     let issuance_request = preissuance.request(&params, OsRng);
 
     // Random credit amount between 10 and 1000
-    let total_credits = thread_rng().gen_range(10..1000) as u64;
+    let total_credits = rng().random_range(10..1000) as u64;
     let credit_amount = Scalar::from(total_credits);
 
     let issuance_response = private_key
@@ -345,7 +346,7 @@ fn spend_exact_balance() {
 
 #[test]
 fn sequential_spends() {
-    use rand::{Rng, thread_rng};
+    use rand::{RngExt as _, rng};
 
     let mut nullifier_db = NullifierDb::new();
 
@@ -356,7 +357,7 @@ fn sequential_spends() {
     let issuance_request = preissuance.request(&params, OsRng);
 
     // Random initial amount between 100 and 1000
-    let initial_credits = thread_rng().gen_range(100..1000) as u64;
+    let initial_credits = rng().random_range(100..1000) as u64;
     let initial_amount = Scalar::from(initial_credits);
 
     let issuance_response = private_key
@@ -435,7 +436,7 @@ fn sequential_spends() {
 
 #[test]
 fn attempt_overspend() {
-    use rand::{Rng, thread_rng};
+    use rand::{RngExt as _, rng};
 
     // Create a token with random credits
     let private_key = PrivateKey::random(OsRng);
@@ -444,7 +445,7 @@ fn attempt_overspend() {
     let issuance_request = preissuance.request(&params, OsRng);
 
     // Random credit amount between 20 and 500
-    let credit_value = thread_rng().gen_range(20..500) as u64;
+    let credit_value = rng().random_range(20..500) as u64;
     let credit_amount = Scalar::from(credit_value);
 
     let issuance_response = private_key
@@ -466,7 +467,7 @@ fn attempt_overspend() {
         .unwrap();
 
     // Try to spend more than available (random amount > credit_value)
-    let overspend_value = credit_value + thread_rng().gen_range(1..100) as u64;
+    let overspend_value = credit_value + rng().random_range(1..100) as u64;
     let overspend_amount = Scalar::from(overspend_value);
     let result = credit_token.prove_spend::<128>(&params, overspend_amount, OsRng);
 
@@ -479,7 +480,7 @@ fn attempt_overspend() {
 
 #[test]
 fn zero_spend_scenario() {
-    use rand::{Rng, thread_rng};
+    use rand::{RngExt as _, rng};
 
     // Create a token with random credits
     let private_key = PrivateKey::random(OsRng);
@@ -488,7 +489,7 @@ fn zero_spend_scenario() {
     let issuance_request = preissuance.request(&params, OsRng);
 
     // Random credit amount between 10 and 1000
-    let credit_value = thread_rng().gen_range(10..1000) as u64;
+    let credit_value = rng().random_range(10..1000) as u64;
     let credit_amount = Scalar::from(credit_value);
 
     let issuance_response = private_key
@@ -540,7 +541,7 @@ fn zero_spend_scenario() {
 
 #[test]
 fn multiple_tokens_with_same_issuer() {
-    use rand::{Rng, thread_rng};
+    use rand::{RngExt as _, rng};
 
     let mut nullifier_db = NullifierDb::new();
 
@@ -551,7 +552,7 @@ fn multiple_tokens_with_same_issuer() {
     // Create two separate tokens for two different clients with random amounts
 
     // First token: Random amount between 50 and 500
-    let credit_value1 = thread_rng().gen_range(50..500) as u64;
+    let credit_value1 = rng().random_range(50..500) as u64;
     let credit_amount1 = Scalar::from(credit_value1);
 
     let preissuance1 = PreIssuance::random(OsRng);
@@ -564,7 +565,7 @@ fn multiple_tokens_with_same_issuer() {
         .unwrap();
 
     // Second token: Random amount between 30 and 300
-    let credit_value2 = thread_rng().gen_range(30..300) as u64;
+    let credit_value2 = rng().random_range(30..300) as u64;
     let credit_amount2 = Scalar::from(credit_value2);
 
     let preissuance2 = PreIssuance::random(OsRng);
@@ -579,12 +580,12 @@ fn multiple_tokens_with_same_issuer() {
     // Both clients spend from their tokens with random amounts
 
     // First spend: Random amount between 1 and credit_value1/2
-    let spend_value1 = thread_rng().gen_range(1..=(credit_value1 / 2)) as u64;
+    let spend_value1 = rng().random_range(1..=(credit_value1 / 2)) as u64;
     let spend_amount1 = Scalar::from(spend_value1);
     let expected_remaining1 = credit_value1 - spend_value1;
 
     // Second spend: Random amount between 1 and credit_value2/2
-    let spend_value2 = thread_rng().gen_range(1..=(credit_value2 / 2)) as u64;
+    let spend_value2 = rng().random_range(1..=(credit_value2 / 2)) as u64;
     let spend_amount2 = Scalar::from(spend_value2);
     let expected_remaining2 = credit_value2 - spend_value2;
 
@@ -838,7 +839,7 @@ fn params_from_a_whole_domain_separator() {
 
 #[test]
 fn invalid_proof_verification() {
-    use rand::{Rng, thread_rng};
+    use rand::{RngExt as _, rng};
 
     // Create a private key and token
     let private_key = PrivateKey::random(OsRng);
@@ -847,7 +848,7 @@ fn invalid_proof_verification() {
     let request = preissuance.request(&params, OsRng);
 
     // Random credit amount between 50 and 500
-    let credit_value = thread_rng().gen_range(50..500) as u64;
+    let credit_value = rng().random_range(50..500) as u64;
     let credit_amount = Scalar::from(credit_value);
 
     let response = private_key
@@ -858,14 +859,14 @@ fn invalid_proof_verification() {
         .unwrap();
 
     // Create a valid spend proof with a random amount
-    let spend_value = thread_rng().gen_range(10..credit_value / 2) as u64;
+    let spend_value = rng().random_range(10..credit_value / 2) as u64;
     let spend_amount = Scalar::from(spend_value);
     let (spend_proof, _) = token
         .prove_spend::<128>(&params, spend_amount, OsRng)
         .unwrap();
 
     // Tamper with the proof by modifying the amount to a different random value
-    let tampered_value = spend_value + thread_rng().gen_range(1..10) as u64;
+    let tampered_value = spend_value + rng().random_range(1..10) as u64;
     let tampered_proof = SpendProof {
         s: Scalar::from(tampered_value), // Changed to a different amount
         ..spend_proof
@@ -878,7 +879,7 @@ fn invalid_proof_verification() {
 
 #[test]
 fn large_amount_issuance() {
-    use rand::{Rng, thread_rng};
+    use rand::{RngExt as _, rng};
 
     // Test with a very large credit amount (but still within the 128-bit range)
     let private_key = PrivateKey::random(OsRng);
@@ -889,7 +890,7 @@ fn large_amount_issuance() {
     // Create a large amount, close to the maximum representable value
     // Use a large amount that's near 2^126 but slightly randomized
     let base_amount = 2u128.pow(128 - 2); // 2^126
-    let variation = thread_rng().gen_range(0..base_amount) as u128;
+    let variation = rng().random_range(0..base_amount) as u128;
     let large_amount = Scalar::from(base_amount + variation);
 
     let response = private_key
@@ -901,7 +902,7 @@ fn large_amount_issuance() {
 
     // Spend a random portion of the large amount
     let max_spend = std::cmp::min(base_amount / 2, 5_000_000); // Cap at 5 million to keep test reasonable
-    let spend_value = thread_rng().gen_range(1..max_spend) as u64;
+    let spend_value = rng().random_range(1..max_spend) as u64;
     let spend_amount = Scalar::from(spend_value);
 
     let (spend_proof, prerefund) = token

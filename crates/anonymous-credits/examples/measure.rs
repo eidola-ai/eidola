@@ -11,9 +11,8 @@
 use std::time::{Duration, Instant};
 
 use anonymous_credits::{
-    Ciphersuite, Params, PreIssuance, PrivateKey, SpendProof, credit_to_scalar,
+    Ciphersuite, OsRng, Params, PreIssuance, PrivateKey, SpendProof, credit_to_scalar,
 };
-use rand_core::OsRng;
 
 const L: usize = 32;
 const RUNS: usize = 25;

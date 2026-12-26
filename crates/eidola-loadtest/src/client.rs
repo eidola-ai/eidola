@@ -6,6 +6,7 @@
 
 use std::time::{Duration, Instant};
 
+use anonymous_credits::OsRng;
 use anonymous_credits::p384::{
     CreditToken, IssuanceRequest, IssuanceResponse, Params, PreIssuance, PreRefund, PublicKey,
     Refund, SpendProof, credit_to_scalar, scalar_to_credit,
@@ -15,7 +16,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use eidola_common::pricing::{Prompt, PromptTier, TokenPricing, TokenRates};
 use eidola_common::spend_credentials::{ACT_L, credentials_member};
 use eidola_common::stream_shape::{StreamEvent, StreamReader};
-use rand_core::{OsRng, RngCore};
+use rand_core::Rng;
 use sha2::{Digest, Sha256};
 
 use crate::stack::Error;

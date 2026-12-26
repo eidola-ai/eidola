@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
+use anonymous_credits::OsRng;
 use anonymous_credits::p384::{Params, PreIssuance};
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
@@ -21,7 +22,7 @@ use eidola_common::spend_credentials::DOMAIN_SEPARATOR;
 use eidola_server_accounts::AppState;
 use eidola_server_accounts::credentials::RETENTION_PAST_ACCEPT;
 use eidola_server_accounts::db::{self, IssuanceKeyState, IssuanceRecord};
-use rand_core::{OsRng, RngCore};
+use rand_core::Rng;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;

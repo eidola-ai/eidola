@@ -22,7 +22,7 @@
 //! string and its own generator derivation.
 
 use group::{Group, ff::PrimeField};
-use rand_core::CryptoRngCore;
+use rand_core::CryptoRng;
 use subtle::ConditionallySelectable;
 use zeroize::Zeroize;
 
@@ -62,7 +62,7 @@ pub trait Ciphersuite: Copy + Clone + Default + core::fmt::Debug + Send + Sync +
     const POINT_LEN: usize;
 
     /// A uniformly random scalar.
-    fn random_scalar(rng: &mut impl CryptoRngCore) -> Self::Scalar;
+    fn random_scalar(rng: &mut impl CryptoRng) -> Self::Scalar;
 
     /// The `counter`-th generator for `domain_separator`, with no known
     /// discrete logarithm relative to any other.

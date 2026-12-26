@@ -577,7 +577,7 @@ fn kind_is_added_gateway(catalogs: &[BackendCatalog], id: &str) -> bool {
 /// An independent random delay, one to fifteen seconds, for one added
 /// gateway's first fetch at launch.
 fn launch_spread() -> std::time::Duration {
-    use rand_core::RngCore as _;
-    let ms = 1_000 + rand_core::OsRng.next_u64() % 14_000;
+    let draw = getrandom::u64().expect("the operating system supplies randomness");
+    let ms = 1_000 + draw % 14_000;
     std::time::Duration::from_millis(ms)
 }

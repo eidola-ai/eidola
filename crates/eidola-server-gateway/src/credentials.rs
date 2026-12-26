@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+use anonymous_credits::OsRng;
 use anonymous_credits::p384::{
     IssuanceRequest, Params, PrivateKey, Scalar, credit_to_scalar, scalar_from_digest,
 };
@@ -17,7 +18,7 @@ use axum::Json;
 use axum::extract::State;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use rand_core::{OsRng, RngCore};
+use rand_core::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
@@ -295,7 +296,7 @@ fn encrypt_private_key(
         .map_err(|e| ServerError::Internal(format!("AES key init failed: {}", e)))?;
 
     let mut nonce_bytes = [0u8; 12];
-    rand_core::OsRng.fill_bytes(&mut nonce_bytes);
+    anonymous_credits::OsRng.fill_bytes(&mut nonce_bytes);
     let nonce = Nonce::from(nonce_bytes);
 
     let ciphertext = cipher
@@ -640,7 +641,7 @@ pub fn seal_refund_token(
         .map_err(|e| ServerError::Internal(format!("AES key init failed: {}", e)))?;
 
     let mut nonce_bytes = [0u8; SEALED_REFUND_NONCE_LEN];
-    rand_core::OsRng.fill_bytes(&mut nonce_bytes);
+    anonymous_credits::OsRng.fill_bytes(&mut nonce_bytes);
     let nonce = Nonce::from(nonce_bytes);
     let aad = refund_token_aad(issuer_key_id, nullifier);
     let mut plaintext =

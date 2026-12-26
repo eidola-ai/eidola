@@ -31,7 +31,6 @@
 //! the stored row and the Record, and the serialized request body inside the
 //! HTTP stack.
 
-use rand_core::{OsRng, RngCore};
 use zeroize::Zeroizing;
 
 use eidola_common::engine_protocol::{CACHE_KEY_BYTES, CACHE_KEY_TEXT_LEN, encode_cache_key};
@@ -362,7 +361,7 @@ pub(crate) fn declaration(
 /// than a weaker one.
 pub(crate) fn mint() -> Option<Zeroizing<[u8; CACHE_KEY_BYTES]>> {
     let mut bytes = Zeroizing::new([0u8; CACHE_KEY_BYTES]);
-    OsRng.try_fill_bytes(&mut bytes[..]).ok()?;
+    getrandom::fill(&mut bytes[..]).ok()?;
     Some(bytes)
 }
 

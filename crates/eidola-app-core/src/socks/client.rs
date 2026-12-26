@@ -82,13 +82,13 @@ impl SocksSlot {
 
 /// A uniformly random index below `n` (`n > 0`).
 fn random_below(n: usize) -> usize {
-    use rand_core::RngCore as _;
+    use rand_core::Rng as _;
     let n = n as u64;
     // Rejection sampling: the largest multiple of `n` below 2^64 bounds the
     // draws taken, so every index is equally likely.
     let zone = u64::MAX - (u64::MAX % n);
     loop {
-        let draw = rand_core::OsRng.next_u64();
+        let draw = anonymous_credits::OsRng.next_u64();
         if draw < zone {
             return (draw % n) as usize;
         }
@@ -97,10 +97,10 @@ fn random_below(n: usize) -> usize {
 
 /// Credentials of a group's own: 128 random bits each, as hex.
 fn fresh_credentials() -> SocksCredentials {
-    use rand_core::RngCore as _;
+    use rand_core::Rng as _;
     let draw = || {
         let mut bytes = [0u8; 16];
-        rand_core::OsRng.fill_bytes(&mut bytes);
+        anonymous_credits::OsRng.fill_bytes(&mut bytes);
         bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
     };
     SocksCredentials {
