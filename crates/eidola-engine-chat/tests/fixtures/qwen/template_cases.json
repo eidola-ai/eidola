@@ -4,9 +4,9 @@
   "revision": "c3a462cc3d38cf351f3b26cbd763469eeb74ef81",
   "generator": "dev/qwen_gen_template_fixtures.py",
   "python": "3.12.12",
-  "transformers": "5.19.0",
+  "transformers": "5.26.0",
   "jinja2": "3.1.6",
-  "tokenizers": "0.23.2",
+  "tokenizers": "0.23.3",
   "template_sha256": "af16f654968d47d09a6c604e00370b12dbc21f76456f59c9e98b82e84d9f6375",
   "tokenizer_sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3"
  },
@@ -6153,7 +6153,7 @@
    "reject": "invalid",
    "messages": "[\"hi\"]",
    "tools": null,
-   "reference_error": "TemplateError"
+   "reference_error": "TypeError"
   },
   {
    "name": "rejected/messages_empty",

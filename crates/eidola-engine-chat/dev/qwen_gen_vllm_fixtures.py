@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = "==3.12.*"
-# dependencies = ["transformers==5.19.0", "jinja2==3.1.6", "tokenizers==0.23.2", "regex==2026.9.29"]
+# dependencies = ["transformers==5.26.0", "jinja2==3.1.6", "tokenizers==0.23.3", "regex==2026.9.29"]
 # ///
 """Record what vLLM's Qwen3 parsers read from Qwen3.8 model outputs.
 
