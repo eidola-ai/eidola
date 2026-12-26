@@ -19,7 +19,7 @@
 **Decisions that differ from the reference stacks:**
 
 - **Exact triangular decoder replay.** On a prefix-cache hit, decoder layer `20 + j` recomputes positions `t − 128 − (19 − j)·127 … t`. That is bit-identical to the full forward, so cached and uncached requests give the same output. Shipped stacks replay a 128–140-token rectangle instead and say it is approximate.
-- **Exact continuation.** The reference encoder has no `continue_final_message`. Eidola's encoder adds one: it writes the continued reasoning or answer verbatim after the generation header and leaves the turn open. The node reports a `length` ending continuable only where continuing it reproduces the same text and control tokens, so the client continues bounded output as it does on MiMo-V2.6.
+- **Exact continuation.** The reference encoder has no `continue_final_message`. Eidola's encoder adds one: it writes the continued reasoning or answer verbatim after the generation header and leaves the turn open. The node reports a `length` ending continuable only where continuing it reproduces the same text and control tokens, and never where the output spells the image placeholder (which no message sent back may), so the client continues bounded output as it does on MiMo-V2.6.
 - **Deterministic rules where the reference leaves the result unspecified:** exact 32-wide block dot products rounded once, total-order top-k (score, then lower index), and one canonical attention slot layout.
 - **Agreement with the reference** is judged three ways:
   - exact against the reference with those operations pinned;

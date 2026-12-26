@@ -27,6 +27,7 @@ use std::ops::Range;
 
 use crate::ChatFormat;
 use crate::args::ToolSchemas;
+use crate::deepseek::IMAGE_PLACEHOLDER;
 use crate::deepseek::output::{DsmlParser, ReasoningSplitter};
 use crate::error::ChatError;
 use crate::reasoning::{ReasoningDelta, ReasoningExtent, ReasoningParser};
@@ -268,6 +269,9 @@ pub struct OutputParser {
     lossy: bool,
     /// The output ended inside a possible delimiter a splitter was holding back.
     cut_in_delimiter: bool,
+    /// DeepSeek-V4.1's reasoning or content given out spells its image
+    /// placeholder, which its encoder refuses in a message sent back.
+    spells_image: bool,
     thinking: bool,
     continuing: Option<&'static str>,
     format: ChatFormat,
@@ -315,6 +319,7 @@ impl OutputParser {
             emitted_content: String::new(),
             lossy: false,
             cut_in_delimiter: false,
+            spells_image: false,
             thinking: config.thinking,
             continuing: config.continuing,
             format: config.format,
@@ -342,7 +347,9 @@ impl OutputParser {
     /// opening one), reasoning ended by a tool-call block instead of
     /// `</think>`, a `</think>` with no answer after it, an ending inside a
     /// possible delimiter (`</thi`, `<tool_`, `<｜DSML｜`: text byte-exact, but a
-    /// resumed parser would not know it is mid-delimiter), or a splitter in
+    /// resumed parser would not know it is mid-delimiter), DeepSeek reasoning or
+    /// content that spells its image placeholder (its encoder refuses that text
+    /// in the message sent back, however the model wrote it), or a splitter in
     /// another mode than a resumed one starts in (still at the start, right
     /// after a lone `<think>`) each make it false — so a resumed parse of the
     /// rest splits exactly as an uninterrupted one would.
@@ -377,25 +384,33 @@ impl OutputParser {
     /// Whether the verdict can still come out true, so the texts it compares
     /// are worth keeping: only for the formats that continue a message
     /// (MiMo-V2.6 and DeepSeek-V4.1), and never again once a tool call, a lossy
-    /// character or an ending inside a delimiter has been seen (each is final,
-    /// and [`Self::continued_text`] refuses it).
+    /// character, an ending inside a delimiter or DeepSeek's image placeholder
+    /// has been seen (each is final, and [`Self::continued_text`] refuses it).
     fn tracking(&self) -> bool {
         matches!(self.format, ChatFormat::MimoV2_6 | ChatFormat::DeepSeekV4_1)
             && !self.tool_calls_emitted
             && !self.lossy
             && !self.cut_in_delimiter
+            && !self.spells_image
     }
 
     /// Keeps what was fed in and given out while [`Self::tracking`], and frees
     /// the texts once not.
     fn track(&mut self, fed: &str, reasoning: &str, content: &str) {
         if self.tracking() {
+            let given_out = (self.emitted_reasoning.len(), self.emitted_content.len());
             self.raw.push_str(fed);
             self.emitted_reasoning.push_str(reasoning);
             self.emitted_content.push_str(content);
-        } else if self.raw.capacity() > 0
-            || self.emitted_reasoning.capacity() > 0
-            || self.emitted_content.capacity() > 0
+            if self.format == ChatFormat::DeepSeekV4_1 {
+                self.spells_image |= spells_image_since(&self.emitted_reasoning, given_out.0)
+                    || spells_image_since(&self.emitted_content, given_out.1);
+            }
+        }
+        if !self.tracking()
+            && (self.raw.capacity() > 0
+                || self.emitted_reasoning.capacity() > 0
+                || self.emitted_content.capacity() > 0)
         {
             self.raw = String::new();
             self.emitted_reasoning = String::new();
@@ -422,7 +437,7 @@ impl OutputParser {
             }
             _ => return None,
         };
-        if self.tool_calls_emitted || self.lossy || self.cut_in_delimiter {
+        if self.tool_calls_emitted || self.lossy || self.cut_in_delimiter || self.spells_image {
             return None;
         }
         let (r, c) = (&self.emitted_reasoning, &self.emitted_content);
@@ -544,6 +559,17 @@ impl OutputParser {
     }
 }
 
+/// Whether `text` spells DeepSeek's image placeholder in a match that ends past
+/// byte `from`, where earlier text was already checked: one that straddles the
+/// two is found wherever the text was split.
+fn spells_image_since(text: &str, from: usize) -> bool {
+    let mut start = from.saturating_sub(IMAGE_PLACEHOLDER.len() - 1);
+    while !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    text[start..].contains(IMAGE_PLACEHOLDER)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -652,6 +678,72 @@ mod tests {
         p.finish(StopCause::MaxTokens);
         assert_eq!(kept(&p), 0);
         assert!(!p.resumes_exactly());
+
+        // Nor past DeepSeek reasoning or content that spells the image
+        // placeholder, even when it arrives split across chunks.
+        for chunks in [
+            ["<｜deepseek", "_image｜>"],
+            ["</think><｜deep", "seek_image｜>"],
+        ] {
+            let mut p = OutputParser::new(
+                OutputConfig::deepseek_v4_1(true, None),
+                PrefixedCallIds("call_".into()),
+            );
+            p.push_text(&long);
+            p.push_text(chunks[0]);
+            assert!(kept(&p) >= 2 * long.len());
+            p.push_text(chunks[1]);
+            assert_eq!(kept(&p), 0);
+            p.push_text(&long);
+            p.finish(StopCause::MaxTokens);
+            assert_eq!(kept(&p), 0);
+            assert!(!p.resumes_exactly());
+        }
+    }
+
+    /// The placeholder is found in the reasoning or the answer given out
+    /// wherever the text was split across chunks, down to one character a
+    /// chunk; one character off it, the same cut is exact.
+    #[test]
+    fn a_spelled_image_placeholder_is_found_across_any_split() {
+        let image = crate::deepseek::IMAGE_PLACEHOLDER;
+        let exact = |thinking: bool, chunks: &[&str]| {
+            let mut p = OutputParser::new(
+                OutputConfig::deepseek_v4_1(thinking, None),
+                PrefixedCallIds("call_".into()),
+            );
+            run(&mut p, chunks, StopCause::MaxTokens);
+            p.resumes_exactly()
+        };
+        for (thinking, text) in [
+            (true, format!("quoting {image} in thought")),
+            (true, format!("ok</think>the tag {image} is reserved")),
+            (true, format!("ok</think>{image}")),
+            (false, format!("the tag {image}")),
+            (false, format!("{image}{image}")),
+        ] {
+            assert!(!exact(thinking, &[&text]), "{text:?}");
+            let chars: Vec<&str> = text
+                .char_indices()
+                .map(|(i, ch)| &text[i..i + ch.len_utf8()])
+                .collect();
+            assert!(!exact(thinking, &chars), "{text:?} by character");
+            for (i, _) in text.char_indices().skip(1) {
+                let (a, b) = text.split_at(i);
+                assert!(!exact(thinking, &[a, b]), "{a:?} | {b:?}");
+            }
+            // The same text with one character of the placeholder changed is exact.
+            let near = text.replace("_image", "_imagE");
+            assert!(exact(thinking, &[&near]), "{near:?}");
+        }
+        assert!(spells_image_since(image, 0));
+        assert!(!spells_image_since(image, image.len()));
+        assert!(spells_image_since(image, image.len() - 1));
+        assert!(spells_image_since(&format!("ｘ{image}"), 1 + image.len()));
+        // On MiMo the placeholder is ordinary text.
+        let mut p = parser(Some(false), false);
+        run(&mut p, &[image], StopCause::MaxTokens);
+        assert!(p.resumes_exactly());
     }
 
     /// Invalid UTF-8 the model generated mid-stream comes out as U+FFFD, which a

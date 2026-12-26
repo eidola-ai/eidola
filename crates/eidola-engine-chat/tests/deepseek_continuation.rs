@@ -679,3 +679,135 @@ fn a_cut_that_says_it_continues_exactly_resumes_into_the_uninterrupted_parse() {
     assert!(continuable > 100, "only {continuable} continuable cuts");
     assert!(inside > 20, "only {inside} cuts inside a delimiter");
 }
+
+/// Ids for `pieces`, each encoded on its own: the placeholder split across
+/// pieces is ordinary vocabulary tokens, never its own id.
+fn spelled(pieces: &[&str]) -> Vec<u32> {
+    pieces
+        .iter()
+        .flat_map(|piece| TOKENIZER.encode(piece).unwrap())
+        .collect()
+}
+
+/// **Output that spells the image placeholder is never continuable**, however
+/// the model wrote it: the encoder refuses `<｜deepseek_image｜>` in the
+/// reasoning or content a client sends back, so a continuation would be
+/// refused rather than resumed. Reasoning and answers, new turns and
+/// continuations, whole, split at every character and fed one character at a
+/// time, and generated as ordinary tokens; the same text one character off the
+/// placeholder is continuable, so the placeholder is what decides.
+#[test]
+fn output_that_spells_the_image_placeholder_is_not_continuable() {
+    let image = deepseek::IMAGE_PLACEHOLDER;
+    let image_id = TOKENIZER.token_to_id(image).unwrap();
+    let near = "<｜deepseek_imagE｜>";
+    // (thinking, the field continued, the text before, the text after)
+    let cases: [(bool, Option<&'static str>, &str, &str); 7] = [
+        (true, None, "quoting ", " in thought"),
+        (true, None, "ok</think>the tag ", " is reserved"),
+        (true, None, "ok</think>", ""),
+        (false, None, "the tag ", " is reserved"),
+        (true, Some("reasoning_content"), " and ", " again"),
+        (true, Some("content"), " the tag ", ""),
+        (false, Some("content"), "", " opens it"),
+    ];
+    for (thinking, continuing, before, after) in cases {
+        let text = format!("{before}{image}{after}");
+        let label = format!("{text:?} (thinking: {thinking}, {continuing:?})");
+        let tags = |text: &str| -> Vec<Range<usize>> {
+            if !thinking || continuing == Some("content") {
+                return Vec::new();
+            }
+            text.find("</think>")
+                .map(|at| at..at + "</think>".len())
+                .into_iter()
+                .collect()
+        };
+        let judged = |chunks: &[&str]| {
+            let mut p = parser(thinking, None, continuing);
+            for chunk in chunks {
+                p.push_text(chunk);
+            }
+            let whole: String = chunks.concat();
+            p.finish(StopCause::MaxTokens);
+            (
+                p.resumes_exactly(),
+                p.resumes_exactly_as_tokens(&tags(&whole)),
+            )
+        };
+
+        // One character off the placeholder, the same cut continues exactly.
+        let close = text.replace(image, near);
+        assert_eq!(judged(&[&close]), (true, true), "{label}");
+
+        assert_eq!(judged(&[&text]), (false, false), "{label}");
+        let p = parse_text(&text, thinking, None, continuing);
+        assert!(!p.exact && !p.exact_as_tokens, "{label}");
+        assert!(
+            p.reasoning.contains(image) || p.content.contains(image),
+            "{label}: given out as text"
+        );
+        let chars: Vec<&str> = text
+            .char_indices()
+            .map(|(i, ch)| &text[i..i + ch.len_utf8()])
+            .collect();
+        assert_eq!(judged(&chars), (false, false), "{label} by character");
+        for (i, _) in text.char_indices().skip(1) {
+            let (a, b) = text.split_at(i);
+            assert_eq!(judged(&[a, b]), (false, false), "{label} split at {i}");
+        }
+
+        // The encoder refuses what a client would send back.
+        let field = continuing.unwrap_or(field_for(&p.content));
+        let (prior_reasoning, prior_content) = match continuing {
+            None => (String::new(), String::new()),
+            Some("reasoning_content") => ("prior".to_string(), String::new()),
+            Some(_) => (String::new(), "prior".to_string()),
+        };
+        let messages = json!([
+            {"role": "user", "content": QUESTION},
+            {
+                "role": "assistant",
+                "reasoning_content": format!("{prior_reasoning}{}", p.reasoning),
+                "content": format!("{prior_content}{}", p.content),
+            },
+        ]);
+        assert!(
+            matches!(
+                deepseek::encode(&input(&messages, None), options(thinking, Some(field))),
+                Err(ChatError::UnsupportedContent(_))
+            ),
+            "{label}"
+        );
+
+        // Generated from ordinary tokens, with any `</think>` sampled as its own.
+        let (lead, rest) = before
+            .split_once("</think>")
+            .map_or((before, None), |(l, r)| (l, Some(r)));
+        let mut pieces = vec![lead];
+        if let Some(rest) = rest {
+            pieces.extend(["</think>", rest]);
+        }
+        pieces.extend(["<｜", "deepseek", "_image", "｜>", after]);
+        pieces.retain(|piece| !piece.is_empty());
+        let ids = spelled(&pieces);
+        assert!(!ids.contains(&image_id), "{label}");
+        assert_eq!(TOKENIZER.decode(&ids, true).unwrap(), text, "{label}");
+        let p = parse_tokens(&ids, thinking, continuing, StopCause::MaxTokens);
+        assert!(!p.exact && !p.exact_as_tokens, "{label}: as tokens");
+        let close_pieces: Vec<&str> = pieces
+            .iter()
+            .map(|piece| if *piece == "_image" { "_imagE" } else { piece })
+            .collect();
+        let p = parse_tokens(
+            &spelled(&close_pieces),
+            thinking,
+            continuing,
+            StopCause::MaxTokens,
+        );
+        assert!(
+            p.exact && p.exact_as_tokens,
+            "{label}: one character off, as tokens"
+        );
+    }
+}

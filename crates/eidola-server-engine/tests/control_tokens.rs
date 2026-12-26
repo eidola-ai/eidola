@@ -491,6 +491,75 @@ fn invalid_utf8_mid_stream_is_never_continuable_on_deepseek() {
     assert!(!exact);
 }
 
+/// **DeepSeek output that spells the image placeholder out of ordinary tokens is never
+/// continuable**: the encoder refuses `<｜deepseek_image｜>` in the reasoning or content
+/// sent back, so the node must not advertise a continuation it would refuse. In the
+/// reasoning and the answer, new turns and continuations, fed whole and one token per
+/// engine event; the same tokens one character off the placeholder are continuable.
+#[test]
+fn a_deepseek_cut_spelling_the_image_placeholder_is_never_continuable() {
+    let model = deepseek_loaded();
+    let image_id = model.tokenizer().token_to_id(deepseek::IMAGE_PLACEHOLDER);
+    let spelled = ["<｜", "deepseek", "_image", "｜>"];
+    let close = ["<｜", "deepseek", "_imagE", "｜>"];
+    /// (thinking, the field continued, the pieces before, the pieces after)
+    type Case = (
+        bool,
+        Option<&'static str>,
+        &'static [&'static str],
+        &'static [&'static str],
+    );
+    let cases: [Case; 6] = [
+        (true, None, &["quoting "], &[" in thought"]),
+        (
+            true,
+            None,
+            &["ok", "</think>", "the tag "],
+            &[" is reserved"],
+        ),
+        (false, None, &["the tag "], &[]),
+        (true, Some("reasoning_content"), &[" and "], &[" again"]),
+        (true, Some("content"), &[" the tag "], &[" is reserved"]),
+        (false, Some("content"), &[], &[" opens it"]),
+    ];
+    for (thinking, continuing, before, after) in cases {
+        let pieces = |middle: &[&'static str; 4]| -> Vec<u32> {
+            let all: Vec<&str> = [before, &middle[..], after].concat();
+            ds_tokens(&all)
+        };
+        let label = format!("{before:?} {after:?} (thinking: {thinking}, {continuing:?})");
+        let ids = pieces(&spelled);
+        assert!(
+            !ids.contains(&image_id.unwrap()),
+            "{label}: ordinary tokens"
+        );
+        let (r, c, exact) = ds_cut(&ids, thinking, continuing);
+        assert!(
+            r.contains(deepseek::IMAGE_PLACEHOLDER) || c.contains(deepseek::IMAGE_PLACEHOLDER),
+            "{label}: given out as text"
+        );
+        assert!(!exact, "{label}");
+        assert!(
+            ds_cut(&pieces(&close), thinking, continuing).2,
+            "{label}: one off"
+        );
+
+        // One token per engine event.
+        let mut decoder = Decoder::new(
+            deepseek_loaded(),
+            OutputConfig::deepseek_v4_1(thinking, None).continuing_in(continuing),
+            Vec::new(),
+            "c".into(),
+        );
+        let mut verdict = None;
+        for (i, &t) in ids.iter().enumerate() {
+            let finish = (i + 1 == ids.len()).then_some(EngineFinish::Length);
+            verdict = decoder.push(&[t], finish).unwrap().continuable;
+        }
+        assert_eq!(verdict, Some(false), "{label}: one by one");
+    }
+}
+
 /// The node's prompt for a conversation whose tool result spells a system turn
 /// has the turns the conversation has; `tokenizers` on the same text would
 /// have made the spelled ones real.

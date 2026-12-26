@@ -10058,13 +10058,16 @@ impl Inner {
             .and_then(|p| p.seed);
         let space_id = space_id.to_string();
         // The responding participant's reasoning setting, on a route that
-        // takes one; it rides every request of the turn, continuations
-        // included, so a continued answer keeps the setting it began under.
-        let reasoning_effort = match route_architecture {
-            Some(_) => db::get_participant(&db_conn, &model_participant_id)
+        // takes one; it rides every request of the turn. **A continuation
+        // carries the setting its answer began under instead** — the one the
+        // request it extends sent, from the Record (`continuation_basis`) — so
+        // a setting changed since cannot re-render the prompt it continues.
+        let reasoning_effort = match (&continuation_basis, route_architecture) {
+            (Some(basis), _) => basis.reasoning_effort,
+            (None, Some(_)) => db::get_participant(&db_conn, &model_participant_id)
                 .await?
                 .and_then(|p| p.reasoning_effort),
-            None => None,
+            (None, None) => None,
         };
 
         // ---- The turn's participant snapshot (task 64) --------------------
@@ -19034,7 +19037,8 @@ struct TurnPrep {
     prompt_format: Option<eidola_common::prompt_rules::PromptFormat>,
     /// The responding participant's `reasoning_effort`, sent on every request
     /// of the turn; `None` where it set none, or the route's model names no
-    /// prompt format.
+    /// prompt format. A continuation's is the one the request it extends sent
+    /// ([`ContinuationBasis::reasoning_effort`]).
     reasoning_effort: Option<ReasoningEffort>,
     /// The ceiling on the current request. Paid turns recalculate it each
     /// round using [`ladder_ceiling`] or [`whole_limit_ceiling`]. Other routes
@@ -19899,15 +19903,16 @@ impl TurnPrep {
         body
     }
 
-    /// The `reasoning_effort` this round's request carries: the responding
-    /// participant's, except where it cannot apply.
+    /// The `reasoning_effort` this round's request carries: the turn's
+    /// ([`Self::reasoning_effort`]), except where it cannot apply.
     fn sent_reasoning_effort(&self) -> Option<serde_json::Value> {
-        // A continuation carries the setting its answer runs under: MiMo's
+        // A continuation carries the setting its answer began under: MiMo's
         // template renders none on a continuation (its prompt ends inside the
         // final message), while DeepSeek's encoder still picks the generation
         // header by it. Either node refuses one that turns reasoning off while
-        // the reasoning is what is continued, so such a continuation is sent
-        // without a setting.
+        // the reasoning is what is continued. An answer begun with reasoning
+        // off should have none to continue; where a server gave some anyway,
+        // its continuation is sent without a setting.
         let continues_reasoning = self.continuation.as_ref().map(|c| c.field)
             == Some(eidola_common::engine_protocol::ContinueField::ReasoningContent);
         self.reasoning_effort
@@ -23687,6 +23692,13 @@ struct ContinuationBasis {
     /// continuation.
     messages: Vec<serde_json::Value>,
     tools: Vec<serde_json::Value>,
+    /// The `reasoning_effort` that request carried, `None` where it carried
+    /// none. A format may render the setting even on a continuation
+    /// (DeepSeek-V4.1's encoder picks the generation header and keeps or drops
+    /// the reasoning by it), so the continuation sends this one, not the
+    /// author's setting now: its prompt must extend the one the answer was
+    /// written to.
+    reasoning_effort: Option<ReasoningEffort>,
     /// The actions that request's context assembly was fed, in order.
     context_action_ids: Vec<String>,
 }
@@ -23706,9 +23718,13 @@ struct ContinuationBasis {
 /// generation as a partial message. Rebuilt from the conversation as it stands
 /// now instead, an edit to a post the answer was written to, or to the
 /// author's charter, would have the model continue an answer to one prompt
-/// while reading another, and lose the prefix the engine cached for it. A body
-/// the Record kept only part of (past its retention cap) does not parse, and
-/// that generation is not continuable.
+/// while reading another, and lose the prefix the engine cached for it. The
+/// same holds for its thinking setting: the request's own `reasoning_effort`
+/// is restored, not the author's current one. A body the Record kept only part
+/// of (past its retention cap) does not parse, and one whose thinking setting
+/// this client would not send again (an `enable_thinking`, which it never
+/// writes, or an effort it does not know) cannot be restored: that generation
+/// is not continuable.
 async fn continuation_basis(
     conn: &turso::Connection,
     space_id: &str,
@@ -23762,6 +23778,9 @@ async fn continuation_basis(
         .and_then(|t| t.as_array())
         .cloned()
         .unwrap_or_default();
+    let Some(reasoning_effort) = recorded_reasoning_effort(&sent) else {
+        return Ok(None);
+    };
     let context_action_ids = db::context_assembly_actions(conn, action_id).await?;
     Ok(Some(ContinuationBasis {
         participant_id: source.participant_id,
@@ -23770,13 +23789,65 @@ async fn continuation_basis(
         text: source.text,
         messages,
         tools,
+        reasoning_effort,
         context_action_ids,
     }))
+}
+
+/// The `reasoning_effort` a recorded request body carried, `Some(None)` where
+/// it carried none — read as the prefix cache reads a body's settings, a
+/// `null` member being one left out — or `None` where its thinking setting is
+/// not one this client would send again: an `enable_thinking` (which it never
+/// writes) or an effort it does not know.
+fn recorded_reasoning_effort(sent: &serde_json::Value) -> Option<Option<ReasoningEffort>> {
+    let settings = prefix_cache::PromptSettings::of(sent);
+    if settings.enable_thinking.is_some() {
+        return None;
+    }
+    match settings.reasoning_effort {
+        None => Some(None),
+        Some(effort) => effort.as_str().and_then(ReasoningEffort::parse).map(Some),
+    }
 }
 
 #[cfg(test)]
 mod ceiling_and_continuation_tests {
     use super::*;
+
+    /// A continuation restores the setting its request was sent with, and only
+    /// one this client can send again.
+    #[test]
+    fn a_recorded_reasoning_setting_is_restored_only_where_it_can_be_sent_again() {
+        use serde_json::json;
+        for effort in ReasoningEffort::ALL {
+            assert_eq!(
+                recorded_reasoning_effort(&json!({"reasoning_effort": effort.as_str()})),
+                Some(Some(effort))
+            );
+        }
+        assert_eq!(recorded_reasoning_effort(&json!({})), Some(None));
+        assert_eq!(
+            recorded_reasoning_effort(&json!({"reasoning_effort": null})),
+            Some(None)
+        );
+        assert_eq!(
+            recorded_reasoning_effort(&json!({"enable_thinking": null})),
+            Some(None)
+        );
+        for unrestorable in [
+            json!({"reasoning_effort": "extreme"}),
+            json!({"reasoning_effort": "HIGH"}),
+            json!({"reasoning_effort": 3}),
+            json!({"enable_thinking": true}),
+            json!({"enable_thinking": false, "reasoning_effort": "none"}),
+        ] {
+            assert_eq!(
+                recorded_reasoning_effort(&unrestorable),
+                None,
+                "{unrestorable}"
+            );
+        }
+    }
 
     #[test]
     fn the_ceiling_is_the_declared_output_limit_within_the_window() {
