@@ -535,8 +535,8 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
     fn visit_expr_match(&mut self, choice: &'ast syn::ExprMatch) {
         self.toward(None, |s| s.visit_expr(&choice.expr));
         for arm in &choice.arms {
-            if let Some((_, guard)) = &arm.guard {
-                self.toward(None, |s| s.visit_expr(guard));
+            if let syn::Pat::Guard(pat) = &arm.pat {
+                self.toward(None, |s| s.visit_expr(&pat.guard));
             }
             self.visit_expr(&arm.body);
         }
@@ -684,6 +684,7 @@ fn text_reaching_a_reader_is_found() {
             "Not yet",
         ),
         (r#"let v = vec![("day", "Every day")];"#, "Every day"),
+        (r#"match n { _ if go("Not yet") => 1, _ => 2 };"#, "Not yet"),
     ] {
         assert_eq!(found(body), [expected], "{body}");
     }
