@@ -283,6 +283,7 @@ mod tests {
             "so $\\frac{x$ it is",
             "what cannot be typeset is on the page as its source"
         );
+        assert_eq!(read("$$\n\\frac{x\n$$"), "$$\n\\frac{x\n$$");
     }
 
     #[test]

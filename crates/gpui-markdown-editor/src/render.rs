@@ -1012,7 +1012,10 @@ fn emit_display_math_block(
     // `parse_display_math_block` includes past the closer line has
     // been stripped — so this overlap test agrees with the closer
     // delimiter's last byte rather than firing on the byte after.
-    let edit_mode = cursor.overlaps(&math_range);
+    //
+    // What cannot be typeset shows its source too, wherever the cursor is.
+    let edit_mode = cursor.overlaps(&math_range)
+        || !crate::element::display_math_typesets(&source[content_range.clone()], containers);
     let mut block = RenderBlock::new(
         math_range.clone(),
         BlockKind::DisplayMath {

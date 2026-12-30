@@ -3909,9 +3909,14 @@ fn typeset_display_math_block(
         BlockKind::DisplayMath { content_range, .. } => content_range.clone(),
         _ => return None,
     };
-    let latex = source.get(content_range)?;
-    let sanitized = sanitize_latex(latex, &block.containers);
-    crate::math::typeset(&sanitized, crate::math::MathMode::Display).ok()
+    let latex = sanitize_latex(source.get(content_range)?, &block.containers);
+    crate::math::typeset(&latex, crate::math::MathMode::Display).ok()
+}
+
+/// Whether a `$$..$$` block's LaTeX can be drawn as a formula.
+pub(crate) fn display_math_typesets(latex: &str, containers: &[Container]) -> bool {
+    let latex = sanitize_latex(latex, containers);
+    crate::math::typeset(&latex, crate::math::MathMode::Display).is_ok()
 }
 
 pub(crate) fn sanitize_latex<'a>(

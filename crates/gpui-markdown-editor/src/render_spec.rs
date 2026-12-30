@@ -326,6 +326,8 @@ pub enum BlockKind {
     ///   iteration will reuse code-block layout for full-width
     ///   background; v1 keeps it simple.)
     ///
+    /// A block whose LaTeX cannot be typeset is always in edit mode.
+    ///
     /// `content_range` is the inner LaTeX bytes (between the
     /// `$$`-delimiter pairs).
     DisplayMath {

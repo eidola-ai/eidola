@@ -198,9 +198,6 @@ impl BlockLayout {
         let mut shaped = block.clone();
         if among.quoted {
             show_image_markup(&mut shaped);
-            if math.is_none() && matches!(kind, BlockKind::DisplayMath { .. }) {
-                shaped.hidden_ranges.clear();
-            }
         }
         let (shaped, inline_math) =
             augment_block_with_math(&shaped, source, font_size, style, window);
