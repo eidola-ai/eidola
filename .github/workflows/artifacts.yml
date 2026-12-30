@@ -15,6 +15,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # What `scripts/artifact-manifest.sh` is told on a push event, which builds
+  # and names the images it pushes.
+  PUSH_FLAG: ${{ github.event_name == 'push' && '--push' || '' }}
+
 permissions: {}
 
 jobs:
@@ -220,122 +225,26 @@ jobs:
           MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
         run: .github/scripts/input-mirror.sh start
 
-      - name: Give setup-buildx a writable Docker config directory
-        # setup-buildx installs the pinned buildx below into
-        # ~/.docker/cli-plugins. Some hosted runners (Namespace's) create
-        # that directory owned by root, or put their own buildx in it.
-        run: |
-          mkdir -p "$HOME/.docker"
-          sudo chown -R "$(id -u):$(id -g)" "$HOME/.docker"
-          rm -f "$HOME/.docker/cli-plugins/docker-buildx"
-
-      - name: Set up Docker Buildx # zizmor: ignore[cache-poisoning]
-        # Pushes (v* tags and main) build without any layer cache, so
-        # Sigstore-attested artifacts come from a clean compile; only the
-        # promotion PR uses the registry layer cache (see Phase 1 below).
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Set up the image builder
+        id: images
+        uses: $/.github/actions/image-builder
         with:
-          version: v0.31.1
-          platforms: linux/amd64
-          # The buildx CLI plugin itself is never restored from the Actions
-          # cache: the restored bytes are keyed only by version string and
-          # not hash-checked, and this is the tool whose bake metadata the
-          # manifest digests come from — a poisoned cache entry could emit
-          # chosen digests on the very run that signs them. The BuildKit
-          # daemon below is digest-pinned; hold the CLI to the same bar by
-          # downloading it fresh (it is release-signed by Docker) each run.
-          cache-binary: false
-          driver-opts: |
-            image=moby/buildkit:v0.28.0@sha256:37539dd4d60fc70968d164d3850d903a2c56f6402214a1953fbf9fcb81ada731
-            network=host
-          # docker.io pulls go to the input mirror proxy first (BuildKit falls
-          # back to docker.io itself when it fails; the proxy's record is what
-          # holds a tag to the mirror). Host networking lets the daemon reach
-          # the proxy on 127.0.0.1.
-          buildkitd-config-inline: |
-            [registry."docker.io"]
-              mirrors = ["127.0.0.1:5055"]
-            [registry."127.0.0.1:5055"]
-              http = true
-
-      - name: Log in to GHCR
-        # Push events need write to publish images; the promotion PR (this repo's
-        # next -> main) needs it to read/write the shared registry build cache.
-        # Everything else (stray or fork PRs to main) skips login — those runs
-        # also get an empty CACHE_REGISTRY below, so they neither read nor write
-        # the shared cache (a fork's token is read-only regardless).
-        if: github.event_name == 'push' || (github.event.pull_request.head.ref == 'next' && github.event.pull_request.head.repo.full_name == github.repository)
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Determine tags
-        if: github.event_name == 'push'
-        id: tags
-        env:
-          REPO_OWNER: ${{ github.repository_owner }}
-          COMMIT_SHA: ${{ github.sha }}
-          GIT_REF: ${{ github.ref }}
-        run: |
-          OWNER=$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')
-          REGISTRY="ghcr.io/${OWNER}"
-          SHORT_SHA=$(echo "${COMMIT_SHA}" | cut -c1-7)
-
-          TAGS="sha-${SHORT_SHA}"
-
-          if [ "${GIT_REF}" = "refs/heads/main" ]; then
-            TAGS="${TAGS},main"
-          elif [[ "${GIT_REF}" == refs/tags/v* ]]; then
-            VERSION="${GIT_REF#refs/tags/}"
-            TAGS="${TAGS},${VERSION}"
-          fi
-
-          echo "registry=${REGISTRY}" >> "$GITHUB_OUTPUT"
-          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+          ghcr-token: ${{ secrets.GITHUB_TOKEN }}
+          pushes: true
 
       - name: Phase 1 — build server + postgres
         env:
-          REGISTRY: ${{ steps.tags.outputs.registry || '' }}
-          TAGS: ${{ steps.tags.outputs.tags || 'dev' }}
-          EVENT_NAME: ${{ github.event_name }}
-          REPO_OWNER: ${{ github.repository_owner }}
-          REPO: ${{ github.repository }}
-          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REGISTRY: ${{ steps.images.outputs.registry }}
+          TAGS: ${{ steps.images.outputs.tags }}
+          CACHE_REGISTRY: ${{ steps.images.outputs.cache-registry }}
         run: |
-          PUSH_FLAG=""
-          if [ "${EVENT_NAME}" = "push" ]; then
-            PUSH_FLAG="--push"
-          fi
-
-          # Shared registry layer cache (per-image refs in docker-bake.hcl, via
-          # the CACHE_REGISTRY bake variable). Read and written only by the
-          # promotion PR (this repo's next -> main), so a stray or fork PR to
-          # main can neither read nor write it. Empty on every push: v* release
-          # tags compile clean, and the push to main builds exactly as a tag
-          # does, so it fetches (and mirrors) every input the tag will replay
-          # from the build-input mirror (docs/contributing/build-input-mirror.md).
-          if [[ "${EVENT_NAME}" == "pull_request" ]] && [[ "${PR_HEAD_REF}" == "next" ]] && [[ "${PR_HEAD_REPO}" == "${REPO}" ]]; then
-            export CACHE_REGISTRY="ghcr.io/$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
-          else
-            export CACHE_REGISTRY=""
-          fi
-
           ./scripts/artifact-manifest.sh build \
             ${PUSH_FLAG} --targets server \
             --metadata-file "${SERVER_BAKE_METADATA_FILE}"
 
       - name: Phase 2 — stamp deploy/gateway/tinfoil-config.yml with built gateway digest
         id: stamp
-        env:
-          EVENT_NAME: ${{ github.event_name }}
         run: |
-          PUSH_FLAG=""
-          if [ "${EVENT_NAME}" = "push" ]; then
-            PUSH_FLAG="--push"
-          fi
           ./scripts/artifact-manifest.sh stamp-config ${PUSH_FLAG} \
             --metadata-file "${SERVER_BAKE_METADATA_FILE}"
           {
@@ -360,13 +269,7 @@ jobs:
 
       - name: Record the server OCI partial
         id: partial
-        env:
-          EVENT_NAME: ${{ github.event_name }}
         run: |
-          PUSH_FLAG=""
-          if [ "${EVENT_NAME}" = "push" ]; then
-            PUSH_FLAG="--push"
-          fi
           {
             echo 'actual<<__EIDOLA_EOF__'
             ./scripts/artifact-manifest.sh print ${PUSH_FLAG} \
@@ -376,13 +279,7 @@ jobs:
 
       - name: Verify the server OCI artifacts
         id: verify
-        env:
-          EVENT_NAME: ${{ github.event_name }}
         run: |
-          PUSH_FLAG=""
-          if [ "${EVENT_NAME}" = "push" ]; then
-            PUSH_FLAG="--push"
-          fi
           if ./scripts/artifact-manifest.sh verify ${PUSH_FLAG} \
             --metadata-file "${SERVER_BAKE_METADATA_FILE}" --targets "server postgres" \
             --manifest artifact-manifest.json; then
@@ -494,90 +391,19 @@ jobs:
           MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
         run: .github/scripts/input-mirror.sh start
 
-      - name: Give setup-buildx a writable Docker config directory
-        # As in the `oci` job.
-        run: |
-          mkdir -p "$HOME/.docker"
-          sudo chown -R "$(id -u):$(id -g)" "$HOME/.docker"
-          rm -f "$HOME/.docker/cli-plugins/docker-buildx"
-
-      - name: Set up Docker Buildx # zizmor: ignore[cache-poisoning]
-        # Same pinned buildx and BuildKit as the `oci` job, for the same
-        # reasons (see there).
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Set up the image builder
+        id: images
+        uses: $/.github/actions/image-builder
         with:
-          version: v0.31.1
-          platforms: linux/amd64
-          cache-binary: false
-          driver-opts: |
-            image=moby/buildkit:v0.28.0@sha256:37539dd4d60fc70968d164d3850d903a2c56f6402214a1953fbf9fcb81ada731
-            network=host
-          # docker.io pulls go to the input mirror proxy first (BuildKit falls
-          # back to docker.io itself when it fails; the proxy's record is what
-          # holds a tag to the mirror). Host networking lets the daemon reach
-          # the proxy on 127.0.0.1.
-          buildkitd-config-inline: |
-            [registry."docker.io"]
-              mirrors = ["127.0.0.1:5055"]
-            [registry."127.0.0.1:5055"]
-              http = true
-
-      - name: Log in to GHCR
-        # Same gating as the `oci` job.
-        if: github.event_name == 'push' || (github.event.pull_request.head.ref == 'next' && github.event.pull_request.head.repo.full_name == github.repository)
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Determine tags
-        if: github.event_name == 'push'
-        id: tags
-        env:
-          REPO_OWNER: ${{ github.repository_owner }}
-          COMMIT_SHA: ${{ github.sha }}
-          GIT_REF: ${{ github.ref }}
-        run: |
-          OWNER=$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')
-          REGISTRY="ghcr.io/${OWNER}"
-          SHORT_SHA=$(echo "${COMMIT_SHA}" | cut -c1-7)
-
-          TAGS="sha-${SHORT_SHA}"
-
-          if [ "${GIT_REF}" = "refs/heads/main" ]; then
-            TAGS="${TAGS},main"
-          elif [[ "${GIT_REF}" == refs/tags/v* ]]; then
-            VERSION="${GIT_REF#refs/tags/}"
-            TAGS="${TAGS},${VERSION}"
-          fi
-
-          echo "registry=${REGISTRY}" >> "$GITHUB_OUTPUT"
-          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+          ghcr-token: ${{ secrets.GITHUB_TOKEN }}
+          pushes: true
 
       - name: Phase 4 — build cli OCI image
         env:
-          REGISTRY: ${{ steps.tags.outputs.registry || '' }}
-          TAGS: ${{ steps.tags.outputs.tags || 'dev' }}
-          EVENT_NAME: ${{ github.event_name }}
-          REPO_OWNER: ${{ github.repository_owner }}
-          REPO: ${{ github.repository }}
-          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REGISTRY: ${{ steps.images.outputs.registry }}
+          TAGS: ${{ steps.images.outputs.tags }}
+          CACHE_REGISTRY: ${{ steps.images.outputs.cache-registry }}
         run: |
-          PUSH_FLAG=""
-          if [ "${EVENT_NAME}" = "push" ]; then
-            PUSH_FLAG="--push"
-          fi
-
-          # Same cache gating as the `oci` job's Phase 1 (see there): the
-          # promotion PR only.
-          if [[ "${EVENT_NAME}" == "pull_request" ]] && [[ "${PR_HEAD_REF}" == "next" ]] && [[ "${PR_HEAD_REPO}" == "${REPO}" ]]; then
-            export CACHE_REGISTRY="ghcr.io/$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
-          else
-            export CACHE_REGISTRY=""
-          fi
-
           ./scripts/artifact-manifest.sh build \
             ${PUSH_FLAG} --targets cli \
             --metadata-file "${CLI_BAKE_METADATA_FILE}"
@@ -587,13 +413,7 @@ jobs:
         # and refused unless it is the digest Phase 4 recorded; the binary
         # comes out of that image's layer.
         id: static_cli
-        env:
-          EVENT_NAME: ${{ github.event_name }}
         run: |
-          PUSH_FLAG=""
-          if [ "${EVENT_NAME}" = "push" ]; then
-            PUSH_FLAG="--push"
-          fi
           ./scripts/artifact-manifest.sh extract-cli ${PUSH_FLAG} \
             --metadata-file "${CLI_BAKE_METADATA_FILE}" \
             --output /tmp/static-cli-artifact-manifest.json \
@@ -618,13 +438,7 @@ jobs:
 
       - name: Record the cli OCI partial
         id: partial
-        env:
-          EVENT_NAME: ${{ github.event_name }}
         run: |
-          PUSH_FLAG=""
-          if [ "${EVENT_NAME}" = "push" ]; then
-            PUSH_FLAG="--push"
-          fi
           {
             echo 'actual<<__EIDOLA_EOF__'
             ./scripts/artifact-manifest.sh print ${PUSH_FLAG} \
@@ -634,13 +448,7 @@ jobs:
 
       - name: Verify the cli OCI artifact
         id: verify
-        env:
-          EVENT_NAME: ${{ github.event_name }}
         run: |
-          PUSH_FLAG=""
-          if [ "${EVENT_NAME}" = "push" ]; then
-            PUSH_FLAG="--push"
-          fi
           if ./scripts/artifact-manifest.sh verify ${PUSH_FLAG} \
             --metadata-file "${CLI_BAKE_METADATA_FILE}" --targets cli \
             --manifest artifact-manifest.json; then
@@ -744,43 +552,13 @@ jobs:
           MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
         run: .github/scripts/input-mirror.sh start
 
-      - name: Give setup-buildx a writable Docker config directory
-        # As in the `oci` job.
-        run: |
-          mkdir -p "$HOME/.docker"
-          sudo chown -R "$(id -u):$(id -g)" "$HOME/.docker"
-          rm -f "$HOME/.docker/cli-plugins/docker-buildx"
-
-      - name: Set up Docker Buildx # zizmor: ignore[cache-poisoning]
-        # Same pinned buildx and BuildKit as the `oci` job, for the same
-        # reasons (see there).
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Set up the image builder
+        # Logged in only for the promotion PR's layer cache: this job pushes
+        # nothing.
+        id: images
+        uses: $/.github/actions/image-builder
         with:
-          version: v0.31.1
-          platforms: linux/amd64
-          cache-binary: false
-          driver-opts: |
-            image=moby/buildkit:v0.28.0@sha256:37539dd4d60fc70968d164d3850d903a2c56f6402214a1953fbf9fcb81ada731
-            network=host
-          # docker.io pulls go to the input mirror proxy first (BuildKit falls
-          # back to docker.io itself when it fails; the proxy's record is what
-          # holds a tag to the mirror). Host networking lets the daemon reach
-          # the proxy on 127.0.0.1.
-          buildkitd-config-inline: |
-            [registry."docker.io"]
-              mirrors = ["127.0.0.1:5055"]
-            [registry."127.0.0.1:5055"]
-              http = true
-
-      - name: Log in to GHCR
-        # Only for the promotion PR's registry layer cache: this job pushes
-        # nothing, so a push event's run has no use for the credential.
-        if: github.event.pull_request.head.ref == 'next' && github.event.pull_request.head.repo.full_name == github.repository
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          ghcr-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build the arm64 static CLI image
         # The client `oci-cli` builds, for aarch64-unknown-linux-musl,
@@ -790,20 +568,8 @@ jobs:
         # never pushed and no manifest row records it: it exists to carry its
         # one file.
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          REPO_OWNER: ${{ github.repository_owner }}
-          REPO: ${{ github.repository }}
-          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          CACHE_REGISTRY: ${{ steps.images.outputs.cache-registry }}
         run: |
-          # Same cache gating as the `oci` job's Phase 1 (see there): the
-          # promotion PR only.
-          if [[ "${EVENT_NAME}" == "pull_request" ]] && [[ "${PR_HEAD_REF}" == "next" ]] && [[ "${PR_HEAD_REPO}" == "${REPO}" ]]; then
-            export CACHE_REGISTRY="ghcr.io/$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
-          else
-            export CACHE_REGISTRY=""
-          fi
-
           ./scripts/artifact-manifest.sh build --targets cli-arm64 \
             --metadata-file "${CLI_ARM64_BAKE_METADATA_FILE}"
 
@@ -922,90 +688,19 @@ jobs:
           MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
         run: .github/scripts/input-mirror.sh start
 
-      - name: Give setup-buildx a writable Docker config directory
-        # As in the `oci` job.
-        run: |
-          mkdir -p "$HOME/.docker"
-          sudo chown -R "$(id -u):$(id -g)" "$HOME/.docker"
-          rm -f "$HOME/.docker/cli-plugins/docker-buildx"
-
-      - name: Set up Docker Buildx # zizmor: ignore[cache-poisoning]
-        # Same pinned buildx and BuildKit as the `oci` job, for the same
-        # reasons (see there).
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Set up the image builder
+        id: images
+        uses: $/.github/actions/image-builder
         with:
-          version: v0.31.1
-          platforms: linux/amd64
-          cache-binary: false
-          driver-opts: |
-            image=moby/buildkit:v0.28.0@sha256:37539dd4d60fc70968d164d3850d903a2c56f6402214a1953fbf9fcb81ada731
-            network=host
-          # docker.io pulls go to the input mirror proxy first (BuildKit falls
-          # back to docker.io itself when it fails; the proxy's record is what
-          # holds a tag to the mirror). Host networking lets the daemon reach
-          # the proxy on 127.0.0.1.
-          buildkitd-config-inline: |
-            [registry."docker.io"]
-              mirrors = ["127.0.0.1:5055"]
-            [registry."127.0.0.1:5055"]
-              http = true
-
-      - name: Log in to GHCR
-        # Same gating as the `oci` job.
-        if: github.event_name == 'push' || (github.event.pull_request.head.ref == 'next' && github.event.pull_request.head.repo.full_name == github.repository)
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Determine tags
-        if: github.event_name == 'push'
-        id: tags
-        env:
-          REPO_OWNER: ${{ github.repository_owner }}
-          COMMIT_SHA: ${{ github.sha }}
-          GIT_REF: ${{ github.ref }}
-        run: |
-          OWNER=$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')
-          REGISTRY="ghcr.io/${OWNER}"
-          SHORT_SHA=$(echo "${COMMIT_SHA}" | cut -c1-7)
-
-          TAGS="sha-${SHORT_SHA}"
-
-          if [ "${GIT_REF}" = "refs/heads/main" ]; then
-            TAGS="${TAGS},main"
-          elif [[ "${GIT_REF}" == refs/tags/v* ]]; then
-            VERSION="${GIT_REF#refs/tags/}"
-            TAGS="${TAGS},${VERSION}"
-          fi
-
-          echo "registry=${REGISTRY}" >> "$GITHUB_OUTPUT"
-          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+          ghcr-token: ${{ secrets.GITHUB_TOKEN }}
+          pushes: true
 
       - name: Build the GPU kernel and inference node images
         env:
-          REGISTRY: ${{ steps.tags.outputs.registry || '' }}
-          TAGS: ${{ steps.tags.outputs.tags || 'dev' }}
-          EVENT_NAME: ${{ github.event_name }}
-          REPO_OWNER: ${{ github.repository_owner }}
-          REPO: ${{ github.repository }}
-          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REGISTRY: ${{ steps.images.outputs.registry }}
+          TAGS: ${{ steps.images.outputs.tags }}
+          CACHE_REGISTRY: ${{ steps.images.outputs.cache-registry }}
         run: |
-          PUSH_FLAG=""
-          if [ "${EVENT_NAME}" = "push" ]; then
-            PUSH_FLAG="--push"
-          fi
-
-          # Same gating of the shared registry cache as the `oci` job's
-          # phases (see Phase 1 there): the promotion PR only.
-          if [[ "${EVENT_NAME}" == "pull_request" ]] && [[ "${PR_HEAD_REF}" == "next" ]] && [[ "${PR_HEAD_REPO}" == "${REPO}" ]]; then
-            export CACHE_REGISTRY="ghcr.io/$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
-          else
-            export CACHE_REGISTRY=""
-          fi
-
           ./scripts/artifact-manifest.sh build \
             ${PUSH_FLAG} --targets server-engine \
             --metadata-file "${ENGINE_BAKE_METADATA_FILE}"
@@ -1014,25 +709,13 @@ jobs:
         # Fatal, unlike the subset check below: the committed engine pins are
         # measured over these configs, and no other job ties them to the
         # image this tree builds.
-        env:
-          EVENT_NAME: ${{ github.event_name }}
         run: |
-          PUSH_FLAG=""
-          if [ "${EVENT_NAME}" = "push" ]; then
-            PUSH_FLAG="--push"
-          fi
           ./scripts/artifact-manifest.sh check-engine-configs ${PUSH_FLAG} \
             --metadata-file "${ENGINE_BAKE_METADATA_FILE}"
 
       - name: Record the engine OCI partial
         id: partial
-        env:
-          EVENT_NAME: ${{ github.event_name }}
         run: |
-          PUSH_FLAG=""
-          if [ "${EVENT_NAME}" = "push" ]; then
-            PUSH_FLAG="--push"
-          fi
           jq . "${ENGINE_BAKE_METADATA_FILE}"
           {
             echo 'actual<<__EIDOLA_EOF__'
@@ -1045,13 +728,7 @@ jobs:
         # Reported, not fatal, like the `oci` job's subset check: the
         # `artifact-manifest` job composes every partial, fails on any
         # mismatch, and on a PR posts the regenerated files.
-        env:
-          EVENT_NAME: ${{ github.event_name }}
         run: |
-          PUSH_FLAG=""
-          if [ "${EVENT_NAME}" = "push" ]; then
-            PUSH_FLAG="--push"
-          fi
           ./scripts/artifact-manifest.sh verify ${PUSH_FLAG} \
             --metadata-file "${ENGINE_BAKE_METADATA_FILE}" --targets server-engine \
             --manifest artifact-manifest.json \
@@ -1131,103 +808,26 @@ jobs:
           MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
         run: .github/scripts/input-mirror.sh start
 
-      - name: Give setup-buildx a writable Docker config directory
-        # As in the `oci` job.
-        run: |
-          mkdir -p "$HOME/.docker"
-          sudo chown -R "$(id -u):$(id -g)" "$HOME/.docker"
-          rm -f "$HOME/.docker/cli-plugins/docker-buildx"
-
-      - name: Set up Docker Buildx # zizmor: ignore[cache-poisoning]
-        # Same pinned buildx and BuildKit as the `oci` job, for the same
-        # reasons (see there).
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Set up the image builder
+        id: images
+        uses: $/.github/actions/image-builder
         with:
-          version: v0.31.1
-          platforms: linux/amd64
-          cache-binary: false
-          driver-opts: |
-            image=moby/buildkit:v0.28.0@sha256:37539dd4d60fc70968d164d3850d903a2c56f6402214a1953fbf9fcb81ada731
-            network=host
-          # docker.io pulls go to the input mirror proxy first (BuildKit falls
-          # back to docker.io itself when it fails; the proxy's record is what
-          # holds a tag to the mirror). Host networking lets the daemon reach
-          # the proxy on 127.0.0.1.
-          buildkitd-config-inline: |
-            [registry."docker.io"]
-              mirrors = ["127.0.0.1:5055"]
-            [registry."127.0.0.1:5055"]
-              http = true
-
-      - name: Log in to GHCR
-        # Same gating as the `oci` job.
-        if: github.event_name == 'push' || (github.event.pull_request.head.ref == 'next' && github.event.pull_request.head.repo.full_name == github.repository)
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Determine tags
-        if: github.event_name == 'push'
-        id: tags
-        env:
-          REPO_OWNER: ${{ github.repository_owner }}
-          COMMIT_SHA: ${{ github.sha }}
-          GIT_REF: ${{ github.ref }}
-        run: |
-          OWNER=$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')
-          REGISTRY="ghcr.io/${OWNER}"
-          SHORT_SHA=$(echo "${COMMIT_SHA}" | cut -c1-7)
-
-          TAGS="sha-${SHORT_SHA}"
-
-          if [ "${GIT_REF}" = "refs/heads/main" ]; then
-            TAGS="${TAGS},main"
-          elif [[ "${GIT_REF}" == refs/tags/v* ]]; then
-            VERSION="${GIT_REF#refs/tags/}"
-            TAGS="${TAGS},${VERSION}"
-          fi
-
-          echo "registry=${REGISTRY}" >> "$GITHUB_OUTPUT"
-          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+          ghcr-token: ${{ secrets.GITHUB_TOKEN }}
+          pushes: true
 
       - name: Build the billing images
         env:
-          REGISTRY: ${{ steps.tags.outputs.registry || '' }}
-          TAGS: ${{ steps.tags.outputs.tags || 'dev' }}
-          EVENT_NAME: ${{ github.event_name }}
-          REPO_OWNER: ${{ github.repository_owner }}
-          REPO: ${{ github.repository }}
-          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REGISTRY: ${{ steps.images.outputs.registry }}
+          TAGS: ${{ steps.images.outputs.tags }}
+          CACHE_REGISTRY: ${{ steps.images.outputs.cache-registry }}
         run: |
-          PUSH_FLAG=""
-          if [ "${EVENT_NAME}" = "push" ]; then
-            PUSH_FLAG="--push"
-          fi
-
-          # Same gating of the shared registry cache as the `oci` job's
-          # phases (see Phase 1 there): the promotion PR only.
-          if [[ "${EVENT_NAME}" == "pull_request" ]] && [[ "${PR_HEAD_REF}" == "next" ]] && [[ "${PR_HEAD_REPO}" == "${REPO}" ]]; then
-            export CACHE_REGISTRY="ghcr.io/$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
-          else
-            export CACHE_REGISTRY=""
-          fi
-
           ./scripts/artifact-manifest.sh build \
             ${PUSH_FLAG} --targets billing \
             --metadata-file "${BILLING_BAKE_METADATA_FILE}"
 
       - name: Record the billing OCI partial
         id: partial
-        env:
-          EVENT_NAME: ${{ github.event_name }}
         run: |
-          PUSH_FLAG=""
-          if [ "${EVENT_NAME}" = "push" ]; then
-            PUSH_FLAG="--push"
-          fi
           jq . "${BILLING_BAKE_METADATA_FILE}"
           {
             echo 'actual<<__EIDOLA_EOF__'
@@ -1241,13 +841,7 @@ jobs:
         # Reported, not fatal, like the `oci` job's subset check: the
         # `artifact-manifest` job composes every partial, fails on any
         # mismatch, and on a PR posts the regenerated files.
-        env:
-          EVENT_NAME: ${{ github.event_name }}
         run: |
-          PUSH_FLAG=""
-          if [ "${EVENT_NAME}" = "push" ]; then
-            PUSH_FLAG="--push"
-          fi
           ./scripts/artifact-manifest.sh verify ${PUSH_FLAG} \
             --metadata-file "${BILLING_BAKE_METADATA_FILE}" \
             --targets "server-accounts billing-worker" \
@@ -1609,37 +1203,11 @@ jobs:
           printf '%s\n' "$STAMPED_CONFIG" > deploy/gateway/tinfoil-config.yml
           printf '%s\n' "$SERVER_ENCLAVE" > releases/trust/server-enclave.json
 
-      - name: Install Nix
-        # Pinned, where the action would install the newest Nix. The macOS
-        # sandbox refuses a profile that compiles to more than 65535 bytes,
-        # Nix writes every input store path into that profile, and crane's
-        # vendor derivation takes one input per crate (about 1250). Nix
-        # 2.32.4 builds that derivation under `sandbox = true`; Nix 2.35.4
-        # fails it with "data object length 94456 exceeds maximum (65535)".
-        # Move the pin only with a macOS build of `.#eidola-cli-macos-universal`
-        # under the sandbox.
-        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: Set up the Nix builder
+        uses: $/.github/actions/nix-builder
         with:
-          install_url: https://releases.nixos.org/nix/nix-2.32.4/install
-          github_access_token: ${{ secrets.GITHUB_TOKEN }}
-          extra_nix_config: |
-            sandbox = true
-            sandbox-fallback = false
-            # A path whose download fails (cache.nixos.org has answered HTTP 416)
-            # is built instead; a fixed-output path is still held to its hash.
-            fallback = true
-
-      # Skipped on v* release tags so the attested macOS artifacts are
-      # rebuilt from source instead of substituted from the project
-      # cache — the same exclusion as the linux-gui job and the OCI
-      # job's empty CACHE_REGISTRY on tags. (Upstream store paths still
-      # come from cache.nixos.org, pinned by flake.lock narHashes.)
-      - name: Configure Nix binary cache
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
-        with:
-          name: eidola
-          authToken: "${{ secrets.CACHIX_AUTH_TOKEN }}"
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          cachix-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
       - name: Build the input mirror proxy
         # A tool, not a release input, built with Nix (the runner has Nix,
@@ -1753,25 +1321,6 @@ jobs:
       - name: Record the runner's hardware
         run: .github/scripts/runner-hardware.sh
 
-      - name: Free up disk space
-        # The Nix build compiles the full gpui tree from source on a cold
-        # Cachix cache and bundles Mesa's ~1 GB closure into /nix/store (on the
-        # root disk) — enough to exhaust the stock ubuntu runner's ~20 GB free
-        # (the same overflow that hit rust-checks). Reclaim the big preinstalled
-        # toolchains this job never uses (~25 GB), leaving
-        # /opt/hostedtoolcache/node for the node-based Nix/Cachix actions below.
-        # `rm -rf` ignores any path absent on a given image.
-        run: |
-          before=$(df --output=avail -BG / | tail -1)
-          sudo rm -rf \
-            /usr/local/lib/android \
-            /usr/share/dotnet \
-            /opt/ghc \
-            /usr/local/.ghcup \
-            /opt/hostedtoolcache/CodeQL \
-            /usr/share/swift
-          echo "Root disk avail: $before -> $(df --output=avail -BG / | tail -1)"
-
       - name: Install stamped deploy/gateway/tinfoil-config.yml + recomputed server-enclave.json
         env:
           STAMPED_CONFIG: ${{ needs.oci.outputs.stamped_tinfoil_config }}
@@ -1784,30 +1333,11 @@ jobs:
           printf '%s\n' "$STAMPED_CONFIG" > deploy/gateway/tinfoil-config.yml
           printf '%s\n' "$SERVER_ENCLAVE" > releases/trust/server-enclave.json
 
-      - name: Install Nix
-        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: Set up the Nix builder
+        uses: $/.github/actions/nix-builder
         with:
-          # The same Nix as the apple job's.
-          install_url: https://releases.nixos.org/nix/nix-2.32.4/install
-          github_access_token: ${{ secrets.GITHUB_TOKEN }}
-          extra_nix_config: |
-            sandbox = true
-            sandbox-fallback = false
-            # A path whose download fails (cache.nixos.org has answered HTTP 416)
-            # is built instead; a fixed-output path is still held to its hash.
-            fallback = true
-
-      # Skipped on v* release tags so the attested Linux artifact is
-      # rebuilt from source instead of substituted from the project
-      # cache — mirroring the OCI job's empty CACHE_REGISTRY on tags.
-      # (Upstream store paths still come from cache.nixos.org, pinned by
-      # flake.lock narHashes.)
-      - name: Configure Nix binary cache
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
-        with:
-          name: eidola
-          authToken: "${{ secrets.CACHIX_AUTH_TOKEN }}"
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          cachix-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
       - name: Build the input mirror proxy
         # A tool, not a release input, built with Nix (the runner has Nix,
@@ -1907,21 +1437,6 @@ jobs:
       - name: Record the runner's hardware
         run: .github/scripts/runner-hardware.sh
 
-      - name: Free up disk space
-        # Same reclaim as the linux-gui job: the Nix build compiles the full
-        # gpui tree from source on a cold Cachix cache. `rm -rf` ignores any
-        # path absent on a given image.
-        run: |
-          before=$(df --output=avail -BG / | tail -1)
-          sudo rm -rf \
-            /usr/local/lib/android \
-            /usr/share/dotnet \
-            /opt/ghc \
-            /usr/local/.ghcup \
-            /opt/hostedtoolcache/CodeQL \
-            /usr/share/swift
-          echo "Root disk avail: $before -> $(df --output=avail -BG / | tail -1)"
-
       - name: Install stamped deploy/gateway/tinfoil-config.yml + recomputed server-enclave.json
         env:
           STAMPED_CONFIG: ${{ needs.oci.outputs.stamped_tinfoil_config }}
@@ -1932,26 +1447,11 @@ jobs:
           printf '%s\n' "$STAMPED_CONFIG" > deploy/gateway/tinfoil-config.yml
           printf '%s\n' "$SERVER_ENCLAVE" > releases/trust/server-enclave.json
 
-      - name: Install Nix
-        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: Set up the Nix builder
+        uses: $/.github/actions/nix-builder
         with:
-          # The same Nix as the apple job's.
-          install_url: https://releases.nixos.org/nix/nix-2.32.4/install
-          github_access_token: ${{ secrets.GITHUB_TOKEN }}
-          extra_nix_config: |
-            sandbox = true
-            sandbox-fallback = false
-            # A path whose download fails (cache.nixos.org has answered HTTP 416)
-            # is built instead; a fixed-output path is still held to its hash.
-            fallback = true
-
-      # Skipped on v* release tags, like every other attested build here.
-      - name: Configure Nix binary cache
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
-        with:
-          name: eidola
-          authToken: "${{ secrets.CACHIX_AUTH_TOKEN }}"
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          cachix-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
       - name: Build the input mirror proxy
         # A tool, not a release input, built with Nix (the runner has Nix,
@@ -2020,15 +1520,6 @@ jobs:
           if-no-files-found: warn
           overwrite: true
 
-  # A required check, so it must always reach a verdict of its own: with a
-  # plain `needs` a failed build would skip it, and GitHub (and `gh pr
-  # checks`) count a skipped job as a satisfied check. `always()` rather than
-  # `!cancelled()`, because a job a cancelled run never starts can also end
-  # skipped rather than cancelled: this job starts even then, and its first
-  # step fails unless every job it needs succeeded. So it is red for an
-  # invalid head (Guard failed, the builds skipped) at the cost of a few
-  # seconds of an ubuntu runner, red after any failed, skipped or cancelled
-  # job, and cancelled (never green) if it is itself cancelled.
   # ── The mobile app (Namespace runner) ──────────────────────────────────────
   # The release app bundle, built in the pinned StageX toolchain
   # (oci/eidola-mobile-bundle/Containerfile) against the trust root the `oci`
@@ -2100,34 +1591,10 @@ jobs:
           MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
         run: .github/scripts/input-mirror.sh start
 
-      - name: Give setup-buildx a writable Docker config directory
-        # As in the `oci` job.
-        run: |
-          mkdir -p "$HOME/.docker"
-          sudo chown -R "$(id -u):$(id -g)" "$HOME/.docker"
-          rm -f "$HOME/.docker/cli-plugins/docker-buildx"
-
-      - name: Set up Docker Buildx
-        # Same pinned buildx and BuildKit as the `oci` job, for the same
-        # reasons (see there). No registry layer cache: the build is short,
-        # and a v* tag would skip it anyway.
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        with:
-          version: v0.31.1
-          platforms: linux/amd64
-          cache-binary: false
-          driver-opts: |
-            image=moby/buildkit:v0.28.0@sha256:37539dd4d60fc70968d164d3850d903a2c56f6402214a1953fbf9fcb81ada731
-            network=host
-          # docker.io pulls go to the input mirror proxy first (BuildKit falls
-          # back to docker.io itself when it fails; the proxy's record is what
-          # holds a tag to the mirror). Host networking lets the daemon reach
-          # the proxy on 127.0.0.1.
-          buildkitd-config-inline: |
-            [registry."docker.io"]
-              mirrors = ["127.0.0.1:5055"]
-            [registry."127.0.0.1:5055"]
-              http = true
+      - name: Set up the image builder
+        # No registry layer cache: the build is short, and a v* tag would skip
+        # it anyway.
+        uses: $/.github/actions/image-builder
 
       - name: Cache the pinned Android build tools' archives # zizmor: ignore[cache-poisoning]
         # Archives only, never an unpacked tool: every run hashes each archive
@@ -2198,6 +1665,15 @@ jobs:
           if-no-files-found: warn
           overwrite: true
 
+  # A required check, so it must always reach a verdict of its own: with a
+  # plain `needs` a failed build would skip it, and GitHub (and `gh pr
+  # checks`) count a skipped job as a satisfied check. `always()` rather than
+  # `!cancelled()`, because a job a cancelled run never starts can also end
+  # skipped rather than cancelled: this job starts even then, and its first
+  # step fails unless every job it needs succeeded. So it is red for an
+  # invalid head (Guard failed, the builds skipped) at the cost of a few
+  # seconds of an ubuntu runner, red after any failed, skipped or cancelled
+  # job, and cancelled (never green) if it is itself cancelled.
   artifact-manifest:
     name: Verify artifact manifest
     if: ${{ always() }}
