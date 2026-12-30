@@ -842,7 +842,9 @@ fn create_space_with_id_emits_space_index_under_the_given_id() {
             .block_on(core.list_space_participants(id))
             .unwrap();
         assert!(
-            members.iter().any(|m| m.kind == "human"),
+            members
+                .iter()
+                .any(|m| m.kind == eidola_app_core::ParticipantKind::Human),
             "the shared human joins at birth; got {members:?}"
         );
     });
@@ -973,7 +975,7 @@ fn post_new_space_emits_space_and_index_and_persists() {
             .block_on(core.get_space_messages(result.space_id))
             .unwrap();
         assert_eq!(msgs.len(), 1, "post should persist exactly one user turn");
-        assert_eq!(msgs[0].role, "user");
+        assert_eq!(msgs[0].role, eidola_app_core::PostRole::User);
         assert_eq!(msgs[0].content, "Why is the sky blue?");
     });
 }
@@ -1765,22 +1767,22 @@ fn space_born_with_template_participants() {
         assert_eq!(ps.len(), 2, "You + one template agent; got {ps:?}");
         let human = ps
             .iter()
-            .find(|p| p.kind == "human")
+            .find(|p| p.kind == eidola_app_core::ParticipantKind::Human)
             .expect("human present");
         assert_eq!(human.label, "User");
         assert_eq!(human.role, "owner");
         assert_eq!(human.scope, "global");
-        assert_eq!(human.source, "referenced");
+        assert_eq!(human.source, eidola_app_core::ParticipantSource::Referenced);
         let agent = ps
             .iter()
-            .find(|p| p.kind == "agent")
+            .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
             .expect("agent present");
         assert_eq!(
             agent.model_ref.as_deref(),
             Some(eidola_app_core::config::DEFAULT_MODEL)
         );
         assert_eq!(agent.scope, "space", "agents are space-owned instances");
-        assert_eq!(agent.source, "owned");
+        assert_eq!(agent.source, eidola_app_core::ParticipantSource::Owned);
     });
 }
 
@@ -1929,7 +1931,7 @@ fn promote_and_retire_move_no_library_listing() {
             .block_on(core.list_space_participants(space.id.clone()))
             .unwrap()
             .into_iter()
-            .find(|p| p.kind == "agent")
+            .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
             .expect("the default template's agent")
             .id;
 
@@ -1959,7 +1961,7 @@ fn promote_and_retire_move_no_library_listing() {
             .block_on(core.list_space_participants(space_b.id.clone()))
             .unwrap()
             .into_iter()
-            .find(|p| p.kind == "agent")
+            .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
             .expect("the default template's agent")
             .id;
         let _ = drain(&mut rx);

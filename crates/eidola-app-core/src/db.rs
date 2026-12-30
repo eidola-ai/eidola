@@ -5,7 +5,10 @@ use eidola_common::prompt_rules::ReasoningEffort;
 use turso::{Builder, Connection, Database, Value};
 
 use crate::error::AppError;
-use crate::stored::{ActionStatus, ActionType, FINISHED_STATUSES_SQL, POST_TYPES_SQL};
+use crate::stored::{
+    ActionStatus, ActionType, FINISHED_STATUSES_SQL, POST_TYPES_SQL, ParticipantKind,
+    ParticipantSource,
+};
 use crate::subspace_driver::DelegationEnd;
 use crate::subspaces::{
     MAX_LIVE_SUBSPACES_PER_OWNER, MAX_SPAWN_DEPTH, MAX_SUBAGENTS_PER_SPAWN, SpawnRefusal,
@@ -3301,7 +3304,7 @@ pub(crate) async fn forget_unsendable_cache_keys(conn: &Connection) -> Result<u6
 /// explicit owner via [`insert_participant`].
 pub async fn ensure_participant(
     conn: &Connection,
-    kind: &str,
+    kind: ParticipantKind,
     label: &str,
     provider_id: Option<&str>,
     created_at: i64,
@@ -3315,7 +3318,7 @@ pub async fn ensure_participant(
         .map_err(AppError::db)?;
     let mut rows = stmt
         .query((
-            Value::Text(kind.to_string()),
+            Value::Text(kind.as_str().into()),
             Value::Text(label.to_string()),
         ))
         .await
@@ -4443,7 +4446,7 @@ async fn spawn_subspace_tx_body(
     let owner = match get_participant(conn, plan.owner_participant_id).await? {
         Some(p)
             if p.scope == "global"
-                && p.kind == "agent"
+                && p.kind == ParticipantKind::Agent
                 && p.removed_at.is_none()
                 && is_space_member(conn, plan.parent_space_id, plan.owner_participant_id)
                     .await? =>
@@ -4556,7 +4559,11 @@ async fn spawn_subspace_tx_body(
     // seating one would report a spawn that scheduled nothing.
     for id in plan.participant_ids {
         match get_participant(conn, id).await? {
-            Some(p) if p.scope == "global" && p.kind == "agent" && p.removed_at.is_none() => {
+            Some(p)
+                if p.scope == "global"
+                    && p.kind == ParticipantKind::Agent
+                    && p.removed_at.is_none() =>
+            {
                 if !is_space_member(conn, plan.parent_space_id, id).await? {
                     refuse!(SpawnRefusal::ParticipantHasLeft {
                         participant_id: id.to_string(),
@@ -4757,7 +4764,7 @@ pub struct ParticipantRow {
     pub scope: String,
     pub owner_space_id: Option<String>,
     pub owner_template_id: Option<String>,
-    pub kind: String,
+    pub kind: ParticipantKind,
     pub persona: Persona,
     pub role: String,
     pub removed_at: Option<i64>,
@@ -4775,8 +4782,8 @@ pub struct ParticipantRow {
 pub struct EffectiveParticipantRow {
     pub participant_id: String,
     pub scope: String,
-    pub source: String,
-    pub kind: String,
+    pub source: ParticipantSource,
+    pub kind: ParticipantKind,
     /// Every field but the reasoning effort may be a membership's override.
     pub persona: Persona,
     pub role: String,
@@ -4858,7 +4865,7 @@ pub enum ParticipantOwner<'a> {
 pub struct ParticipantEntry<'a> {
     pub id: &'a str,
     pub owner: ParticipantOwner<'a>,
-    pub kind: &'a str,
+    pub kind: ParticipantKind,
     pub role: &'a str,
     pub persona: &'a Persona,
     /// Transport/forensic linkage, not configuration: a copied row has none.
@@ -4904,7 +4911,7 @@ pub async fn insert_participant(
             Value::Text(scope.to_string()),
             opt_str(owner_space_id),
             opt_str(owner_template_id),
-            Value::Text(entry.kind.to_string()),
+            Value::Text(entry.kind.as_str().into()),
             Value::Text(persona.label.clone()),
             opt_text(&persona.model_ref),
             opt_text(&persona.system_prompt),
@@ -4932,7 +4939,7 @@ fn participant_row(row: &turso::Row) -> Result<ParticipantRow, AppError> {
         scope: row.get::<String>(1).map_err(AppError::db)?,
         owner_space_id: row.get::<Option<String>>(2).map_err(AppError::db)?,
         owner_template_id: row.get::<Option<String>>(3).map_err(AppError::db)?,
-        kind: row.get::<String>(4).map_err(AppError::db)?,
+        kind: ParticipantKind::column(row, 4)?,
         persona: Persona {
             label: row.get::<String>(5).map_err(AppError::db)?,
             model_ref: row.get::<Option<String>>(6).map_err(AppError::db)?,
@@ -6911,8 +6918,8 @@ async fn effective_participants(
         out.push(EffectiveParticipantRow {
             participant_id: row.get::<String>(0).map_err(AppError::db)?,
             scope: row.get::<String>(1).map_err(AppError::db)?,
-            source: row.get::<String>(2).map_err(AppError::db)?,
-            kind: row.get::<String>(3).map_err(AppError::db)?,
+            source: ParticipantSource::column(&row, 2)?,
+            kind: ParticipantKind::column(&row, 3)?,
             persona: Persona {
                 label: row.get::<String>(4).map_err(AppError::db)?,
                 model_ref: row.get::<Option<String>>(5).map_err(AppError::db)?,
@@ -6938,7 +6945,7 @@ pub async fn space_agent_participant_by_model(
 ) -> Result<Option<(String, String)>, AppError> {
     let members = space_participants(conn, space_id).await?;
     Ok(members.into_iter().find_map(|m| {
-        if m.kind == "agent" && m.persona.model_ref.as_deref() == Some(model_ref) {
+        if m.kind == ParticipantKind::Agent && m.persona.model_ref.as_deref() == Some(model_ref) {
             Some((m.participant_id, m.scope))
         } else {
             None
@@ -7216,7 +7223,7 @@ async fn insert_template_agents(
             &ParticipantEntry {
                 id: &uuid::Uuid::now_v7().to_string(),
                 owner: ParticipantOwner::Template(id),
-                kind: "agent",
+                kind: ParticipantKind::Agent,
                 role: "member",
                 persona,
                 provider_id: None,
@@ -7369,7 +7376,7 @@ async fn instantiate_template_body(
             &ParticipantEntry {
                 id: &uuid::Uuid::now_v7().to_string(),
                 owner: ParticipantOwner::Space(new_space_id),
-                kind: &p.kind,
+                kind: p.kind,
                 role: &p.role,
                 persona: &p.persona,
                 provider_id: None,
@@ -7471,7 +7478,7 @@ async fn template_from_space_tx_body(
             &ParticipantEntry {
                 id: &uuid::Uuid::now_v7().to_string(),
                 owner: ParticipantOwner::Template(new_template_id),
-                kind: &p.kind,
+                kind: p.kind,
                 role: &p.role,
                 persona: &p.persona,
                 provider_id: None,
@@ -8583,7 +8590,7 @@ pub struct IncomingReferenceRow {
     /// The referring post's author's participant **kind**, from the same join.
     /// The label is not renderable on its own — see
     /// [`crate::IncomingReference::author_kind`].
-    pub author_kind: String,
+    pub author_kind: ParticipantKind,
     /// The referring space's title, `NULL` for one never named.
     ///
     /// An author does not identify a post: the same participant can quote one
@@ -8640,7 +8647,7 @@ pub async fn references_to(
             annotation: row.get::<Option<String>>(6).map_err(AppError::db)?,
             created_at: row.get::<i64>(7).map_err(AppError::db)?,
             author_label: row.get::<String>(8).map_err(AppError::db)?,
-            author_kind: row.get::<String>(9).map_err(AppError::db)?,
+            author_kind: ParticipantKind::column(&row, 9)?,
             space_title: row.get::<Option<String>>(10).map_err(AppError::db)?,
             item_id: row.get::<String>(11).map_err(AppError::db)?,
         });
@@ -9994,7 +10001,7 @@ pub struct SpaceActionRow {
     pub item_id: String,
     pub action_type: ActionType,
     pub participant_id: String,
-    pub participant_kind: String,
+    pub participant_kind: ParticipantKind,
     /// The author's **effective** label in this space: a referenced global's
     /// per-membership `override_label` when set, else the participant's own.
     /// Rendered into the upstream message header next to the handle.
@@ -10018,7 +10025,7 @@ fn space_action_row(row: &turso::Row) -> Result<SpaceActionRow, AppError> {
         item_id: row.get::<String>(1).map_err(AppError::db)?,
         action_type: ActionType::column(row, 2)?,
         participant_id: row.get::<String>(3).map_err(AppError::db)?,
-        participant_kind: row.get::<String>(4).map_err(AppError::db)?,
+        participant_kind: ParticipantKind::column(row, 4)?,
         participant_label: row.get::<String>(9).map_err(AppError::db)?,
         status: ActionStatus::column(row, 5)?,
         text_content: row.get::<Option<String>>(6).map_err(AppError::db)?,
@@ -10229,7 +10236,7 @@ pub const QUOTABLE_BLOCK_TYPE: &str = "text";
 pub struct PostActionRow {
     pub action_id: String,
     pub item_id: String,
-    pub participant_kind: String,
+    pub participant_kind: ParticipantKind,
     /// The author as **this** space names them
     /// (`COALESCE(space_participant.override_label, participant.label)`) — the
     /// same effective label every other author-rendering read returns, so a
@@ -10299,7 +10306,7 @@ pub struct AntecedentEdgeRow {
     /// The quoted post's author's participant **kind**, from the same join.
     /// The label is not renderable on its own — see
     /// [`crate::PostReference::antecedent_author_kind`].
-    pub antecedent_author_kind: String,
+    pub antecedent_author_kind: ParticipantKind,
 }
 
 /// The raw materials for one space's threaded-post render.
@@ -10348,7 +10355,7 @@ pub async fn get_space_tree_data(
         actions.push(PostActionRow {
             action_id: row.get::<String>(0).map_err(AppError::db)?,
             item_id: row.get::<String>(1).map_err(AppError::db)?,
-            participant_kind: row.get::<String>(2).map_err(AppError::db)?,
+            participant_kind: ParticipantKind::column(&row, 2)?,
             participant_label: row.get::<String>(3).map_err(AppError::db)?,
             action_type: ActionType::column(&row, 4)?,
             model: row.get::<Option<String>>(5).map_err(AppError::db)?,
@@ -10440,7 +10447,7 @@ pub async fn get_space_tree_data(
             antecedent_action_type: ActionType::column(&row, 10)?,
             block_type: row.get::<Option<String>>(11).map_err(AppError::db)?,
             antecedent_author_label: row.get::<String>(12).map_err(AppError::db)?,
-            antecedent_author_kind: row.get::<String>(13).map_err(AppError::db)?,
+            antecedent_author_kind: ParticipantKind::column(&row, 13)?,
             delegation_end: delegation_end_of(&row, 14)?,
         });
     }
@@ -10676,7 +10683,7 @@ pub async fn action_type(
 pub async fn action_author(
     conn: &Connection,
     action_id: &str,
-) -> Result<Option<(String, String, String)>, AppError> {
+) -> Result<Option<(String, String, ParticipantKind)>, AppError> {
     let mut stmt = conn
         .prepare(
             "SELECT a.participant_id, a.participant_scope, p.kind \
@@ -10694,14 +10701,17 @@ pub async fn action_author(
         Some(row) => Ok(Some((
             row.get::<String>(0).map_err(AppError::db)?,
             row.get::<String>(1).map_err(AppError::db)?,
-            row.get::<String>(2).map_err(AppError::db)?,
+            ParticipantKind::column(&row, 2)?,
         ))),
     }
 }
 
-/// The participant *kind* of an action (`human`/`agent`/`tool`/`system`), or
-/// `None` if the action doesn't exist.
-async fn action_kind(conn: &Connection, action_id: &str) -> Result<Option<String>, AppError> {
+/// The participant kind of an action, or `None` if the
+/// action doesn't exist.
+async fn action_kind(
+    conn: &Connection,
+    action_id: &str,
+) -> Result<Option<ParticipantKind>, AppError> {
     let mut stmt = conn
         .prepare(
             "SELECT p.kind FROM action a \
@@ -10715,7 +10725,7 @@ async fn action_kind(conn: &Connection, action_id: &str) -> Result<Option<String
         .map_err(AppError::db)?;
     match rows.next().await.map_err(AppError::db)? {
         None => Ok(None),
-        Some(row) => Ok(Some(row.get::<String>(0).map_err(AppError::db)?)),
+        Some(row) => Ok(Some(ParticipantKind::column(&row, 0)?)),
     }
 }
 
@@ -10748,7 +10758,7 @@ pub async fn agent_cascade_depth(conn: &Connection, action_id: &str) -> Result<i
             break;
         }
         match action_kind(conn, &cursor).await? {
-            Some(kind) if kind == "agent" => depth += 1,
+            Some(ParticipantKind::Agent) => depth += 1,
             // A human (or non-agent) post — or a vanished action — ends the run.
             _ => break,
         }
@@ -12848,7 +12858,7 @@ mod tests {
     async fn a_subspace_anchor_must_belong_to_its_parent() {
         let db = open_memory_fresh().await;
         let conn = fk_conn(&db).await;
-        let author = ensure_participant(&conn, "agent", "Navigator", None, 1_000)
+        let author = ensure_participant(&conn, ParticipantKind::Agent, "Navigator", None, 1_000)
             .await
             .unwrap();
         insert_space(&conn, "here", None, "unlinked", 1_000)
@@ -12934,10 +12944,10 @@ mod tests {
     async fn the_rooms_last_word_is_the_last_committed_not_the_last_stamped() {
         let db = open_memory_fresh().await;
         let conn = fk_conn(&db).await;
-        let user = ensure_participant(&conn, "human", "user", None, 1_000)
+        let user = ensure_participant(&conn, ParticipantKind::Human, "user", None, 1_000)
             .await
             .unwrap();
-        let owner = ensure_participant(&conn, "agent", "Navigator", None, 1_000)
+        let owner = ensure_participant(&conn, ParticipantKind::Agent, "Navigator", None, 1_000)
             .await
             .unwrap();
         insert_space(&conn, "parent", None, "unlinked", 1_000)
@@ -12992,10 +13002,10 @@ mod tests {
     async fn a_report_is_recognized_by_its_original_author() {
         let db = open_memory_fresh().await;
         let conn = fk_conn(&db).await;
-        let owner = ensure_participant(&conn, "agent", "Navigator", None, 1_000)
+        let owner = ensure_participant(&conn, ParticipantKind::Agent, "Navigator", None, 1_000)
             .await
             .unwrap();
-        let other = ensure_participant(&conn, "agent", "Scribe", None, 1_000)
+        let other = ensure_participant(&conn, ParticipantKind::Agent, "Scribe", None, 1_000)
             .await
             .unwrap();
         insert_space(&conn, "parent", None, "unlinked", 1_000)
@@ -13074,10 +13084,10 @@ mod tests {
     async fn an_answer_is_recognized_by_its_original_author() {
         let db = open_memory_fresh().await;
         let conn = fk_conn(&db).await;
-        let owner = ensure_participant(&conn, "agent", "Navigator", None, 1_000)
+        let owner = ensure_participant(&conn, ParticipantKind::Agent, "Navigator", None, 1_000)
             .await
             .unwrap();
-        let other = ensure_participant(&conn, "agent", "Scribe", None, 1_000)
+        let other = ensure_participant(&conn, ParticipantKind::Agent, "Scribe", None, 1_000)
             .await
             .unwrap();
         insert_space(&conn, "parent", None, "unlinked", 1_000)
@@ -13247,7 +13257,7 @@ mod tests {
     async fn a_post_is_written_whole_or_not_at_all() {
         let db = open_memory_fresh().await;
         let conn = fk_conn(&db).await;
-        let user = ensure_participant(&conn, "human", "user", None, 1_000)
+        let user = ensure_participant(&conn, ParticipantKind::Human, "user", None, 1_000)
             .await
             .unwrap();
         insert_space(&conn, "room", None, "unlinked", 1_000)
@@ -13353,7 +13363,7 @@ mod tests {
     async fn an_edit_lands_whole_or_not_at_all() {
         let db = open_memory_fresh().await;
         let conn = fk_conn(&db).await;
-        let user = ensure_participant(&conn, "human", "user", None, 1_000)
+        let user = ensure_participant(&conn, ParticipantKind::Human, "user", None, 1_000)
             .await
             .unwrap();
         insert_space(&conn, "room", None, "unlinked", 1_000)
@@ -13460,7 +13470,7 @@ mod tests {
     async fn the_refill_serves_only_current_generations() {
         let db = open_memory_fresh().await;
         let conn = fk_conn(&db).await;
-        let user = ensure_participant(&conn, "human", "user", None, 1_000)
+        let user = ensure_participant(&conn, ParticipantKind::Human, "user", None, 1_000)
             .await
             .unwrap();
         insert_space(&conn, "room", None, "unlinked", 1_000)
@@ -13508,7 +13518,7 @@ mod tests {
     async fn a_hidden_tip_is_neither_the_tail_nor_a_spent_turn() {
         let db = open_memory_fresh().await;
         let conn = fk_conn(&db).await;
-        let user = ensure_participant(&conn, "human", "user", None, 1_000)
+        let user = ensure_participant(&conn, ParticipantKind::Human, "user", None, 1_000)
             .await
             .unwrap();
         insert_space(&conn, "room", None, "unlinked", 1_000)
@@ -13570,7 +13580,7 @@ mod tests {
     async fn the_refill_boundary_is_commit_order_not_the_writers_clock() {
         let db = open_memory_fresh().await;
         let conn = db.connect().unwrap();
-        let user = ensure_participant(&conn, "human", "user", None, 1_000)
+        let user = ensure_participant(&conn, ParticipantKind::Human, "user", None, 1_000)
             .await
             .unwrap();
         insert_space(&conn, "room", None, "unlinked", 1_000)
@@ -13618,7 +13628,7 @@ mod tests {
         let db = open_memory_fresh().await;
         let conn = db.connect().unwrap();
 
-        let user = ensure_participant(&conn, "human", "user", None, 1_000)
+        let user = ensure_participant(&conn, ParticipantKind::Human, "user", None, 1_000)
             .await
             .unwrap();
 
@@ -13693,10 +13703,10 @@ mod tests {
         let db = open_memory_fresh().await;
         let conn = db.connect().unwrap();
 
-        let user = ensure_participant(&conn, "human", "user", None, 1_000)
+        let user = ensure_participant(&conn, ParticipantKind::Human, "user", None, 1_000)
             .await
             .unwrap();
-        let agent = ensure_participant(&conn, "agent", "kimi", None, 1_000)
+        let agent = ensure_participant(&conn, ParticipantKind::Agent, "kimi", None, 1_000)
             .await
             .unwrap();
 
@@ -13808,11 +13818,11 @@ mod tests {
             u1b.generation, 1,
             "tip of a once-edited item is generation 1"
         );
-        assert_eq!(u1b.participant_kind, "human");
+        assert_eq!(u1b.participant_kind, ParticipantKind::Human);
 
         let i1 = data.actions.iter().find(|a| a.action_id == "i1").unwrap();
         assert_eq!(i1.generation, 0);
-        assert_eq!(i1.participant_kind, "agent");
+        assert_eq!(i1.participant_kind, ParticipantKind::Agent);
         assert_eq!(i1.model.as_deref(), Some("kimi"));
         assert_eq!(i1.credits_consumed, Some(700));
 
@@ -14098,7 +14108,7 @@ mod tests {
         let db = open_memory_fresh().await;
         let conn = db.connect().unwrap();
 
-        let p = ensure_participant(&conn, "human", "user", None, 1_000)
+        let p = ensure_participant(&conn, ParticipantKind::Human, "user", None, 1_000)
             .await
             .unwrap();
         insert_space(&conn, "space-r", None, "unlinked", 1_000)
@@ -14201,7 +14211,7 @@ mod tests {
         insert_space(conn, "space-1", Some("Tides"), "unlinked", 1_000)
             .await
             .unwrap();
-        let agent = ensure_participant(conn, "agent", "eidola", None, 1_000)
+        let agent = ensure_participant(conn, ParticipantKind::Agent, "eidola", None, 1_000)
             .await
             .unwrap();
         insert_action(
@@ -15252,9 +15262,10 @@ mod tests {
             .await
             .unwrap();
         for (participant, backend) in [("p-1", "eidola"), ("p-2", "gateway-2")] {
-            let participant = ensure_participant(&conn, "agent", participant, None, 1)
-                .await
-                .unwrap();
+            let participant =
+                ensure_participant(&conn, ParticipantKind::Agent, participant, None, 1)
+                    .await
+                    .unwrap();
             let participant = participant.as_str();
             insert_space(&conn, &format!("s-{participant}"), None, "unlinked", 1)
                 .await
@@ -15446,7 +15457,7 @@ mod tests {
             .unwrap()
             .expect("the shared human is seeded");
         assert_eq!(you.scope, "global");
-        assert_eq!(you.kind, "human");
+        assert_eq!(you.kind, ParticipantKind::Human);
         assert_eq!(you.persona.label, "User");
         assert!(you.owner_space_id.is_none() && you.owner_template_id.is_none());
 
@@ -15466,7 +15477,7 @@ mod tests {
             owned[0].owner_template_id.as_deref(),
             Some(crate::config::DEFAULT_TEMPLATE_ID)
         );
-        assert_eq!(owned[0].kind, "agent");
+        assert_eq!(owned[0].kind, ParticipantKind::Agent);
         assert_eq!(
             owned[0].persona.model_ref.as_deref(),
             Some(crate::config::DEFAULT_MODEL)
@@ -15533,7 +15544,7 @@ mod tests {
             &ParticipantEntry {
                 id: DEFAULT_TEMPLATE_AGENT_ID,
                 owner: ParticipantOwner::Global,
-                kind: "agent",
+                kind: ParticipantKind::Agent,
                 role: "member",
                 persona: &persona("Squatter", None),
                 provider_id: None,
@@ -15607,7 +15618,7 @@ mod tests {
             &ParticipantEntry {
                 id: &uuid::Uuid::now_v7().to_string(),
                 owner: ParticipantOwner::Global,
-                kind: "agent",
+                kind: ParticipantKind::Agent,
                 role: "member",
                 persona: &Persona {
                     label: "Bad".into(),
@@ -15643,7 +15654,7 @@ mod tests {
             &ParticipantEntry {
                 id: &owned,
                 owner: ParticipantOwner::Space("space-i"),
-                kind: "agent",
+                kind: ParticipantKind::Agent,
                 role: "member",
                 persona: &persona("Owned", Some("m")),
                 provider_id: None,
@@ -15686,10 +15697,18 @@ mod tests {
         .await
         .unwrap();
         let members = space_participants(&conn, "space-p").await.unwrap();
-        let agent = members.iter().find(|m| m.kind == "agent").unwrap().clone();
-        let human = members.iter().find(|m| m.kind == "human").unwrap().clone();
-        assert_eq!(agent.source, "owned");
-        assert_eq!(human.source, "referenced");
+        let agent = members
+            .iter()
+            .find(|m| m.kind == ParticipantKind::Agent)
+            .unwrap()
+            .clone();
+        let human = members
+            .iter()
+            .find(|m| m.kind == ParticipantKind::Human)
+            .unwrap()
+            .clone();
+        assert_eq!(agent.source, ParticipantSource::Owned);
+        assert_eq!(human.source, ParticipantSource::Referenced);
         let model_of = |id: String| {
             let conn = conn.clone();
             async move {
@@ -15806,13 +15825,19 @@ mod tests {
         // Effective members: You (referenced global, owner) + one owned agent.
         let members = space_participants(&conn, "space-x").await.unwrap();
         assert_eq!(members.len(), 2, "You + one owned agent");
-        let you = members.iter().find(|m| m.kind == "human").unwrap();
+        let you = members
+            .iter()
+            .find(|m| m.kind == ParticipantKind::Human)
+            .unwrap();
         assert_eq!(you.participant_id, HUMAN_PARTICIPANT_ID);
-        assert_eq!(you.source, "referenced");
+        assert_eq!(you.source, ParticipantSource::Referenced);
         assert_eq!(you.scope, "global");
         assert_eq!(you.role, "owner");
-        let agent = members.iter().find(|m| m.kind == "agent").unwrap();
-        assert_eq!(agent.source, "owned");
+        let agent = members
+            .iter()
+            .find(|m| m.kind == ParticipantKind::Agent)
+            .unwrap();
+        assert_eq!(agent.source, ParticipantSource::Owned);
         assert_eq!(agent.scope, "space");
         assert_eq!(
             agent.persona.model_ref.as_deref(),
@@ -15865,9 +15890,15 @@ mod tests {
 
         // COALESCE resolution: You now reads "Mike" (override), the agent its edit.
         let members = space_participants(&conn, "space-x").await.unwrap();
-        let you = members.iter().find(|m| m.kind == "human").unwrap();
+        let you = members
+            .iter()
+            .find(|m| m.kind == ParticipantKind::Human)
+            .unwrap();
         assert_eq!(you.persona.label, "Mike", "override wins via COALESCE");
-        let agent = members.iter().find(|m| m.kind == "agent").unwrap();
+        let agent = members
+            .iter()
+            .find(|m| m.kind == ParticipantKind::Agent)
+            .unwrap();
         assert_eq!(agent.persona.label, "Justin");
         assert_eq!(agent.persona.model_ref.as_deref(), Some("kimi-k2-6"));
 
@@ -15951,10 +15982,16 @@ mod tests {
             .unwrap();
         assert_eq!(space_router_model(&conn, "space-z").await.unwrap(), None);
         let members = space_participants(&conn, "space-y").await.unwrap();
-        let you = members.iter().find(|m| m.kind == "human").unwrap();
+        let you = members
+            .iter()
+            .find(|m| m.kind == ParticipantKind::Human)
+            .unwrap();
         assert_eq!(you.persona.label, "Mike");
-        let agent = members.iter().find(|m| m.kind == "agent").unwrap();
-        assert_eq!(agent.source, "owned");
+        let agent = members
+            .iter()
+            .find(|m| m.kind == ParticipantKind::Agent)
+            .unwrap();
+        assert_eq!(agent.source, ParticipantSource::Owned);
         assert_eq!(agent.persona.model_ref.as_deref(), Some("kimi-k2-6"));
     }
 
@@ -16084,7 +16121,7 @@ mod tests {
             &ParticipantEntry {
                 id: "p-race",
                 owner: ParticipantOwner::Space("space-race"),
-                kind: "agent",
+                kind: ParticipantKind::Agent,
                 role: "member",
                 persona: &persona("Ada", None),
                 provider_id: None,
@@ -16138,7 +16175,7 @@ mod tests {
             &ParticipantEntry {
                 id: taken,
                 owner: ParticipantOwner::Space("space-mark"),
-                kind: "agent",
+                kind: ParticipantKind::Agent,
                 role: "member",
                 persona: &persona("Ada", None),
                 provider_id: None,
@@ -16253,7 +16290,7 @@ mod tests {
                 &ParticipantEntry {
                     id: pid,
                     owner: ParticipantOwner::Template("t-atomic"),
-                    kind: "agent",
+                    kind: ParticipantKind::Agent,
                     role: "member",
                     persona: &persona(label, Some(model)),
                     provider_id: None,
@@ -16451,7 +16488,7 @@ mod tests {
             &ParticipantEntry {
                 id: "a1",
                 owner: ParticipantOwner::Template("t-ok"),
-                kind: "agent",
+                kind: ParticipantKind::Agent,
                 role: "member",
                 persona: &persona("Old", Some("m")),
                 provider_id: None,
@@ -16507,7 +16544,7 @@ mod tests {
                 &ParticipantEntry {
                     id: agent,
                     owner: ParticipantOwner::Space(space),
-                    kind: "agent",
+                    kind: ParticipantKind::Agent,
                     role: "member",
                     persona: &persona("Cartographer", None),
                     provider_id: None,
@@ -16632,7 +16669,7 @@ mod tests {
             &ParticipantEntry {
                 id: "g",
                 owner: ParticipantOwner::Global,
-                kind: "agent",
+                kind: ParticipantKind::Agent,
                 role: "member",
                 persona: &persona("Ada", None),
                 provider_id: None,
@@ -16669,7 +16706,7 @@ mod tests {
             &ParticipantEntry {
                 id: "h",
                 owner: ParticipantOwner::Global,
-                kind: "agent",
+                kind: ParticipantKind::Agent,
                 role: "member",
                 persona: &persona("Bo", None),
                 provider_id: None,
@@ -16709,7 +16746,7 @@ mod tests {
                 &ParticipantEntry {
                     id,
                     owner: ParticipantOwner::Global,
-                    kind: "agent",
+                    kind: ParticipantKind::Agent,
                     role: "member",
                     persona: &persona(label, None),
                     provider_id: None,
@@ -17065,7 +17102,7 @@ mod tests {
             &ParticipantEntry {
                 id: "agent-a",
                 owner: ParticipantOwner::Space("space-tr"),
-                kind: "agent",
+                kind: ParticipantKind::Agent,
                 role: "member",
                 persona: &persona("Ada", None),
                 provider_id: None,
@@ -17079,7 +17116,7 @@ mod tests {
             &ParticipantEntry {
                 id: "agent-b",
                 owner: ParticipantOwner::Space("space-tr"),
-                kind: "agent",
+                kind: ParticipantKind::Agent,
                 role: "member",
                 persona: &persona("Bo", None),
                 provider_id: None,
@@ -17468,7 +17505,7 @@ mod tests {
                 db::insert_space(&conn, "here", Some("Here"), "unlinked", 1)
                     .await
                     .expect("destination");
-                db::insert_participant(&conn, &db::ParticipantEntry { id: "agent", owner: db::ParticipantOwner::Space("home"), kind: "agent", role: "member", persona: &super::persona("Mara", None), provider_id: None, created_at: 1 })
+                db::insert_participant(&conn, &db::ParticipantEntry { id: "agent", owner: db::ParticipantOwner::Space("home"), kind: crate::ParticipantKind::Agent, role: "member", persona: &super::persona("Mara", None), provider_id: None, created_at: 1 })
                 .await
                 .expect("a space-owned agent");
 
@@ -17535,7 +17572,7 @@ mod tests {
                 db::insert_space(&setup, "here", Some("Here"), "unlinked", 1)
                     .await
                     .expect("destination space");
-                db::insert_participant(&setup, &db::ParticipantEntry { id: "agent", owner: db::ParticipantOwner::Space("home"), kind: "agent", role: "member", persona: &super::persona("Mara", None), provider_id: None, created_at: 1 })
+                db::insert_participant(&setup, &db::ParticipantEntry { id: "agent", owner: db::ParticipantOwner::Space("home"), kind: crate::ParticipantKind::Agent, role: "member", persona: &super::persona("Mara", None), provider_id: None, created_at: 1 })
                 .await
                 .expect("a space-owned agent");
 

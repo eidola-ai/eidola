@@ -105,7 +105,10 @@ fn agent_id(core: &AppCore, space: &str, model: &str) -> String {
         .block_on(core.list_space_participants(space.to_string()))
         .expect("participants")
         .into_iter()
-        .find(|p| p.kind == "agent" && p.model_ref.as_deref() == Some(model))
+        .find(|p| {
+            p.kind == eidola_app_core::ParticipantKind::Agent
+                && p.model_ref.as_deref() == Some(model)
+        })
         .unwrap_or_else(|| panic!("no agent for {model}"))
         .id
 }

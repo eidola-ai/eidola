@@ -95,7 +95,7 @@ pub use socks::{
     SocksProxyInfo,
 };
 pub use spend_queue::{FundingTimings, TimingSummary};
-pub use stored::{ActionStatus, ActionType};
+pub use stored::{ActionStatus, ActionType, ParticipantKind, ParticipantSource};
 pub use subspace_driver::{
     ANCHOR_WAIT_GRACE, DelegationEnd, DelegationFailure, MAX_ATTEMPTS_PER_TAIL,
     MAX_CONCURRENT_WALKS, MAX_DELEGATION_TURNS,
@@ -333,8 +333,8 @@ impl MeasurementInfo {
 pub struct ParticipantInfo {
     pub id: String,
     pub scope: String,
-    pub source: String,
-    pub kind: String,
+    pub source: ParticipantSource,
+    pub kind: ParticipantKind,
     pub label: String,
     pub model_ref: Option<String>,
     /// What the user should be told about `model_ref` in this space
@@ -353,7 +353,7 @@ pub struct ParticipantInfo {
     /// a fresh random one per request. The participant's own setting: a
     /// referenced global's is the global's, with no override here.
     pub seed: Option<u32>,
-    /// For a **referenced global** (`source == "referenced"`), the global's own
+    /// For a **referenced global** (`source == ParticipantSource::Referenced`), the global's own
     /// config plus the raw per-membership overrides, so a GUI can render and
     /// edit the "edit everywhere" vs "override here" fork honestly. `None` for
     /// owned (`space`-scoped) participants, which have no override layer.
@@ -404,7 +404,7 @@ impl ParticipantInfo {
         Self {
             id: r.id,
             scope: r.scope,
-            source: "owned".to_string(),
+            source: ParticipantSource::Owned,
             kind: r.kind,
             label: r.persona.label,
             model_ref: r.persona.model_ref,
@@ -639,7 +639,7 @@ pub struct SpaceTemplateInfo {
 #[derive(Clone, Debug)]
 pub struct TemplateReferencedParticipant {
     pub id: String,
-    pub kind: String,
+    pub kind: ParticipantKind,
     pub label: String,
     pub model_ref: Option<String>,
     /// The effective system prompt (`COALESCE(override, base)`) — carried, not
@@ -1395,17 +1395,36 @@ pub struct SpaceParent {
     pub title: Option<String>,
 }
 
+/// Whose words a message is shown as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostRole {
+    User,
+    Assistant,
+    /// Nobody's: it stands for a failure.
+    Error,
+}
+
+impl PostRole {
+    /// The role as a chat request names it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::Error => "error",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SpaceMessage {
-    pub role: String,
+    pub role: PostRole,
     pub content: String,
 }
 
 /// The participant rendered in a post's gutter byline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PostParticipant {
-    /// `human` | `agent` | `tool` | `system`.
-    pub kind: String,
+    pub kind: ParticipantKind,
     /// Display label (e.g. "user", a model name, a tool name).
     pub label: String,
 }
@@ -1481,7 +1500,7 @@ pub struct PostReference {
     /// a state that really occurs), and any rule it invents will disagree with
     /// the one its own gutter applies to a post it *can* see — which is the
     /// same author, named twice, in one window.
-    pub antecedent_author_kind: String,
+    pub antecedent_author_kind: ParticipantKind,
 }
 
 /// A reference to attach to a new post (the write-side twin of
@@ -1626,7 +1645,7 @@ pub struct IncomingReference {
     /// — `human`, `agent`, `system`. The label is not renderable on its own
     /// (an unnamed author's fallback depends entirely on the kind), so the two
     /// travel together.
-    pub author_kind: String,
+    pub author_kind: ParticipantKind,
     /// The referring space's title; `None` for a conversation never named.
     ///
     /// **An author does not identify a post.** The same participant can quote
@@ -3284,7 +3303,7 @@ impl Inner {
         let model = db::list_template_owned_participants(&conn, &template_id)
             .await?
             .into_iter()
-            .find(|p| p.kind == "agent")
+            .find(|p| p.kind == ParticipantKind::Agent)
             .and_then(|p| p.persona.model_ref)
             .unwrap_or_else(|| config::DEFAULT_MODEL.to_string());
         Ok(model)
@@ -6847,7 +6866,7 @@ impl Inner {
         canonical_model: &str,
     ) -> Result<Option<Responder>, AppError> {
         for m in db::space_participants(conn, space_id).await? {
-            if m.kind != "agent" {
+            if m.kind != ParticipantKind::Agent {
                 continue;
             }
             let matches = m
@@ -6898,7 +6917,7 @@ impl Inner {
             &db::ParticipantEntry {
                 id: &pid,
                 owner: db::ParticipantOwner::Space(space_id),
-                kind: "agent",
+                kind: ParticipantKind::Agent,
                 role: "member",
                 persona: &db::Persona {
                     label: db::default_agent_label(canonical_model),
@@ -6937,7 +6956,7 @@ impl Inner {
             .ok_or_else(|| AppError::NotConfigured {
                 message: format!("participant `{participant_id}` is not a member of this space"),
             })?;
-        if row.kind != "agent" {
+        if row.kind != ParticipantKind::Agent {
             return Err(AppError::NotConfigured {
                 message: format!(
                     "participant `{}` is a {} — only agents can respond",
@@ -7396,7 +7415,7 @@ impl Inner {
         // statement, so a choice made elsewhere since is never overwritten
         // by a notice that no longer applies.
         let conn = self.db_conn().await?;
-        let changed = if participant.source == "referenced" {
+        let changed = if participant.source == ParticipantSource::Referenced {
             db::update_space_participant_override(
                 &conn,
                 space_id,
@@ -7485,7 +7504,7 @@ impl Inner {
                 self.catalog(),
             )
             .await?;
-            if info.source == "referenced"
+            if info.source == ParticipantSource::Referenced
                 && let Some(base) = db::get_participant(&conn, &info.id).await?
             {
                 let ov = refs.iter().find(|x| x.participant_id == info.id);
@@ -7714,7 +7733,7 @@ impl Inner {
             &db::ParticipantEntry {
                 id: &pid,
                 owner: db::ParticipantOwner::Space(space_id),
-                kind: "agent",
+                kind: ParticipantKind::Agent,
                 role: "member",
                 persona: &persona,
                 provider_id: None,
@@ -7950,7 +7969,7 @@ impl Inner {
                 message: "you already take part in every space you can see".into(),
             });
         }
-        if row.kind != "agent" {
+        if row.kind != ParticipantKind::Agent {
             return Err(AppError::Config {
                 message: format!(
                     "only an agent can be given membership of a space (this is a {})",
@@ -8083,7 +8102,7 @@ impl Inner {
             }
             _ => {}
         }
-        if row.kind != "agent" {
+        if row.kind != ParticipantKind::Agent {
             return Err(AppError::Config {
                 message: format!(
                     "only an agent can be shared across spaces (this is a {})",
@@ -8245,7 +8264,7 @@ impl Inner {
                 ),
             });
         }
-        if row.kind != "agent" {
+        if row.kind != ParticipantKind::Agent {
             return Err(AppError::Config {
                 message: format!(
                     "only a shared agent can be retired (this is a {})",
@@ -8378,7 +8397,7 @@ impl Inner {
         let participants = db::list_template_owned_participants(conn, id)
             .await?
             .into_iter()
-            .filter(|p| p.kind == "agent")
+            .filter(|p| p.kind == ParticipantKind::Agent)
             .map(TemplateParticipantInfo::from_owned)
             .collect();
         // Referenced globals (the shared "User" a space→template projection
@@ -8387,7 +8406,7 @@ impl Inner {
         let referenced = db::template_participants(conn, id)
             .await?
             .into_iter()
-            .filter(|p| p.source == "referenced")
+            .filter(|p| p.source == ParticipantSource::Referenced)
             .map(|p| TemplateReferencedParticipant {
                 id: p.participant_id,
                 kind: p.kind,
@@ -10636,7 +10655,10 @@ impl Inner {
             // neither is the responder, which the spawn seats itself.
             let seats = members
                 .iter()
-                .filter(|m| m.kind == "agent" && m.participant_id != frame.responder.participant_id)
+                .filter(|m| {
+                    m.kind == ParticipantKind::Agent
+                        && m.participant_id != frame.responder.participant_id
+                })
                 .map(|m| subspaces::SeatCandidate {
                     participant_id: m.participant_id.clone(),
                     label: m.persona.label.clone(),
@@ -12193,7 +12215,7 @@ impl Inner {
 
         // An agent with no model can't respond — never plan a turn for it.
         let can_respond = |m: &db::EffectiveParticipantRow| {
-            m.kind == "agent"
+            m.kind == ParticipantKind::Agent
                 && m.persona
                     .model_ref
                     .as_deref()
@@ -12209,7 +12231,7 @@ impl Inner {
             }
             let fires = match m.persona.notify_policy.as_str() {
                 "all" => true,
-                "human" => author_kind == "human",
+                "human" => author_kind == ParticipantKind::Human,
                 _ => false, // explicit
             };
             if fires {
@@ -22361,7 +22383,7 @@ fn render_roster(members: &[db::EffectiveParticipantRow], responder_id: &str) ->
         out.push_str(&format!(
             "- {} — {}{you}\n",
             quoted_label(&m.persona.label),
-            one_line(&m.kind)
+            m.kind
         ));
     }
     out.push('\n');
@@ -22940,7 +22962,7 @@ async fn continuation_basis(
         .iter()
         .find(|m| m.participant_id == source.participant_id)
         .is_some_and(|m| {
-            m.kind == "agent"
+            m.kind == ParticipantKind::Agent
                 && m.persona
                     .model_ref
                     .as_deref()
@@ -23486,12 +23508,12 @@ fn render_messages(
             // more brief. As `user` it is what it always was to every other
             // participant: the request. Nothing is misattributed — the message
             // header still names its author.
-            Some(_) if row.action_type == ActionType::Brief => "user",
+            Some(_) if row.action_type == ActionType::Brief => PostRole::User,
             Some(responder) => {
                 if row.participant_id == responder {
-                    "assistant"
+                    PostRole::Assistant
                 } else {
-                    "user"
+                    PostRole::User
                 }
             }
             // Display/legacy: by action type. An agent's post is its own
@@ -23499,9 +23521,9 @@ fn render_messages(
             // sub-space brief), and there is no responder here to ask.
             None => {
                 if row.action_type.is_agent_post() {
-                    "assistant"
+                    PostRole::Assistant
                 } else {
-                    "user"
+                    PostRole::User
                 }
             }
         };
@@ -23522,13 +23544,7 @@ fn render_messages(
             } else {
                 text.to_string()
             };
-            messages.push((
-                row.action_id.clone(),
-                SpaceMessage {
-                    role: role.to_string(),
-                    content,
-                },
-            ));
+            messages.push((row.action_id.clone(), SpaceMessage { role, content }));
         }
     }
 
@@ -23622,7 +23638,7 @@ fn assemble_context_messages(
                 context_action_ids.push(trace_id);
             }
         }
-        messages.push(serde_json::json!({"role": m.role, "content": m.content}));
+        messages.push(serde_json::json!({"role": m.role.as_str(), "content": m.content}));
         // The assembly is keyed by action, so an id is recorded once even
         // if it somehow rendered twice (the position sequence is the
         // record's own ordering, not a message count).
@@ -23877,7 +23893,7 @@ fn build_post_tree(data: db::SpaceTreeData) -> Vec<PostNode> {
             item_id: row.item_id.clone(),
             parent_action_id: reply_parent.get(&action_id).cloned(),
             participant: PostParticipant {
-                kind: row.participant_kind.clone(),
+                kind: row.participant_kind,
                 label: row.participant_label.clone(),
             },
             action_type: row.action_type,
@@ -26991,7 +27007,7 @@ mod tests {
                     .await
                     .unwrap()
                     .into_iter()
-                    .find(|p| p.kind == "agent")
+                    .find(|p| p.kind == ParticipantKind::Agent)
                     .unwrap();
                 let scope = prefix_cache::CacheScope {
                     policy: prefix_cache::PromptCachePolicy {
@@ -27404,7 +27420,7 @@ mod tests {
             item_id: item.to_string(),
             parent_action_id: parent.map(String::from),
             participant: PostParticipant {
-                kind: "human".to_string(),
+                kind: ParticipantKind::Human,
                 label: label.to_string(),
             },
             action_type: ActionType::UserInput,
@@ -27451,7 +27467,7 @@ mod tests {
             delegation_end: None,
             snippet: Some("Because of the moon.".into()),
             antecedent_author_label: "Ada".into(),
-            antecedent_author_kind: "agent".into(),
+            antecedent_author_kind: ParticipantKind::Agent,
         }];
         ThreadSnapshot::new(
             vec![
@@ -27672,7 +27688,7 @@ mod tests {
                 delegation_end: None,
                 snippet: Some("Because of the moon.".into()),
                 antecedent_author_label: "Agent".into(),
-                antecedent_author_kind: "agent".into(),
+                antecedent_author_kind: ParticipantKind::Agent,
             },
             PostReference {
                 antecedent_action_id: "elsewhere".into(),
@@ -27684,7 +27700,7 @@ mod tests {
                 delegation_end: None,
                 snippet: Some("from another space".into()),
                 antecedent_author_label: "Cy".into(),
-                antecedent_author_kind: "agent".into(),
+                antecedent_author_kind: ParticipantKind::Agent,
             },
         ];
         let snap = ThreadSnapshot::new(
@@ -27871,7 +27887,7 @@ mod tests {
         db::PostActionRow {
             action_id: action_id.into(),
             item_id: item_id.into(),
-            participant_kind: "human".into(),
+            participant_kind: ParticipantKind::Human,
             participant_label: "user".into(),
             action_type: ActionType::UserInput,
             model: None,
@@ -27900,7 +27916,7 @@ mod tests {
             antecedent_action_type: ActionType::UserInput,
             block_type: None,
             antecedent_author_label: "User".into(),
-            antecedent_author_kind: "human".into(),
+            antecedent_author_kind: ParticipantKind::Human,
         }
     }
 
@@ -27925,7 +27941,7 @@ mod tests {
         a1.action_type = ActionType::UserInput;
         let mut a2 = post_action("i1", "ii1", 2);
         a2.action_type = ActionType::Inference;
-        a2.participant_kind = "agent".into();
+        a2.participant_kind = ParticipantKind::Agent;
         a2.participant_label = "kimi".into();
         a2.model = Some("kimi".into());
         let mut a3 = post_action("u2", "iu2", 3);
@@ -27961,7 +27977,7 @@ mod tests {
         let inf = &tree[1];
         assert_eq!(inf.parent_action_id.as_deref(), Some("u1"));
         assert_eq!(inf.relation.as_deref(), Some("reply"));
-        assert_eq!(inf.participant.kind, "agent");
+        assert_eq!(inf.participant.kind, ParticipantKind::Agent);
         assert_eq!(inf.model.as_deref(), Some("kimi"));
     }
 
@@ -28105,7 +28121,7 @@ mod tests {
                     antecedent_action_type: ActionType::UserInput,
                     block_type: Some("text".into()),
                     antecedent_author_label: "User".into(),
-                    antecedent_author_kind: "human".into(),
+                    antecedent_author_kind: ParticipantKind::Human,
                 },
             ],
         };
@@ -28304,7 +28320,7 @@ mod tests {
             delegation_end: None,
             snippet: Some("passage".into()),
             antecedent_author_label: label.into(),
-            antecedent_author_kind: "agent".into(),
+            antecedent_author_kind: ParticipantKind::Agent,
         }
     }
 
@@ -28559,8 +28575,8 @@ mod tests {
             let m = db::EffectiveParticipantRow {
                 participant_id: "p-a".to_string(),
                 scope: "space".to_string(),
-                source: "owned".to_string(),
-                kind: "agent".to_string(),
+                source: ParticipantSource::Owned,
+                kind: ParticipantKind::Agent,
                 persona: db::Persona {
                     label: hostile.to_string(),
                     model_ref: None,
@@ -28600,8 +28616,8 @@ mod tests {
         let m = |id: &str, label: &str| db::EffectiveParticipantRow {
             participant_id: id.to_string(),
             scope: "space".to_string(),
-            source: "owned".to_string(),
-            kind: "agent".to_string(),
+            source: ParticipantSource::Owned,
+            kind: ParticipantKind::Agent,
             persona: db::Persona {
                 label: label.to_string(),
                 model_ref: None,
@@ -28654,7 +28670,7 @@ mod tests {
             item_id: item.to_string(),
             action_type: ActionType::Inference,
             participant_id: participant.to_string(),
-            participant_kind: "agent".to_string(),
+            participant_kind: ParticipantKind::Agent,
             participant_label: label.to_string(),
             status: ActionStatus::Complete,
             text_content: Some("hello".to_string()),
@@ -28664,8 +28680,8 @@ mod tests {
         let member = |id: &str, label: &str| db::EffectiveParticipantRow {
             participant_id: id.to_string(),
             scope: "space".to_string(),
-            source: "owned".to_string(),
-            kind: "agent".to_string(),
+            source: ParticipantSource::Owned,
+            kind: ParticipantKind::Agent,
             persona: db::Persona {
                 label: label.to_string(),
                 model_ref: None,
@@ -28708,11 +28724,11 @@ mod tests {
     /// marked, and exactly one closing sentence.
     #[test]
     fn roster_block_is_pinned() {
-        let m = |id: &str, kind: &str, label: &str| db::EffectiveParticipantRow {
+        let m = |id: &str, kind: ParticipantKind, label: &str| db::EffectiveParticipantRow {
             participant_id: id.to_string(),
             scope: "space".to_string(),
-            source: "owned".to_string(),
-            kind: kind.to_string(),
+            source: ParticipantSource::Owned,
+            kind,
             persona: db::Persona {
                 label: label.to_string(),
                 model_ref: None,
@@ -28724,9 +28740,9 @@ mod tests {
             seed: None,
         };
         let members = vec![
-            m("p-h", "human", "User"),
-            m("p-a", "agent", "Ada"),
-            m("p-b", "agent", "Bo"),
+            m("p-h", ParticipantKind::Human, "User"),
+            m("p-a", ParticipantKind::Agent, "Ada"),
+            m("p-b", ParticipantKind::Agent, "Bo"),
         ];
         assert_eq!(
             render_roster(&members, "p-a"),
@@ -30230,7 +30246,7 @@ mod tests {
                 item_id: iid.clone(),
                 action_type: ActionType::UserInput,
                 participant_id: human.into(),
-                participant_kind: "human".into(),
+                participant_kind: ParticipantKind::Human,
                 participant_label: "You".into(),
                 status: ActionStatus::Complete,
                 text_content: Some(body),
@@ -30255,7 +30271,7 @@ mod tests {
                     item_id: iid.clone(),
                     action_type: ActionType::UserInput,
                     participant_id: human.into(),
-                    participant_kind: "human".into(),
+                    participant_kind: ParticipantKind::Human,
                     participant_label: "You".into(),
                     status: ActionStatus::Complete,
                     text_content: Some("Second block tail".into()),
@@ -30339,7 +30355,7 @@ mod tests {
                 item_id: r.item_id.clone(),
                 action_type: r.action_type,
                 participant_id: r.participant_id.clone(),
-                participant_kind: r.participant_kind.clone(),
+                participant_kind: r.participant_kind,
                 participant_label: r.participant_label.clone(),
                 status: r.status,
                 text_content: r.text_content.clone(),
@@ -30426,14 +30442,14 @@ mod tests {
             posts.push((
                 uid,
                 SpaceMessage {
-                    role: "user".into(),
+                    role: PostRole::User,
                     content: format!("q {i}"),
                 },
             ));
             posts.push((
                 aid.clone(),
                 SpaceMessage {
-                    role: "assistant".into(),
+                    role: PostRole::Assistant,
                     content: format!("ans {i}"),
                 },
             ));
@@ -30461,14 +30477,14 @@ mod tests {
         posts.push((
             "u-0000".into(),
             SpaceMessage {
-                role: "user".into(),
+                role: PostRole::User,
                 content: "dup post".into(),
             },
         ));
         posts.push((
             "tc-0000".into(),
             SpaceMessage {
-                role: "user".into(),
+                role: PostRole::User,
                 content: "colliding id".into(),
             },
         ));
@@ -30485,7 +30501,7 @@ mod tests {
                 expected_msgs.extend(trace);
                 expected_ids.extend(trace_ids);
             }
-            expected_msgs.push(serde_json::json!({"role": m.role, "content": m.content}));
+            expected_msgs.push(serde_json::json!({"role": m.role.as_str(), "content": m.content}));
             if !expected_ids.contains(action_id) {
                 expected_ids.push(action_id.clone());
             }
@@ -30552,7 +30568,7 @@ mod tests {
             &db::ParticipantEntry {
                 id: "agent-1",
                 owner: db::ParticipantOwner::Space("s-tools"),
-                kind: "agent",
+                kind: ParticipantKind::Agent,
                 role: "member",
                 persona: &db::Persona {
                     label: "Ada".into(),

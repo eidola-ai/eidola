@@ -214,7 +214,9 @@ fn a_spawn_opens_a_titled_room_with_no_human_in_it() {
             .expect("roster");
         assert_eq!(roster.len(), 2, "owner + sub-agent only: {roster:?}");
         assert!(
-            roster.iter().all(|p| p.kind != "human"),
+            roster
+                .iter()
+                .all(|p| p.kind != eidola_app_core::ParticipantKind::Human),
             "a sub-space has no human member: {roster:?}"
         );
         let owner_row = roster.iter().find(|p| p.id == owner).expect("owner seated");
@@ -256,7 +258,10 @@ fn a_spawn_opens_a_titled_room_with_no_human_in_it() {
         assert_eq!(tree.len(), 1, "one post: {tree:?}");
         assert_eq!(tree[0].action_id, out.brief_action_id);
         assert_eq!(tree[0].action_type, eidola_app_core::ActionType::Brief);
-        assert_eq!(tree[0].participant.kind, "agent");
+        assert_eq!(
+            tree[0].participant.kind,
+            eidola_app_core::ParticipantKind::Agent
+        );
         assert_eq!(tree[0].participant.label, "Navigator");
         let raw = core
             .runtime()
@@ -1906,7 +1911,9 @@ fn a_humans_first_post_into_a_subspace_joins_them_to_it() {
             .block_on(core.list_space_participants(sub.clone()))
             .expect("roster");
         assert!(
-            roster.iter().all(|p| p.kind != "human"),
+            roster
+                .iter()
+                .all(|p| p.kind != eidola_app_core::ParticipantKind::Human),
             "the room starts with no human in it: {roster:?}"
         );
         let _ = drain(&mut rx);
@@ -3435,7 +3442,11 @@ fn the_delegate_tool_opens_a_room_from_the_turn_it_was_called_in() {
             .expect("roster");
         assert_eq!(seats.len(), 2, "{seats:?}");
         assert!(seats.iter().any(|p| p.id == helper));
-        assert!(seats.iter().all(|p| p.kind != "human"));
+        assert!(
+            seats
+                .iter()
+                .all(|p| p.kind != eidola_app_core::ParticipantKind::Human)
+        );
 
         // And the model reads back what it can act on: where the work went,
         // who is in it, and that the answer comes to it rather than being

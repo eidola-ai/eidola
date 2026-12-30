@@ -83,7 +83,10 @@ fn agent_id(core: &AppCore, space: &str) -> String {
         .block_on(core.list_space_participants(space.to_string()))
         .expect("participants")
         .into_iter()
-        .find(|p| p.kind == "agent" && p.model_ref.as_deref() == Some(MODEL))
+        .find(|p| {
+            p.kind == eidola_app_core::ParticipantKind::Agent
+                && p.model_ref.as_deref() == Some(MODEL)
+        })
         .expect("an agent for the model")
         .id
 }
@@ -1741,7 +1744,7 @@ fn a_persona_travels_into_the_promoting_transaction() {
         // that same row rather than a stale copy pinned over it.
         let after = member(&core, &space, &agent).expect("still a member");
         assert_eq!(after.scope, "global");
-        assert_eq!(after.source, "referenced");
+        assert_eq!(after.source, eidola_app_core::ParticipantSource::Referenced);
         assert_eq!(after.label, "Cartographer");
         assert_eq!(
             after.system_prompt.as_deref(),
@@ -1787,7 +1790,7 @@ fn a_persona_travels_into_the_promoting_transaction() {
             .block_on(core.list_space_participants(space_b.clone()))
             .expect("participants")
             .into_iter()
-            .find(|p| p.kind == "agent")
+            .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
             .expect("the default template's agent")
             .id;
         let before_b = member(&core, &space_b, &agent_b).expect("member");

@@ -114,6 +114,25 @@ stored_words! {
 /// list.
 pub(crate) const FINISHED_STATUSES_SQL: &str = "'complete', 'cancelled'";
 
+stored_words! {
+    /// What a participant is (`participant.kind`).
+    ParticipantKind ("participant kind") {
+        Human = "human",
+        Agent = "agent",
+        Tool = "tool",
+        System = "system",
+    }
+}
+
+stored_words! {
+    /// How a participant belongs to a space or template: by a row the space
+    /// owns, or by a membership that names a shared one.
+    ParticipantSource ("participant source") {
+        Owned = "owned",
+        Referenced = "referenced",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,6 +179,10 @@ mod tests {
         assert_eq!(
             words(ActionStatus::ALL, ActionStatus::as_str),
             checked_words("action", "status")
+        );
+        assert_eq!(
+            words(ParticipantKind::ALL, ParticipantKind::as_str),
+            checked_words("participant", "kind")
         );
     }
 

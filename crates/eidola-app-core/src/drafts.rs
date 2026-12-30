@@ -81,7 +81,7 @@ pub struct DraftReference {
     pub snippet: Option<String>,
     /// The quoted post's author, as its own space names it.
     pub author_label: String,
-    pub author_kind: String,
+    pub author_kind: crate::ParticipantKind,
 }
 
 /// What this process last decided about one draft.
@@ -278,7 +278,7 @@ async fn references(conn: &Connection, draft_id: &str) -> Result<Vec<DraftRefere
             },
             snippet,
             author_label: row.get::<String>(9).map_err(AppError::db)?,
-            author_kind: row.get::<String>(10).map_err(AppError::db)?,
+            author_kind: crate::ParticipantKind::column(&row, 10)?,
         });
     }
     Ok(out)

@@ -269,9 +269,9 @@ fn chat_persists_and_emits() {
             .block_on(core.get_space_messages(result.space_id.clone()))
             .expect("messages");
         assert_eq!(messages.len(), 2);
-        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].role, eidola_app_core::PostRole::User);
         assert_eq!(messages[0].content, "How do tides work?");
-        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(messages[1].role, eidola_app_core::PostRole::Assistant);
         assert_eq!(messages[1].content, "Hello from the mock.");
 
         let spaces = core
@@ -363,12 +363,12 @@ fn chat_persists_and_emits() {
         );
         let human = participants
             .iter()
-            .find(|p| p.kind == "human")
+            .find(|p| p.kind == eidola_app_core::ParticipantKind::Human)
             .expect("human participant");
         assert_eq!(human.label, "User");
         let agent = participants
             .iter()
-            .find(|p| p.kind == "agent")
+            .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
             .expect("agent participant");
         assert_eq!(agent.model_ref.as_deref(), Some(MODEL));
 
@@ -382,13 +382,19 @@ fn chat_persists_and_emits() {
             .iter()
             .find(|n| n.action_type == eidola_app_core::ActionType::UserInput)
             .expect("user post");
-        assert_eq!(user_post.participant.kind, "human");
+        assert_eq!(
+            user_post.participant.kind,
+            eidola_app_core::ParticipantKind::Human
+        );
         assert_eq!(user_post.participant.label, "User");
         let inference = tree
             .iter()
             .find(|n| n.action_type == eidola_app_core::ActionType::Inference)
             .expect("inference post");
-        assert_eq!(inference.participant.kind, "agent");
+        assert_eq!(
+            inference.participant.kind,
+            eidola_app_core::ParticipantKind::Agent
+        );
         assert!(!inference.action_id.is_empty());
     });
 }
@@ -446,7 +452,7 @@ fn a_first_message_into_a_pre_created_space_instantiates_nothing() {
             .block_on(core.get_space_messages(space_id))
             .expect("messages");
         assert_eq!(messages.len(), 2);
-        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].role, eidola_app_core::PostRole::User);
     });
 }
 
@@ -1744,7 +1750,10 @@ fn set_agent_seed(core: &AppCore, space_id: &str, seed: Option<u32>) {
         .block_on(core.list_space_participants(space_id.to_string()))
         .expect("roster")
         .into_iter()
-        .find(|p| p.kind == "agent" && p.model_ref.as_deref() == Some(MODEL))
+        .find(|p| {
+            p.kind == eidola_app_core::ParticipantKind::Agent
+                && p.model_ref.as_deref() == Some(MODEL)
+        })
         .expect("the space's agent");
     core.runtime()
         .block_on(core.update_space_participant(
@@ -1879,7 +1888,7 @@ fn a_seed_past_what_every_backend_takes_is_refused() {
             .block_on(core.list_space_participants(first.space_id.clone()))
             .expect("roster")
             .into_iter()
-            .find(|p| p.kind == "agent")
+            .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
             .expect("the agent");
         let refused = core.runtime().block_on(core.update_space_participant(
             agent.id.clone(),
@@ -2710,8 +2719,8 @@ fn regenerate_replaces_answer_with_a_new_generation() {
             2,
             "regenerate replaces the answer, not appends; got {messages:?}"
         );
-        assert_eq!(messages[0].role, "user");
-        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(messages[0].role, eidola_app_core::PostRole::User);
+        assert_eq!(messages[1].role, eidola_app_core::PostRole::Assistant);
 
         // Two model calls → two inference requests recorded (each generation is
         // its own costed inference).
@@ -5543,7 +5552,7 @@ fn no_account_persists_post_then_fails_routing_to_onboarding() {
             .block_on(core.get_space_messages(space_id))
             .expect("messages");
         assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].role, eidola_app_core::PostRole::User);
         assert_eq!(messages[0].content, "hi");
     });
 }
@@ -5640,7 +5649,7 @@ fn network_error_after_send_emits_user_turn_and_keeps_the_post() {
             .block_on(core.get_space_messages(space_id))
             .expect("messages");
         assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].role, eidola_app_core::PostRole::User);
     });
 }
 
@@ -5796,7 +5805,7 @@ fn mid_sse_abort_emits_user_turn_and_keeps_the_post() {
             .block_on(core.get_space_messages(space_id))
             .expect("messages");
         assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].role, eidola_app_core::PostRole::User);
     });
 }
 
@@ -6057,9 +6066,9 @@ fn respond_stream_requests_response_without_reposting() {
             2,
             "re-request answers the existing post, no duplicate; got {messages:?}"
         );
-        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].role, eidola_app_core::PostRole::User);
         assert_eq!(messages[0].content, "Hello, what is your name?");
-        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(messages[1].role, eidola_app_core::PostRole::Assistant);
 
         let changes = drain(&mut rx);
         assert!(changes.contains(&Change::Space(res.space_id.clone())));
@@ -6132,7 +6141,7 @@ fn respond_stream_failure_keeps_single_post() {
             .block_on(core.get_space_messages(posted.space_id))
             .expect("messages");
         assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].role, eidola_app_core::PostRole::User);
     });
 }
 
@@ -6170,7 +6179,7 @@ fn streaming_setup_failure_keeps_single_space() {
             .block_on(core.get_space_messages(space_id.clone()))
             .expect("messages");
         assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].role, eidola_app_core::PostRole::User);
 
         // post emitted Space+SpaceIndex; the failed models fetch is in the
         // Record with its status, and nothing was spent or sent after it.
@@ -6826,12 +6835,18 @@ fn a_turn_whose_model_left_the_catalog_is_refused_by_name() {
             .block_on(core.get_space_messages(first.space_id))
             .expect("messages");
         assert_eq!(
-            messages.iter().filter(|m| m.role == "user").count(),
+            messages
+                .iter()
+                .filter(|m| m.role == eidola_app_core::PostRole::User)
+                .count(),
             2,
             "both asks are saved; got {messages:#?}"
         );
         assert_eq!(
-            messages.iter().filter(|m| m.role == "assistant").count(),
+            messages
+                .iter()
+                .filter(|m| m.role == eidola_app_core::PostRole::Assistant)
+                .count(),
             1,
             "only the first ask was answered; got {messages:#?}"
         );
@@ -7005,7 +7020,10 @@ fn a_turn_whose_model_has_nothing_serving_it_is_refused_before_any_spend() {
             .block_on(core.get_space_messages(first.space_id))
             .expect("messages");
         assert_eq!(
-            messages.iter().filter(|m| m.role == "assistant").count(),
+            messages
+                .iter()
+                .filter(|m| m.role == eidola_app_core::PostRole::Assistant)
+                .count(),
             2,
             "the first answer and the one after recovery; got {messages:#?}"
         );
@@ -9344,7 +9362,7 @@ fn the_identity_line_names_the_participants_effective_label() {
             .block_on(core.list_space_participants(first.space_id.clone()))
             .expect("participants")
             .into_iter()
-            .find(|p| p.kind == "agent")
+            .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
             .expect("the seeded agent")
             .id;
         core.runtime()
@@ -10288,7 +10306,10 @@ fn a_continuation_runs_the_turn_tools_its_request_offered() {
                 .block_on(core.list_space_participants(cut.space_id.clone()))
                 .expect("participants")
                 .into_iter()
-                .find(|p| p.kind == "agent" && p.model_ref.as_deref() == Some(MODEL))
+                .find(|p| {
+                    p.kind == eidola_app_core::ParticipantKind::Agent
+                        && p.model_ref.as_deref() == Some(MODEL)
+                })
                 .expect("the author")
                 .id;
             let blocks = core
@@ -11059,7 +11080,7 @@ fn remember_at_capacity_under_a_hidden_name_is_refused_without_a_trace() {
             .block_on(core.list_space_participants(home.clone()))
             .expect("participants")
             .into_iter()
-            .find(|p| p.kind == "agent")
+            .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
             .expect("the answering agent")
             .id;
         let notebook = core
@@ -12671,7 +12692,7 @@ fn a_stream_that_never_says_it_finished_writes_no_answer() {
             .block_on(core.get_space_messages(space_id.clone()))
             .expect("messages");
         assert_eq!(messages.len(), 1, "only the user's turn; got {messages:?}");
-        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].role, eidola_app_core::PostRole::User);
 
         // The exchange is still forensically kept, attached to no action — the
         // same shape every other "ran, wrote nothing" exit takes — and its row
@@ -14319,7 +14340,7 @@ fn a_shared_agent_has_a_key_per_space() {
             .block_on(core.list_space_participants(home.clone()))
             .expect("participants")
             .into_iter()
-            .find(|p| p.kind == "agent")
+            .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
             .expect("the answering agent")
             .id;
         core.runtime()
@@ -14683,7 +14704,7 @@ fn agent_of(core: &AppCore, space: &str) -> String {
         .block_on(core.list_space_participants(space.to_string()))
         .expect("participants")
         .into_iter()
-        .find(|p| p.kind == "agent")
+        .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
         .expect("an agent")
         .id
 }
@@ -17438,7 +17459,7 @@ fn a_pin_whose_tag_moved_can_switch_to_the_newer_weights() {
         let space = first.space_id.clone();
         let agent = answering(&core, &space);
         let old_pin = format!("{MODEL}@sha256:{HASH_1}@eidola");
-        if agent.source == "referenced" {
+        if agent.source == eidola_app_core::ParticipantSource::Referenced {
             core.runtime()
                 .block_on(core.set_space_participant_override(
                     space.clone(),
@@ -17563,7 +17584,7 @@ fn a_second_gateway_is_described_by_the_catalog_only_on_the_builds_measurements(
             .space_id;
         let pin_agent = |pin: &str| {
             let agent = the_agent(&core, &space);
-            if agent.source == "referenced" {
+            if agent.source == eidola_app_core::ParticipantSource::Referenced {
                 core.runtime()
                     .block_on(core.set_space_participant_override(
                         space.clone(),
@@ -17658,7 +17679,7 @@ fn the_agent(core: &AppCore, space: &str) -> eidola_app_core::ParticipantInfo {
         .block_on(core.list_space_participants(space.to_string()))
         .expect("participants")
         .into_iter()
-        .find(|p| p.kind == "agent")
+        .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
         .expect("an agent")
 }
 

@@ -2001,7 +2001,10 @@ fn space_streaming_turn_reads_loading_model_while_its_engine_warms(cx: &mut Test
             s.local_models = Some(warming(status));
             let (space_id, mut people) = probe_participants();
             // The responding agent runs the engine-served model above.
-            if let Some(agent) = people.iter_mut().find(|p| p.kind == "agent") {
+            if let Some(agent) = people
+                .iter_mut()
+                .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
+            {
                 agent.model_ref = Some("gemma-4-E4B_q4_0-it@local".into());
             }
             s.participants = Some((space_id, people));
@@ -2148,7 +2151,7 @@ fn probe_post(action_id: &str, text: &str) -> PostNode {
         item_id: format!("item-{action_id}"),
         parent_action_id: None,
         participant: PostParticipant {
-            kind: "human".into(),
+            kind: eidola_app_core::ParticipantKind::Human,
             label: "user".into(),
         },
         action_type: eidola_app_core::ActionType::UserInput,
@@ -5753,8 +5756,8 @@ fn probe_participants() -> (String, Vec<ParticipantInfo>) {
     let you = ParticipantInfo {
         id: eidola_app_core::HUMAN_PARTICIPANT_ID.into(),
         scope: "global".into(),
-        source: "referenced".into(),
-        kind: "human".into(),
+        source: eidola_app_core::ParticipantSource::Referenced,
+        kind: eidola_app_core::ParticipantKind::Human,
         // The **wire** label task 64 seeds — every surface that shows this row
         // must map it back to "You" through the shared presentation rule.
         label: "User".into(),
@@ -5779,8 +5782,8 @@ fn probe_participants() -> (String, Vec<ParticipantInfo>) {
     let agent = ParticipantInfo {
         id: "agent-1".into(),
         scope: "space".into(),
-        source: "owned".into(),
-        kind: "agent".into(),
+        source: eidola_app_core::ParticipantSource::Owned,
+        kind: eidola_app_core::ParticipantKind::Agent,
         label: "Assistant".into(),
         model_ref: Some("gemma4-31b".into()),
         model_notices: Vec::new(),
@@ -6252,7 +6255,7 @@ fn probe_templates() -> Vec<SpaceTemplateInfo> {
             // reference — the read-only half of the editor's participant list.
             referenced: vec![eidola_app_core::TemplateReferencedParticipant {
                 id: eidola_app_core::HUMAN_PARTICIPANT_ID.into(),
-                kind: "human".into(),
+                kind: eidola_app_core::ParticipantKind::Human,
                 // The wire label (task 64); the row must read "You".
                 label: "User".into(),
                 model_ref: None,
@@ -6478,8 +6481,8 @@ fn space_inspector_offers_reasoning_where_it_edits_the_row_itself(cx: &mut TestA
     participants.push(ParticipantInfo {
         id: "agent-g".into(),
         scope: "global".into(),
-        source: "referenced".into(),
-        kind: "agent".into(),
+        source: eidola_app_core::ParticipantSource::Referenced,
+        kind: eidola_app_core::ParticipantKind::Agent,
         label: "Ada".into(),
         model_ref: shared_model.clone(),
         model_notices: Vec::new(),
@@ -7218,7 +7221,7 @@ fn an_everyone_draft_keeps_its_model_through_a_per_space_switch(cx: &mut TestApp
         newer_sha256: PICKER_HASH.into(),
     };
     roster[1].scope = "global".into();
-    roster[1].source = "referenced".into();
+    roster[1].source = eidola_app_core::ParticipantSource::Referenced;
     roster[1].model_notices = vec![notice.clone()];
     roster[1].reference = Some(ParticipantReference {
         base_label: "Assistant".into(),
@@ -7499,7 +7502,7 @@ fn space_probes_record_footnote_rail_and_highlight_picker(cx: &mut TestAppContex
             delegation_end: None,
             snippet: Some("an earlier passage".into()),
             antecedent_author_label: "Ada".into(),
-            antecedent_author_kind: "agent".into(),
+            antecedent_author_kind: eidola_app_core::ParticipantKind::Agent,
         },
         eidola_app_core::PostReference {
             antecedent_action_id: "x2".into(),
@@ -7511,7 +7514,7 @@ fn space_probes_record_footnote_rail_and_highlight_picker(cx: &mut TestAppContex
             delegation_end: None,
             snippet: None, // the honest "quoted an earlier version" row
             antecedent_author_label: "Ada".into(),
-            antecedent_author_kind: "agent".into(),
+            antecedent_author_kind: eidola_app_core::ParticipantKind::Agent,
         },
     ];
     cx.update(|cx| {
@@ -7592,7 +7595,7 @@ fn space_probes_record_footnote_rail_and_highlight_picker(cx: &mut TestAppContex
         annotation: None,
         created_at: 0,
         author_label: "Sofia".into(),
-        author_kind: "agent".into(),
+        author_kind: eidola_app_core::ParticipantKind::Agent,
         space_title: None,
     };
     cx.update(|cx| {
@@ -7650,7 +7653,11 @@ fn space_footnote_rail_names_a_cross_space_author(cx: &mut TestAppContext) {
     });
     let space = view.read_with(cx, |v, _| v.space().clone());
 
-    let reference = |antecedent: &str, ordinal: i64, kind: &str, label: &str, snippet: &str| {
+    let reference = |antecedent: &str,
+                     ordinal: i64,
+                     kind: eidola_app_core::ParticipantKind,
+                     label: &str,
+                     snippet: &str| {
         eidola_app_core::PostReference {
             antecedent_action_id: antecedent.into(),
             ordinal,
@@ -7661,7 +7668,7 @@ fn space_footnote_rail_names_a_cross_space_author(cx: &mut TestAppContext) {
             delegation_end: None,
             snippet: Some(snippet.into()),
             antecedent_author_label: label.into(),
-            antecedent_author_kind: kind.into(),
+            antecedent_author_kind: kind,
         }
     };
 
@@ -7672,26 +7679,44 @@ fn space_footnote_rail_names_a_cross_space_author(cx: &mut TestAppContext) {
     post.parent_action_id = Some("a1".into());
     post.relation = Some("reply".into());
     post.references = vec![
-        reference("a1", 1, "human", "user", "everything else hangs off"),
+        reference(
+            "a1",
+            1,
+            eidola_app_core::ParticipantKind::Human,
+            "user",
+            "everything else hangs off",
+        ),
         // Quoted out of a conversation this window never loaded: only the
         // edge's own identity can name Sofia.
         reference(
             "x1",
             2,
-            "agent",
+            eidola_app_core::ParticipantKind::Agent,
             "Sofia",
             "a passage from another conversation",
         ),
         // …and from a space that overrode the label to empty. The kind is what
         // is left, and it is enough: this is the reader's own passage.
-        reference("x2", 3, "human", "", "a passage of my own from elsewhere"),
+        reference(
+            "x2",
+            3,
+            eidola_app_core::ParticipantKind::Human,
+            "",
+            "a passage of my own from elsewhere",
+        ),
         // The same, for an agent nobody named.
-        reference("x3", 4, "agent", "  ", "a passage by an agent nobody named"),
+        reference(
+            "x3",
+            4,
+            eidola_app_core::ParticipantKind::Agent,
+            "  ",
+            "a passage by an agent nobody named",
+        ),
         // Nothing names anyone: no label, and a kind with no name of its own.
         reference(
             "x4",
             5,
-            "tool",
+            eidola_app_core::ParticipantKind::Tool,
             "",
             "a passage from a space that names no one",
         ),
@@ -7783,7 +7808,7 @@ fn space_footnote_rail_names_a_cross_space_author_the_way_the_gutter_would(
         delegation_end: None,
         snippet: Some("a passage from another conversation".into()),
         antecedent_author_label: "gemma-4-E4B_q4_0-it@local".into(),
-        antecedent_author_kind: "agent".into(),
+        antecedent_author_kind: eidola_app_core::ParticipantKind::Agent,
     }];
     cx.update(|cx| {
         space.update(cx, |s, cx| s.set_post_tree_for_test(vec![post], cx));
@@ -7832,7 +7857,7 @@ fn space_footnote_rail_says_how_a_delegated_conversation_stopped(cx: &mut TestAp
             }),
             snippet: Some("the evening one is the spring".into()),
             antecedent_author_label: "Surveyor".into(),
-            antecedent_author_kind: "agent".into(),
+            antecedent_author_kind: eidola_app_core::ParticipantKind::Agent,
         },
         eidola_app_core::PostReference {
             antecedent_action_id: "s2".into(),
@@ -7846,7 +7871,7 @@ fn space_footnote_rail_says_how_a_delegated_conversation_stopped(cx: &mut TestAp
             }),
             snippet: Some("we would be crossing the bar on the ebb".into()),
             antecedent_author_label: "Pilot".into(),
-            antecedent_author_kind: "agent".into(),
+            antecedent_author_kind: eidola_app_core::ParticipantKind::Agent,
         },
     ];
     cx.update(|cx| {
@@ -7900,7 +7925,7 @@ fn space_footnote_rail_speaks_a_long_byline_in_full(cx: &mut TestAppContext) {
         delegation_end: None,
         snippet: Some("the passage itself".into()),
         antecedent_author_label: long.into(),
-        antecedent_author_kind: "agent".into(),
+        antecedent_author_kind: eidola_app_core::ParticipantKind::Agent,
     }];
     cx.update(|cx| {
         space.update(cx, |s, cx| s.set_post_tree_for_test(vec![post], cx));
@@ -8319,7 +8344,7 @@ fn compact_post_metadata_stays_inside_its_row_at_large_type(cx: &mut TestAppCont
     let selection = format!("{author}@{backend}");
     let mut post = probe_post("a1", "the metadata must not paint into this prose");
     post.participant = PostParticipant {
-        kind: "agent".into(),
+        kind: eidola_app_core::ParticipantKind::Agent,
         label: selection.clone(),
     };
     post.action_type = eidola_app_core::ActionType::Inference;
@@ -10218,7 +10243,7 @@ fn space_inspector_invite_probes_its_door_and_its_form(cx: &mut TestAppContext) 
 /// (`AppError::WrongPostKind`). The role alone cannot tell the two apart, so
 /// the row carries the fact and the gutter reads it.
 ///
-/// Edit is checked from the other side: it is offered on `role == "user"`,
+/// Edit is checked from the other side: it is offered on `role == eidola_app_core::PostRole::User`,
 /// which is exactly the `user_input` the core allows, so a brief never had that
 /// ghost — asserted here so it stays that way.
 #[gpui::test]
@@ -10234,14 +10259,14 @@ fn a_brief_offers_no_regenerate_and_an_answer_still_does(cx: &mut TestAppContext
     let mut brief = probe_post("a1", "Check the tide tables for Friday.");
     brief.action_type = eidola_app_core::ActionType::Brief;
     brief.participant = PostParticipant {
-        kind: "agent".into(),
+        kind: eidola_app_core::ParticipantKind::Agent,
         label: "Navigator".into(),
     };
     let mut answer = probe_post("a2", "Low water at 06:12 and 18:41.");
     answer.action_type = eidola_app_core::ActionType::Inference;
     answer.parent_action_id = Some("a1".into());
     answer.participant = PostParticipant {
-        kind: "agent".into(),
+        kind: eidola_app_core::ParticipantKind::Agent,
         label: "Surveyor".into(),
     };
     cx.update(|cx| {
@@ -10298,8 +10323,8 @@ fn a_room_the_reader_only_watches_offers_no_regenerate(cx: &mut TestAppContext) 
     let agent_only = vec![eidola_app_core::ParticipantInfo {
         id: "agent-a".into(),
         scope: "global".into(),
-        source: "referenced".into(),
-        kind: "agent".into(),
+        source: eidola_app_core::ParticipantSource::Referenced,
+        kind: eidola_app_core::ParticipantKind::Agent,
         label: "Surveyor".into(),
         model_ref: Some("gemma4-31b".into()),
         model_notices: Vec::new(),
@@ -10332,7 +10357,7 @@ fn a_room_the_reader_only_watches_offers_no_regenerate(cx: &mut TestAppContext) 
     let mut answer = probe_post("a1", "Low water at 06:12.");
     answer.action_type = eidola_app_core::ActionType::Inference;
     answer.participant = PostParticipant {
-        kind: "agent".into(),
+        kind: eidola_app_core::ParticipantKind::Agent,
         label: "Surveyor".into(),
     };
     cx.update(|cx| {
@@ -10383,8 +10408,8 @@ fn a_room_the_reader_belongs_to_keeps_its_verbs(cx: &mut TestAppContext) {
         eidola_app_core::ParticipantInfo {
             id: eidola_app_core::HUMAN_PARTICIPANT_ID.into(),
             scope: "global".into(),
-            source: "referenced".into(),
-            kind: "human".into(),
+            source: eidola_app_core::ParticipantSource::Referenced,
+            kind: eidola_app_core::ParticipantKind::Human,
             label: "User".into(),
             model_ref: None,
             model_notices: Vec::new(),
@@ -10398,8 +10423,8 @@ fn a_room_the_reader_belongs_to_keeps_its_verbs(cx: &mut TestAppContext) {
         eidola_app_core::ParticipantInfo {
             id: "agent-a".into(),
             scope: "global".into(),
-            source: "referenced".into(),
-            kind: "agent".into(),
+            source: eidola_app_core::ParticipantSource::Referenced,
+            kind: eidola_app_core::ParticipantKind::Agent,
             label: "Surveyor".into(),
             model_ref: Some("gemma4-31b".into()),
             model_notices: Vec::new(),
@@ -10431,7 +10456,7 @@ fn a_room_the_reader_belongs_to_keeps_its_verbs(cx: &mut TestAppContext) {
     let mut answer = probe_post("a1", "Low water at 06:12.");
     answer.action_type = eidola_app_core::ActionType::Inference;
     answer.participant = PostParticipant {
-        kind: "agent".into(),
+        kind: eidola_app_core::ParticipantKind::Agent,
         label: "Surveyor".into(),
     };
     cx.update(|cx| {
@@ -10488,7 +10513,7 @@ fn the_acting_gate_converges_and_its_interim_withholds(cx: &mut TestAppContext) 
     answer.action_type = eidola_app_core::ActionType::Inference;
     answer.model = Some("gemma4-31b".into());
     answer.participant = PostParticipant {
-        kind: "agent".into(),
+        kind: eidola_app_core::ParticipantKind::Agent,
         label: "Surveyor".into(),
     };
     cx.update(|cx| {
@@ -10517,8 +10542,8 @@ fn the_acting_gate_converges_and_its_interim_withholds(cx: &mut TestAppContext) 
                 vec![eidola_app_core::ParticipantInfo {
                     id: "agent-a".into(),
                     scope: "global".into(),
-                    source: "referenced".into(),
-                    kind: "agent".into(),
+                    source: eidola_app_core::ParticipantSource::Referenced,
+                    kind: eidola_app_core::ParticipantKind::Agent,
                     label: "Surveyor".into(),
                     model_ref: Some("gemma4-31b".into()),
                     model_notices: Vec::new(),
@@ -10592,7 +10617,7 @@ fn a_brief_wears_no_backend_and_an_answer_still_does(cx: &mut TestAppContext) {
     brief.action_type = eidola_app_core::ActionType::Brief;
     brief.model = None;
     brief.participant = PostParticipant {
-        kind: "agent".into(),
+        kind: eidola_app_core::ParticipantKind::Agent,
         label: "Navigator".into(),
     };
     let mut answer = probe_post("a2", "Low water at 06:12.");
@@ -10600,7 +10625,7 @@ fn a_brief_wears_no_backend_and_an_answer_still_does(cx: &mut TestAppContext) {
     answer.parent_action_id = Some("a1".into());
     answer.model = Some("gemma4-31b".into());
     answer.participant = PostParticipant {
-        kind: "agent".into(),
+        kind: eidola_app_core::ParticipantKind::Agent,
         label: "Surveyor".into(),
     };
     cx.update(|cx| {
@@ -10718,7 +10743,7 @@ fn a_retained_roster_still_answers_the_acting_gate(cx: &mut TestAppContext) {
     answer.action_type = eidola_app_core::ActionType::Inference;
     answer.model = Some("gemma4-31b".into());
     answer.participant = PostParticipant {
-        kind: "agent".into(),
+        kind: eidola_app_core::ParticipantKind::Agent,
         label: "Surveyor".into(),
     };
     cx.update(|cx| {
@@ -10732,8 +10757,8 @@ fn a_retained_roster_still_answers_the_acting_gate(cx: &mut TestAppContext) {
     let agent_roster = vec![eidola_app_core::ParticipantInfo {
         id: "agent-a".into(),
         scope: "global".into(),
-        source: "referenced".into(),
-        kind: "agent".into(),
+        source: eidola_app_core::ParticipantSource::Referenced,
+        kind: eidola_app_core::ParticipantKind::Agent,
         label: "Surveyor".into(),
         model_ref: Some("gemma4-31b".into()),
         model_notices: Vec::new(),
@@ -10810,8 +10835,8 @@ fn a_retained_roster_still_answers_the_acting_gate(cx: &mut TestAppContext) {
             with_human.push(eidola_app_core::ParticipantInfo {
                 id: eidola_app_core::HUMAN_PARTICIPANT_ID.into(),
                 scope: "global".into(),
-                source: "referenced".into(),
-                kind: "human".into(),
+                source: eidola_app_core::ParticipantSource::Referenced,
+                kind: eidola_app_core::ParticipantKind::Human,
                 label: "User".into(),
                 model_ref: None,
                 model_notices: Vec::new(),
@@ -10858,21 +10883,21 @@ fn a_conversations_turn_states_speak_the_readers_language(cx: &mut TestAppContex
     let mut answer = probe_post("a1", "Low water at 06:12 and 18:41.");
     answer.action_type = eidola_app_core::ActionType::Inference;
     answer.participant = PostParticipant {
-        kind: "agent".into(),
+        kind: eidola_app_core::ParticipantKind::Agent,
         label: "Surveyor".into(),
     };
     let mut second = probe_post("a2", "And high water at 12:26.");
     second.action_type = eidola_app_core::ActionType::Inference;
     second.parent_action_id = Some("a1".into());
     second.participant = PostParticipant {
-        kind: "agent".into(),
+        kind: eidola_app_core::ParticipantKind::Agent,
         label: "Surveyor".into(),
     };
     let mut third = probe_post("a3", "Springs run through to Sunday, and the range");
     third.action_type = eidola_app_core::ActionType::Inference;
     third.parent_action_id = Some("a2".into());
     third.participant = PostParticipant {
-        kind: "agent".into(),
+        kind: eidola_app_core::ParticipantKind::Agent,
         label: "Surveyor".into(),
     };
     cx.update(|cx| {
@@ -10975,71 +11000,127 @@ fn space_highlight_picker_names_a_cross_space_referencer(cx: &mut TestAppContext
 
     const LONG_TITLE: &str = "Everything we worked out about spring tides, the moon's declination, and \
          why the harbour empties twice";
-    let incoming = |action: &str, kind: &str, label: &str, title: Option<&str>| {
-        eidola_app_core::IncomingReference {
-            action_id: action.into(),
-            item_id: format!("item-of-{}", action),
-            space_id: format!("space-of-{action}"),
-            ordinal: 1,
-            content_block_id: Some("b1".into()),
-            range_start: Some(4),
-            range_end: Some(15),
-            annotation: None,
-            created_at: 0,
-            author_label: label.into(),
-            author_kind: kind.into(),
-            space_title: title.map(str::to_string),
-        }
-    };
+    let incoming =
+        |action: &str, kind: eidola_app_core::ParticipantKind, label: &str, title: Option<&str>| {
+            eidola_app_core::IncomingReference {
+                action_id: action.into(),
+                item_id: format!("item-of-{}", action),
+                space_id: format!("space-of-{action}"),
+                ordinal: 1,
+                content_block_id: Some("b1".into()),
+                range_start: Some(4),
+                range_end: Some(15),
+                annotation: None,
+                created_at: 0,
+                author_label: label.into(),
+                author_kind: kind,
+                space_title: title.map(str::to_string),
+            }
+        };
     cx.update(|cx| {
         space.update(cx, |s, _| {
             s.seed_incoming_references_for_test(
                 "a1",
                 vec![
-                    incoming("a2", "human", "user", Some("Here")),
-                    incoming("x1", "agent", "Sofia", Some("Tides and the moon")),
+                    incoming(
+                        "a2",
+                        eidola_app_core::ParticipantKind::Human,
+                        "user",
+                        Some("Here"),
+                    ),
+                    incoming(
+                        "x1",
+                        eidola_app_core::ParticipantKind::Agent,
+                        "Sofia",
+                        Some("Tides and the moon"),
+                    ),
                     // The finding: the **same author**, quoting the same
                     // passage from a second conversation. Named by the author
                     // alone these two rows read alike and open different
                     // windows.
-                    incoming("x2", "agent", "Sofia", Some("Spring tides")),
-                    incoming("x3", "human", "", Some("A note to myself")),
-                    incoming("x4", "human", "", None),
-                    incoming("x5", "tool", "  ", Some("Harness output")),
-                    incoming("x6", "tool", "  ", None),
+                    incoming(
+                        "x2",
+                        eidola_app_core::ParticipantKind::Agent,
+                        "Sofia",
+                        Some("Spring tides"),
+                    ),
+                    incoming(
+                        "x3",
+                        eidola_app_core::ParticipantKind::Human,
+                        "",
+                        Some("A note to myself"),
+                    ),
+                    incoming("x4", eidola_app_core::ParticipantKind::Human, "", None),
+                    incoming(
+                        "x5",
+                        eidola_app_core::ParticipantKind::Tool,
+                        "  ",
+                        Some("Harness output"),
+                    ),
+                    incoming("x6", eidola_app_core::ParticipantKind::Tool, "  ", None),
                     // The discriminator is itself non-unique: a title is
                     // neither required nor unique, so one author can reach
                     // this picker from two conversations that share a name —
                     // and from two that have none.
-                    incoming("x7", "agent", "Sofia", Some("Spring tides")),
-                    incoming("x8", "agent", "Mara", None),
-                    incoming("x9", "agent", "Mara", None),
+                    incoming(
+                        "x7",
+                        eidola_app_core::ParticipantKind::Agent,
+                        "Sofia",
+                        Some("Spring tides"),
+                    ),
+                    incoming("x8", eidola_app_core::ParticipantKind::Agent, "Mara", None),
+                    incoming("x9", eidola_app_core::ParticipantKind::Agent, "Mara", None),
                     // And the shape that beat the first numbering pass: a
                     // duplicated title beside a conversation *literally
                     // named* what numbering the duplicate would produce.
                     // Numbering the pair alone turns the first of them into
                     // "…, in Ebb (1)" — the third row's own text.
-                    incoming("y1", "agent", "Iris", Some("Ebb")),
-                    incoming("y2", "agent", "Iris", Some("Ebb")),
-                    incoming("y3", "agent", "Iris", Some("Ebb (1)")),
+                    incoming(
+                        "y1",
+                        eidola_app_core::ParticipantKind::Agent,
+                        "Iris",
+                        Some("Ebb"),
+                    ),
+                    incoming(
+                        "y2",
+                        eidola_app_core::ParticipantKind::Agent,
+                        "Iris",
+                        Some("Ebb"),
+                    ),
+                    incoming(
+                        "y3",
+                        eidola_app_core::ParticipantKind::Agent,
+                        "Iris",
+                        Some("Ebb (1)"),
+                    ),
                     // And a collision whose shared prefix is longer than the
                     // row: the number is what tells these apart, and a number
                     // inside the truncating text tells nobody anything.
-                    incoming("z1", "agent", "Wren", Some(LONG_TITLE)),
-                    incoming("z2", "agent", "Wren", Some(LONG_TITLE)),
+                    incoming(
+                        "z1",
+                        eidola_app_core::ParticipantKind::Agent,
+                        "Wren",
+                        Some(LONG_TITLE),
+                    ),
+                    incoming(
+                        "z2",
+                        eidola_app_core::ParticipantKind::Agent,
+                        "Wren",
+                        Some(LONG_TITLE),
+                    ),
                     // And the round-5 shape: two conversations whose names
                     // are *different strings* that part company only past the
                     // row's cutoff. Numbering keyed on the full label finds
                     // nothing to number and paints two identical rows.
                     incoming(
                         "w1",
-                        "agent",
+                        eidola_app_core::ParticipantKind::Agent,
                         "Bede",
                         Some(&format!("{LONG_TITLE}, part one")),
                     ),
                     incoming(
                         "w2",
-                        "agent",
+                        eidola_app_core::ParticipantKind::Agent,
                         "Bede",
                         Some(&format!("{LONG_TITLE}, part two")),
                     ),
@@ -11205,7 +11286,7 @@ fn a_post_being_regenerated_keeps_its_node_and_loses_only_its_text(cx: &mut Test
     let mut answer = probe_post("a1", "Low water at 06:12 and 18:41.");
     answer.action_type = eidola_app_core::ActionType::Inference;
     answer.participant = PostParticipant {
-        kind: "agent".into(),
+        kind: eidola_app_core::ParticipantKind::Agent,
         label: "Surveyor".into(),
     };
     cx.update(|cx| {
@@ -12930,7 +13011,7 @@ fn a_cut_off_answer_offers_continue_where_it_can_be_continued(cx: &mut TestAppCo
     let space = view.read_with(cx, |v, _| v.space().clone());
 
     let agent = || PostParticipant {
-        kind: "agent".into(),
+        kind: eidola_app_core::ParticipantKind::Agent,
         label: "Surveyor".into(),
     };
     let mut continuable = probe_post("a1", "The tides are driven by");

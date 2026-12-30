@@ -211,7 +211,7 @@ fn fixture_user_post(action_id: &str, text: &str) -> PostNode {
         item_id: format!("item-{action_id}"),
         parent_action_id: None,
         participant: PostParticipant {
-            kind: "human".into(),
+            kind: eidola_app_core::ParticipantKind::Human,
             label: "user".into(),
         },
         action_type: eidola_app_core::ActionType::UserInput,
@@ -3272,7 +3272,11 @@ fn open_floating_composer_for_target(
         item_id: format!("item-{aid}"),
         parent_action_id: parent.map(Into::into),
         participant: PostParticipant {
-            kind: if user { "human".into() } else { "agent".into() },
+            kind: if user {
+                eidola_app_core::ParticipantKind::Human
+            } else {
+                eidola_app_core::ParticipantKind::Agent
+            },
             label: if user { "You".into() } else { "kimi".into() },
         },
         action_type: if user {
@@ -3512,9 +3516,9 @@ fn space_composer_dock_shadow_is_stable_cold(cx: &mut TestAppContext) {
         parent_action_id: parent.map(Into::into),
         participant: PostParticipant {
             kind: if role_user {
-                "human".into()
+                eidola_app_core::ParticipantKind::Human
             } else {
-                "agent".into()
+                eidola_app_core::ParticipantKind::Agent
             },
             label: if role_user {
                 "You".into()
@@ -3612,7 +3616,7 @@ fn space_resize_above_column_cap_does_not_churn_height_cache(cx: &mut TestAppCon
         item_id: format!("item-{aid}"),
         parent_action_id: parent.map(Into::into),
         participant: PostParticipant {
-            kind: "human".into(),
+            kind: eidola_app_core::ParticipantKind::Human,
             label: "You".into(),
         },
         action_type: eidola_app_core::ActionType::UserInput,
@@ -4047,7 +4051,10 @@ fn space_submit_appends_user_streams_and_consumes_draft(cx: &mut TestAppContext)
         assert!(!v.has_active_draft_for_test());
         let space = v.space().read(cx);
         assert!(space.is_streaming(), "submit enters the streaming state");
-        assert_eq!(space.messages()[0].message.role, "user");
+        assert_eq!(
+            space.messages()[0].message.role,
+            eidola_app_core::PostRole::User
+        );
         assert_eq!(space.messages()[0].message.content, "hello space");
     });
 }
@@ -4566,8 +4573,8 @@ fn agent_participant(id: &str, label: &str) -> eidola_app_core::ParticipantInfo 
     eidola_app_core::ParticipantInfo {
         id: id.into(),
         scope: "space".into(),
-        source: "owned".into(),
-        kind: "agent".into(),
+        source: eidola_app_core::ParticipantSource::Owned,
+        kind: eidola_app_core::ParticipantKind::Agent,
         label: label.into(),
         model_ref: Some("kimi-k2-6".into()),
         model_notices: Vec::new(),
@@ -5615,7 +5622,7 @@ fn fixture_assistant_post(action_id: &str, text: &str) -> PostNode {
     let mut p = fixture_user_post(action_id, text);
     p.action_type = eidola_app_core::ActionType::Inference;
     p.participant = PostParticipant {
-        kind: "agent".into(),
+        kind: eidola_app_core::ParticipantKind::Agent,
         label: "kimi-k2".into(),
     };
     p.model = Some("kimi-k2".into());
@@ -5703,7 +5710,11 @@ fn space_composer_edit_arms_caret_scroll_into_view(cx: &mut TestAppContext) {
         item_id: format!("item-{aid}"),
         parent_action_id: parent.map(Into::into),
         participant: PostParticipant {
-            kind: if user { "human".into() } else { "agent".into() },
+            kind: if user {
+                eidola_app_core::ParticipantKind::Human
+            } else {
+                eidola_app_core::ParticipantKind::Agent
+            },
             label: if user { "You".into() } else { "kimi".into() },
         },
         action_type: if user {
@@ -5817,7 +5828,11 @@ fn space_scrolled_floating_composer_glides_to_its_top_by_the_dock(cx: &mut TestA
         item_id: format!("item-{aid}"),
         parent_action_id: parent.map(Into::into),
         participant: PostParticipant {
-            kind: if user { "human".into() } else { "agent".into() },
+            kind: if user {
+                eidola_app_core::ParticipantKind::Human
+            } else {
+                eidola_app_core::ParticipantKind::Agent
+            },
             label: if user { "You".into() } else { "kimi".into() },
         },
         action_type: if user {
@@ -6370,7 +6385,7 @@ fn space_stale_initial_load_does_not_replace_submitted_prompt(cx: &mut TestAppCo
     space.update(cx, |s, cx| {
         let applied = s.apply_loaded_transcript_for_test(
             vec![SpaceMessage {
-                role: "user".into(),
+                role: eidola_app_core::PostRole::User,
                 content: "old prompt".into(),
             }],
             cx,
@@ -7137,7 +7152,7 @@ fn space_persisted_thinking_block_renders_the_disclosure(cx: &mut TestAppContext
     reply.parent_action_id = Some("a1".into());
     reply.action_type = eidola_app_core::ActionType::Inference;
     reply.participant = PostParticipant {
-        kind: "agent".into(),
+        kind: eidola_app_core::ParticipantKind::Agent,
         label: "gemma4-31b".into(),
     };
     // The persisted pair, in the order `persist_turn` writes them.
@@ -9141,7 +9156,7 @@ fn inspector_participants_work_on_a_fresh_space_with_no_posts(cx: &mut TestAppCo
     let agent = stores.participants.read_with(cx, |s, _| {
         s.list(&space)
             .iter()
-            .find(|p| p.kind == "agent")
+            .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
             .expect("the default template seeds one agent")
             .id
             .clone()
@@ -9188,7 +9203,7 @@ fn inspector_participant_system_prompt_round_trips(cx: &mut TestAppContext) {
     let agent = stores.participants.read_with(cx, |s, _| {
         s.list(&space)
             .iter()
-            .find(|p| p.kind == "agent")
+            .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
             .expect("the default template seeds one agent")
             .id
             .clone()
@@ -9282,7 +9297,7 @@ fn an_agents_seed_is_set_refused_and_cleared_in_its_editor(cx: &mut TestAppConte
         .block_on(core.list_space_participants(space.clone()))
         .unwrap()
         .into_iter()
-        .find(|p| p.kind == "agent")
+        .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
         .expect("the default template seeds one agent");
     assert_eq!(agent.seed, None);
     let (window, view) = open_participants_inspector(cx, &stores, &space);
@@ -9302,7 +9317,7 @@ fn an_agents_seed_is_set_refused_and_cleared_in_its_editor(cx: &mut TestAppConte
                 if v.inspector_editing_participant() != Some(agent_id.as_str()) {
                     v.inspector_toggle_participant(&agent_id, window, cx);
                 }
-                if agent.source == "referenced" {
+                if agent.source == eidola_app_core::ParticipantSource::Referenced {
                     v.inspector_set_edit_mode(EditMode::Everywhere, window, cx);
                 }
             });
@@ -9374,9 +9389,9 @@ fn a_save_racing_a_weights_switch_keeps_the_newer_pin(cx: &mut TestAppContext) {
         .block_on(core.list_space_participants(space.clone()))
         .unwrap()
         .into_iter()
-        .find(|p| p.kind == "agent")
+        .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
         .expect("the default template seeds one agent");
-    if agent.source == "referenced" {
+    if agent.source == eidola_app_core::ParticipantSource::Referenced {
         core.runtime()
             .block_on(core.set_space_participant_override(
                 space.clone(),
@@ -9477,9 +9492,13 @@ fn a_share_racing_a_weights_switch_keeps_the_newer_pin(cx: &mut TestAppContext) 
         .block_on(core.list_space_participants(space.clone()))
         .unwrap()
         .into_iter()
-        .find(|p| p.kind == "agent")
+        .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
         .expect("the default template seeds one agent");
-    assert_eq!(agent.source, "owned", "the seeded agent starts space-owned");
+    assert_eq!(
+        agent.source,
+        eidola_app_core::ParticipantSource::Owned,
+        "the seeded agent starts space-owned"
+    );
     core.runtime()
         .block_on(core.update_space_participant(
             agent.id.clone(),
@@ -9529,9 +9548,9 @@ fn a_share_racing_a_weights_switch_keeps_the_newer_pin(cx: &mut TestAppContext) 
 
     wait_until(cx, "both writes settled", |cx| {
         stores.participants.read_with(cx, |s, _| {
-            s.list(&space)
-                .iter()
-                .any(|p| p.id == agent_id && p.source == "referenced")
+            s.list(&space).iter().any(|p| {
+                p.id == agent_id && p.source == eidola_app_core::ParticipantSource::Referenced
+            })
         })
     });
     let stored = core
@@ -9541,7 +9560,11 @@ fn a_share_racing_a_weights_switch_keeps_the_newer_pin(cx: &mut TestAppContext) 
         .into_iter()
         .find(|p| p.id == agent_id)
         .unwrap();
-    assert_eq!(stored.source, "referenced", "the share landed");
+    assert_eq!(
+        stored.source,
+        eidola_app_core::ParticipantSource::Referenced,
+        "the share landed"
+    );
     assert_eq!(
         stored.model_ref.as_deref(),
         Some(new_pin.as_str()),
@@ -9647,9 +9670,9 @@ fn an_empty_name_override_saves_and_a_blank_own_name_is_refused(cx: &mut TestApp
     };
     let agent = roster(&space)
         .into_iter()
-        .find(|p| p.kind == "agent")
+        .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
         .expect("the default template seeds one agent");
-    assert_eq!(agent.source, "owned");
+    assert_eq!(agent.source, eidola_app_core::ParticipantSource::Owned);
     let id = agent.id.clone();
     let (window, view) = open_participants_inspector(cx, &stores, &space);
     wait_until(cx, "participants load", |cx| {
@@ -9701,9 +9724,11 @@ fn an_empty_name_override_saves_and_a_blank_own_name_is_refused(cx: &mut TestApp
     });
     wait_until(cx, "the empty override loads", |cx| {
         stores.participants.read_with(cx, |s, _| {
-            s.list(&space)
-                .iter()
-                .any(|p| p.id == id && p.source == "referenced" && p.label.is_empty())
+            s.list(&space).iter().any(|p| {
+                p.id == id
+                    && p.source == eidola_app_core::ParticipantSource::Referenced
+                    && p.label.is_empty()
+            })
         })
     });
 
@@ -9772,12 +9797,13 @@ fn inspector_sharing_an_agent_promotes_it_in_place(cx: &mut TestAppContext) {
     let before = stores.participants.read_with(cx, |s, _| {
         s.list(&space)
             .iter()
-            .find(|p| p.kind == "agent")
+            .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
             .expect("the default template seeds one agent")
             .clone()
     });
     assert_eq!(
-        before.source, "owned",
+        before.source,
+        eidola_app_core::ParticipantSource::Owned,
         "the seeded agent starts space-owned"
     );
     let agent = before.id.clone();
@@ -9806,9 +9832,9 @@ fn inspector_sharing_an_agent_promotes_it_in_place(cx: &mut TestAppContext) {
             s.list(&space)
                 .iter()
                 .find(|p| p.id == agent)
-                .map(|p| p.source.clone())
+                .map(|p| p.source)
         }),
-        Some("owned".to_string()),
+        Some(eidola_app_core::ParticipantSource::Owned),
         "declining the confirmation shares nothing"
     );
 
@@ -9828,9 +9854,9 @@ fn inspector_sharing_an_agent_promotes_it_in_place(cx: &mut TestAppContext) {
 
     wait_until(cx, "the share lands", |cx| {
         stores.participants.read_with(cx, |s, _| {
-            s.list(&space)
-                .iter()
-                .any(|p| p.id == agent && p.source == "referenced")
+            s.list(&space).iter().any(|p| {
+                p.id == agent && p.source == eidola_app_core::ParticipantSource::Referenced
+            })
         })
     });
     let after = stores.participants.read_with(cx, |s, _| {
@@ -9875,7 +9901,7 @@ fn inspector_sharing_a_dirty_editor_shares_the_persona_on_screen(cx: &mut TestAp
     let before = stores.participants.read_with(cx, |s, _| {
         s.list(&space)
             .iter()
-            .find(|p| p.kind == "agent")
+            .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
             .expect("the default template seeds one agent")
             .clone()
     });
@@ -9921,9 +9947,9 @@ fn inspector_sharing_a_dirty_editor_shares_the_persona_on_screen(cx: &mut TestAp
 
     wait_until(cx, "the share lands", |cx| {
         stores.participants.read_with(cx, |s, _| {
-            s.list(&space)
-                .iter()
-                .any(|p| p.id == agent && p.source == "referenced")
+            s.list(&space).iter().any(|p| {
+                p.id == agent && p.source == eidola_app_core::ParticipantSource::Referenced
+            })
         })
     });
     let after = stores.participants.read_with(cx, |s, _| {
@@ -9980,7 +10006,7 @@ fn inspector_hands_the_keyboard_back_when_a_form_closes(cx: &mut TestAppContext)
     let agent = stores.participants.read_with(cx, |s, _| {
         s.list(&space)
             .iter()
-            .find(|p| p.kind == "agent")
+            .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
             .expect("the default template seeds one agent")
             .id
             .clone()
@@ -10148,12 +10174,12 @@ fn inspector_editor_retires_when_its_row_stops_being_what_it_was_seeded_as(
     let before = stores.participants.read_with(cx, |s, _| {
         s.list(&space)
             .iter()
-            .find(|p| p.kind == "agent")
+            .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
             .expect("the default template seeds one agent")
             .clone()
     });
     let agent = before.id.clone();
-    assert_eq!(before.source, "owned");
+    assert_eq!(before.source, eidola_app_core::ParticipantSource::Owned);
 
     cx.update_window(window, |_, window, cx| {
         view.update(cx, |v, cx| {
@@ -10187,9 +10213,9 @@ fn inspector_editor_retires_when_its_row_stops_being_what_it_was_seeded_as(
         .update(cx, |s, cx| s.refresh(space.clone(), cx));
     wait_until(cx, "the roster re-lists it as shared", |cx| {
         stores.participants.read_with(cx, |s, _| {
-            s.list(&space)
-                .iter()
-                .any(|p| p.id == agent && p.source == "referenced")
+            s.list(&space).iter().any(|p| {
+                p.id == agent && p.source == eidola_app_core::ParticipantSource::Referenced
+            })
         })
     });
     draw_window(cx, window);
@@ -10262,7 +10288,7 @@ fn a_shared_agents_notebook_stays_out_of_the_library(cx: &mut TestAppContext) {
     let agent = stores.participants.read_with(cx, |s, _| {
         s.list(&space)
             .iter()
-            .find(|p| p.kind == "agent")
+            .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
             .expect("the default template seeds one agent")
             .id
             .clone()
@@ -10272,9 +10298,9 @@ fn a_shared_agents_notebook_stays_out_of_the_library(cx: &mut TestAppContext) {
     });
     wait_until(cx, "the share lands", |cx| {
         stores.participants.read_with(cx, |s, _| {
-            s.list(&space)
-                .iter()
-                .any(|p| p.id == agent && p.source == "referenced")
+            s.list(&space).iter().any(|p| {
+                p.id == agent && p.source == eidola_app_core::ParticipantSource::Referenced
+            })
         })
     });
 
@@ -10310,7 +10336,7 @@ fn share_the_seeded_agent(cx: &mut TestAppContext, stores: &Stores, space: &str)
     let agent = stores.participants.read_with(cx, |s, _| {
         s.list(space)
             .iter()
-            .find(|p| p.kind == "agent")
+            .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
             .expect("the default template seeds one agent")
             .id
             .clone()
@@ -10324,9 +10350,9 @@ fn share_the_seeded_agent(cx: &mut TestAppContext, stores: &Stores, space: &str)
     // `a_participants_change_reaches_the_agent_library` (`tests/stores.rs`).
     wait_until(cx, "the promotion lands", |cx| {
         stores.participants.read_with(cx, |s, _| {
-            s.list(space)
-                .iter()
-                .any(|p| p.id == agent && p.source == "referenced")
+            s.list(space).iter().any(|p| {
+                p.id == agent && p.source == eidola_app_core::ParticipantSource::Referenced
+            })
         })
     });
     stores.agents.update(cx, |s, cx| s.refresh(cx));
@@ -10622,7 +10648,7 @@ fn agents_pane_hands_the_keyboard_back_when_its_editor_closes(cx: &mut TestAppCo
         .block_on(core_handle.list_space_participants(space_b.clone()))
         .expect("participants")
         .into_iter()
-        .find(|p| p.kind == "agent")
+        .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
         .expect("the seeded agent")
         .id;
     core_handle
@@ -11816,7 +11842,7 @@ fn space_post_footnote_removal_rides_the_edit_session(cx: &mut TestAppContext) {
             delegation_end: None,
             snippet: Some("some passage".into()),
             antecedent_author_label: "Ada".into(),
-            antecedent_author_kind: "agent".into(),
+            antecedent_author_kind: eidola_app_core::ParticipantKind::Agent,
         },
         eidola_app_core::PostReference {
             antecedent_action_id: "x2".into(),
@@ -11830,7 +11856,7 @@ fn space_post_footnote_removal_rides_the_edit_session(cx: &mut TestAppContext) {
             // guessing at a remap.
             snippet: None,
             antecedent_author_label: "Ada".into(),
-            antecedent_author_kind: "agent".into(),
+            antecedent_author_kind: eidola_app_core::ParticipantKind::Agent,
         },
     ];
     seed_quotable_space(&view, window, cx, vec![post]);
@@ -11979,7 +12005,7 @@ fn space_incoming_references_paint_highlights_and_navigate(cx: &mut TestAppConte
                         annotation: None,
                         created_at: 0,
                         author_label: "Ada".into(),
-                        author_kind: "agent".into(),
+                        author_kind: eidola_app_core::ParticipantKind::Agent,
                         space_title: None,
                     },
                     // A range past the block's end no longer maps: dropped,
@@ -11995,7 +12021,7 @@ fn space_incoming_references_paint_highlights_and_navigate(cx: &mut TestAppConte
                         annotation: None,
                         created_at: 0,
                         author_label: "Ada".into(),
-                        author_kind: "agent".into(),
+                        author_kind: eidola_app_core::ParticipantKind::Agent,
                         space_title: None,
                     },
                 ],
@@ -12063,7 +12089,7 @@ fn space_multiple_referencers_open_a_picker(cx: &mut TestAppContext) {
         annotation: None,
         created_at: 0,
         author_label: "Ada".into(),
-        author_kind: "agent".into(),
+        author_kind: eidola_app_core::ParticipantKind::Agent,
         space_title: None,
     };
     cx.update_window(window, |_, _, cx| {
@@ -14555,7 +14581,7 @@ fn space_an_open_picker_keeps_printables_out_of_the_conversation(cx: &mut TestAp
         annotation: None,
         created_at: 0,
         author_label: "Ada".into(),
-        author_kind: "agent".into(),
+        author_kind: eidola_app_core::ParticipantKind::Agent,
         space_title: None,
     };
     vcx.update(|_, cx| {
@@ -14637,7 +14663,7 @@ fn space_a_picker_follows_its_referrers_through_an_edit(cx: &mut TestAppContext)
         annotation: None,
         created_at: 0,
         author_label: label.into(),
-        author_kind: "agent".into(),
+        author_kind: eidola_app_core::ParticipantKind::Agent,
         space_title: Some("Tides".into()),
     };
     vcx.update(|_, cx| {
@@ -14752,7 +14778,7 @@ fn space_a_picker_survives_the_invalidation_that_repairs_it(cx: &mut TestAppCont
         annotation: None,
         created_at: 0,
         author_label: label.into(),
-        author_kind: "agent".into(),
+        author_kind: eidola_app_core::ParticipantKind::Agent,
         space_title: Some(title.to_string()),
     };
     vcx.update(|_, cx| {
@@ -14883,7 +14909,7 @@ fn space_a_picker_whose_referrers_vanish_gives_the_keyboard_back(cx: &mut TestAp
         annotation: None,
         created_at: 0,
         author_label: "Ada".into(),
-        author_kind: "agent".into(),
+        author_kind: eidola_app_core::ParticipantKind::Agent,
         space_title: None,
     };
     vcx.update(|_, cx| {
@@ -15969,8 +15995,8 @@ fn inspector_participants_stub_scene(
             vec![eidola_app_core::ParticipantInfo {
                 id: "agent-1".into(),
                 scope: "space".into(),
-                source: "owned".into(),
-                kind: "agent".into(),
+                source: eidola_app_core::ParticipantSource::Owned,
+                kind: eidola_app_core::ParticipantKind::Agent,
                 label: "Assistant".into(),
                 model_ref: Some("gemma4-31b".into()),
                 model_notices: Vec::new(),
@@ -16109,7 +16135,7 @@ fn space_inspector_a_participant_leaving_the_roster_retires_its_editor(cx: &mut 
     let agent = stores.participants.read_with(cx, |s, _| {
         s.list(&space)
             .iter()
-            .find(|p| p.kind == "agent")
+            .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
             .expect("a seeded agent")
             .id
             .clone()
@@ -16186,8 +16212,8 @@ fn space_inspector_typing_in_a_system_prompt_does_not_jump_to_the_composer(
             vec![eidola_app_core::ParticipantInfo {
                 id: "agent-1".into(),
                 scope: "space".into(),
-                source: "owned".into(),
-                kind: "agent".into(),
+                source: eidola_app_core::ParticipantSource::Owned,
+                kind: eidola_app_core::ParticipantKind::Agent,
                 label: "Assistant".into(),
                 model_ref: Some("gemma4-31b".into()),
                 model_notices: Vec::new(),
@@ -17473,7 +17499,7 @@ fn inspector_inviting_an_agent_from_another_space_shares_it_and_adds_it_here(
         .block_on(core.list_space_participants(elsewhere.clone()))
         .expect("participants")
         .into_iter()
-        .find(|p| p.kind == "agent")
+        .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
         .expect("the template seeds an agent there too");
 
     let (window, view) = open_participants_inspector(cx, &stores, &space);
@@ -17572,7 +17598,7 @@ fn inspector_the_invite_form_takes_the_keyboard_its_door_had(cx: &mut TestAppCon
         .block_on(core.list_space_participants(elsewhere.clone()))
         .expect("participants")
         .into_iter()
-        .find(|p| p.kind == "agent")
+        .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
         .expect("the template seeds an agent there too");
     let (window, view) = open_participants_inspector(cx, &stores, &space);
     wait_until(cx, "participants load", |cx| {
@@ -18019,7 +18045,7 @@ fn inspector_a_notebook_offers_no_grant_door(cx: &mut TestAppContext) {
         .block_on(core.list_space_participants(space.clone()))
         .expect("participants")
         .into_iter()
-        .find(|p| p.kind == "agent")
+        .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
         .expect("the template seeds an agent")
         .id;
     let notebook = core
@@ -18182,7 +18208,7 @@ fn inspector_withholds_the_grant_door_until_the_settings_say_what_this_space_is(
         .block_on(core.list_space_participants(space.clone()))
         .expect("participants")
         .into_iter()
-        .find(|p| p.kind == "agent")
+        .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
         .expect("the template seeds an agent")
         .id;
     let notebook = core
@@ -19234,8 +19260,8 @@ fn a_watching_reader_may_quote_elsewhere_but_not_here(cx: &mut TestAppContext) {
             vec![eidola_app_core::ParticipantInfo {
                 id: "agent-a".into(),
                 scope: "global".into(),
-                source: "referenced".into(),
-                kind: "agent".into(),
+                source: eidola_app_core::ParticipantSource::Referenced,
+                kind: eidola_app_core::ParticipantKind::Agent,
                 label: "Surveyor".into(),
                 model_ref: Some("gemma4-31b".into()),
                 model_notices: Vec::new(),
@@ -23592,7 +23618,7 @@ fn post_with_embed(action_id: &str, snippet: Option<&str>) -> PostNode {
         delegation_end: None,
         snippet: snippet.map(Into::into),
         antecedent_author_label: "Ada".into(),
-        antecedent_author_kind: "agent".into(),
+        antecedent_author_kind: eidola_app_core::ParticipantKind::Agent,
     }];
     post
 }

@@ -19,7 +19,7 @@ use gpui_component::Root;
 fn agent(id: &str, label: &str) -> ParticipantInfo {
     ParticipantInfo {
         id: id.into(),
-        kind: "agent".into(),
+        kind: eidola_app_core::ParticipantKind::Agent,
         label: label.into(),
         ..human()
     }
@@ -29,8 +29,8 @@ fn human() -> ParticipantInfo {
     ParticipantInfo {
         id: eidola_app_core::HUMAN_PARTICIPANT_ID.into(),
         scope: "global".into(),
-        source: "added".into(),
-        kind: "human".into(),
+        source: eidola_app_core::ParticipantSource::Referenced,
+        kind: eidola_app_core::ParticipantKind::Human,
         label: "user".into(),
         model_ref: None,
         model_notices: Vec::new(),
@@ -50,7 +50,11 @@ fn post(id: &str, parent: Option<&str>, agent: Option<&str>, text: &str) -> Post
         item_id: format!("item-{id}"),
         parent_action_id: parent.map(Into::into),
         participant: PostParticipant {
-            kind: if agent.is_some() { "agent" } else { "human" }.into(),
+            kind: if agent.is_some() {
+                eidola_app_core::ParticipantKind::Agent
+            } else {
+                eidola_app_core::ParticipantKind::Human
+            },
             label: agent.unwrap_or("user").into(),
         },
         action_type: if agent.is_some() {
@@ -1035,7 +1039,7 @@ fn quote(ordinal: i64, snippet: Option<&str>) -> PostReference {
         delegation_end: None,
         snippet: snippet.map(Into::into),
         antecedent_author_label: "Ada".into(),
-        antecedent_author_kind: "agent".into(),
+        antecedent_author_kind: eidola_app_core::ParticipantKind::Agent,
     }
 }
 
@@ -1085,7 +1089,7 @@ fn the_posts_quoting_a_passage_are_readable(cx: &mut TestAppContext) {
         annotation: None,
         created_at: 0,
         author_label: author.into(),
-        author_kind: "agent".into(),
+        author_kind: eidola_app_core::ParticipantKind::Agent,
         space_title: Some(title.into()),
     };
     cx.update(|cx| {
@@ -1275,7 +1279,7 @@ fn open_quoted(
         annotation: None,
         created_at: 0,
         author_label: "Sofia".into(),
-        author_kind: "agent".into(),
+        author_kind: eidola_app_core::ParticipantKind::Agent,
         space_title: Some("Spring tides".into()),
     };
     let space = view.read_with(cx, |v, _| v.space().clone());
@@ -1861,7 +1865,7 @@ fn an_agent_without_a_name_here_is_named_the_same_everywhere(cx: &mut TestAppCon
     let _guard = probes_on();
     let mut unnamed = agent("sofia", "");
     unnamed.scope = "global".into();
-    unnamed.source = "referenced".into();
+    unnamed.source = eidola_app_core::ParticipantSource::Referenced;
     let mut reader = human();
     reader.label = String::new();
     let mut question = post("a1", None, None, "a kestrel?");

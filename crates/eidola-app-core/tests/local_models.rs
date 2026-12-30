@@ -1332,7 +1332,7 @@ fn local_chat_with_missing_model_is_typed_error() {
             .block_on(core.get_space_messages(spaces[0].id.clone()))
             .expect("messages");
         assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].role, eidola_app_core::PostRole::User);
     });
 }
 

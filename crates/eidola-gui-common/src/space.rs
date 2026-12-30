@@ -30,6 +30,7 @@
 //! react *semantically* (e.g. tail-scroll only on `StreamDelta`) on top of the
 //! plain `cx.observe` re-render path.
 
+use eidola_app_core::{ParticipantKind, PostRole};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -232,7 +233,7 @@ impl ChatMessageView {
     /// and test fixtures). The author is derived from the role; the post ids
     /// are unknown until the row is reloaded from the tree.
     pub fn new(message: SpaceMessage) -> Self {
-        let author = Author::of_role(&message.role);
+        let author = Author::of_role(message.role);
         Self {
             message,
             author,
@@ -265,16 +266,15 @@ impl ChatMessageView {
     /// spans that back a selection→quote carry only text blocks).
     pub fn from_post(node: PostNode) -> Self {
         let role = match node.action_type {
-            ActionType::UserInput => "user",
-            ActionType::Inference => "assistant",
-            ActionType::Error => "error",
+            ActionType::UserInput => PostRole::User,
+            ActionType::Inference => PostRole::Assistant,
+            ActionType::Error => PostRole::Error,
             // An agent-authored post that was not inferred — today the `brief`
             // that opens a delegated conversation. Its author is an agent, so
             // it belongs in the same column under the same byline; what it is
             // not is a *response*, which `regenerable` below is what records.
-            _ => "assistant",
-        }
-        .to_string();
+            _ => PostRole::Assistant,
+        };
         // Mirrors the core's own rule for `regenerate` (an `inference` tip), so
         // the affordance and the refusal cannot disagree.
         let regenerable = node.action_type == ActionType::Inference;
@@ -302,7 +302,7 @@ impl ChatMessageView {
                 _ => {}
             }
         }
-        let author = Author::of(&node.participant.kind, &node.participant.label);
+        let author = Author::of(node.participant.kind, &node.participant.label);
         Self {
             message: SpaceMessage { role, content },
             author,
@@ -357,24 +357,25 @@ pub enum Author {
 
 impl Author {
     /// The author a participant's `(kind, label)` pair names.
-    pub fn of(kind: &str, label: &str) -> Self {
+    pub fn of(kind: ParticipantKind, label: &str) -> Self {
         let label = label.trim();
         match kind {
-            "human" if label.is_empty() || label.eq_ignore_ascii_case("user") => Self::You,
-            "agent" if label.is_empty() => Self::Eidola,
-            "system" => Self::System,
+            ParticipantKind::Human if label.is_empty() || label.eq_ignore_ascii_case("user") => {
+                Self::You
+            }
+            ParticipantKind::Agent if label.is_empty() => Self::Eidola,
+            ParticipantKind::System => Self::System,
             _ if !label.is_empty() => Self::Named(label.to_string()),
             _ => Self::Nobody,
         }
     }
 
     /// The author of a synthetic row, from its chat role.
-    fn of_role(role: &str) -> Self {
+    fn of_role(role: PostRole) -> Self {
         match role {
-            "user" => Self::You,
-            "assistant" => Self::Eidola,
-            "error" => Self::Error,
-            _ => Self::Nobody,
+            PostRole::User => Self::You,
+            PostRole::Assistant => Self::Eidola,
+            PostRole::Error => Self::Error,
         }
     }
 
@@ -409,7 +410,7 @@ impl Author {
 /// **Not for an editor's field.** A Name input edits the stored label and its
 /// value is written back, so seeding it from the presentation rule would rename
 /// the participant to its own display name on the next Save.
-pub fn display_name_for_participant(kind: &str, label: &str, cx: &App) -> String {
+pub fn display_name_for_participant(kind: ParticipantKind, label: &str, cx: &App) -> String {
     Author::of(kind, label)
         .name(cx)
         .map_or_else(|| label.trim().to_string(), |name| name.to_string())
@@ -434,7 +435,7 @@ fn views_from_nodes(nodes: Vec<PostNode>) -> Vec<ChatMessageView> {
 /// dance and no visible flash.
 fn optimistic_user_turn(prompt: &str, reply_to: Option<&str>) -> ChatMessageView {
     let mut view = ChatMessageView::new(SpaceMessage {
-        role: "user".to_string(),
+        role: PostRole::User,
         content: prompt.to_string(),
     });
     view.parent_action_id = reply_to.map(str::to_string);
@@ -1871,7 +1872,7 @@ impl Space {
                 None => next
                     .iter_mut()
                     .rev()
-                    .find(|e| e.message.role == "assistant"),
+                    .find(|e| e.message.role == PostRole::Assistant),
             };
             if let Some(entry) = target {
                 entry.reasoning = Some(reasoning);

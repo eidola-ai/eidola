@@ -14,7 +14,7 @@ use eidola_app_core::{DelegationEnd, PostBlock, PostNode, PostParticipant, PostR
 #[allow(clippy::too_many_arguments)]
 pub fn fixture_post(
     action_id: &str,
-    kind: &str,
+    kind: eidola_app_core::ParticipantKind,
     label: &str,
     action_type: eidola_app_core::ActionType,
     text: &str,
@@ -27,15 +27,15 @@ pub fn fixture_post(
         item_id: format!("item-{action_id}"),
         parent_action_id: None,
         participant: PostParticipant {
-            kind: kind.into(),
+            kind,
             label: label.into(),
         },
         action_type,
         generation: generation_count - 1,
         generation_count,
         is_current: true,
-        model: (kind == "agent").then(|| label.to_string()),
-        credits_consumed: (kind == "agent").then_some(700),
+        model: (kind == eidola_app_core::ParticipantKind::Agent).then(|| label.to_string()),
+        credits_consumed: (kind == eidola_app_core::ParticipantKind::Agent).then_some(700),
         relation: (depth > 0 || is_branch).then(|| "reply".to_string()),
         depth,
         is_branch,
@@ -126,12 +126,12 @@ pub fn kitchen_sink_posts() -> Vec<PostNode> {
         delegation_end: None,
         snippet: None,
         antecedent_author_label: "Ada".into(),
-        antecedent_author_kind: "agent".into(),
+        antecedent_author_kind: eidola_app_core::ParticipantKind::Agent,
     };
 
     // (action_id, item_id, kind, label, type, depth, is_branch, parent, gen, refs, content)
     let post = |action_id: &str,
-                kind: &str,
+                kind: eidola_app_core::ParticipantKind,
                 label: &str,
                 atype: eidola_app_core::ActionType,
                 depth: usize,
@@ -156,7 +156,7 @@ pub fn kitchen_sink_posts() -> Vec<PostNode> {
         // Spine.
         post(
             "a1",
-            "human",
+            eidola_app_core::ParticipantKind::Human,
             "user",
             eidola_app_core::ActionType::UserInput,
             0,
@@ -174,7 +174,7 @@ pub fn kitchen_sink_posts() -> Vec<PostNode> {
         ),
         post(
             "a2",
-            "agent",
+            eidola_app_core::ParticipantKind::Agent,
             "kimi-k2",
             eidola_app_core::ActionType::Inference,
             0,
@@ -187,7 +187,7 @@ pub fn kitchen_sink_posts() -> Vec<PostNode> {
         ),
         post(
             "a3",
-            "human",
+            eidola_app_core::ParticipantKind::Human,
             "Mara",
             eidola_app_core::ActionType::UserInput,
             0,
@@ -204,7 +204,7 @@ pub fn kitchen_sink_posts() -> Vec<PostNode> {
         ),
         post(
             "a4",
-            "agent",
+            eidola_app_core::ParticipantKind::Agent,
             "kimi-k2",
             eidola_app_core::ActionType::Inference,
             0,
@@ -217,7 +217,7 @@ pub fn kitchen_sink_posts() -> Vec<PostNode> {
         ),
         post(
             "a7",
-            "human",
+            eidola_app_core::ParticipantKind::Human,
             "Mara",
             eidola_app_core::ActionType::UserInput,
             0,
@@ -236,7 +236,7 @@ pub fn kitchen_sink_posts() -> Vec<PostNode> {
         // reads as a v2 generation authored by Mara.
         post(
             "a8",
-            "human",
+            eidola_app_core::ParticipantKind::Human,
             "Mara",
             eidola_app_core::ActionType::UserInput,
             0,
@@ -249,7 +249,7 @@ pub fn kitchen_sink_posts() -> Vec<PostNode> {
         ),
         post(
             "a9",
-            "agent",
+            eidola_app_core::ParticipantKind::Agent,
             "kimi-k2",
             eidola_app_core::ActionType::Inference,
             0,
@@ -266,7 +266,7 @@ pub fn kitchen_sink_posts() -> Vec<PostNode> {
         // Branch: a later tangent off a2 (so it indents off the spine).
         post(
             "a5",
-            "human",
+            eidola_app_core::ParticipantKind::Human,
             "user",
             eidola_app_core::ActionType::UserInput,
             1,
@@ -282,7 +282,7 @@ pub fn kitchen_sink_posts() -> Vec<PostNode> {
         ),
         post(
             "a6",
-            "agent",
+            eidola_app_core::ParticipantKind::Agent,
             "gemma-4-E2B_q4_0-it@local",
             eidola_app_core::ActionType::Inference,
             1,
@@ -332,7 +332,7 @@ pub fn cross_space_reference_posts() -> Vec<PostNode> {
     // inches up says, not what the edge carries.
     let mut here = fixture_post(
         "c1",
-        "human",
+        eidola_app_core::ParticipantKind::Human,
         "user",
         eidola_app_core::ActionType::UserInput,
         &source,
@@ -345,7 +345,7 @@ pub fn cross_space_reference_posts() -> Vec<PostNode> {
 
     let mut reply = fixture_post(
         "c2",
-        "human",
+        eidola_app_core::ParticipantKind::Human,
         "user",
         eidola_app_core::ActionType::UserInput,
         "Four passages, and only one of them is from this conversation.\n\n\
@@ -373,7 +373,7 @@ pub fn cross_space_reference_posts() -> Vec<PostNode> {
             // (the gutter says "You"; two names for one person inside one
             // window would be worse than the attribution this repairs).
             antecedent_author_label: "user".into(),
-            antecedent_author_kind: "human".into(),
+            antecedent_author_kind: eidola_app_core::ParticipantKind::Human,
         },
         PostReference {
             antecedent_action_id: "x-seminar-1".into(),
@@ -387,7 +387,7 @@ pub fn cross_space_reference_posts() -> Vec<PostNode> {
                 "competence is exactly what makes the question sharp, not what dissolves it".into(),
             ),
             antecedent_author_label: "Sofia".into(),
-            antecedent_author_kind: "agent".into(),
+            antecedent_author_kind: eidola_app_core::ParticipantKind::Agent,
         },
         PostReference {
             antecedent_action_id: "x-anon-1".into(),
@@ -403,7 +403,7 @@ pub fn cross_space_reference_posts() -> Vec<PostNode> {
             // must: the human is the reader, and composing this quote said
             // "You".
             antecedent_author_label: String::new(),
-            antecedent_author_kind: "human".into(),
+            antecedent_author_kind: eidola_app_core::ParticipantKind::Human,
         },
         PostReference {
             antecedent_action_id: "x-long-1".into(),
@@ -418,7 +418,7 @@ pub fn cross_space_reference_posts() -> Vec<PostNode> {
             // byline is capped, the passage keeps its share.
             antecedent_author_label:
                 "Republic Book I Close-Reading Group (Tuesdays, in the long room upstairs)".into(),
-            antecedent_author_kind: "agent".into(),
+            antecedent_author_kind: eidola_app_core::ParticipantKind::Agent,
         },
     ];
 
@@ -432,7 +432,7 @@ pub fn cross_space_reference_posts() -> Vec<PostNode> {
 pub fn delegation_report_posts() -> Vec<PostNode> {
     let asked = fixture_post(
         "d1",
-        "human",
+        eidola_app_core::ParticipantKind::Human,
         "user",
         eidola_app_core::ActionType::UserInput,
         "Before we commit to Friday: is the tide going to be a problem?",
@@ -442,7 +442,7 @@ pub fn delegation_report_posts() -> Vec<PostNode> {
     );
     let mut answer = fixture_post(
         "d2",
-        "agent",
+        eidola_app_core::ParticipantKind::Agent,
         "Navigator",
         eidola_app_core::ActionType::Inference,
         "I've asked the two of them to look at it properly.",
@@ -454,7 +454,7 @@ pub fn delegation_report_posts() -> Vec<PostNode> {
 
     let mut report = fixture_post(
         "d3",
-        "agent",
+        eidola_app_core::ParticipantKind::Agent,
         "Navigator",
         eidola_app_core::ActionType::Inference,
         "Both came back the same way: Friday morning is fine, Friday evening is not.          Surveyor has the tables; Pilot has the approach.",
@@ -478,7 +478,7 @@ pub fn delegation_report_posts() -> Vec<PostNode> {
             }),
             snippet: Some("high water is 06:12 and 18:40; the evening one is the spring".into()),
             antecedent_author_label: "Surveyor".into(),
-            antecedent_author_kind: "agent".into(),
+            antecedent_author_kind: eidola_app_core::ParticipantKind::Agent,
         },
         PostReference {
             antecedent_action_id: "s-2".into(),
@@ -494,7 +494,7 @@ pub fn delegation_report_posts() -> Vec<PostNode> {
             }),
             snippet: Some("we would be crossing the bar on the ebb, which I would not".into()),
             antecedent_author_label: "Pilot".into(),
-            antecedent_author_kind: "agent".into(),
+            antecedent_author_kind: eidola_app_core::ParticipantKind::Agent,
         },
     ];
     vec![asked, answer, report]
@@ -568,7 +568,7 @@ pub fn quoted_reference_posts() -> (Vec<PostNode>, Vec<(String, Vec<QuotedIncomi
     let block = "blk-1";
     let mut source_post = fixture_post(
         "q1",
-        "agent",
+        eidola_app_core::ParticipantKind::Agent,
         "kimi-k2",
         eidola_app_core::ActionType::Inference,
         src,
@@ -583,7 +583,7 @@ pub fn quoted_reference_posts() -> (Vec<PostNode>, Vec<(String, Vec<QuotedIncomi
     // paragraph (what the editor renders as a quote block) with prose around it.
     let mut reply = fixture_post(
         "q2",
-        "human",
+        eidola_app_core::ParticipantKind::Human,
         "user",
         eidola_app_core::ActionType::UserInput,
         "That's the sentence I keep snagging on:\n\n{{ embed 1 }}\n\nIf the care is real, \
@@ -606,14 +606,14 @@ pub fn quoted_reference_posts() -> (Vec<PostNode>, Vec<(String, Vec<QuotedIncomi
         delegation_end: None,
         snippet: Some(quoted_a.into()),
         antecedent_author_label: "kimi-k2".into(),
-        antecedent_author_kind: "agent".into(),
+        antecedent_author_kind: eidola_app_core::ParticipantKind::Agent,
     }];
 
     // A branch quoting the overlapping span plus a second passage — two
     // references on one post (the rail's plural case).
     let mut branch = fixture_post(
         "q3",
-        "human",
+        eidola_app_core::ParticipantKind::Human,
         "Mara",
         eidola_app_core::ActionType::UserInput,
         "Two things, separately.\n\n{{ embed 1 }}\n\nand\n\n{{ embed 2 }}\n\nThe first is a \
@@ -638,7 +638,7 @@ pub fn quoted_reference_posts() -> (Vec<PostNode>, Vec<(String, Vec<QuotedIncomi
                 .get(a_start as usize..a_long_end as usize)
                 .map(String::from),
             antecedent_author_label: "kimi-k2".into(),
-            antecedent_author_kind: "agent".into(),
+            antecedent_author_kind: eidola_app_core::ParticipantKind::Agent,
         },
         PostReference {
             antecedent_action_id: "q1".into(),
@@ -650,7 +650,7 @@ pub fn quoted_reference_posts() -> (Vec<PostNode>, Vec<(String, Vec<QuotedIncomi
             delegation_end: None,
             snippet: Some(quoted_b.into()),
             antecedent_author_label: "kimi-k2".into(),
-            antecedent_author_kind: "agent".into(),
+            antecedent_author_kind: eidola_app_core::ParticipantKind::Agent,
         },
     ];
 
@@ -695,7 +695,7 @@ pub fn trace_posts() -> (Vec<PostNode>, Vec<eidola_app_core::PostTrace>) {
 
     let mut ask = fixture_post(
         "t1",
-        "human",
+        eidola_app_core::ParticipantKind::Human,
         "user",
         eidola_app_core::ActionType::UserInput,
         "Which branch actually settled the sampling question? I've lost the thread.",
@@ -707,7 +707,7 @@ pub fn trace_posts() -> (Vec<PostNode>, Vec<eidola_app_core::PostTrace>) {
 
     let mut answer = fixture_post(
         "t2",
-        "agent",
+        eidola_app_core::ParticipantKind::Agent,
         "Gemma",
         eidola_app_core::ActionType::Inference,
         "The one you opened off my second reply — **#h3f2a9c**, \"temperature vs. \
@@ -724,7 +724,7 @@ pub fn trace_posts() -> (Vec<PostNode>, Vec<eidola_app_core::PostTrace>) {
 
     let mut follow_up = fixture_post(
         "t3",
-        "human",
+        eidola_app_core::ParticipantKind::Human,
         "user",
         eidola_app_core::ActionType::UserInput,
         "Mara — you were in that branch. Does that match how you remember it?",

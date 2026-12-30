@@ -18,6 +18,7 @@
 //! [`super::layout`] and the view, which thread a selection/height accessor in.
 
 use eidola_app_core::PostReference;
+use eidola_app_core::PostRole;
 use gpui::SharedString;
 
 use crate::space::PostBlockSpan;
@@ -41,8 +42,7 @@ pub struct PostData {
     pub item_id: Option<SharedString>,
     /// The structural reply antecedent, used to relink the flat list.
     pub parent_action_id: Option<SharedString>,
-    /// `user` / `assistant` / `error`.
-    pub role: SharedString,
+    pub role: PostRole,
     /// The gutter byline: "You" / a model's human display name / "Error".
     pub byline: SharedString,
     /// The serving backend's human display name (assistant rows only) —
@@ -68,7 +68,7 @@ pub struct PostData {
     /// the incoming-highlight range mapping).
     pub blocks: Vec<PostBlockSpan>,
     /// Whether **Regenerate** applies — an agent's *inferred* answer, which is
-    /// a narrower set than `role == "assistant"` (an agent-authored brief
+    /// a narrower set than `role == PostRole::Assistant` (an agent-authored brief
     /// renders in that column too and cannot be regenerated). Carried from
     /// `ChatMessageView::regenerable`, which reads the action type.
     pub regenerable: bool,
@@ -265,30 +265,36 @@ pub fn attach_overlay(roots: &mut [TreeNode], parent_id: &str, overlay: TreeNode
 
 #[cfg(test)]
 mod tests {
+    use eidola_app_core::ParticipantKind;
+
     use super::*;
 
     /// Minimal transcript row: only the fields `build_tree` reads.
-    fn row(action_id: &str, parent: Option<&str>, kind: &str, text: &str) -> PostData {
+    fn row(action_id: &str, parent: Option<&str>, kind: ParticipantKind, text: &str) -> PostData {
         PostData {
             action_id: Some(action_id.into()),
             item_id: Some(format!("item-{action_id}").into()),
             parent_action_id: parent.map(SharedString::from),
-            role: if kind == "agent" { "assistant" } else { "user" }.into(),
-            byline: if kind == "agent" {
+            role: if kind == ParticipantKind::Agent {
+                PostRole::Assistant
+            } else {
+                PostRole::User
+            },
+            byline: if kind == ParticipantKind::Agent {
                 "kimi".into()
             } else {
                 "You".into()
             },
-            byline_backend: (kind == "agent").then(|| "Eidola".into()),
+            byline_backend: (kind == ParticipantKind::Agent).then(|| "Eidola".into()),
             time: "".into(),
             content: text.into(),
-            model: (kind == "agent").then(|| "kimi".into()),
+            model: (kind == ParticipantKind::Agent).then(|| "kimi".into()),
             generation_count: 1,
             reasoning: None,
             reasoning_expanded: false,
             references: Vec::new(),
             blocks: Vec::new(),
-            regenerable: kind == "agent",
+            regenerable: kind == ParticipantKind::Agent,
             truncated: false,
             continuable: false,
         }
@@ -299,7 +305,7 @@ mod tests {
             action_id: None,
             item_id: None,
             parent_action_id: None,
-            role: "user".into(),
+            role: PostRole::User,
             byline: "You".into(),
             byline_backend: None,
             time: "".into(),
@@ -320,11 +326,11 @@ mod tests {
     ///          └─ a5        (branch)
     fn sample() -> Vec<PostData> {
         vec![
-            row("a1", None, "human", "root"),
-            row("a2", Some("a1"), "agent", "reply"),
-            row("a3", Some("a2"), "human", "spine"),
-            row("a4", Some("a3"), "agent", "spine2"),
-            row("a5", Some("a2"), "human", "branch"),
+            row("a1", None, ParticipantKind::Human, "root"),
+            row("a2", Some("a1"), ParticipantKind::Agent, "reply"),
+            row("a3", Some("a2"), ParticipantKind::Human, "spine"),
+            row("a4", Some("a3"), ParticipantKind::Agent, "spine2"),
+            row("a5", Some("a2"), ParticipantKind::Human, "branch"),
         ]
     }
 
@@ -376,8 +382,8 @@ mod tests {
         // parent is rejected, so a1 is the (first unparented) root; a2 is
         // unparented and chains onto the previous row (a1).
         let msgs = vec![
-            row("a1", Some("a2"), "human", "forward"),
-            row("a2", None, "human", "later"),
+            row("a1", Some("a2"), ParticipantKind::Human, "forward"),
+            row("a2", None, ParticipantKind::Human, "later"),
         ];
         let tree = build_tree(&msgs);
         assert_eq!(tree.len(), 1);

@@ -212,7 +212,7 @@ fn visible(core: &AppCore) -> Visible {
             .block_on(core.get_space_messages(space.id.clone()))
             .unwrap()
             .into_iter()
-            .map(|m| (m.role, m.content))
+            .map(|m| (m.role.as_str().to_string(), m.content))
             .collect();
         spaces.push((space.id, space.title, messages));
     }

@@ -76,7 +76,7 @@ fn owned_agent(core: &AppCore, space_id: &str) -> String {
         .expect("roster");
     members
         .into_iter()
-        .find(|p| p.source == "owned")
+        .find(|p| p.source == eidola_app_core::ParticipantSource::Owned)
         .expect("the default template owns an agent")
         .id
 }

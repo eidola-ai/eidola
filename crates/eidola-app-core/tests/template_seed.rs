@@ -196,7 +196,7 @@ fn a_removed_default_agent_stays_removed_across_a_restart() {
             .expect("list participants");
         let agents: Vec<String> = members
             .iter()
-            .filter(|p| p.kind == "agent")
+            .filter(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
             .map(|p| p.label.clone())
             .collect();
         assert_eq!(agents, vec!["Gemma 4 E2B".to_string()]);

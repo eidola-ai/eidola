@@ -1398,7 +1398,7 @@ fn two_shared_agents(cx: &mut TestAppContext, stores: &Stores) -> (String, Strin
             .block_on(core.list_space_participants(space))
             .expect("participants")
             .into_iter()
-            .find(|p| p.kind == "agent")
+            .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
             .expect("the default template seeds one agent")
             .id;
         core.runtime()
@@ -1528,7 +1528,7 @@ fn a_share_that_loses_the_race_writes_no_persona(cx: &mut TestAppContext) {
         .block_on(core.list_space_participants(space.clone()))
         .expect("participants")
         .into_iter()
-        .find(|p| p.kind == "agent")
+        .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
         .expect("the default template seeds one agent")
         .id;
 
@@ -1607,7 +1607,7 @@ fn a_grant_that_loses_the_race_to_a_promotion_still_adds_the_membership(cx: &mut
         .block_on(core.list_space_participants(home.clone()))
         .expect("participants")
         .into_iter()
-        .find(|p| p.kind == "agent")
+        .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
         .expect("the default template seeds one agent")
         .id;
 
@@ -1654,7 +1654,7 @@ fn two_writes_on_two_participants_of_one_space_both_land(cx: &mut TestAppContext
         .block_on(core.list_space_participants(space.clone()))
         .expect("participants")
         .into_iter()
-        .find(|p| p.kind == "agent")
+        .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
         .expect("the default template seeds one agent")
         .id;
     let second = core
@@ -1684,7 +1684,7 @@ fn two_writes_on_two_participants_of_one_space_both_land(cx: &mut TestAppContext
             .block_on(core.list_space_participants(space.clone()))
             .expect("participants");
         rows.iter()
-            .any(|p| p.id == seeded && p.source == "referenced")
+            .any(|p| p.id == seeded && p.source == eidola_app_core::ParticipantSource::Referenced)
             && !rows.iter().any(|p| p.id == second)
     });
     // And the roster the panel reads agrees — the batch-end read was taken after
@@ -1692,9 +1692,9 @@ fn two_writes_on_two_participants_of_one_space_both_land(cx: &mut TestAppContext
     wait_until(cx, "the roster resolves on a read after both", |cx| {
         stores.participants.read_with(cx, |s, _| {
             let rows = s.list(&space);
-            rows.iter()
-                .any(|p| p.id == seeded && p.source == "referenced")
-                && !rows.iter().any(|p| p.id == second)
+            rows.iter().any(|p| {
+                p.id == seeded && p.source == eidola_app_core::ParticipantSource::Referenced
+            }) && !rows.iter().any(|p| p.id == second)
         })
     });
     assert!(
@@ -1725,13 +1725,13 @@ fn two_refused_participant_writes_each_keep_their_own_refusal(cx: &mut TestAppCo
         .expect("participants");
     let agent = rows
         .iter()
-        .find(|p| p.kind == "agent")
+        .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
         .expect("the seeded agent")
         .id
         .clone();
     let human = rows
         .iter()
-        .find(|p| p.kind == "human")
+        .find(|p| p.kind == eidola_app_core::ParticipantKind::Human)
         .expect("the shared You")
         .id
         .clone();
@@ -1797,7 +1797,7 @@ fn a_stale_owned_save_refuses_once_the_row_is_shared(cx: &mut TestAppContext) {
         .block_on(core.list_space_participants(space.clone()))
         .expect("participants")
         .into_iter()
-        .find(|p| p.kind == "agent")
+        .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
         .expect("the seeded agent")
         .id;
     let before = core
@@ -2276,16 +2276,16 @@ fn a_transcript_read_that_lands_out_of_order_is_rejected(cx: &mut TestAppContext
 
     let two = vec![
         SpaceMessage {
-            role: "user".into(),
+            role: eidola_app_core::PostRole::User,
             content: "The tide is the moon's doing.".into(),
         },
         SpaceMessage {
-            role: "user".into(),
+            role: eidola_app_core::PostRole::User,
             content: "And the moon is nobody's.".into(),
         },
     ];
     let one = vec![SpaceMessage {
-        role: "user".into(),
+        role: eidola_app_core::PostRole::User,
         content: "The tide is the moon's doing.".into(),
     }];
 
@@ -3083,7 +3083,7 @@ fn a_failed_transcript_refresh_keeps_its_posts_and_can_be_retried(cx: &mut TestA
     space.update(cx, |s, cx| {
         s.set_messages_for_test(
             vec![eidola_app_core::SpaceMessage {
-                role: "user".into(),
+                role: eidola_app_core::PostRole::User,
                 content: "the question".into(),
             }],
             cx,

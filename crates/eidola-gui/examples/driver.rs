@@ -769,7 +769,7 @@ mod driver {
                                 annotation: None,
                                 created_at: 0,
                                 author_label: author.into(),
-                                author_kind: "agent".into(),
+                                author_kind: eidola_app_core::ParticipantKind::Agent,
                                 space_title: Some(title.into()),
                             }
                         };
@@ -870,7 +870,7 @@ mod driver {
                                         annotation: None,
                                         created_at: 0,
                                         author_label: "Ada".into(),
-                                        author_kind: "agent".into(),
+                                        author_kind: eidola_app_core::ParticipantKind::Agent,
                                         space_title: None,
                                     })
                                     .collect(),
@@ -1882,8 +1882,8 @@ mod driver {
         let you = ParticipantInfo {
             id: eidola_app_core::HUMAN_PARTICIPANT_ID.into(),
             scope: "global".into(),
-            source: "referenced".into(),
-            kind: "human".into(),
+            source: eidola_app_core::ParticipantSource::Referenced,
+            kind: eidola_app_core::ParticipantKind::Human,
             // The **wire** label (task 64); every surface shows "You".
             label: "User".into(),
             model_ref: None,
@@ -1907,8 +1907,8 @@ mod driver {
         let assistant = ParticipantInfo {
             id: "agent-assistant".into(),
             scope: "space".into(),
-            source: "owned".into(),
-            kind: "agent".into(),
+            source: eidola_app_core::ParticipantSource::Owned,
+            kind: eidola_app_core::ParticipantKind::Agent,
             label: "Assistant".into(),
             model_ref: Some(eidola_app_core::config::DEFAULT_MODEL.into()),
             model_notices: Vec::new(),
@@ -1922,8 +1922,8 @@ mod driver {
         let critic = ParticipantInfo {
             id: "agent-critic".into(),
             scope: "space".into(),
-            source: "owned".into(),
-            kind: "agent".into(),
+            source: eidola_app_core::ParticipantSource::Owned,
+            kind: eidola_app_core::ParticipantKind::Agent,
             label: "Critic".into(),
             model_ref: Some("qwen3-8b@my-vllm".into()),
             model_notices: Vec::new(),
@@ -1983,7 +1983,7 @@ mod driver {
                 // reference — listed read-only in the editor.
                 referenced: vec![eidola_app_core::TemplateReferencedParticipant {
                     id: eidola_app_core::HUMAN_PARTICIPANT_ID.into(),
-                    kind: "human".into(),
+                    kind: eidola_app_core::ParticipantKind::Human,
                     label: "User".into(),
                     model_ref: None,
                     system_prompt: Some("Keep me honest and ask before assuming.".into()),
@@ -2751,7 +2751,7 @@ mod driver {
     fn thinking_posts() -> Vec<eidola_app_core::PostNode> {
         let mut posts = Vec::new();
         let mut push = |action_id: &str,
-                        kind: &str,
+                        kind: eidola_app_core::ParticipantKind,
                         label: &str,
                         atype: eidola_app_core::ActionType,
                         parent: Option<&str>,
@@ -2777,7 +2777,7 @@ mod driver {
         };
         push(
             "a1",
-            "human",
+            eidola_app_core::ParticipantKind::Human,
             "user",
             eidola_app_core::ActionType::UserInput,
             None,
@@ -2786,7 +2786,7 @@ mod driver {
         );
         push(
             "a2",
-            "agent",
+            eidola_app_core::ParticipantKind::Agent,
             "kimi-k2",
             eidola_app_core::ActionType::Inference,
             Some("a1"),
@@ -2800,7 +2800,7 @@ mod driver {
         );
         push(
             "a3",
-            "human",
+            eidola_app_core::ParticipantKind::Human,
             "user",
             eidola_app_core::ActionType::UserInput,
             Some("a2"),
@@ -2809,7 +2809,7 @@ mod driver {
         );
         push(
             "a4",
-            "agent",
+            eidola_app_core::ParticipantKind::Agent,
             "kimi-k2",
             eidola_app_core::ActionType::Inference,
             Some("a3"),
@@ -2824,11 +2824,11 @@ mod driver {
     fn conversation() -> Vec<SpaceMessage> {
         vec![
             SpaceMessage {
-                role: "user".into(),
+                role: eidola_app_core::PostRole::User,
                 content: "Why is the sky blue?".into(),
             },
             SpaceMessage {
-                role: "assistant".into(),
+                role: eidola_app_core::PostRole::Assistant,
                 content: "Sunlight is a fairly even mix across the visible spectrum. As it \
                       crosses the atmosphere it meets molecules far smaller than its \
                       wavelength, and those scatter short (blue) wavelengths far more \
@@ -2836,11 +2836,11 @@ mod driver {
                     .into(),
             },
             SpaceMessage {
-                role: "user".into(),
+                role: eidola_app_core::PostRole::User,
                 content: "And at sunset?".into(),
             },
             SpaceMessage {
-                role: "assistant".into(),
+                role: eidola_app_core::PostRole::Assistant,
                 content: "Near sunset the light skims a long, slanted path through the air, \
                       the blue is scattered away entirely, and what survives to reach you \
                       is the warm red-orange of a low sun."
@@ -2852,11 +2852,11 @@ mod driver {
     fn table_conversation() -> Vec<SpaceMessage> {
         vec![
             SpaceMessage {
-                role: "user".into(),
+                role: eidola_app_core::PostRole::User,
                 content: "Compare the local models I can run.".into(),
             },
             SpaceMessage {
-                role: "assistant".into(),
+                role: eidola_app_core::PostRole::Assistant,
                 content: "Here is a comparison of the curated local models:\n\n\
                     | Model | Params | Context | Disk |\n\
                     | :-- | --: | --: | --: |\n\
@@ -2907,19 +2907,19 @@ mod driver {
         // real structure a multi-turn conversation produces.
         vec![
             SpaceMessage {
-                role: "user".into(),
+                role: eidola_app_core::PostRole::User,
                 content: "Explain the sky at length.".into(),
             },
             SpaceMessage {
-                role: "assistant".into(),
+                role: eidola_app_core::PostRole::Assistant,
                 content: body,
             },
             SpaceMessage {
-                role: "user".into(),
+                role: eidola_app_core::PostRole::User,
                 content: "Thanks — and what about at sunset?".into(),
             },
             SpaceMessage {
-                role: "assistant".into(),
+                role: eidola_app_core::PostRole::Assistant,
                 content: "Near sunset the light skims a long, slanted path through the air, \
                           the blue is scattered away entirely, and what survives to reach you \
                           is the warm red-orange of a low sun."
@@ -2960,20 +2960,20 @@ mod driver {
         .join("\n");
         vec![
             SpaceMessage {
-                role: "user".into(),
+                role: eidola_app_core::PostRole::User,
                 content: "Do a quick survey and compare performance at different deployment sizes."
                     .into(),
             },
             SpaceMessage {
-                role: "assistant".into(),
+                role: eidola_app_core::PostRole::Assistant,
                 content: answer,
             },
             SpaceMessage {
-                role: "user".into(),
+                role: eidola_app_core::PostRole::User,
                 content: "Which one would you pick for steady daily use?".into(),
             },
             SpaceMessage {
-                role: "assistant".into(),
+                role: eidola_app_core::PostRole::Assistant,
                 content: [
                     "Two cards. It is the point where performance and cost cross, and the",
                     "third card buys less than the second did.",
@@ -3031,7 +3031,7 @@ mod driver {
     /// and a trailing table). All text is placeholder.
     fn structured_posts() -> Vec<eidola_app_core::PostNode> {
         let post = |action_id: &str,
-                    kind: &str,
+                    kind: eidola_app_core::ParticipantKind,
                     label: &str,
                     atype: eidola_app_core::ActionType,
                     depth: usize,
@@ -3148,7 +3148,7 @@ mod driver {
             // Root: a three-line, two-paragraph user question.
             post(
                 "s1",
-                "human",
+                eidola_app_core::ParticipantKind::Human,
                 "You",
                 eidola_app_core::ActionType::UserInput,
                 0,
@@ -3160,7 +3160,7 @@ mod driver {
             // Spine: the markdown-heavy reply, then a short follow-up exchange.
             post(
                 "s2",
-                "agent",
+                eidola_app_core::ParticipantKind::Agent,
                 "gemma",
                 eidola_app_core::ActionType::Inference,
                 0,
@@ -3171,7 +3171,7 @@ mod driver {
             ),
             post(
                 "s3",
-                "human",
+                eidola_app_core::ParticipantKind::Human,
                 "You",
                 eidola_app_core::ActionType::UserInput,
                 0,
@@ -3182,7 +3182,7 @@ mod driver {
             ),
             post(
                 "s4",
-                "agent",
+                eidola_app_core::ParticipantKind::Agent,
                 "gemma",
                 eidola_app_core::ActionType::Inference,
                 0,
@@ -3207,7 +3207,7 @@ mod driver {
             // Branch off the root: a tiny aside exchange.
             post(
                 "s5",
-                "human",
+                eidola_app_core::ParticipantKind::Human,
                 "You",
                 eidola_app_core::ActionType::UserInput,
                 1,
@@ -3218,7 +3218,7 @@ mod driver {
             ),
             post(
                 "s6",
-                "agent",
+                eidola_app_core::ParticipantKind::Agent,
                 "gemma",
                 eidola_app_core::ActionType::Inference,
                 1,

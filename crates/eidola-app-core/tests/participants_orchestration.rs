@@ -940,7 +940,7 @@ fn referenced_global_override_and_edit_everywhere_fork() {
             .into_iter()
             .find(|p| p.id == eidola_app_core::HUMAN_PARTICIPANT_ID)
             .expect("You is a member");
-        assert_eq!(you.source, "referenced");
+        assert_eq!(you.source, eidola_app_core::ParticipantSource::Referenced);
         let reference = you.reference.clone().expect("referenced detail present");
         assert_eq!(reference.base_label, you.label, "no override yet");
         assert!(reference.override_label.is_none(), "no override yet");
