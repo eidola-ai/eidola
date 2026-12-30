@@ -1,11 +1,12 @@
-//! What a Qwen-family executor needs of a device besides its kernels: memory, copies,
+//! What an executor needs of a device besides its kernels: memory, copies,
 //! the idle-KV cipher, the host tier, graphs ([`DeviceMemory`]), and the two places it
 //! runs: one GPU ([`GpuMemory`]) and host memory ([`HostMemory`], the tests' device,
 //! where each kernel launch is a host function). An address is a `u64`: a device
 //! address, or on the host a pointer.
 //!
-//! An executor's device is [`DeviceMemory`] together with its kernel families' trait;
-//! each device keeps one [`GpuMemory`] or [`HostMemory`] and delegates to it.
+//! A Qwen-family executor's device is [`DeviceMemory`] together with its kernel families'
+//! trait, and delegates to the one [`GpuMemory`] or [`HostMemory`] it keeps; a
+//! DeepSeek-V4.1 device hands its memory out ([`crate::deepseek::half::Device::memory`]).
 
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -102,11 +103,19 @@ pub trait DeviceMemory {
     fn synchronize(&self) -> Result<()>;
     /// Records the launches `run` queues into a graph, instead of running them, and
     /// returns it instantiated and uploaded. A device that cannot capture refuses.
-    fn capture(&self, run: &mut dyn FnMut() -> Result<()>) -> Result<Box<dyn Any>>;
+    fn capture(&self, run: &mut dyn FnMut() -> Result<()>) -> Result<Box<dyn Any>> {
+        let _ = run;
+        Err(CudaError::new("this device captures no graphs"))
+    }
     /// Queues a graph [`DeviceMemory::capture`] returned.
-    fn replay(&self, graph: &dyn Any) -> Result<()>;
+    fn replay(&self, graph: &dyn Any) -> Result<()> {
+        let _ = graph;
+        Err(CudaError::new("this device replays no graphs"))
+    }
     /// Free device memory, in bytes (0 where there is no device).
-    fn free_memory(&self) -> Result<i64>;
+    fn free_memory(&self) -> Result<i64> {
+        Ok(0)
+    }
     /// Starts or stops the idle clock ([`IdleTimes`]), dropping what it timed.
     fn set_idle_clock(&self, on: bool) -> Result<()> {
         let _ = on;
@@ -759,18 +768,6 @@ impl DeviceMemory for HostMemory {
 
     fn idle_times(&self) -> IdleTimes {
         self.counters.idle_times()
-    }
-
-    fn capture(&self, _run: &mut dyn FnMut() -> Result<()>) -> Result<Box<dyn Any>> {
-        Err(CudaError::new("the host device captures no graphs"))
-    }
-
-    fn replay(&self, _graph: &dyn Any) -> Result<()> {
-        Err(CudaError::new("the host device replays no graphs"))
-    }
-
-    fn free_memory(&self) -> Result<i64> {
-        Ok(0)
     }
 }
 

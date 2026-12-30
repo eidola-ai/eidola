@@ -8,12 +8,9 @@
 //! kernel reads and writes through the addresses of its struct exactly as a device
 //! kernel would.
 
-use std::any::Any;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
-use eidola_engine::kv_cipher::{KvKeystream, KvNonce};
 use eidola_engine::sampling::{self, Logits, SamplingParams};
-use eidola_engine::secret::KvKey;
 use eidola_engine_model::Matrix;
 use eidola_engine_model::deepseek::attention::{candidate_mask, index_score, sparse_attend, top_k};
 use eidola_engine_model::deepseek::mhc::{self, MhcWeights, Mixes};
@@ -32,12 +29,23 @@ use super::gemm::GemmForm;
 use super::half::{AcceptArgs, Device, SampleArgs};
 use super::kernels::DsKernels;
 use super::plan;
+use crate::memory::{DeviceMemory, HostCounters, HostMemory};
 use crate::sampler::{STATUS_NON_FINITE, SampleRow};
 use crate::{CudaError, Result};
 
-/// The host device.
-#[derive(Debug, Default)]
-pub struct HostDevice;
+/// The host device. While its memory is failed ([`HostCounters::set_failed`]) its memory
+/// calls, sampling and acceptance fail; the forward's kernels still compute.
+#[derive(Default)]
+pub struct HostDevice {
+    memory: HostMemory,
+}
+
+impl HostDevice {
+    /// The memory's counters.
+    pub fn counters(&self) -> Arc<HostCounters> {
+        self.memory.counters()
+    }
+}
 
 /// # Safety
 ///
@@ -869,6 +877,10 @@ impl DsKernels for HostDevice {
 }
 
 impl Device for HostDevice {
+    fn memory(&self) -> &dyn DeviceMemory {
+        &self.memory
+    }
+
     /// The reference forms, and [`GemmForm::Banded`], whose outputs are the
     /// reference's bit for bit.
     fn select_gemm(&mut self, form: GemmForm) -> Result<()> {
@@ -880,39 +892,10 @@ impl Device for HostDevice {
         }
     }
 
-    fn alloc(&self, bytes: usize) -> Result<(u64, Box<dyn Any>)> {
-        let buf = vec![0u64; bytes.div_ceil(8)].into_boxed_slice();
-        Ok((buf.as_ptr() as u64, Box::new(buf)))
-    }
-
-    unsafe fn zero(&self, addr: u64, bytes: usize) -> Result<()> {
-        // SAFETY: the caller's range, for this and every method below.
-        unsafe { wr::<u8>(addr, bytes).fill(0) };
-        Ok(())
-    }
-
-    unsafe fn upload(&self, addr: u64, src: &[u8]) -> Result<()> {
-        unsafe { wr::<u8>(addr, src.len()).copy_from_slice(src) };
-        Ok(())
-    }
-
-    unsafe fn download(&self, addr: u64, dst: &mut [u8]) -> Result<()> {
-        dst.copy_from_slice(unsafe { rd::<u8>(addr, dst.len()) });
-        Ok(())
-    }
-
-    unsafe fn copy(&self, dst: u64, src: u64, bytes: usize) -> Result<()> {
-        unsafe { wr::<u8>(dst, bytes).copy_from_slice(rd::<u8>(src, bytes)) };
-        Ok(())
-    }
-
-    unsafe fn cipher(&self, addr: u64, words: u32, key: &KvKey, nonce: &KvNonce) -> Result<()> {
-        KvKeystream::new(key, nonce).apply_words(unsafe { wr::<u32>(addr, us(words)) });
-        Ok(())
-    }
-
     unsafe fn sample(&self, a: &SampleArgs<'_>) -> Result<()> {
+        self.memory.live()?;
         let (stride, n) = (us(a.logits_stride), us(a.n));
+        // SAFETY: the caller's addresses, here and in `accept`.
         unsafe {
             for (r, row) in a.rows.iter().enumerate() {
                 if row.logit_row >= a.logit_rows {
@@ -946,6 +929,7 @@ impl Device for HostDevice {
     }
 
     unsafe fn accept(&self, a: &AcceptArgs) -> Result<()> {
+        self.memory.live()?;
         let (rows, n) = (us(a.num_rows), us(a.n));
         unsafe {
             let sample_rows = rd::<SampleRow>(a.rows, rows);
@@ -980,25 +964,6 @@ impl Device for HostDevice {
                 counts[0] = u32::try_from(out.len()).expect("at most k + 1 tokens");
             }
         }
-        Ok(())
-    }
-
-    fn alloc_host(&self, bytes: usize) -> Result<(*mut u8, Box<dyn Any>)> {
-        let mut buf = vec![0u8; bytes].into_boxed_slice();
-        Ok((buf.as_mut_ptr(), Box::new(buf)))
-    }
-
-    unsafe fn copy_to_host(&self, dst: *mut u8, src: u64, bytes: usize) -> Result<()> {
-        unsafe { std::slice::from_raw_parts_mut(dst, bytes).copy_from_slice(rd::<u8>(src, bytes)) };
-        Ok(())
-    }
-
-    unsafe fn copy_from_host(&self, dst: u64, src: *const u8, bytes: usize) -> Result<()> {
-        unsafe { wr::<u8>(dst, bytes).copy_from_slice(std::slice::from_raw_parts(src, bytes)) };
-        Ok(())
-    }
-
-    fn synchronize(&self) -> Result<()> {
         Ok(())
     }
 

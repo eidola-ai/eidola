@@ -633,8 +633,8 @@ fn the_nodes_deepseek_configuration_computes_what_the_cpu_executor_does() {
         )
         .unwrap();
         let exec = DsCudaExecutor::with_devices(
-            Box::new(HostDevice),
-            Box::new(HostDevice),
+            Box::new(HostDevice::default()),
+            Box::new(HostDevice::default()),
             model.store(),
             ds,
             token_map.clone(),

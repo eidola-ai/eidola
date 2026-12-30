@@ -302,7 +302,7 @@ impl KvStore {
                 .checked_mul(blocks as usize)
                 .filter(|b| *b < isize::MAX as usize)
                 .ok_or_else(|| CudaError::new("the host tier overflows"))?;
-            let (base, owner) = dev.alloc_host(bytes)?;
+            let (base, owner) = dev.memory().alloc_host(bytes)?;
             gs.host = Some(HostTier {
                 base: base as usize,
                 blocks,
@@ -364,7 +364,7 @@ impl KvStore {
             h[host as usize * per..][..per].copy_from_slice(&t[block as usize * per..][..per]);
         }
         // SAFETY: one block of the pool and one block of the host tier.
-        unsafe { dev.copy_to_host(to, from, bytes) }
+        unsafe { dev.memory().copy_to_host(to, from, bytes) }
     }
 
     /// Copies a host block's ciphertext into a zero block. Panics on a host block
@@ -395,7 +395,7 @@ impl KvStore {
             t[block as usize * per..][..per].copy_from_slice(&h[host as usize * per..][..per]);
         }
         // SAFETY: one block of the host tier and one block of the pool.
-        unsafe { dev.copy_from_host(to, from, bytes) }
+        unsafe { dev.memory().copy_from_host(to, from, bytes) }
     }
 
     /// Queues a host block's zero for [`KvStore::finish_host`].
@@ -424,7 +424,7 @@ impl KvStore {
         if self.host_zeros.is_empty() {
             return Ok(());
         }
-        dev.synchronize()?;
+        dev.memory().synchronize()?;
         for (g, host) in std::mem::take(&mut self.host_zeros) {
             let (at, bytes) = self.host_range(g, host);
             // SAFETY: one block of the host tier; the queue has drained.
@@ -438,7 +438,7 @@ impl KvStore {
     /// nothing else can zero this memory before it is freed. Returns the wait's error.
     pub fn scrub_host(&mut self, dev: &dyn Device) -> Result<()> {
         self.host_zeros.clear();
-        let drained = dev.synchronize();
+        let drained = dev.memory().synchronize();
         for gs in &mut self.groups {
             if let Some(tier) = &mut gs.host {
                 let bytes = tier.blocks as usize * gs.geom.block_bytes();
@@ -453,7 +453,7 @@ impl KvStore {
 
     /// A host block's bytes (tests).
     pub fn read_host_block(&self, dev: &dyn Device, g: usize, host: u32) -> Result<Vec<u8>> {
-        dev.synchronize()?;
+        dev.memory().synchronize()?;
         let (at, bytes) = self.host_range(g, host);
         let mut out = vec![0u8; bytes];
         // SAFETY: one block of the host tier; the queue has drained.
@@ -581,7 +581,7 @@ impl KvStore {
             t[block as usize * per..][..per].fill(0);
         }
         // SAFETY: one block of the pool.
-        unsafe { dev.zero(addr, bytes) }
+        unsafe { dev.memory().zero(addr, bytes) }
     }
 
     /// Encrypts or decrypts a block in place. Panics on encrypting an encrypted block or
@@ -606,7 +606,10 @@ impl KvStore {
         );
         gs.encrypted[block as usize] = encrypt;
         // SAFETY: one block of the pool, a whole number of words at a word boundary.
-        unsafe { dev.cipher(addr, narrow(bytes / 4, "words of a block")?, key, nonce) }
+        unsafe {
+            dev.memory()
+                .cipher(addr, narrow(bytes / 4, "words of a block")?, 0, key, nonce)
+        }
     }
 
     pub fn is_encrypted(&self, g: usize, block: u32) -> bool {

@@ -258,7 +258,7 @@ impl Run {
             positions,
             half == Half::Encoder,
         )?;
-        dev.synchronize()?;
+        dev.memory().synchronize()?;
         let load = began.elapsed().as_secs_f64();
         let kv = KvStore::new(
             dev.as_ref(),
@@ -450,7 +450,7 @@ impl Run {
             &to_encoder,
             &mut |l, n: &HalfNet| {
                 let at = Instant::now();
-                n.dev.synchronize()?;
+                n.dev.memory().synchronize()?;
                 compute_seconds += at.elapsed().as_secs_f64();
                 let at = Instant::now();
                 layers[l] = n.s.x.read::<u16>(n.dev.as_ref(), 0, count * width)?;
@@ -635,7 +635,7 @@ impl Run {
             &crossing,
             &mut |l, n: &HalfNet| {
                 let at = Instant::now();
-                n.dev.synchronize()?;
+                n.dev.memory().synchronize()?;
                 compute_seconds += at.elapsed().as_secs_f64();
                 let at = Instant::now();
                 layers[l - split] = n.s.x.read::<u16>(n.dev.as_ref(), 0, count * width)?;
@@ -645,7 +645,7 @@ impl Run {
         )?;
         assert_eq!(us(top), count);
         let at = Instant::now();
-        n.dev.synchronize()?;
+        n.dev.memory().synchronize()?;
         compute_seconds += at.elapsed().as_secs_f64();
         let at = Instant::now();
         let logits =
@@ -1090,7 +1090,7 @@ mod tests {
         let out = std::env::temp_dir().join(format!("ds_halves_fixture_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&out);
         let setup = Run::new(Some(store), c, tokens, map, 16, 40, out).unwrap();
-        let device = || -> Result<Box<dyn Device>> { Ok(Box::new(HostDevice)) };
+        let device = || -> Result<Box<dyn Device>> { Ok(Box::new(HostDevice::default())) };
         let phases: Vec<String> = ["encoder", "decoder", "reference"]
             .map(String::from)
             .to_vec();
