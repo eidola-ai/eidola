@@ -2060,7 +2060,8 @@ fn layout_embed(
 ) -> EmbedLayoutOut {
     let state = crate::state::EditorState::with_markdown(content.to_string());
     let tree = crate::parser::parse(content);
-    let mut spec = crate::render::render_readonly(&state, &tree);
+    let mut spec =
+        crate::render::render_readonly(&state, &tree, &crate::embed::EmbedMap::default());
     style.title_alerts(&mut spec.blocks);
 
     let mut out = EmbedLayoutOut {
@@ -2484,7 +2485,6 @@ impl Element for BlockElement {
         let embed_content: Option<String> = if let BlockKind::Embed { ordinal } = &self.block.kind {
             self.editor
                 .read(cx)
-                .state
                 .embeds
                 .get(*ordinal)
                 .map(str::to_string)
@@ -3236,7 +3236,6 @@ impl Element for BlockElement {
             let content = self
                 .editor
                 .read(cx)
-                .state
                 .embeds
                 .get(*ordinal)
                 .map(str::to_string);
@@ -6061,9 +6060,12 @@ mod tests {
         ));
     }
     use crate::parser::parse;
-    use crate::render::render;
     use crate::state::{EditorState, Selection};
     use gpui::{AnyWindowHandle, AppContext, Context, Render, TestAppContext, px, size};
+
+    fn render(state: &EditorState, tree: &[crate::syntax::SyntaxNode]) -> crate::RenderSpec {
+        crate::render::render(state, tree, &crate::embed::EmbedMap::default())
+    }
 
     struct EmptyRoot;
     impl Render for EmptyRoot {
@@ -6088,7 +6090,6 @@ mod tests {
         let state = EditorState {
             markdown: src.into(),
             selection: Selection::Cursor(0),
-            ..Default::default()
         };
         let tree = parse(src);
         let blocks = render(&state, &tree).blocks;
@@ -6119,7 +6120,6 @@ mod tests {
         let state = EditorState {
             markdown: src.into(),
             selection: Selection::Cursor(offset),
-            ..Default::default()
         };
         let tree = parse(src);
         let blocks = render(&state, &tree).blocks;
@@ -6176,7 +6176,6 @@ mod tests {
         let state = EditorState {
             markdown: src.into(),
             selection: Selection::Cursor(src.len()),
-            ..Default::default()
         };
         let tree = parse(src);
         let blocks = render(&state, &tree).blocks;
@@ -6230,7 +6229,6 @@ mod tests {
         let state = EditorState {
             markdown: src.into(),
             selection: Selection::Cursor(src.len()),
-            ..Default::default()
         };
         let tree = parse(src);
         let blocks = render(&state, &tree).blocks;
@@ -6282,7 +6280,6 @@ mod tests {
         let state = EditorState {
             markdown: src.into(),
             selection: Selection::Cursor(src.len()),
-            ..Default::default()
         };
         let tree = parse(src);
         let blocks = render(&state, &tree).blocks;
@@ -6489,7 +6486,6 @@ mod tests {
         let state = EditorState {
             markdown: src.into(),
             selection: Selection::Cursor(0),
-            ..Default::default()
         };
         let tree = parse(src);
         let blocks = render(&state, &tree).blocks;
@@ -6536,7 +6532,6 @@ mod tests {
         let state = EditorState {
             markdown: src.into(),
             selection: Selection::Cursor(0),
-            ..Default::default()
         };
         let tree = parse(src);
         let blocks = render(&state, &tree).blocks;
@@ -6610,7 +6605,6 @@ mod tests {
         let state = EditorState {
             markdown: src.into(),
             selection: Selection::Cursor(0),
-            ..Default::default()
         };
         let tree = parse(src);
         let blocks = render(&state, &tree).blocks;
@@ -6668,7 +6662,6 @@ mod tests {
         let state = EditorState {
             markdown: src.into(),
             selection: Selection::Cursor(0),
-            ..Default::default()
         };
         let tree = parse(src);
         let blocks = render(&state, &tree).blocks;
@@ -6724,7 +6717,6 @@ mod tests {
         let state = EditorState {
             markdown: src.into(),
             selection: Selection::Cursor(src.len()),
-            ..Default::default()
         };
         let tree = parse(src);
         let blocks = render(&state, &tree).blocks;
@@ -6765,7 +6757,6 @@ mod tests {
             let state = EditorState {
                 markdown: src.into(),
                 selection: Selection::Cursor(src.len()),
-                ..Default::default()
             };
             let tree = parse(src);
             let blocks = render(&state, &tree).blocks;
@@ -6866,7 +6857,6 @@ mod tests {
         let state = EditorState {
             markdown: src.into(),
             selection: Selection::Cursor(src.len()),
-            ..Default::default()
         };
         let tree = parse(src);
         let blocks = render(&state, &tree).blocks;
@@ -6923,7 +6913,6 @@ mod tests {
                 anchor: 0,
                 head: src.len(),
             },
-            ..Default::default()
         };
         let tree = parse(src);
         let blocks = render(&state, &tree).blocks;
@@ -7091,7 +7080,6 @@ mod tests {
         let state = EditorState {
             markdown: src.into(),
             selection: Selection::Cursor(cursor),
-            ..Default::default()
         };
         let tree = parse(src);
         let blocks = render(&state, &tree).blocks;
@@ -7309,7 +7297,6 @@ mod tests {
         let state = EditorState {
             markdown: src.into(),
             selection: Selection::Cursor(0),
-            ..Default::default()
         };
         let tree = parse(src);
         let blocks = render(&state, &tree).blocks;
@@ -7427,7 +7414,6 @@ mod tests {
         let state = EditorState {
             markdown: src.into(),
             selection: Selection::Cursor(0),
-            ..Default::default()
         };
         let tree = parse(src);
         let blocks = render(&state, &tree).blocks;
@@ -7639,10 +7625,12 @@ $$
             let state = EditorState {
                 markdown: src.into(),
                 selection: Selection::Cursor(cursor),
-                ..Default::default()
             };
             out.extend(render(&state, &tree).blocks);
-            out.extend(crate::render::render_readonly(&state, &tree).blocks);
+            out.extend(
+                crate::render::render_readonly(&state, &tree, &crate::embed::EmbedMap::default())
+                    .blocks,
+            );
         }
         out
     }
@@ -7733,7 +7721,6 @@ $$
         let state = EditorState {
             markdown: src.into(),
             selection: Selection::Cursor(0),
-            ..Default::default()
         };
         let blocks = render(&state, &parse(src)).blocks;
         let handle = open_empty_window(cx);
@@ -7810,7 +7797,6 @@ $$
                 &EditorState {
                     markdown: src.into(),
                     selection: Selection::Cursor(para.source_range.start + 3),
-                    ..Default::default()
                 },
                 &parse(src),
             )

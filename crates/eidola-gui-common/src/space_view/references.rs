@@ -1762,9 +1762,11 @@ impl SpaceView {
     }
 
     /// Drop a pending reference from a draft: remove the row **and** its embed
-    /// marker from the body, so the quote block disappears with its footnote
+    /// markers from the body, so the quote block disappears with its footnote
     /// (a stranded marker would render as literal `{{ embed N }}` text).
     /// Surviving ordinals are **not** renumbered — their markers address them.
+    /// Undo restores both: a marker that comes back brings its reference
+    /// ([`Self::publish_draft`]).
     pub fn remove_draft_reference(
         &mut self,
         draft_id: &SharedString,
@@ -1774,11 +1776,17 @@ impl SpaceView {
         let Some(draft) = self.drafts.iter_mut().find(|d| &d.id == draft_id) else {
             return;
         };
-        draft.references.retain(|r| r.ordinal != ordinal);
+        let kept = draft
+            .references
+            .iter()
+            .filter(|r| r.ordinal != ordinal)
+            .cloned()
+            .collect();
+        draft.set_references(kept);
         let embeds = draft.embed_map();
         let editor = draft.editor.clone();
         editor.update(cx, |e, cx| {
-            e.remove_embed_marker(ordinal, cx);
+            while e.remove_embed_marker(ordinal, cx) {}
             e.set_embeds(embeds, cx);
         });
         // A quote whose marker was already deleted leaves the text unmoved.

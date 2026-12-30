@@ -5,14 +5,25 @@
 //! (`enforce_invariants`, including `normalize_tables`) and the
 //! forbidden-position snapping exactly as a keystroke would.
 
-use gpui_markdown_editor::update::{TableGuard, update, update_guarded, update_readonly};
-use gpui_markdown_editor::{EditorEvent, EditorState, Selection};
+use gpui_markdown_editor::update::{self, TableGuard};
+use gpui_markdown_editor::{EditorEvent, EditorState, EmbedMap, Selection};
+
+fn update(state: EditorState, event: EditorEvent) -> EditorState {
+    update::update(state, event, &EmbedMap::default())
+}
+
+fn update_readonly(state: EditorState, event: EditorEvent) -> EditorState {
+    update::update_readonly(state, event, &EmbedMap::default())
+}
+
+fn update_guarded(state: EditorState, event: EditorEvent, guard: &mut TableGuard) -> EditorState {
+    update::update_guarded(state, event, &EmbedMap::default(), guard)
+}
 
 fn state(md: &str, cursor: usize) -> EditorState {
     EditorState {
         markdown: md.to_string(),
         selection: Selection::Cursor(cursor),
-        ..Default::default()
     }
 }
 
@@ -580,8 +591,16 @@ fn paste_into_a_cell_stays_in_the_cell() {
 
 mod spec {
     use super::*;
-    use gpui_markdown_editor::render::render_readonly;
-    use gpui_markdown_editor::{BlockKind, parse, render};
+    use gpui_markdown_editor::syntax::SyntaxNode;
+    use gpui_markdown_editor::{BlockKind, RenderSpec, parse};
+
+    fn render(state: &EditorState, tree: &[SyntaxNode]) -> RenderSpec {
+        gpui_markdown_editor::render::render(state, tree, &EmbedMap::default())
+    }
+
+    fn render_readonly(state: &EditorState, tree: &[SyntaxNode]) -> RenderSpec {
+        gpui_markdown_editor::render::render_readonly(state, tree, &EmbedMap::default())
+    }
 
     fn table_block(spec: &gpui_markdown_editor::RenderSpec) -> &gpui_markdown_editor::RenderBlock {
         spec.blocks
@@ -598,7 +617,6 @@ mod spec {
         let state = EditorState {
             markdown: src.clone(),
             selection: Selection::Cursor(cursor),
-            ..Default::default()
         };
         let spec = render(&state, &parse(&src));
         let block = table_block(&spec);
@@ -628,7 +646,6 @@ mod spec {
         let state = EditorState {
             markdown: CANONICAL.to_string(),
             selection: Selection::Cursor(2),
-            ..Default::default()
         };
         let spec = render(&state, &parse(CANONICAL));
         let block = table_block(&spec);
@@ -650,7 +667,6 @@ mod spec {
         let state = EditorState {
             markdown: CANONICAL.to_string(),
             selection: Selection::Cursor(2), // even with a caret inside
-            ..Default::default()
         };
         let spec = render_readonly(&state, &parse(CANONICAL));
         let block = table_block(&spec);
@@ -667,7 +683,6 @@ mod spec {
         let state = EditorState {
             markdown: src.to_string(),
             selection: Selection::Cursor(src.len()),
-            ..Default::default()
         };
         let spec = render(&state, &parse(src));
         let block = table_block(&spec);
@@ -694,7 +709,6 @@ mod spec {
             let state = EditorState {
                 markdown: src.to_string(),
                 selection: Selection::Cursor(cursor),
-                ..Default::default()
             };
             render(&state, &parse(src))
         };
@@ -735,7 +749,6 @@ mod spec {
         let state = EditorState {
             markdown: src.to_string(),
             selection: Selection::Cursor(src.len()),
-            ..Default::default()
         };
         let spec = render(&state, &parse(src));
         let geometry = spec
@@ -762,7 +775,6 @@ mod spec {
         let state = EditorState {
             markdown: src.to_string(),
             selection: Selection::Cursor(src.len()),
-            ..Default::default()
         };
         let spec = render(&state, &parse(src));
         let geometry = spec

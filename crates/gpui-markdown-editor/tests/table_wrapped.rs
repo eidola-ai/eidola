@@ -45,7 +45,6 @@ fn open_editor(
     let state = EditorState {
         markdown: markdown.to_string(),
         selection: Selection::Cursor(cursor),
-        ..Default::default()
     };
     cx.update(gpui_component::init);
     let mut inner: Option<Entity<MarkdownEditorState>> = None;

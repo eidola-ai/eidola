@@ -992,7 +992,11 @@ fn drawn_block(
         BlockKind::Embed { ordinal } => {
             let source = embeds.get(*ordinal)?;
             let state = EditorState::with_markdown(source);
-            let mut spec = crate::render::render_readonly(&state, &crate::parser::parse(source));
+            let mut spec = crate::render::render_readonly(
+                &state,
+                &crate::parser::parse(source),
+                &crate::embed::EmbedMap::default(),
+            );
             style.title_alerts(&mut spec.blocks);
             let shown = spec.blocks.iter().map(|block| {
                 drawn_block(source, block, &EmbedMap::default(), words, style).unwrap_or_else(

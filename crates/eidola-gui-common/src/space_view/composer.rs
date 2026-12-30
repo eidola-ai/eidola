@@ -181,6 +181,7 @@ impl SpaceView {
             parent,
             editor,
             references: Vec::new(),
+            removed_references: Vec::new(),
             shared: None,
             _sub: sub,
         });
@@ -2678,20 +2679,19 @@ impl Element for Layered {
 /// so a **rejected** post leaves the draft untouched.
 ///
 /// Why this exists: draft ordinals may gap. Removing a pending reference must
-/// not renumber the survivors — their markers already address them, and the
-/// wave-1 seam's rule is that ordinals are stable and gaps are fine. But
+/// not renumber the survivors — their markers already address them. But
 /// `AppCore::post_with_references` assigns edge ordinals `1..=N` **in supplied
 /// order**, so the durable ordinals and the body's markers would disagree
 /// after any removal. Compacting here reconciles the two exactly once, at the
 /// boundary where the ordinals become durable.
 ///
-/// Only **recognized** markers are rewritten — the editor's own
-/// `embed_blocks` scan over the draft's embed map, i.e. exactly the markers
-/// the composer is rendering as quote blocks (and, by the crate's lockstep
-/// corpus test, exactly the set app-core expands upstream). A marker the
-/// author defused inside a fence, or one addressing an ordinal the draft
-/// carries no reference for, is left verbatim — it is literal text on every
-/// other surface too.
+/// Only **recognized** markers are touched — the editor's own `embed_blocks`
+/// scan, i.e. what the composer can render as a quote block (and, by the
+/// crate's lockstep corpus test, exactly the set app-core expands upstream).
+/// A marker the author defused inside a fence is left verbatim. One for an
+/// ordinal the draft carries no reference for reads as its own text in the
+/// composer; where compaction would give that ordinal to another quote, it is
+/// escaped, so it still does once posted.
 fn compact_draft_references(
     body: &str,
     references: &[super::PendingReference],
@@ -2708,10 +2708,12 @@ fn compact_draft_references(
         .collect();
     let specs = references.iter().map(|r| r.spec.clone()).collect();
 
+    // Every ordinal a marker can name before or after the rewrite.
     let embeds = gpui_markdown_editor::EmbedMap::new(
-        references
+        remap
             .iter()
-            .map(|r| (r.ordinal, r.snippet.to_string())),
+            .flat_map(|(&draft, &posted)| [draft, posted])
+            .map(|ordinal| (ordinal, String::new())),
     );
     let mut out = body.to_string();
     // Rewrite back-to-front so earlier spans keep their offsets as later ones
@@ -2721,7 +2723,9 @@ fn compact_draft_references(
         .rev()
     {
         let Some(&new) = remap.get(&block.ordinal) else {
-            continue; // unmapped marker — literal text everywhere, left alone
+            let braces = body[block.range.clone()].find('{').unwrap_or(0);
+            out.insert(block.range.start + braces, '\\');
+            continue;
         };
         if new == block.ordinal {
             continue;
@@ -2734,9 +2738,31 @@ fn compact_draft_references(
 #[cfg(test)]
 mod tests {
     use super::{
-        CARET_SCROLL_MARGIN, approach_glide_offset, caret_scroll_offset, composer_bar_h,
-        dock_runway,
+        CARET_SCROLL_MARGIN, approach_glide_offset, caret_scroll_offset, compact_draft_references,
+        composer_bar_h, dock_runway,
     };
+    use crate::space_view::PendingReference;
+
+    #[test]
+    fn a_marker_for_no_reference_stays_text_when_ordinals_are_compacted() {
+        let quote = PendingReference {
+            ordinal: 2,
+            spec: eidola_app_core::ReferenceSpec {
+                antecedent_action_id: "a1".into(),
+                content_block_id: None,
+                range_start: None,
+                range_end: None,
+                annotation: None,
+            },
+            byline: "You".into(),
+            snippet: "beta".into(),
+            author: None,
+        };
+        let body = "{{ embed 1 }}\n\n{{ embed 2 }}\n\n{{ embed 7 }}";
+        let (posted, specs) = compact_draft_references(body, &[quote]);
+        assert_eq!(posted, "\\{{ embed 1 }}\n\n{{ embed 1 }}\n\n{{ embed 7 }}");
+        assert_eq!(specs.len(), 1);
+    }
 
     const M: f32 = CARET_SCROLL_MARGIN;
 
