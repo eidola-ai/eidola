@@ -1538,7 +1538,7 @@ fn a_cpu_deployment_is_pinned_on_the_cpu_image() {
 /// and nothing about whether a sizing fits the machine is pinned: the
 /// platform attests neither the VM's memory nor its GPU, so a deployment
 /// sized past them checks (its node refuses to boot or serves less). The
-/// sizing aids (`engine_deployment::check_resources`) still say whether it
+/// sizing aids (`engine_deployment::check_fits`) still say whether it
 /// fits.
 #[test]
 fn allocations_are_capped_and_sizing_is_not_pinned() {

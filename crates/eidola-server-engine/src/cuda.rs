@@ -108,7 +108,7 @@ fn group_block_bytes(g: &KvGroupSpec, sizing: &Sizing, hidden: u32) -> Result<u6
 /// group `g` with `n_g` device blocks of `b_g` bytes gets `floor(n_g × H / Σ n_h b_h)`
 /// host blocks (`H` = `kv_host_bytes`), the null block among them. The blocks' bytes then
 /// sum to at most `H`, which the sizing aid charges to the VM's memory
-/// (`engine_deployment::check_resources`). The host tier takes what the device pools hold
+/// (`engine_deployment::check_fits`). The host tier takes what the device pools hold
 /// when they run short, in the same mix. 0 gives no host tier; a budget too small for two
 /// blocks in every group is refused. The least accepted budget is
 /// `eidola_common::engine_deployment::cuda_kv_host_min_bytes`, the sizing aid's; the two
@@ -2085,7 +2085,7 @@ mod tests {
 
     /// The sizing aid admits no DeepSeek-V4.1 sizing the node cannot lay out. At its
     /// whole 2^20-position window, with each device's budget the most the shared check
-    /// accepts (`check_device_resources`: the budget, `device_weights_bytes` and
+    /// accepts (`check_fits`: the budget, `device_weights_bytes` and
     /// `cuda_device_reserve_bytes` exactly a B300's memory; one byte more is refused),
     /// the node derives the counts and the executor lays both devices out, every
     /// allocation at its size, within a B300's memory less the reserve's fixed 4 GiB
