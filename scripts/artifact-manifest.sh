@@ -41,8 +41,7 @@ Options:
                                the image its Containerfile pins), `engine-kernels`
                                (the GPU kernel image alone), `billing` (the
                                billing images: the account service's and the
-                               worker's, and the combined image while the
-                               emitted schema records it). Several selectors,
+                               worker's). Several selectors,
                                space-separated, build in one bake. Both push
                                and non-push modes accept the split selectors so CI can
                                build and push each phase independently.
@@ -80,18 +79,13 @@ Options:
 arm64) from the --metadata-file of the build that produced it, exports that
 image again from the builder's cache, refuses unless the export is the image
 the metadata names, takes the static binary out of its layer, and refuses
-unless that is a static ELF executable for the architecture asked for. Its
-partial records the binary from the schema that records it
-(CLI_ARTIFACT_SET_SCHEMA); below that the binary is still extracted, so the
-path is exercised, and the partial is empty.
+unless that is a static ELF executable for the architecture asked for.
 
 `build-mobile` builds the release app bundle in the pinned StageX toolchain
 (mobile/build-bundle-release.sh) against this tree's
 releases/trust/server-enclave.json, the unsigned APK and App Bundle over it
 (mobile/android/build.sh), and records both: the bundle's container and row
-(mobile/tools/bundle_container.py) and the APK's sha256. Its partial carries
-the two rows from the schema that records them (MOBILE_ARTIFACT_SET_SCHEMA);
-below that everything is still built and written, and the partial is empty.
+(mobile/tools/bundle_container.py) and the APK's sha256.
   --verify-attestations        Verify the provenance of the CVM release manifest and SEV-SNP
                                IGVM image via Sigstore (requires gh CLI). Fails the command
                                if attestation verification fails.
@@ -125,77 +119,13 @@ BUILDKIT_IMAGE="moby/buildkit:v0.28.0@sha256:37539dd4d60fc70968d164d3850d903a2c5
 # `--platform` selects the matching variant on any host.
 NIX_IMAGE="nixos/nix:2.31.2@sha256:29fc5fe207f159ceb0143c25c19c774062fee02ce5eda118f3067547b3054894"
 
-# `artifact-manifest.json` schema. Distinct from `server-enclave.json`
-# (`schema_version: 1`). Bump when the artifact-entry shape changes (schema
-# 2 added `archiveSha256` on Nix rows). See docs/verification.md.
-#
-# This assignment is the *emit* side of the manifest schema rotation, and
-# the only site that turns a new shape on: everything schema-dependent
-# below reads it. Clients accept a new version one release before this
-# moves — `releases/README.md` → "Rotating document schema versions".
+# `artifact-manifest.json` schema, distinct from `server-enclave.json`'s. It
+# names the artifact set below and the shape of each row, so it moves
+# whenever either does. This is the *emit* side of that rotation: clients
+# accept a new version one release before this moves (releases/README.md →
+# Rotating document schema versions).
 MANIFEST_SCHEMA_VERSION=7
 
-# The schema at which the Linux artifact rows take their current shape (the
-# same boundary `ARTIFACT_SET_SCHEMA` names on the client side). Below it,
-# the Nix installable is recorded as `eidola-gui-linux-<arch>` and the
-# Debian packages are not recorded at all; from it, the Nix installable
-# narrows to `eidola-gui-linux-nix-<arch>` — there are two Linux
-# installables now, and the old key implied there was one — and each
-# `.deb` gets a `eidola-gui-linux-deb-<arch>` row. The flake attribute
-# already carries the narrowed name; the manifest key does not follow it
-# until this schema is emitted, because the key is what a shipped client
-# compares against.
-ARTIFACT_SET_SCHEMA=3
-
-# The schema at which the inference node's image (`eidola-server-engine`,
-# built by the `server-engine` bake target) is recorded. Below it the image
-# is still built — CI builds it on every run, so the build is exercised long
-# before the release that first records it — but no row is emitted for it:
-# a row the declared schema does not have is a claims change to every
-# installed client, exactly like a missing one.
-ENGINE_IMAGE_SCHEMA=4
-
-# The schema at which the command-line client's artifact set takes its
-# current shape (the same boundary `CLI_ARTIFACT_SET_SCHEMA` names on the
-# client side). Below it the standalone macOS CLI archive is recorded as
-# `eidola-cli-macos-universal`; from it that row is gone — every GUI payload
-# carries the CLI built beside it — and the static binary the `cli` image
-# carries is recorded as a file of its own, `eidola-cli-linux-static-amd64`,
-# extracted from that image (`extract-cli`), beside its arm64 counterpart
-# `eidola-cli-linux-static-arm64`, extracted from the `cli-arm64` image that
-# exists only to carry it. The `eidola-cli` image row is recorded by every
-# schema, and stays one linux/amd64 image.
-CLI_ARTIFACT_SET_SCHEMA=5
-
-# The schema at which the billing image (`eidola-billing`, built by the
-# `billing` bake target) is recorded: the same schema as the CLI's artifact
-# set, for a different reason, so it has a name of its own. Below it the
-# image is still built on every CI run and pushed on push events, like the
-# inference node's, but no row is emitted for it. The image runs outside the attested boundary
-# and nothing in this repository deploys or pins it; the row ties the digest
-# an operator deploys to a reproducible build of the release's source.
-BILLING_IMAGE_SCHEMA=5
-
-# The schema at which the billing image splits in two, one image per binary
-# (the same boundary `BILLING_SPLIT_SCHEMA` names on the client side): the
-# account service's (`eidola-server-accounts`, the `server-accounts` bake
-# target) and the billing worker's (`eidola-billing-worker`, the
-# `billing-worker` target), and the combined `eidola-billing` row retires.
-# Below it both images are still built on every CI run and pushed on push
-# events, and recorded by no row; from it the combined image is no longer
-# built.
-BILLING_SPLIT_SCHEMA=7
-
-# The schema at which the mobile app is recorded (the same boundary
-# `MOBILE_ARTIFACT_SET_SCHEMA` names on the client side): the app bundle the
-# shells boot, as a `bundle` row (`eidola-mobile-bundle`: its container's
-# sha256, the bundle digest the shells show, and every file), and the
-# Android shell's unsigned APK as a `file` row (`eidola-mobile-android-apk`).
-# Below it both are still built on every CI run, so the build is exercised
-# long before the release that first records them, and the partial is empty.
-# The signed APK a user installs is not a row at any schema: its bytes depend
-# on a key (releases/README.md → the attestation rotation).
-MOBILE_ARTIFACT_SET_SCHEMA=6
 MOBILE_BUNDLE_KEY="eidola-mobile-bundle"
 MOBILE_APK_KEY="eidola-mobile-android-apk"
 
@@ -214,43 +144,27 @@ KERNELS_PIN_PATTERN='^FROM ghcr\.io/eidola-ai/eidola-engine-kernels@sha256:[0-9a
 #
 # This exists because the composition can go short without anything failing.
 # `just update-manifest` fills rows the current host cannot build by copying
-# them from the committed manifest — which works only while the committed
-# manifest already has them. The release that first emits a new schema is
+# them from the committed manifest, which works only while the committed
+# manifest already has them. The release that first emits a new row is
 # exactly the release where it does not.
 required_artifact_keys() {
   local keys=(
+    eidola-billing-worker
     eidola-cli
+    "$(static_cli_key amd64)"
+    "$(static_cli_key arm64)"
+    "$(linux_deb_key amd64)"
+    "$(linux_deb_key arm64)"
+    "$(linux_nix_key amd64)"
     eidola-gui-macos-universal
+    eidola-gui-macos-universal-zip
+    "$MOBILE_APK_KEY"
+    "$MOBILE_BUNDLE_KEY"
     eidola-postgres
     eidola-server
+    eidola-server-accounts
+    eidola-server-engine
   )
-  if records_engine_image; then
-    keys+=(eidola-server-engine)
-  fi
-  if records_billing_image; then
-    keys+=(eidola-billing)
-  fi
-  if records_split_billing_images; then
-    keys+=(eidola-billing-worker eidola-server-accounts)
-  fi
-  if records_static_cli; then
-    keys+=("$(static_cli_key amd64)" "$(static_cli_key arm64)")
-  else
-    keys+=(eidola-cli-macos-universal)
-  fi
-  if records_mobile_app; then
-    keys+=("$MOBILE_BUNDLE_KEY" "$MOBILE_APK_KEY")
-  fi
-  if records_current_linux_shape; then
-    keys+=(
-      eidola-gui-linux-deb-amd64
-      eidola-gui-linux-deb-arm64
-      eidola-gui-linux-nix-amd64
-      eidola-gui-macos-universal-zip
-    )
-  else
-    keys+=(eidola-gui-linux-amd64)
-  fi
   printf '%s\n' "${keys[@]}" | sort
 }
 
@@ -277,9 +191,9 @@ assert_manifest_complete() {
   fi
 
   # The remedy is host-specific, and worth spelling out: no Linux host can
-  # build the other architecture's `.deb`, so a schema whose Linux rows have
-  # just changed cannot be regenerated from Linux at all until a manifest
-  # carrying the new rows exists to copy from.
+  # build the other architecture's `.deb`, so a manifest whose Linux rows have
+  # just changed cannot be regenerated from Linux at all until one carrying
+  # the new rows exists to copy from.
   if [[ "$(uname -s)" == "Linux" ]] && printf '%s\n' "$missing" | grep -q '^eidola-gui-linux-deb-'; then
     echo "This host builds only $(manifest_arch), and the committed manifest has no row to copy the other architecture from." >&2
     echo "Regenerate on a macOS host (its container path builds both Linux architectures), or take the manifest CI composes." >&2
@@ -319,7 +233,6 @@ BUILDER_NAME="eidola"
 ENSURE_BUILDER=0
 BUILDER_SELECTED=0
 DOCKER_JOBS=2
-CLI_PATH=""
 GUI_PATH=""
 CONFIG_FILE="$REPO_ROOT/deploy/gateway/tinfoil-config.yml"
 VERIFY_ATTESTATIONS=0
@@ -749,22 +662,18 @@ build_metadata() {
   # per-job builds and the local `update_manifest` phases name images alike.
   bake_targets=()
   local selector
-  local -a selectors billing
+  local -a selectors
   read -r -a selectors <<<"$TARGETS"
   for selector in ${selectors[@]+"${selectors[@]}"}; do
     if [[ "$PUSH_MODE" -eq 1 ]]; then
       case "$selector" in
         all)
-          bake_targets+=(ci-server ci-cli ci-postgres ci-engine-kernels ci-server-engine)
-          read -r -a billing <<<"$(billing_targets ci-)"
-          bake_targets+=("${billing[@]}")
+          bake_targets+=(ci-server ci-cli ci-postgres ci-engine-kernels ci-server-engine
+            ci-server-accounts ci-billing-worker)
           ;;
         server) bake_targets+=(ci-server ci-postgres) ;;
         cli)    bake_targets+=(ci-cli) ;;
-        billing)
-          read -r -a billing <<<"$(billing_targets ci-)"
-          bake_targets+=("${billing[@]}")
-          ;;
+        billing) bake_targets+=(ci-server-accounts ci-billing-worker) ;;
         # Never pushed: the dev target, built as the non-push mode builds it.
         cli-arm64)
           bake_targets+=(cli-arm64)
@@ -780,16 +689,12 @@ build_metadata() {
     else
       case "$selector" in
         all)
-          bake_targets+=(server cli postgres engine-kernels server-engine)
-          read -r -a billing <<<"$(billing_targets "")"
-          bake_targets+=("${billing[@]}")
+          bake_targets+=(server cli postgres engine-kernels server-engine
+            server-accounts billing-worker)
           ;;
         server) bake_targets+=(server postgres) ;;
         cli)    bake_targets+=(cli) ;;
-        billing)
-          read -r -a billing <<<"$(billing_targets "")"
-          bake_targets+=("${billing[@]}")
-          ;;
+        billing) bake_targets+=(server-accounts billing-worker) ;;
         cli-arm64) bake_targets+=(cli-arm64) ;;
         server-engine) bake_targets+=(engine-kernels server-engine) ;;
         engine-kernels) bake_targets+=(engine-kernels) ;;
@@ -875,7 +780,6 @@ print_oci_partial_for_targets() {
 
   jq_filter="{ schema_version: ${MANIFEST_SCHEMA_VERSION}, artifacts: {} }"
   for target in "${targets[@]}"; do
-    records_oci_target "$target" || continue
     digest="$(metadata_digest "$METADATA_FILE" "$(target_key "$target")")"
     jq_filter+=" | .artifacts[\"eidola-${target}\"] = { type: \"oci\", platform: \"linux/amd64\", digest: \"${digest}\" }"
   done
@@ -949,8 +853,7 @@ REPRODUCIBLE_IMAGE_OPTS="rewrite-timestamp=true,force-compression=true,compressi
 # only on the builder, or only beside a libc, is not the one the row names.
 #
 # Sets STATIC_CLI_SHA256 and, with --artifact-dir, writes the binary there
-# under its manifest key. Extraction does not depend on the emitted schema;
-# only the row does (`print_static_cli_manifest`).
+# under its manifest key.
 extract_static_cli() {
   local -a builder_args buildx_set_args
   local digest work buildx_set_arg extracted target key
@@ -1118,35 +1021,24 @@ print("@extracted")
   echo "${STATIC_CLI_ARCH} static CLI taken from ${digest}: sha256:${STATIC_CLI_SHA256}" >&2
 }
 
-# The static CLI's partial for STATIC_CLI_ARCH: its `file` row from
-# CLI_ARTIFACT_SET_SCHEMA, an empty artifacts object below it.
+# The static CLI's partial for STATIC_CLI_ARCH: its `file` row.
 print_static_cli_manifest() {
-  local rows='{}'
   if [[ -z "${STATIC_CLI_SHA256:-}" ]]; then
     echo "error: print_static_cli_manifest called before extract_static_cli" >&2
     return 1
   fi
-  if records_static_cli; then
-    rows="$(
-      jq -n \
-        --arg key "$(static_cli_key "$STATIC_CLI_ARCH")" \
-        --arg platform "linux/${STATIC_CLI_ARCH}" \
-        --arg sha "sha256:${STATIC_CLI_SHA256}" \
-        '{ ($key): { type: "file", platform: $platform, sha256: $sha } }'
-    )"
-  fi
   jq -n \
     --argjson schema "$MANIFEST_SCHEMA_VERSION" \
-    --argjson rows "$rows" \
-    '{ schema_version: $schema, artifacts: $rows }'
+    --arg key "$(static_cli_key "$STATIC_CLI_ARCH")" \
+    --arg platform "linux/${STATIC_CLI_ARCH}" \
+    --arg sha "sha256:${STATIC_CLI_SHA256}" \
+    '{
+      schema_version: $schema,
+      artifacts: { ($key): { type: "file", platform: $platform, sha256: $sha } }
+    }'
 }
 
 # ── The mobile app ────────────────────────────────────────────────────────────
-
-# Does the emitted schema record the mobile app bundle and the Android APK?
-records_mobile_app() {
-  ((MANIFEST_SCHEMA_VERSION >= MOBILE_ARTIFACT_SET_SCHEMA))
-}
 
 # Build the release app bundle and the unsigned Android APK and App Bundle
 # over it, then record them (`record_mobile_artifacts`).
@@ -1203,8 +1095,7 @@ build_mobile_artifacts() {
 # be the one the shells will show for those files (mobile/tools/bundle_digest.py,
 # which also refuses a file no shell would serve); and the APK's sha256.
 # Sets MOBILE_BUNDLE_ROW and MOBILE_APK_SHA256 and, with --artifact-dir,
-# writes the container there under its key. Recording does not depend on the
-# emitted schema; only the partial does (`print_mobile_manifest`).
+# writes the container there under its key.
 record_mobile_artifacts() {
   local work row shown
   if [[ -z "$MOBILE_BUNDLE_DIR" || ! -f "$MOBILE_BUNDLE_DIR/index.html" ]]; then
@@ -1245,31 +1136,25 @@ record_mobile_artifacts() {
   echo "unsigned APK:  sha256:${MOBILE_APK_SHA256}" >&2
 }
 
-# The mobile partial: both rows from MOBILE_ARTIFACT_SET_SCHEMA, an empty
-# artifacts object below it.
+# The mobile partial: the bundle's row and the APK's.
 print_mobile_manifest() {
-  local rows='{}'
   if [[ -z "${MOBILE_BUNDLE_ROW:-}" || -z "${MOBILE_APK_SHA256:-}" ]]; then
     echo "error: print_mobile_manifest called before record_mobile_artifacts" >&2
     return 1
   fi
-  if records_mobile_app; then
-    rows="$(
-      jq -n \
-        --arg bundle_key "$MOBILE_BUNDLE_KEY" \
-        --argjson bundle "$MOBILE_BUNDLE_ROW" \
-        --arg apk_key "$MOBILE_APK_KEY" \
-        --arg apk "sha256:${MOBILE_APK_SHA256}" \
-        '{
-          ($bundle_key): $bundle,
-          ($apk_key): { type: "file", platform: "android/universal", sha256: $apk }
-        }'
-    )"
-  fi
   jq -n \
     --argjson schema "$MANIFEST_SCHEMA_VERSION" \
-    --argjson rows "$rows" \
-    '{ schema_version: $schema, artifacts: $rows }'
+    --arg bundle_key "$MOBILE_BUNDLE_KEY" \
+    --argjson bundle "$MOBILE_BUNDLE_ROW" \
+    --arg apk_key "$MOBILE_APK_KEY" \
+    --arg apk "sha256:${MOBILE_APK_SHA256}" \
+    '{
+      schema_version: $schema,
+      artifacts: {
+        ($bundle_key): $bundle,
+        ($apk_key): { type: "file", platform: "android/universal", sha256: $apk }
+      }
+    }'
 }
 
 # Map `uname -m` to the GOARCH-style arch names used in manifest platform
@@ -1283,43 +1168,6 @@ manifest_arch() {
       exit 1
       ;;
   esac
-}
-
-# Does the emitted schema record the current Linux artifact shape?
-records_current_linux_shape() {
-  ((MANIFEST_SCHEMA_VERSION >= ARTIFACT_SET_SCHEMA))
-}
-
-# Does the emitted schema record the inference node's image?
-records_engine_image() {
-  ((MANIFEST_SCHEMA_VERSION >= ENGINE_IMAGE_SCHEMA))
-}
-
-# Does the emitted schema record the combined billing image?
-records_billing_image() {
-  ((MANIFEST_SCHEMA_VERSION >= BILLING_IMAGE_SCHEMA && MANIFEST_SCHEMA_VERSION < BILLING_SPLIT_SCHEMA))
-}
-
-# Does the emitted schema record the account service's and the billing
-# worker's images?
-records_split_billing_images() {
-  ((MANIFEST_SCHEMA_VERSION >= BILLING_SPLIT_SCHEMA))
-}
-
-# The bake targets the `billing` selector builds: both split images on every
-# run, and the combined image only while the emitted schema records it.
-billing_targets() {
-  local prefix="$1"
-  printf '%s ' "${prefix}server-accounts" "${prefix}billing-worker"
-  if records_billing_image; then
-    printf '%s ' "${prefix}billing"
-  fi
-}
-
-# Does the emitted schema record the static Linux CLI as a file of its own —
-# and, the other side of the same boundary, no standalone macOS CLI?
-records_static_cli() {
-  ((MANIFEST_SCHEMA_VERSION >= CLI_ARTIFACT_SET_SCHEMA))
 }
 
 # The manifest key, and so the published asset name, of the static Linux
@@ -1349,25 +1197,9 @@ static_cli_target() {
   esac
 }
 
-# Does the emitted schema record this OCI bake target's image? Every target
-# but the engine's and the billing images is recorded by every schema this
-# script emits.
-records_oci_target() {
-  case "$1" in
-    server-engine) records_engine_image ;;
-    billing) records_billing_image ;;
-    server-accounts | billing-worker) records_split_billing_images ;;
-    *) return 0 ;;
-  esac
-}
-
-# The manifest key for the Nix Linux installable, per emitted schema.
+# The manifest key of the Nix Linux installable.
 linux_nix_key() {
-  if records_current_linux_shape; then
-    echo "eidola-gui-linux-nix-$1"
-  else
-    echo "eidola-gui-linux-$1"
-  fi
+  echo "eidola-gui-linux-nix-$1"
 }
 
 linux_deb_key() {
@@ -1464,9 +1296,9 @@ build_linux_deb_artifact() {
 # flake-built `.tar.gz` and `.deb`.
 #
 # The container platform is a parameter because the arm64 `.deb` is a
-# manifest row of its own from ARTIFACT_SET_SCHEMA on, and no Linux runner
-# here builds both arches. On an Apple-silicon host the linux/arm64 run is
-# the *native* one; linux/amd64 is the emulated one.
+# manifest row of its own, and no Linux runner here builds both arches. On an
+# Apple-silicon host the linux/arm64 run is the *native* one; linux/amd64 is
+# the emulated one.
 #
 # Correctness rests on the same determinism CI's linux-gui job trusts: a
 # pinned, sandboxed, reproducible derivation yields an identical narHash
@@ -1494,13 +1326,9 @@ build_linux_gui_via_docker() {
   # The linux/amd64 run mirrors CI's Nix installable *and* its deb.
   run_linux_nix_container amd64 gui
 
-  # The arm64 deb has no Nix-installable sibling — it is a deb row and
-  # nothing else — so it is built only once the emitted schema records it.
-  # Below that schema, building it would cost a second full gpui compile to
-  # produce a hash no manifest carries.
-  if records_current_linux_shape; then
-    run_linux_nix_container arm64 deb
-  fi
+  # The arm64 deb has no Nix-installable sibling: it is a deb row and
+  # nothing else.
+  run_linux_nix_container arm64 deb
 }
 
 # One container build. `what` is `gui` (Nix installable + archive + deb) or
@@ -1644,29 +1472,25 @@ filter-syscalls = false"
 }
 
 # The `.deb` rows for whichever architectures this run recorded, as an
-# artifacts object. Empty below ARTIFACT_SET_SCHEMA: a manifest declaring a
-# schema that does not record these rows must not carry them, which is the
-# half of accept-before-emit the emitter owns.
+# artifacts object.
 linux_deb_rows() {
   local acc='{}' arch sha
 
-  if records_current_linux_shape; then
-    for arch in amd64 arm64; do
-      case "$arch" in
-        amd64) sha="${LINUX_DEB_AMD64_SHA256:-}" ;;
-        arm64) sha="${LINUX_DEB_ARM64_SHA256:-}" ;;
-      esac
-      [[ -n "$sha" ]] || continue
-      acc="$(
-        jq -n \
-          --argjson acc "$acc" \
-          --arg key "$(linux_deb_key "$arch")" \
-          --arg platform "linux/${arch}" \
-          --arg sha "sha256:${sha}" \
-          '$acc + { ($key): { type: "file", platform: $platform, sha256: $sha } }'
-      )"
-    done
-  fi
+  for arch in amd64 arm64; do
+    case "$arch" in
+      amd64) sha="${LINUX_DEB_AMD64_SHA256:-}" ;;
+      arm64) sha="${LINUX_DEB_ARM64_SHA256:-}" ;;
+    esac
+    [[ -n "$sha" ]] || continue
+    acc="$(
+      jq -n \
+        --argjson acc "$acc" \
+        --arg key "$(linux_deb_key "$arch")" \
+        --arg platform "linux/${arch}" \
+        --arg sha "sha256:${sha}" \
+        '$acc + { ($key): { type: "file", platform: $platform, sha256: $sha } }'
+    )"
+  done
   printf '%s\n' "$acc"
 }
 
@@ -1709,11 +1533,8 @@ print_linux_gui_manifest() {
     }'
 }
 
-# The partial from a runner that builds only a `.deb` — the arm64 job,
-# which has no Nix installable to record. Empty artifacts below
-# ARTIFACT_SET_SCHEMA, which is exactly right: the build still runs (so the
-# path is exercised on every main push) while the manifest keeps its
-# schema-2 shape.
+# The partial from a runner that builds only a `.deb`: the arm64 job, which
+# has no Nix installable to record.
 print_linux_deb_manifest() {
   jq -n \
     --argjson schema "$MANIFEST_SCHEMA_VERSION" \
@@ -1740,31 +1561,10 @@ carry_over_partial() {
   }' "$MANIFEST_FILE" --args "$@"
 }
 
-# The standalone macOS CLI is built only while the emitted schema records
-# it: the GUI `.app` carries the CLI from its own build either way, so from
-# CLI_ARTIFACT_SET_SCHEMA there is nothing for a separate build to measure.
 build_macos_artifacts() {
   if [[ "$(uname -s)" != "Darwin" ]]; then
     echo "error: macOS artifact builds require a Darwin host" >&2
     exit 1
-  fi
-
-  if ! records_static_cli; then
-    CLI_PATH="$(
-      nix build \
-        '.#eidola-cli-macos-universal' \
-        --no-link \
-        --print-out-paths \
-        --show-trace
-    )"
-    CLI_ARCHIVE_PATH="$(
-      nix build \
-        '.#eidola-cli-macos-universal-archive' \
-        --no-link \
-        --print-out-paths \
-        --show-trace
-    )"
-    copy_named_artifact "$CLI_ARCHIVE_PATH" "eidola-cli-macos-universal.tar.gz"
   fi
 
   GUI_PATH="$(
@@ -1788,16 +1588,14 @@ build_macos_artifacts() {
   # macOS download arrives in before it is signed, and the input the
   # updater reconstructs the signed app from. Published under the name
   # `scripts/release-assets.sh` gives its row.
-  if records_current_linux_shape; then
-    GUI_ZIP_PATH="$(
-      nix build \
-        '.#eidola-gui-macos-universal-zip' \
-        --no-link \
-        --print-out-paths \
-        --show-trace
-    )"
-    copy_named_artifact "$GUI_ZIP_PATH" "eidola-gui-macos-universal-unsigned.zip"
-  fi
+  GUI_ZIP_PATH="$(
+    nix build \
+      '.#eidola-gui-macos-universal-zip' \
+      --no-link \
+      --print-out-paths \
+      --show-trace
+  )"
+  copy_named_artifact "$GUI_ZIP_PATH" "eidola-gui-macos-universal-unsigned.zip"
 }
 
 nix_nar_hash() {
@@ -1836,71 +1634,37 @@ file_sha256() {
 }
 
 print_macos_manifest() {
-  local gui_hash gui_archive zip_sha cli_row='{}' zip_row='{}'
+  local gui_hash gui_archive zip_sha
 
-  if [[ -z "${GUI_PATH:-}" || -z "${GUI_ARCHIVE_PATH:-}" ]]; then
+  if [[ -z "${GUI_PATH:-}" || -z "${GUI_ARCHIVE_PATH:-}" || -z "${GUI_ZIP_PATH:-}" ]]; then
     echo "error: print_macos_manifest called before build_macos_artifacts" >&2
     return 1
   fi
 
-  if ! records_static_cli; then
-    if [[ -z "${CLI_PATH:-}" || -z "${CLI_ARCHIVE_PATH:-}" ]]; then
-      echo "error: print_macos_manifest called before build_macos_artifacts" >&2
-      return 1
-    fi
-    cli_row="$(
-      jq -n \
-        --arg cli_hash "$(nix_nar_hash "$CLI_PATH")" \
-        --arg cli_archive "$(file_sha256 "$CLI_ARCHIVE_PATH")" \
-        '{
-          "eidola-cli-macos-universal": {
-            type: "nix",
-            platform: "darwin/universal",
-            narHash: $cli_hash,
-            archiveSha256: $cli_archive
-          }
-        }'
-    )"
-  fi
-
-  if records_current_linux_shape; then
-    if [[ -z "${GUI_ZIP_PATH:-}" ]]; then
-      echo "error: print_macos_manifest called before build_macos_artifacts" >&2
-      return 1
-    fi
-    zip_sha="$(file_sha256 "$GUI_ZIP_PATH")" || return 1
-    zip_row="$(
-      jq -n \
-        --arg zip_sha "$zip_sha" \
-        '{
-          "eidola-gui-macos-universal-zip": {
-            type: "file",
-            platform: "darwin/universal",
-            sha256: $zip_sha
-          }
-        }'
-    )"
-  fi
-
-  gui_hash="$(nix_nar_hash "$GUI_PATH")"
-  gui_archive="$(file_sha256 "$GUI_ARCHIVE_PATH")"
+  gui_hash="$(nix_nar_hash "$GUI_PATH")" || return 1
+  gui_archive="$(file_sha256 "$GUI_ARCHIVE_PATH")" || return 1
+  zip_sha="$(file_sha256 "$GUI_ZIP_PATH")" || return 1
 
   jq -n \
     --argjson schema "$MANIFEST_SCHEMA_VERSION" \
     --arg gui_hash "$gui_hash" \
     --arg gui_archive "$gui_archive" \
-    --argjson cli_row "$cli_row" \
-    --argjson zip_row "$zip_row" \
+    --arg zip_sha "$zip_sha" \
     '{
       schema_version: $schema,
-      artifacts: ({
+      artifacts: {
         "eidola-gui-macos-universal": {
           type: "nix",
           platform: "darwin/universal",
           narHash: $gui_hash,
           archiveSha256: $gui_archive
+        },
+        "eidola-gui-macos-universal-zip": {
+          type: "file",
+          platform: "darwin/universal",
+          sha256: $zip_sha
         }
-      } + $cli_row + $zip_row)
+      }
     }'
 }
 
@@ -1938,7 +1702,7 @@ write_temp_file() {
 #                              the computation app-core's build.rs makes)
 #
 # MANIFEST_RELEASE_FIELDS, when set, is used instead, as ENCLAVE_MEASUREMENTS
-# is: for composing fixtures (scripts/test-manifest-schema-flip.sh).
+# is: for composing fixtures (scripts/test-manifest-composition.sh).
 # Returns non-zero rather than exiting, since callers run it in a
 # command substitution, where `set -e` does not reach.
 release_fields() {
@@ -2058,16 +1822,9 @@ verify_full_manifest() {
   return "$rc"
 }
 
-# The manifest keys the given OCI targets are recorded under by the emitted
-# schema, as a JSON array (the targets `print_oci_partial_for_targets` would
-# emit a row for).
+# The manifest keys the given OCI targets are recorded under, as a JSON array.
 oci_target_keys() {
-  local target
-  for target in "$@"; do
-    if records_oci_target "$target"; then
-      printf 'eidola-%s\n' "$target"
-    fi
-  done | jq -R . | jq -cs .
+  printf 'eidola-%s\n' "$@" | jq -R . | jq -cs .
 }
 
 verify_oci_manifest() {
@@ -2207,12 +1964,9 @@ update_manifest() {
   fi
 
   METADATA_FILE="$run_dir/engine.metadata.json"
-  TARGETS="server-engine"
-  if records_billing_image || records_split_billing_images; then
-    TARGETS+=" billing"
-  fi
+  TARGETS="server-engine billing"
   build_metadata
-  print_oci_partial_for_targets server-engine billing server-accounts billing-worker \
+  print_oci_partial_for_targets server-engine server-accounts billing-worker \
     > "$run_dir/engine.json"
   phase_timing "engine + billing images"
   stamp_engine_configs
@@ -2239,29 +1993,17 @@ update_manifest() {
 
   host_os="$(uname -s)"
   client_args=(--work-dir "$run_dir" --docker-jobs "$DOCKER_JOBS" --host-os "$host_os")
-  PARTIAL_FILES=("$run_dir/engine.json" "$run_dir/server.json" "$run_dir/cli.json")
+  PARTIAL_FILES=("$run_dir/engine.json" "$run_dir/server.json" "$run_dir/cli.json" "$run_dir/mobile.json")
   if [[ "$host_os" == "Darwin" ]]; then
-    PARTIAL_FILES+=("$run_dir/macos.json" "$run_dir/linux-amd64.json")
-    if records_current_linux_shape; then
-      client_args+=(--linux-arm64)
-      PARTIAL_FILES+=("$run_dir/linux-arm64.json")
-    fi
+    PARTIAL_FILES+=("$run_dir/macos.json" "$run_dir/linux-amd64.json" "$run_dir/linux-arm64.json")
   else
     PARTIAL_FILES+=("$run_dir/linux.json" "$run_dir/carried.json")
     local other_arch="amd64"
     if [[ "$(manifest_arch)" == "amd64" ]]; then
       other_arch="arm64"
     fi
-    local -a carried=("eidola-gui-macos-" "$(linux_deb_key "$other_arch")")
-    if ! records_static_cli; then
-      carried+=("eidola-cli-macos-")
-    fi
-    carry_over_partial "${carried[@]}" > "$run_dir/carried.json"
+    carry_over_partial "eidola-gui-macos-" "$(linux_deb_key "$other_arch")" > "$run_dir/carried.json"
     echo "note: darwin artifacts and the ${other_arch} .deb carried over from committed manifest; CI verifies them" >&2
-  fi
-  if records_mobile_app; then
-    client_args+=(--mobile)
-    PARTIAL_FILES+=("$run_dir/mobile.json")
   fi
   if [[ "$BUILDER_SELECTED" -eq 1 ]]; then
     worker_args+=(--builder "$BUILDER_NAME")

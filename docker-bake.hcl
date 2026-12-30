@@ -17,7 +17,7 @@ variable "TAGS" {
 # leaves it empty, so the attested artifacts compile clean and the main push
 # fetches every input a tag will read from the build-input mirror. The dev and
 # ci-* variant of each image share one ref per image
-# (eidola-buildcache:{server,cli,cli-arm64,billing,postgres,engine-kernels,server-engine}).
+# (eidola-buildcache:{server,cli,cli-arm64,server-accounts,billing-worker,postgres,engine-kernels,server-engine}).
 # See .github/workflows/artifacts.yml.
 variable "CACHE_REGISTRY" {
   default = ""
@@ -88,11 +88,6 @@ target "_cache_cli_arm64" {
   cache-to   = CACHE_REGISTRY != "" ? ["type=registry,ref=${CACHE_REGISTRY}/eidola-buildcache:cli-arm64,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true"] : []
 }
 
-target "_cache_billing" {
-  cache-from = CACHE_REGISTRY != "" ? ["type=registry,ref=${CACHE_REGISTRY}/eidola-buildcache:billing"] : []
-  cache-to   = CACHE_REGISTRY != "" ? ["type=registry,ref=${CACHE_REGISTRY}/eidola-buildcache:billing,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true"] : []
-}
-
 target "_cache_server_accounts" {
   cache-from = CACHE_REGISTRY != "" ? ["type=registry,ref=${CACHE_REGISTRY}/eidola-buildcache:server-accounts"] : []
   cache-to   = CACHE_REGISTRY != "" ? ["type=registry,ref=${CACHE_REGISTRY}/eidola-buildcache:server-accounts,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true"] : []
@@ -152,7 +147,7 @@ target "server" {
 }
 
 # The CLI image (`eidola-cli`). Its one file, the static binary, is recorded on
-# its own too from manifest schema 5 (`eidola-cli-linux-static-amd64`):
+# its own too (`eidola-cli-linux-static-amd64`):
 # scripts/artifact-manifest.sh extract-cli exports this target again as an OCI
 # layout, refuses unless that is the image the build recorded, and takes the
 # binary out of it — for the `ci-cli` build as well, which is the same image.
@@ -167,8 +162,8 @@ target "cli" {
 # (every build stage of its Containerfile runs on linux/amd64; only the final,
 # empty image is linux/arm64). Not published and not a manifest row: the
 # image exists to carry its one file, which scripts/artifact-manifest.sh
-# extract-cli --arch arm64 takes out of it and records from manifest schema 5
-# as `eidola-cli-linux-static-arm64`. The `cli` target, and the `eidola-cli`
+# extract-cli --arch arm64 takes out of it and records as
+# `eidola-cli-linux-static-arm64`. The `cli` target, and the `eidola-cli`
 # row that records it, stay a linux/amd64 image. Never pushed, so it has no
 # `ci-` variant.
 target "cli-arm64" {
@@ -186,8 +181,7 @@ target "cli-arm64" {
 # `server-accounts` (`eidola-server-accounts`): the account API and the Stripe
 # webhook receiver. `billing-worker` (`eidola-billing-worker`): the billing
 # worker, and the private support commands. Recorded under the manifest keys
-# `eidola-server-accounts` and `eidola-billing-worker` from the manifest schema
-# that records them (scripts/artifact-manifest.sh, BILLING_SPLIT_SCHEMA).
+# `eidola-server-accounts` and `eidola-billing-worker`.
 target "server-accounts" {
   inherits   = ["_common", "_cache_server_accounts"]
   context    = "."
@@ -202,17 +196,6 @@ target "billing-worker" {
   tags       = ["eidola-billing-worker:dev"]
 }
 
-# `billing` (`eidola-billing`): both billing binaries in one image, recorded
-# under the manifest key `eidola-billing` by the schemas before the split
-# (BILLING_IMAGE_SCHEMA up to BILLING_SPLIT_SCHEMA), and built only while the
-# emitted schema records it.
-target "billing" {
-  inherits   = ["_common", "_cache_billing"]
-  context    = "."
-  dockerfile = "oci/eidola-billing/Containerfile"
-  tags       = ["eidola-billing:dev"]
-}
-
 # The mobile app bundle, built by the same StageX toolchain for
 # wasm32-unknown-unknown (every build stage of its Containerfile runs on
 # linux/amd64). Its output is the bundle's files, not an image: the image is
@@ -220,9 +203,9 @@ target "billing" {
 # (MOBILE_BUNDLE_OUT; mobile/build-bundle-release.sh passes its own). It
 # takes no registry layer cache: it is built from scratch wherever it is
 # checked. Its profile is the `mobile` one, so CARGO_PROFILE does not reach
-# it. No manifest row records an image digest for it; from manifest schema 6
-# the `eidola-mobile-bundle` row records the files
-# (scripts/artifact-manifest.sh build-mobile, MOBILE_ARTIFACT_SET_SCHEMA).
+# it. No manifest row records an image digest for it; the
+# `eidola-mobile-bundle` row records the files
+# (scripts/artifact-manifest.sh build-mobile).
 target "mobile-bundle" {
   inherits   = ["_common"]
   context    = "."
@@ -248,8 +231,7 @@ target "engine-kernels" {
 }
 
 # The inference node (eidola-server-engine, CUDA executor). Recorded under
-# the manifest key `eidola-server-engine` from the manifest schema that
-# records it (scripts/artifact-manifest.sh, ENGINE_IMAGE_SCHEMA). The image
+# the manifest key `eidola-server-engine`. The image
 # is always the release profile, so CARGO_PROFILE does not reach it. Its
 # Containerfile pins the kernel image by digest; here that input is the
 # `engine-kernels` target built from this tree, and scripts/artifact-manifest.sh
@@ -295,13 +277,6 @@ target "ci-cli" {
   context    = "."
   dockerfile = "oci/eidola-cli/Containerfile"
   tags       = [for t in split(",", TAGS) : "${REGISTRY}/eidola-cli:${t}"]
-}
-
-target "ci-billing" {
-  inherits   = ["_ci", "_cache_billing"]
-  context    = "."
-  dockerfile = "oci/eidola-billing/Containerfile"
-  tags       = [for t in split(",", TAGS) : "${REGISTRY}/eidola-billing:${t}"]
 }
 
 target "ci-server-accounts" {

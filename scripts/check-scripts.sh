@@ -22,7 +22,7 @@ run() {
 # Release manifests and trust inputs.
 run ./scripts/check-manifest-determinism.sh
 run ./scripts/artifact-manifest.sh check-complete
-run ./scripts/test-manifest-schema-flip.sh
+run ./scripts/test-manifest-composition.sh
 run python3 -I scripts/test-manifest-client-jobs.py
 run ./scripts/test-nix-build-store.sh
 run python3 -I scripts/check-server-crate-versions.py

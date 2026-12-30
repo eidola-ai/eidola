@@ -585,10 +585,7 @@ jobs:
       - name: Extract the static Linux CLI from its image
         # The image Phase 4 built, exported again from this builder's cache
         # and refused unless it is the digest Phase 4 recorded; the binary
-        # comes out of that image's layer. Run on every build so the path is
-        # exercised before the manifest schema that records the binary is
-        # emitted; below that schema its partial is empty, and a file no
-        # manifest row covers is never published.
+        # comes out of that image's layer.
         id: static_cli
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -812,8 +809,7 @@ jobs:
 
       - name: Extract the arm64 static CLI from its image
         # The same extraction as `oci-cli`'s amd64 binary, held to an
-        # aarch64 static ELF; below the schema that records it, its partial
-        # is empty.
+        # aarch64 static ELF.
         id: static_cli_arm64
         run: |
           ./scripts/artifact-manifest.sh extract-cli --arch arm64 \
@@ -863,9 +859,7 @@ jobs:
   # takes that kernel build as its input. The build fails unless the kernel
   # image's digest is the one the node's Containerfile pins, so the run that
   # first builds a new pin is the run that publishes it (pushed with the node
-  # on push events). Built on every run, so the build is exercised before
-  # the manifest schema that records the node's digest is emitted; below that
-  # schema its partial is empty and `verify` checks nothing for it.
+  # on push events).
   oci-engine:
     name: Build the inference node image
     needs: guard
@@ -1085,14 +1079,9 @@ jobs:
   # The account service's image (the account API and the Stripe webhook
   # receiver) and the billing worker's (with the private support commands),
   # one static binary each, built side by side in one bake and pushed exactly
-  # as the gateway's is; and, while the emitted manifest schema records it,
-  # the combined image carrying both. Their own job because nothing in the
-  # `oci` chain consumes them: they run outside the attested boundary, so no
-  # config is stamped with their digests and no enclave is measured from
-  # them. Built on every run and pushed on push events, so each build is
-  # exercised before the manifest schema that records its digest is emitted;
-  # below that schema its row is absent from the partial and `verify` checks
-  # nothing for it.
+  # as the gateway's is. Their own job because nothing in the `oci` chain
+  # consumes them: they run outside the attested boundary, so no config is
+  # stamped with their digests and no enclave is measured from them.
   oci-billing:
     name: Build the billing images
     needs: guard
@@ -1244,7 +1233,7 @@ jobs:
             echo 'actual<<__EIDOLA_EOF__'
             ./scripts/artifact-manifest.sh print ${PUSH_FLAG} \
               --metadata-file "${BILLING_BAKE_METADATA_FILE}" \
-              --targets "billing server-accounts billing-worker"
+              --targets "server-accounts billing-worker"
             echo '__EIDOLA_EOF__'
           } >> "$GITHUB_OUTPUT"
 
@@ -1261,7 +1250,7 @@ jobs:
           fi
           ./scripts/artifact-manifest.sh verify ${PUSH_FLAG} \
             --metadata-file "${BILLING_BAKE_METADATA_FILE}" \
-            --targets "billing server-accounts billing-worker" \
+            --targets "server-accounts billing-worker" \
             --manifest artifact-manifest.json \
             || echo "::warning::the committed manifest does not record these billing images; the artifact-manifest job will fail"
 
@@ -1892,11 +1881,6 @@ jobs:
   # and one release asset. It gets a *native* runner rather than emulation:
   # the release build's fat LTO link peaks over 9 GiB of RSS, which under
   # qemu is not a CI-shaped workload.
-  #
-  # Below the schema that records the arm64 deb, this job's manifest partial
-  # is deliberately empty: the build still runs on every main push, so the
-  # path is exercised long before the release that first records it, while
-  # the emitted manifest keeps the shape shipped clients expect.
   linux-deb-arm64:
     name: Linux arm64 .deb build
     needs: oci
@@ -2050,10 +2034,7 @@ jobs:
   # (oci/eidola-mobile-bundle/Containerfile) against the trust root the `oci`
   # job stamped, as the client images are; then the Android shell's unsigned
   # APK and App Bundle over that bundle, from the pinned, hash-checked
-  # Android tools. Built on every run, so the path is exercised before the
-  # manifest schema that records the bundle and the APK is emitted; below
-  # that schema its partial is empty, and a file no row covers is never
-  # published. Nothing here signs: the signed APK and the App Bundle Play
+  # Android tools. Nothing here signs: the signed APK and the App Bundle Play
   # takes are signed at release time, by a person, from the unsigned files
   # this job keeps (releases/README.md, Signing the Android shell).
   mobile:

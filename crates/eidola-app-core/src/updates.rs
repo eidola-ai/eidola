@@ -2235,10 +2235,9 @@ mod tests {
         .expect("the emitted bundle row is one the mobile updater reads");
     }
 
-    /// The manifest the emitter composes once `MANIFEST_SCHEMA_VERSION` is
-    /// 7 (`scripts/test-manifest-schema-flip.sh` holds this file to the
-    /// bytes its producers write): the release that first emits schema 7
-    /// meets a client that has already read it.
+    /// The manifest the emitter composes
+    /// (`scripts/test-manifest-composition.sh` holds this file to the bytes
+    /// its producers write).
     #[test]
     fn the_emitter_s_schema_7_manifest_is_not_a_claims_change() {
         let bytes = include_bytes!(
