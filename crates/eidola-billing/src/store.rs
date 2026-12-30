@@ -40,15 +40,43 @@ pub struct Purchase {
     pub kind: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// A support command or a closure asking for a refund. A webhook never does.
+#[derive(Clone, Debug)]
 pub struct RefundRequest {
     pub id: Uuid,
     pub account_id: Uuid,
     pub purchase_id: String,
-    pub credits: i64,
-    /// Present only for a cash-only goodwill refund; never inferred by webhook.
-    pub cash_minor: Option<i64>,
+    pub amount: RefundAmount,
     pub reason: String,
+}
+
+/// What a refund returns. Either number must be positive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefundAmount {
+    /// Cancel this many of the purchase's credits and return what they cost.
+    Credits(i64),
+    /// A goodwill refund of this much cash, in the purchase's minor units,
+    /// which cancels no credits.
+    CashOnly(i64),
+}
+
+impl RefundAmount {
+    /// The credits the refund cancels.
+    fn credits(self) -> i64 {
+        match self {
+            Self::Credits(credits) => credits,
+            Self::CashOnly(_) => 0,
+        }
+    }
+
+    /// Whether `operation` is what a request for this amount made. The cash a
+    /// credit refund returns was worked out when it was made.
+    fn matches(self, operation: &RefundOperation) -> bool {
+        match self {
+            Self::Credits(credits) => operation.credits == credits,
+            Self::CashOnly(minor) => operation.credits == 0 && operation.amount_minor == minor,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -930,8 +958,7 @@ impl Store {
                 .get(0);
             if existing.account_id != r.account_id
                 || existing.purchase_id != r.purchase_id
-                || existing.credits != r.credits
-                || (r.credits == 0 && r.cash_minor != Some(existing.amount_minor))
+                || !r.amount.matches(&existing)
                 || reason != r.reason
             {
                 return Err(BillingError::Conflict(
@@ -954,14 +981,14 @@ impl Store {
             "prepared"
         };
         tx.execute("INSERT INTO billing_refund_operation(id,purchase_id,credits,amount_minor,state) VALUES($1,$2,$3,$4,$5)",
-            &[&r.id,&r.purchase_id,&r.credits,&op.amount_minor,&state]).await.map_err(db)?;
+            &[&r.id,&r.purchase_id,&op.credits,&op.amount_minor,&state]).await.map_err(db)?;
         if op.amount_minor > 0 {
             queue_refund_job(&tx, r.id).await?;
         }
-        if r.credits > 0 {
+        if op.credits > 0 {
             tx.execute("INSERT INTO credit_ledger(account_id,delta,reason,purchase_id,billing_operation_id,expires_at) \
                 SELECT $1,-$2::BIGINT,'refund',id,$3,expires_at FROM billing_purchase WHERE id=$4",
-                &[&r.account_id,&r.credits,&r.id,&r.purchase_id]).await.map_err(db)?;
+                &[&r.account_id,&op.credits,&r.id,&r.purchase_id]).await.map_err(db)?;
         }
         let result = get_refund(&tx, r.id).await?;
         tx.commit().await.map_err(db)?;
@@ -1700,13 +1727,10 @@ impl ReconciliationGuard {
 }
 
 async fn quote(c: &impl GenericClient, r: &RefundRequest) -> Result<RefundOperation, BillingError> {
-    if r.reason.trim().is_empty()
-        || r.credits < 0
-        || (r.credits > 0 && r.cash_minor.is_some())
-        || (r.credits == 0 && r.cash_minor.is_none_or(|n| n <= 0))
-    {
+    let (RefundAmount::Credits(asked) | RefundAmount::CashOnly(asked)) = r.amount;
+    if asked <= 0 || r.reason.trim().is_empty() {
         return Err(BillingError::Invalid(
-            "refund needs credits or an explicit cash-only amount and reason".into(),
+            "refund requires a positive amount and a reason".into(),
         ));
     }
     let p = get_purchase(c, &r.purchase_id).await?;
@@ -1718,54 +1742,54 @@ async fn quote(c: &impl GenericClient, r: &RefundRequest) -> Result<RefundOperat
     let row=c.query_one("SELECT (p.expires_at>COALESCE(a.billing_close_requested_at,clock_timestamp()) OR COALESCE(p.purchased_at>=a.billing_close_requested_at,FALSE)) AS eligible, \
         COALESCE((SELECT SUM(delta) FROM credit_ledger WHERE purchase_id=p.id),0)::BIGINT AS remaining, \
         clock_timestamp() AS requested_at FROM billing_purchase p JOIN account a ON a.id=p.account_id WHERE p.id=$1", &[&p.id]).await.map_err(db)?;
-    if r.credits > 0
-        && (!row.get::<_, bool>("eligible") || row.get::<_, i64>("remaining") < r.credits)
-    {
-        return Err(BillingError::Conflict(
-            "requested credits are expired, converted, or already reserved".into(),
-        ));
-    }
-    let mut amount = if let Some(cash) = r.cash_minor {
-        cash
-    } else {
-        let already: i64 = c
-            .query_one(
-                "SELECT COALESCE(SUM(credits),0)::BIGINT FROM billing_refund_operation \
-            WHERE purchase_id=$1 AND state NOT IN ('released','superseded')",
-                &[&p.id],
-            )
-            .await
-            .map_err(db)?
-            .get(0);
-        let rounded = |credits: i128| {
-            (i128::from(p.paid_minor) * credits + i128::from(p.credits) / 2) / i128::from(p.credits)
-        };
-        i64::try_from(
-            rounded(i128::from(already) + i128::from(r.credits)) - rounded(i128::from(already)),
-        )
-        .map_err(|_| BillingError::Invalid("refund amount exceeds supported range".into()))?
-    };
     let allocated:i64=c.query_one("SELECT (COALESCE((SELECT SUM(r.amount_minor) FROM billing_refund_operation r WHERE r.purchase_id=$1 AND r.state NOT IN ('released','superseded')),0) \
         + COALESCE((SELECT SUM(ro.amount_minor) FROM billing_refund_observation ro LEFT JOIN billing_refund_operation prior ON prior.id=ro.operation_id \
         WHERE ro.charge_id=$2 AND (ro.operation_id IS NULL OR prior.state IN ('released','superseded')) \
         AND ro.status IN ('pending','requires_action','succeeded')),0) \
         + COALESCE((SELECT SUM(target_minor) FROM billing_dispute WHERE purchase_id=$1),0))::BIGINT", &[&p.id,&p.charge_id]).await.map_err(db)?.get(0);
     let remaining = p.paid_minor.saturating_sub(allocated).max(0);
-    if r.credits > 0 {
-        // Cumulative rounding makes a complete credit refund return the whole
-        // purchase price. Prior goodwill refunds/chargebacks can leave less
-        // cash than the remaining credits' nominal value, including zero.
-        amount = amount.min(remaining);
-    } else if amount > remaining {
-        return Err(BillingError::Conflict(
-            "refund would return payment more than once".into(),
-        ));
-    }
+    let amount = match r.amount {
+        RefundAmount::Credits(credits) => {
+            if !row.get::<_, bool>("eligible") || row.get::<_, i64>("remaining") < credits {
+                return Err(BillingError::Conflict(
+                    "requested credits are expired, converted, or already reserved".into(),
+                ));
+            }
+            let already: i64 = c
+                .query_one(
+                    "SELECT COALESCE(SUM(credits),0)::BIGINT FROM billing_refund_operation \
+                     WHERE purchase_id=$1 AND state NOT IN ('released','superseded')",
+                    &[&p.id],
+                )
+                .await
+                .map_err(db)?
+                .get(0);
+            let rounded = |credits: i128| {
+                (i128::from(p.paid_minor) * credits + i128::from(p.credits) / 2)
+                    / i128::from(p.credits)
+            };
+            // Cumulative rounding makes a complete credit refund return the
+            // whole purchase price. Prior goodwill refunds/chargebacks can
+            // leave less cash than the remaining credits' nominal value,
+            // including zero.
+            i64::try_from(
+                rounded(i128::from(already) + i128::from(credits)) - rounded(i128::from(already)),
+            )
+            .map_err(|_| BillingError::Invalid("refund amount exceeds supported range".into()))?
+            .min(remaining)
+        }
+        RefundAmount::CashOnly(minor) if minor > remaining => {
+            return Err(BillingError::Conflict(
+                "refund would return payment more than once".into(),
+            ));
+        }
+        RefundAmount::CashOnly(minor) => minor,
+    };
     Ok(RefundOperation {
         id: r.id,
         account_id: r.account_id,
         purchase_id: r.purchase_id.clone(),
-        credits: r.credits,
+        credits: r.amount.credits(),
         amount_minor: amount,
         currency: p.currency,
         charge_id: p.charge_id.unwrap_or_default(),

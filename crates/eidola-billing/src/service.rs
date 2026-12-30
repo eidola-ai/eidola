@@ -12,8 +12,8 @@ use uuid::Uuid;
 use crate::BillingError;
 use crate::inbox::{self, Job};
 use crate::store::{
-    DisputeObservation, INGRESS_PROTOCOL_VERSION, Purchase, ReconciliationGuard, RefundObservation,
-    RefundOperation, RefundRequest, Store,
+    DisputeObservation, INGRESS_PROTOCOL_VERSION, Purchase, ReconciliationGuard, RefundAmount,
+    RefundObservation, RefundOperation, RefundRequest, Store,
 };
 use crate::stripe::{RefundSnapshot, ReviewItem, StripeClient};
 
@@ -478,8 +478,7 @@ impl BillingService {
                 id: Uuid::new_v4(),
                 account_id,
                 purchase_id: purchase.id,
-                credits,
-                cash_minor: None,
+                amount: RefundAmount::Credits(credits),
                 reason: "account closure".into(),
             };
             let operation = self.store.prepare_refund(&request).await?;

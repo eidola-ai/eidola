@@ -13,7 +13,7 @@ use axum::{Form, Json, Router};
 use deadpool_postgres::Pool;
 use eidola_billing::BillingError;
 use eidola_billing::service::BillingService;
-use eidola_billing::store::{RefundRequest, Store};
+use eidola_billing::store::{RefundAmount, RefundRequest, Store};
 use eidola_billing::stripe::StripeClient;
 use eidola_postgres::test_support::TestDatabase;
 use serde_json::{Value, json};
@@ -191,8 +191,7 @@ impl Fixture {
             id: Uuid::new_v4(),
             account_id: self.account,
             purchase_id: "cs_1".into(),
-            credits: 1_000_000,
-            cash_minor: None,
+            amount: RefundAmount::Credits(1_000_000),
             reason: "support case".into(),
         }
     }
@@ -360,8 +359,7 @@ async fn an_uncertain_old_attempt_is_not_resubmitted_after_key_retention() {
 async fn cash_only_refund_does_not_cancel_account_credits() {
     let f = Fixture::new().await;
     let mut request = f.request();
-    request.credits = 0;
-    request.cash_minor = Some(300);
+    request.amount = RefundAmount::CashOnly(300);
     f.service.submit_refund(&request).await.unwrap();
     f.service.reconcile_account(f.account).await.unwrap();
     assert_eq!(f.balance().await, 2_000_000);
@@ -479,7 +477,7 @@ async fn recording_an_alternate_payout_never_creates_a_stripe_refund() {
 async fn an_alternate_payout_survives_reconciliation_and_resumes_closure() {
     let f = Fixture::new().await;
     let mut request = f.request();
-    request.credits = 2_000_000;
+    request.amount = RefundAmount::Credits(2_000_000);
     f.provider.lock().unwrap().refund_pending = true;
     f.service.submit_refund(&request).await.unwrap();
     f.provider.lock().unwrap().refunds[0]["status"] = json!("failed");
@@ -539,7 +537,7 @@ async fn an_alternate_payout_survives_reconciliation_and_resumes_closure() {
 async fn releasing_a_hold_reopens_a_completed_closure_job() {
     let f = Fixture::new().await;
     let mut request = f.request();
-    request.credits = 2_000_000;
+    request.amount = RefundAmount::Credits(2_000_000);
     f.provider.lock().unwrap().refund_pending = true;
     f.service.submit_refund(&request).await.unwrap();
     f.provider.lock().unwrap().refunds[0]["status"] = json!("failed");

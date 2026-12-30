@@ -10,7 +10,7 @@ use eidola_billing::issuance::{
     record_credential_issuance,
 };
 use eidola_billing::store::{
-    DisputeObservation, Purchase, RefundObservation, RefundRequest, Store,
+    DisputeObservation, Purchase, RefundAmount, RefundObservation, RefundRequest, Store,
 };
 use eidola_postgres::test_support::TestDatabase;
 use uuid::Uuid;
@@ -75,13 +75,12 @@ fn purchase(f: &Fixture, name: &str, credits: i64, paid: i64) -> Purchase {
     }
 }
 
-fn refund(f: &Fixture, p: &Purchase, credits: i64, cash: Option<i64>) -> RefundRequest {
+fn refund(f: &Fixture, p: &Purchase, amount: RefundAmount) -> RefundRequest {
     RefundRequest {
         id: Uuid::new_v4(),
         account_id: f.account,
         purchase_id: p.id.clone(),
-        credits,
-        cash_minor: cash,
+        amount,
         reason: "support case".into(),
     }
 }
@@ -336,12 +335,12 @@ async fn equal_expiries_keep_purchase_prices_and_issuance_provenance() {
     assert_eq!(issue(&f, 500, 1).await, "issued");
     let ra = f
         .store
-        .prepare_refund(&refund(&f, &a, 500, None))
+        .prepare_refund(&refund(&f, &a, RefundAmount::Credits(500)))
         .await
         .unwrap();
     let rb = f
         .store
-        .prepare_refund(&refund(&f, &b, 1000, None))
+        .prepare_refund(&refund(&f, &b, RefundAmount::Credits(1000)))
         .await
         .unwrap();
     assert_eq!(ra.amount_minor, 50);
@@ -355,7 +354,7 @@ async fn refund_reservation_and_issuance_cannot_spend_one_balance_twice() {
     let f = fixture().await;
     let p = purchase(&f, "purchase", 1000, 100);
     f.store.record_purchase(&p).await.unwrap();
-    let request = refund(&f, &p, 1000, None);
+    let request = refund(&f, &p, RefundAmount::Credits(1000));
     let (held, minted) = tokio::join!(f.store.prepare_refund(&request), issue(&f, 1000, 1));
     assert_eq!(held.is_ok(), minted == "insufficient");
     assert!(minted == "issued" || minted == "insufficient");
@@ -385,7 +384,7 @@ async fn a_failed_refund_lookup_is_not_an_unknown_refund() {
         .unwrap();
     let error = f
         .store
-        .prepare_refund(&refund(&f, &p, 10, None))
+        .prepare_refund(&refund(&f, &p, RefundAmount::Credits(10)))
         .await
         .unwrap_err();
     // undefined_table, not the in_failed_sql_transaction a later statement
@@ -400,7 +399,7 @@ async fn failed_refunds_keep_holds_and_expired_entitlements_can_retry() {
     let mut p = purchase(&f, "purchase", 1000, 100);
     p.expires_at = now() + Duration::from_secs(2);
     f.store.record_purchase(&p).await.unwrap();
-    let r = refund(&f, &p, 1000, None);
+    let r = refund(&f, &p, RefundAmount::Credits(1000));
     f.store.prepare_refund(&r).await.unwrap();
     f.store.mark_submitted(r.id).await.unwrap();
     assert!(f.store.release_refund(r.id).await.is_err());
@@ -440,7 +439,7 @@ async fn alternate_payouts_preserve_settlement_and_count_unexpected_provider_ret
     let f = fixture().await;
     let p = purchase(&f, "purchase", 1000, 100);
     f.store.record_purchase(&p).await.unwrap();
-    let r = refund(&f, &p, 500, None);
+    let r = refund(&f, &p, RefundAmount::Credits(500));
     f.store.prepare_refund(&r).await.unwrap();
     let mut observation = RefundObservation {
         id: "re_failed".into(),
@@ -483,7 +482,7 @@ async fn alternate_payouts_preserve_settlement_and_count_unexpected_provider_ret
         // whole original payment, despite naming the same operation.
         assert!(
             f.store
-                .prepare_refund(&refund(&f, &p, 0, Some(1)))
+                .prepare_refund(&refund(&f, &p, RefundAmount::CashOnly(1)))
                 .await
                 .is_err()
         );
@@ -510,13 +509,13 @@ async fn outside_refunds_are_cash_observations_without_credit_clawback() {
     assert_eq!(balance(&f).await, 1000);
     assert!(
         f.store
-            .prepare_refund(&refund(&f, &p, 0, Some(1)))
+            .prepare_refund(&refund(&f, &p, RefundAmount::CashOnly(1)))
             .await
             .is_err()
     );
     assert_eq!(
         f.store
-            .prepare_refund(&refund(&f, &p, 1000, None))
+            .prepare_refund(&refund(&f, &p, RefundAmount::Credits(1000)))
             .await
             .unwrap()
             .amount_minor,
@@ -531,7 +530,7 @@ async fn partial_refund_then_partial_or_full_dispute_never_deducts_twice() {
         let f = fixture().await;
         let p = purchase(&f, "purchase", 1000, 100);
         f.store.record_purchase(&p).await.unwrap();
-        let request = refund(&f, &p, 200, None);
+        let request = refund(&f, &p, RefundAmount::Credits(200));
         let op = f.store.prepare_refund(&request).await.unwrap();
         let r = RefundObservation {
             id: "re_partial".into(),
@@ -706,7 +705,7 @@ async fn closing_freezes_refund_eligibility_and_keeps_idempotent_issuance_recove
         f.store.list_refundable_purchases(f.account).await.unwrap()[0].1,
         900
     );
-    let r = refund(&f, &p, 900, None);
+    let r = refund(&f, &p, RefundAmount::Credits(900));
     f.store.prepare_refund(&r).await.unwrap();
     assert!(f.store.finalize_close(f.account).await.is_err());
     f.store
@@ -760,7 +759,7 @@ async fn partial_rounding_is_cumulative_and_can_cancel_credits_after_all_cash_re
         for cash in expected {
             let op = f
                 .store
-                .prepare_refund(&refund(&f, &p, 1, None))
+                .prepare_refund(&refund(&f, &p, RefundAmount::Credits(1)))
                 .await
                 .unwrap();
             assert_eq!(op.amount_minor, cash);
@@ -772,7 +771,7 @@ async fn partial_rounding_is_cumulative_and_can_cancel_credits_after_all_cash_re
     f.store.record_purchase(&p).await.unwrap();
     let op = f
         .store
-        .prepare_refund(&refund(&f, &p, 0, Some(100)))
+        .prepare_refund(&refund(&f, &p, RefundAmount::CashOnly(100)))
         .await
         .unwrap();
     f.store
@@ -783,7 +782,7 @@ async fn partial_rounding_is_cumulative_and_can_cancel_credits_after_all_cash_re
     f.store.begin_close(f.account).await.unwrap();
     let cancel = f
         .store
-        .prepare_refund(&refund(&f, &p, 1000, None))
+        .prepare_refund(&refund(&f, &p, RefundAmount::Credits(1000)))
         .await
         .unwrap();
     assert_eq!(cancel.amount_minor, 0);
@@ -826,7 +825,7 @@ async fn durable_local_intents_and_provider_retries_survive_process_loss() {
     f.store.record_purchase(&p).await.unwrap();
     let op = f
         .store
-        .prepare_refund(&refund(&f, &p, 100, None))
+        .prepare_refund(&refund(&f, &p, RefundAmount::Credits(100)))
         .await
         .unwrap();
     let pending = f.store.pending_events(100).await.unwrap();
@@ -1101,7 +1100,7 @@ async fn late_collected_invoices_keep_actual_expiry_and_are_refundable_after_clo
     );
     let op = f
         .store
-        .prepare_refund(&refund(&f, &late, 1000, None))
+        .prepare_refund(&refund(&f, &late, RefundAmount::Credits(1000)))
         .await
         .unwrap();
     assert_eq!(op.amount_minor, 100);
@@ -1208,7 +1207,7 @@ async fn the_backlog_is_read_in_aggregate() {
     let p = purchase(&f, "purchase", 1000, 100);
     f.store.record_purchase(&p).await.unwrap();
     f.store
-        .prepare_refund(&refund(&f, &p, 100, None))
+        .prepare_refund(&refund(&f, &p, RefundAmount::Credits(100)))
         .await
         .unwrap();
     let backlog = f.store.backlog().await.unwrap();
