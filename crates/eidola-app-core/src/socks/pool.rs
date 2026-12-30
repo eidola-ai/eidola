@@ -123,6 +123,7 @@ impl crate::Inner {
     ) -> Result<Vec<SocksEndpoint>, AppError> {
         #[cfg(feature = "test-support")]
         let url = self
+            .test
             .socks_list_url
             .lock()
             .unwrap_or_else(|e| e.into_inner())

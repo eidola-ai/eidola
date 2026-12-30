@@ -959,7 +959,7 @@ fn a_post_arriving_mid_walk_is_not_walked_past() {
         let helper = shared_agent(&core, &parent, "Surveyor");
         let out = spawn(&core, &parent, &owner, vec![helper]);
 
-        let mut window = core.test_open_cascade_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Cascade);
         let outsider = std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &out.space.id));
             let resume = core
@@ -1021,7 +1021,7 @@ fn a_regeneration_mid_walk_is_planned_once_at_its_visible_tip() {
             ))
             .expect("the reader joins so they can regenerate");
 
-        let mut window = core.test_open_cascade_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Cascade);
         let (old, tip) = std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &room));
             let resume = core
@@ -1116,7 +1116,7 @@ fn an_edit_of_a_fan_out_target_is_answered_at_its_visible_tip() {
             .expect("the watched-room post")
             .action_id;
 
-        let mut window = core.test_open_cascade_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Cascade);
         let (old, tip) = std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &room));
             let resume = core
@@ -1209,7 +1209,7 @@ fn a_failed_regeneration_of_the_starting_tail_is_not_quoted() {
 
         // Drop the window so the settlement walk is not paused at the same seam.
         {
-            let mut window = core.test_open_entry_window();
+            let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Entry);
             std::thread::scope(|scope| {
                 let walking = scope.spawn(|| drive(&core, &room));
                 let resume = core
@@ -1295,7 +1295,7 @@ fn a_regeneration_of_a_finding_is_quoted_at_its_visible_tip() {
             ))
             .expect("the reader joins so they can regenerate");
 
-        let mut window = core.test_open_anchor_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Anchor);
         let (old, tip) = std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &room));
             let resume = core
@@ -1376,7 +1376,7 @@ fn a_regeneration_during_the_report_is_quoted_at_its_visible_tip() {
             ))
             .expect("the reader joins so they can regenerate");
 
-        let mut window = core.test_open_report_persist_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::ReportPersist);
         let (old, tip) = std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &room));
             let resume = core
@@ -1450,7 +1450,7 @@ fn a_regeneration_of_the_answer_during_the_report_reattaches() {
         let answer = ask(&core, &parent, &owner, &asked);
         let room = out.space.id.clone();
 
-        let mut window = core.test_open_report_persist_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::ReportPersist);
         let tip = std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &room));
             let resume = core
@@ -1527,7 +1527,7 @@ fn a_failed_regeneration_of_the_answer_during_the_report_waits() {
         let answer = ask(&core, &parent, &owner, &asked);
         let room = out.space.id.clone();
 
-        let mut window = core.test_open_report_persist_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::ReportPersist);
         std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &room));
             let resume = core
@@ -1579,7 +1579,7 @@ fn closing_the_delegated_room_during_its_report_writes_nothing() {
         ask(&core, &parent, &owner, &asked);
         let room = out.space.id.clone();
 
-        let mut window = core.test_open_report_persist_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::ReportPersist);
         std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &room));
             let resume = core
@@ -1629,7 +1629,7 @@ fn a_post_landing_between_a_walks_own_reads_is_not_lost() {
         let helper = shared_agent(&core, &parent, "Surveyor");
         let out = spawn(&core, &parent, &owner, vec![helper]);
 
-        let mut window = core.test_open_entry_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Entry);
         let outsider = std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &out.space.id));
             let resume = core
@@ -2094,7 +2094,7 @@ fn an_answer_landing_inside_the_anchor_window_is_not_lost() {
         let asked = tree(&core, &parent)[0].action_id.clone();
         let out = spawn_from(&core, &parent, &owner, vec![helper], Some(&asked));
 
-        let mut window = core.test_open_anchor_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Anchor);
         let answer = std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &out.space.id));
             let resume = core
@@ -2379,7 +2379,7 @@ fn a_grace_arriving_mid_walk_still_ends_the_wait() {
 
         // The window is open before the spawn, so the walk the spawn arms
         // registers its wait — setting the alarm — and is then held there.
-        let mut window = core.test_open_anchor_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Anchor);
         let out = spawn_from(&core, &parent, &owner, vec![helper], Some(&asked));
         let resume = core
             .runtime()
@@ -2441,7 +2441,7 @@ fn a_sweep_does_not_claim_a_room_this_process_opened() {
         // gets there only once the sweep's walk has ended, and only if that
         // walk left the delegation outstanding — a reported room has nothing
         // left to ask.
-        let mut window = core.test_open_anchor_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Anchor);
         core.start_subspace_driver();
         let next_walk = |window: &mut tokio::sync::mpsc::UnboundedReceiver<_>, what: &str| {
             core.runtime()
@@ -2579,7 +2579,7 @@ fn no_more_than_the_bound_of_rooms_is_walked_at_once() {
 
         // Every walk stops at its first read and stays there, which is what
         // makes "in flight" countable: one handle arrives per walk that ran.
-        let mut window = core.test_open_entry_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Entry);
         core.start_subspace_driver();
         let rooms: Vec<String> = (0..MAX_CONCURRENT_WALKS + 2)
             .map(|_| spawn(&core, &parent, &owner, vec![helper.clone()]).space.id)
@@ -3048,7 +3048,7 @@ fn a_budget_stopped_walk_reports_what_arrived_while_it_walked() {
             .expect("the reader joins the room they are watching");
 
         // The reader's question lands after the walk has started driving.
-        let mut window = core.test_open_cascade_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Cascade);
         let arrival = std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &room));
             let resume = core
@@ -3991,7 +3991,7 @@ fn an_over_budget_burst_still_delivers_and_says_what_it_withheld() {
         // is a tip the report has to carry, and each is long enough that a
         // dozen of them cannot fit in one block.
         let long = |n: usize| format!("SOUNDING {n}. {}", "detail that runs on. ".repeat(120));
-        let mut window = core.test_open_entry_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Entry);
         std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &room));
             let resume = core
@@ -4204,7 +4204,7 @@ fn empty_router_hops_still_spend_the_delegation_budget() {
             ))
             .expect("the reader joins the room they are watching");
 
-        let mut window = core.test_open_cascade_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Cascade);
         std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &room));
             let resume = core
@@ -4290,7 +4290,7 @@ fn empty_router_hops_share_the_budget_with_persisted_turns() {
             .expect("set the room's router");
 
         {
-            let mut window = core.test_open_entry_window();
+            let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Entry);
             std::thread::scope(|scope| {
                 let walking = scope.spawn(|| drive(&core, &room));
                 let resume = core
@@ -4878,7 +4878,7 @@ fn a_walk_paused_before_its_claim_cannot_retain_an_archived_room() {
         let parent = parent_with_a_post(&core);
         let owner = shared_agent(&core, &parent, "Navigator");
         let room = spawn(&core, &parent, &owner, vec![]).space.id;
-        let mut window = core.test_open_entry_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Entry);
         std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &room));
             let resume = core

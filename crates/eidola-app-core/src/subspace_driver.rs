@@ -53,6 +53,7 @@
 //! delegation that stopped without saying why is worse than one that failed
 //! loudly.
 
+use crate::test_seams::Window;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -875,7 +876,7 @@ impl Inner {
             }
             .await;
             #[cfg(feature = "test-support")]
-            let rooms = match self.enumeration_faults.try_update(
+            let rooms = match self.test.enumeration_faults.try_update(
                 std::sync::atomic::Ordering::SeqCst,
                 std::sync::atomic::Ordering::SeqCst,
                 |n| n.checked_sub(1),
@@ -916,7 +917,8 @@ impl Inner {
                     failures = failures.saturating_add(1);
                     let pause = retry_pause(failures);
                     #[cfg(feature = "test-support")]
-                    self.enumeration_pauses
+                    self.test
+                        .enumeration_pauses
                         .lock()
                         .expect("enumeration pauses lock")
                         .push(pause);
@@ -1072,8 +1074,7 @@ impl Inner {
         // a connection across an await it does not own — the same rule as
         // inference — and a test that writes during the pause needs the lock.
         drop(conn);
-        #[cfg(feature = "test-support")]
-        self.pause_in_entry_window().await;
+        self.pause(Window::Entry).await;
         // The whole of "is there anything to do here", asked of the rows. A
         // reported tail is a delegation whose last word the parent already has;
         // anything posted since makes a new tail, and the answer flips back.
@@ -1476,7 +1477,7 @@ impl Inner {
                         frontier.push(post_action_id);
                         #[cfg(feature = "test-support")]
                         if !std::mem::replace(&mut paused_once, true) {
-                            self.pause_in_cascade_window().await;
+                            self.pause(Window::Cascade).await;
                         }
                     }
                     Ok(None) => {}
@@ -1711,10 +1712,10 @@ impl Inner {
                     // back out on every path that does not wait, which is what
                     // `end_anchor_wait` is for.
                     self.begin_anchor_wait(sub);
-                    #[cfg(feature = "test-support")]
-                    self.pause_in_anchor_window().await;
+                    self.pause(Window::Anchor).await;
                     #[cfg(feature = "test-support")]
                     if self
+                        .test
                         .anchor_lookup_faults
                         .try_update(
                             std::sync::atomic::Ordering::SeqCst,
@@ -2035,41 +2036,6 @@ impl Inner {
         }
     }
 
-    /// Hold the walk inside the anchor window while a test commits the write
-    /// the window is about (see `Inner::anchor_window`). A no-op — one lock and
-    /// a `None` — whenever no test has opened one.
-    #[cfg(feature = "test-support")]
-    async fn pause_in_anchor_window(&self) {
-        pause_in_window(&self.anchor_window).await;
-    }
-
-    /// The same, for the window inside a walk (see `Inner::cascade_window`).
-    #[cfg(feature = "test-support")]
-    async fn pause_in_cascade_window(&self) {
-        pause_in_window(&self.cascade_window).await;
-    }
-
-    /// The same, for the window between a walk's reads (see
-    /// `Inner::entry_window`).
-    #[cfg(feature = "test-support")]
-    async fn pause_in_entry_window(&self) {
-        pause_in_window(&self.entry_window).await;
-    }
-
-    /// The same, for the window immediately before a mechanical report
-    /// persists (see `Inner::persist_window`).
-    #[cfg(feature = "test-support")]
-    pub(crate) async fn pause_in_report_persist_window(&self) {
-        pause_in_window(&self.persist_window).await;
-    }
-
-    /// The same, for the window immediately before a regeneration claims its
-    /// item (see `Inner::claim_window`).
-    #[cfg(feature = "test-support")]
-    pub(crate) async fn pause_in_regeneration_claim_window(&self) {
-        pause_in_window(&self.claim_window).await;
-    }
-
     /// **What every door that closes a room owes it**: announce the room, and
     /// end any wait it was holding.
     ///
@@ -2186,23 +2152,6 @@ fn finish(mut leaves: Vec<String>, unwalked: &[String], entry_tail: Option<&str>
 fn with(mut leaves: Vec<String>, post: String) -> Vec<String> {
     leaves.push(post);
     leaves
-}
-
-/// Hold here until whoever opened this window lets go. A no-op — one lock and a
-/// `None` — whenever nobody has.
-#[cfg(feature = "test-support")]
-pub(crate) async fn pause_in_window(
-    window: &std::sync::Mutex<
-        Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>,
-    >,
-) {
-    let gate = window.lock().expect("test window lock poisoned").clone();
-    if let Some(tx) = gate {
-        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
-        if tx.send(resume_tx).is_ok() {
-            let _ = resume_rx.await;
-        }
-    }
 }
 
 /// The supervisor loop: arm the rooms a previous run left outstanding, then arm

@@ -34,6 +34,8 @@ pub mod storage;
 pub mod subspace_driver;
 pub mod subspaces;
 pub mod summaries;
+#[doc(hidden)]
+pub mod test_seams;
 pub mod tools;
 pub mod tor;
 pub mod transport;
@@ -44,6 +46,7 @@ pub mod utility;
 pub mod wallet_expiry;
 mod whole_answer;
 
+use crate::test_seams::Window;
 use rt::{SystemTime, UNIX_EPOCH};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -56,7 +59,9 @@ use anonymous_credits::p384::{
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use eidola_common::engine_protocol::ContinueField;
-use eidola_common::issuer_calendar::{ISSUER_CALENDAR, IssuerCalendar, rfc3339_utc};
+#[cfg(any(test, not(feature = "test-support")))]
+use eidola_common::issuer_calendar::ISSUER_CALENDAR;
+use eidola_common::issuer_calendar::{IssuerCalendar, rfc3339_utc};
 use eidola_common::spend_credentials::ACT_L;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -2911,10 +2916,6 @@ struct Inner {
     account_setups: tokio::sync::Mutex<std::collections::HashMap<String, accounts::AccountSetup>>,
     /// Where [`AppCore::account_setup_ticket`] counts from.
     account_setup_tickets: std::sync::atomic::AtomicU64,
-    /// A refresh to stop between its two reads, for a test that stands a
-    /// write in that gap ([`AppCore::test_pause_next_registry_refresh`]).
-    #[cfg(feature = "test-support")]
-    registry_pause: Mutex<Option<accounts::RefreshPause>>,
     /// The registry as this process last committed it, for the synchronous
     /// readers ([`accounts::RegistryMirror`]).
     registry: std::sync::RwLock<accounts::RegistryMirror>,
@@ -3025,11 +3026,6 @@ struct Inner {
     /// belongs to them (`backends::Inner::lock_backend_config`). Keyed by
     /// backend id, so unrelated backends never wait on each other.
     backend_config_gates: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Test-only pause between a backend configuration write and the cleanup
-    /// that belongs to it (see `backends::Inner::retire_engines_for`), so a
-    /// test can drive a second configuration write into that window.
-    #[cfg(feature = "test-support")]
-    backend_config_pause: Mutex<Option<std::time::Duration>>,
     /// Whether this process drives agent-spawned sub-spaces (see
     /// [`AppCore::start_subspace_driver`]). **Off by default**, like every
     /// other agentic capability here: a room with no window still takes real,
@@ -3077,110 +3073,10 @@ struct Inner {
     /// `subspace_driver::ANCHOR_WAIT_GRACE`. Only a test moves it — waiting ten
     /// real minutes is not the behaviour worth exercising.
     anchor_wait_grace_ms: std::sync::atomic::AtomicU64,
-    /// Test-only rendezvous inside the anchor window — the few instructions
-    /// between a room registering itself against its parent and asking whether
-    /// that parent has answered. A lost wake-up lives or dies on the *order* of
-    /// those two, and order is not something a test can observe from outside:
-    /// this lets one stop the walk in the window, commit the answer, and let it
-    /// go, which is the interleaving the ordering exists to survive. Compiled
-    /// out of release builds with the rest of the `test-support` seam.
-    #[cfg(feature = "test-support")]
-    anchor_window:
-        Mutex<Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
-    /// Test-only rendezvous **inside a walk**, once, after its first driven
-    /// turn. The interleaving that matters there is a post arriving in the room
-    /// while the driver is working in it, early enough that the driver writes
-    /// something newer afterwards — which is precisely what makes it invisible
-    /// to any later look at "the tail". Same shape and same reason as
-    /// [`Inner::anchor_window`].
-    #[cfg(feature = "test-support")]
-    cascade_window:
-        Mutex<Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
-    /// Test-only rendezvous **between a walk's reads**, after it has read the
-    /// room's last post and before it has decided anything from it. That is
-    /// where a post used to fall between two stools — too late for the tail,
-    /// too early for the refill's window — so it is where a test has to be able
-    /// to put one. Same shape and same reason as [`Inner::anchor_window`].
-    #[cfg(feature = "test-support")]
-    entry_window:
-        Mutex<Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
-    /// Test-only rendezvous **immediately before a mechanical report
-    /// persists**, after the model request has returned and before the
-    /// generation is committed. A regen of a finding or of the attach
-    /// target, or an archival of the delegated room, that lands while that
-    /// request is in flight is what persist-time revalidation exists to
-    /// survive; this is how a test stages them. Same shape as
-    /// [`Inner::anchor_window`].
-    #[cfg(feature = "test-support")]
-    persist_window:
-        Mutex<Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
-    /// Test-only rendezvous **immediately before a regeneration claims its
-    /// item**, after the target has been resolved and the space's gate has
-    /// passed. Whether the claim actually prevents a paid duplicate turns on
-    /// what is read on each side of it, and that is not observable from
-    /// outside: this lets one stop a regeneration in the window, run another
-    /// one of the same post to completion, and let the first go. Same shape and
-    /// same reason as [`Inner::anchor_window`].
-    #[cfg(feature = "test-support")]
-    claim_window:
-        Mutex<Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
-    /// Test-only rendezvous **between a proxied request's settings snapshot
-    /// and the read that authorizes it**. A backend removed and re-added in
-    /// that gap keeps its id and loses its exposure, so what the authorization
-    /// is *about* is the thing that can change — and the gap is a whole
-    /// request's latency wide, which no test can hit by racing. Same shape and
-    /// same reason as [`Inner::anchor_window`].
-    #[cfg(feature = "test-support")]
-    proxy_resolve_window:
-        Mutex<Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
-    /// Test-only rendezvous **between the read that authorized a proxy action
-    /// and the action it permits** — an engine start, or a catalog scan. The
-    /// resolve window above stages what happens when the row moves *before*
-    /// the authorizing read; this stages the other side of that read, where the
-    /// caller already holds an authorized incarnation and the id behind it is
-    /// replaced. Only an action taken on the row it was handed can tell the two
-    /// apart, and the gap is again far too wide to race. Same shape and same
-    /// reason as [`Inner::anchor_window`].
-    #[cfg(feature = "test-support")]
-    proxy_authorized_window:
-        Mutex<Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
-    /// Test-only fault: the next keyed proxied send cannot be given a client,
-    /// as when its pooled one may not carry it and a fresh one cannot be
-    /// built. Taken by `ready_keyed_client`, so the failure lands after the
-    /// hold and before anything is sent.
-    #[cfg(feature = "test-support")]
-    proxy_client_fault: std::sync::atomic::AtomicBool,
-    /// Test-only fault: how many more of a turn's sends go out before one
-    /// fails as a request that never left; negative when disarmed. Taken by
-    /// `TurnPrep::send`, after the request is built and its client chosen.
-    #[cfg(feature = "test-support")]
-    unsent_send_fault: std::sync::atomic::AtomicI64,
     /// Space ids established not to be live delegated rooms — the driver's
     /// negative cache. Sound because neither `parent_space_id` nor archival can
     /// turn back (see `Inner::is_ordinary_space`).
     ordinary_spaces: Mutex<std::collections::HashSet<String>>,
-    /// How many upcoming plans should fail, the way a transient store error
-    /// would — the seam behind a planner failure becoming a reported ending
-    /// (see [`Inner::plan_walk`]). Set only by
-    /// [`AppCore::test_fail_next_plans`].
-    #[cfg(feature = "test-support")]
-    plan_faults: std::sync::atomic::AtomicU32,
-    /// How many upcoming live-room enumerations should fail, the way a
-    /// transient store error would — the seam behind the sweep's retry (see
-    /// `Inner::rearm_live_subspaces`). Set only by
-    /// [`AppCore::test_fail_next_subspace_enumerations`].
-    #[cfg(feature = "test-support")]
-    enumeration_faults: std::sync::atomic::AtomicU32,
-    /// The pauses failed live-room enumerations have waited, in order. Read
-    /// only by [`AppCore::test_subspace_enumeration_pauses`].
-    #[cfg(feature = "test-support")]
-    enumeration_pauses: Mutex<Vec<std::time::Duration>>,
-    /// How many upcoming anchor lookups should fail after the wait has been
-    /// registered — the seam behind a spent meter that has nothing to
-    /// deliver (see `Inner::drive_subspace`). Set only by
-    /// [`AppCore::test_fail_next_anchor_lookups`].
-    #[cfg(feature = "test-support")]
-    anchor_lookup_faults: std::sync::atomic::AtomicU32,
     /// Serializes background branch-summary passes (see [`summaries`]). One
     /// pass at a time, and each re-reads the cache inside the gate, so a burst
     /// of posts collapses into one generation per branch.
@@ -3189,16 +3085,6 @@ struct Inner {
     /// recheck the row under this gate; archival holds the writer through commit
     /// and process-record cleanup. No database transaction spans network I/O.
     space_lifecycle: tokio::sync::RwLock<()>,
-    #[cfg(feature = "test-support")]
-    summary_headers_timeout_ms: std::sync::atomic::AtomicU64,
-    /// Test-only pauses around summary request admission and after headers,
-    /// while the response still needs to be read and its spend settled.
-    #[cfg(feature = "test-support")]
-    summary_request_window:
-        Mutex<Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
-    #[cfg(feature = "test-support")]
-    summary_response_window:
-        Mutex<Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
     /// Space id → the most recent summary trigger's timestamp: the trailing
     /// debounce that keeps an exchange (the post, then the answer it draws)
     /// from summarizing the same branch twice.
@@ -3257,29 +3143,6 @@ struct Inner {
     /// The SOCKS pool's live isolation groups ([`socks`]).
     #[cfg(not(target_family = "wasm"))]
     socks: socks::SocksSlot,
-    /// **Test-only seam.** Where a provider's list is fetched from instead
-    /// of the provider (`AppCore::test_set_socks_list_url`).
-    #[cfg(feature = "test-support")]
-    socks_list_url: Mutex<Option<String>>,
-    /// **Test-only seam.** Makes the eidola backend's declarations count as
-    /// authoritative even though the harness reaches it through a base-URL
-    /// override.
-    ///
-    /// The compiled-in pin is an `https://` origin with a fixed enclave
-    /// measurement, which no in-process mock can be reached at — so without
-    /// this the declared-capability half of [`ToolPolicy`] would be
-    /// unreachable from any test, and only the override half could be
-    /// exercised. Same shape and same justification as `http_override`: it
-    /// exists only under the non-default `test-support` feature, so a release
-    /// build contains no path that widens what counts as our own catalog.
-    #[cfg(feature = "test-support")]
-    trust_declared_capabilities: std::sync::atomic::AtomicBool,
-    /// Test-only: the deadline on a settlement's refund recovery, in
-    /// milliseconds, when a test has shortened it ([`SPEND_RECOVERY_REQUEST_TIMEOUT`]
-    /// otherwise). Per core, so a shortened deadline never meets another
-    /// test's settlement.
-    #[cfg(feature = "test-support")]
-    spend_recovery_timeout_ms: std::sync::atomic::AtomicU64,
     /// The clock the prefix-cache rotation rule reads ([`CacheClock`]).
     cache_clock: CacheClock,
     /// The attested clients kept for a lineage's later requests while its
@@ -3291,24 +3154,6 @@ struct Inner {
     proxy_cache: Arc<proxy_cache::ProxyCacheStore>,
     /// The serial the next turn client takes.
     client_serials: std::sync::atomic::AtomicU64,
-    /// How many clients [`Inner::build_client`] has built: the seam a test
-    /// observes a fresh client per operation through.
-    #[cfg(feature = "test-support")]
-    client_builds: std::sync::atomic::AtomicU64,
-    /// Make the key cleanup inside an eidola configuration write fail, so a
-    /// test can hold the write and its cleanup to one transaction.
-    #[cfg(feature = "test-support")]
-    fail_cache_key_cleanup: std::sync::atomic::AtomicBool,
-    /// Make every account write fail, so a test can stand an account the
-    /// server created that the database could not keep.
-    #[cfg(feature = "test-support")]
-    pub(crate) fail_account_writes: std::sync::atomic::AtomicBool,
-    /// The calendar issuer key windows are checked against. A release build
-    /// has no field here and reads [`ISSUER_CALENDAR`], the one the gateway
-    /// uses; under `test-support` a test may stand a boundary seconds from
-    /// now ([`AppCore::test_set_issuer_calendar`]).
-    #[cfg(feature = "test-support")]
-    issuer_calendar: Mutex<IssuerCalendar>,
     /// The process-lifetime exclusive advisory lock on the local database
     /// (`<data_dir>/eidola.db.lock`). Taken in [`AppCore::build`] — a second
     /// opener is refused *there* with [`AppError::DatabaseInUse`] rather than
@@ -3318,6 +3163,9 @@ struct Inner {
     /// profile on a host: its stream holds the lock until its last write has
     /// reached the host ([`storage`]).
     _db_lock: Option<db::DbLock>,
+    /// Where a test pauses, fails or retunes this core.
+    #[cfg(feature = "test-support")]
+    test: test_seams::TestSeams,
 }
 
 // --- Config helpers (sync) ---------------------------------------------------
@@ -4328,7 +4176,8 @@ impl Inner {
             });
         }
         #[cfg(feature = "test-support")]
-        self.client_builds
+        self.test
+            .client_builds
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Test seam: a plain-HTTP client injected via
         // `AppCore::with_test_http_client` short-circuits attestation so
@@ -4430,7 +4279,8 @@ impl Inner {
         }
         let (key, origin) = self.account_service_origin(eidola, gateway).await?;
         #[cfg(feature = "test-support")]
-        self.client_builds
+        self.test
+            .client_builds
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "test-support")]
         if let Some(client) = &self.http_override {
@@ -4647,7 +4497,8 @@ impl Inner {
     #[cfg(feature = "test-support")]
     fn take_unsent_send_fault(&self) -> bool {
         use std::sync::atomic::Ordering::SeqCst;
-        self.unsent_send_fault
+        self.test
+            .unsent_send_fault
             .fetch_update(SeqCst, SeqCst, |left| match left {
                 ..0 => None,
                 0 => Some(-1),
@@ -4878,6 +4729,7 @@ impl Inner {
     fn declarations_are_authoritative(&self, eidola: &EidolaResolved) -> bool {
         #[cfg(feature = "test-support")]
         if self
+            .test
             .trust_declared_capabilities
             .load(std::sync::atomic::Ordering::Relaxed)
         {
@@ -5848,6 +5700,7 @@ impl Inner {
         #[cfg(feature = "test-support")]
         {
             *self
+                .test
                 .issuer_calendar
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -10957,6 +10810,7 @@ impl Inner {
         #[cfg(feature = "test-support")]
         {
             let ms = self
+                .test
                 .spend_recovery_timeout_ms
                 .load(std::sync::atomic::Ordering::Relaxed);
             if ms > 0 {
@@ -11969,7 +11823,7 @@ impl Inner {
 
         #[cfg(feature = "test-support")]
         if prep.mechanical {
-            self.pause_in_report_persist_window().await;
+            self.pause(Window::ReportPersist).await;
         }
         let response_action_id = prep
             .persist_turn(
@@ -12151,8 +12005,7 @@ impl Inner {
         // passed. Everything below reads the item's *current* state, so it
         // belongs on this side of the claim; both refusals below still cost
         // nothing, and the guard's `Drop` releases the item on either.
-        #[cfg(feature = "test-support")]
-        self.pause_in_regeneration_claim_window().await;
+        self.pause(Window::RegenerationClaim).await;
         let guard = RegenerationGuard::claim(&self.regenerating_items, &item_id)?;
 
         let tip = db::current_tip_of_item(&db_conn, &space_id, &item_id)
@@ -12933,7 +12786,7 @@ impl Inner {
 
         #[cfg(feature = "test-support")]
         if prep.mechanical {
-            self.pause_in_report_persist_window().await;
+            self.pause(Window::ReportPersist).await;
         }
         let response_action_id = prep
             .persist_turn(
@@ -13200,6 +13053,7 @@ impl Inner {
         #[cfg(feature = "test-support")]
         if planner == Planner::Driver
             && self
+                .test
                 .plan_faults
                 .try_update(
                     std::sync::atomic::Ordering::SeqCst,
@@ -14164,6 +14018,7 @@ impl AppCore {
     #[cfg(feature = "test-support")]
     pub fn trust_declared_capabilities_for_test(&self, trusted: bool) {
         self.inner
+            .test
             .trust_declared_capabilities
             .store(trusted, std::sync::atomic::Ordering::Relaxed);
     }
@@ -14182,7 +14037,7 @@ impl AppCore {
     #[doc(hidden)]
     #[cfg(feature = "test-support")]
     pub fn set_spend_recovery_timeout_for_test(&self, timeout: std::time::Duration) {
-        self.inner.spend_recovery_timeout_ms.store(
+        self.inner.test.spend_recovery_timeout_ms.store(
             u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             std::sync::atomic::Ordering::Relaxed,
         );
@@ -14214,6 +14069,7 @@ impl AppCore {
     #[cfg(feature = "test-support")]
     pub fn test_client_builds(&self) -> u64 {
         self.inner
+            .test
             .client_builds
             .load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -14292,6 +14148,7 @@ impl AppCore {
     pub fn test_set_socks_list_url(&self, url: String) {
         *self
             .inner
+            .test
             .socks_list_url
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(url);
@@ -14373,6 +14230,7 @@ impl AppCore {
     #[cfg(feature = "test-support")]
     pub fn test_fail_cache_key_cleanup(&self, fail: bool) {
         self.inner
+            .test
             .fail_cache_key_cleanup
             .store(fail, std::sync::atomic::Ordering::Relaxed);
     }
@@ -14383,6 +14241,7 @@ impl AppCore {
     #[cfg(feature = "test-support")]
     pub fn test_fail_account_writes(&self, fail: bool) {
         self.inner
+            .test
             .fail_account_writes
             .store(fail, std::sync::atomic::Ordering::Relaxed);
     }
@@ -14402,6 +14261,7 @@ impl AppCore {
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         *self
             .inner
+            .test
             .registry_pause
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(accounts::RefreshPause {
@@ -14419,6 +14279,7 @@ impl AppCore {
     pub fn test_set_issuer_calendar(&self, calendar: IssuerCalendar) {
         *self
             .inner
+            .test
             .issuer_calendar
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = calendar;
@@ -14431,6 +14292,7 @@ impl AppCore {
     #[cfg(feature = "test-support")]
     pub fn test_fail_send_unsent_after(&self, sends: u32) {
         self.inner
+            .test
             .unsent_send_fault
             .store(i64::from(sends), std::sync::atomic::Ordering::SeqCst);
     }
@@ -14493,8 +14355,6 @@ impl AppCore {
                     registry_write: tokio::sync::Mutex::new(accounts::RegistryLock),
                     account_setups: tokio::sync::Mutex::new(std::collections::HashMap::new()),
                     account_setup_tickets: std::sync::atomic::AtomicU64::new(0),
-                    #[cfg(feature = "test-support")]
-                    registry_pause: Mutex::new(None),
                     registry: std::sync::RwLock::default(),
                     data_dir,
                     files,
@@ -14532,8 +14392,6 @@ impl AppCore {
                         as u64),
                     live_spends: Arc::new(Mutex::new(std::collections::HashSet::new())),
                     backend_config_gates: Mutex::new(std::collections::HashMap::new()),
-                    #[cfg(feature = "test-support")]
-                    backend_config_pause: Mutex::new(None),
                     model_catalog: std::sync::RwLock::new(model_catalog::CATALOG),
                     engine_catalog: std::sync::RwLock::new(direct_engine::EngineCatalog::compiled()),
                     engine_served: std::sync::Mutex::default(),
@@ -14550,44 +14408,9 @@ impl AppCore {
                     awaiting_anchor: Mutex::new(std::collections::HashMap::new()),
                     anchor_wait_seq: std::sync::atomic::AtomicU64::new(0),
                     anchor_wait_grace_ms: std::sync::atomic::AtomicU64::new(0),
-                    #[cfg(feature = "test-support")]
-                    anchor_window: Mutex::new(None),
-                    #[cfg(feature = "test-support")]
-                    cascade_window: Mutex::new(None),
-                    #[cfg(feature = "test-support")]
-                    entry_window: Mutex::new(None),
-                    #[cfg(feature = "test-support")]
-                    persist_window: Mutex::new(None),
-                    #[cfg(feature = "test-support")]
-                    claim_window: Mutex::new(None),
-                    #[cfg(feature = "test-support")]
-                    proxy_resolve_window: Mutex::new(None),
-                    #[cfg(feature = "test-support")]
-                    proxy_authorized_window: Mutex::new(None),
-                    #[cfg(feature = "test-support")]
-                    proxy_client_fault: std::sync::atomic::AtomicBool::new(false),
-                    #[cfg(feature = "test-support")]
-                    unsent_send_fault: std::sync::atomic::AtomicI64::new(-1),
                     ordinary_spaces: Mutex::new(std::collections::HashSet::new()),
-                    #[cfg(feature = "test-support")]
-                    plan_faults: std::sync::atomic::AtomicU32::new(0),
-                    #[cfg(feature = "test-support")]
-                    enumeration_faults: std::sync::atomic::AtomicU32::new(0),
-                    #[cfg(feature = "test-support")]
-                    enumeration_pauses: Mutex::new(Vec::new()),
-                    #[cfg(feature = "test-support")]
-                    anchor_lookup_faults: std::sync::atomic::AtomicU32::new(0),
                     summary_gate: tokio::sync::Mutex::new(()),
                     space_lifecycle: tokio::sync::RwLock::new(()),
-                    #[cfg(feature = "test-support")]
-                    summary_headers_timeout_ms: std::sync::atomic::AtomicU64::new(duration_ms(
-                        utility::SUMMARY_HEADERS_LIMIT,
-                    )
-                        as u64),
-                    #[cfg(feature = "test-support")]
-                    summary_request_window: Mutex::new(None),
-                    #[cfg(feature = "test-support")]
-                    summary_response_window: Mutex::new(None),
                     summary_triggers: Mutex::new(std::collections::HashMap::new()),
                     summary_attempts: Mutex::new(std::collections::HashMap::new()),
                     memory_gate: tokio::sync::Mutex::new(()),
@@ -14604,12 +14427,6 @@ impl AppCore {
                     external_dialers: Mutex::new(std::collections::HashMap::new()),
                     #[cfg(not(target_family = "wasm"))]
                     socks: socks::SocksSlot::default(),
-                    #[cfg(feature = "test-support")]
-                    socks_list_url: Mutex::new(None),
-                    #[cfg(feature = "test-support")]
-                    trust_declared_capabilities: std::sync::atomic::AtomicBool::new(false),
-                    #[cfg(feature = "test-support")]
-                    spend_recovery_timeout_ms: std::sync::atomic::AtomicU64::new(0),
                     cache_clock: cache_clock.clone(),
                     client_pool: client_pool::ClientPool::new(
                         bus.clone(),
@@ -14620,13 +14437,7 @@ impl AppCore {
                     proxy_cache,
                     client_serials: std::sync::atomic::AtomicU64::new(1),
                     #[cfg(feature = "test-support")]
-                    client_builds: std::sync::atomic::AtomicU64::new(0),
-                    #[cfg(feature = "test-support")]
-                    fail_cache_key_cleanup: std::sync::atomic::AtomicBool::new(false),
-                    #[cfg(feature = "test-support")]
-                    fail_account_writes: std::sync::atomic::AtomicBool::new(false),
-                    #[cfg(feature = "test-support")]
-                    issuer_calendar: Mutex::new(ISSUER_CALENDAR),
+                    test: test_seams::TestSeams::default(),
                     _db_lock: db_lock,
                 }
             }),
@@ -17051,29 +16862,11 @@ impl AppCore {
             .contains_key(space_id)
     }
 
-    /// Test-only seam: pause a summary before and after admission (`false`) or
-    /// after response headers (`true`). Dropping the receiver disables pauses.
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn test_open_summary_window(
-        &self,
-        response: bool,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let window = if response {
-            &self.inner.summary_response_window
-        } else {
-            &self.inner.summary_request_window
-        };
-        *window.lock().expect("summary window lock poisoned") = Some(tx);
-        rx
-    }
-
     /// Test-only seam: shorten the summary request's response-header deadline.
     #[doc(hidden)]
     #[cfg(feature = "test-support")]
     pub fn test_set_summary_headers_timeout(&self, timeout: std::time::Duration) {
-        self.inner.summary_headers_timeout_ms.store(
+        self.inner.test.summary_headers_timeout_ms.store(
             duration_ms(timeout) as u64,
             std::sync::atomic::Ordering::Relaxed,
         );
@@ -17118,78 +16911,14 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    /// Test-only seam: stop the next anchor wait inside its window (see
-    /// `Inner::anchor_window`).
-    ///
-    /// Each walk that reaches the window sends a resume handle down the
-    /// returned channel and blocks until it is used, so a test can commit the
-    /// very write the window is about and prove the ordering survives it.
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn test_open_anchor_window(
-        &self,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        *self
-            .inner
-            .anchor_window
-            .lock()
-            .expect("anchor window lock poisoned") = Some(tx);
-        rx
-    }
-
-    /// Test-only seam: stop the next proxied request between its settings
-    /// snapshot and the read that authorizes it (see
-    /// `Inner::proxy_resolve_window`).
-    ///
-    /// The exposure a request is authorized by is a permission over a backend
-    /// *incarnation*, and the row behind an id can be replaced while a request
-    /// is in flight — which is exactly the interleaving nothing outside can
-    /// stage. Each request that reaches the window sends a resume handle down
-    /// the returned channel and blocks until it is used.
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn test_open_proxy_resolve_window(
-        &self,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        *self
-            .inner
-            .proxy_resolve_window
-            .lock()
-            .expect("proxy resolve window lock poisoned") = Some(tx);
-        rx
-    }
-
-    /// Test-only seam: stop the next proxy action between the read that
-    /// authorized it and what that read permits — an engine start or a catalog
-    /// scan (see `Inner::proxy_authorized_window`).
-    ///
-    /// The twin of the resolve window, on the other side of the same read: here
-    /// the caller is holding an authorized backend row and the id behind it is
-    /// replaced, so what is under test is whether the action uses the row it
-    /// was handed or resolves the name all over again.
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn test_open_proxy_authorized_window(
-        &self,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        *self
-            .inner
-            .proxy_authorized_window
-            .lock()
-            .expect("proxy authorized window lock poisoned") = Some(tx);
-        rx
-    }
-
     /// Test-only seam: the next keyed proxied send cannot be given a client
-    /// (see `Inner::proxy_client_fault`) — a failure after its hold is taken
+    /// (see `TestSeams::proxy_client_fault`) — a failure after its hold is taken
     /// and before a byte of it is sent.
     #[doc(hidden)]
     #[cfg(feature = "test-support")]
     pub fn test_fail_next_proxy_client(&self) {
         self.inner
+            .test
             .proxy_client_fault
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -17237,6 +16966,7 @@ impl AppCore {
     #[cfg(feature = "test-support")]
     pub fn test_fail_next_plans(&self, n: u32) {
         self.inner
+            .test
             .plan_faults
             .store(n, std::sync::atomic::Ordering::SeqCst);
     }
@@ -17248,6 +16978,7 @@ impl AppCore {
     #[cfg(feature = "test-support")]
     pub fn test_fail_next_subspace_enumerations(&self, n: u32) {
         self.inner
+            .test
             .enumeration_faults
             .store(n, std::sync::atomic::Ordering::SeqCst);
     }
@@ -17258,6 +16989,7 @@ impl AppCore {
     #[cfg(feature = "test-support")]
     pub fn test_subspace_enumeration_pauses(&self) -> Vec<std::time::Duration> {
         self.inner
+            .test
             .enumeration_pauses
             .lock()
             .expect("enumeration pauses lock")
@@ -17272,72 +17004,9 @@ impl AppCore {
     #[cfg(feature = "test-support")]
     pub fn test_fail_next_anchor_lookups(&self, n: u32) {
         self.inner
+            .test
             .anchor_lookup_faults
             .store(n, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Test-only seam: stop the next walk between reading the room's last post
-    /// and deciding anything from it (see `Inner::entry_window`).
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn test_open_entry_window(
-        &self,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        *self
-            .inner
-            .entry_window
-            .lock()
-            .expect("entry window lock poisoned") = Some(tx);
-        rx
-    }
-
-    /// Test-only seam: stop the next walk once inside its cascade, after its
-    /// first driven turn (see `Inner::cascade_window`).
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn test_open_cascade_window(
-        &self,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        *self
-            .inner
-            .cascade_window
-            .lock()
-            .expect("cascade window lock poisoned") = Some(tx);
-        rx
-    }
-
-    /// Test-only seam: stop the next mechanical report immediately before its
-    /// generation is committed (see `Inner::persist_window`).
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn test_open_report_persist_window(
-        &self,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        *self
-            .inner
-            .persist_window
-            .lock()
-            .expect("persist window lock poisoned") = Some(tx);
-        rx
-    }
-
-    /// Test-only seam: stop the next regeneration immediately before it claims
-    /// its item (see `Inner::claim_window`).
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn test_open_regeneration_claim_window(
-        &self,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        *self
-            .inner
-            .claim_window
-            .lock()
-            .expect("claim window lock poisoned") = Some(tx);
-        rx
     }
 
     /// Test-only seam: drive one delegated room to a stop and deliver its
@@ -17400,6 +17069,7 @@ impl AppCore {
     pub fn test_pause_before_backend_cleanup(&self, pause: std::time::Duration) {
         *self
             .inner
+            .test
             .backend_config_pause
             .lock()
             .expect("backend config pause") = Some(pause);
@@ -17421,17 +17091,6 @@ impl AppCore {
     #[cfg(all(feature = "test-support", feature = "desktop"))]
     pub fn test_pause_at_load_checkpoints(&self, pause: std::time::Duration) {
         self.inner.local.set_load_pause_for_test(pause);
-    }
-
-    /// Test-only seam: hold every caller that joins another's engine load, as
-    /// it joins and again once the engine is ready and before it is leased.
-    /// Each stop sends a resume handle down the returned channel.
-    #[doc(hidden)]
-    #[cfg(all(feature = "test-support", feature = "desktop"))]
-    pub fn test_open_engine_join_window(
-        &self,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>> {
-        self.inner.local.open_join_window_for_test()
     }
 
     /// Test-only seam: shorten the engine readiness budget (five minutes in

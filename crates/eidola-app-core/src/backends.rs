@@ -1304,6 +1304,7 @@ impl Inner {
             }
             #[cfg(feature = "test-support")]
             if self
+                .test
                 .fail_cache_key_cleanup
                 .load(std::sync::atomic::Ordering::Relaxed)
             {
@@ -1545,6 +1546,7 @@ impl Inner {
         #[cfg(feature = "test-support")]
         {
             let pause = *self
+                .test
                 .backend_config_pause
                 .lock()
                 .expect("backend config pause");

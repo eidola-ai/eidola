@@ -6870,7 +6870,8 @@ fn a_turn_whose_engine_is_unloaded_while_it_loads_ends_as_stopped() {
             for streamed in [false, true] {
                 let port = mock.port();
                 core.test_register_warming_local_model("local", LOADED_ON_DEMAND, port);
-                let mut window = core.test_open_engine_join_window();
+                let mut window =
+                    core.test_open_window(eidola_app_core::test_seams::Window::EngineJoin);
                 let failure = turn_ended_by_its_engine(
                     &mock,
                     &core,
@@ -12703,7 +12704,7 @@ fn a_finished_regeneration_releases_its_claim() {
 /// Reading the tip under the claim makes that unrepresentable: the caller that
 /// waited revises whatever is there when its turn comes.
 ///
-/// Staged rather than raced — `test_open_regeneration_claim_window` stops the
+/// Staged rather than raced — `Window::RegenerationClaim` stops the
 /// first regeneration in exactly the window the ordering is about.
 #[test]
 fn a_regeneration_that_waited_for_the_claim_revises_the_generation_it_finds() {
@@ -12725,7 +12726,8 @@ fn a_regeneration_that_waited_for_the_claim_revises_the_generation_it_finds() {
         let answer = tree[1].action_id.clone();
         let before = mock.chat_hits();
 
-        let mut window = core.test_open_regeneration_claim_window();
+        let mut window =
+            core.test_open_window(eidola_app_core::test_seams::Window::RegenerationClaim);
         let (waited, overtaker_tip) = std::thread::scope(|scope| {
             let waiting = scope.spawn(|| {
                 let (tx, events_rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
@@ -21249,7 +21251,8 @@ fn an_archived_turns_failed_summary_still_settles() {
             ))
             .expect("remote utility");
         core.test_take_summary_triggers();
-        let mut window = core.test_open_summary_window(true);
+        let mut window =
+            core.test_open_window(eidola_app_core::test_seams::Window::SummaryResponse);
         std::thread::scope(|scope| {
             let pass = scope.spawn(|| {
                 core.runtime()

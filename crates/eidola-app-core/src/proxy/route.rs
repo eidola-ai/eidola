@@ -39,6 +39,7 @@
 //! app's own turns use, so there is one definition of what an Eidola chat
 //! request looks like rather than two.
 
+use crate::test_seams::Window;
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
@@ -1013,8 +1014,7 @@ impl Inner {
             plans.push((row, engine_backed, loaded_only, epoch));
         }
         // The gap between the authorizing read and the scan it permits.
-        #[cfg(feature = "test-support")]
-        crate::subspace_driver::pause_in_window(&self.proxy_authorized_window).await;
+        self.pause(Window::ProxyAuthorized).await;
 
         // **Every catalog is asked at once, and each one is asked with a
         // deadline.** One dead backend must not blank the whole listing — the
@@ -1117,8 +1117,7 @@ impl Inner {
     ) -> Result<(crate::utility::UtilityTarget, local_models::BackendEpoch), AppError> {
         // The gap this stages is the one the doc above is about: a settings
         // snapshot is already in hand, and the read below is what decides.
-        #[cfg(feature = "test-support")]
-        crate::subspace_driver::pause_in_window(&self.proxy_resolve_window).await;
+        self.pause(Window::ProxyResolve).await;
         let mref = backends::parse_model_ref(model_ref);
         // Read **before** the row, the ordering `BackendEpoch` requires: the
         // epoch has to be no newer than the configuration it vouches for, or a
@@ -1154,8 +1153,7 @@ impl Inner {
                 // The gap this stages is the one the load's doc is about: an
                 // authorized row is already in hand, and the id behind it can
                 // be replaced before anything acts on it.
-                #[cfg(feature = "test-support")]
-                crate::subspace_driver::pause_in_window(&self.proxy_authorized_window).await;
+                self.pause(Window::ProxyAuthorized).await;
                 // **Leased only from the incarnation this request was
                 // authorized against** (`lease_authorized_engine`). A ready
                 // engine under this slug is not evidence it is the exposed
@@ -1288,8 +1286,7 @@ impl Inner {
                 // The same gap for an Eidola route: the authorized row is in
                 // hand, and everything below — the address, the pins, a direct
                 // engine's token — is read from it, never from the id again.
-                #[cfg(feature = "test-support")]
-                crate::subspace_driver::pause_in_window(&self.proxy_authorized_window).await;
+                self.pause(Window::ProxyAuthorized).await;
                 let db_conn = self.db_conn().await?;
                 let eidola = EidolaResolved::from_row(
                     &backend.id,
@@ -1561,6 +1558,7 @@ impl Inner {
         };
         #[cfg(feature = "test-support")]
         if self
+            .test
             .proxy_client_fault
             .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
