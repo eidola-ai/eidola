@@ -173,10 +173,10 @@ pub enum ChatBehavior {
     OkNonJsonBody,
     /// 200 SSE stream: content + reasoning deltas, usage, `[DONE]`.
     OkStreaming,
-    /// [`ChatBehavior::OkStreaming`] with the reasoning delta carrying **both
-    /// spellings of the same text**, `reasoning_content` and `reasoning`, the
-    /// way some relays mirror one into the other. One reasoning, said twice.
-    OkStreamingBothReasoningSpellings,
+    /// [`ChatBehavior::OkStreaming`] with the reasoning delta carrying both
+    /// spellings: `reasoning` holds the text, and `reasoning_content` holds
+    /// this, the same text again or nothing.
+    OkStreamingBothReasoningSpellings(&'static str),
     /// The same stream with **bare carriage returns** as line endings.
     ///
     /// Valid event-stream — the format takes `\r\n`, `\n` and `\r` — and the
@@ -924,7 +924,7 @@ pub struct MockConfig {
     /// mid-test
     /// (see [`IssuanceKnobs`]). The default answers every request.
     pub issuance: IssuanceKnobs,
-    /// Answer a spending request that asked for a stream with whatever the
+    /// Answer a request that asked for a stream with whatever the
     /// behaviour writes, as a backend that ignored `stream: true` does.
     /// `false` — the default — answers it as the gateway does: every
     /// completion a behaviour writes goes out as a stream.
@@ -2459,7 +2459,7 @@ pub async fn start(config: MockConfig) -> MockServer {
                 let chat_spends = chat_spends.clone();
                 let refund_hits = refund_hits.clone();
                 let models_hits = models_hits.clone();
-                tokio::spawn(GATEWAY_STREAM.scope(
+                tokio::spawn(ASKED_STREAM.scope(
                     std::cell::Cell::new(None),
                     ENGINE_USAGE.scope(std::cell::Cell::new(EngineUsage::default()), async move {
                         let _ = handle_conn(
@@ -2513,7 +2513,7 @@ pub async fn start(config: MockConfig) -> MockServer {
                     chat_spends.clone(),
                 );
                 let (refund_hits, models_hits) = (refund_hits.clone(), models_hits.clone());
-                tokio::spawn(GATEWAY_STREAM.scope(
+                tokio::spawn(ASKED_STREAM.scope(
                     std::cell::Cell::new(None),
                     ENGINE_USAGE.scope(std::cell::Cell::new(EngineUsage::default()), async move {
                         let _ = handle_conn(
@@ -2922,14 +2922,22 @@ async fn handle_conn(
             // **The gateway serves chat only as a stream**: a spending
             // request that does not ask for one is refused before anything
             // is taken, as the gateway refuses it, and counted, so a test can
-            // say none was sent. Every completion it is answered with is a
-            // stream ([`GATEWAY_STREAM`]).
+            // say none was sent. A completion any streaming request is answered
+            // with is a stream ([`ASKED_STREAM`]).
+            let streams = parsed
+                .as_ref()
+                .and_then(|b| b.get("stream"))
+                .and_then(|s| s.as_bool())
+                == Some(true);
+            if streams && !config.ignores_stream {
+                ASKED_STREAM.with(|asked| {
+                    asked.set(Some(AskedStream {
+                        answer_ms: config.answer_ms,
+                        gateway: req.has_credentials,
+                    }));
+                });
+            }
             if req.has_credentials {
-                let streams = parsed
-                    .as_ref()
-                    .and_then(|b| b.get("stream"))
-                    .and_then(|s| s.as_bool())
-                    == Some(true);
                 if !streams {
                     issuer.blocking_asks.fetch_add(1, Ordering::SeqCst);
                     return write_json(
@@ -2939,8 +2947,6 @@ async fn handle_conn(
                     )
                     .await;
                 }
-                GATEWAY_STREAM
-                    .with(|on| on.set((!config.ignores_stream).then_some(config.answer_ms)));
                 // **The gateway's own reader**: its strict request type and
                 // the subset it refuses by, before any spend is verified.
                 if let Err(refusal) = strict_gateway_read(&req.body) {
@@ -3068,7 +3074,7 @@ async fn handle_conn(
                     return write_json(&mut stream, *status, &error_body("summarizer unavailable"))
                         .await;
                 }
-                (true, SummaryBehavior::ReplyPaddedPastCeiling(_)) if gateway_stream() => {
+                (true, SummaryBehavior::ReplyPaddedPastCeiling(_)) if asked_stream().is_some() => {
                     // A stream, which padding does not lengthen: past the
                     // ceiling is an answer whose data passes it.
                     let piece = "y".repeat(64 * 1024);
@@ -3403,7 +3409,7 @@ async fn handle_chat(
             }
             write_json(stream, 200, &body.to_string()).await
         }
-        ChatBehavior::OkBlockingPaddedPastCeiling if gateway_stream() => {
+        ChatBehavior::OkBlockingPaddedPastCeiling if asked_stream().is_some() => {
             // The gateway's answer is a stream, which padding does not
             // lengthen: what passes the ceiling is an answer whose data does.
             let piece = "y".repeat(64 * 1024);
@@ -3539,9 +3545,9 @@ async fn handle_chat(
             .await
         }
         ChatBehavior::OkStreaming => write_sse_stream(stream, true, &[STREAM_CONTENT]).await,
-        ChatBehavior::OkStreamingBothReasoningSpellings => {
+        ChatBehavior::OkStreamingBothReasoningSpellings(reasoning_content) => {
             let reasoning = serde_json::json!({
-                "reasoning_content": "thinking…",
+                "reasoning_content": reasoning_content,
                 "reasoning": "thinking…",
             });
             write_sse_stream_reasoning(stream, true, reasoning, &[STREAM_CONTENT]).await
@@ -5071,12 +5077,13 @@ async fn write_padded_sse_stream(
     Ok(())
 }
 
-/// A blocking completion as the gateway answers it: a stream framed by the
-/// gateway's own framer, each choice's reasoning, content and tool calls as
-/// deltas, its ending, the usage chunk, the metadata event carrying the
-/// completion's `refunds`, then `[DONE]`.
-async fn write_gateway_stream(
+/// A completion as a stream: each choice's reasoning, content and tool calls
+/// as deltas, its ending, the usage chunk, then `[DONE]`. The gateway's is
+/// framed by its own framer, with the metadata event carrying the completion's
+/// `refunds` before the end.
+async fn write_completion_stream(
     stream: &mut TcpStream,
+    asked: AskedStream,
     completion: &serde_json::Value,
 ) -> std::io::Result<()> {
     use eidola_server_gateway::padding::{Framer, StreamEvent};
@@ -5085,14 +5092,9 @@ async fn write_gateway_stream(
                 Transfer-Encoding: chunked\r\n\
                 Connection: close\r\n\r\n";
     stream.write_all(head.as_bytes()).await?;
-    let answer_ms = GATEWAY_STREAM
-        .try_with(std::cell::Cell::get)
-        .ok()
-        .flatten()
-        .unwrap_or(0);
-    if answer_ms > 0 {
+    if asked.answer_ms > 0 {
         stream.flush().await?;
-        tokio::time::sleep(std::time::Duration::from_millis(answer_ms)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(asked.answer_ms)).await;
     }
     let chunk = |choices: serde_json::Value| {
         let mut chunk = serde_json::json!({
@@ -5122,7 +5124,7 @@ async fn write_gateway_stream(
             }
         }
         match message.get("tool_calls") {
-            None | Some(serde_json::Value::Null) => {}
+            None => {}
             Some(serde_json::Value::Array(calls)) => {
                 let calls: Vec<serde_json::Value> = calls
                     .iter()
@@ -5152,6 +5154,14 @@ async fn write_gateway_stream(
         let mut tail = chunk(serde_json::json!([]));
         tail["usage"] = usage.clone();
         events.push(tail);
+    }
+    if !asked.gateway {
+        for event in events {
+            stream.write_all(&sse_event(&event.to_string())).await?;
+        }
+        stream.write_all(&sse_event("[DONE]")).await?;
+        stream.write_all(b"0\r\n\r\n").await?;
+        return stream.flush().await;
     }
     let mut metadata = serde_json::json!({
         "object": "eidola.chat.completion.metadata",
@@ -5989,21 +5999,28 @@ fn uuid_like() -> String {
 }
 
 tokio::task_local! {
-    /// Whether the chat request this connection is answering is one the
-    /// Eidola gateway answers: a spend, asking for a stream. The gateway
-    /// serves chat only as a stream, so every completion such a request is
-    /// answered with is written as the gateway writes one
-    /// ([`write_gateway_stream`]), whatever behaviour wrote it.
-    ///
-    /// The value is how long such a stream runs before its first delta
-    /// ([`MockConfig::answer_ms`]).
-    static GATEWAY_STREAM: std::cell::Cell<Option<u64>>;
+    /// The stream the chat request this connection is answering asked for, if
+    /// it asked for one. Every completion such a request is answered with is
+    /// written as a stream ([`write_completion_stream`]), whatever behaviour
+    /// wrote it.
+    static ASKED_STREAM: std::cell::Cell<Option<AskedStream>>;
 
     /// What the chat request this connection is answering reports as its
     /// usage, when the mock answers as a caching engine
     /// ([`MockConfig::engine_prompt_tokens`]): the prompt tokens it counts for
     /// the request, and the completion tokens its answer reported.
     static ENGINE_USAGE: std::cell::Cell<EngineUsage>;
+}
+
+/// See [`ASKED_STREAM`].
+#[derive(Clone, Copy, Debug)]
+struct AskedStream {
+    /// How long the stream runs before its first delta
+    /// ([`MockConfig::answer_ms`]).
+    answer_ms: u64,
+    /// Whether the Eidola gateway answers it (the request spends): framed and
+    /// padded by the gateway's own framer, and closed by its metadata event.
+    gateway: bool,
 }
 
 /// See [`ENGINE_USAGE`].
@@ -6034,23 +6051,21 @@ fn reported_completion_tokens(n: i64) -> i64 {
     n
 }
 
-/// Whether this connection answers as the gateway does ([`GATEWAY_STREAM`]).
-fn gateway_stream() -> bool {
-    GATEWAY_STREAM
-        .try_with(std::cell::Cell::get)
-        .is_ok_and(|on| on.is_some())
+/// See [`ASKED_STREAM`].
+fn asked_stream() -> Option<AskedStream> {
+    ASKED_STREAM.try_with(std::cell::Cell::get).ok().flatten()
 }
 
 async fn write_json(stream: &mut TcpStream, status: u16, body: &str) -> std::io::Result<()> {
     if status == 200
-        && gateway_stream()
+        && let Some(asked) = asked_stream()
         && let Ok(completion) = serde_json::from_str::<serde_json::Value>(body)
         && completion
             .get("choices")
             .and_then(|c| c.as_array())
             .is_some_and(|choices| choices.iter().all(|c| c.get("message").is_some()))
     {
-        return write_gateway_stream(stream, &completion).await;
+        return write_completion_stream(stream, asked, &completion).await;
     }
     let reason = match status {
         200 => "OK",

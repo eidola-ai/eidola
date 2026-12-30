@@ -36,7 +36,7 @@ Shared Rust core for GUI, CLI, and wasm32 mobile (no FFI).
 
 ## Turns, prefix cache, and direct engines
 
-- `chat`/`chat_stream` post first; `RegenerationGuard` enforces one regen/continue per item before spend.
+- `chat_stream` posts first; `RegenerationGuard` enforces one regen/continue per item before spend.
 - Completions refuse redirects; enforce `peer_read` ceilings while reading; fail `over_ceiling`.
 - Pin `wire_model` to `tag@sha256:<hex>` (continuations pin `model_sha256`); never substitute stale models.
 - Eidola turns auto-continue to the declared output ceiling as one generation.

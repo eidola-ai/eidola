@@ -3840,10 +3840,9 @@ pub async fn is_live_subspace(conn: &Connection, space_id: &str) -> Result<bool,
 /// restart because the rows do — an in-memory tally would reset the meter every
 /// time the process came back, which is the one way a budget can be escaped.
 /// A turn that failed wrote neither and is deliberately not counted: nothing
-/// was produced and nothing was persisted to produce it from. Driven turns
-/// keep that true by writing no generation on failure; a human's *blocking*
-/// verb in a room writes a `status = 'error'` generation instead, so the
-/// terminal-status filter is what keeps the sentence true of every writer.
+/// was produced and nothing was persisted to produce it from. No turn writes
+/// a generation on failure; a profile may hold `status = 'error'` generations
+/// from releases that did, and the terminal-status filter keeps them uncounted.
 /// Superseded generations stay counted on purpose — each was a turn that ran.
 pub async fn turns_taken_in_space(conn: &Connection, space_id: &str) -> Result<i64, AppError> {
     let mut rows = conn
@@ -3990,10 +3989,10 @@ pub async fn first_quotable_block(
 /// **Only a generation the parent actually shows answers it.** Current,
 /// because a superseded generation shows nobody anything — and in a terminal
 /// status and a post type, the same predicate `get_space_tree_data` renders
-/// by, because "current" alone is not "visible": a report regenerated against
-/// a failing upstream persists a **current `status = 'error'`** generation
-/// carrying the report's replicated edges (`persist_turn`), which the
-/// transcript hides — counting that edge would settle the room on a report
+/// by, because "current" alone is not "visible": a profile may hold a report
+/// whose failed regeneration an earlier release wrote as a **current
+/// `status = 'error'`** generation carrying the report's replicated edges,
+/// which the transcript hides — counting that edge would settle the room on a report
 /// the parent cannot show, durably and across restarts. A report regenerated
 /// *successfully* carries its edges forward (`prepare_turn`'s replication, the
 /// rule `edit_post` has always followed), so the tip still answers; the
@@ -4065,10 +4064,10 @@ pub async fn has_reference_from(
 /// one ordering a writer's clock cannot contradict (see [`action_watermark`])
 /// — and **a generation the parent shows** (current, terminal status, post
 /// type — the transcript's predicate, as settlement reads it): an answer
-/// whose regeneration failed leaves a current `status = 'error'` tip, and a
-/// superseded generation that matched here would end the wait and put the
-/// report beneath an answer rendering resolves to nothing — at the
-/// conversation root, not under the owner's visible word. With the item's tip
+/// whose failed regeneration an earlier release wrote leaves a current
+/// `status = 'error'` tip, and a superseded generation that matched here would
+/// end the wait and put the report beneath an answer rendering resolves to
+/// nothing — at the conversation root, not under the owner's visible word. With the item's tip
 /// hidden nothing of that item matches, so the wait goes on waiting, which is
 /// the honest reading: the visible answer is gone until a regeneration lands
 /// or the grace alarm ends the wait against the anchor.
@@ -7982,6 +7981,48 @@ pub async fn insert_action(conn: &Connection, entry: &ActionEntry) -> Result<(),
     Ok(())
 }
 
+/// See [`crate::AppCore::test_insert_error_generation`]. Returns the new
+/// generation's id and its space.
+#[cfg(feature = "test-support")]
+pub(crate) async fn test_insert_error_generation(
+    conn: &Connection,
+    action_id: &str,
+) -> Result<(String, String), AppError> {
+    let (_, space_id) = action_item_and_space(conn, action_id)
+        .await?
+        .ok_or_else(|| AppError::Internal {
+            message: format!("action not found: {action_id}"),
+        })?;
+    let id = uuid::Uuid::now_v7().to_string();
+    begin_write(conn).await?;
+    conn.execute(
+        "INSERT INTO action (id, space_id, participant_id, participant_scope, item_id, \
+         supersedes_action_id, supersedes_item_id, action_type, status, created_at) \
+         SELECT ?1, a.space_id, a.participant_id, p.scope, a.item_id, a.id, a.item_id, \
+                'inference', 'error', ?2 \
+         FROM action a JOIN participant p ON p.id = a.participant_id WHERE a.id = ?3",
+        (
+            Value::Text(id.clone()),
+            Value::Integer(crate::now_ms()),
+            Value::Text(action_id.to_string()),
+        ),
+    )
+    .await
+    .map_err(AppError::db)?;
+    conn.execute(
+        "INSERT INTO action_antecedent (action_id, antecedent_action_id, ordinal, relation, \
+         content_block_id, range_start, range_end, annotation) \
+         SELECT ?1, antecedent_action_id, ordinal, relation, content_block_id, range_start, \
+                range_end, annotation \
+         FROM action_antecedent WHERE action_id = ?2",
+        (Value::Text(id.clone()), Value::Text(action_id.to_string())),
+    )
+    .await
+    .map_err(AppError::db)?;
+    conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
+    Ok((id, space_id))
+}
+
 pub async fn insert_action_antecedent(
     conn: &Connection,
     action_id: &str,
@@ -10531,7 +10572,7 @@ pub async fn last_action_in_space(
     //
     // **And last means the last word the transcript shows** (`item_current`,
     // like every read the delegation lifecycle stands on): a failed
-    // regeneration inside the room leaves a current hidden tip, and without
+    // regeneration an earlier release wrote is a current hidden tip, and without
     // the join the *superseded* generation — still the highest matching
     // `rowid` — would come back as the tail, so the driver would walk from,
     // reply beneath, and quote into its report a wording the room no longer
@@ -13490,9 +13531,9 @@ mod tests {
     /// `item_current` join the *superseded* generation — still the highest
     /// matching `rowid` — would come back as the tail, and the driver would
     /// walk from, reply beneath, and quote a wording the room no longer
-    /// shows. And the budget meter must not charge that failure: a driven
-    /// turn writes nothing on failure, and the terminal-status filter keeps
-    /// "a failed turn is uncounted" true of the blocking verbs too.
+    /// shows. And the budget meter must not charge that failure: the
+    /// terminal-status filter keeps "a failed turn is uncounted" true of the
+    /// `error` generations a profile may hold.
     #[tokio::test]
     async fn a_hidden_tip_is_neither_the_tail_nor_a_spent_turn() {
         let db = open_memory_fresh().await;

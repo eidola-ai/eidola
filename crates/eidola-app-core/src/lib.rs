@@ -3115,7 +3115,7 @@ struct Inner {
     tool_incapable_models: std::sync::RwLock<std::collections::HashSet<ToolEndpoint>>,
     /// Test-only HTTP client override. When `Some`, [`Inner::build_client`]
     /// returns a clone of this client *instead of* constructing the
-    /// attesting client, letting integration tests drive `chat`/`chat_stream`
+    /// attesting client, letting integration tests drive `chat_stream`
     /// (and every other HTTP path) against a plain-HTTP mock upstream without
     /// satisfying the per-handshake enclave attestation. Only
     /// [`AppCore::with_test_http_client`] ever sets it, and the whole seam —
@@ -7668,7 +7668,7 @@ impl Inner {
         Ok(())
     }
 
-    /// Combined post-and-turn (`chat` / `chat_stream`) is a cascade, and a
+    /// Combined post-and-turn (`chat_stream`) is a cascade, and a
     /// live sub-space's cascade belongs to the driver. Refused here before any
     /// write, rather than posting and then driving the same notify-all seat the
     /// driver's arm will take.
@@ -8815,13 +8815,13 @@ impl Inner {
 
     /// Save a thought as a `user_input` action **without requesting a
     /// response** — the save-vs-request split (wave 5). Posting needs no
-    /// credential and no account; only `chat` / `request_response` spend.
+    /// credential and no account; only asking for a response spends.
     ///
     /// Creates the space when `space_id` is `None`, appends the user turn as a
     /// fresh gen-0 item with a `reply` edge to the prior tail, auto-titles a
     /// still-untitled space from its first post, and emits `Change::Space(id)`
     /// (content changed) plus `Change::SpaceIndex` when the library listing
-    /// changed (new space or auto-title). Unlike `chat`, every write here is
+    /// changed (new space or auto-title). Unlike `chat_stream`, every write here is
     /// unconditional — there is no credential gate to fail behind, so the post
     /// always persists.
     /// Save a `user_input` post. `reply_to`, when set, is the action this post
@@ -9527,9 +9527,8 @@ impl Inner {
         Ok(())
     }
 
-    /// The shared preparation of a turn — everything before the HTTP request
-    /// fires, identical for the blocking and streaming transports: attested
-    /// client + model catalog, space/participant validation, the thread
+    /// The preparation of a turn — everything before the HTTP request fires:
+    /// attested client + model catalog, space/participant validation, the thread
     /// attach plan (`Reply` → a new child item replying to the target;
     /// `Revise` → a new generation of the target's item), upstream-context
     /// assembly, charge estimate + `budget` gate, credential provisioning +
@@ -10720,7 +10719,8 @@ impl Inner {
             spend: None,
             external_auth: auth_value,
             plain_route: backend_kind != BackendKind::Eidola,
-            whole: whole_answer::WholeAnswer::for_route(backend_kind, engine_route.as_deref()),
+            strictness: whole_answer::WholeAnswer::for_route(backend_kind, engine_route.as_deref())
+                .strictness(),
             engine: engine_route,
             bus: self.bus.clone(),
         };
@@ -10774,23 +10774,14 @@ impl Inner {
         }
         self.bus.emit(Change::Record);
 
+        // No post was written: the decision travels in `declined` so no caller
+        // can mistake it for one and cascade off it.
         Ok(Some(ChatResult {
-            space_id: prep.space_id.clone(),
-            content: String::new(),
-            model: prep.model.clone(),
-            input_tokens: None,
-            output_tokens: None,
-            reasoning_tokens: None,
-            credits_charged: prep.total_credits as i64,
-            // No post was written: the decision travels in `declined` so no
-            // caller can mistake it for one and cascade off it.
-            response_action_id: None,
-            truncated: false,
-            continuable: false,
             declined: Some(DeclineOutcome {
                 reason,
                 action_id: decision_id,
             }),
+            ..prep.result(String::new(), RoundTokens::default(), None, false)
         }))
     }
 
@@ -11090,12 +11081,7 @@ impl Inner {
         // flags and continuation) before asking for a local spend hold when
         // the Eidola route's catalog row names a known prompt format.
         if let Some(format) = prep.prompt_format {
-            let projected = prep.projected_request_body(
-                prep.whole.streams(),
-                false,
-                max_completion_tokens,
-                declared,
-            );
+            let projected = prep.projected_request_body(false, max_completion_tokens, declared);
             preflight_eidola_prompt(format, &projected)?;
         }
         let charge_credits = pricing.hold(prompt, max_completion_tokens);
@@ -11236,12 +11222,14 @@ impl Inner {
     /// Drive an agent response *turn* against an already-persisted space — the
     /// request side of the save-vs-request split. The user turn must already
     /// exist (via `post`); `run_turn` provisions a credential, assembles context
-    /// from the space's current generations, calls the model, persists the
-    /// inference + request rows, and reconciles the refund.
+    /// from the space's current generations, calls the model, forwarding what
+    /// it writes to `sender` as it arrives, persists the inference + request
+    /// rows, and reconciles the refund.
     ///
     /// `target_action_id` + `mode` decide how the response attaches:
     /// `Reply` → a new child item replying to the target; `Revise` → a new
-    /// generation of the target's item (regenerate / agent edit).
+    /// generation of the target's item (regenerate / agent edit); `Continue` →
+    /// a new generation of it that picks up where the target stopped.
     ///
     /// **The turn is a bounded agentic loop.** Each iteration is one HTTP
     /// request: the model either answers (the loop ends, persisting the
@@ -11257,15 +11245,18 @@ impl Inner {
     /// iteration, so nothing about the single-inference path changes.
     ///
     /// `budget`, if set, caps the estimated charge of **each round** — a later
-    /// round re-estimates over the grown messages array and re-checks it (the
-    /// "ceiling a multi-inference agent loop checks per iteration" the
-    /// parameter was introduced for). Each round also acquires its own ACT
-    /// hold: the protocol consumes a credential per request, so holds cannot be
-    /// reused (see [`Inner::acquire_spend`]).
+    /// round re-estimates over the grown messages array and re-checks it. Each
+    /// round also acquires its own ACT hold: the protocol consumes a credential
+    /// per request, so holds cannot be reused (see [`Inner::acquire_spend`]).
     ///
-    /// Preparation and persistence are shared with the streaming twin
-    /// (`prepare_turn` / [`TurnPrep::persist_turn`]); this transport reads one
-    /// JSON body per round and takes the inline-refund fast path.
+    /// **Every backend is asked for a stream.** A caller with no use for the
+    /// deltas drops the receiving end; the turn runs to its end all the same.
+    ///
+    /// **Tool rounds are invisible pauses in the stream**: there are no round
+    /// markers. Content deltas are forwarded verbatim in every round, so a
+    /// model that narrates before calling a tool has that narration streamed,
+    /// persisted on the round's `tool_call` action (where the render collapses
+    /// it out) and sent back beside the round's calls.
     #[allow(clippy::too_many_arguments)]
     async fn run_turn(
         &self,
@@ -11275,11 +11266,11 @@ impl Inner {
         mode: ResponseMode,
         budget: Option<i64>,
         directive: &TurnDirective,
+        sender: tokio::sync::mpsc::UnboundedSender<ChatStreamEvent>,
     ) -> Result<ChatResult, AppError> {
         // The space is already persisted (post created it) before prepare_turn
-        // runs, so every setup failure inside it — client build, `/v1/models`
-        // fetch, attestation flush, all *before* the turn's own `wrap` closure
-        // — must still carry the space id for blank-space adoption / Retry.
+        // runs, so its setup failures — client build, catalog fetch,
+        // attestation flush — happen over a post that stands.
         // Boxed: `prepare_turn` is a large future (client construction, catalog
         // fetch, context assembly, credential spend) and the turn loop holds it
         // live across the whole round. Keeping it on the heap keeps the turn's
@@ -11295,10 +11286,26 @@ impl Inner {
         ))
         .await?;
 
+        // **A continuation's stream begins with the text it continues.** The
+        // generation being written is the target's text followed by what the
+        // model adds, so a consumer that accumulates the stream — a window
+        // drawing it in place, a terminal printing it — ends holding exactly
+        // that generation without having to find the target's text itself.
+        if let Some(continuation) = &prep.continuation {
+            if !continuation.reasoning.is_empty() {
+                let _ = sender.send(ChatStreamEvent::ReasoningDelta(
+                    continuation.reasoning.clone(),
+                ));
+            }
+            if !continuation.content.is_empty() {
+                let _ = sender.send(ChatStreamEvent::ContentDelta(continuation.content.clone()));
+            }
+        }
+
         // One iteration per model request. `run_turn_round` is boxed: the
-        // per-round future (request, SSE-free body read, refund, persistence)
-        // is by far the largest state machine in the crate, and keeping it on
-        // the heap keeps the turn off the worker stack.
+        // per-round future (request, stream read, refund, persistence) is by
+        // far the largest state machine in the crate, and keeping it on the
+        // heap keeps the turn off the worker stack.
         //
         // A round is one answer: the requests that continue an answer that
         // stopped at its ceiling belong to the round whose answer they
@@ -11309,8 +11316,9 @@ impl Inner {
         // refused, until the retry's outcome is known.
         let mut withdrawn = false;
         loop {
-            let mut outcome = Box::pin(self.run_turn_round(&mut prep, round)).await;
-            // A refused declaration is sent once more, undeclared.
+            let mut outcome = Box::pin(self.run_turn_round(&mut prep, round, &sender)).await;
+            // A refused declaration is sent once more, undeclared — answered
+            // before any stream opened, so the caller saw nothing of it.
             if matches!(outcome, Ok(RoundOutcome::PrefixRefused(_))) {
                 if let Err(e) = self.resend_undeclared(&mut prep).await {
                     if prep.carries_answer() {
@@ -11319,11 +11327,13 @@ impl Inner {
                     self.bus.emit(Change::Space(prep.space_id.clone()));
                     return Err(e);
                 }
-                outcome = Box::pin(self.run_turn_round(&mut prep, round)).await;
+                outcome = Box::pin(self.run_turn_round(&mut prep, round, &sender)).await;
             }
             // **A continuation that fails loses nothing**: the answer it was
             // continuing is written as it stood, at its ceiling, and the turn
-            // ends as a ceiling ending does.
+            // ends as a ceiling ending does. The caller holds every delta of
+            // the answer as written, and perhaps some of the failed request's:
+            // the result's content is the answer as written.
             if prep.carries_answer()
                 && let Err(e) = outcome
             {
@@ -11334,7 +11344,9 @@ impl Inner {
             // user branched their conversation" into a broken turn. The map is
             // untouched — it rides the messages array. The retry is the same
             // round sent again, so a declaration it makes is refused and
-            // resent above exactly as the first attempt's would be.
+            // resent above exactly as the first attempt's would be. A rejected
+            // request is answered before any stream, so nothing reached the
+            // caller and the retry is invisible to it.
             if let Err(e) = &outcome
                 && self.should_degrade_tools(&prep, round, e)
             {
@@ -11404,167 +11416,102 @@ impl Inner {
             .take()
             .expect("a carried answer has its continuation");
         prep.messages.pop();
-        let input_tokens = prep.answer.input_tokens;
-        let output_tokens = prep.answer.output_tokens;
-        let reasoning_tokens = prep.answer.reasoning_tokens;
+        let tokens = prep.answer.tokens;
         let response_action_id = prep
             .persist_turn(
-                "complete",
                 true,
                 true,
-                input_tokens,
-                output_tokens,
+                tokens,
                 &continuation.reasoning,
                 &continuation.content,
                 None,
             )
             .await?;
-        if response_action_id.is_some() {
-            self.bus.emit(Change::Space(prep.space_id.clone()));
-            if let Some(spend) = &prep.spend {
-                self.bus.emit(Change::Wallet(spend.backend.clone()));
-            }
-        }
-        self.bus.emit(Change::Record);
-        let result = ChatResult {
-            space_id: prep.space_id.clone(),
-            content: continuation.content,
-            model: prep.model.clone(),
-            input_tokens,
-            output_tokens,
-            reasoning_tokens,
-            credits_charged: prep.total_credits as i64,
-            response_action_id,
-            declined: None,
-            truncated: true,
-            continuable: false,
-        };
-        if result.response_action_id.is_none() {
+        let written = response_action_id.is_some();
+        self.announce_answer(prep, written);
+        let result = prep.result(continuation.content, tokens, response_action_id, true);
+        if !written {
             return Ok(result);
         }
         self.finish_turn(result).await
     }
 
-    /// One round of the blocking turn loop: send the request, read the JSON
-    /// body, settle the refund, and either persist the round as a tool round
-    /// (returning [`RoundOutcome::ToolRound`] once the next round's hold is in
-    /// place) or persist the `inference` and finish.
-    ///
-    /// Emissions stay here, at the transport's exit points — extracting the
-    /// round from `run_turn` moved the code, not the contract.
+    /// One round of the turn loop: send the request and read its answer
+    /// ([`Self::read_round`]), then persist what it came to
+    /// ([`Self::finish_round`]).
     async fn run_turn_round(
         &self,
         prep: &mut TurnPrep,
         round: usize,
+        sender: &tokio::sync::mpsc::UnboundedSender<ChatStreamEvent>,
     ) -> Result<RoundOutcome, AppError> {
-        // `post` already emitted the user turn's `Space(id)` + `SpaceIndex`
-        // before this turn began. On an error exit we re-signal the space so
-        // subscribers refresh (idempotent); `SpaceIndex` is not re-emitted
-        // here — the listing changes (new space / auto-title) were post's, and
-        // a failed request doesn't add an item. Call before any error exit
-        // between here and the request-row insert.
-        let space_for_emit = prep.space_id.clone();
-        let emit_user_turn = || {
-            self.bus.emit(Change::Space(space_for_emit.clone()));
-        };
-
-        // A backend that answers chat only as a stream is asked for one, and
-        // its answer is assembled into the body this round reads
-        // (`whole_answer`).
-        let request_body_json = prep.request_body(prep.whole.streams());
-
-        // Send the chat request. On failure, attempt refund recovery before
-        // propagating the error so the credential isn't abandoned. Local
-        // turns carry no Authorization header — there is nothing to spend.
-        let mut post = prep
-            .client()
-            .post(format!("{}/v1/chat/completions", prep.base_url));
-        if prep.whole.streams() {
-            post = post.header("Accept", "text/event-stream");
+        match self.read_round(prep, sender).await? {
+            RoundRead::Answered(answer) => self.finish_round(prep, round, *answer).await,
+            RoundRead::PrefixRefused(refused) => Ok(RoundOutcome::PrefixRefused(refused)),
         }
-        let mut request = prep.with_body(post, &request_body_json);
-        request = with_authorization(request, prep.external_auth.as_deref());
-        let chat_result = prep.send(request).await;
+    }
 
-        let (status, response_text, body, record_id) = match chat_result {
-            Ok(resp) => {
-                let status = resp.status();
-                let record_id = resp.record_id();
-                // **Bounded as it arrives** (`peer_read`'s class rule), and an
-                // answer that did not arrive whole — a read that failed, or a
-                // stream cut short — is a failure of an exchange that
-                // happened: the hold settles on the refunds it delivered (or
-                // recovery for their absence) and the Record keeps the row,
-                // with the failure as its error, as the streaming twin keeps a
-                // cut stream's.
-                let whole = prep
-                    .whole
-                    .read(resp, peer_read::MAX_RESPONSE_BYTES, &prep.backend_id)
-                    .await;
-                let answer = match whole {
-                    Ok(whole_answer::Answer { body }) => body,
-                    Err(failure) => {
-                        let e = failure.error;
-                        prep.settle(failure.refund.as_ref()).await;
-                        prep.note_exchange(record_id.as_deref(), Some(e.to_string()))
-                            .await;
-                        self.bus.emit(Change::Space(prep.space_id.clone()));
-                        self.bus.emit(Change::Record);
-                        return Err(e);
-                    }
-                };
-                let text = answer.text().into_owned();
-                // **The status classifies the response, not the body shape.**
-                // A non-2xx body is an error document and is never required to
-                // parse: a rejection raised by the endpoint's own body
-                // extractor is plain text (axum renders a `JsonRejection` as
-                // `(status, String)`), and that is exactly the shape a server
-                // too old for a field this turn sent answers with. Letting the
-                // parse decide would file such a response as `Network` — and
-                // the tool-rejection degrade keys on `Server`, so the turn
-                // would fail outright instead of retrying without the field.
-                // `parse_server_error_message` already reads a plain-text body.
-                //
-                // A **2xx** that is not JSON is a genuine protocol failure with
-                // no completion to read, and still fails as `Network` — with a
-                // refund recovery first, since nothing below this point runs to
-                // settle the hold this round took, and the exchange recorded
-                // with the refusal as its error.
-                //
-                // **And a body the ceiling stopped is refused whatever it parses
-                // as.** A complete object followed by enough whitespace to cross
-                // the ceiling parses perfectly, so `over_ceiling` — this app's own
-                // decision to stop reading — is asked *before* the parse rather
-                // than inferred from it (the `whole_text` rule, `peer_read`).
-                //
-                // The ceiling decides **whatever the status**: the lenient
-                // reading of a non-2xx error document below is for a body that
-                // arrived whole, and a fragment is not one.
-                let parsed = if answer.over_ceiling {
-                    Err(peer_read::answer_past_ceiling(&prep.backend_id))
-                } else {
-                    serde_json::from_str::<serde_json::Value>(&text).map_err(|e| {
-                        AppError::Network {
-                            message: format!("failed to parse response JSON: {e}"),
-                        }
-                    })
-                };
-                let parsed: serde_json::Value = match parsed {
-                    Ok(parsed) => parsed,
-                    Err(_) if !status.is_success() && !answer.over_ceiling => {
-                        serde_json::Value::Null
-                    }
-                    Err(refusal) => {
-                        prep.settle(None).await;
-                        prep.note_exchange(record_id.as_deref(), Some(refusal.to_string()))
-                            .await;
-                        self.bus.emit(Change::Space(prep.space_id.clone()));
-                        self.bus.emit(Change::Record);
-                        return Err(refusal);
-                    }
-                };
-                (status, text, parsed, record_id)
-            }
+    /// End a round whose exchange happened and gave no answer: `error` is
+    /// written on the exchange's Record row as this app's verdict on it, and
+    /// the space and the Record are announced. Its hold is already settled.
+    async fn fail_round(
+        &self,
+        prep: &TurnPrep,
+        record_id: Option<&str>,
+        error: AppError,
+    ) -> AppError {
+        prep.note_exchange(record_id, Some(error.to_string())).await;
+        self.announce_ended_round(prep);
+        error
+    }
+
+    /// Announce a round that ended the turn without writing an answer. The
+    /// post's own `Space` and `SpaceIndex` were emitted by `post`; the space
+    /// is signalled again (an idempotent refresh) and the listing did not
+    /// change.
+    fn announce_ended_round(&self, prep: &TurnPrep) {
+        self.bus.emit(Change::Space(prep.space_id.clone()));
+        self.bus.emit(Change::Record);
+    }
+
+    /// Send the round's request, read its stream — forwarding content and
+    /// reasoning to `sender` and assembling any tool calls — and settle its
+    /// hold. Writes nothing at the semantic layer.
+    ///
+    /// Reasoning shape: both `delta.reasoning_content` (OpenAI-style extension
+    /// used by some providers) and `delta.reasoning` (vLLM's extension) are
+    /// read. Unknown fields are ignored — if an endpoint uses a third spelling,
+    /// the thinking section stays empty.
+    ///
+    /// Tool-call shape: `delta.tool_calls` arrives in pieces (id and function
+    /// name in the first delta for an index, the `arguments` string across as
+    /// many later deltas as the provider likes), so they are assembled per call
+    /// and read only once the stream closes — see [`ToolCallAssembler`].
+    ///
+    /// The Eidola server closes a stream with a metadata event
+    /// (`eidola.chat.completion.metadata`) carrying the refund, ahead of
+    /// `[DONE]`, and a stream that never opened carries it in its error body.
+    /// Whichever arm the round ends on, the token the server handed over
+    /// settles the hold and the `/v1/credentials/refund` recovery endpoint is
+    /// asked only when none arrived ([`TurnPrep::settle`]) — the server's own
+    /// persistence of that token is best-effort, so the in-band copy can be
+    /// the only one there is.
+    async fn read_round(
+        &self,
+        prep: &mut TurnPrep,
+        sender: &tokio::sync::mpsc::UnboundedSender<ChatStreamEvent>,
+    ) -> Result<RoundRead, AppError> {
+        let request_body = prep.request_body();
+        let mut request = prep.with_body(
+            prep.client()
+                .post(format!("{}/v1/chat/completions", prep.base_url))
+                .header("Accept", "text/event-stream"),
+            &request_body,
+        );
+        request = with_authorization(request, prep.external_auth.as_deref());
+
+        let resp = match prep.send(request).await {
+            Ok(resp) => resp,
             Err(failure) => {
                 // A request that never left releases its hold at no cost; one
                 // the server may have received is recovered. Either writes a
@@ -11572,126 +11519,365 @@ impl Inner {
                 // Boxed, like the round itself: a recovery is a request of its
                 // own, and the round's state machine is the crate's largest.
                 Box::pin(prep.settle_failed_send(failure.never_left)).await;
-                // The user turn (space row + user-message, auto-title) is
-                // already committed — emit it so other windows see the persisted
-                // turn, then wrap with the space id for blank-space adoption.
-                emit_user_turn();
+                self.bus.emit(Change::Space(prep.space_id.clone()));
                 return Err(failure.error);
             }
         };
 
-        // Process the refund token from the response. If none is present,
-        // attempt recovery from the server (best-effort — the final Wallet
-        // emission below covers a written successor). Local turns have no
-        // spend, hence nothing to refund. A tool round settles its own hold
-        // here, before the next round acquires a fresh one.
-        if prep.spend.is_some() {
-            match inline_refund(&body) {
-                Some(refund_obj) => {
-                    prep.process_refund_obj(refund_obj)
-                        .await
-                        .inspect_err(|_| emit_user_turn())?;
+        let status = resp.status();
+        let record_id = resp.record_id();
+
+        // **Two arms answer before any stream exists, and each can carry the
+        // round's refund in its body.** A non-2xx is an error document — the
+        // server spends the credential before it dispatches, so a stream that
+        // fails to open after the nullifier is recorded answers with a
+        // refund-bearing JSON error body (`eidola-server-gateway`'s
+        // `error_response_with_refund`). A **2xx that is not server-sent
+        // events** is a backend that ignored `stream: true` and answered a
+        // whole completion, refund and all, or an intermediary's page; parsed
+        // as SSE it yields no events, ends without `[DONE]`, and its refund is
+        // never read. Both are read whole (bounded), settle from the token
+        // their body carried, fall back to recovery for its absence, and are
+        // recorded — the shape refusal with this app's verdict as the row's
+        // error, since the upstream's `200` does not describe it. (There is no
+        // inference to attach either to — no stream produced one.)
+        //
+        // The shape check is strict when `Content-Type` is present and
+        // permissive when it is absent — see [`is_event_stream`].
+        if !status.is_success() || !is_event_stream(resp.headers()) {
+            let answer = match peer_read::read_bounded(resp, peer_read::MAX_RESPONSE_BYTES).await {
+                Ok(answer) => answer,
+                // **A body that could not be read is a read failure, not
+                // an empty answer** — defaulting it would report the
+                // upstream's status (or a shape refusal about bytes that
+                // never arrived) for what was a transport failure. Refunds
+                // that arrived before the cut still settle the hold.
+                Err(failure) => {
+                    let refund = peer_read::refund_in(&failure.partial);
+                    prep.settle(refund.as_ref()).await;
+                    return Err(self
+                        .fail_round(prep, record_id.as_deref(), failure.error)
+                        .await);
                 }
-                None => {
-                    let _ = prep.try_refund_recovery().await;
-                }
+            };
+            let response_text = answer.text().into_owned();
+            // A body the ceiling stopped is never parsed (the `whole_text`
+            // rule): its refund is unreadable and recovery answers for it. A
+            // non-2xx is not required to parse: an endpoint's own body
+            // extractor answers in plain text.
+            let body = (!answer.over_ceiling)
+                .then(|| serde_json::from_str::<serde_json::Value>(&response_text).ok())
+                .flatten()
+                .unwrap_or(serde_json::Value::Null);
+            prep.settle(inline_refund(&body)).await;
+            // **A refused declaration is not an answer.** The engine computed
+            // nothing; the exchange is recorded, the hold settled, and the
+            // loop sends the round again without the declaration.
+            if !status.is_success()
+                && !answer.over_ceiling
+                && let Some(refused) = prep.declared_prefix_refusal(status, &body, &response_text)
+            {
+                self.bus.emit(Change::Record);
+                return Ok(RoundRead::PrefixRefused(refused));
             }
+            // The ceiling decides first, whatever the status
+            // (`peer_read::answer_past_ceiling`).
+            if answer.over_ceiling {
+                let e = peer_read::answer_past_ceiling(&prep.backend_id);
+                return Err(self.fail_round(prep, record_id.as_deref(), e).await);
+            }
+            if status.is_success() {
+                let e = whole_answer::not_an_event_stream(&prep.backend_id, status.as_u16());
+                return Err(self.fail_round(prep, record_id.as_deref(), e).await);
+            }
+            // A non-2xx read whole needs no verdict: its status already says
+            // what happened, and nothing of this app's was refused.
+            self.announce_ended_round(prep);
+            return Err(prep.upstream_error(status, &response_text));
         }
 
-        // **A refused declaration is not an answer.** The engine computed
-        // nothing; the exchange is recorded, the hold settled above, and the
-        // loop sends the round again without the declaration. Nothing is
-        // written at the semantic layer, so the retry can still write the
-        // turn's answer.
-        if !status.is_success()
-            && let Some(refused) = prep.declared_prefix_refusal(status, &body, &response_text)
-        {
-            self.bus.emit(Change::Record);
-            return Ok(RoundOutcome::PrefixRefused(refused));
+        // Consume the SSE body through the one stream reader
+        // (`whole_answer::read_events`): its bounds are the Record's
+        // retention cap, the frame ceiling, and `MAX_ASSEMBLED_STREAM_BYTES`
+        // on the stream's envelope, which is read and not held. What the
+        // deltas below assemble in memory — content, reasoning and tool calls
+        // — is held to `MAX_RESPONSE_BYTES` (`whole_answer::AnswerHold`): past
+        // it nothing more is kept or forwarded, and the stream is read to its
+        // end, where its refunds are.
+        let mut answer_hold = whole_answer::AnswerHold::under(peer_read::MAX_RESPONSE_BYTES);
+        let mut full_content = String::new();
+        // Strip-on-receipt for the *live* stream: what the caller watches
+        // arrive is what will be persisted (see `LeadingHeaderFilter`). The
+        // rest of an answer a continuation resumes has no first line to judge.
+        let continues_an_answer = prep.continues_an_answer();
+        let mut header_filter = if continues_an_answer {
+            LeadingHeaderFilter::passing()
+        } else {
+            LeadingHeaderFilter::default()
+        };
+        let mut reasoning = String::new();
+        let mut tool_call_acc = ToolCallAssembler::default();
+        // A structurally unusable `delta.tool_calls` (present, non-null, not an
+        // array) is stashed rather than raised inline: the SSE pump must still
+        // drain so the raw exchange is recorded on the same exit path as a
+        // malformed assembled call.
+        let mut tool_call_shape_error: Option<AppError> = None;
+        let mut tokens = RoundTokens::default();
+        // Why the stream ended, as the upstream reported it. It rides a chunk
+        // rather than a body, and providers put it on the last content-bearing
+        // chunk or on a trailing one with an empty delta — so it is read off
+        // every chunk, before the delta gate, and the last one named wins.
+        let mut finish_reason: Option<String> = None;
+        let mut continuable: Option<bool> = None;
+
+        // **The refund the server closed the stream with**, if it sent one —
+        // the terminal `eidola.chat.completion.metadata` event, emitted before
+        // `[DONE]` even when the server's own persistence of that token failed
+        // (the one case recovery can never answer) — is the reader's to find.
+        let whole_answer::EventsRead {
+            read_error,
+            finished,
+            refund: inline_refund,
+        } = whole_answer::read_events(
+            resp,
+            &prep.backend_id,
+            peer_read::MAX_ASSEMBLED_STREAM_BYTES,
+            prep.strictness,
+            |json| {
+                if answer_hold.past_ceiling() {
+                    return;
+                }
+                if let Some(usage) = json.get("usage") {
+                    if let Some(v) = usage.get("prompt_tokens").and_then(|v| v.as_i64()) {
+                        tokens.input = Some(v);
+                    }
+                    if let Some(v) = usage.get("completion_tokens").and_then(|v| v.as_i64()) {
+                        tokens.output = Some(v);
+                    }
+                    if let Some(v) = reported_reasoning_tokens(usage) {
+                        tokens.reasoning = Some(v);
+                    }
+                }
+
+                if let Some(reason) = choice_finish_reason(json) {
+                    finish_reason = Some(reason.to_string());
+                }
+                if let Some(c) = choice_continuable(json) {
+                    continuable = Some(c);
+                }
+
+                let Some(delta) = json
+                    .get("choices")
+                    .and_then(|c| c.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|c| c.get("delta"))
+                else {
+                    return;
+                };
+                if !delta.is_null() && !answer_hold.take(delta) {
+                    return;
+                }
+
+                if let Some(text) = delta.get("content").and_then(|v| v.as_str())
+                    && !text.is_empty()
+                {
+                    full_content.push_str(text);
+                    let visible = header_filter.feed(text);
+                    if !visible.is_empty() {
+                        let _ = sender.send(ChatStreamEvent::ContentDelta(visible));
+                    }
+                }
+
+                // OpenAI o1-style ("reasoning_content") and vLLM-style
+                // ("reasoning"). A provider may emit one, neither, or **both
+                // spellings of the same text** in one delta (some relays mirror
+                // one into the other), so only one is read — the first that
+                // carries text; reading both would stream, persist and
+                // continue the reasoning twice.
+                if let Some(text) = ["reasoning_content", "reasoning"].iter().find_map(|key| {
+                    delta
+                        .get(*key)
+                        .and_then(|v| v.as_str())
+                        .filter(|text| !text.is_empty())
+                }) {
+                    reasoning.push_str(text);
+                    let _ = sender.send(ChatStreamEvent::ReasoningDelta(text.to_string()));
+                }
+
+                // Tool calls stream in pieces; fold each delta into the
+                // round's assembler (nothing is forwarded to the caller).
+                // Absent/null is "no calls in this chunk" — plenty of
+                // OpenAI-compatible servers always emit the key; anything
+                // non-array is structurally unusable and fails the turn, never
+                // silently ignored: read as "no tools" it would persist an
+                // often-empty completion as a successful answer. A round past
+                // the per-round call cap is refused as it arrives, and its
+                // calls are dropped rather than assembled.
+                match delta.get("tool_calls") {
+                    None | Some(serde_json::Value::Null) => {}
+                    Some(serde_json::Value::Array(deltas)) => {
+                        if tool_call_shape_error.is_none() {
+                            tool_call_acc.push(deltas);
+                            if tool_call_acc.len() > tools::MAX_CALLS_PER_ROUND {
+                                tool_call_acc = ToolCallAssembler::default();
+                                tool_call_shape_error = Some(too_many_tool_calls());
+                            }
+                        }
+                    }
+                    Some(other) => {
+                        tool_call_shape_error.get_or_insert_with(|| AppError::ToolLoop {
+                            message: format!(
+                                "the model streamed a `tool_calls` delta that is not an array \
+                                 ({})",
+                                json_type_name(other)
+                            ),
+                        });
+                    }
+                }
+            },
+        )
+        .await;
+
+        // **The in-band token first, recovery only for its absence** — see
+        // [`TurnPrep::settle`]. A tool round settles its hold here, before the
+        // next round's; the final `Wallet` emission covers a successor. Best
+        // effort: a refund that does not apply costs the answer nothing.
+        prep.settle(inline_refund.as_ref()).await;
+
+        // **A stream whose read failed is a failure of an exchange that
+        // happened**: the deltas already forwarded are partial data from a
+        // connection that died (or that this app refused to read further), the
+        // hold has settled above, and the Record keeps the raw exchange with
+        // the failure as its error. No `inference` — the upstream never claimed
+        // a completion.
+        if let Some(e) = read_error {
+            return Err(self.fail_round(prep, record_id.as_deref(), e).await);
         }
 
-        let usage = body.get("usage");
-        let input_tokens = usage
-            .and_then(|u| u.get("prompt_tokens"))
-            .and_then(|v| v.as_i64());
-        let output_tokens = usage
-            .and_then(|u| u.get("completion_tokens"))
-            .and_then(|v| v.as_i64());
-        let reasoning_tokens = usage.and_then(reported_reasoning_tokens);
+        // **An answer past the ceiling is refused once its stream has been
+        // read to the end**: the hold has settled above from the refunds at
+        // that end, the Record keeps what its cap allows of the whole stream
+        // with the refusal as its error, and no answer is written from what
+        // was taken in.
+        if answer_hold.past_ceiling() {
+            let e = peer_read::answer_past_ceiling(&prep.backend_id);
+            return Err(self.fail_round(prep, record_id.as_deref(), e).await);
+        }
 
-        let message = body
-            .get("choices")
-            .and_then(|c| c.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|c| c.get("message"));
+        // Release whatever the live filter still held (a stream that ended
+        // mid-first-line), so the caller's accumulated text ends up equal to
+        // the persisted text below.
+        let tail = header_filter.finish();
+        if !tail.is_empty() {
+            let _ = sender.send(ChatStreamEvent::ContentDelta(tail));
+        }
 
-        // Why the turn ended, as the upstream reported it — the one signal that
-        // separates "the model finished" from "the ceiling bound it".
-        let finish_reason = choice_finish_reason(&body).map(str::to_string);
-
-        // Strip-on-receipt: a model that mimicked the per-message header
-        // scaffolding gets that line removed before it is persisted or
-        // reported (see `strip_leading_header`). Not from the rest of an
-        // answer a continuation resumes: its first line is mid-answer.
-        let raw_content = message
-            .and_then(|m| m.get("content"))
-            .and_then(|c| c.as_str())
-            .unwrap_or("");
-        let response_content = if prep.continues_an_answer() {
-            raw_content.to_string()
+        // Strip-on-receipt (see `strip_leading_header`): a model that mimicked
+        // the per-message header scaffolding gets that line removed before it
+        // is persisted or reported. The live deltas were filtered by the same
+        // rule on the way out (`LeadingHeaderFilter`), so what lands in the
+        // durable trail (and in `ChatResult`) is what the reader watched
+        // arrive. Not from the rest of an answer a continuation resumes: its
+        // first line is mid-answer.
+        let (content, text_is_generated) = if continues_an_answer {
+            (full_content, true)
         } else {
-            strip_leading_header(raw_content).to_string()
+            let stripped = strip_leading_header(&full_content).to_string();
+            let same = stripped == full_content;
+            (stripped, same)
         };
-        // The stored text is the generated text only if the strip took nothing.
-        let text_is_generated = response_content == raw_content;
 
-        // The blocking twin of the streaming path's reasoning capture: the
-        // same two non-standard spellings, on the aggregated `message` object
-        // rather than the per-chunk `delta`. Both are provider extensions, so
-        // this is tolerant by construction — a provider that emits neither
-        // simply persists no `thinking` block, exactly as before.
-        let response_reasoning = ["reasoning_content", "reasoning"]
-            .iter()
-            .find_map(|k| message.and_then(|m| m.get(*k)).and_then(|v| v.as_str()))
-            .unwrap_or("")
-            .to_string();
+        // **A stream that stopped without ever saying it was over is a
+        // transport failure, not an answer.** The body ended: no `[DONE]`, and
+        // no terminal `finish_reason` on any chunk. The upstream claimed no
+        // completion, and no ceiling was reached; it is partial data from a
+        // connection that died.
+        //
+        // **One rule for every mode, and the revision is why it has to be this
+        // one.** `Revise` supersedes an intact answer with what it writes, so
+        // keeping transport-cut text there destroys a real answer and puts a
+        // severed one in its place. An ordinary turn could in principle keep
+        // the text behind `action.truncated`, but that flag records the
+        // *upstream's own* ceiling verdict, and a connection that died issued
+        // no verdict at all; writing it here would say "the model reached its
+        // length limit" about a dropped socket — and offer to continue an
+        // answer from a point the model never stopped at. Two rules would also
+        // mean the classification depended on who asked rather than on what
+        // happened.
+        //
+        // Reported as `Network` because that is what it is, which also puts it
+        // in `DelegationFailure::Upstream` for a delegated room and leaves it
+        // retryable for a window — re-asking is the right remedy for a dropped
+        // connection.
+        //
+        // `finish_reason` is checked beside `[DONE]` so a provider that ends a
+        // stream without the sentinel — the spec does not require it — is not
+        // punished for saying it was done in the other place.
+        if !finished && finish_reason.is_none() {
+            let e = whole_answer::stream_ended_unfinished();
+            return Err(self.fail_round(prep, record_id.as_deref(), e).await);
+        }
 
-        // Tool calls only continue the loop on a successful response; a
-        // non-2xx body is handled below exactly as it always was.
-        let tool_calls = if status.is_success() {
-            match parse_tool_calls_blocking(message) {
-                Ok(calls) => calls,
-                Err(e) => {
-                    // Structurally unusable tool calls: nothing to execute,
-                    // nothing that can be written as a `tool_use` block.
-                    // Record the raw exchange (no action to attach it to)
-                    // so the Record still shows what came back, with why it
-                    // was refused, then fail the turn honestly.
-                    prep.note_exchange(record_id.as_deref(), Some(e.to_string()))
-                        .await;
-                    self.bus.emit(Change::Space(prep.space_id.clone()));
-                    self.bus.emit(Change::Record);
-                    return Err(e);
-                }
-            }
-        } else {
-            Vec::new()
+        // Structurally unusable tool calls: nothing to execute, nothing that
+        // can be written as a `tool_use` block. The exchange is recorded with
+        // why it was refused, attached to no action.
+        let assembled = match tool_call_shape_error {
+            Some(e) => Err(e),
+            None => tool_call_acc.finish(),
         };
+        let tool_calls = match assembled {
+            Ok(calls) => calls,
+            Err(e) => return Err(self.fail_round(prep, record_id.as_deref(), e).await),
+        };
+
+        Ok(RoundRead::Answered(Box::new(RoundAnswer {
+            request_body,
+            record_id,
+            content,
+            text_is_generated,
+            reasoning,
+            tool_calls,
+            tokens,
+            finish_reason,
+            continuable,
+        })))
+    }
+
+    /// Persist what an answered round came to: a **tool round** (its calls,
+    /// their results, and the next round's hold), an answer that stopped at
+    /// its ceiling and is carried into the request that continues it, or the
+    /// `inference` that ends the turn.
+    async fn finish_round(
+        &self,
+        prep: &mut TurnPrep,
+        round: usize,
+        answer: RoundAnswer,
+    ) -> Result<RoundOutcome, AppError> {
+        let RoundAnswer {
+            request_body,
+            record_id,
+            content,
+            text_is_generated,
+            reasoning,
+            tool_calls,
+            tokens,
+            finish_reason,
+            continuable,
+        } = answer;
+        // The generation a continuation writes is the continued text followed
+        // by the round's; one that turned into a tool call wrote its narration
+        // after the text it continued, so that is the round's narration.
+        let (reasoning, content) = prep.round_text(&reasoning, &content);
+        prep.note_answered(&request_body, tokens.input).await;
 
         if !tool_calls.is_empty() {
-            // --- a tool round -------------------------------------------
-            // A continuation that turned into a tool call wrote its narration
-            // after the text it continued, so that is the round's narration.
-            let (response_reasoning, response_content) =
-                prep.round_text(&response_reasoning, &response_content);
-            prep.note_answered(&request_body_json, input_tokens).await;
             prep.persist_tool_call_action(
                 &tool_calls,
-                &response_reasoning,
-                &response_content,
-                input_tokens,
-                output_tokens,
-                record_id.clone(),
+                &reasoning,
+                &content,
+                tokens.input,
+                tokens.output,
+                record_id,
             )
             .await?;
 
@@ -11705,8 +11891,7 @@ impl Inner {
                 // The cap binds *before* executing tools whose results
                 // could never be sent — the request is persisted, the work
                 // is not wasted, and the turn ends saying so.
-                self.bus.emit(Change::Space(prep.space_id.clone()));
-                self.bus.emit(Change::Record);
+                self.announce_ended_round(prep);
                 return Err(AppError::ToolLoop {
                     message: format!(
                         "the model was still requesting tools after {MAX_TURN_ROUNDS} rounds"
@@ -11717,51 +11902,22 @@ impl Inner {
             let mut outcomes = execute_tool_calls(&prep.tools, &tool_calls).await;
             note_last_tool_round(&mut outcomes, round);
             prep.persist_tool_result_action(&outcomes).await?;
-            prep.append_tool_round_messages(&tool_calls, &response_content, &outcomes);
+            prep.append_tool_round_messages(&tool_calls, &content, &outcomes);
 
             // Next round: re-estimate over the grown array, re-check the
             // budget, acquire a fresh hold. A failure here leaves every
             // committed round durable.
             if let Err(e) = self.begin_next_round(prep).await {
-                self.bus.emit(Change::Space(prep.space_id.clone()));
-                self.bus.emit(Change::Record);
+                self.announce_ended_round(prep);
                 return Err(e);
             }
             return Ok(RoundOutcome::ToolRound);
         }
 
-        // --- the final round ---------------------------------------------
-
-        // Tool-rejection degrade (see `should_degrade_tools`): when the loop is
-        // about to retry this round with the turn's own tools withdrawn, return
-        // *before* persisting the inference. An error generation written here
-        // would consume the turn's item identity — a fresh `Reply` item's only
-        // root (`idx_one_root_per_item`), or the `Revise` successor slot
-        // (`idx_one_successor_per_action`) — and the retry could then not write
-        // its answer at all. The transport trail still records the rejected
-        // request, which is the forensically interesting half: it carries the
-        // exact `tools` field the endpoint refused. Same predicate as the
-        // loop's, so "did not persist" and "will retry" cannot disagree.
-        if !status.is_success() {
-            let rejected = prep.upstream_error(status, &response_text);
-            // Nor when the request continued an answer this turn is
-            // carrying: the loop writes that answer as it stood, under the
-            // turn's item.
-            if self.should_degrade_tools(prep, round, &rejected) || prep.carries_answer() {
-                self.bus.emit(Change::Space(prep.space_id.clone()));
-                self.bus.emit(Change::Record);
-                return Err(rejected);
-            }
-        }
-
-        // The turn's ceiling verdict, read once. Reaching here means tool
-        // assembly is behind us — a round that requested tools returned above —
-        // so this is the point where the ceiling, the content and the absence
-        // of tool calls are all known and the ending can be classified. The one
-        // value answers both readers: it is written onto the `inference` row
-        // (so a reopened space still shows the mark) and returned on
-        // `ChatResult` (so the window marking the live turn cannot disagree
-        // with the row it will reload).
+        // The turn's ceiling verdict, read once: it is written onto the
+        // `inference` row (so a reopened space still shows the mark) and
+        // returned on `ChatResult` (so the window marking the live turn cannot
+        // disagree with the row it will reload).
         //
         // **Every ending at the ceiling is written, whatever it holds.** An
         // answer cut off mid-sentence, reasoning that never reached an answer,
@@ -11775,41 +11931,20 @@ impl Inner {
         // the ending — a parser that dropped an unfinished construct or a lossy
         // final character makes it false, and a server that does not say so is
         // never trusted), and this side's header strip must have taken nothing.
-        let resumable = truncated && choice_continuable(&body) == Some(true) && text_is_generated;
-        // The generation a successful continuation writes is the continued
-        // text; a refused one wrote nothing of it.
-        let (response_reasoning, response_content) = if status.is_success() {
-            prep.round_text(&response_reasoning, &response_content)
-        } else {
-            (response_reasoning, response_content)
-        };
-        if status.is_success() {
-            prep.note_answered(&request_body_json, input_tokens).await;
-            // **An answer that stopped at its ceiling is continued at once**,
-            // where the engine says it can be continued exactly and the
-            // answer is still under the model's limit.
-            if resumable && prep.continues_answer(output_tokens) {
-                prep.carry_answer(
-                    Exchange {
-                        record_id: record_id.clone(),
-                    },
-                    RoundTokens {
-                        input: input_tokens,
-                        output: output_tokens,
-                        reasoning: reasoning_tokens,
-                    },
-                    response_reasoning,
-                    response_content,
-                )
+        let resumable = truncated && continuable == Some(true) && text_is_generated;
+        let exchange = Exchange { record_id };
+        // **An answer that stopped at its ceiling is continued at once**,
+        // where the engine says it can be continued exactly and the answer is
+        // still under the model's limit. The caller has every delta so far, and
+        // the next request's deltas follow them.
+        if resumable && prep.continues_answer(tokens.output) {
+            prep.carry_answer(exchange, tokens, reasoning, content)
                 .await?;
-                self.bus.emit(Change::Record);
-                return Ok(RoundOutcome::Continued);
-            }
+            self.bus.emit(Change::Record);
+            return Ok(RoundOutcome::Continued);
         }
         // The answer's tokens are every request it took.
-        let input_tokens = sum_tokens(prep.answer.input_tokens, input_tokens);
-        let output_tokens = sum_tokens(prep.answer.output_tokens, output_tokens);
-        let reasoning_tokens = sum_tokens(prep.answer.reasoning_tokens, reasoning_tokens);
+        let tokens = prep.answer.tokens.plus(tokens);
 
         #[cfg(feature = "test-support")]
         if prep.mechanical {
@@ -11817,151 +11952,42 @@ impl Inner {
         }
         let response_action_id = prep
             .persist_turn(
-                if status.is_success() {
-                    "complete"
-                } else {
-                    "error"
-                },
                 truncated,
                 resumable,
-                input_tokens,
-                output_tokens,
-                &response_reasoning,
-                &response_content,
-                Some(Exchange {
-                    record_id: record_id.clone(),
-                }),
+                tokens,
+                &reasoning,
+                &content,
+                Some(exchange),
             )
             .await?;
-        if response_action_id.is_none() {
-            // A mechanical report whose room closed, or whose attachments
-            // or attach target moved, while it was in flight: the request
-            // is in the Record, the parent gained no post.
-            self.bus.emit(Change::Record);
-            return Ok(RoundOutcome::Final(ChatResult {
-                space_id: prep.space_id.clone(),
-                content: response_content,
-                model: prep.model.clone(),
-                input_tokens,
-                output_tokens,
-                reasoning_tokens,
-                credits_charged: prep.total_credits as i64,
-                response_action_id: None,
-                declined: None,
-                truncated,
-                continuable: false,
-            }));
-        }
-
-        if !status.is_success() {
-            // Inference (error status) + request rows committed; Wallet was
-            // emitted at spend start. post owns the user-turn SpaceIndex.
-            self.bus.emit(Change::Space(prep.space_id.clone()));
-            // The error generation is current and the transcript hides it, so
-            // any delegated room this turn's replicated edges quoted has just
-            // become outstanding again (`db::has_reference_from` reads
-            // visibility) — and nothing else can say so: the parent's own
-            // emission maps back to no settled room (its wait ended at
-            // delivery, and the supervisor knows the parent as ordinary). So
-            // the rooms are announced here, and the driver's entry checks
-            // decide what is actually owed.
-            self.announce_rooms_quoted_by(prep).await;
-            self.bus.emit(Change::Record);
-            return Err(prep.upstream_error(status, &response_text));
-        }
-
-        // All durable writes succeeded — emit per affected domain. post owns the
-        // SpaceIndex (new space / auto-title); a response doesn't change the
-        // listing's identity. Local turns touched no credential, so no
-        // Wallet emission.
-        self.bus.emit(Change::Space(prep.space_id.clone()));
-        if let Some(spend) = &prep.spend {
-            self.bus.emit(Change::Wallet(spend.backend.clone()));
-        }
-        self.bus.emit(Change::Record);
-
-        Ok(RoundOutcome::Final(ChatResult {
-            space_id: prep.space_id.clone(),
-            content: response_content,
-            model: prep.model.clone(),
-            input_tokens,
-            output_tokens,
-            reasoning_tokens,
-            credits_charged: prep.total_credits as i64,
+        self.announce_answer(prep, response_action_id.is_some());
+        Ok(RoundOutcome::Final(prep.result(
+            content,
+            tokens,
             response_action_id,
-            declined: None,
             truncated,
-            continuable: false,
-        }))
+        )))
     }
 
-    /// Emit `Change::Space` for every **other** space this turn's attached
-    /// references quote — the delegated rooms whose reports the turn's
-    /// persisted generation now stands in front of.
-    ///
-    /// Called on the blocking loop's non-2xx exit, where the persisted
-    /// generation is a current `error` the transcript hides: a report those
-    /// edges replicated is then a report the parent no longer shows, and the
-    /// room it settled is outstanding again with no event left in the world
-    /// to arm it. An announcement is cheap and self-limiting — the driver's
-    /// entry checks read the rows — and an ordinary turn has no attached
-    /// references, so this is a no-op everywhere but the paths that carry
-    /// them. Failures are swallowed for the caller's reason: this rides an
-    /// error exit that must still return the turn's own error.
-    async fn announce_rooms_quoted_by(&self, prep: &TurnPrep) {
-        let mut announced: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for attached in &prep.attached_references {
-            match db::action_item_and_space(&prep.db_conn, &attached.spec.antecedent_action_id)
-                .await
-            {
-                Ok(Some((_, space_id))) => {
-                    if space_id != prep.space_id && announced.insert(space_id.clone()) {
-                        self.bus.emit(Change::Space(space_id));
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    eprintln!("warning: a quoted room could not be resolved to announce: {e}");
-                }
+    /// Announce what [`TurnPrep::persist_turn`] did with a turn's answer.
+    /// `written` is false for a mechanical report whose room closed, or whose
+    /// attachments or attach target moved, while it was in flight: the request
+    /// is in the Record and the parent gained no post. `post` owns the
+    /// `SpaceIndex`, and a turn that spent nothing has no `Wallet` to announce.
+    fn announce_answer(&self, prep: &TurnPrep, written: bool) {
+        if written {
+            self.bus.emit(Change::Space(prep.space_id.clone()));
+            if let Some(spend) = &prep.spend {
+                self.bus.emit(Change::Wallet(spend.backend.clone()));
             }
         }
+        self.bus.emit(Change::Record);
     }
 
-    /// Save a turn and request a (blocking) response in one gesture — the
-    /// combined convenience that the CLI and one-shot callers use. Equivalent
-    /// to `post` followed by `run_turn(Reply)`: the post persists first (so a
-    /// funding failure leaves the saved thought), then the agent replies.
-    ///
-    /// **Not in a live sub-space.** Those rooms belong to the driver; posting
-    /// here and then driving a turn would cascade the same human post twice.
-    /// [`Self::refuse_combined_ask_in_subspace`] is that gate.
-    async fn chat(
-        &self,
-        prompt: &str,
-        model: &str,
-        space_id: Option<&str>,
-    ) -> Result<ChatResult, AppError> {
-        self.refuse_combined_ask_in_subspace(space_id).await?;
-        let posted = self.post(space_id, prompt, None, &[]).await?;
-        self.run_turn(
-            &posted.space_id,
-            TurnSelector::Model(model.to_string()),
-            &posted.action_id,
-            ResponseMode::Reply,
-            None,
-            &TurnDirective::default(),
-        )
-        .await
-    }
-
-    /// The shared front half of a regeneration, whichever transport runs it:
-    /// resolve the target item, apply the two gates (**the human's verb, on an
+    /// The front half of a regeneration, and of a continuation: resolve the target item, apply the two gates (**the human's verb, on an
     /// agent's inferred answer**), and claim the item so a second regeneration
     /// of the same post cannot start.
     ///
-    /// It exists so the blocking and streaming doors cannot drift: the target
-    /// resolution, the gates and the `Revise` context rule are the regeneration
-    /// contract, and a transport is only a choice of how the bytes arrive.
     /// Returns the space, the tip to revise, and the claim — which the caller
     /// must hold for the whole turn.
     ///
@@ -12040,23 +12066,6 @@ impl Inner {
         sender: tokio::sync::mpsc::UnboundedSender<ChatStreamEvent>,
     ) -> Result<ChatResult, AppError> {
         let (space_id, tip, author, _guard) = self.begin_continuation(action_id).await?;
-        self.run_turn_stream(
-            &space_id,
-            TurnSelector::Participant(author),
-            &tip,
-            ResponseMode::Continue,
-            None,
-            &TurnDirective::default(),
-            sender,
-        )
-        .await
-    }
-
-    /// The blocking twin of [`Self::continue_stream`], as [`Self::regenerate`]
-    /// is of its streaming door: the same gates and the same context, one
-    /// JSON body.
-    async fn continue_answer(&self, action_id: &str) -> Result<ChatResult, AppError> {
-        let (space_id, tip, author, _guard) = self.begin_continuation(action_id).await?;
         self.run_turn(
             &space_id,
             TurnSelector::Participant(author),
@@ -12064,6 +12073,7 @@ impl Inner {
             ResponseMode::Continue,
             None,
             &TurnDirective::default(),
+            sender,
         )
         .await
     }
@@ -12091,25 +12101,6 @@ impl Inner {
         Ok((space_id, tip, author, guard))
     }
 
-    /// Regenerate an inference: append a new generation of its item (agent
-    /// revise). `action_id` is any generation of the target item. Uses the
-    /// model-picker compat path (`TurnSelector::Model`), so the same agent
-    /// participant (matched by model) authors the new generation.
-    async fn regenerate(&self, action_id: &str, model: &str) -> Result<ChatResult, AppError> {
-        let (space_id, tip, _guard) = self
-            .begin_regeneration(action_id, "only an agent's answer can be regenerated")
-            .await?;
-        self.run_turn(
-            &space_id,
-            TurnSelector::Model(model.to_string()),
-            &tip,
-            ResponseMode::Revise,
-            None,
-            &TurnDirective::default(),
-        )
-        .await
-    }
-
     /// Wait until no regeneration is running against `item_id` — the other half
     /// of the claim, read from outside.
     ///
@@ -12134,16 +12125,10 @@ impl Inner {
         }
     }
 
-    /// Streaming twin of [`Self::regenerate`] — the same target resolution, the
-    /// same gates, the same claim and the same `Revise` context rule, sending
-    /// `stream: true` and forwarding each delta to `sender`.
-    ///
-    /// It exists because a regeneration is a *model request*, and a model
-    /// request that shows nothing until it lands is indistinguishable from a
-    /// button that does nothing — a reasoning model can spend twenty minutes
-    /// there. Every visible affordance a surface can offer while a turn runs
-    /// (the thinking disclosure, the arriving answer) needs the deltas, and
-    /// only this door has them.
+    /// Regenerate an inference: append a new generation of its item (agent
+    /// revise). `action_id` is any generation of the target item. Uses the
+    /// model-picker path (`TurnSelector::Model`), so the same agent
+    /// participant (matched by model) authors the new generation.
     async fn regenerate_stream(
         &self,
         action_id: &str,
@@ -12153,7 +12138,7 @@ impl Inner {
         let (space_id, tip, _guard) = self
             .begin_regeneration(action_id, "only an agent's answer can be regenerated")
             .await?;
-        self.run_turn_stream(
+        self.run_turn(
             &space_id,
             TurnSelector::Model(model.to_string()),
             &tip,
@@ -12165,678 +12150,13 @@ impl Inner {
         .await
     }
 
-    /// Streaming counterpart to `run_turn` — same shared preparation and
-    /// persistence (`prepare_turn` / [`TurnPrep::persist_turn`]), the same
-    /// bounded tool loop, but sends `stream: true` upstream and forwards each
-    /// SSE chunk to `sender` as it arrives.
+    /// Save a turn and request a response in one gesture. Equivalent to `post`
+    /// followed by `run_turn(Reply)`: the post persists first (so a funding
+    /// failure leaves the saved thought), then the agent replies.
     ///
-    /// Reasoning shape: we accept both `delta.reasoning_content` (OpenAI-style
-    /// extension used by some providers) and `delta.reasoning` (vLLM's
-    /// extension). Either form is forwarded as `ReasoningDelta`. Unknown
-    /// fields are ignored — if an endpoint uses a third spelling, the
-    /// thinking section will simply stay empty until we adapt.
-    ///
-    /// Tool-call shape: `delta.tool_calls` arrives in pieces (id and function
-    /// name in the first delta for an index, the `arguments` string across as
-    /// many later deltas as the provider likes), so each round assembles them
-    /// per call and only decides whether it was a tool round once the stream
-    /// closes — see [`ToolCallAssembler`].
-    ///
-    /// **Tool rounds are invisible pauses in the stream** (v1 decision): no new
-    /// [`ChatStreamEvent`] variants, no round markers. Content deltas are still
-    /// forwarded verbatim in every round, so the emission contract is exactly
-    /// what it was; a model that narrates before calling a tool has that
-    /// narration streamed, persisted on the round's `tool_call` action (where
-    /// the render collapses it out) and sent back beside the round's calls,
-    /// which is the one visible seam of the v1 simplification.
-    ///
-    /// Refund handling differs from `run_turn` only in *where* the refund
-    /// token comes from: the Eidola server closes a stream with a metadata
-    /// event (`eidola.chat.completion.metadata`) carrying it, ahead of
-    /// `[DONE]`, and a stream that never opened carries it in its error body.
-    /// Whichever arm the round ended on, the token the server handed over
-    /// settles the hold and the `/v1/credentials/refund` recovery endpoint is
-    /// asked only when none arrived ([`TurnPrep::settle`]) — the server's own
-    /// persistence of that token is best-effort, so the in-band copy can be
-    /// the only one there is.
-    #[allow(clippy::too_many_arguments)]
-    async fn run_turn_stream(
-        &self,
-        space_id: &str,
-        selector: TurnSelector,
-        target_action_id: &str,
-        mode: ResponseMode,
-        budget: Option<i64>,
-        directive: &TurnDirective,
-        sender: tokio::sync::mpsc::UnboundedSender<ChatStreamEvent>,
-    ) -> Result<ChatResult, AppError> {
-        // Setup failures (client build / `/v1/models` fetch / attestation
-        // flush) happen before the turn's inline `wrap` closure — carry the
-        // already-persisted space id so they wrap like every later exit.
-        // Boxed: `prepare_turn` is a large future (client construction, catalog
-        // fetch, context assembly, credential spend) and the turn loop holds it
-        // live across the whole round. Keeping it on the heap keeps the turn's
-        // own state machine — already the largest in the crate — off the worker
-        // stack.
-        let mut prep = Box::pin(self.prepare_turn(
-            space_id,
-            selector,
-            target_action_id,
-            mode,
-            budget,
-            directive,
-        ))
-        .await?;
-
-        // **A continuation's stream begins with the text it continues.** The
-        // generation being written is the target's text followed by what the
-        // model adds, so a consumer that accumulates the stream — a window
-        // drawing it in place, a terminal printing it — ends holding exactly
-        // that generation without having to find the target's text itself.
-        if let Some(continuation) = &prep.continuation {
-            if !continuation.reasoning.is_empty() {
-                let _ = sender.send(ChatStreamEvent::ReasoningDelta(
-                    continuation.reasoning.clone(),
-                ));
-            }
-            if !continuation.content.is_empty() {
-                let _ = sender.send(ChatStreamEvent::ContentDelta(continuation.content.clone()));
-            }
-        }
-
-        // A round is one answer, its continuations included (see the
-        // blocking twin).
-        let mut round = 1;
-        let mut withdrawn = false;
-        loop {
-            let mut outcome = Box::pin(self.run_turn_stream_round(&mut prep, round, &sender)).await;
-            // A refused declaration is sent once more, undeclared — answered
-            // before any stream opened, so the caller saw nothing of it.
-            if matches!(outcome, Ok(RoundOutcome::PrefixRefused(_))) {
-                if let Err(e) = self.resend_undeclared(&mut prep).await {
-                    if prep.carries_answer() {
-                        return self.write_carried_answer(&mut prep, e).await;
-                    }
-                    self.bus.emit(Change::Space(prep.space_id.clone()));
-                    return Err(e);
-                }
-                outcome = Box::pin(self.run_turn_stream_round(&mut prep, round, &sender)).await;
-            }
-            // A continuation that fails loses nothing (see the blocking twin).
-            // The caller holds every delta of the answer as written, and
-            // perhaps some of the failed request's: the result's content is
-            // the answer as written.
-            if prep.carries_answer()
-                && let Err(e) = outcome
-            {
-                return self.write_carried_answer(&mut prep, e).await;
-            }
-            // Degrade-on-rejection — see the blocking twin. A rejected request
-            // is answered before any SSE body, so nothing was streamed to the
-            // caller and the retry is invisible to it.
-            if let Err(e) = &outcome
-                && self.should_degrade_tools(&prep, round, e)
-            {
-                prep.withdraw_auto_tools();
-                self.begin_next_round(&mut prep).await?;
-                withdrawn = true;
-                continue;
-            }
-            if std::mem::take(&mut withdrawn) && retry_was_answered(&outcome) {
-                self.remember_tool_incapable(&prep.backend_id, &prep.wire_model);
-            }
-            match outcome? {
-                RoundOutcome::Final(result) => return self.finish_turn(result).await,
-                RoundOutcome::ToolRound => round += 1,
-                RoundOutcome::Continued => {
-                    if let Err(e) = self.begin_next_round(&mut prep).await {
-                        return self.write_carried_answer(&mut prep, e).await;
-                    }
-                }
-                // Only a resend that declared again can be refused here,
-                // and no resend declares.
-                RoundOutcome::PrefixRefused(refused) => {
-                    if prep.carries_answer() {
-                        return self.write_carried_answer(&mut prep, refused).await;
-                    }
-                    self.bus.emit(Change::Space(prep.space_id.clone()));
-                    return Err(refused);
-                }
-            }
-        }
-    }
-
-    /// One round of the streaming turn loop: send the request, pump the SSE
-    /// body (forwarding content/reasoning deltas and assembling any
-    /// `tool_calls`), settle the refund, and either persist the round as a
-    /// tool round or persist the `inference` and finish.
-    async fn run_turn_stream_round(
-        &self,
-        prep: &mut TurnPrep,
-        round: usize,
-        sender: &tokio::sync::mpsc::UnboundedSender<ChatStreamEvent>,
-    ) -> Result<RoundOutcome, AppError> {
-        // post already emitted the user turn's Space(id) + SpaceIndex; on an
-        // error exit we re-signal the space (idempotent refresh). SpaceIndex is
-        // post's concern, not re-emitted here.
-        let space_for_emit = prep.space_id.clone();
-        let emit_user_turn = || {
-            self.bus.emit(Change::Space(space_for_emit.clone()));
-        };
-
-        // No `stream_options` here — the server unconditionally sets
-        // `include_usage: true` when forwarding the streaming request
-        // upstream, since accurate per-token refunds depend on it.
-        // Sending it from the client is harmless (the server ignores
-        // and overrides the value), but it's also unnecessary, so we
-        // keep our outgoing request minimal.
-        let request_body_json = prep.request_body(true);
-
-        let mut request = prep.with_body(
-            prep.client()
-                .post(format!("{}/v1/chat/completions", prep.base_url))
-                .header("Accept", "text/event-stream"),
-            &request_body_json,
-        );
-        request = with_authorization(request, prep.external_auth.as_deref());
-        let chat_result = prep.send(request).await;
-
-        let resp = match chat_result {
-            Ok(resp) => resp,
-            Err(failure) => {
-                // Boxed, like the round itself: a recovery is a request of its
-                // own, and the round's state machine is the crate's largest.
-                Box::pin(prep.settle_failed_send(failure.never_left)).await;
-                // User turn is committed — emit it, then wrap with the space id.
-                emit_user_turn();
-                return Err(failure.error);
-            }
-        };
-
-        let status = resp.status();
-        let record_id = resp.record_id();
-
-        // **Two arms answer before any stream exists, and each can carry the
-        // round's refund in its body.** A non-2xx is an error document — the
-        // server spends the credential before it dispatches, so a stream that
-        // fails to open after the nullifier is recorded answers with a
-        // refund-bearing JSON error body (`eidola-server-gateway`'s
-        // `error_response_with_refund`). A **2xx that is not server-sent
-        // events** is a backend that ignored `stream: true` and answered a
-        // whole completion, refund and all, or an intermediary's page; parsed
-        // as SSE it yields no events, ends without `[DONE]`, and its refund is
-        // never read. Both are read whole (bounded), settle from the token
-        // their body carried, fall back to recovery for its absence, and are
-        // recorded — the shape refusal with this app's verdict as the row's
-        // error, since the upstream's `200` does not describe it. (There is no
-        // inference to attach either to — no stream produced one.)
-        //
-        // The shape check is strict when `Content-Type` is present and
-        // permissive when it is absent — see [`is_event_stream`].
-        if !status.is_success() || !is_event_stream(resp.headers()) {
-            let answer = match peer_read::read_bounded(resp, peer_read::MAX_RESPONSE_BYTES).await {
-                Ok(answer) => answer,
-                // **A body that could not be read is a read failure, not
-                // an empty answer** — defaulting it would report the
-                // upstream's status (or a shape refusal about bytes that
-                // never arrived) for what was a transport failure.
-                Err(failure) => {
-                    let e = failure.error;
-                    prep.settle(None).await;
-                    prep.note_exchange(record_id.as_deref(), Some(e.to_string()))
-                        .await;
-                    self.bus.emit(Change::Space(prep.space_id.clone()));
-                    self.bus.emit(Change::Record);
-                    return Err(e);
-                }
-            };
-            let response_text = answer.text().into_owned();
-            // A body the ceiling stopped is never parsed (the `whole_text`
-            // rule): its refund is unreadable and recovery answers for it.
-            let inline = (!answer.over_ceiling)
-                .then(|| serde_json::from_str::<serde_json::Value>(&response_text).ok())
-                .flatten()
-                .and_then(|body| inline_refund(&body).cloned());
-            prep.settle(inline.as_ref()).await;
-            // A refused declaration is not an answer (see the blocking twin):
-            // recorded, settled, and sent again undeclared by the loop.
-            if !status.is_success() && !answer.over_ceiling {
-                let body = serde_json::from_str::<serde_json::Value>(&response_text)
-                    .unwrap_or(serde_json::Value::Null);
-                if let Some(refused) = prep.declared_prefix_refusal(status, &body, &response_text) {
-                    self.bus.emit(Change::Record);
-                    return Ok(RoundOutcome::PrefixRefused(refused));
-                }
-            }
-            // The ceiling decides first, whatever the status
-            // (`peer_read::answer_past_ceiling`).
-            let failure = if answer.over_ceiling {
-                peer_read::answer_past_ceiling(&prep.backend_id)
-            } else if status.is_success() {
-                whole_answer::not_an_event_stream(&prep.backend_id, status.as_u16())
-            } else {
-                prep.upstream_error(status, &response_text)
-            };
-            // A non-2xx read whole needs no verdict: its status already says
-            // what happened, and nothing of this app's was refused. A body the
-            // ceiling stopped was refused, whatever its status.
-            prep.note_exchange(
-                record_id.as_deref(),
-                (status.is_success() || answer.over_ceiling).then(|| failure.to_string()),
-            )
-            .await;
-            // Wallet was emitted at spend start (and again when the hold
-            // settled). post owns the user-turn SpaceIndex.
-            self.bus.emit(Change::Space(prep.space_id.clone()));
-            self.bus.emit(Change::Record);
-            return Err(failure);
-        }
-
-        // Consume the SSE body through the one stream reader
-        // (`whole_answer::read_events`): its bounds are the Record's
-        // retention cap, the frame ceiling, and `MAX_ASSEMBLED_STREAM_BYTES`
-        // on the stream's envelope, which is read and not held. What the
-        // deltas below assemble in memory — content, reasoning and tool calls
-        // — is held to `MAX_RESPONSE_BYTES`, as the blocking twin holds its
-        // assembled answer (`whole_answer::AnswerHold`): past it nothing more
-        // is kept or forwarded, and the stream is read to its end, where its
-        // refunds are.
-        let mut answer_hold = whole_answer::AnswerHold::under(peer_read::MAX_RESPONSE_BYTES);
-        let mut full_content = String::new();
-        // Strip-on-receipt for the *live* stream: what the caller watches
-        // arrive is what will be persisted (see `LeadingHeaderFilter`). The
-        // rest of an answer a continuation resumes has no first line to judge.
-        let continues_an_answer = prep.continues_an_answer();
-        let mut header_filter = if continues_an_answer {
-            LeadingHeaderFilter::passing()
-        } else {
-            LeadingHeaderFilter::default()
-        };
-        let mut full_reasoning = String::new();
-        let mut tool_call_acc = ToolCallAssembler::default();
-        // A structurally unusable `delta.tool_calls` (present, non-null, not an
-        // array) is stashed rather than raised inline: the SSE pump must still
-        // drain so the raw exchange is recorded on the same exit path as a
-        // malformed assembled call.
-        let mut tool_call_shape_error: Option<AppError> = None;
-        let mut input_tokens: Option<i64> = None;
-        let mut output_tokens: Option<i64> = None;
-        let mut reasoning_tokens: Option<i64> = None;
-        // Why the stream ended, as the upstream reported it. It rides a chunk
-        // rather than a body, and providers put it on the last content-bearing
-        // chunk or on a trailing one with an empty delta — so it is read off
-        // every chunk, before the delta gate, and the last one named wins.
-        let mut finish_reason: Option<String> = None;
-        // The engine's verdict on a `length` ending (see the blocking twin).
-        let mut continuable: Option<bool> = None;
-
-        // **The refund the server closed the stream with**, if it sent one —
-        // the terminal `eidola.chat.completion.metadata` event, emitted before
-        // `[DONE]` even when the server's own persistence of that token failed
-        // (the one case recovery can never answer) — is the reader's to find.
-        let whole_answer::EventsRead {
-            read_error,
-            finished,
-            refund: inline_refund,
-        } = whole_answer::read_events(
-            resp,
-            &prep.backend_id,
-            peer_read::MAX_ASSEMBLED_STREAM_BYTES,
-            prep.whole.strictness(),
-            |json| {
-                if answer_hold.past_ceiling() {
-                    return;
-                }
-                if let Some(usage) = json.get("usage") {
-                    if let Some(v) = usage.get("prompt_tokens").and_then(|v| v.as_i64()) {
-                        input_tokens = Some(v);
-                    }
-                    if let Some(v) = usage.get("completion_tokens").and_then(|v| v.as_i64()) {
-                        output_tokens = Some(v);
-                    }
-                    if let Some(v) = reported_reasoning_tokens(usage) {
-                        reasoning_tokens = Some(v);
-                    }
-                }
-
-                if let Some(reason) = choice_finish_reason(json) {
-                    finish_reason = Some(reason.to_string());
-                }
-                if let Some(c) = choice_continuable(json) {
-                    continuable = Some(c);
-                }
-
-                let Some(delta) = json
-                    .get("choices")
-                    .and_then(|c| c.as_array())
-                    .and_then(|arr| arr.first())
-                    .and_then(|c| c.get("delta"))
-                else {
-                    return;
-                };
-                if !delta.is_null() && !answer_hold.take(delta) {
-                    return;
-                }
-
-                if let Some(text) = delta.get("content").and_then(|v| v.as_str())
-                    && !text.is_empty()
-                {
-                    full_content.push_str(text);
-                    let visible = header_filter.feed(text);
-                    if !visible.is_empty() {
-                        let _ = sender.send(ChatStreamEvent::ContentDelta(visible));
-                    }
-                }
-
-                // OpenAI o1-style ("reasoning_content") and vLLM-style
-                // ("reasoning"). A provider may emit one, neither, or **both
-                // spellings of the same text** in one delta (some relays mirror
-                // one into the other), so only one is read — the first that
-                // carries text, in the blocking twin's order; reading both would
-                // stream, persist and continue the reasoning twice.
-                if let Some(text) = ["reasoning_content", "reasoning"].iter().find_map(|key| {
-                    delta
-                        .get(*key)
-                        .and_then(|v| v.as_str())
-                        .filter(|text| !text.is_empty())
-                }) {
-                    full_reasoning.push_str(text);
-                    let _ = sender.send(ChatStreamEvent::ReasoningDelta(text.to_string()));
-                }
-
-                // Tool calls stream in pieces; fold each delta into the
-                // round's assembler (nothing is forwarded to the caller —
-                // tool rounds are invisible pauses in v1). Absent/null is "no
-                // calls in this chunk"; anything non-array is structurally
-                // unusable and fails the turn (see `read_tool_calls`), never
-                // silently ignored. A round past the per-round call cap is
-                // refused as it arrives, and its calls are dropped rather than
-                // assembled.
-                match delta.get("tool_calls") {
-                    None | Some(serde_json::Value::Null) => {}
-                    Some(serde_json::Value::Array(deltas)) => {
-                        if tool_call_shape_error.is_none() {
-                            tool_call_acc.push(deltas);
-                            if tool_call_acc.len() > tools::MAX_CALLS_PER_ROUND {
-                                tool_call_acc = ToolCallAssembler::default();
-                                tool_call_shape_error = Some(too_many_tool_calls());
-                            }
-                        }
-                    }
-                    Some(other) => {
-                        tool_call_shape_error.get_or_insert_with(|| AppError::ToolLoop {
-                            message: format!(
-                                "the model streamed a `tool_calls` delta that is not an array \
-                                 ({})",
-                                json_type_name(other)
-                            ),
-                        });
-                    }
-                }
-            },
-        )
-        .await;
-
-        // **The in-band token first, recovery only for its absence** — see
-        // [`TurnPrep::settle`]. A tool round settles its hold here, before the
-        // next round's; the final `Wallet` emission below covers a successor.
-        prep.settle(inline_refund.as_ref()).await;
-
-        // **A stream whose read failed is a failure of an exchange that
-        // happened**: the deltas already forwarded are partial data from a
-        // connection that died (or that this app refused to read further), the
-        // hold has settled above, and the Record keeps the raw exchange with
-        // the failure as its error. No `inference` — the upstream never claimed
-        // a completion.
-        if let Some(e) = read_error {
-            prep.note_exchange(record_id.as_deref(), Some(e.to_string()))
-                .await;
-            self.bus.emit(Change::Space(prep.space_id.clone()));
-            self.bus.emit(Change::Record);
-            return Err(e);
-        }
-
-        // **An answer past the ceiling is refused once its stream has been
-        // read to the end**, as the blocking twin refuses its assembled one:
-        // the hold has settled above from the refunds at that end, the Record
-        // keeps what its cap allows of the whole stream with the refusal as
-        // its error, and no answer is written from what was taken in.
-        if answer_hold.past_ceiling() {
-            let e = peer_read::answer_past_ceiling(&prep.backend_id);
-            prep.note_exchange(record_id.as_deref(), Some(e.to_string()))
-                .await;
-            self.bus.emit(Change::Space(prep.space_id.clone()));
-            self.bus.emit(Change::Record);
-            return Err(e);
-        }
-
-        // Release whatever the live filter still held (a stream that ended
-        // mid-first-line), so the caller's accumulated text ends up equal to
-        // the persisted text below.
-        let tail = header_filter.finish();
-        if !tail.is_empty() {
-            let _ = sender.send(ChatStreamEvent::ContentDelta(tail));
-        }
-
-        // Strip-on-receipt (see `strip_leading_header`). The live deltas were
-        // filtered by the same rule on the way out (`LeadingHeaderFilter`), so
-        // this is the same strip applied to the accumulated text at persist
-        // time — what lands in the durable trail (and in `ChatResult`) is what
-        // the reader watched arrive.
-        let (full_content, text_is_generated) = if continues_an_answer {
-            (full_content, true)
-        } else {
-            let stripped = strip_leading_header(&full_content).to_string();
-            let same = stripped == full_content;
-            (stripped, same)
-        };
-
-        // **A stream that stopped without ever saying it was over is a
-        // transport failure, not an answer.** The body ended: no `[DONE]`, and
-        // no terminal `finish_reason` on any chunk. Nothing about that is a
-        // *completion* — the upstream never claimed one — and nothing about it
-        // is a truncation either, since no ceiling was reached; it is partial
-        // data from a connection that died, and the loop's `finished` flag was
-        // read only to break early, so the text fell through and persisted as
-        // whole.
-        //
-        // **One rule for both modes, and the revision is why it has to be this
-        // one.** `Revise` supersedes an intact answer with what it writes, so
-        // keeping transport-cut text there destroys a real answer and puts a
-        // severed one in its place. An ordinary turn could in principle keep
-        // the text behind a marker, and one is now durable (`action.truncated`)
-        // — but it is not this ending's to set. That flag records the
-        // *upstream's own* ceiling verdict, and a connection that died issued
-        // no verdict at all; writing it here would say "the model reached its
-        // length limit" about a dropped socket — and offer to continue an
-        // answer from a point the model never stopped at. Two rules would also
-        // mean the classification depended on who asked rather than on what
-        // happened.
-        //
-        // Reported as `Network` because that is what it is, which also puts it
-        // in `DelegationFailure::Upstream` for a delegated room and leaves it
-        // retryable for a window — re-asking is the right remedy for a dropped
-        // connection. The blocking twin reads a stream it asked for through
-        // `whole_answer`, which takes this same ending for no answer; a body
-        // that ends early fails in its bounded read.
-        //
-        // `finish_reason` is checked beside `[DONE]` so a provider that ends a
-        // stream without the sentinel — the spec does not require it — is not
-        // punished for saying it was done in the other place.
-        //
-        // The upstream's `200` does not describe either ending below, so the
-        // Record's row says what this app made of it, as every other refused
-        // exchange's does.
-        if !finished && finish_reason.is_none() {
-            let e = whole_answer::stream_ended_unfinished();
-            prep.note_exchange(record_id.as_deref(), Some(e.to_string()))
-                .await;
-            self.bus.emit(Change::Space(prep.space_id.clone()));
-            self.bus.emit(Change::Record);
-            return Err(e);
-        }
-
-        let assembled = match tool_call_shape_error {
-            Some(e) => Err(e),
-            None => tool_call_acc.finish(),
-        };
-        let tool_calls = match assembled {
-            Ok(calls) => calls,
-            Err(e) => {
-                prep.note_exchange(record_id.as_deref(), Some(e.to_string()))
-                    .await;
-                self.bus.emit(Change::Space(prep.space_id.clone()));
-                self.bus.emit(Change::Record);
-                return Err(e);
-            }
-        };
-
-        if !tool_calls.is_empty() {
-            // --- a tool round -------------------------------------------
-            // As the blocking twin: a continued round's narration is the
-            // continued text.
-            let (full_reasoning, full_content) = prep.round_text(&full_reasoning, &full_content);
-            prep.note_answered(&request_body_json, input_tokens).await;
-            prep.persist_tool_call_action(
-                &tool_calls,
-                &full_reasoning,
-                &full_content,
-                input_tokens,
-                output_tokens,
-                record_id.clone(),
-            )
-            .await?;
-
-            // The agent-side decline checkpoint (see the blocking twin).
-            if let Some(result) = self.decline_checkpoint(prep, &tool_calls).await? {
-                return Ok(RoundOutcome::Final(result));
-            }
-
-            if round == MAX_TURN_ROUNDS {
-                self.bus.emit(Change::Space(prep.space_id.clone()));
-                self.bus.emit(Change::Record);
-                return Err(AppError::ToolLoop {
-                    message: format!(
-                        "the model was still requesting tools after {MAX_TURN_ROUNDS} rounds"
-                    ),
-                });
-            }
-
-            let mut outcomes = execute_tool_calls(&prep.tools, &tool_calls).await;
-            note_last_tool_round(&mut outcomes, round);
-            prep.persist_tool_result_action(&outcomes).await?;
-            prep.append_tool_round_messages(&tool_calls, &full_content, &outcomes);
-
-            if let Err(e) = self.begin_next_round(prep).await {
-                self.bus.emit(Change::Space(prep.space_id.clone()));
-                self.bus.emit(Change::Record);
-                return Err(e);
-            }
-            return Ok(RoundOutcome::ToolRound);
-        }
-
-        // --- the final round ---------------------------------------------
-        // The turn's ceiling verdict, read once. Reaching here means tool
-        // assembly is behind us — a round that requested tools returned above —
-        // so this is the point where the ceiling, the content and the absence
-        // of tool calls are all known and the ending can be classified. The one
-        // value answers both readers: it is written onto the `inference` row
-        // (so a reopened space still shows the mark) and returned on
-        // `ChatResult` (so the window marking the live turn cannot disagree
-        // with the row it will reload).
-        // Every ending at the ceiling is written, whatever it holds (see the
-        // blocking twin).
-        let truncated = stopped_at_ceiling(finish_reason.as_deref());
-        let resumable = truncated && continuable == Some(true) && text_is_generated;
-        let (full_reasoning, full_content) = prep.round_text(&full_reasoning, &full_content);
-        prep.note_answered(&request_body_json, input_tokens).await;
-        // An answer that stopped at its ceiling is continued at once (see
-        // the blocking twin). The caller has every delta so far, and the next
-        // request's deltas follow them.
-        if resumable && prep.continues_answer(output_tokens) {
-            prep.carry_answer(
-                Exchange {
-                    record_id: record_id.clone(),
-                },
-                RoundTokens {
-                    input: input_tokens,
-                    output: output_tokens,
-                    reasoning: reasoning_tokens,
-                },
-                full_reasoning,
-                full_content,
-            )
-            .await?;
-            self.bus.emit(Change::Record);
-            return Ok(RoundOutcome::Continued);
-        }
-        let input_tokens = sum_tokens(prep.answer.input_tokens, input_tokens);
-        let output_tokens = sum_tokens(prep.answer.output_tokens, output_tokens);
-        let reasoning_tokens = sum_tokens(prep.answer.reasoning_tokens, reasoning_tokens);
-
-        #[cfg(feature = "test-support")]
-        if prep.mechanical {
-            self.pause(Window::ReportPersist).await;
-        }
-        let response_action_id = prep
-            .persist_turn(
-                "complete",
-                truncated,
-                resumable,
-                input_tokens,
-                output_tokens,
-                &full_reasoning,
-                &full_content,
-                Some(Exchange {
-                    record_id: record_id.clone(),
-                }),
-            )
-            .await?;
-        if response_action_id.is_none() {
-            self.bus.emit(Change::Record);
-            return Ok(RoundOutcome::Final(ChatResult {
-                space_id: prep.space_id.clone(),
-                content: full_content,
-                model: prep.model.clone(),
-                input_tokens,
-                output_tokens,
-                reasoning_tokens,
-                credits_charged: prep.total_credits as i64,
-                response_action_id: None,
-                declined: None,
-                truncated,
-                continuable: false,
-            }));
-        }
-
-        // All durable writes succeeded — emit per affected domain. post owns the
-        // SpaceIndex (new space / auto-title). Local turns touched no
-        // credential, so no Wallet emission.
-        self.bus.emit(Change::Space(prep.space_id.clone()));
-        if let Some(spend) = &prep.spend {
-            self.bus.emit(Change::Wallet(spend.backend.clone()));
-        }
-        self.bus.emit(Change::Record);
-
-        Ok(RoundOutcome::Final(ChatResult {
-            space_id: prep.space_id.clone(),
-            content: full_content,
-            model: prep.model.clone(),
-            input_tokens,
-            output_tokens,
-            reasoning_tokens,
-            credits_charged: prep.total_credits as i64,
-            response_action_id,
-            declined: None,
-            truncated,
-            continuable: false,
-        }))
-    }
-
-    /// Save a turn and request a streaming response in one gesture (the GUI's
-    /// path). Equivalent to `post` followed by `run_turn_stream(Reply)`.
-    ///
-    /// **Not in a live sub-space** — see [`Self::chat`].
+    /// **Not in a live sub-space.** Those rooms belong to the driver; posting
+    /// here and then driving a turn would cascade the same human post twice.
+    /// [`Self::refuse_combined_ask_in_subspace`] is that gate.
     async fn chat_stream(
         &self,
         prompt: &str,
@@ -12847,7 +12167,7 @@ impl Inner {
     ) -> Result<ChatResult, AppError> {
         self.refuse_combined_ask_in_subspace(space_id).await?;
         let posted = self.post(space_id, prompt, reply_to, &[]).await?;
-        self.run_turn_stream(
+        self.run_turn(
             &posted.space_id,
             TurnSelector::Model(model.to_string()),
             &posted.action_id,
@@ -13556,7 +12876,7 @@ impl AppCore {
     /// post*. `target_action_id` is the post being answered (its current tip);
     /// the turn attaches as its reply in `ResponseMode::Reply`.
     ///
-    /// This is exactly the `run_turn_stream(Reply)` half of [`Self::chat_stream`]
+    /// This is exactly the `run_turn(Reply)` half of [`Self::chat_stream`]
     /// without the leading `post`, so every exit point and emission is identical
     /// to a `chat_stream` that reused an existing post (see `tests/bus.rs`).
     pub async fn respond_stream(
@@ -13578,7 +12898,7 @@ impl AppCore {
                 inner.require_human_joined(&conn, &space_id).await?;
                 drop(conn);
                 inner
-                    .run_turn_stream(
+                    .run_turn(
                         &space_id,
                         TurnSelector::Model(model),
                         &target_action_id,
@@ -13611,7 +12931,7 @@ impl AppCore {
         self.runtime
             .spawn(async move {
                 inner
-                    .run_turn_stream(
+                    .run_turn(
                         &space_id,
                         TurnSelector::Participant(participant_id),
                         &target_action_id,
@@ -13967,7 +13287,7 @@ impl AppCore {
     /// `crate::transport::Client` instead of the attesting client.
     ///
     /// **Test-only seam.** This bypasses per-handshake enclave attestation so
-    /// integration tests can exercise `chat` / `chat_stream` (and the account /
+    /// integration tests can exercise `chat_stream` (and the account /
     /// credential HTTP paths) against an in-process mock upstream over plain
     /// HTTP. It exists only under the non-default `test-support` feature
     /// (enabled by this crate's dev-dependency self-reference, so `cargo
@@ -16595,6 +15915,7 @@ impl AppCore {
                         ResponseMode::Reply,
                         Some(budget),
                         &TurnDirective::default(),
+                        tokio::sync::mpsc::unbounded_channel().0,
                     )
                     .await
             })
@@ -16796,6 +16117,29 @@ impl AppCore {
                     None,
                 )
                 .await
+            })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Test-only seam: supersede `action_id`, its item's current generation,
+    /// with the **`error` generation** a failed regeneration left in profiles
+    /// written by earlier releases: the target's edges, and no text. No turn
+    /// writes one, and every reader must go on treating it as a current
+    /// generation the transcript hides. Returns its id.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub async fn test_insert_error_generation(
+        &self,
+        action_id: String,
+    ) -> Result<String, AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move {
+                let conn = inner.db_conn().await?;
+                let (id, space_id) = db::test_insert_error_generation(&conn, &action_id).await?;
+                inner.bus.emit(Change::Space(space_id));
+                Ok(id)
             })
             .await
             .map_err(join_err)?
@@ -17493,38 +16837,36 @@ impl AppCore {
             .map_err(join_err)?
     }
 
+    /// Test-only: [`Self::chat_stream`] for a caller with no use for the
+    /// deltas.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
     pub async fn chat(
         &self,
         prompt: String,
         model: String,
         space_id: Option<String>,
     ) -> Result<ChatResult, AppError> {
-        let inner = self.inner.clone();
-        self.runtime
-            .spawn(async move { inner.chat(&prompt, &model, space_id.as_deref()).await })
-            .await
-            .map_err(join_err)?
+        let (sender, _) = tokio::sync::mpsc::unbounded_channel();
+        self.chat_stream(prompt, model, space_id, sender).await
     }
 
-    /// Regenerate an inference: append a new generation of its item (agent
-    /// revise). `action_id` is any generation of the target item.
+    /// Test-only: [`Self::regenerate_stream`] for a caller with no use for the
+    /// deltas.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
     pub async fn regenerate(
         &self,
         action_id: String,
         model: String,
     ) -> Result<ChatResult, AppError> {
-        let inner = self.inner.clone();
-        self.runtime
-            .spawn(async move { inner.regenerate(&action_id, &model).await })
-            .await
-            .map_err(join_err)?
+        let (sender, _) = tokio::sync::mpsc::unbounded_channel();
+        self.regenerate_stream(action_id, model, sender).await
     }
 
-    /// **Streaming** regeneration — the same door as [`Self::regenerate`],
-    /// pushing incremental [`ChatStreamEvent`]s through `sender` as they
-    /// arrive. This is the one a surface with a reader in front of it should
-    /// use: it is what lets a regeneration show reasoning and answer text while
-    /// it runs, instead of a still frame until it lands.
+    /// Regenerate an inference: append a new generation of its item (agent
+    /// revise), pushing incremental [`ChatStreamEvent`]s through `sender` as
+    /// they arrive. `action_id` is any generation of the target item.
     ///
     /// A second regeneration of the same post is refused
     /// ([`AppError::RegenerationInFlight`]) **before it spends** — the claim is
@@ -17572,13 +16914,13 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    /// The blocking twin of [`Self::continue_stream`].
+    /// Test-only: [`Self::continue_stream`] for a caller with no use for the
+    /// deltas.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
     pub async fn continue_answer(&self, action_id: String) -> Result<ChatResult, AppError> {
-        let inner = self.inner.clone();
-        self.runtime
-            .spawn(async move { inner.continue_answer(&action_id).await })
-            .await
-            .map_err(join_err)?
+        let (sender, _) = tokio::sync::mpsc::unbounded_channel();
+        self.continue_stream(action_id, sender).await
     }
 
     /// **When the regeneration of `item_id` ends** — the other half of the fact
@@ -18726,10 +18068,8 @@ impl Continuation {
 struct AnswerSoFar {
     /// Their request rows, attached to the action the answer is written as.
     request_ids: Vec<String>,
-    /// The prompt, completion and reasoning tokens they reported, summed.
-    input_tokens: Option<i64>,
-    output_tokens: Option<i64>,
-    reasoning_tokens: Option<i64>,
+    /// The tokens they reported, summed.
+    tokens: RoundTokens,
     /// Their holds, summed.
     credits: u128,
     /// The output counted against the model's declared limit: for each
@@ -18738,11 +18078,50 @@ struct AnswerSoFar {
     generated: u64,
 }
 
-/// The tokens one request reported (`usage`).
+/// The prompt, completion and reasoning tokens reported (`usage`) by one
+/// request, or by every request an answer took.
+#[derive(Clone, Copy, Debug, Default)]
 struct RoundTokens {
     input: Option<i64>,
     output: Option<i64>,
     reasoning: Option<i64>,
+}
+
+impl RoundTokens {
+    /// Both counts together: a count neither reported stays unknown.
+    fn plus(self, other: Self) -> Self {
+        Self {
+            input: sum_tokens(self.input, other.input),
+            output: sum_tokens(self.output, other.output),
+            reasoning: sum_tokens(self.reasoning, other.reasoning),
+        }
+    }
+}
+
+/// What reading one round's answer came to ([`Inner::read_round`]).
+enum RoundRead {
+    Answered(Box<RoundAnswer>),
+    /// See [`RoundOutcome::PrefixRefused`].
+    PrefixRefused(AppError),
+}
+
+/// One request's answer, read to its end and settled, with nothing of it
+/// written yet.
+struct RoundAnswer {
+    /// The request it answers, as sent.
+    request_body: serde_json::Value,
+    record_id: Option<String>,
+    content: String,
+    /// Whether `content` is exactly what the model generated: the header strip
+    /// took nothing.
+    text_is_generated: bool,
+    reasoning: String,
+    tool_calls: Vec<ParsedToolCall>,
+    tokens: RoundTokens,
+    finish_reason: Option<String>,
+    /// The engine's verdict on a `length` ending: whether the text can be
+    /// continued exactly.
+    continuable: Option<bool>,
 }
 
 /// `usage.completion_tokens_details.reasoning_tokens`, where reported.
@@ -18803,10 +18182,8 @@ struct TurnPrep {
     /// Whether this turn's route is one **no enclave vouches for** — an
     /// engine or an external backend — whose requests are sent unpadded.
     plain_route: bool,
-    /// How this turn's blocking rounds get one whole answer from its backend
-    /// (`whole_answer`): the completion itself, or a stream assembled into
-    /// one.
-    whole: whole_answer::WholeAnswer,
+    /// How this turn's streams are read.
+    strictness: whole_answer::Strictness,
     base_url: String,
     /// The preparation timestamp — spend/refund rows key off it.
     now: i64,
@@ -18990,7 +18367,7 @@ struct TurnPrep {
     /// ([`direct_engine::EngineRoute`]). `None` for every other turn.
     engine: Option<Arc<direct_engine::EngineRoute>>,
     /// The invalidation bus, so the one place a settled hold is durably
-    /// committed ([`Self::process_refund_obj`]) can emit at the write.
+    /// committed ([`SpendPrep::settle`]) can emit at the write.
     bus: BroadcastSource,
 }
 
@@ -19651,6 +19028,30 @@ impl TurnPrep {
         }
     }
 
+    /// The turn's result: `content` and `tokens` as written, the holds of every
+    /// request it sent, and the action its answer was written as, if one was.
+    fn result(
+        &self,
+        content: String,
+        tokens: RoundTokens,
+        response_action_id: Option<String>,
+        truncated: bool,
+    ) -> ChatResult {
+        ChatResult {
+            space_id: self.space_id.clone(),
+            content,
+            model: self.model.clone(),
+            input_tokens: tokens.input,
+            output_tokens: tokens.output,
+            reasoning_tokens: tokens.reasoning,
+            credits_charged: self.total_credits as i64,
+            response_action_id,
+            declined: None,
+            truncated,
+            continuable: false,
+        }
+    }
+
     /// The chat request body for the current round of this turn.
     ///
     /// `tools` is emitted **only** when the turn's registry snapshot holds at
@@ -19663,26 +19064,24 @@ impl TurnPrep {
     /// written ([`keyed_body`]), so this value — which is what the Record keeps
     /// — never holds one. Every other turn's body is exactly what it was before
     /// keys existed.
-    fn request_body(&self, stream: bool) -> serde_json::Value {
+    fn request_body(&self) -> serde_json::Value {
         // The Eidola server forces `include_usage` upstream regardless
         // (accurate refunds depend on it), so the remote request stays
         // minimal — but a local llama-server only reports usage when the
         // client asks.
         self.projected_request_body(
-            stream,
-            stream && self.spend.is_none(),
+            self.spend.is_none(),
             self.max_completion_tokens,
             self.declared,
         )
     }
 
-    /// Build the exact JSON body projected for a round given its streaming
-    /// mode, `stream_options.include_usage` flag, completion ceiling, and
+    /// Build the exact JSON body projected for a round given its
+    /// `stream_options.include_usage` flag, completion ceiling, and
     /// optional cached-prefix declaration. Shared between preflight and wire
     /// send so both read the identical body.
     fn projected_request_body(
         &self,
-        stream: bool,
         include_usage: bool,
         max_completion_tokens: u32,
         declared: Option<eidola_common::engine_protocol::CachedPrefix>,
@@ -19692,7 +19091,7 @@ impl TurnPrep {
             &self.messages,
             max_completion_tokens,
             &self.tool_schemas,
-            stream,
+            true,
             include_usage,
             self.cache_scope.as_ref().map(|_| CACHE_KEY_PLACEHOLDER),
             self.continuation.as_ref().map(|c| c.field),
@@ -19976,9 +19375,7 @@ impl TurnPrep {
     ) -> Result<(), AppError> {
         let generated = self.request_generated(tokens.output);
         self.answer.request_ids.extend(exchange.record_id);
-        self.answer.input_tokens = sum_tokens(self.answer.input_tokens, tokens.input);
-        self.answer.output_tokens = sum_tokens(self.answer.output_tokens, tokens.output);
-        self.answer.reasoning_tokens = sum_tokens(self.answer.reasoning_tokens, tokens.reasoning);
+        self.answer.tokens = self.answer.tokens.plus(tokens);
         self.answer.credits += self.charge_credits;
         self.answer.generated = self.answer.generated.saturating_add(generated);
         let field = if content.is_empty() {
@@ -20025,24 +19422,6 @@ impl TurnPrep {
             .body(stream)
     }
 
-    /// Apply a response's `refunds` array to the pending spend — writes each
-    /// input's successor credential (element `i` answers input `i`). A no-op
-    /// for local turns (nothing was spent). An error when the array does not
-    /// answer each input, or any input's refund fails to apply; the inputs
-    /// that did settle stay settled.
-    ///
-    /// **A settled input emits `Change::Wallet` at its own write**, inside
-    /// [`SpendPrep::settle`]. Writing a successor is the durable commit — its
-    /// credential leaves `spending` at that instant — and every refund the
-    /// turn applies, inline or recovered, arrives through there. Emitting at the write rather than at each caller
-    /// is what keeps the crate's emit-after-every-durable-commit rule true by
-    /// construction: a caller that forgets (or an exit that returns before its
-    /// own emit could run) cannot leave subscribers showing a credential as
-    /// spending when it is not.
-    async fn process_refund_obj(&mut self, refunds: &serde_json::Value) -> Result<(), AppError> {
-        self.settle_spend(Some(refunds)).await
-    }
-
     /// Best-effort refund recovery via `/v1/credentials/refund`, input by
     /// input. Returns whether every input is now settled — the `Wallet`
     /// emission for a written successor is [`SpendPrep::settle`]'s, so a
@@ -20079,9 +19458,16 @@ impl TurnPrep {
         let _ = self.try_refund_recovery().await;
     }
 
-    /// [`SpendPrep::settle`] for this turn's spend, which emits
-    /// `Change::Wallet` at each successor it writes. `Ok` once every input is
-    /// settled.
+    /// [`SpendPrep::settle`] for this turn's spend: `inline` is a response's
+    /// `refunds` array, whose element `i` answers input `i`. `Ok` once every
+    /// input is settled, at once for a turn that spent nothing; inputs that did
+    /// settle stay settled when another fails.
+    ///
+    /// **A settled input emits `Change::Wallet` at its own write**, inside
+    /// [`SpendPrep::settle`]: writing a successor is the durable commit, its
+    /// credential leaves `spending` at that instant, and an exit that returns
+    /// before an emission of its own cannot leave subscribers showing a
+    /// credential as spending when it is not.
     async fn settle_spend(&mut self, inline: Option<&serde_json::Value>) -> Result<(), AppError> {
         let client = self.client();
         let Some(spend) = self.spend.as_mut() else {
@@ -20107,8 +19493,7 @@ impl TurnPrep {
     }
 
     /// Build `request`, tagged for the Record with the turn's backend and
-    /// credential, then send it — the one door both transports send a round
-    /// through.
+    /// credential, then send it — the one door a round is sent through.
     ///
     /// **It is also where the turn's client is chosen for the request**
     /// ([`Self::ready_client`]), so no request of a turn goes out on a client
@@ -20280,11 +19665,7 @@ impl TurnPrep {
     /// latest recorded hash with what the tag names now). The first hash
     /// ever recorded moves nothing a notice reads, and neither does a
     /// continuation's, which that read skips.
-    async fn record_resolved_hash(
-        &mut self,
-        action_id: &str,
-        answered: bool,
-    ) -> Result<(), AppError> {
+    async fn record_resolved_hash(&mut self, action_id: &str) -> Result<(), AppError> {
         let Some(sha256) = self.resolved_sha256.clone() else {
             return Ok(());
         };
@@ -20296,10 +19677,9 @@ impl TurnPrep {
         )
         .await?;
         db::set_action_model_sha256(&self.db_conn, action_id, Some(&sha256)).await?;
-        // A failed generation records which weights erred, and moves no
-        // notice: it is not an answer (`db::last_model_sha256`). Nor does a
-        // continuation, pinned to the weights of the answer it continues.
-        if answered && !self.continues && previous.is_some_and(|p| p != sha256) {
+        // A continuation is pinned to the weights of the answer it continues,
+        // and moves no notice.
+        if !self.continues && previous.is_some_and(|p| p != sha256) {
             self.weights_moved = true;
         }
         Ok(())
@@ -20404,8 +19784,8 @@ impl TurnPrep {
                 status: "complete".to_string(),
                 intent: self.action_intent(),
                 model: Some(self.model.clone()),
-                input_tokens: sum_tokens(answer.input_tokens, input_tokens),
-                output_tokens: sum_tokens(answer.output_tokens, output_tokens),
+                input_tokens: sum_tokens(answer.tokens.input, input_tokens),
+                output_tokens: sum_tokens(answer.tokens.output, output_tokens),
                 // This round's own holds — each round is a separate priced
                 // request, so each round's action carries its own charge.
                 credits_consumed: self
@@ -20418,7 +19798,7 @@ impl TurnPrep {
             },
         )
         .await?;
-        self.record_resolved_hash(&action_id, true).await?;
+        self.record_resolved_hash(&action_id).await?;
         if let Some(ref ante) = self.trace_reply_to {
             db::insert_action_antecedent(&self.db_conn, &action_id, ante, 0, "reply").await?;
         }
@@ -20691,8 +20071,7 @@ impl TurnPrep {
     /// the caller (they differ per exit point; see the table in `tests/bus.rs`).
     ///
     /// `reasoning` is the model's own "thinking" output, when the upstream
-    /// emitted any (streaming `delta.reasoning_content` / `delta.reasoning`,
-    /// or the blocking response's `message.reasoning_content` / `.reasoning`).
+    /// emitted any (`delta.reasoning_content` / `delta.reasoning`).
     /// It is written as a `thinking` content block **before** the `text` block
     /// — so the disclosure survives a reload instead of dying with the
     /// process — and is deliberately excluded from every context query
@@ -20721,27 +20100,16 @@ impl TurnPrep {
     #[allow(clippy::too_many_arguments)]
     async fn persist_turn(
         &mut self,
-        action_status: &str,
         truncated: bool,
         resumable: bool,
-        input_tokens: Option<i64>,
-        output_tokens: Option<i64>,
+        tokens: RoundTokens,
         reasoning: &str,
         content: &str,
         exchange: Option<Exchange>,
     ) -> Result<Option<String>, AppError> {
         db::begin_write(&self.db_conn).await?;
         let persisted = self
-            .persist_turn_body(
-                action_status,
-                truncated,
-                resumable,
-                input_tokens,
-                output_tokens,
-                reasoning,
-                content,
-                exchange,
-            )
+            .persist_turn_body(truncated, resumable, tokens, reasoning, content, exchange)
             .await;
         match persisted {
             Ok(id) => {
@@ -20796,11 +20164,9 @@ impl TurnPrep {
     #[allow(clippy::too_many_arguments)]
     async fn persist_turn_body(
         &mut self,
-        action_status: &str,
         truncated: bool,
         resumable: bool,
-        input_tokens: Option<i64>,
-        output_tokens: Option<i64>,
+        tokens: RoundTokens,
         reasoning: &str,
         content: &str,
         exchange: Option<Exchange>,
@@ -20834,11 +20200,11 @@ impl TurnPrep {
                 item_id: self.inf_item_id.clone(),
                 supersedes_action_id: self.inf_supersedes.clone(),
                 action_type: "inference".to_string(),
-                status: action_status.to_string(),
+                status: "complete".to_string(),
                 intent: self.action_intent(),
                 model: Some(self.model.clone()),
-                input_tokens,
-                output_tokens,
+                input_tokens: tokens.input,
+                output_tokens: tokens.output,
                 // A turn that bills nothing records no charge (`None`), not a
                 // fake zero. Asked of the pricing rather than of the spend in
                 // hand: an answer written as it stood after its continuation
@@ -20857,8 +20223,7 @@ impl TurnPrep {
             },
         )
         .await?;
-        self.record_resolved_hash(&inference_action_id, action_status != "error")
-            .await?;
+        self.record_resolved_hash(&inference_action_id).await?;
         if let Some(ref ante) = self.inf_reply_to {
             db::insert_action_antecedent(&self.db_conn, &inference_action_id, ante, 0, "reply")
                 .await?;
@@ -20897,7 +20262,7 @@ impl TurnPrep {
             &context_assembly_id,
             &inference_action_id,
             None,
-            input_tokens,
+            tokens.input,
             false,
             now_ms(),
         )
@@ -21330,37 +20695,6 @@ fn tool_input(arguments: &str) -> Result<serde_json::Value, String> {
     }
 }
 
-/// Read a `tool_calls` value into calls, distinguishing the three shapes that
-/// matter.
-///
-/// * **Absent or `null`** ⇒ no tool round. `null` is deliberately tolerated:
-///   plenty of OpenAI-compatible servers always emit the key and spell "none"
-///   as `null`, and rejecting that would break every turn against them.
-/// * **An array** (possibly empty) ⇒ those calls; empty is likewise no round.
-/// * **More than [`tools::MAX_CALLS_PER_ROUND`] calls** ⇒ [`AppError::ToolLoop`],
-///   before any is parsed.
-/// * **Anything else** ⇒ [`AppError::ToolLoop`]. A present, non-null,
-///   non-array value is *structurally unusable* — there is no call to execute
-///   and none that could be written as a `tool_use` block — so it takes the
-///   same honest exit as a call with no id. Reading it as "the model requested
-///   no tools" would persist an often-empty completion as a successful answer,
-///   which is exactly the silent truncation the loop promises never to do.
-fn read_tool_calls(value: Option<&serde_json::Value>) -> Result<Vec<ParsedToolCall>, AppError> {
-    match value {
-        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
-        Some(serde_json::Value::Array(arr)) if arr.len() > tools::MAX_CALLS_PER_ROUND => {
-            Err(too_many_tool_calls())
-        }
-        Some(serde_json::Value::Array(arr)) => arr.iter().map(parse_tool_call).collect(),
-        Some(other) => Err(AppError::ToolLoop {
-            message: format!(
-                "the model returned a `tool_calls` value that is not an array ({})",
-                json_type_name(other)
-            ),
-        }),
-    }
-}
-
 /// The refusal of a round that requested more than
 /// [`tools::MAX_CALLS_PER_ROUND`] tool calls.
 fn too_many_tool_calls() -> AppError {
@@ -21370,13 +20704,6 @@ fn too_many_tool_calls() -> AppError {
             tools::MAX_CALLS_PER_ROUND
         ),
     }
-}
-
-/// Read the `tool_calls` off a blocking response's `message` object.
-fn parse_tool_calls_blocking(
-    message: Option<&serde_json::Value>,
-) -> Result<Vec<ParsedToolCall>, AppError> {
-    read_tool_calls(message.and_then(|m| m.get("tool_calls")))
 }
 
 /// The JSON type of a value, for honest error messages.
@@ -29665,47 +28992,10 @@ mod tests {
 
     // --- tool-call shape + streamed provider-field preservation ----------
 
+    /// A round may request at most `tools::MAX_CALLS_PER_ROUND` calls; one more
+    /// is refused before any call is parsed.
     #[test]
-    fn absent_or_null_tool_calls_read_as_no_tool_round() {
-        assert!(read_tool_calls(None).unwrap().is_empty());
-        assert!(
-            read_tool_calls(Some(&serde_json::Value::Null))
-                .unwrap()
-                .is_empty(),
-            "an explicit null means `no tools`, which plenty of \
-             OpenAI-compatible servers always spell out"
-        );
-        assert!(
-            read_tool_calls(Some(&serde_json::json!([])))
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn non_array_tool_calls_is_structurally_unusable() {
-        // Present, non-null and not an array: there is no call to execute and
-        // none that could be written as a `tool_use` block, so this must fail
-        // rather than read as "the model requested no tools" (which would
-        // persist an empty completion as a successful answer).
-        for bad in [
-            serde_json::json!({ "id": "call_1" }),
-            serde_json::json!("nope"),
-            serde_json::json!(7),
-            serde_json::json!(true),
-        ] {
-            let err = read_tool_calls(Some(&bad)).expect_err("must be rejected");
-            assert!(
-                matches!(err, AppError::ToolLoop { .. }),
-                "expected ToolLoop for {bad}, got {err:?}"
-            );
-        }
-    }
-
-    /// A round may request at most `tools::MAX_CALLS_PER_ROUND` calls, read
-    /// whole or streamed; one more is refused before any call is parsed.
-    #[test]
-    fn a_round_past_the_call_cap_is_refused_in_both_shapes() {
+    fn a_round_past_the_call_cap_is_refused() {
         let calls = |n: usize| -> Vec<serde_json::Value> {
             (0..n)
                 .map(|i| {
@@ -29718,16 +29008,6 @@ mod tests {
         };
         let at_cap = calls(tools::MAX_CALLS_PER_ROUND);
         let past_cap = calls(tools::MAX_CALLS_PER_ROUND + 1);
-
-        assert_eq!(
-            read_tool_calls(Some(&serde_json::Value::Array(at_cap.clone())))
-                .unwrap()
-                .len(),
-            tools::MAX_CALLS_PER_ROUND
-        );
-        let err = read_tool_calls(Some(&serde_json::Value::Array(past_cap.clone())))
-            .expect_err("one call past the cap");
-        assert!(matches!(err, AppError::ToolLoop { .. }), "{err:?}");
 
         assert_eq!(assemble(&[&at_cap]).unwrap().len(), at_cap.len());
         let err = assemble(&[&past_cap]).expect_err("one call past the cap");

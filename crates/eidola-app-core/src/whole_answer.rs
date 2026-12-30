@@ -1,7 +1,7 @@
 //! One whole answer, for a caller that reads one, from any backend.
 //!
-//! A turn's blocking rounds, the chores ([`crate::utility`]) and the proxy's
-//! non-streamed route each read one JSON completion. Every backend but
+//! The chores ([`crate::utility`]) and the proxy's non-streamed route each read
+//! one JSON completion. Every backend but
 //! Eidola's answers that as asked. The Eidola gateway serves chat only as a
 //! stream — a stream is what hands the client what it paid for whatever ends
 //! it — so for that backend the request asks for one and the answer is
@@ -21,7 +21,7 @@
 //! ([`AnswerHold`], which the streaming round keeps too). A stream that ends
 //! without saying it finished — the gateway cut it short — is no whole
 //! answer: it is an [`AnswerFailure`] carrying the refunds the stream
-//! delivered, which is what a streaming twin does with the same ending. The
+//! delivered, which is what a turn does with the same ending. The
 //! exchange itself is recorded by the transport ([`crate::transport::record`]).
 
 use std::collections::BTreeMap;

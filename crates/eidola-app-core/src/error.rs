@@ -33,7 +33,7 @@ pub enum AppError {
     /// has to stay truthful about who is in the room, and because a turn driven
     /// there spends the reader's credits. The two are not the same permission
     /// and this is where they part. Raised by every door that acts as the human
-    /// — `post` (and `chat`/`chat_stream` through it), `edit_post`,
+    /// — `post` (and `chat_stream` through it), `edit_post`,
     /// `regenerate`, `respond_stream` — before any write and before any spend.
     ///
     /// **Data, not prose.** It carries the `space_id` the caller already named,
@@ -45,7 +45,7 @@ pub enum AppError {
     #[error("this conversation was opened between agents; joining it is what allows posting")]
     NotJoined { space_id: String },
 
-    /// Combined post-and-turn (`chat` / `chat_stream`) was asked in a live
+    /// Combined post-and-turn (`chat_stream`) was asked in a live
     /// sub-space. Those rooms take their turns from the driver; this door
     /// would post and then start a second cascade alongside it, at twice the
     /// spend. Posting (`post` / `submit`) and an explicit ask

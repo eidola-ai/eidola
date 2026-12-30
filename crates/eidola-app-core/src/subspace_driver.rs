@@ -1144,7 +1144,7 @@ impl Inner {
             remembered.expect("checked just above")
         } else if claimed {
             // Boxed, like every other await on the turn path:
-            // `run_turn_stream`'s state machine is the largest in the crate,
+            // `run_turn`'s state machine is the largest in the crate,
             // and stacking this walk's frame on top of it overflows a worker
             // stack.
             match Box::pin(self.cascade_subspace(&space_id, tail.clone(), since_row)).await? {
@@ -1613,10 +1613,7 @@ impl Inner {
     /// One driven turn — the same door `respond_stream_as` takes, minus a
     /// consumer to stream to.
     ///
-    /// The stream still runs: the transports differ only in transport, and
-    /// taking the blocking twin here would mean a delegated room's turns went
-    /// through a different code path from every other turn in the app. The
-    /// events go into a channel nobody reads, and the room's *posts* reach any
+    /// The events go into a channel nobody reads, and the room's *posts* reach any
     /// window that happens to be open on it through the ordinary `Change::Space`
     /// refresh, which is all a reader watching a delegation needs.
     async fn drive_planned_turn(
@@ -1632,7 +1629,7 @@ impl Inner {
         // dropping it is the honest way to say so.
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
         drop(rx);
-        let result = Box::pin(self.run_turn_stream(
+        let result = Box::pin(self.run_turn(
             space_id,
             TurnSelector::Participant(turn.participant_id.clone()),
             &turn.target_action_id,
@@ -1920,7 +1917,7 @@ impl Inner {
             // Dropped before the turn runs, for the reason the driven turns' is.
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
             drop(rx);
-            let result = Box::pin(self.run_turn_stream(
+            let result = Box::pin(self.run_turn(
                 &sub.parent_space_id,
                 TurnSelector::Participant(sub.owner_participant_id.clone()),
                 &target,
