@@ -6877,7 +6877,7 @@ impl Inner {
         conn: &turso::Connection,
         space_id: &str,
         canonical_model: &str,
-    ) -> Result<Option<(String, String, Option<String>)>, AppError> {
+    ) -> Result<Option<Responder>, AppError> {
         for m in db::space_participants(conn, space_id).await? {
             if m.kind != "agent" {
                 continue;
@@ -6890,7 +6890,7 @@ impl Inner {
                 .as_deref()
                 == Some(canonical_model);
             if matches {
-                return Ok(Some((m.participant_id, m.scope, m.persona.system_prompt)));
+                return Ok(Some(m.into()));
             }
         }
         Ok(None)
@@ -6900,8 +6900,8 @@ impl Inner {
     /// **from a model string** — the model-picker **compatibility path** for
     /// `TurnSelector::Model`. Reuses the space's existing agent (a space-owned
     /// instance from the template, or a referenced global) whose **effective**
-    /// `model_ref` matches the (canonicalized) selection, returning its
-    /// `(id, scope, effective system_prompt)`; if no member matches the picked
+    /// `model_ref` matches the (canonicalized) selection, returning it;
+    /// if no member matches the picked
     /// model, mints a fresh **space-owned** agent for it (scope `'space'`,
     /// `owner_space_id` = this space; ownership implies membership, so no
     /// reference row) with no system prompt and returns it.
@@ -6916,7 +6916,7 @@ impl Inner {
         canonical_model: &str,
         provider_id: &str,
         now: i64,
-    ) -> Result<(String, String, Option<String>), AppError> {
+    ) -> Result<Responder, AppError> {
         if let Some(found) = self
             .find_agent_by_model(conn, space_id, canonical_model)
             .await?
@@ -6944,19 +6944,24 @@ impl Inner {
             },
         )
         .await?;
-        Ok((pid, "space".to_string(), None))
+        Ok(Responder {
+            participant_id: pid,
+            scope: "space".to_string(),
+            system_prompt: None,
+            reasoning_effort: None,
+            seed: None,
+        })
     }
 
-    /// Resolve the effective config of an **explicit** space participant
-    /// (`TurnSelector::Participant`) into the model + system prompt a turn
-    /// needs. Errors if the participant isn't a member of the space, isn't an
+    /// Resolve an **explicit** space participant (`TurnSelector::Participant`)
+    /// into its effective model and the [`Responder`] a turn needs. Errors if the participant isn't a member of the space, isn't an
     /// agent, or has no model configured (a participant that can't answer).
     async fn resolve_explicit_participant(
         &self,
         conn: &turso::Connection,
         space_id: &str,
         participant_id: &str,
-    ) -> Result<db::EffectiveParticipantRow, AppError> {
+    ) -> Result<(String, Responder), AppError> {
         let row = db::space_participants(conn, space_id)
             .await?
             .into_iter()
@@ -6972,22 +6977,18 @@ impl Inner {
                 ),
             });
         }
-        if row
+        let model = row
             .persona
             .model_ref
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_none()
-        {
-            return Err(AppError::NotConfigured {
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .ok_or_else(|| AppError::NotConfigured {
                 message: format!(
                     "participant `{}` has no model configured",
                     row.persona.label
                 ),
-            });
-        }
-        Ok(row)
+            })?;
+        Ok((model, row.into()))
     }
 
     /// Verify `action_id` exists **and belongs to `space_id`**, returning its
@@ -9584,26 +9585,18 @@ impl Inner {
             });
         }
 
-        // Resolve the turn's participant. An explicit participant supplies its
-        // effective model + system prompt directly; a bare model string is the
-        // compatibility path resolved (or minted) against the space's agents
-        // *after* the backend is known (below). The model string drives the
-        // backend routing either way.
-        let explicit_participant = match &selector {
-            TurnSelector::Participant(pid) => Some(
-                self.resolve_explicit_participant(&db_conn, space_id, pid)
-                    .await?,
-            ),
-            TurnSelector::Model(_) => None,
-        };
-        let model: String = match (&selector, &explicit_participant) {
-            (_, Some(row)) => row
-                .persona
-                .model_ref
-                .clone()
-                .expect("resolve_explicit_participant guarantees a model"),
-            (TurnSelector::Model(m), None) => m.clone(),
-            (TurnSelector::Participant(_), None) => unreachable!("explicit resolves above"),
+        // Resolve who answers. An explicit participant supplies its effective
+        // model with it; a bare model string is the compatibility path, matched
+        // against the space's agents (or minted) *after* the backend is known,
+        // below. The model string drives the backend routing either way.
+        let (model, mut responder) = match selector {
+            TurnSelector::Participant(pid) => {
+                let (model, responder) = self
+                    .resolve_explicit_participant(&db_conn, space_id, &pid)
+                    .await?;
+                (model, Some(responder))
+            }
+            TurnSelector::Model(model) => (model, None),
         };
         let model = model.as_str();
 
@@ -9691,10 +9684,6 @@ impl Inner {
         // A direct engine's route: the weights it serves and the token every
         // request carries ([`direct_engine`]).
         let mut engine_route: Option<Arc<direct_engine::EngineRoute>> = None;
-        // The space's agent for a bare model selection, found before the
-        // catalog fetch so the turn knows its lineage — and so whether a
-        // pooled client may carry it — before its first request.
-        let mut found_agent: Option<(String, String, Option<String>)> = None;
         // The architecture an Eidola route's catalog row names: a route whose
         // model's prompt format is known is the only one a participant's
         // reasoning setting is sent on (`eidola_common::prompt_rules::thinking`
@@ -9808,20 +9797,20 @@ impl Inner {
                 // before its first completion request
                 // ([`client_pool::may_carry`] in [`TurnPrep::send`]), so only
                 // the catalog fetch of its own lineage rides it.
-                let lineage_participant = match &explicit_participant {
-                    Some(row) => Some(row.participant_id.clone()),
-                    None => {
-                        found_agent = self.find_agent_by_model(&db_conn, space_id, model).await?;
-                        found_agent.as_ref().map(|(pid, _, _)| pid.clone())
-                    }
-                };
-                let pooled = match lineage_participant {
-                    Some(participant_id) => {
+                //
+                // The space's agent for a bare model selection is found here,
+                // before the catalog fetch, so the turn knows its lineage
+                // before its first request.
+                if responder.is_none() {
+                    responder = self.find_agent_by_model(&db_conn, space_id, model).await?;
+                }
+                let pooled = match &responder {
+                    Some(responder) => {
                         self.client_pool
                             .checkout(
                                 &client_pool::Lineage::Space {
                                     space_id: space_id.to_string(),
-                                    participant_id,
+                                    participant_id: responder.participant_id.clone(),
                                 },
                                 &self.client_identity(&eidola),
                                 &db_conn,
@@ -9970,39 +9959,16 @@ impl Inner {
         // like the space-existence check.
         self.require_action_in_space(&db_conn, target_action_id, space_id)
             .await?;
-        // Record the inference against the responding agent participant, and
-        // capture its effective system prompt. An explicit participant supplies
-        // all three directly; a bare model resolves (or mints) the space's
-        // matching agent (`resolve_or_mint_agent_by_model`). The scope feeds the
-        // action's pinned composite echo.
-        let (model_participant_id, model_participant_scope, system_prompt) =
-            match &explicit_participant {
-                Some(row) => (
-                    row.participant_id.clone(),
-                    row.scope.clone(),
-                    row.persona.system_prompt.clone(),
-                ),
-                None => match found_agent {
-                    Some(found) => found,
-                    None => {
-                        let provider_id =
-                            db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;
-                        self.resolve_or_mint_agent_by_model(
-                            &db_conn,
-                            space_id,
-                            model,
-                            &provider_id,
-                            now,
-                        )
-                        .await?
-                    }
-                },
-            };
-        // The responding participant's own seed, sent with every request of
-        // the turn: each round, continuation and regeneration draws from it.
-        let seed = db::get_participant(&db_conn, &model_participant_id)
-            .await?
-            .and_then(|p| p.seed);
+        // A bare model nothing here answers with mints the space's agent for it.
+        let responder = match responder {
+            Some(responder) => responder,
+            None => {
+                let provider_id =
+                    db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;
+                self.resolve_or_mint_agent_by_model(&db_conn, space_id, model, &provider_id, now)
+                    .await?
+            }
+        };
         let space_id = space_id.to_string();
         // The responding participant's reasoning setting, on a route that
         // takes one; it rides every request of the turn. **A continuation
@@ -10011,9 +9977,7 @@ impl Inner {
         // a setting changed since cannot re-render the prompt it continues.
         let reasoning_effort = match (&continuation_basis, route_architecture) {
             (Some(basis), _) => basis.reasoning_effort,
-            (None, Some(_)) => db::get_participant(&db_conn, &model_participant_id)
-                .await?
-                .and_then(|p| p.persona.reasoning_effort),
+            (None, Some(_)) => responder.reasoning_effort,
             (None, None) => None,
         };
 
@@ -10152,7 +10116,7 @@ impl Inner {
             }
         }
         let attached_block = self
-            .render_attached_references(&db_conn, &thread, &model_participant_id, &attached)
+            .render_attached_references(&db_conn, &thread, &responder.participant_id, &attached)
             .await?;
 
         // ---- Thread map (task 21) -----------------------------------------
@@ -10169,7 +10133,8 @@ impl Inner {
         for row in &context_rows {
             if spine.last().map(String::as_str) != Some(row.action_id.as_str()) {
                 spine.push(row.action_id.clone());
-                if row.action_type == "inference" && row.participant_id == model_participant_id {
+                if row.action_type == "inference" && row.participant_id == responder.participant_id
+                {
                     own_inferences.push(row.action_id.clone());
                 }
             }
@@ -10189,7 +10154,7 @@ impl Inner {
             let authors = db::post_authors(&db_conn, &space_id).await?;
             thread
                 .with_summaries(stored)
-                .with_viewer(authors, model_participant_id.clone())
+                .with_viewer(authors, responder.participant_id.clone())
         } else {
             thread
         });
@@ -10243,7 +10208,7 @@ impl Inner {
         let identity_note = identity_line(
             members
                 .iter()
-                .find(|m| m.participant_id == model_participant_id)
+                .find(|m| m.participant_id == responder.participant_id)
                 .map(|m| m.persona.label.as_str())
                 .unwrap_or_default(),
         );
@@ -10251,8 +10216,8 @@ impl Inner {
         // participants in a linear two-party chat is noise. (Post-task-64 this
         // is a usefulness judgement, not a byte-identity requirement — see
         // `AGENTS.md` → "stable-but-larger is fine".)
-        let roster_block =
-            (has_map || members.len() > 2).then(|| render_roster(&members, &model_participant_id));
+        let roster_block = (has_map || members.len() > 2)
+            .then(|| render_roster(&members, &responder.participant_id));
 
         // ---- Agent memory (task 35) ---------------------------------------
         //
@@ -10268,7 +10233,7 @@ impl Inner {
         // the process registry (see [`memory`]).
         let memory_on = self.memory_enabled();
         let memory_entries = if memory_on {
-            self.load_memory(&db_conn, &model_participant_id, &space_id)
+            self.load_memory(&db_conn, &responder.participant_id, &space_id)
                 .await?
         } else {
             Vec::new()
@@ -10288,7 +10253,7 @@ impl Inner {
         // Both selector paths already guarantee the responder is an agent
         // (`resolve_explicit_participant` refuses any other kind; the model
         // path resolves or mints one), so the scope is the whole test.
-        let spaces_tool = model_participant_scope == "global" && backend_accepts_tools;
+        let spaces_tool = responder.scope == "global" && backend_accepts_tools;
 
         // ---- Delegation ---------------------------------------------------
         //
@@ -10300,7 +10265,7 @@ impl Inner {
         // The guards themselves — depth, live rooms per owner, seats — are the
         // spawn door's and are decided inside its transaction; the tool adds
         // none of its own, so it cannot be a way around any of them.
-        let delegate_tool = model_participant_scope == "global" && backend_accepts_tools;
+        let delegate_tool = responder.scope == "global" && backend_accepts_tools;
         // The seats a delegation may name are exactly the agents this turn's
         // roster carries — read off the same participant snapshot the roster
         // renders from, so what a model can name is what it was shown, and no
@@ -10310,7 +10275,7 @@ impl Inner {
         let seat_candidates: Vec<subspaces::SeatCandidate> = if delegate_tool {
             members
                 .iter()
-                .filter(|m| m.kind == "agent" && m.participant_id != model_participant_id)
+                .filter(|m| m.kind == "agent" && m.participant_id != responder.participant_id)
                 .map(|m| subspaces::SeatCandidate {
                     participant_id: m.participant_id.clone(),
                     label: m.persona.label.clone(),
@@ -10324,7 +10289,7 @@ impl Inner {
         // only its own prior posts are `assistant`, everyone else's are `user`,
         // and every message carries its uniform `#<handle> · <label>` header
         // line (see `actions_to_upstream_messages`).
-        let posts = actions_to_upstream_messages(&context_rows, &model_participant_id);
+        let posts = actions_to_upstream_messages(&context_rows, &responder.participant_id);
 
         // ---- First-person traces (task 33) --------------------------------
         //
@@ -10405,7 +10370,8 @@ impl Inner {
             notes.push(subspaces::DELEGATE_NOTE);
         }
         let compose_system = |notes: &[&str]| {
-            let mut content = match system_prompt
+            let mut content = match responder
+                .system_prompt
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -10594,14 +10560,14 @@ impl Inner {
                 registry.register(Arc::new(tools::ReadPostTool::new(
                     thread.clone(),
                     self.self_ref.clone(),
-                    model_participant_id.clone(),
+                    responder.participant_id.clone(),
                     space_id.clone(),
                 )));
             }
             if memory_tool {
                 registry.register(Arc::new(memory::RememberTool::new(
                     self.self_ref.clone(),
-                    model_participant_id.clone(),
+                    responder.participant_id.clone(),
                     space_id.clone(),
                     thread.clone(),
                 )));
@@ -10609,7 +10575,7 @@ impl Inner {
             if spaces_tool {
                 registry.register(Arc::new(discovery::ListMySpacesTool::new(
                     self.self_ref.clone(),
-                    model_participant_id.clone(),
+                    responder.participant_id.clone(),
                     space_id.clone(),
                 )));
             }
@@ -10622,7 +10588,7 @@ impl Inner {
                 // happened to speak last.
                 registry.register(Arc::new(subspaces::DelegateTool::new(
                     self.self_ref.clone(),
-                    model_participant_id.clone(),
+                    responder.participant_id.clone(),
                     space_id.clone(),
                     inf_reply_to.clone(),
                     // **Which turn this is.** The answer a delegation reports
@@ -10670,7 +10636,7 @@ impl Inner {
             pool: Arc::clone(&self.client_pool),
             lineage: client_pool::Lineage::Space {
                 space_id: space_id.clone(),
-                participant_id: model_participant_id.clone(),
+                participant_id: responder.participant_id.clone(),
             },
             eidola: turn_eidola,
             inner: self.self_ref.clone(),
@@ -10681,7 +10647,7 @@ impl Inner {
             wire_model,
             resolved_sha256,
             weights_moved: false,
-            model_participant_id,
+            responder,
             prompt_format: route_architecture
                 .map(eidola_common::architecture::Architecture::prompt_format),
             reasoning_effort,
@@ -10690,7 +10656,6 @@ impl Inner {
             answer: AnswerSoFar::default(),
             continues: continuation.is_some(),
             continuation,
-            seed,
             inf_item_id,
             inf_supersedes,
             inf_reply_to,
@@ -11122,9 +11087,12 @@ impl Inner {
     /// Whoever can empty an engine's cache can cause this retry, and it must
     /// not let them choose the moment this client converts.
     async fn resend_undeclared(&self, prep: &mut TurnPrep) -> Result<(), AppError> {
-        if let Err(e) =
-            db::forget_prefix_resume(&prep.db_conn, &prep.space_id, &prep.model_participant_id)
-                .await
+        if let Err(e) = db::forget_prefix_resume(
+            &prep.db_conn,
+            &prep.space_id,
+            &prep.responder.participant_id,
+        )
+        .await
         {
             eprintln!("warning: a lineage's cache resume point could not be forgotten: {e}");
         }
@@ -17968,7 +17936,7 @@ fn keyed_body(prep: &TurnPrep, body: &serde_json::Value) -> (crate::transport::B
     let len = bytes.len();
     let conn = prep.db_conn.clone();
     let space_id = prep.space_id.clone();
-    let participant_id = prep.model_participant_id.clone();
+    let participant_id = prep.responder.participant_id.clone();
     let model = prep.model.clone();
     let weights = prep.resolved_sha256.clone();
     let scope = prep
@@ -18146,6 +18114,35 @@ struct Exchange {
     record_id: Option<String>,
 }
 
+/// The agent answering a turn: its effective configuration in the turn's space,
+/// read once, when the turn resolves who answers.
+struct Responder {
+    participant_id: String,
+    /// `"space"` or `"global"`, as it stood at that read. A promotion can change
+    /// it while the turn is on the wire, so a write takes the scope it records
+    /// from the participant's row (`db::insert_action`), never from here.
+    scope: String,
+    system_prompt: Option<String>,
+    /// Its own reasoning setting. What a request sends is the turn's
+    /// ([`TurnPrep::reasoning_effort`]).
+    reasoning_effort: Option<ReasoningEffort>,
+    /// Its sampler seed, sent with every request of the turn: each round,
+    /// continuation and regeneration draws from it. `None` sends none.
+    seed: Option<u32>,
+}
+
+impl From<db::EffectiveParticipantRow> for Responder {
+    fn from(row: db::EffectiveParticipantRow) -> Self {
+        Self {
+            participant_id: row.participant_id,
+            scope: row.scope,
+            system_prompt: row.persona.system_prompt,
+            reasoning_effort: row.persona.reasoning_effort,
+            seed: row.seed,
+        }
+    }
+}
+
 /// The shared preparation of a turn, built by [`Inner::prepare_turn`]:
 /// the attested client, the thread attach plan, the assembled upstream
 /// context, and the in-flight spend (proof + pending refund). The blocking
@@ -18208,11 +18205,8 @@ struct TurnPrep {
     /// rounds: its requests are pinned to the weights of the answer it
     /// continues, and its actions say so ([`db::INTENT_CONTINUE`]).
     continues: bool,
-    /// The acting agent participant. Deliberately **no** scope alongside it:
-    /// a turn spans HTTP round trips, and task 36's promotion can flip that
-    /// scope mid-flight — so the pinned echo is derived from this id inside
-    /// `db::insert_action`'s own statement rather than carried here.
-    model_participant_id: String,
+    /// Who is answering.
+    responder: Responder,
     /// The prompt format of the architecture an Eidola route's catalog row
     /// names (`eidola_common::prompt_rules::PromptFormat`), when known.
     /// `None` on plain routes (`local` / `openai`) and on Eidola catalog rows
@@ -18240,9 +18234,6 @@ struct TurnPrep {
     /// ([`Continuation::extend`]): whatever that round writes is the continued
     /// text, and a later round of the same turn is an ordinary one.
     continuation: Option<Continuation>,
-    /// The responding participant's sampler seed, sent with each of the
-    /// turn's requests; `None` sends none.
-    seed: Option<u32>,
     /// The inference's attach plan (Reply → fresh item; Revise → a new
     /// generation superseding the target).
     inf_item_id: String,
@@ -19102,7 +19093,7 @@ impl TurnPrep {
         if let Some(effort) = self.sent_reasoning_effort() {
             body["reasoning_effort"] = effort;
         }
-        if let Some(seed) = self.seed {
+        if let Some(seed) = self.responder.seed {
             body["seed"] = seed.into();
         }
         body
@@ -19154,7 +19145,7 @@ impl TurnPrep {
         let (age, _, point) = match db::prefix_cache_resume(
             &self.db_conn,
             &self.space_id,
-            &self.model_participant_id,
+            &self.responder.participant_id,
         )
         .await
         {
@@ -19245,7 +19236,7 @@ impl TurnPrep {
         if let Err(e) = db::record_prefix_resume(
             &self.db_conn,
             &self.space_id,
-            &self.model_participant_id,
+            &self.responder.participant_id,
             identity,
             point.as_ref(),
         )
@@ -19672,7 +19663,7 @@ impl TurnPrep {
         let previous = db::last_model_sha256(
             &self.db_conn,
             &self.space_id,
-            &self.model_participant_id,
+            &self.responder.participant_id,
             &self.model,
         )
         .await?;
@@ -19777,7 +19768,7 @@ impl TurnPrep {
                 id: action_id.clone(),
                 space_id: self.space_id.clone(),
                 // The requesting agent authors its own tool calls.
-                participant_id: self.model_participant_id.clone(),
+                participant_id: self.responder.participant_id.clone(),
                 item_id: Uuid::now_v7().to_string(),
                 supersedes_action_id: None,
                 action_type: "tool_call".to_string(),
@@ -19897,7 +19888,7 @@ impl TurnPrep {
                 // global or space-owned participant (the pinned composite
                 // echo). The `tool_result` action type is what marks it as
                 // harness work rather than the agent's own words.
-                participant_id: self.model_participant_id.clone(),
+                participant_id: self.responder.participant_id.clone(),
                 item_id: Uuid::now_v7().to_string(),
                 supersedes_action_id: None,
                 action_type: "tool_result".to_string(),
@@ -20019,7 +20010,7 @@ impl TurnPrep {
             &db::ActionEntry {
                 id: action_id.clone(),
                 space_id: self.space_id.clone(),
-                participant_id: self.model_participant_id.clone(),
+                participant_id: self.responder.participant_id.clone(),
                 item_id: Uuid::now_v7().to_string(),
                 supersedes_action_id: None,
                 action_type: "decision".to_string(),
@@ -20196,7 +20187,7 @@ impl TurnPrep {
             &db::ActionEntry {
                 id: inference_action_id.clone(),
                 space_id: self.space_id.clone(),
-                participant_id: self.model_participant_id.clone(),
+                participant_id: self.responder.participant_id.clone(),
                 item_id: self.inf_item_id.clone(),
                 supersedes_action_id: self.inf_supersedes.clone(),
                 action_type: "inference".to_string(),
