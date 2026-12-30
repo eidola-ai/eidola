@@ -494,6 +494,37 @@ fn checkout_provider() -> HashMap<String, Value> {
     responses
 }
 
+/// Every price offered is one checkout accepts.
+#[tokio::test]
+#[ignore = "requires BILLING_TEST_DATABASE_URL"]
+async fn a_price_checkout_would_refuse_is_not_listed() {
+    let db = TestDb::new().await;
+    let price = |id: &str, credits: &str| {
+        json!({"id":id,"active":true,"currency":"usd","unit_amount":1500,"type":"one_time",
+            "recurring":null,"lookup_key":null,
+            "product":{"id":"prod_1","name":"Credits","description":null,"metadata":{"credits":credits}}})
+    };
+    let (stripe, _) = stripe(HashMap::from([(
+        "/prices".into(),
+        json!({"data":[price("price_zero","0"),price("price_1","20000000"),price("price_debt","-1")],
+            "has_more":false}),
+    )]))
+    .await;
+    let response = router(db.state(Some(stripe)))
+        .oneshot(Request::get("/v1/prices").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let listed = response_json(response, StatusCode::OK).await;
+    let ids: Vec<_> = listed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|price| price["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["price_1"]);
+    db.finish().await;
+}
+
 #[tokio::test]
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn checkout_reports_active_account_work_as_retryable_without_calling_stripe() {

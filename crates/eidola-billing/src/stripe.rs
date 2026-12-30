@@ -221,6 +221,20 @@ pub struct StripePrice {
     pub lookup_key: Option<String>,
 }
 
+impl StripePrice {
+    /// The credits a checkout of this price grants, or `None` for a price that
+    /// cannot be sold: inactive, without a fixed amount, or whose product names
+    /// no positive credit amount. The price list and checkout both ask this, so
+    /// no price is offered that checkout then refuses.
+    pub fn sellable_credits(&self) -> Option<i64> {
+        if !self.active || self.unit_amount.is_none_or(|amount| amount < 0) {
+            return None;
+        }
+        let credits = self.product.metadata.get("credits")?.parse().ok()?;
+        (credits > 0).then_some(credits)
+    }
+}
+
 /// Minimal price representation (just enough to determine checkout mode).
 #[derive(Debug, Deserialize)]
 pub struct StripePriceMinimal {
@@ -1929,6 +1943,27 @@ mod tests {
         }
         let listed: std::collections::BTreeSet<_> = STRIPE_OPERATIONS.iter().copied().collect();
         assert_eq!(named, listed);
+    }
+
+    #[test]
+    fn a_price_is_sellable_only_with_a_fixed_amount_and_positive_credits() {
+        let price = |active: bool, unit_amount: Option<i64>, credits: &str| {
+            serde_json::from_value::<StripePrice>(serde_json::json!({
+                "id": "price_1", "active": active, "currency": "usd",
+                "unit_amount": unit_amount, "type": "one_time",
+                "product": {"id": "prod_1", "name": "Credits", "metadata": {"credits": credits}},
+            }))
+            .unwrap()
+            .sellable_credits()
+        };
+        assert_eq!(price(true, Some(500), "1000"), Some(1000));
+        assert_eq!(price(true, Some(0), "1000"), Some(1000));
+        for credits in ["0", "-5", "", "many"] {
+            assert_eq!(price(true, Some(500), credits), None, "{credits}");
+        }
+        assert_eq!(price(true, None, "1000"), None);
+        assert_eq!(price(true, Some(-1), "1000"), None);
+        assert_eq!(price(false, Some(500), "1000"), None);
     }
 
     fn sub(status: &str) -> Subscription {

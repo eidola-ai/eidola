@@ -304,11 +304,21 @@ async fn get_purchase(c: &impl GenericClient, id: &str) -> Result<Purchase, Bill
         .ok_or_else(|| BillingError::RequiresReview("payment has no verified purchase".into()))
 }
 
+async fn find_refund(
+    c: &impl GenericClient,
+    id: Uuid,
+) -> Result<Option<RefundOperation>, BillingError> {
+    Ok(
+        c.query_opt(&format!("{REFUND_SELECT} WHERE r.id = $1"), &[&id])
+            .await
+            .map_err(db)?
+            .map(row_refund),
+    )
+}
+
 async fn get_refund(c: &impl GenericClient, id: Uuid) -> Result<RefundOperation, BillingError> {
-    c.query_opt(&format!("{REFUND_SELECT} WHERE r.id = $1"), &[&id])
-        .await
-        .map_err(db)?
-        .map(row_refund)
+    find_refund(c, id)
+        .await?
         .ok_or_else(|| BillingError::NotFound("refund operation not found".into()))
 }
 
@@ -492,12 +502,7 @@ async fn observe_refund(
     }
     let mut binding = None;
     if let Some(id) = r.operation_id {
-        let existing = c
-            .query_opt(&format!("{REFUND_SELECT} WHERE r.id=$1"), &[&id])
-            .await
-            .map_err(db)?
-            .map(row_refund);
-        if let Some(op) = existing {
+        if let Some(op) = find_refund(c, id).await? {
             if op.account_id != p.account_id
                 || op.charge_id != r.charge_id
                 || op.amount_minor != r.amount_minor
@@ -911,7 +916,7 @@ impl Store {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
         lock_account(&tx, r.account_id).await?;
-        if let Ok(existing) = get_refund(&tx, r.id).await {
+        if let Some(existing) = find_refund(&tx, r.id).await? {
             let reason: String = tx
                 .query_one("SELECT reason FROM billing_operation WHERE id=$1", &[&r.id])
                 .await

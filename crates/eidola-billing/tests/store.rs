@@ -388,6 +388,31 @@ async fn refund_reservation_and_issuance_cannot_spend_one_balance_twice() {
     }
 }
 
+/// A failed lookup of the operation is reported as itself, not taken for an
+/// operation that does not exist yet.
+#[tokio::test]
+#[ignore = "requires BILLING_TEST_DATABASE_URL"]
+async fn a_failed_refund_lookup_is_not_an_unknown_refund() {
+    let f = fixture().await;
+    let p = purchase(&f, "purchase", 100, 1000);
+    f.store.record_purchase(&p).await.unwrap();
+    f.pool
+        .get()
+        .await
+        .unwrap()
+        .batch_execute("ALTER TABLE billing_refund_operation RENAME TO renamed")
+        .await
+        .unwrap();
+    let error = f
+        .store
+        .prepare_refund(&refund(&f, &p, 10, None))
+        .await
+        .unwrap_err();
+    // undefined_table, not the in_failed_sql_transaction a later statement
+    // would answer.
+    assert_eq!(error.to_string(), "billing database: 42P01");
+}
+
 #[tokio::test]
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn failed_refunds_keep_holds_and_expired_entitlements_can_retry() {

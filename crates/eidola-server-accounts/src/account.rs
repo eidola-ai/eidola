@@ -696,7 +696,7 @@ pub async fn list_prices(
     let data = prices
         .into_iter()
         .filter_map(|p| {
-            let credits: i64 = p.product.metadata.get("credits")?.parse().ok()?;
+            let credits = p.sellable_credits()?;
             Some(PriceResponse {
                 id: p.id,
                 product_name: p.product.name,
@@ -795,19 +795,10 @@ pub async fn create_checkout(
     // nothing server-side hears about it.)
     let price = stripe.get_price_expanded(&checkout_req.price_id).await?;
     let credits = price
-        .product
-        .metadata
-        .get("credits")
-        .and_then(|value| value.parse::<i64>().ok())
-        .filter(|credits| *credits > 0)
+        .sellable_credits()
         .ok_or_else(|| ServerError::BadRequest {
-            message: "price does not specify a positive credit amount".into(),
-        })?;
-    if !price.active || price.unit_amount.is_none_or(|amount| amount < 0) {
-        return Err(ServerError::BadRequest {
             message: "price is not available for checkout".into(),
-        });
-    }
+        })?;
 
     let customer_id = ensure_stripe_customer(&state.db_pool, stripe, account_id).await?;
 
