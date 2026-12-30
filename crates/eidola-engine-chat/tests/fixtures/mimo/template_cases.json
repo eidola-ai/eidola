@@ -2,9 +2,9 @@
  "meta": {
   "generator": "dev/mimo_gen_template_fixtures.py",
   "python": "3.12.12",
-  "transformers": "5.19.0",
+  "transformers": "5.26.0",
   "jinja2": "3.1.6",
-  "tokenizers": "0.23.2",
+  "tokenizers": "0.23.3",
   "template_sha256": "11ea52e156de38a458e6b7720ad45915d65b97d4ec979a09f55e3c9bd1b4d059",
   "tokenizer_sha256": "ff15eb925890d6b71b5160de4b846fbd13178438ab463b38ecc953e8cd1dcb3e"
  },
@@ -2134,8 +2134,7 @@
    "tools": null,
    "add_generation_prompt": true,
    "enable_thinking": null,
-   "reference_output": "<|im_start|>\n<|im_end|><|im_start|>assistant\n",
-   "expected_error": "rejected by input validation"
+   "expected_error": "TypeError: Chat messages should be dicts, dataclasses or pydantic models, but got 'just a string'."
   },
   {
    "name": "rejected/tool_calls_string",

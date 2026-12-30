@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = "==3.12.*"
-# dependencies = ["transformers==5.19.0", "jinja2==3.1.6", "tokenizers==0.23.2"]
+# dependencies = ["transformers==5.26.0", "jinja2==3.1.6", "tokenizers==0.23.3"]
 # ///
 """Generate the Qwen3.8 or Qwen3.5 chat-template fixture corpus.
 

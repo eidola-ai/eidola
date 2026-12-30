@@ -4,7 +4,7 @@ Python tooling that produces the reference outputs the Qwen forward (`src/qwen/`
 
 ## What the goldens are
 
-The reference is the released modelling code: `transformers/models/qwen3_5/modeling_qwen3_5.py` of Transformers v5.23.0 (commit `52b080b6416a7897e2af90febeb4dfad22b84d19`), installed from PyPI at that version and run unmodified on a CPU. `qwen_golden/reference.py` builds `Qwen3_5ForCausalLM` from a checkpoint directory: its FP8 projections are Transformers' own `FP8Linear` modules holding the checkpoint's E4M3 weights and BF16 block scales, assigned directly from the safetensors files (Transformers' FP8 quantiser, which needs a GPU, is not involved).
+The reference is the released modelling code: `transformers/models/qwen3_5/modeling_qwen3_5.py` of Transformers v5.26.0 (commit `29794f6f32e02c53c7ef47e0435fe51e5dd569cb`), installed from PyPI at that version and run unmodified on a CPU. `qwen_golden/reference.py` builds `Qwen3_5ForCausalLM` from a checkpoint directory: its FP8 projections are Transformers' own `FP8Linear` modules holding the checkpoint's E4M3 weights and BF16 block scales, assigned directly from the safetensors files (Transformers' FP8 quantiser, which needs a GPU, is not involved).
 
 The model code states most of its own rounding points: the BF16 residual stream, the norms' single rounding, β as the sigmoid of a BF16 tensor (so β is BF16), the gated norm's three roundings, RoPE's table cast to BF16 and its per-operation BF16 arithmetic, the head's BF16 logits. Those are followed as written. What it leaves to PyTorch, the C library or a kernel is replaced by `qwen_golden/pinned_ops.py`, in the namespaces the model code reads it from; its module docstring lists each operation and its rule:
 
@@ -47,7 +47,7 @@ rewrites `tests/fixtures/qwen_tiny/` (about 3 MB):
 - `model.safetensors`: seeded random weights in the real storage formats; `qwen_golden/synthetic.py` gives the dimensions and why each was chosen (three DeltaNet layers, one attention layer, one MTP layer; DeltaNet key and value dims unequal so a transposed state is caught);
 - `golden.safetensors`: `tokens` (80); `prefill.*`, the sequence as one call (logits, the normed final state, every layer's stream, every DeltaNet layer's convolution history and recurrent state after the last token); `step.logits`, a call of 24 tokens then one token per call; `mtp.*`, the drafter at every position but the last.
 
-Output is deterministic down to the file bytes. After regenerating, run `cargo test -p eidola-engine-model`.
+Output is deterministic down to the file bytes; the weights and goldens are the same bytes on Transformers 5.23.0, the version the real-weight measurements below were made with. After regenerating, run `cargo test -p eidola-engine-model`.
 
 ```sh
 uv run python make_synthetic.py --head-dim 256
@@ -104,7 +104,7 @@ DRY_RUN=1 CKPT=<dir> ./full_session.sh all       # print every command, run none
 
 | Step | What it does | Wall-clock (M4 Max, 16 cores) |
 |---|---|---|
-| `setup` | `uv sync`; on a GPU machine a second venv with CUDA torch, Transformers 5.23.0, `kernels` 0.18.3 and `flash-linear-attention` 0.6.0; rustup if there is no `cargo` | |
+| `setup` | `uv sync`; on a GPU machine a second venv with CUDA torch, Transformers 5.26.0, `kernels` 0.19.1 and `flash-linear-attention` 0.6.0; rustup if there is no `cargo` | |
 | `fetch` | The whole checkpoint, each file checked before it is named | 12 minutes for 31 GB at four streams |
 | `tokens` | The health check's token sequences | seconds |
 | `pinned` | `real_golden.py --layers 64 --mode pinned` | 12.5 minutes, 38 GB peak RSS |

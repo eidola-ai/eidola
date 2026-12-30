@@ -100,7 +100,7 @@ CONFIG = {
     },
     "text_config": TEXT_CONFIG,
     "tie_word_embeddings": False,
-    "transformers_version": "5.23.0",
+    "transformers_version": "5.26.0",
     "video_token_id": VIDEO_TOKEN,
     "vision_config": {
         "deepstack_visual_indexes": [],

@@ -2,7 +2,7 @@
 built from a checkpoint directory, run on a CPU with the unspecified
 operations pinned (`pinned_ops`).
 
-The text model is `Qwen3_5ForCausalLM` exactly as Transformers v5.23.0
+The text model is `Qwen3_5ForCausalLM` exactly as Transformers v5.26.0
 defines it. For an FP8 checkpoint (Qwen3.8-27B-FP8) its projections are
 Transformers' own `FP8Linear` modules holding the checkpoint's E4M3 weights and
 block scales, and only `fp8_linear`, the hub kernel those modules call, is
