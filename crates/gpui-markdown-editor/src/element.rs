@@ -2060,8 +2060,12 @@ fn layout_embed(
 ) -> EmbedLayoutOut {
     let state = crate::state::EditorState::with_markdown(content.to_string());
     let tree = crate::parser::parse(content);
-    let mut spec =
-        crate::render::render_readonly(&state, &tree, &crate::embed::EmbedMap::default());
+    let mut spec = crate::render::render_readonly(
+        &state,
+        &tree,
+        &crate::embed::EmbedMap::default(),
+        crate::render::FrontMatter::Show,
+    );
     style.title_alerts(&mut spec.blocks);
 
     let mut out = EmbedLayoutOut {
@@ -7623,8 +7627,13 @@ $$
             };
             out.extend(render(&state, &tree).blocks);
             out.extend(
-                crate::render::render_readonly(&state, &tree, &crate::embed::EmbedMap::default())
-                    .blocks,
+                crate::render::render_readonly(
+                    &state,
+                    &tree,
+                    &crate::embed::EmbedMap::default(),
+                    crate::render::FrontMatter::Show,
+                )
+                .blocks,
             );
         }
         out

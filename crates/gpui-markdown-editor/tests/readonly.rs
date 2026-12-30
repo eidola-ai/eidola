@@ -545,7 +545,12 @@ fn a_loose_task_item_is_a_task() {
         .collect();
     assert_eq!(tasks, vec![Some(false), Some(true)]);
     // …and its `[ ] ` bytes are the checkbox, not text.
-    let spec = gpui_markdown_editor::render::render_readonly(&state, &tree, &EmbedMap::default());
+    let spec = gpui_markdown_editor::render::render_readonly(
+        &state,
+        &tree,
+        &EmbedMap::default(),
+        gpui_markdown_editor::render::FrontMatter::Show,
+    );
     let one = markdown.find("one").unwrap();
     let block = spec
         .blocks

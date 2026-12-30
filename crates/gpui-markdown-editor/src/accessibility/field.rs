@@ -996,6 +996,7 @@ fn drawn_block(
                 &state,
                 &crate::parser::parse(source),
                 &crate::embed::EmbedMap::default(),
+                crate::render::FrontMatter::Show,
             );
             style.title_alerts(&mut spec.blocks);
             let shown = spec.blocks.iter().map(|block| {

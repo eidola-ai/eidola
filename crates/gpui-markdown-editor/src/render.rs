@@ -125,8 +125,38 @@ pub fn render(state: &EditorState, tree: &[SyntaxNode], embeds: &EmbedMap) -> Re
 /// Render as **published** markdown — no live cursor, so every WYSIWYG
 /// delimiter is hidden and the content reads as finished prose. Used for a
 /// disabled (read-only) editor, where there is no caret to reveal syntax near.
-pub fn render_readonly(state: &EditorState, tree: &[SyntaxNode], embeds: &EmbedMap) -> RenderSpec {
-    render_with_cursor(state, tree, CursorRange::nowhere(), embeds)
+pub fn render_readonly(
+    state: &EditorState,
+    tree: &[SyntaxNode],
+    embeds: &EmbedMap,
+    front_matter: FrontMatter,
+) -> RenderSpec {
+    let mut spec = render_with_cursor(state, tree, CursorRange::nowhere(), embeds);
+    // Dropped whole, after the render's own passes, so the blank line after
+    // it reads as nothing rather than as a row.
+    if front_matter == FrontMatter::Hide
+        && let Some(node) = tree.first()
+        && matches!(
+            node.kind,
+            NodeKind::CodeBlock {
+                front_matter: true,
+                ..
+            }
+        )
+    {
+        spec.blocks
+            .retain(|b| b.source_range.start >= node.range.end);
+    }
+    spec
+}
+
+/// Whether a read-only render shows the document's front matter. The website
+/// leaves a page's out, and so does a host for which the metadata is not the
+/// reader's to see (`MarkdownEditor::hide_frontmatter`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrontMatter {
+    Show,
+    Hide,
 }
 
 /// The parsed document a render walks, with what its per-line queries
@@ -207,27 +237,6 @@ fn render_with_cursor(
         merge_hidden_ranges(&mut block.hidden_ranges);
     }
     RenderSpec { blocks }
-}
-
-/// Drop a document's front matter (the `---`/`+++` block at byte 0 the
-/// parser projects to a code block) from a finished render, as the website
-/// drops a page's: for a host showing the document read-only, where the
-/// metadata is not the reader's to see (`MarkdownEditor::hide_frontmatter`).
-/// The block is removed whole, after the render's own passes, so the blank
-/// line after it reads as nothing rather than as a row.
-pub fn hide_frontmatter(spec: &mut RenderSpec, source: &str) {
-    if !(source.starts_with("---") || source.starts_with("+++")) {
-        return;
-    }
-    let tree = crate::parser::parse(source);
-    let Some(end) = tree
-        .first()
-        .filter(|n| n.range.start == 0 && matches!(n.kind, NodeKind::CodeBlock { .. }))
-        .map(|n| n.range.end)
-    else {
-        return;
-    };
-    spec.blocks.retain(|b| b.source_range.start >= end);
 }
 
 /// Mark the CJK sub-ranges of every emphasized run for 着重号 dots.
@@ -3205,7 +3214,7 @@ mod tests {
     }
 
     fn render_readonly(state: &EditorState, tree: &[SyntaxNode]) -> RenderSpec {
-        super::render_readonly(state, tree, &EmbedMap::default())
+        super::render_readonly(state, tree, &EmbedMap::default(), FrontMatter::Show)
     }
 
     fn render_with_cursor(src: &str, cursor: usize) -> RenderSpec {
@@ -5416,30 +5425,27 @@ mod tests {
 
     #[test]
     fn hidden_front_matter_leaves_nothing_behind() {
+        let first = |src: &str, front_matter| {
+            let state = EditorState::with_markdown(src);
+            let tree = parse(src);
+            super::render_readonly(&state, &tree, &EmbedMap::default(), front_matter).blocks[0]
+                .kind
+                .clone()
+        };
         let src = "---\ntitle: x\n---\n\n# Heading\n\nbody";
-        let state = EditorState {
-            markdown: src.into(),
-            ..Default::default()
-        };
-        let tree = crate::parser::parse(src);
-        let mut spec = render_readonly(&state, &tree);
-        assert!(matches!(spec.blocks[0].kind, BlockKind::CodeBlock { .. }));
-        hide_frontmatter(&mut spec, src);
-        assert!(
-            matches!(spec.blocks[0].kind, BlockKind::Heading { .. }),
-            "{:?}",
-            spec.blocks
-        );
+        assert!(matches!(
+            first(src, FrontMatter::Show),
+            BlockKind::CodeBlock { .. }
+        ));
+        assert!(matches!(
+            first(src, FrontMatter::Hide),
+            BlockKind::Heading { .. }
+        ));
         // A fenced block at the start is not front matter.
-        let src = "```yaml\na: b\n```\n\nbody";
-        let state = EditorState {
-            markdown: src.into(),
-            ..Default::default()
-        };
-        let tree = crate::parser::parse(src);
-        let mut spec = render_readonly(&state, &tree);
-        hide_frontmatter(&mut spec, src);
-        assert!(matches!(spec.blocks[0].kind, BlockKind::CodeBlock { .. }));
+        assert!(matches!(
+            first("```yaml\na: b\n```\n\nbody", FrontMatter::Hide),
+            BlockKind::CodeBlock { .. }
+        ));
     }
 
     #[test]

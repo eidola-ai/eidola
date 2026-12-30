@@ -119,9 +119,8 @@ pub(crate) fn searchable_projection(
         // A read post leaves its front matter out (`hide_frontmatter`), so
         // its projection does too: nothing the reader cannot see matches.
         None => {
-            let mut spec = gpui_markdown_editor::render::render_readonly(&state, &tree, embeds);
-            gpui_markdown_editor::render::hide_frontmatter(&mut spec, &state.markdown);
-            spec
+            let hidden = gpui_markdown_editor::render::FrontMatter::Hide;
+            gpui_markdown_editor::render::render_readonly(&state, &tree, embeds, hidden)
         }
     };
 
@@ -3373,8 +3372,12 @@ mod tests {
     fn overlay_count(source: &str) -> usize {
         let state = gpui_markdown_editor::EditorState::with_markdown(source);
         let tree = gpui_markdown_editor::parse(&state.markdown);
-        let spec =
-            gpui_markdown_editor::render::render_readonly(&state, &tree, &EmbedMap::default());
+        let spec = gpui_markdown_editor::render::render_readonly(
+            &state,
+            &tree,
+            &EmbedMap::default(),
+            gpui_markdown_editor::render::FrontMatter::Show,
+        );
         spec.blocks.iter().map(|b| b.math_overlays.len()).sum()
     }
 

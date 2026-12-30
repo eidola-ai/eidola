@@ -14,6 +14,7 @@ use gpui::{
     AnyWindowHandle, AppContext, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
     TestAppContext, VisualTestContext, point, px, size,
 };
+use gpui_markdown_editor::render::FrontMatter;
 use gpui_markdown_editor::{
     BlockKind, EditorEvent, EditorState, EmbedChromeCounts, EmbedMap, MarkdownEditor,
     MarkdownEditorState, Selection, embed_marker,
@@ -479,7 +480,8 @@ fn readonly_editor_promotes_embeds_and_refuses_mutation(_cx: &mut TestAppContext
     // The readonly render spec promotes exactly like the editable one (the
     // GUI's post view is a disabled editor).
     let tree = gpui_markdown_editor::parse(&state.markdown);
-    let spec = gpui_markdown_editor::render::render_readonly(&state, &tree, &embeds);
+    let spec =
+        gpui_markdown_editor::render::render_readonly(&state, &tree, &embeds, FrontMatter::Show);
     assert!(
         spec.blocks
             .iter()

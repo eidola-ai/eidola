@@ -30,7 +30,7 @@ use crate::element::{BlockElement, LaidOutBlock};
 use crate::event::{EditorEvent, MarkdownEditorEvent};
 use crate::formatting::InlineFormat;
 use crate::parser::parse;
-use crate::render::{render, render_readonly};
+use crate::render::{FrontMatter, render, render_readonly};
 use crate::render_spec::RenderSpec;
 use crate::state::{EditorState, Selection};
 use crate::style::MarkdownStyle;
@@ -1097,11 +1097,12 @@ impl MarkdownEditorState {
         // pixel-identical to a clean rendered reply (used by the space view to
         // render every transcript post through the same editor as the composer).
         if self.disabled {
-            let mut spec = render_readonly(&self.state, tree, &self.embeds);
-            if self.hide_frontmatter {
-                crate::render::hide_frontmatter(&mut spec, &self.state.markdown);
-            }
-            spec
+            let front_matter = if self.hide_frontmatter {
+                FrontMatter::Hide
+            } else {
+                FrontMatter::Show
+            };
+            render_readonly(&self.state, tree, &self.embeds, front_matter)
         } else {
             render(&self.state, tree, &self.embeds)
         }
