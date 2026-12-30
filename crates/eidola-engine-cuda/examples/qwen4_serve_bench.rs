@@ -120,7 +120,6 @@ use eidola_engine::spec::{Bucket, ModelSpec};
 use eidola_engine_cpu::qwen4::{Qwen4CpuExecutor, Qwen4CpuExecutorConfig};
 use eidola_engine_cuda::KernelDir;
 use eidola_engine_cuda::memory::{IDLE_KINDS, IdleTimes};
-use eidola_engine_cuda::mimo::graph::CudaGraphs;
 use eidola_engine_cuda::profile::QwenProfile;
 use eidola_engine_cuda::qwen4::cutlass::BF16_SPLITS;
 use eidola_engine_cuda::qwen4::executor::{
@@ -128,6 +127,7 @@ use eidola_engine_cuda::qwen4::executor::{
 };
 use eidola_engine_cuda::qwen4::gdn_chunk::CHUNK;
 use eidola_engine_cuda::qwen4::host_times::{HostTimes, idle_kind_name};
+use eidola_engine_cuda::rungs::CudaGraphs;
 use eidola_engine_cuda::rungs::DecodeStats;
 use eidola_engine_model::WeightSet;
 use eidola_engine_model::qwen4::{Qwen4Config, Qwen4Model, Qwen4Weights, config_of};

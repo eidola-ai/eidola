@@ -14,7 +14,7 @@ use common::setup;
 use eidola_engine::executor::{Executor, Maintenance, SeqEntry, StepInput, TableUpdate};
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::spec::Bucket;
-use eidola_engine_cuda::mimo::attention::{AttnRequest, Reduction};
+use eidola_engine_cuda::fa2::plan::{AttnRequest, Reduction};
 use eidola_engine_cuda::mimo::model::ForwardInput;
 use eidola_engine_cuda::mimo::{CudaExecutor, CudaExecutorConfig, CudaGraphs, KvBlocks, MtpHidden};
 use eidola_engine_model::safetensors::WeightSet;

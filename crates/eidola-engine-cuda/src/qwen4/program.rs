@@ -39,14 +39,13 @@ use super::super::weights::{
     AttentionW, Bf16W, BlockW, DeltaNetW, ExpertsW, LayerW, MixerW, MoeW, NgramW,
 };
 use super::*;
+use crate::cutlass::gemm::GemmKind;
+use crate::cutlass::grouped::GroupArrays;
 use crate::deltanet::{DN_SHORT_RUN, DnPrepParams, DnRecParams};
-use crate::fa2_d256::Fa2Args;
+use crate::fa2::d256::Fa2Args;
+use crate::fa2::plan::{Partials, PassCaps, PlanView};
 use crate::memory::{Alloc, DeviceMemory, HostAlloc};
-use crate::mimo::attention::{Partials, PassCaps, PlanView};
-use crate::mimo::engine_ops::{PERMUTE_SCRATCH_WORDS, psum_rows};
-use crate::mimo::gemm::GemmKind;
-use crate::mimo::gemm_grouped::GroupArrays;
-use crate::mimo::support::EXPERTS;
+use crate::permute::{PERMUTE_GROUPS, PERMUTE_SCRATCH_WORDS, psum_rows};
 use crate::qwen::abi::{
     COPY_BUFFERS, COPY_GROUPS, CopyGroup, CopyParams, EmbedParams, GATE_SIGMOID, GATE_SWIGLU,
     GateParams, KvWriteParams, LinearParams, NormParams, RoundParams,
@@ -457,7 +456,7 @@ pub(super) fn buffer_bytes(d: &Dims, p: &ScratchParams, n: &Need) -> [(B, usize)
         (B::Exp, r * d.top_k as usize * 4),
         (B::Ew, r * d.top_k as usize * 4),
         (B::RowOf, if p.fast { r * d.top_k as usize * 4 } else { 0 }),
-        (B::Ends, if p.fast { EXPERTS * 4 } else { 0 }),
+        (B::Ends, if p.fast { PERMUTE_GROUPS * 4 } else { 0 }),
         (B::Place, if p.fast { PERMUTE_SCRATCH_WORDS * 4 } else { 0 }),
         // The gate and up GEMM's arrays, then the down's.
         (

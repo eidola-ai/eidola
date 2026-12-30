@@ -1,4 +1,4 @@
-//! The fast profile's sparse attention: FA2 d256 ([`crate::fa2_d256`]) over each query's
+//! The fast profile's sparse attention: FA2 d256 ([`crate::fa2::d256`]) over each query's
 //! selection, one request a query (query length 1, the GQA group packed into the query
 //! tile), its keys the selection's positions in ascending order read through a paged
 //! view of the KV planes. The target's groups are pages of the view (page size the
@@ -12,9 +12,9 @@
 //! ([`ListPagesArgs`]). The 64-key tiles and the splits ([`LIST_SPLIT_KEYS`]) fall at fixed list indices, so
 //! a query's bits are a function of its list alone.
 
-use super::super::fa2_d256::{Fa2Args, LIST_SPLIT_KEYS};
+use super::super::fa2::d256::{Fa2Args, LIST_SPLIT_KEYS};
 use super::abi::{AttendPagesParams, ListPagesParams};
-use crate::mimo::attention::AttnLayer;
+use crate::fa2::plan::AttnLayer;
 use crate::{CudaError, Result};
 
 /// The keys a query at entry `entry` reads: its closed groups up to the budget, then its
@@ -98,7 +98,7 @@ impl ListPagesArgs {
 pub struct ListAttnArgs {
     pub fa2: Fa2Args,
     pub head_dim: u32,
-    /// Run it as [`crate::fa2_d256::Fa2D256::run_shared`]: the same bits, with a
+    /// Run it as [`crate::fa2::d256::Fa2D256::run_shared`]: the same bits, with a
     /// group's identical chunks taken once.
     pub shared: bool,
 }

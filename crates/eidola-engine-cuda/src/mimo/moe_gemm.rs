@@ -29,7 +29,7 @@
 
 use std::ffi::c_void;
 
-use crate::mimo::tma::{TmaL2, TmaSpec, TmaSwizzle, TmaType};
+use crate::cutlass::tma::{TmaL2, TmaSpec, TmaSwizzle, TmaType};
 use crate::module::{Kernel, KernelModule};
 use crate::{CudaError, Gpu, Result};
 

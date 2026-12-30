@@ -22,10 +22,10 @@ use super::device::Qwen4Kernels;
 use super::gdn_chunk::{GdnChunkParams, Slice, gdn_chunk_grid};
 use super::kernels::*;
 use super::list::{ListAttnArgs, ListPagesArgs, PagesAttnArgs};
+use crate::cutlass::gemm::GemmKind;
 use crate::deltanet::{DnRecParams, dn_rec_grid};
-use crate::mimo::attention::AttnLayer;
-use crate::mimo::engine_ops::{expert_placement, permute_grid};
-use crate::mimo::gemm::GemmKind;
+use crate::fa2::plan::AttnLayer;
+use crate::permute::{PERMUTE_GROUPS, expert_placement, permute_grid};
 use crate::qwen::QwenDevice;
 use crate::qwen::QwenProfile;
 use crate::qwen::abi::AttnParams;
@@ -295,10 +295,7 @@ impl Qwen4Kernels for HostDevice {
                 (
                     std::slice::from_raw_parts(p.experts as *const i32, pairs),
                     std::slice::from_raw_parts_mut(p.gather.row_of as *mut i32, pairs),
-                    std::slice::from_raw_parts_mut(
-                        p.ends as *mut i32,
-                        crate::mimo::support::EXPERTS,
-                    ),
+                    std::slice::from_raw_parts_mut(p.ends as *mut i32, PERMUTE_GROUPS),
                 )
             };
             let (rows, grouped) = expert_placement(ids);
@@ -324,10 +321,7 @@ impl Qwen4Kernels for HostDevice {
                 (
                     std::slice::from_raw_parts(p.experts as *const i32, pairs),
                     std::slice::from_raw_parts_mut(p.row_of as *mut i32, pairs),
-                    std::slice::from_raw_parts_mut(
-                        p.ends as *mut i32,
-                        crate::mimo::support::EXPERTS,
-                    ),
+                    std::slice::from_raw_parts_mut(p.ends as *mut i32, PERMUTE_GROUPS),
                 )
             };
             let (rows, grouped) = expert_placement(ids);

@@ -11,8 +11,8 @@ use super::cutlass::{ExpertGemmArgs, PermuteArgs};
 use super::gdn_chunk::{GdnChunkParams, Slice};
 use super::list::{ListAttnArgs, ListPagesArgs, PagesAttnArgs};
 use crate::Result;
+use crate::cutlass::gemm::GemmKind;
 use crate::deltanet::DnRecParams;
-use crate::mimo::gemm::GemmKind;
 use crate::qwen::QwenDevice;
 use crate::qwen::abi::LinearParams;
 

@@ -48,10 +48,10 @@ use eidola_engine::sampling::SamplingParams;
 use eidola_engine::spec::Bucket;
 use eidola_engine_cuda::Gpu;
 use eidola_engine_cuda::bf16;
+use eidola_engine_cuda::fa2::plan::{AttnLayer, AttnRequest, MASKED_PAGE, Partials, Reduction};
 use eidola_engine_cuda::launch::dptr;
 use eidola_engine_cuda::mimo::attention::{
-    Attention, AttnLayer, AttnRequest, HEAD_DIM_QK, HEAD_DIM_VO, HostPlan, MASKED_PAGE, Partials,
-    Reduction, SPLIT_KEYS,
+    Attention, HEAD_DIM_QK, HEAD_DIM_VO, SPLIT_KEYS, host_plan,
 };
 use eidola_engine_cuda::mimo::{CudaExecutor, CudaExecutorConfig, CudaGraphs, KvBlocks, MtpHidden};
 use eidola_engine_model::mimo::attention::attend;
@@ -214,7 +214,7 @@ fn scenarios_plan_without_a_device() {
         for &p in &CONTEXTS {
             for i in 0..PROBES {
                 let r = requests(kind, &perm, &[(p + i, 1)]);
-                HostPlan::new(
+                host_plan(
                     &r,
                     kind.group(),
                     BS,
@@ -236,8 +236,7 @@ fn scenarios_plan_without_a_device() {
                 );
                 let r = requests(kind, &perm, &queries);
                 let plan =
-                    HostPlan::new(&r, kind.group(), BS, kind.reduction(), budget_rows(budget))
-                        .unwrap();
+                    host_plan(&r, kind.group(), BS, kind.reduction(), budget_rows(budget)).unwrap();
                 let passes = plan.passes().len();
                 match (kind, budget, name) {
                     (Kind::Global, Budget::Small, _) => assert!(passes > 1, "{name} at {p}"),

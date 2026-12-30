@@ -13,12 +13,12 @@ use super::kernels::{
     Qwen4Dn, Qwen4DnRec, Qwen4Index, Qwen4Moe, Qwen4Narrow, Qwen4Ops, Qwen4Skinny,
 };
 use super::list::{ListAttnArgs, ListPagesArgs, PagesAttnArgs};
+use crate::cutlass::gemm::{Gemm, GemmKind};
+use crate::cutlass::grouped::{GROUPED_KERNEL, GroupedArgs, GroupedGemm, workspace_bytes};
 use crate::deltanet::DnRecParams;
-use crate::fa2_d256::HEAD_DIM;
-use crate::mimo::engine_ops::EngineOps;
-use crate::mimo::gemm::{Gemm, GemmKind};
-use crate::mimo::gemm_grouped::{GROUPED_KERNEL, GroupedArgs, GroupedGemm, workspace_bytes};
+use crate::fa2::d256::HEAD_DIM;
 use crate::module::{KernelDir, KernelModule};
+use crate::permute::Permute;
 use crate::qwen::QwenProfile;
 use crate::qwen::abi::LinearParams;
 use crate::qwen::cuda::CudaDevice;
@@ -35,7 +35,7 @@ pub struct Images {
 
 /// The fast profile's GEMMs: BF16 with f32 out, BF16 out, and f32 parts of a split K,
 /// each also swapped and on `mma.sync` for few rows; the grouped FP8 expert GEMM, its
-/// narrow form for few rows, and MiMo's placement of routed pairs; and its DeltaNet
+/// narrow form for few rows, and the placement of routed pairs; and its DeltaNet
 /// recurrence, its chunked forward and the side stream the recurrence runs on beside the
 /// chunked forward.
 struct Fast {
@@ -47,7 +47,7 @@ struct Fast {
     skinny: Qwen4Skinny,
     grouped: GroupedGemm,
     narrow: Qwen4Narrow,
-    permute: EngineOps,
+    permute: Permute,
     dn_rec: Qwen4DnRec,
     gdn_chunk: Qwen4GdnChunk,
     side: SideStream,
@@ -126,7 +126,7 @@ pub fn open_profile(ordinal: usize, dir: &KernelDir, profile: QwenProfile) -> Re
                 skinny: Qwen4Skinny::load(gpu, dir)?,
                 grouped: GroupedGemm::from_module(&grouped)?,
                 narrow: Qwen4Narrow::load(gpu, dir)?,
-                permute: EngineOps::load(gpu, dir)?,
+                permute: Permute::load(gpu, dir)?,
                 dn_rec: Qwen4DnRec::load(gpu, dir)?,
                 gdn_chunk: Qwen4GdnChunk::load(gpu, dir)?,
                 side: SideStream::new(gpu)?,
@@ -357,7 +357,7 @@ impl Qwen4Kernels for CudaDevice {
     unsafe fn q4_permute(&self, p: &PermuteArgs) -> Result<()> {
         // SAFETY: the caller's arrays for `rows · top_k` pairs.
         unsafe {
-            fast(self)?.permute.moe_permute(
+            fast(self)?.permute.launch(
                 self.gpu(),
                 p.ends,
                 p.row_of,

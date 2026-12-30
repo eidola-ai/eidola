@@ -5,12 +5,13 @@
 //! The root modules are what they share: opening a device ([`device`]),
 //! loading kernel images ([`module`]), launch arguments ([`launch`]), BF16 on
 //! the host ([`bf16`]), the device sampler ([`sampler`]), the idle-KV cipher
-//! ([`kv_cipher`]) and the RMSNorm smoke kernel ([`ops`]); and, for the
+//! ([`kv_cipher`]), the RMSNorm smoke kernel ([`ops`]), the CUTLASS GEMMs
+//! ([`cutlass`]), FA2's plans and its image at head dimension 256 ([`fa2`]), the
+//! expert placement ([`permute`]) and the decode rungs ([`rungs`]); and, for the
 //! Qwen-family executors, the profiles ([`profile`]), a device's memory, cipher
 //! and graphs ([`memory`]), the pools and their maintenance (`pools`), the
-//! recurrent state's strategy ([`live_state`]), decode rungs and the step table
-//! ([`rungs`]), the gated DeltaNet's kernels ([`deltanet`]), the sampler
-//! ([`qwen_sampler`]) and FA2 at head dimension 256 ([`fa2_d256`]).
+//! recurrent state's strategy ([`live_state`]), the step table ([`rungs`]), the gated
+//! DeltaNet's kernels ([`deltanet`]) and the sampler ([`qwen_sampler`]).
 //!
 //! Host code is Rust over the CUDA driver API (`cudarc`, loaded at run time);
 //! there is no CUDA runtime library and no runtime compilation. Every kernel
@@ -24,10 +25,11 @@
 //! (`Cargo.toml`, every target) hold every other conversion to that.
 
 pub mod bf16;
+pub mod cutlass;
 pub mod deepseek;
 pub mod deltanet;
 pub mod device;
-pub mod fa2_d256;
+pub mod fa2;
 pub(crate) mod grid;
 pub mod kv_cipher;
 pub mod launch;
@@ -36,6 +38,7 @@ pub mod memory;
 pub mod mimo;
 pub mod module;
 pub mod ops;
+pub mod permute;
 pub(crate) mod pools;
 pub mod profile;
 pub mod qwen;

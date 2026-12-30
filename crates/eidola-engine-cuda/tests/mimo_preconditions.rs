@@ -4,7 +4,8 @@
 mod common;
 
 use common::setup;
-use eidola_engine_cuda::mimo::attention::{Attention, AttnLayer, Partials, Reduction};
+use eidola_engine_cuda::fa2::plan::{AttnLayer, Partials, Reduction};
+use eidola_engine_cuda::mimo::attention::Attention;
 use eidola_engine_cuda::mimo::engine_ops::{EngineOps, QkvArgs, RouterForm};
 
 #[test]
@@ -136,15 +137,17 @@ fn out_of_range_launches_are_refused() {
             }
         }
         assert!(
-            ops.moe_permute(gpu, 0, 0, 0, 16, 200, 8, 33_664).is_err(),
+            ops.permute
+                .launch(gpu, 0, 0, 0, 16, 200, 8, 33_664)
+                .is_err(),
             "rows below the layout's bound"
         );
         assert!(
-            ops.moe_permute(gpu, 0, 0, 0, 8, 1, 8, 1024).is_err(),
+            ops.permute.launch(gpu, 0, 0, 0, 8, 1, 8, 1024).is_err(),
             "scratch not 16-byte aligned"
         );
         assert!(
-            ops.moe_permute(gpu, 0, 0, 0, 0, 1, 8, 1024).is_err(),
+            ops.permute.launch(gpu, 0, 0, 0, 0, 1, 8, 1024).is_err(),
             "no scratch"
         );
         assert!(
@@ -180,7 +183,7 @@ fn out_of_range_launches_are_refused() {
     let plan = attn
         .plan(
             gpu,
-            &[eidola_engine_cuda::mimo::attention::AttnRequest {
+            &[eidola_engine_cuda::fa2::plan::AttnRequest {
                 q_start: 0,
                 qo_len: 1,
                 pages: vec![1],

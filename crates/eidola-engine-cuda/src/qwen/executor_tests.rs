@@ -237,7 +237,7 @@ fn kv_only_rows_omit_read_metadata_and_pack_identically() {
                 if fast {
                     let mut g = ex.geo().drafter;
                     g.partial_rows = u32::MAX;
-                    copied_pages += crate::fa2_d256::fa2_plan(&r.attn.requests, &g)
+                    copied_pages += crate::fa2::d256::fa2_plan(&r.attn.requests, &g)
                         .unwrap()
                         .passes()
                         .iter()

@@ -23,11 +23,12 @@ use eidola_engine_model::mimo::attention::rope_cos_sin;
 use eidola_engine_model::mimo::config::{AttentionSpec, FfnKind};
 use eidola_engine_model::safetensors::WeightSet;
 
+use crate::cutlass::gemm::{Gemm, GemmArgs, GemmKind};
 use crate::device::ImageArch;
+use crate::fa2::plan::{AttnLayer, Partials, PlanShape, PlanView};
 use crate::launch::{DeviceRange, dptr, dptr_at};
-use crate::mimo::attention::{Attention, AttnLayer, AttnPlan, Partials, PlanShape, PlanView};
+use crate::mimo::attention::{Attention, AttnPlan};
 use crate::mimo::engine_ops::{COPY_BUFFERS, CopyArgs, EngineOps, QkvArgs};
-use crate::mimo::gemm::{Gemm, GemmArgs, GemmKind};
 use crate::mimo::kv::{GroupGeometry, KvStore};
 use crate::mimo::moe_gemm::{BLOCK_M, MoeGemm, MoeGemmArgs, MoeProj};
 use crate::mimo::weights::{AttentionWeights, DenseFfn, Ffn, ModelWeights, MoeFfn};
@@ -318,7 +319,7 @@ impl ScratchSizes {
             prod(&[max_tokens, top_k])?,
             prod(&[2, max_tokens, experts])?,
             if experts > 0 {
-                crate::mimo::engine_ops::PERMUTE_SCRATCH_WORDS
+                crate::permute::PERMUTE_SCRATCH_WORDS
             } else {
                 1
             },
@@ -1433,10 +1434,10 @@ unsafe fn layer(
                     m.top_k,
                     m.scaling,
                 )?;
-                let rows = crate::mimo::engine_ops::psum_rows(t, m.top_k as usize);
+                let rows = crate::permute::psum_rows(t, m.top_k as usize);
                 let rows4: u32 = narrow(round_up(rows, 4), "padded expert rows")?;
                 let rows32: u32 = narrow(rows, "expert rows")?;
-                ops.moe_permute(
+                ops.permute.launch(
                     gpu,
                     dptr(&sc.grouped, &s),
                     dptr(&sc.row_of, &s),
@@ -1742,7 +1743,7 @@ mod tests {
         assert_eq!(dense.router_scores, 1);
         // The placement's scratch: a count per (expert, block), only with
         // expert layers.
-        assert_eq!(moe.permute, crate::mimo::engine_ops::PERMUTE_SCRATCH_WORDS);
+        assert_eq!(moe.permute, crate::permute::PERMUTE_SCRATCH_WORDS);
         assert_eq!(moe.permute, both.permute);
         assert_eq!(dense.permute, 1);
     }

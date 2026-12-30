@@ -14,8 +14,8 @@ use super::program::{
 };
 use super::*;
 use crate::deltanet::{DnSeq, SEQ_WRITES};
-use crate::fa2_d256::{Fa2Geometry, LIST_SPLIT_KEYS, fa2_plan_split, own_passes};
-use crate::mimo::attention::{AttnRequest, PassCaps};
+use crate::fa2::d256::{Fa2Geometry, LIST_SPLIT_KEYS, fa2_plan_split, own_passes};
+use crate::fa2::plan::{AttnRequest, PassCaps};
 use crate::qwen::abi::NO_TARGET;
 use crate::sampler::SampleRow;
 
@@ -500,7 +500,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             return Err(CudaError::new("a fast attention of more than one pass"));
         };
         let pass_caps = match caps.and_then(|c| c.fa2) {
-            Some(c) => crate::fa2_d256::list_schedule(c),
+            Some(c) => crate::fa2::d256::list_schedule(c),
             None if caps.is_some() => {
                 return Err(CudaError::new("a fast rung without its FA2 caps"));
             }
@@ -509,8 +509,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let p = plan.padded_pass(0, &pass_caps)?;
         // An eager pass shares chunks when an aligned group of rows is consecutive
         // queries whose lists are their whole causal prefixes past the first chunk
-        // ([`crate::fa2_d256::Fa2D256::run_shared`]; the device compares the lists).
-        let group_rows = crate::fa2_d256::SHARED_ROWS as usize;
+        // ([`crate::fa2::d256::Fa2D256::run_shared`]; the device compares the lists).
+        let group_rows = crate::fa2::d256::SHARED_ROWS as usize;
         let shared = caps.is_none()
             && entries.chunks_exact(group_rows).any(|e| {
                 e.iter()

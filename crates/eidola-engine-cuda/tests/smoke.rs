@@ -193,8 +193,8 @@ fn check_rmsnorm(out: &[u16], x: &[u16], w: &[u16], rows: usize, hidden: usize) 
 #[test]
 fn launches_from_another_thread() {
     use eidola_engine::executor::Maintenance;
+    use eidola_engine_cuda::cutlass::gemm::{Gemm, GemmArgs, GemmKind};
     use eidola_engine_cuda::launch::dptr;
-    use eidola_engine_cuda::mimo::gemm::{Gemm, GemmArgs, GemmKind};
     use eidola_engine_cuda::mimo::kv::{GroupGeometry, KvLayout, KvStore};
 
     let Some((gpu, dir)) = setup() else { return };

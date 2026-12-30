@@ -16,7 +16,7 @@
 //!   1,024, 2,051 and 8,192 keys; and 1 to 256 rows of one query over a selection's
 //!   list view (`list`: pages of four positions, every other block's), at 1,024 and
 //!   2,052 keys (the budget's 512 groups and an open one). Each split at
-//!   `fa2_d256::SPLIT_KEYS` (Qwen3.8's), `fa2_d256::LIST_SPLIT_KEYS` (Qwen4's lists, 256
+//!   `fa2::d256::SPLIT_KEYS` (Qwen3.8's), `fa2::d256::LIST_SPLIT_KEYS` (Qwen4's lists, 256
 //!   keys), 128 keys and one 64-key tile;
 //! - `cipher`: the idle cipher over the DeltaNet part of one state image (30 layers of a
 //!   32 × 128 × 128 f32 state and three 8,192-wide f32 conv rows);
@@ -84,20 +84,20 @@ use std::time::Instant;
 
 use eidola_engine::kv_cipher::KvNonce;
 use eidola_engine::secret::KvKey;
+use eidola_engine_cuda::cutlass::gemm::{Gemm, GemmArgs, GemmKind};
+use eidola_engine_cuda::cutlass::grouped::GroupArrays;
 use eidola_engine_cuda::deltanet::{
     DeltaNetKernels, DnPrepParams, DnRecParams, DnSeq, KEY_DIM, OPS_IMAGE, REC_IMAGE,
 };
 use eidola_engine_cuda::device::Gpu;
-use eidola_engine_cuda::fa2_d256::{
+use eidola_engine_cuda::fa2::d256::{
     self, Fa2Args, Fa2D256, HEAD_DIM, KvStaging, LIST_SPLIT_KEYS, MAX_TILE, PARTIAL_BYTES_PER_HEAD,
     SPLIT_KEYS, pass_words,
 };
-use eidola_engine_cuda::memory::{DeviceMemory, GpuMemory};
-use eidola_engine_cuda::mimo::attention::{
+use eidola_engine_cuda::fa2::plan::{
     AttnLayer, AttnRequest, HostPlan, Partials, PassCaps, Reduction,
 };
-use eidola_engine_cuda::mimo::gemm::{Gemm, GemmArgs, GemmKind};
-use eidola_engine_cuda::mimo::gemm_grouped::GroupArrays;
+use eidola_engine_cuda::memory::{DeviceMemory, GpuMemory};
 use eidola_engine_cuda::profile::QwenProfile;
 use eidola_engine_cuda::qwen::abi::LinearParams;
 use eidola_engine_cuda::qwen::abi::WidenParams;
@@ -315,7 +315,7 @@ fn main() {
     let dn = DeltaNetKernels::bind(&ops, &rec).unwrap_or_else(|e| fail(e));
     let fused = Qwen4DnRec::load(&gpu, &dir).unwrap_or_else(|e| fail(e));
     let attn = Fa2D256::from_module(
-        KernelModule::load(&gpu, &dir, fa2_d256::IMAGE).unwrap_or_else(|e| fail(e)),
+        KernelModule::load(&gpu, &dir, d256::IMAGE).unwrap_or_else(|e| fail(e)),
     )
     .unwrap_or_else(|e| fail(e));
     let mem = GpuMemory::new(gpu, &dir).unwrap_or_else(|e| fail(e));
@@ -549,7 +549,7 @@ fn fa2_decode(mem: &GpuMemory, attn: &Fa2D256, it: u32, keep: &mut Vec<Box<dyn A
                             kv_len: ctx,
                         })
                         .collect();
-                    let caps = PassCaps::with_split_keys(
+                    let caps = PassCaps::new(
                         Reduction::Split,
                         rows,
                         queries,
@@ -561,7 +561,7 @@ fn fa2_decode(mem: &GpuMemory, attn: &Fa2D256, it: u32, keep: &mut Vec<Box<dyn A
                         split,
                     )
                     .unwrap_or_else(|e| fail(e));
-                    let plan = HostPlan::with_split_keys(
+                    let plan = HostPlan::new(
                         &requests,
                         hq / hk,
                         ps,
@@ -2342,7 +2342,7 @@ fn attention_merge(dir: &KernelDir, it: u32) {
     let q4 = eidola_engine_cuda::qwen4::cuda::open_profile(0, dir, QwenProfile::Fast)
         .unwrap_or_else(|e| fail(e));
     let gpu = q4.gpu();
-    let module = KernelModule::load(gpu, dir, fa2_d256::IMAGE).unwrap_or_else(|e| fail(e));
+    let module = KernelModule::load(gpu, dir, d256::IMAGE).unwrap_or_else(|e| fail(e));
     let symbol = &module
         .cubin()
         .entry_for_meta("eidola_fa2_merge_states_bf16_d256_meta")
@@ -2544,7 +2544,7 @@ fn index_score(dir: &KernelDir, it: u32) {
 
 /// Page preparation and stable expert permutation at serving row counts.
 fn lists_permute(dir: &KernelDir, it: u32) {
-    use eidola_engine_cuda::mimo::engine_ops::{PERMUTE_SCRATCH_WORDS, permute_grid, psum_rows};
+    use eidola_engine_cuda::permute::{PERMUTE_SCRATCH_WORDS, permute_grid, psum_rows};
     use eidola_engine_cuda::qwen4::abi::ListPagesParams;
     let q4 = eidola_engine_cuda::qwen4::cuda::open_profile(0, dir, QwenProfile::Fast)
         .unwrap_or_else(|e| fail(e));
@@ -2644,7 +2644,7 @@ fn lists_permute(dir: &KernelDir, it: u32) {
 /// Fixed KV partitions with different numbers of independent persistent CTAs.
 fn attention_schedule(dir: &KernelDir, it: u32, only_rows: Option<u32>, only_blocks: Option<u32>) {
     let gpu = Gpu::open(0).unwrap_or_else(|e| fail(e));
-    let module = KernelModule::load(&gpu, dir, fa2_d256::IMAGE).unwrap_or_else(|e| fail(e));
+    let module = KernelModule::load(&gpu, dir, d256::IMAGE).unwrap_or_else(|e| fail(e));
     let attn = Fa2D256::from_module(module).unwrap_or_else(|e| fail(e));
     let mem = GpuMemory::new(gpu, dir).unwrap_or_else(|e| fail(e));
     for (rows, queries, keys, page_size, split) in [
@@ -2687,7 +2687,7 @@ fn attention_schedule(dir: &KernelDir, it: u32, only_rows: Option<u32>, only_blo
             })
             .collect();
         let partial_rows = total_rows * keys.div_ceil(split);
-        let caps = PassCaps::with_split_keys(
+        let caps = PassCaps::new(
             Reduction::Split,
             rows,
             queries,
@@ -2699,7 +2699,7 @@ fn attention_schedule(dir: &KernelDir, it: u32, only_rows: Option<u32>, only_blo
             split,
         )
         .unwrap_or_else(|e| fail(e));
-        let plan = HostPlan::with_split_keys(
+        let plan = HostPlan::new(
             &requests,
             8,
             page_size,
@@ -2812,11 +2812,11 @@ fn attention_lists(dir: &KernelDir, path: &str, it: u32) {
         KernelModule::load_from(
             &gpu,
             dir,
-            fa2_d256::IMAGE,
+            d256::IMAGE,
             eidola_engine_cuda::ImageSource::Cubin(eidola_engine_cuda::ImageArch::Sm100f),
         )
     } else {
-        KernelModule::load(&gpu, dir, fa2_d256::IMAGE)
+        KernelModule::load(&gpu, dir, d256::IMAGE)
     }
     .unwrap_or_else(|e| fail(e));
     let attn = Fa2D256::from_module(module).unwrap_or_else(|e| fail(e));
@@ -2837,7 +2837,7 @@ fn attention_lists(dir: &KernelDir, path: &str, it: u32) {
     let pool = pools[0];
     let row_bytes = (16 * HEAD_DIM * 2) as usize;
     let partial_rows = u32::try_from(rows).unwrap() * 9;
-    let plan = HostPlan::with_split_keys(
+    let plan = HostPlan::new(
         &requests,
         8,
         page_size,
@@ -2847,7 +2847,7 @@ fn attention_lists(dir: &KernelDir, path: &str, it: u32) {
         LIST_SPLIT_KEYS,
     )
     .unwrap_or_else(|e| fail(e));
-    let [pass] = fa2_d256::own_passes(&plan).unwrap()[..] else {
+    let [pass] = d256::own_passes(&plan).unwrap()[..] else {
         fail("one list pass")
     };
     let table = a.zeroed(64 << 20);
@@ -3190,7 +3190,7 @@ fn sample_passes(dir: &KernelDir, it: u32) {
 
 /// Placement and input quantisation alone or fused at narrow expert row counts.
 fn permute_quant(dir: &KernelDir, it: u32) {
-    use eidola_engine_cuda::mimo::engine_ops::PERMUTE_SCRATCH_WORDS;
+    use eidola_engine_cuda::permute::PERMUTE_SCRATCH_WORDS;
     use eidola_engine_cuda::qwen4::abi::PermuteGatherParams;
     use eidola_engine_cuda::qwen4::cutlass::PermuteArgs;
     let q4 = eidola_engine_cuda::qwen4::cuda::open_profile(0, dir, QwenProfile::Fast)

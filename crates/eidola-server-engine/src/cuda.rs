@@ -880,7 +880,7 @@ pub fn qwen4_scratch_bound(
     config: &Qwen4CudaExecutorConfig,
     sm_count: u32,
 ) -> Result<ScratchBound, BootError> {
-    let workspace = eidola_engine_cuda::mimo::gemm_grouped::workspace_bytes(sm_count);
+    let workspace = eidola_engine_cuda::cutlass::grouped::workspace_bytes(sm_count);
     scratch_bound(
         qwen4,
         config,
@@ -2203,7 +2203,7 @@ mod tests {
     #[test]
     fn the_shared_qwen4_scratch_bounds_the_executors() {
         use eidola_common::engine_deployment::sparse_moe_step_scratch_bytes;
-        let ws = |sms| eidola_engine_cuda::mimo::gemm_grouped::workspace_bytes(sms) as usize;
+        let ws = |sms| eidola_engine_cuda::cutlass::grouped::workspace_bytes(sms) as usize;
         for config in [qwen4_released(), qwen4_tiny()] {
             let dims = qwen4_dims(&config);
             for block in [4u32, 16, 64] {
@@ -2293,7 +2293,7 @@ mod tests {
     #[test]
     fn qwen4_step_tokens_cost_little_scratch() {
         let config = qwen4_released();
-        let ws = eidola_engine_cuda::mimo::gemm_grouped::workspace_bytes(148) as usize;
+        let ws = eidola_engine_cuda::cutlass::grouped::workspace_bytes(148) as usize;
         let bound = |step: u32, draft: u32, profile: QwenProfile| {
             let sizing = Sizing {
                 kv_block_size: 16,
@@ -2350,15 +2350,15 @@ mod tests {
             SPARSE_MOE_EXPERT_BLOCK_ROWS, SPARSE_MOE_LIST_SPLIT_KEYS, SPARSE_MOE_PLACEMENT_EXPERTS,
         };
         assert_eq!(
-            eidola_engine_cuda::mimo::support::EXPERTS as u64,
+            eidola_engine_cuda::permute::PERMUTE_GROUPS as u64,
             SPARSE_MOE_PLACEMENT_EXPERTS
         );
         assert_eq!(
-            eidola_engine_cuda::mimo::engine_ops::EXPERT_BLOCK_ROWS as u64,
+            eidola_engine_cuda::permute::EXPERT_BLOCK_ROWS as u64,
             SPARSE_MOE_EXPERT_BLOCK_ROWS
         );
         assert_eq!(
-            u64::from(eidola_engine_cuda::fa2_d256::LIST_SPLIT_KEYS),
+            u64::from(eidola_engine_cuda::fa2::d256::LIST_SPLIT_KEYS),
             SPARSE_MOE_LIST_SPLIT_KEYS
         );
     }

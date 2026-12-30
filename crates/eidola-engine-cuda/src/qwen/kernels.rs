@@ -14,7 +14,7 @@
 use super::abi::*;
 use crate::Result;
 pub use crate::deltanet::{DN_SHORT_RUN, dn_norm_grid, dn_prep_grid, dn_rec_grid};
-use crate::fa2_d256::Fa2Args;
+use crate::fa2::d256::Fa2Args;
 use crate::grid::{MAX_GRID_X, MAX_GRID_Y, ensure, items_grid, refuse, rows_grid};
 pub use crate::qwen_sampler::{AcceptLaunch, SampleArgs};
 

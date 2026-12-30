@@ -12,7 +12,7 @@
 //! and `b` projections (`gemm_bf16`) our small-N kernel (`qwen_fast.cu`, tiled from
 //! [`SMALL_TILED_ROWS`] rows); the gates are
 //! computed in f32 there too (`eidola_qwen_fast_gate`); and
-//! attention runs FA2 at head dimension 256 ([`crate::fa2_d256`]). Both profiles load
+//! attention runs FA2 at head dimension 256 ([`crate::fa2::d256`]). Both profiles load
 //! the DeltaNet's kernels ([`crate::deltanet`]) and Qwen's sampler (`qwen_sampling`,
 //! [`crate::qwen_sampler`]); the grouped row copy is `qwen_ops`'s. Memory, the cipher and
 //! graphs are the GPU's ([`GpuMemory`]), graphs captured on its one stream.
@@ -20,11 +20,11 @@
 use super::abi::*;
 use super::device::QwenDevice;
 use super::kernels::*;
+use crate::cutlass::gemm::{Gemm, GemmArgs, GemmKind, SplitTile, SwapTile};
 use crate::deltanet::DeltaNetKernels;
-use crate::fa2_d256::{Fa2Args, Fa2D256};
+use crate::fa2::d256::{Fa2Args, Fa2D256};
 use crate::launch::by_value;
 use crate::memory::{GpuMemory, forward_memory};
-use crate::mimo::gemm::{Gemm, GemmArgs, GemmKind, SplitTile, SwapTile};
 use crate::module::{Kernel, KernelDir, KernelModule, bound_params};
 use crate::profile::QwenProfile;
 use crate::qwen_sampler::QwenSampler;
@@ -142,7 +142,7 @@ impl CudaDevice {
                 let sw = KernelModule::load(gpu, dir, GemmKind::Fp8Swap(SwapTile::T16).kernel().0)?;
                 let b = KernelModule::load(gpu, dir, GemmKind::Bf16.kernel().0)?;
                 let q = KernelModule::load(gpu, dir, FAST_IMAGE)?;
-                let a = KernelModule::load(gpu, dir, crate::fa2_d256::IMAGE)?;
+                let a = KernelModule::load(gpu, dir, crate::fa2::d256::IMAGE)?;
                 let sp = KernelModule::load(
                     gpu,
                     dir,

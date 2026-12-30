@@ -22,7 +22,7 @@ use eidola_engine::sampling::{self, Logits, SamplingParams};
 use super::abi::*;
 use super::device::QwenDevice;
 use super::kernels::*;
-use crate::fa2_d256::Fa2Args;
+use crate::fa2::d256::Fa2Args;
 pub use crate::memory::HostCounters;
 use crate::memory::{HostMemory, forward_memory, host_slice as wr};
 use crate::profile::QwenProfile;

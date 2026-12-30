@@ -776,7 +776,7 @@ mod counting {
     use eidola_engine::kv_cipher::KvNonce;
     use eidola_engine::secret::KvKey;
     use eidola_engine_cuda::Result;
-    use eidola_engine_cuda::fa2_d256::Fa2Args;
+    use eidola_engine_cuda::fa2::d256::Fa2Args;
     use eidola_engine_cuda::memory::{CipherRange, DeviceMemory};
     use eidola_engine_cuda::qwen::abi::*;
     use eidola_engine_cuda::qwen::kernels::{AcceptLaunch, QwenKernels, SampleArgs};
@@ -1257,7 +1257,7 @@ fn the_nodes_qwen_pools_and_scratch_are_the_shared_counts() {
 #[test]
 fn the_shared_rule_counts_the_executors_attention_chunks() {
     use eidola_common::engine_deployment::{RECURRENT_PARTIAL_KEYS, RECURRENT_SPLIT_KEYS};
-    use eidola_engine_cuda::fa2_d256::{PARTIAL_KEYS, SPLIT_KEYS};
+    use eidola_engine_cuda::fa2::d256::{PARTIAL_KEYS, SPLIT_KEYS};
     assert_eq!(u64::from(SPLIT_KEYS), RECURRENT_SPLIT_KEYS);
     assert_eq!(u64::from(PARTIAL_KEYS), RECURRENT_PARTIAL_KEYS);
 }

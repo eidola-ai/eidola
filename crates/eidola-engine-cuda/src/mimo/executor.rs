@@ -33,14 +33,13 @@ use eidola_engine_model::safetensors::WeightSet;
 
 use crate::Unsupported;
 use crate::device::ImageArch;
+use crate::fa2::plan::{AttnRequest, MASKED_PAGE, PlanShape, Reduction};
 use crate::launch::{DeviceRange, dptr};
-use crate::mimo::attention::{
-    AttnPlan, AttnRequest, HostPlan, MASKED_PAGE, PlanShape, Reduction, SPLIT_KEYS,
-};
+use crate::mimo::attention::{AttnPlan, SPLIT_KEYS, host_plan};
 use crate::mimo::draft::MtpHidden;
 use crate::mimo::graph::{
-    CudaGraphs, DecodeGraphs, DecodePath, DecodeRows, GroupSlots, ProgramArgs, check_sample_status,
-    decode_ladder, decode_rows, max_decode_pages, pack, rung_for, split_readback,
+    DecodeGraphs, DecodeRows, GroupSlots, ProgramArgs, check_sample_status, decode_rows,
+    max_decode_pages, pack, split_readback,
 };
 use crate::mimo::kv::{GroupGeometry, KvLayout, KvStore};
 use crate::mimo::model::{
@@ -50,6 +49,7 @@ use crate::mimo::support::{
     check_context, check_device, check_drafting, check_sampleable, check_supported,
 };
 use crate::mimo::weights::ModelWeights;
+use crate::rungs::{CudaGraphs, DecodePath, draft_ladder, rung_for};
 use crate::sampler::{STATUS_BAD_TOKEN, STATUS_NON_FINITE, SampleRow};
 use crate::{CudaError, Gpu, Result, narrow};
 
@@ -75,8 +75,8 @@ pub struct CudaExecutorConfig {
     /// family image on any CC 10.x part).
     pub image: Option<ImageArch>,
     /// Whether decode steps replay captured graphs (captured here, at
-    /// construction, one per rung of [`decode_ladder`], or of
-    /// [`crate::mimo::draft::draft_ladder`] when drafting).
+    /// construction, one per rung of [`draft_ladder`] at width 0, or of
+    /// [`crate::rungs::draft_ladder`] when drafting).
     pub graphs: CudaGraphs,
     /// Draft width `k`: MTP depths drafted per decode step, depth `d` served
     /// by the checkpoint's MTP layer `d` (0 disables drafting; at most
@@ -585,7 +585,7 @@ impl CudaExecutor {
                 max_model_len: self.spec.max_model_len,
             })
             .collect();
-        let mut graphs = DecodeGraphs::new(&self.gpu, decode_ladder(&self.spec.buckets), slots)?;
+        let mut graphs = DecodeGraphs::new(&self.gpu, draft_ladder(&self.spec.buckets, 0), slots)?;
         let probs = dptr(&self.probs, self.gpu.stream());
         graphs.capture(
             &self.gpu,
@@ -893,7 +893,7 @@ impl CudaExecutor {
         }
         let mut plans: Vec<AttnPlan> = Vec::with_capacity(groups.len());
         for (g, &group_size) in group_sizes.iter().enumerate() {
-            let host = HostPlan::new(
+            let host = host_plan(
                 &requests[g],
                 group_size,
                 bs,
@@ -1028,7 +1028,7 @@ impl CudaExecutor {
             .zip(&self.spec.kv_groups)
             .map(|((r, &gs), group)| {
                 let reduction = Reduction::target(group.attention);
-                Ok(HostPlan::new(r, gs, bs, reduction, partial_rows)?.shape())
+                Ok(host_plan(r, gs, bs, reduction, partial_rows)?.shape())
             })
             .collect::<Result<Vec<PlanShape>>>()?;
         let logit_rows: Vec<u32> = (0..narrow(n, "decode rows")?).collect();
@@ -1171,7 +1171,7 @@ impl CudaExecutor {
         let drafter = self.model.num_groups();
         let graphs = crate::mimo::draft::DraftGraphs::capture(
             &self.gpu,
-            crate::mimo::draft::draft_ladders(&self.spec.buckets, d.ctx.depths),
+            crate::rungs::draft_ladders(&self.spec.buckets, d.ctx.depths),
             &d.ctx,
             &mut crate::mimo::draft::RunTarget {
                 model: &mut self.model,
