@@ -350,21 +350,31 @@ fn render_deepseek(
         Some(ContinueField::Content) if options.thinking => &[deepseek::THINK_END],
         _ => &[],
     };
-    if !ends_after_header(&prompt, &header, continuation.is_some(), after_header) {
+    let Some(continued_text) =
+        ends_after_header(&prompt, &header, continuation.is_some(), after_header)
+    else {
         return Err(ApiError::Internal(
             "the prompt does not open an assistant turn",
         ));
-    }
-    Ok((
-        prompt,
-        OutputConfig::deepseek_v4_1(options.thinking, schemas).continuing_in(continuing),
-    ))
+    };
+    let output = OutputConfig::deepseek_v4_1(options.thinking, schemas);
+    let output = match continuing {
+        Some(field) => output.continuing_after(field, continued_text),
+        None => output,
+    };
+    Ok((prompt, output))
 }
 
 /// Whether `prompt` ends with the encoder's `header`, its own text throughout, followed
 /// by nothing for a new turn; for a continuation (`continued`), by the continued message:
 /// request data, and the encoder's own `tags` between it, in order, each wholly its own.
-fn ends_after_header(prompt: &Prompt, header: &str, continued: bool, tags: &[&str]) -> bool {
+/// Returns the text of the final continued field (`""` for a new turn or an empty field).
+fn ends_after_header<'a>(
+    prompt: &'a Prompt,
+    header: &str,
+    continued: bool,
+    tags: &[&str],
+) -> Option<&'a str> {
     let text = prompt.text();
     let mut spans = prompt.data_spans().iter().rev().peekable();
     let mut end = text.len();
@@ -375,17 +385,19 @@ fn ends_after_header(prompt: &Prompt, header: &str, continued: bool, tags: &[&st
         }
     };
     skip_data(&mut end);
+    let tail = &text[end..];
     for tag in tags.iter().rev() {
         if !text[..end].ends_with(tag) {
-            return false;
+            return None;
         }
         end -= tag.len();
         skip_data(&mut end);
     }
-    text[..end].ends_with(header)
+    (text[..end].ends_with(header)
         && spans
             .peek()
-            .is_none_or(|data| data.end <= end - header.len())
+            .is_none_or(|data| data.end <= end - header.len()))
+    .then_some(tail)
 }
 
 /// A Qwen model's template options for a request's thinking setting. One it does not

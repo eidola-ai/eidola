@@ -560,6 +560,145 @@ fn a_deepseek_cut_spelling_the_image_placeholder_is_never_continuable() {
     }
 }
 
+/// **A DeepSeek continuation whose output completes `<｜deepseek_image｜>` from
+/// the continued field's tail is never continuable**: tested end to end through
+/// `api::parse_request` → `pipeline::prepare` → `Decoder`, for both reasoning
+/// and content continuations in thinking and chat mode, whole and one token per
+/// engine event; one character off, or separated by `</think>` into different
+/// fields, remains continuable.
+#[test]
+fn a_deepseek_continuation_completing_the_image_placeholder_is_never_continuable() {
+    let model = deepseek_loaded();
+    let image_id = model
+        .tokenizer()
+        .token_to_id(deepseek::IMAGE_PLACEHOLDER)
+        .unwrap();
+    let salts = eidola_engine::secret::SaltDeriver::new();
+
+    let prepare_output =
+        |thinking: bool, field: serde_json::Value, reasoning: &str, content: &str| {
+            let mut body = json!({
+                "model": DEEPSEEK_MODEL_ID,
+                "messages": [
+                    {"role": "user", "content": "q"},
+                    {"role": "assistant", "reasoning_content": reasoning, "content": content},
+                ],
+                "stream": true,
+                "stream_options": {"include_usage": true},
+                "add_generation_prompt": false,
+                "continue_final_message": field,
+            });
+            if !thinking {
+                body["reasoning_effort"] = "none".into();
+            }
+            let valid = eidola_server_engine::api::parse_request(
+                body.to_string().as_bytes(),
+                DEEPSEEK_MODEL_ID,
+            )
+            .unwrap();
+            eidola_server_engine::pipeline::prepare(&model, &salts, 1024, 1, valid)
+                .unwrap()
+                .output
+        };
+
+    let run = |thinking: bool,
+               field: serde_json::Value,
+               reasoning: &str,
+               content: &str,
+               pieces: &[&str]|
+     -> bool {
+        let ids = ds_tokens(pieces);
+        assert!(!ids.contains(&image_id), "ordinary tokens only: {pieces:?}");
+        let mut whole = Decoder::new(
+            deepseek_loaded(),
+            prepare_output(thinking, field.clone(), reasoning, content),
+            Vec::new(),
+            "c".into(),
+        );
+        let whole_verdict = whole
+            .push(&ids, Some(EngineFinish::Length))
+            .unwrap()
+            .continuable
+            .unwrap();
+
+        let mut streamed = Decoder::new(
+            deepseek_loaded(),
+            prepare_output(thinking, field, reasoning, content),
+            Vec::new(),
+            "c".into(),
+        );
+        let mut streamed_verdict = None;
+        for (i, &t) in ids.iter().enumerate() {
+            let finish = (i + 1 == ids.len()).then_some(EngineFinish::Length);
+            streamed_verdict = streamed.push(&[t], finish).unwrap().continuable;
+        }
+        assert_eq!(streamed_verdict, Some(whole_verdict), "split invariant");
+        whole_verdict
+    };
+
+    // Completing `<｜deepseek_image｜>` across the boundary is never continuable.
+    for (thinking, field, reasoning, content, rest, close) in [
+        (
+            true,
+            json!("reasoning_content"),
+            "quote <｜deepseek",
+            "",
+            &["_image", "｜>", " more"][..],
+            &["_imagE", "｜>", " more"][..],
+        ),
+        (
+            true,
+            json!("reasoning_content"),
+            "quote <｜deepseek",
+            "",
+            &["_image", "｜>", "</think>", "answer"][..],
+            &["_imagE", "｜>", "</think>", "answer"][..],
+        ),
+        (
+            true,
+            json!(true),
+            "thought",
+            "quote <｜deepseek",
+            &["_image", "｜>"][..],
+            &["_imagE", "｜>"][..],
+        ),
+        (
+            false,
+            json!(true),
+            "",
+            "quote <",
+            &["｜", "deepseek", "_image", "｜>"][..],
+            &["｜", "deepseek", "_imagE", "｜>"][..],
+        ),
+        (
+            false,
+            json!(true),
+            "",
+            "quote <｜deepseek_image｜",
+            &[">", " rest"][..],
+            &["!", " rest"][..],
+        ),
+    ] {
+        assert!(
+            !run(thinking, field.clone(), reasoning, content, rest),
+            "{reasoning:?} / {content:?} + {rest:?} (thinking: {thinking})"
+        );
+        assert!(
+            run(thinking, field, reasoning, content, close),
+            "{reasoning:?} / {content:?} + {close:?} (thinking: {thinking})"
+        );
+    }
+
+    // Separated by `</think>` into different fields: stays continuable.
+    assert!(run(
+        true,
+        json!("reasoning_content"),
+        "quote <｜deepseek",
+        "",
+        &["</think>", "_image", "｜>"],
+    ));
+}
+
 /// The node's prompt for a conversation whose tool result spells a system turn
 /// has the turns the conversation has; `tokenizers` on the same text would
 /// have made the spelled ones real.

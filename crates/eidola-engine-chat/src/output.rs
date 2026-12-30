@@ -33,7 +33,7 @@ use crate::error::ChatError;
 use crate::reasoning::{ReasoningDelta, ReasoningExtent, ReasoningParser};
 use crate::tokenizer::{Detokenizer, Tokenizer};
 use crate::tool_call::xml::{Markup, ToolCallParser};
-use crate::tool_call::{CallIdSource, ToolCall, ToolCallDelta};
+use crate::tool_call::{CallIdSource, ToolCall, ToolCallDelta, partial_suffix};
 
 /// Why the engine stopped generating.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +91,10 @@ pub struct OutputConfig {
     /// continues it: `reasoning_content` starts inside the reasoning, any other
     /// field in the answer. `None` for a new assistant turn.
     pub continuing: Option<&'static str>,
+    /// Length of the longest prefix of DeepSeek's image placeholder at the end
+    /// of the continued field already in the prompt (`0` when none;
+    /// `IMAGE_PLACEHOLDER.len()` if that text already spells it).
+    continued_image_prefix: usize,
     /// The format the output is written in.
     pub format: ChatFormat,
 }
@@ -103,6 +107,7 @@ impl OutputConfig {
             tools: tools.filter(|t| !t.is_empty()),
             skip_special_tokens: true,
             continuing: None,
+            continued_image_prefix: 0,
             format: ChatFormat::MimoV2_6,
         }
     }
@@ -116,6 +121,7 @@ impl OutputConfig {
             tools: tools.filter(|t| !t.is_empty()),
             skip_special_tokens: true,
             continuing: None,
+            continued_image_prefix: 0,
             format: ChatFormat::DeepSeekV4_1,
         }
     }
@@ -148,6 +154,26 @@ impl OutputConfig {
     /// `continue_final_message` set to `field`.
     pub fn continuing_in(mut self, field: Option<&'static str>) -> OutputConfig {
         self.continuing = field;
+        self.continued_image_prefix = 0;
+        self
+    }
+
+    /// The same configuration for the output of a prompt rendered with
+    /// `continue_final_message` set to `field`, with `existing` as the text of
+    /// that field already in the prompt. For DeepSeek-V4.1, output that
+    /// completes the image placeholder across the boundary from `existing` is
+    /// not offered as continuable.
+    pub fn continuing_after(mut self, field: &'static str, existing: &str) -> OutputConfig {
+        self.continuing = Some(field);
+        self.continued_image_prefix = if self.format == ChatFormat::DeepSeekV4_1 {
+            if existing.contains(IMAGE_PLACEHOLDER) {
+                IMAGE_PLACEHOLDER.len()
+            } else {
+                partial_suffix(existing, IMAGE_PLACEHOLDER)
+            }
+        } else {
+            0
+        };
         self
     }
 }
@@ -270,8 +296,12 @@ pub struct OutputParser {
     /// The output ended inside a possible delimiter a splitter was holding back.
     cut_in_delimiter: bool,
     /// DeepSeek-V4.1's reasoning or content given out spells its image
-    /// placeholder, which its encoder refuses in a message sent back.
+    /// placeholder (including across a continuation boundary), which its
+    /// encoder refuses in a message sent back.
     spells_image: bool,
+    /// Length of the longest prefix of DeepSeek's image placeholder at the end
+    /// of the continued field already in the prompt (`0` when none).
+    continued_image_prefix: usize,
     thinking: bool,
     continuing: Option<&'static str>,
     format: ChatFormat,
@@ -303,6 +333,16 @@ impl OutputParser {
                 Reasoning::DeepSeek(ReasoningSplitter::new(thinking).with_tools(tools.is_some()))
             }
         };
+        let spells_image = config.format == ChatFormat::DeepSeekV4_1
+            && config.continued_image_prefix >= IMAGE_PLACEHOLDER.len();
+        let continued_image_prefix = if config.format == ChatFormat::DeepSeekV4_1
+            && config.continuing.is_some()
+            && !spells_image
+        {
+            config.continued_image_prefix
+        } else {
+            0
+        };
         OutputParser {
             detok: Detokenizer::new(config.skip_special_tokens),
             reasoning,
@@ -319,7 +359,8 @@ impl OutputParser {
             emitted_content: String::new(),
             lossy: false,
             cut_in_delimiter: false,
-            spells_image: false,
+            spells_image,
+            continued_image_prefix,
             thinking: config.thinking,
             continuing: config.continuing,
             format: config.format,
@@ -404,7 +445,8 @@ impl OutputParser {
             self.emitted_content.push_str(content);
             if self.format == ChatFormat::DeepSeekV4_1 {
                 self.spells_image |= spells_image_since(&self.emitted_reasoning, given_out.0)
-                    || spells_image_since(&self.emitted_content, given_out.1);
+                    || spells_image_since(&self.emitted_content, given_out.1)
+                    || self.completes_continued_image(given_out);
             }
         }
         if !self.tracking()
@@ -416,6 +458,24 @@ impl OutputParser {
             self.emitted_reasoning = String::new();
             self.emitted_content = String::new();
         }
+    }
+
+    /// Whether the continued field's emitted text completes DeepSeek's image
+    /// placeholder from the prefix left at the end of the continued prompt.
+    fn completes_continued_image(&self, given_out: (usize, usize)) -> bool {
+        if self.continued_image_prefix == 0 {
+            return false;
+        }
+        let (text, before) = match self.continuing {
+            Some("reasoning_content") => (&self.emitted_reasoning, given_out.0),
+            Some(_) => (&self.emitted_content, given_out.1),
+            None => return false,
+        };
+        let rest = &IMAGE_PLACEHOLDER[self.continued_image_prefix..];
+        // `<` occurs only at byte 0 of `IMAGE_PLACEHOLDER`, so no shorter
+        // suffix of the continued prefix can start a boundary match.
+        debug_assert!(!IMAGE_PLACEHOLDER[1..].contains('<'));
+        before < rest.len() && text.starts_with(rest)
     }
 
     /// What the template or encoder renders after the prompt when the reasoning
@@ -680,7 +740,8 @@ mod tests {
         assert!(!p.resumes_exactly());
 
         // Nor past DeepSeek reasoning or content that spells the image
-        // placeholder, even when it arrives split across chunks.
+        // placeholder, even when it arrives split across chunks or completes
+        // across a continuation boundary.
         for chunks in [
             ["<｜deepseek", "_image｜>"],
             ["</think><｜deep", "seek_image｜>"],
@@ -698,6 +759,106 @@ mod tests {
             p.finish(StopCause::MaxTokens);
             assert_eq!(kept(&p), 0);
             assert!(!p.resumes_exactly());
+        }
+        for (field, existing, chunks) in [
+            ("reasoning_content", "quote <｜deepseek", ["_ima", "ge｜>"]),
+            ("content", "quote <｜deepseek", ["_ima", "ge｜>"]),
+        ] {
+            let mut p = OutputParser::new(
+                OutputConfig::deepseek_v4_1(true, None).continuing_after(field, existing),
+                PrefixedCallIds("call_".into()),
+            );
+            p.push_text(chunks[0]);
+            assert!(kept(&p) > 0);
+            p.push_text(chunks[1]);
+            assert_eq!(kept(&p), 0);
+            p.push_text(&long);
+            p.finish(StopCause::MaxTokens);
+            assert_eq!(kept(&p), 0);
+            assert!(!p.resumes_exactly());
+        }
+        // Existing text that already spells the placeholder never tracks.
+        let mut p = OutputParser::new(
+            OutputConfig::deepseek_v4_1(true, None).continuing_after("content", IMAGE_PLACEHOLDER),
+            PrefixedCallIds("call_".into()),
+        );
+        p.push_text(&long);
+        assert_eq!(kept(&p), 0);
+        p.finish(StopCause::MaxTokens);
+        assert_eq!(kept(&p), 0);
+        assert!(!p.resumes_exactly());
+    }
+
+    /// A continuation whose output completes DeepSeek's image placeholder from
+    /// the tail of the continued field is never continuable, at every character
+    /// boundary of the placeholder and for any chunking; separated by `</think>`
+    /// into different fields, or one character off, the same cut is exact.
+    #[test]
+    fn a_spelled_image_placeholder_across_continuation_boundaries_is_rejected() {
+        let image = crate::deepseek::IMAGE_PLACEHOLDER;
+        assert!(
+            !image[1..].contains('<'),
+            "boundary check assumes `<` appears only at byte 0"
+        );
+        let exact = |thinking: bool, field: &'static str, existing: &str, chunks: &[&str]| {
+            let mut p = OutputParser::new(
+                OutputConfig::deepseek_v4_1(thinking, None).continuing_after(field, existing),
+                PrefixedCallIds("call_".into()),
+            );
+            run(&mut p, chunks, StopCause::MaxTokens);
+            p.resumes_exactly()
+        };
+        for (i, _) in image.char_indices().skip(1) {
+            let (prefix, suffix) = image.split_at(i);
+            let existing = format!("quote {prefix}");
+            let suffix_chars: Vec<&str> = suffix
+                .char_indices()
+                .map(|(k, ch)| &suffix[k..k + ch.len_utf8()])
+                .collect();
+            for (thinking, field, tail) in [
+                (true, "reasoning_content", ""),
+                (true, "reasoning_content", " more thought"),
+                (true, "reasoning_content", "</think>answer"),
+                (true, "content", ""),
+                (true, "content", " more answer"),
+                (false, "content", " more answer"),
+            ] {
+                let text = format!("{suffix}{tail}");
+                assert!(
+                    !exact(thinking, field, &existing, &[&text]),
+                    "{existing:?} + {text:?} ({thinking}, {field})"
+                );
+                let mut by_char = suffix_chars.clone();
+                if !tail.is_empty() {
+                    by_char.push(tail);
+                }
+                assert!(
+                    !exact(thinking, field, &existing, &by_char),
+                    "{existing:?} + {by_char:?} ({thinking}, {field})"
+                );
+                // Changing the last character breaks the match: continuable.
+                let mut near = suffix[..suffix.len() - 1].to_string();
+                near.push('!');
+                near.push_str(tail);
+                assert!(
+                    exact(thinking, field, &existing, &[&near]),
+                    "{existing:?} + {near:?} ({thinking}, {field})"
+                );
+            }
+            // Separated by `</think>` into different fields: neither field
+            // spells the placeholder, so the cut is exact.
+            let separated = format!("</think>{suffix}");
+            assert!(
+                exact(true, "reasoning_content", &existing, &[&separated]),
+                "{existing:?} + {separated:?}"
+            );
+            // On MiMo the placeholder is ordinary text.
+            let mut p = OutputParser::new(
+                OutputConfig::new(Some(false), None).continuing_after("content", &existing),
+                PrefixedCallIds("call_".into()),
+            );
+            run(&mut p, &[suffix], StopCause::MaxTokens);
+            assert!(p.resumes_exactly());
         }
     }
 

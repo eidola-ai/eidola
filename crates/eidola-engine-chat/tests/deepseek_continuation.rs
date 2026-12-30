@@ -811,3 +811,155 @@ fn output_that_spells_the_image_placeholder_is_not_continuable() {
         );
     }
 }
+
+/// **An image placeholder completed across continuation requests is never
+/// continuable**: intermediate cuts whose joined field does not yet spell
+/// `<｜deepseek_image｜>` remain continuable (and the encoder accepts them),
+/// and the continuation whose output completes the placeholder is refused as
+/// non-continuable (matching the encoder's refusal of the joined message).
+/// Covers two-hop and three-hop splits, reasoning and answer continuations,
+/// thinking and chat mode, and ordinary tokens; a `</think>` between prefix
+/// and suffix keeps the two in separate fields and stays continuable.
+#[test]
+fn output_completing_the_image_placeholder_across_continuations_is_not_continuable() {
+    let image = deepseek::IMAGE_PLACEHOLDER;
+    let image_id = TOKENIZER.token_to_id(image).unwrap();
+    let run_tokens = |thinking: bool, continuing: Option<(&'static str, &str)>, ids: &[u32]| {
+        let config = OutputConfig::deepseek_v4_1(thinking, None);
+        let config = match continuing {
+            Some((field, existing)) => config.continuing_after(field, existing),
+            None => config,
+        };
+        let mut p = OutputParser::new(config, PrefixedCallIds("call_".into()));
+        let mut parsed = Parsed::default();
+        let mut added = Vec::new();
+        let mut decoded = 0;
+        for &id in ids {
+            let delta = p.push_token(&TOKENIZER, id).unwrap();
+            parsed.reasoning.push_str(&delta.reasoning_content);
+            parsed.content.push_str(&delta.content);
+            if !TOKENIZER.is_special(id) {
+                let len = TOKENIZER.token_bytes(id).map_or(0, <[u8]>::len);
+                decoded += len;
+                if TOKENIZER.is_added(id) {
+                    added.push(decoded - len..decoded);
+                }
+            }
+        }
+        finished(p, parsed, StopCause::MaxTokens, &added)
+    };
+
+    // Multi-hop chains: each hop is ordinary tokens, and the final hop
+    // completes `<｜deepseek_image｜>` across the continuation boundary.
+    let chains: [(bool, &[&[&str]]); 5] = [
+        // Two-hop in reasoning, ending in reasoning.
+        (true, &[&["quote ", "<｜", "deepseek"], &["_image", "｜>"]]),
+        // Two-hop in reasoning, then closing into an answer.
+        (
+            true,
+            &[
+                &["quote ", "<｜", "deepseek"],
+                &["_image", "｜>", "</think>", "answer"],
+            ],
+        ),
+        // Three-hop in reasoning.
+        (
+            true,
+            &[&["quote ", "<｜", "deep"], &["seek_"], &["image", "｜>"]],
+        ),
+        // Two-hop in content (thinking mode).
+        (
+            true,
+            &[
+                &["ok", "</think>", "quote ", "<｜", "deepseek"],
+                &["_image", "｜>", " rest"],
+            ],
+        ),
+        // Three-hop in content (chat mode).
+        (
+            false,
+            &[
+                &["quote ", "<｜", "deep"],
+                &["seek_"],
+                &["image", "｜>", " rest"],
+            ],
+        ),
+    ];
+
+    for (thinking, hops) in chains {
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut continuing: Option<(&'static str, String)> = None;
+        for (h, pieces) in hops.iter().enumerate() {
+            let ids = spelled(pieces);
+            assert!(!ids.contains(&image_id), "ordinary tokens only: {pieces:?}");
+            let parsed = run_tokens(
+                thinking,
+                continuing.as_ref().map(|(f, s)| (*f, s.as_str())),
+                &ids,
+            );
+            reasoning.push_str(&parsed.reasoning);
+            content.push_str(&parsed.content);
+            let field = field_for(&content);
+            let messages = json!([
+                {"role": "user", "content": QUESTION},
+                {"role": "assistant", "reasoning_content": reasoning, "content": content},
+            ]);
+            let encoded = deepseek::encode(&input(&messages, None), options(thinking, Some(field)));
+            let is_last = h + 1 == hops.len();
+            if is_last {
+                assert!(
+                    !parsed.exact && !parsed.exact_as_tokens,
+                    "final hop {h} of {hops:?} (thinking: {thinking}) must not be continuable"
+                );
+                assert!(
+                    matches!(encoded, Err(ChatError::UnsupportedContent(_))),
+                    "encoder must refuse joined message after hop {h}"
+                );
+            } else {
+                assert!(
+                    parsed.exact && parsed.exact_as_tokens,
+                    "intermediate hop {h} of {hops:?} (thinking: {thinking}) stays continuable"
+                );
+                assert!(
+                    encoded.is_ok(),
+                    "encoder must accept intermediate hop {h}: {encoded:?}"
+                );
+                let existing = if field == "reasoning_content" {
+                    reasoning.clone()
+                } else {
+                    content.clone()
+                };
+                continuing = Some((field, existing));
+            }
+        }
+    }
+
+    // `</think>` between prefix and suffix puts them in different fields:
+    // neither field spells the placeholder, so both parser and encoder accept.
+    let first = run_tokens(true, None, &spelled(&["quote ", "<｜", "deepseek"]));
+    assert!(first.exact && first.exact_as_tokens);
+    let second = run_tokens(
+        true,
+        Some(("reasoning_content", &first.reasoning)),
+        &spelled(&["</think>", "_image", "｜>"]),
+    );
+    assert!(second.exact && second.exact_as_tokens);
+    let messages = json!([
+        {"role": "user", "content": QUESTION},
+        {
+            "role": "assistant",
+            "reasoning_content": format!("{}{}", first.reasoning, second.reasoning),
+            "content": second.content,
+        },
+    ]);
+    assert!(deepseek::encode(&input(&messages, None), options(true, Some("content"))).is_ok());
+
+    // One character off across the boundary stays continuable.
+    let close = run_tokens(
+        true,
+        Some(("reasoning_content", &first.reasoning)),
+        &spelled(&["_imagE", "｜>"]),
+    );
+    assert!(close.exact && close.exact_as_tokens);
+}
