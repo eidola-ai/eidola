@@ -860,6 +860,8 @@ pub struct MockConfig {
     pub close_switch: CloseSwitch,
     /// Where a [`ChatBehavior::StreamingHeld`] answer waits.
     pub stream_hold: StreamHold,
+    /// While set, a catalog fetch is answered only once this hold is released.
+    pub catalog_hold: Arc<std::sync::Mutex<Option<StreamHold>>>,
     /// List [`FLAT_MODEL`], the flat-priced entry, in the catalog. Opt-in so
     /// the listings every other test pins are unchanged.
     pub list_flat_model: bool,
@@ -1297,6 +1299,7 @@ impl Default for MockConfig {
             fail_next_chat: FailNextChat::default(),
             close_switch: CloseSwitch::default(),
             stream_hold: StreamHold::default(),
+            catalog_hold: Arc::default(),
             list_flat_model: false,
             router_reasons: false,
             chat_delay_ms: 0,
@@ -2819,6 +2822,10 @@ async fn handle_conn(
         ("GET", "/v1/models") => {
             models_hits.fetch_add(1, Ordering::SeqCst);
             config.close_switch.trip_if_armed().await;
+            let held = config.catalog_hold.lock().unwrap().clone();
+            if let Some(hold) = held {
+                hold.hold().await;
+            }
             match config.models_status {
                 Some(status) => {
                     write_json(&mut stream, status, r#"{"error":"models unavailable"}"#).await?;

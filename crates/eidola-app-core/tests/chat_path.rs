@@ -1871,6 +1871,76 @@ fn a_participants_seed_rides_every_request_of_its_turns() {
     });
 }
 
+/// **A turn answers with the settings its participant had when it began.** A
+/// seed or a reasoning setting changed while the turn waits for the catalog is
+/// the next turn's.
+#[test]
+fn settings_changed_while_a_turn_prepares_are_the_next_turns() {
+    use eidola_app_core::ReasoningEffort;
+    run(|| {
+        let catalog_hold = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::OkStreaming,
+            declared_architecture: Some("Qwen38Dense27B"),
+            catalog_hold: catalog_hold.clone(),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let space = core
+            .runtime()
+            .block_on(core.create_space(None))
+            .expect("a space")
+            .id;
+        let agent = agent_of(&core, &space);
+        let settings = |seed: u32, effort: ReasoningEffort| {
+            core.update_space_participant(
+                agent.clone(),
+                eidola_app_core::ParticipantUpdate {
+                    seed: Some(Some(seed)),
+                    reasoning_effort: Some(Some(effort)),
+                    ..Default::default()
+                },
+                eidola_app_core::ExpectedScope::Any,
+            )
+        };
+        core.runtime()
+            .block_on(settings(1, ReasoningEffort::Low))
+            .expect("the first settings");
+
+        let hold = chat_harness::StreamHold::default();
+        *catalog_hold.lock().unwrap() = Some(hold.clone());
+        core.runtime().block_on(async {
+            let turn = core.chat("first".into(), MODEL.into(), Some(space.clone()));
+            let edit = async {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while hold.waiting() == 0 {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the turn never asked for the catalog"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                settings(2, ReasoningEffort::High)
+                    .await
+                    .expect("the settings change while the turn waits");
+                hold.release();
+            };
+            let (answered, ()) = tokio::join!(turn, edit);
+            answered.expect("the held turn");
+        });
+        core.runtime()
+            .block_on(core.chat("second".into(), MODEL.into(), Some(space.clone())))
+            .expect("the next turn");
+
+        let sent = mock.chat_bodies();
+        assert_eq!(sent.len(), 2);
+        for (body, seed, effort) in [(&sent[0], 1, "low"), (&sent[1], 2, "high")] {
+            assert_eq!(body["seed"], seed, "{body}");
+            assert_eq!(body["reasoning_effort"], effort, "{body}");
+        }
+    });
+}
+
 /// A participant's seed is held to what every backend takes as one: past
 /// `MAX_PARTICIPANT_SEED`, the edit is refused as a setting out of range
 /// before anything is written, the rest of the edit included.
