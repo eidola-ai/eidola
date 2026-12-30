@@ -8,7 +8,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use super::manifest::{self, CheckedCachePolicy, CheckedModel, CheckedWeights};
+use super::file::{PromptCache, Weights};
+use super::manifest::{self, CheckedModel};
 use super::*;
 use eidola_common::engine_deployment;
 use eidola_common::test_fixtures::{DeploymentFixture, FixtureTee, edit, edit_all};
@@ -275,12 +276,12 @@ fn the_fixture_deployment_is_accepted() {
         vec![CheckedModel {
             id: MODEL.to_string(),
             architecture: engine_deployment::Architecture::MimoV26Flash,
-            weights: CheckedWeights {
+            weights: Weights {
                 sha256: "3".repeat(64),
                 repo: "example/fixture-model".to_string(),
                 revision: "4".repeat(40),
             },
-            prompt_cache: CheckedCachePolicy {
+            prompt_cache: PromptCache {
                 enabled: true,
                 idle_ttl_secs: 900,
                 max_age_secs: 7200,
@@ -732,24 +733,21 @@ fn the_prompt_cache_policy_is_the_configs() {
     );
     refused(
         &tree,
-        "but the config sets CheckedCachePolicy { enabled: true, idle_ttl_secs: 600",
+        "but the config sets PromptCache { enabled: true, idle_ttl_secs: 600",
     );
 
     let mut tree = Tree::fixture();
     tree.deployment()["prompt_cache"]["max_age_secs"] = 3600.into();
     refused(
         &tree,
-        "but the config sets CheckedCachePolicy { enabled: true, idle_ttl_secs: 900, max_age_secs: 7200",
+        "but the config sets PromptCache { enabled: true, idle_ttl_secs: 900, max_age_secs: 7200",
     );
 
     let mut tree = Tree::fixture();
     tree.edit_config("PREFIX_CACHE: \"true\"", "PREFIX_CACHE: \"false\"");
     refused(&tree, "ENGINE_KV_HOST_BYTES must be 0");
     tree.edit_config("KV_HOST_BYTES: \"34359738368\"", "KV_HOST_BYTES: \"0\"");
-    refused(
-        &tree,
-        "but the config sets CheckedCachePolicy { enabled: false",
-    );
+    refused(&tree, "but the config sets PromptCache { enabled: false");
 
     let mut tree = Tree::fixture();
     tree.deployment()["prompt_cache"]["idle_ttl_secs"] = 9000.into();
@@ -1592,6 +1590,20 @@ fn allocations_are_capped_and_sizing_is_not_pinned() {
         &tree,
         ": KERNELS_DIR must be a clean absolute path inside the image",
     );
+}
+
+/// The file spells each member in full: a form the typed parse would read as
+/// the same pin (a `null` for an absent member, an array for an object) is
+/// still refused.
+#[test]
+fn the_file_is_spelled_as_it_is_written() {
+    let mut tree = Tree::fixture();
+    tree.deployment()["prompt_cache"] = serde_json::json!([true, 900, 7200]);
+    refused(&tree, "must spell every member in full");
+
+    let mut tree = Tree::fixture();
+    tree.deployment()["pin"]["expected_gpus"] = serde_json::Value::Null;
+    refused(&tree, "must spell every member in full");
 }
 
 /// The shim forwards to the port the node listens on, on every interface.

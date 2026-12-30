@@ -1,7 +1,9 @@
 //! Wiring for the local_gateway example only. No production runtime switch.
 //! The real catalog weights remain mandatory; only this one model's launch
 //! identity, roots and storage policy describe the development machine.
-use super::{AttestationRoots, ClientFactory, EngineModel, attesting_client_factory};
+use super::{
+    AttestationRoots, ClientFactory, EngineModel, ModelDeployment, attesting_client_factory,
+};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use std::path::Path;
 use tinfoil_verifier::measurement::SevSnpPin;
@@ -17,16 +19,16 @@ pub fn models() -> Result<Vec<EngineModel>, String> {
     }
     let model = &mut models[0];
     model.development = true;
-    model.deployments = vec![DEPLOYMENT.into()];
-    model.deployment_labels = vec!["local-cpu".into()];
-    model.pins = vec![
-        tinfoil_verifier::AllowedMeasurement::sev_snp(SevSnpPin {
+    model.deployments = vec![ModelDeployment {
+        config_sha256: DEPLOYMENT.into(),
+        label: "local-cpu".into(),
+        pin: tinfoil_verifier::AllowedMeasurement::sev_snp(SevSnpPin {
             measurement: MEASUREMENT.into(),
             host_data: DEPLOYMENT.into(),
             guest_policy: "0x30133".into(),
         })
         .with_expected_gpus(0),
-    ];
+    }];
     Ok(models)
 }
 
