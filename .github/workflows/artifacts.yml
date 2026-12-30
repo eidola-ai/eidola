@@ -2469,7 +2469,7 @@ jobs:
   #    never manifest rows: they are checked by rebuilding the signed app
   #    from the unsigned build and the detached signatures. None of these
   #    jobs is an ancestor of `artifact-manifest`
-  #    (`scripts/check-manifest-determinism.sh`).
+  #    (`crates/release-tool/tests/artifact_manifest_ancestry.rs`).
   #
   # Nothing here signs the manifest, and no job here holds `id-token: write`.
   # Clients pin the identity of `sign-release.yml`, which `dispatch-signing`

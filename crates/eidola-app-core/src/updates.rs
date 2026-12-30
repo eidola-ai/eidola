@@ -1379,7 +1379,7 @@ fn describe_cvm_version(v: &serde_json::Value) -> String {
 /// A row's fields are an exact set, not a minimum. An unrecognized field is
 /// a structural change to what the release is claiming — the same reading
 /// this module already gives an unrecognized top-level or enclave field,
-/// and the same rule `scripts/check-manifest-determinism.sh` enforces on
+/// and the same rule `scripts/check-manifest-determinism.py` enforces on
 /// the committed manifest. A verifier that accepted extras would let an
 /// authentic release grow a per-row claim (an Apple hash, a Team ID) that
 /// no user ever reviewed.

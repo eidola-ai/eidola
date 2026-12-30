@@ -512,12 +512,11 @@ release-sign-macos tag *args:
 
 # --- CI / Release ---
 
-# Assert no key-dependent value can reach artifact-manifest.json: the
-# per-type field allow-list, the signing-material key deny-list, and the
-# job-graph rule that keeps signing out of the manifest's inputs. Runs the
-# bad fixtures too, so the check is proven to still bite.
+# Hold artifact-manifest.json to values anyone can regenerate without a key:
+# the per-type field allow-list and the signing-material key deny-list. Runs
+# its fixtures too, so the check is proven to still bite.
 check-manifest-determinism:
-    ./scripts/check-manifest-determinism.sh
+    python3 -I scripts/check-manifest-determinism.py
 
 # Pack a directory tree into the macOS shipping container, byte for byte —
 # the re-zip half of forward verification, for the tree `just verify-apple`

@@ -125,8 +125,7 @@ if [[ ! -d "$DIR" ]]; then
   echo "error: no such directory: $DIR" >&2
   exit 2
 fi
-# One grader, as in scripts/check-manifest-determinism.sh, and for the same
-# reasons: it reads and reports, it hashes with the stdlib, and it is the
+# One grader: it reads and reports, it hashes with the stdlib, and it is the
 # interpreter every platform here already has. It announces that it ran, so
 # an empty report cannot be mistaken for a dead script.
 out="$(

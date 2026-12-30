@@ -20,7 +20,7 @@ run() {
 }
 
 # Release manifests and trust inputs.
-run ./scripts/check-manifest-determinism.sh
+run python3 -I scripts/check-manifest-determinism.py
 run ./scripts/artifact-manifest.sh check-complete
 run ./scripts/test-manifest-composition.sh
 run python3 -I scripts/test-manifest-client-jobs.py

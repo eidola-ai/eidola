@@ -417,8 +417,8 @@ mod tests {
 
     #[test]
     fn the_determinism_gate_s_accepted_fixture_reads_here_too() {
-        // `scripts/check-manifest-determinism.sh` computes the digest in
-        // Python and accepts this file; the client must read the same row
+        // `scripts/check-manifest-determinism.py` computes the digest too and
+        // accepts this file; the client must read the same row
         // the same way, or the gate and the client disagree on the shape.
         let bytes = include_bytes!(
             "../../../../../scripts/fixtures/manifest-determinism/good-schema-7-emitted.json"
