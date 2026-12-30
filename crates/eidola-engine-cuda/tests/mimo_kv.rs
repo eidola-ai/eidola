@@ -52,7 +52,7 @@ fn filled(su: &common::Setup, store: &mut KvStore, rng: &mut Lcg) -> Vec<Vec<Vec
 }
 
 #[test]
-fn zero_and_copy_touch_exactly_their_blocks() {
+fn zeros_touch_exactly_their_blocks() {
     let Some(su) = setup() else { return };
     let mut store = KvStore::new(&su.gpu, geometry(), 3, 8, 0).unwrap();
     let mut rng = Lcg(3);
@@ -62,26 +62,13 @@ fn zero_and_copy_touch_exactly_their_blocks() {
             &su.gpu,
             &[
                 Maintenance::Zero { group: 1, block: 2 },
-                Maintenance::Copy {
-                    group: 0,
-                    src: 4,
-                    dst: 1,
-                },
-                // Order matters: copy a block, then zero its source.
-                Maintenance::Copy {
-                    group: 1,
-                    src: 3,
-                    dst: 4,
-                },
-                Maintenance::Zero { group: 1, block: 3 },
+                Maintenance::Zero { group: 0, block: 4 },
             ],
             &[],
         )
         .unwrap();
     want[1][2].fill(0);
-    want[0][1] = want[0][4].clone();
-    want[1][4] = want[1][3].clone();
-    want[1][3].fill(0);
+    want[0][4].fill(0);
     for (g, blocks) in want.iter().enumerate() {
         for (b, data) in blocks.iter().enumerate() {
             assert!(

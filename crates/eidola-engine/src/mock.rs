@@ -1000,9 +1000,6 @@ impl MockExecutor {
                 pool.zero_host(host);
                 self.host_zero_log.push((steps, group, host));
             }
-            Maintenance::Copy { group, .. } if group == index => {
-                return Err(ExecutorError("a copy names the state pool".into()));
-            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -1104,8 +1101,7 @@ impl Executor for MockExecutor {
                 continue;
             }
             let bs = match *m {
-                Maintenance::Copy { group, .. }
-                | Maintenance::Zero { group, .. }
+                Maintenance::Zero { group, .. }
                 | Maintenance::Encrypt { group, .. }
                 | Maintenance::Decrypt { group, .. }
                 | Maintenance::Demote { group, .. }
@@ -1137,15 +1133,6 @@ impl Executor for MockExecutor {
                         ExecutorError(format!("maintenance names key {key}, not in the step"))
                     })?;
                     self.crypt(group, block, key, &nonce, encrypt)?;
-                }
-                Maintenance::Copy { group, src, dst } => {
-                    let g = &mut self.memory[group as usize];
-                    g.copy_within(
-                        src as usize * bs..(src as usize + 1) * bs,
-                        dst as usize * bs,
-                    );
-                    let e = &mut self.encrypted[group as usize];
-                    e[dst as usize] = e[src as usize];
                 }
                 Maintenance::Demote { group, block, host } => {
                     let (g, b, h) = (group as usize, block as usize, host as usize);

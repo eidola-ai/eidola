@@ -152,10 +152,6 @@ impl Blocks for StatePool {
         out.push(self.tags[b as usize]);
         out
     }
-
-    fn copy(&mut self, _src: u32, _dst: u32) {
-        panic!("a copy names the state pool");
-    }
 }
 
 /// One slot's state between steps: its base and its tail.

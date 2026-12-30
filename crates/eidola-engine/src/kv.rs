@@ -372,7 +372,7 @@ struct PendingCrypt {
 /// What [`KvManager::take_pending`] hands to the next step.
 #[derive(Debug, Default)]
 pub struct PendingWork {
-    /// Maintenance, in order: zeros, copies and slot resets as queued, then the
+    /// Maintenance, in order: zeros and slot resets as queued, then the
     /// encryptions and decryptions (each naming a block no other operation here names).
     pub maintenance: Vec<Maintenance>,
     /// Table updates, in order.

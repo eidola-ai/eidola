@@ -154,14 +154,6 @@ impl Blocks for BytePool {
         out
     }
 
-    fn copy(&mut self, src: u32, dst: u32) {
-        let (w, c) = (self.words(src), self.cells(src));
-        let (to_w, to_c) = (self.words(dst).start, self.cells(dst).start);
-        self.data.copy_within(w, to_w);
-        self.tags.copy_within(c, to_c);
-        self.encrypted[dst as usize] = self.encrypted[src as usize];
-    }
-
     fn transfer(from: &Self, src: u32, to: &mut Self, dst: u32) {
         assert_eq!(
             (from.cell_words, from.cells_per_block),

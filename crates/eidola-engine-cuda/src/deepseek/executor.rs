@@ -571,7 +571,7 @@ impl DsCudaExecutor {
         let groups = u32::try_from(self.spec.kv_groups.len()).expect("a handful of groups");
         for m in &step.maintenance {
             let (group, key) = match *m {
-                Maintenance::Zero { group, .. } | Maintenance::Copy { group, .. } => (group, None),
+                Maintenance::Zero { group, .. } => (group, None),
                 Maintenance::ResetSlot { .. } => continue,
                 Maintenance::SaveState { .. } => {
                     return Err(CudaError::new("a state saved for a model without state"));
@@ -608,10 +608,6 @@ impl DsCudaExecutor {
                 Maintenance::Zero { group, block } => {
                     let (n, g) = self.net_mut(group);
                     n.kv.zero(n.dev.as_ref(), g, block)?;
-                }
-                Maintenance::Copy { group, src, dst } => {
-                    let (n, g) = self.net_mut(group);
-                    n.kv.copy(n.dev.as_ref(), g, src, dst)?;
                 }
                 Maintenance::ResetSlot { slot } => {
                     self.encoder.kv.reset_slot(slot);
@@ -1998,30 +1994,15 @@ mod tests {
         }
     }
 
-    /// A zeroed block's tags go with its bytes, and a copy carries them.
+    /// A zeroed block's tags go with its bytes.
     #[test]
-    fn tags_follow_zero_and_copy() {
+    fn tags_follow_a_zero() {
         let tokens: Vec<u32> = (0..10).collect();
         let mut x = executor();
         x.execute(&later_row(&x, 0, &tokens, 0)).unwrap();
-        // Every group's second block moves to block 7.
-        let mut s = later_row(&x, 10, &[3], 10);
-        s.maintenance = (0..4)
-            .map(|group| Maintenance::Copy {
-                group,
-                src: 2,
-                dst: 7,
-            })
-            .collect();
-        for u in s.table_updates.iter_mut().filter(|u| u.index == 1) {
-            u.block = 7;
-        }
-        x.execute(&s).unwrap();
+        x.execute(&later_row(&x, 10, &[3], 10)).unwrap();
         // Zeroed, the first block no longer holds the context.
         let mut s = later_row(&x, 11, &[4], 11);
-        for u in s.table_updates.iter_mut().filter(|u| u.index == 1) {
-            u.block = 7;
-        }
         s.maintenance = vec![Maintenance::Zero { group: 3, block: 1 }];
         let e = x.execute(&s).unwrap_err();
         assert!(e.0.contains("no step computed"), "{e}");

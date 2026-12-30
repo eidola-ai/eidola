@@ -182,28 +182,20 @@ fn reset_slot_scrubs_model_state_and_nothing_else() {
     assert!(!e.slot_state_is_zero(1), "other slots untouched");
 }
 
-/// A block copied to a fresh slot carries the drafter's boundary tap with it: the fresh
-/// slot continues exactly like the original one, in the same batch, and both equal the
-/// dense oracle.
+/// A block two slots map carries the drafter's boundary tap for both: the second slot
+/// continues exactly like the first, in the same batch, and both equal the dense oracle.
 #[test]
-fn copied_blocks_and_boundary_taps_resume_exactly() {
+fn shared_blocks_and_boundary_taps_resume_exactly() {
     let mut e = executor();
     e.execute(&step(&[prefill(0, &TOKS[..4])], vec![], map(&e, 0, 0, 1)))
         .unwrap();
-    let copy: Vec<Maintenance> = (0..groups(&e))
-        .map(|group| Maintenance::Copy {
-            group,
-            src: 1,
-            dst: 3,
-        })
-        .collect();
     let mut updates = map(&e, 0, 1, 2);
-    updates.extend(map(&e, 1, 0, 3));
+    updates.extend(map(&e, 1, 0, 1));
     updates.extend(map(&e, 1, 1, 4));
     let out = e
         .execute(&step(
             &[decode(0, 4, TOKS[4], 2), decode(1, 4, TOKS[4], 2)],
-            copy,
+            vec![],
             updates,
         ))
         .unwrap();

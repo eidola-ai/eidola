@@ -142,10 +142,15 @@ fn crypt_membership_preserves_batches_with_linear_comparison_bound() {
         crypt(0, 1, true, 1),
         crypt(1, 1, false, 0),
         crypt(2, 1, true, 0),
-        Maintenance::Copy {
+        Maintenance::Demote {
             group: 0,
-            src: 1,
-            dst: 2,
+            block: 1,
+            host: 2,
+        },
+        Maintenance::Promote {
+            group: 0,
+            host: 2,
+            block: 2,
         },
         Maintenance::Zero { group: 0, block: 3 },
         crypt(0, 1, false, 1),

@@ -38,8 +38,6 @@ pub(crate) trait Blocks {
     /// The block's image as words, in [`Blocks::crypt`]'s order.
     fn image(&self, block: u32) -> Vec<u32>;
 
-    fn copy(&mut self, src: u32, dst: u32);
-
     /// Copies block `src` of `from` over block `dst` of `to`, a pool of the same layout:
     /// its whole image and whether it is encrypted.
     fn transfer(from: &Self, src: u32, to: &mut Self, dst: u32)
@@ -230,9 +228,6 @@ pub(crate) trait Maintained {
             match *m {
                 Maintenance::SaveState { slot, len, buffer } => self.save_state(slot, len, buffer),
                 Maintenance::ResetSlot { slot } => self.reset_slot(slot),
-                Maintenance::Copy { group, src, dst } => {
-                    self.group_mut(group).device_mut().copy(src, dst);
-                }
                 Maintenance::Zero { group, block } => {
                     self.group_mut(group).device_mut().zero(block);
                     if let Some((log, n)) = self.log() {

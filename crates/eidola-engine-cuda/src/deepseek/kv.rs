@@ -584,24 +584,6 @@ impl KvStore {
         unsafe { dev.zero(addr, bytes) }
     }
 
-    pub fn copy(&mut self, dev: &dyn Device, g: usize, src: u32, dst: u32) -> Result<()> {
-        if src == dst {
-            return Ok(());
-        }
-        let ((from, bytes), (to, _)) = (self.block_range(g, src), self.block_range(g, dst));
-        let gs = &mut self.groups[g];
-        gs.encrypted[dst as usize] = gs.encrypted[src as usize];
-        let per = gs.block_tags();
-        if let Some(t) = &mut gs.tags {
-            t.copy_within(
-                src as usize * per..(src as usize + 1) * per,
-                dst as usize * per,
-            );
-        }
-        // SAFETY: two distinct blocks of the pool.
-        unsafe { dev.copy(to, from, bytes) }
-    }
-
     /// Encrypts or decrypts a block in place. Panics on encrypting an encrypted block or
     /// decrypting a plaintext one, as the reference executor does.
     pub fn crypt(

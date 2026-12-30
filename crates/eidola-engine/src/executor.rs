@@ -18,7 +18,7 @@
 //!
 //! [`Executor::execute`] runs exactly this sequence, with no host interaction in between:
 //!
-//! 1. `maintenance`, in the order given ([`Maintenance::Copy`], [`Maintenance::Zero`],
+//! 1. `maintenance`, in the order given ([`Maintenance::Zero`],
 //!    [`Maintenance::ResetSlot`], [`Maintenance::Encrypt`], [`Maintenance::Decrypt`],
 //!    the host tier's [`Maintenance::Demote`], [`Maintenance::Promote`] and
 //!    [`Maintenance::ZeroHost`], and a recurrent state's [`Maintenance::SaveState`]). Every operation on a block takes effect after the
@@ -235,7 +235,7 @@
 //!   Maintenance names the pool by `group ==`
 //!   [`ModelSpec::state_pool`](crate::spec::ModelSpec::state_pool): `Zero`, `Encrypt`,
 //!   `Decrypt`, `Demote`, `Promote` and `ZeroHost` act on a buffer's whole image as on a
-//!   block's. `Copy` and table updates never name it.
+//!   block's. Table updates never name it.
 //! * **Base and tail.** Each row names its base ([`StateRow`]): a buffer holding the
 //!   state at `base_len`, a block boundary at most the row's `context_len`. The executor
 //!   keeps per slot the inputs of the positions past the base that earlier rows of the
@@ -360,15 +360,6 @@ pub type Slot = u32;
 /// Memory maintenance, executed before the forward in the order given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Maintenance {
-    /// Copy every layer's KV of `src` into `dst` within `group`.
-    Copy {
-        /// KV group index.
-        group: u32,
-        /// Source block.
-        src: u32,
-        /// Destination block.
-        dst: u32,
-    },
     /// Overwrite every byte of `block` in every layer of `group` with zeros. Issued for every
     /// physical block that stops holding live data (freed by a sequence or evicted from the
     /// prefix cache), before it can be handed to anyone else.

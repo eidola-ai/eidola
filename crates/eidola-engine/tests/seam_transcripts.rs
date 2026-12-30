@@ -62,7 +62,6 @@ fn render_step(step: &StepInput) -> String {
     write!(s, "bucket {} {};", b.max_seqs, b.max_tokens).unwrap();
     for m in &step.maintenance {
         match *m {
-            Maintenance::Copy { group, src, dst } => write!(s, "copy {group} {src} {dst};"),
             Maintenance::Zero { group, block } => write!(s, "zero {group} {block};"),
             Maintenance::ResetSlot { slot } => write!(s, "reset {slot};"),
             Maintenance::Encrypt {

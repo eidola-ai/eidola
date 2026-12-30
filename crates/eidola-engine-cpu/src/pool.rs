@@ -289,21 +289,6 @@ impl Blocks for Pool {
         out
     }
 
-    fn copy(&mut self, src: u32, dst: u32) {
-        let (rpb, w, tw) = (
-            self.rows_per_block(),
-            self.layout.row_width(),
-            self.layout.tap_width,
-        );
-        let (s, d) = (src as usize, dst as usize);
-        self.data
-            .copy_within(s * rpb * w..(s + 1) * rpb * w, d * rpb * w);
-        self.tags.copy_within(s * rpb..(s + 1) * rpb, d * rpb);
-        self.taps.copy_within(s * tw..(s + 1) * tw, d * tw);
-        self.tap_tags[d] = self.tap_tags[s];
-        self.encrypted[d] = self.encrypted[s];
-    }
-
     fn transfer(from: &Self, src: u32, to: &mut Self, dst: u32) {
         assert_eq!(
             from.layout, to.layout,
