@@ -12,6 +12,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use common::*;
 use eidola_common::engine_protocol::{CACHED_PREFIX_QUANTUM, declarable_cached_tokens};
 use eidola_engine::engine::{CacheScope, FinishReason, Request, SchedulerConfig};
+use eidola_engine::kv::Prefix;
 use eidola_engine::mock::{DecoderChain, Geometry, MockConfig, deepseek_like_spec, with_host_tier};
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::secret::{BootKey, CacheKey, SaltDeriver};
@@ -909,7 +910,7 @@ fn a_required_prefix_is_judged_as_admission_would() {
     ];
     let mut id = 10;
     for (prompt, hit) in cases {
-        let looked = h.eng.kv().lookup(&salt(1), &prompt, h.now);
+        let looked = h.eng.kv().lookup(Prefix::plain(&salt(1), &prompt), h.now);
         assert_eq!(looked, hit);
         if hit + 1 < prompt.len() as u32 {
             let before = (format!("{:?}", h.eng.kv()), h.eng.executor().steps());

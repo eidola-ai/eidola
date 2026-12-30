@@ -493,6 +493,28 @@ struct Chain {
     reach: u32,
 }
 
+/// What the prefix cache is asked about: a sequence's tokens, under the lineage whose salt
+/// keys them and, with a chunk grid, the methods its positions run
+/// ([`crate::span`]). A sequence with a method map has cache keys that carry its positions'
+/// methods, and resumes only from a boundary legal under its map.
+#[derive(Clone, Copy, Debug)]
+pub struct Prefix<'a> {
+    pub lineage: &'a Lineage,
+    pub tokens: &'a [u32],
+    pub methods: Option<&'a MethodMap>,
+}
+
+impl<'a> Prefix<'a> {
+    /// The prefix of a sequence without a method map.
+    pub fn plain(lineage: &'a Lineage, tokens: &'a [u32]) -> Self {
+        Self {
+            lineage,
+            tokens,
+            methods: None,
+        }
+    }
+}
+
 /// The last boundary at or before block boundary `b` (in blocks) legal under `methods`.
 fn legal_block(methods: Option<&MethodMap>, bs: u32, b: u32) -> u32 {
     methods.map_or(b, |m| m.legal_at_or_before(b * bs) / bs)
@@ -757,53 +779,40 @@ impl KvManager {
     }
 
     /// Admits a sequence: takes a slot, looks up the longest valid prefix-cache hit for
-    /// `tokens` (never covering the last token, which must be recomputed to produce
+    /// `prefix` (never covering the last token, which must be recomputed to produce
     /// logits), maps the hit blocks, and returns the number of cached positions. `None` if
     /// no slot is free.
     ///
     /// `prompt_len` is the length of the original prompt (it fixes the regeneration hit
     /// point whose window is retained). A keyed sequence (`retain`) whose chain matches
-    /// cached blocks beyond its hit also records that boundary as its branch point.
+    /// cached blocks beyond its hit also records that boundary as its branch point. Under
+    /// a method map, both are the last legal boundaries at or before where they would be.
     ///
-    /// Hit blocks that were idle are decrypted (queued) under `lineage`'s key, which the
+    /// Hit blocks that were idle are decrypted (queued) under the lineage's key, which the
     /// sequence holds until it is released.
     pub fn admit(
         &mut self,
         id: SeqId,
-        lineage: Lineage,
+        prefix: Prefix,
         retain: bool,
-        tokens: &[u32],
         prompt_len: u32,
         now: Millis,
     ) -> Option<u32> {
-        self.admit_with(id, lineage, retain, tokens, prompt_len, None, now)
-    }
-
-    /// [`KvManager::admit`] for a sequence with a method map ([`crate::span`]): its cache
-    /// keys carry its positions' methods, its hit resumes only from a boundary legal under
-    /// its map, and its branch and regeneration points are the last legal boundaries at or
-    /// before where they would be.
-    #[allow(clippy::too_many_arguments)]
-    pub fn admit_with(
-        &mut self,
-        id: SeqId,
-        lineage: Lineage,
-        retain: bool,
-        tokens: &[u32],
-        prompt_len: u32,
-        methods: Option<MethodMap>,
-        now: Millis,
-    ) -> Option<u32> {
+        let Prefix {
+            lineage,
+            tokens,
+            methods,
+        } = prefix;
         assert!(!tokens.is_empty(), "a sequence needs at least one token");
         assert!(!self.seqs.contains_key(&id), "sequence admitted twice");
         let slot = self.free_slots.pop()?;
         self.reset_slot(slot);
         let groups = self.kv_groups;
         let bs = self.block_size;
-        let regen = legal_block(methods.as_ref(), bs, (prompt_len.max(1) - 1) / bs);
+        let regen = legal_block(methods, bs, (prompt_len.max(1) - 1) / bs);
         let mut seq = SeqKv {
             slot,
-            lineage,
+            lineage: lineage.clone(),
             retain,
             hashes: Vec::new(),
             entries: Vec::new(),
@@ -821,20 +830,19 @@ impl KvManager {
                 attached: Vec::new(),
                 regen,
             }),
-            methods,
+            methods: methods.cloned(),
         };
 
         if self.policy.enabled {
-            let (mut hashes, mut chain, expired) =
-                self.match_chain(&seq.lineage, tokens, seq.methods.as_ref(), Some(now));
-            let branch = legal_block(seq.methods.as_ref(), bs, chain.len() as u32);
+            let (mut hashes, mut chain, expired) = self.match_chain(prefix, Some(now));
+            let branch = legal_block(methods, bs, chain.len() as u32);
             // The hit is the one `lookup` reports, decided before anything changes: the
             // longest whose demoted blocks the device can take back. Removing the expired
             // subtree below only frees blocks, so its promotions still fit (the few it
             // frees that reclaiming could not, such as a block a promotion earlier in the
             // step lands in, are not counted: the hit can only come out shorter).
-            let covered = self.covered_hit(&chain, seq.methods.as_ref());
-            let mut m = self.mappable_hit(&chain, covered, seq.methods.as_ref());
+            let covered = self.covered_hit(&chain, methods);
+            let mut m = self.mappable_hit(&chain, covered, methods);
             if let Some(eid) = expired {
                 self.remove_subtree(eid);
             }
@@ -852,7 +860,7 @@ impl KvManager {
                     // shortened while the device cannot take its blocks.
                     while m > 0 && !self.promote_hit(&chain, m) {
                         m -= 1;
-                        while m > 0 && !self.hit_at(&chain, m, seq.methods.as_ref()) {
+                        while m > 0 && !self.hit_at(&chain, m, methods) {
                             m -= 1;
                         }
                     }
@@ -923,54 +931,33 @@ impl KvManager {
         Some(cached)
     }
 
-    /// The prefix-cache hit [`KvManager::admit`] would map for `tokens` under `lineage`'s
-    /// salt, in positions, given a free slot: demoted blocks count as present only as far
+    /// The prefix-cache hit [`KvManager::admit`] would map for `prefix`, in
+    /// positions, given a free slot: demoted blocks count as present only as far
     /// as the device can take them back, which is exactly the hit admission promotes and
     /// maps. A pure lookup: no expired entry is removed, no LRU position or retention point
     /// moves, and no block is mapped, promoted, decrypted, evicted, demoted or computed, so
     /// a request refused for a short hit leaves the cache exactly as it found it.
-    pub fn lookup(&self, lineage: &Lineage, tokens: &[u32], now: Millis) -> u32 {
-        self.lookup_with(lineage, tokens, None, now)
-    }
-
-    /// [`KvManager::lookup`] for a sequence with a method map.
-    pub fn lookup_with(
-        &self,
-        lineage: &Lineage,
-        tokens: &[u32],
-        methods: Option<&MethodMap>,
-        now: Millis,
-    ) -> u32 {
-        if !self.policy.enabled || tokens.is_empty() {
+    pub fn lookup(&self, prefix: Prefix, now: Millis) -> u32 {
+        if !self.policy.enabled || prefix.tokens.is_empty() {
             return 0;
         }
-        let (_, chain, _) = self.match_chain(lineage, tokens, methods, Some(now));
-        let covered = self.covered_hit(&chain, methods);
-        self.mappable_hit(&chain, covered, methods) * self.block_size
+        let (_, chain, _) = self.match_chain(prefix, Some(now));
+        let covered = self.covered_hit(&chain, prefix.methods);
+        self.mappable_hit(&chain, covered, prefix.methods) * self.block_size
     }
 
-    /// Marks the snapshot the hit [`KvManager::lookup`] would find for `tokens` resumes
+    /// Marks the snapshot the hit [`KvManager::lookup`] would find for `prefix` resumes
     /// from as awaited, for a request that waits to be admitted: it is then reclaimed
     /// after every snapshot that is not. Returns the claim, `None` for a model without
     /// state or a prompt with no hit. Expiry is not checked: an expired entry is only
     /// ordered later until the next sweep removes it.
-    pub fn await_snapshot(&mut self, lineage: &Lineage, tokens: &[u32]) -> Option<AwaitedSnapshot> {
-        self.await_snapshot_with(lineage, tokens, None)
-    }
-
-    /// [`KvManager::await_snapshot`] for a sequence with a method map.
-    pub fn await_snapshot_with(
-        &mut self,
-        lineage: &Lineage,
-        tokens: &[u32],
-        methods: Option<&MethodMap>,
-    ) -> Option<AwaitedSnapshot> {
+    pub fn await_snapshot(&mut self, prefix: Prefix) -> Option<AwaitedSnapshot> {
         self.state?;
-        if !self.policy.enabled || tokens.is_empty() {
+        if !self.policy.enabled || prefix.tokens.is_empty() {
             return None;
         }
-        let (_, chain, _) = self.match_chain(lineage, tokens, methods, None);
-        let m = self.covered_hit(&chain, methods);
+        let (_, chain, _) = self.match_chain(prefix, None);
+        let m = self.covered_hit(&chain, prefix.methods);
         let eid = *chain.get((m as usize).checked_sub(1)?)?;
         self.entries
             .get_mut(&eid)
@@ -993,16 +980,19 @@ impl KvManager {
         self.claims
     }
 
-    /// The salted chain of `tokens`' full blocks before its last token, and the cached
+    /// The salted chain of `prefix`'s full blocks before its last token, and the cached
     /// entries it matches from the root, stopping at the first missing one or, given a
     /// time, the first expired one (returned, for the caller to remove).
     fn match_chain(
         &self,
-        lineage: &Lineage,
-        tokens: &[u32],
-        methods: Option<&MethodMap>,
+        prefix: Prefix,
         now: Option<Millis>,
     ) -> (Vec<BlockHash>, Vec<EntryId>, Option<EntryId>) {
+        let Prefix {
+            lineage,
+            tokens,
+            methods,
+        } = prefix;
         let bs = self.block_size;
         let cap_blocks = (tokens.len() as u32 - 1) / bs;
         let mut hashes = Vec::new();
@@ -3131,7 +3121,7 @@ mod tests {
         let spec = mimo_like_spec(Geometry::default(), 6, 6);
         let mut kv = KvManager::new(&spec, CachePolicy::default());
         let tokens: Vec<u32> = (0..40).collect();
-        kv.admit(1, salt(), true, &tokens, 40, 0);
+        kv.admit(1, Prefix::plain(&salt(), &tokens), true, 40, 0);
         assert!(kv.allocate(1, 17));
         kv.take_pending();
         kv.commit(1, 17, &tokens, 0);
@@ -3173,25 +3163,25 @@ mod tests {
         );
         let tokens: Vec<u32> = (0..8).collect();
         let mut kv = KvManager::new(&spec, CachePolicy::default());
-        kv.admit(1, salt(), false, &tokens[..7], 7, 0);
+        kv.admit(1, Prefix::plain(&salt(), &tokens[..7]), false, 7, 0);
         assert!(kv.allocate(1, 7));
         assert_eq!(kv.chain_row(1, 0, 7, 6), 0);
         kv.commit(1, 7, &tokens, 0);
         kv.release(1, Release::Preempt, 0);
         kv.check_invariants();
-        assert_eq!(kv.lookup(&salt(), &tokens, 0), 4);
+        assert_eq!(kv.lookup(Prefix::plain(&salt(), &tokens), 0), 4);
 
         // A target past the reach starts a triangle instead: its top layer at 7, so a
         // first chunk of 6 leaves no chain layer whole before boundary 4, and a
         // preemption there retains no point.
         let tokens: Vec<u32> = (100..111).collect();
-        kv.admit(2, lineage(3), false, &tokens, 11, 0);
+        kv.admit(2, Prefix::plain(&lineage(3), &tokens), false, 11, 0);
         assert!(kv.allocate(2, 6));
         assert_eq!(kv.chain_row(2, 0, 6, 10), 7);
         kv.commit(2, 6, &tokens, 0);
         kv.release(2, Release::Preempt, 0);
         kv.check_invariants();
-        assert_eq!(kv.lookup(&lineage(3), &tokens, 0), 0);
+        assert_eq!(kv.lookup(Prefix::plain(&lineage(3), &tokens), 0), 0);
     }
 
     /// Evicting the leaf of a long conversation cascades through every ancestor that is
@@ -3212,18 +3202,18 @@ mod tests {
         let mut kv = KvManager::new(&spec, CachePolicy::default());
         let tokens: Vec<u32> = (0..BLOCKS * 16 + 1).map(|i| i % 31).collect();
         let len = tokens.len() as u32;
-        kv.admit(1, salt(), true, &tokens, len, 0);
+        kv.admit(1, Prefix::plain(&salt(), &tokens), true, len, 0);
         assert!(kv.allocate(1, len));
         kv.commit(1, len - 1, &tokens, 0);
         kv.release(1, Release::Finish, 0);
         kv.take_pending();
         assert_eq!(kv.cache_entries(), BLOCKS as usize);
-        assert_eq!(kv.lookup(&salt(), &tokens, 0), BLOCKS * 16);
+        assert_eq!(kv.lookup(Prefix::plain(&salt(), &tokens), 0), BLOCKS * 16);
         kv.check_invariants();
 
         // The full-attention pool has one free block: a second needs an eviction.
         let other: Vec<u32> = (0..33).collect();
-        kv.admit(2, lineage(3), true, &other, 33, 1);
+        kv.admit(2, Prefix::plain(&lineage(3), &other), true, 33, 1);
         assert!(kv.allocate(2, 32));
         assert_eq!(kv.cache_entries(), 0, "the whole chain went with its leaf");
         assert_eq!(kv.evictions(), 1);
@@ -3255,7 +3245,7 @@ mod tests {
         for spec in [base.clone(), crate::mock::with_host_tier(base, 16)] {
             let mut kv = KvManager::new(&spec, CachePolicy::default());
             let first: Vec<u32> = (0..9).collect();
-            kv.admit(1, salt(), true, &first, 9, 0);
+            kv.admit(1, Prefix::plain(&salt(), &first), true, 9, 0);
             assert!(kv.allocate(1, 9));
             kv.commit(1, 9, &first, 0);
             kv.release(1, Release::Finish, 0);
@@ -3270,7 +3260,10 @@ mod tests {
             // is idle again, held by an entry on the running chain.
             let mut cont = first[..8].to_vec();
             cont.extend(100..112);
-            assert_eq!(kv.admit(2, salt(), true, &cont, 20, 0), Some(8));
+            assert_eq!(
+                kv.admit(2, Prefix::plain(&salt(), &cont), true, 20, 0),
+                Some(8)
+            );
             // The step that decrypts the hit's window runs.
             kv.take_pending();
             assert!(kv.allocate(2, 12));
@@ -3316,7 +3309,7 @@ mod tests {
             }
             // The point it completed is no hit any more: nothing will map, decrypt or
             // promote that block for the old entry.
-            assert_eq!(kv.lookup(&salt(), &first, 0), 0);
+            assert_eq!(kv.lookup(Prefix::plain(&salt(), &first), 0), 0);
             kv.release(2, Release::Finish, 0);
             kv.take_pending();
             kv.check_invariants();
@@ -3336,16 +3329,16 @@ mod tests {
         );
         let mut kv = KvManager::new(&spec, CachePolicy::default());
         let first: Vec<u32> = (0..9).collect();
-        kv.admit(1, salt(), true, &first, 9, 0);
+        kv.admit(1, Prefix::plain(&salt(), &first), true, 9, 0);
         assert!(kv.allocate(1, 9));
         kv.commit(1, 9, &first, 0);
         kv.release(1, Release::Finish, 0);
         kv.take_pending();
-        assert_eq!(kv.lookup(&salt(), &first, 0), 8);
+        assert_eq!(kv.lookup(Prefix::plain(&salt(), &first), 0), 8);
         // Another lineage's sequence takes the last free window block and one more: the
         // least recently used entry, block 0's, is demoted whole.
         let other: Vec<u32> = (200..205).collect();
-        kv.admit(2, lineage(3), true, &other, 5, 0);
+        kv.admit(2, Prefix::plain(&lineage(3), &other), true, 5, 0);
         assert!(kv.allocate(2, 8));
         assert_eq!(kv.tier_stats().demoted_entries, 1);
         kv.take_pending();
@@ -3357,7 +3350,10 @@ mod tests {
         // The regeneration hits at 8: block 0's windows must come back from the host, the
         // sliding pools are full, and the only idle window blocks are block 1's, the
         // hit's own. They stay; the hit cannot be promoted and shortens to nothing.
-        assert_eq!(kv.admit(3, salt(), true, &first, 9, 0), Some(0));
+        assert_eq!(
+            kv.admit(3, Prefix::plain(&salt(), &first), true, 9, 0),
+            Some(0)
+        );
         assert_eq!(kv.stripped_windows(), 0);
         for b in &on_device {
             assert!(kv.cache_blocks().contains(b), "{b:?} taken from the chain");
@@ -3367,7 +3363,7 @@ mod tests {
         kv.release(2, Release::Finish, 0);
         kv.take_pending();
         kv.check_invariants();
-        assert_eq!(kv.lookup(&salt(), &first, 0), 8);
+        assert_eq!(kv.lookup(Prefix::plain(&salt(), &first), 0), 8);
     }
 
     #[test]
@@ -3375,7 +3371,7 @@ mod tests {
         let spec = mimo_like_spec(Geometry::default().num_blocks(5), 6, 6);
         let mut kv = KvManager::new(&spec, CachePolicy::default());
         let tokens: Vec<u32> = (0..40).collect();
-        kv.admit(1, salt(), true, &tokens, 40, 0);
+        kv.admit(1, Prefix::plain(&salt(), &tokens), true, 40, 0);
         assert!(kv.allocate(1, 16));
         assert!(!kv.allocate(1, 20));
         kv.check_invariants();
@@ -3396,7 +3392,7 @@ mod tests {
         let tokens: Vec<u32> = (0..13).collect();
         // Prompt 12: its regeneration point (8) is crossed inside the row that ends on
         // the boundary at 12, so it takes a buffer of its own.
-        kv.admit(1, salt(), true, &tokens[..12], 12, 0);
+        kv.admit(1, Prefix::plain(&salt(), &tokens[..12]), true, 12, 0);
         assert!(kv.allocate(1, 12));
         assert!(kv.reserve_state(1, 12));
         let (_, plan) = kv.state_row(1).unwrap();
@@ -3414,7 +3410,7 @@ mod tests {
         kv.check_invariants();
         assert!(kv.state_snapshots().is_empty());
         assert!(kv.pending_zeros().contains(&(p, regen)));
-        assert_eq!(kv.lookup(&salt(), &tokens[..12], 0), 0);
+        assert_eq!(kv.lookup(Prefix::plain(&salt(), &tokens[..12]), 0), 0);
     }
 
     /// A sequence whose base is also its own regeneration snapshot cannot store its next
@@ -3430,7 +3426,10 @@ mod tests {
         let other: Vec<u32> = (20..25).collect();
         for (id, tokens) in [(1, &first), (2, &other)] {
             let n = tokens.len() as u32;
-            assert_eq!(kv.admit(id, salt(), true, tokens, n, 0), Some(0));
+            assert_eq!(
+                kv.admit(id, Prefix::plain(&salt(), tokens), true, n, 0),
+                Some(0)
+            );
             assert!(kv.allocate(id, n));
             assert!(kv.reserve_state(id, n));
             kv.commit(id, n, tokens, 0);
@@ -3473,7 +3472,7 @@ mod tests {
         let p = spec.state_pool().unwrap() as usize;
         let mut kv = KvManager::new(&spec, CachePolicy::default());
         let tokens: Vec<u32> = (0..13).collect();
-        kv.admit(1, salt(), true, &tokens[..12], 12, 0);
+        kv.admit(1, Prefix::plain(&salt(), &tokens[..12]), true, 12, 0);
         assert!(kv.allocate(1, 12));
         assert!(kv.reserve_state(1, 12));
         kv.commit(1, 12, &tokens, 0);
@@ -3483,7 +3482,7 @@ mod tests {
         kv.take_pending();
 
         let other: Vec<u32> = (100..106).collect();
-        kv.admit(2, lineage(3), true, &other, 6, 10);
+        kv.admit(2, Prefix::plain(&lineage(3), &other), true, 6, 10);
         assert!(kv.allocate(2, 5));
         assert!(kv.reserve_state(2, 5));
         kv.check_invariants();
@@ -3511,7 +3510,7 @@ mod tests {
         let b: Vec<u32> = (100..113).collect();
         let mut held = Vec::new();
         for (id, l, tokens, at) in [(1, lineage(1), &a, 10), (2, lineage(2), &b, 20)] {
-            kv.admit(id, l, true, &tokens[..12], 13, at);
+            kv.admit(id, Prefix::plain(&l, &tokens[..12]), true, 13, at);
             assert!(kv.allocate(id, 12));
             assert!(kv.reserve_state(id, 12));
             kv.commit(id, 12, tokens, at);
@@ -3520,7 +3519,7 @@ mod tests {
             kv.take_pending();
         }
         let c: Vec<u32> = (200..206).collect();
-        kv.admit(3, lineage(3), true, &c, 6, 30);
+        kv.admit(3, Prefix::plain(&lineage(3), &c), true, 6, 30);
         assert!(kv.allocate(3, 5));
         assert!(kv.reserve_state(3, 5));
         kv.check_invariants();
@@ -3543,17 +3542,17 @@ mod tests {
             let a: Vec<u32> = (0..13).collect();
             let b: Vec<u32> = (100..113).collect();
             for (id, l, tokens, at) in [(1, lineage(1), &a, 10), (2, lineage(2), &b, 20)] {
-                kv.admit(id, l, true, &tokens[..12], 13, at);
+                kv.admit(id, Prefix::plain(&l, &tokens[..12]), true, 13, at);
                 assert!(kv.allocate(id, 12));
                 assert!(kv.reserve_state(id, 12));
                 kv.commit(id, 12, tokens, at);
                 kv.release(id, Release::Finish, at);
                 kv.take_pending();
             }
-            assert_eq!(kv.lookup(&lineage(1), &a, 30), 12);
-            assert_eq!(kv.lookup(&lineage(2), &b, 30), 12);
+            assert_eq!(kv.lookup(Prefix::plain(&lineage(1), &a), 30), 12);
+            assert_eq!(kv.lookup(Prefix::plain(&lineage(2), &b), 30), 12);
             let claim = if awaited {
-                kv.await_snapshot(&lineage(1), &a)
+                kv.await_snapshot(Prefix::plain(&lineage(1), &a))
             } else {
                 None
             };
@@ -3561,7 +3560,7 @@ mod tests {
             kv.check_invariants();
 
             let c: Vec<u32> = (200..206).collect();
-            kv.admit(3, lineage(3), true, &c, 6, 30);
+            kv.admit(3, Prefix::plain(&lineage(3), &c), true, 6, 30);
             assert!(kv.allocate(3, 5));
             assert!(kv.reserve_state(3, 5));
             kv.check_invariants();
@@ -3569,12 +3568,12 @@ mod tests {
             let (kept, lost) = if awaited { (&a, &b) } else { (&b, &a) };
             let (kept_l, lost_l) = if awaited { (1, 2) } else { (2, 1) };
             assert_eq!(
-                kv.lookup(&lineage(kept_l), kept, 30),
+                kv.lookup(Prefix::plain(&lineage(kept_l), kept), 30),
                 12,
                 "awaited {awaited}"
             );
             assert_eq!(
-                kv.lookup(&lineage(lost_l), lost, 30),
+                kv.lookup(Prefix::plain(&lineage(lost_l), lost), 30),
                 0,
                 "awaited {awaited}"
             );
@@ -3613,8 +3612,13 @@ mod tests {
                 tokens[at] = (tokens[at] + 1) % 32;
             }
             let now = id * 10;
-            let Some(mut done) = kv.admit(id, lineage(l as u8 + 1), true, &tokens, len as u32, now)
-            else {
+            let Some(mut done) = kv.admit(
+                id,
+                Prefix::plain(&lineage(l as u8 + 1), &tokens),
+                true,
+                len as u32,
+                now,
+            ) else {
                 break;
             };
             let mut ran = true;
@@ -3647,7 +3651,7 @@ mod tests {
     }
 
     /// With a host tier, the hit a lookup reports is exactly the one admission maps:
-    /// admission promotes it at its first attempt (`admit_with` asserts as much, so
+    /// admission promotes it at its first attempt (`admit` asserts as much, so
     /// nothing is promoted for a hit that is then shortened), and every longer hit the
     /// chain holds is one the device cannot take back. Over random crowded caches with
     /// sliding windows, with windows short enough that room comes from stripping them,
@@ -3681,14 +3685,15 @@ mod tests {
             for seed in 0..150 {
                 let (kv, prompts) = crowded(spec, seed);
                 for (l, tokens) in &prompts {
-                    let found = kv.lookup(&lineage(*l), tokens, NOW);
-                    let (_, chain, _) = kv.match_chain(&lineage(*l), tokens, None, Some(NOW));
+                    let found = kv.lookup(Prefix::plain(&lineage(*l), tokens), NOW);
+                    let (_, chain, _) =
+                        kv.match_chain(Prefix::plain(&lineage(*l), tokens), Some(NOW));
                     let covered = kv.covered_hit(&chain, None);
                     let (mut fresh, _) = crowded(spec, seed);
                     let before = fresh.tier.promoted_blocks;
                     let len = tokens.len() as u32;
                     assert_eq!(
-                        fresh.admit(PROBE, lineage(*l), true, tokens, len, NOW),
+                        fresh.admit(PROBE, Prefix::plain(&lineage(*l), tokens), true, len, NOW),
                         Some(found),
                         "seed {seed}"
                     );
@@ -3703,7 +3708,7 @@ mod tests {
                         }
                         let (mut fresh, _) = crowded(spec, seed);
                         let (_, chain, _) =
-                            fresh.match_chain(&lineage(*l), tokens, None, Some(NOW));
+                            fresh.match_chain(Prefix::plain(&lineage(*l), tokens), Some(NOW));
                         fresh.protect(*chain.last().expect("a chain under a hit"));
                         assert!(
                             !fresh.promote_hit(&chain, m),

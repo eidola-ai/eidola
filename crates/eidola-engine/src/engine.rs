@@ -44,7 +44,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
 use crate::executor::{Executor, ExecutorError, SeqEntry, StateWrite, StepAux, StepInput};
-use crate::kv::{AwaitedSnapshot, CachePolicy, KvManager, Millis, PendingWork, Release};
+use crate::kv::{AwaitedSnapshot, CachePolicy, KvManager, Millis, PendingWork, Prefix, Release};
 use crate::sampling::SamplingParams;
 use crate::secret::Lineage;
 use crate::span::{MethodMap, spans_are_valid};
@@ -229,6 +229,15 @@ struct Sequence {
 }
 
 impl Sequence {
+    /// What it asks the prefix cache for.
+    fn prefix(&self) -> Prefix<'_> {
+        Prefix {
+            lineage: &self.lineage,
+            tokens: &self.tokens,
+            methods: self.methods.as_ref(),
+        }
+    }
+
     /// Gives back the sequence's claim on a snapshot, when it runs or ends.
     fn stop_awaiting(&mut self, kv: &mut KvManager) {
         if let Some(claim) = self.awaited.take() {
@@ -557,8 +566,11 @@ impl<E: Executor> Engine<E> {
             .grid
             .map(|g| MethodMap::new(g, self.spec.block_size, prompt_len, &req.generated_spans));
         let awaited = if keyed {
-            self.kv
-                .await_snapshot_with(&lineage, &tokens, methods.as_ref())
+            self.kv.await_snapshot(Prefix {
+                lineage: &lineage,
+                tokens: &tokens,
+                methods: methods.as_ref(),
+            })
         } else {
             None
         };
@@ -645,9 +657,7 @@ impl<E: Executor> Engine<E> {
         seq.preemptions += 1;
         self.stats.preemptions += 1;
         self.kv.release(id, Release::Preempt, now);
-        seq.awaited = self
-            .kv
-            .await_snapshot_with(&seq.lineage, &seq.tokens, seq.methods.as_ref());
+        seq.awaited = self.kv.await_snapshot(seq.prefix());
     }
 
     /// Plans and executes one step. Returns the events it produced (empty when idle).
@@ -727,9 +737,7 @@ impl<E: Executor> Engine<E> {
                 };
                 let mut hit = None;
                 if required > 0 {
-                    let found =
-                        self.kv
-                            .lookup_with(&seq.lineage, &seq.tokens, seq.methods.as_ref(), now);
+                    let found = self.kv.lookup(seq.prefix(), now);
                     if found < required {
                         events.push(self.refuse_prefix(arrival, id));
                         continue;
@@ -745,22 +753,14 @@ impl<E: Executor> Engine<E> {
                 if len > 1
                     && (len - 1).is_multiple_of(self.spec.block_size)
                     && 1 + self.decode_drafts(len, k) > budget
-                    && hit.unwrap_or_else(|| {
-                        self.kv
-                            .lookup_with(&seq.lineage, &seq.tokens, seq.methods.as_ref(), now)
-                    }) == len - 1
+                    && hit.unwrap_or_else(|| self.kv.lookup(seq.prefix(), now)) == len - 1
                 {
                     break;
                 }
-                let Some(cached) = self.kv.admit_with(
-                    id,
-                    seq.lineage.clone(),
-                    seq.keyed,
-                    &seq.tokens,
-                    seq.prompt_len,
-                    seq.methods.clone(),
-                    now,
-                ) else {
+                let Some(cached) = self
+                    .kv
+                    .admit(id, seq.prefix(), seq.keyed, seq.prompt_len, now)
+                else {
                     break;
                 };
                 debug_assert!(

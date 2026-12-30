@@ -11,6 +11,7 @@ mod common;
 use common::*;
 use eidola_common::engine_protocol::{CACHED_PREFIX_QUANTUM, declarable_cached_tokens};
 use eidola_engine::engine::{CacheScope, FinishReason, Request, SchedulerConfig, SubmitError};
+use eidola_engine::kv::Prefix;
 use eidola_engine::mock::{Geometry, MockConfig, mimo_like_spec, qwen_like_spec, with_host_tier};
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::secret::{BootKey, CacheKey, SaltDeriver};
@@ -440,7 +441,7 @@ fn a_requirement_on_demoted_blocks_runs_when_the_device_can_take_them_back() {
             h.run();
             assert!(h.eng.kv().tier_stats().demoted_entries > 0, "P was demoted");
             let promoted = h.eng.kv().tier_stats().promoted_blocks;
-            assert_eq!(h.eng.kv().lookup(&salt(1), &q, h.now), 40);
+            assert_eq!(h.eng.kv().lookup(Prefix::plain(&salt(1), &q), h.now), 40);
             h.submit(requiring(2, q.clone(), 6, keyed(1), required));
             h.run();
             assert_eq!(h.finished[&2], FinishReason::Length);
@@ -462,7 +463,7 @@ fn a_requirement_on_demoted_blocks_runs_when_the_device_can_take_them_back() {
 fn a_requirement_the_device_can_take_back_only_in_part_is_refused_untouched() {
     for spec in host_tier_specs() {
         let (h, q) = demoted_and_crowded(spec.clone());
-        let hit = h.eng.kv().lookup(&salt(1), &q, h.now);
+        let hit = h.eng.kv().lookup(Prefix::plain(&salt(1), &q), h.now);
         assert!(hit < 36, "hit {hit}");
         assert_refused_as_if_absent(
             || demoted_and_crowded(spec.clone()).0,

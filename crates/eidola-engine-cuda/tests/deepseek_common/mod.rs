@@ -27,6 +27,7 @@ use std::time::Instant;
 use eidola_engine::engine::{CacheScope, Engine, FinishReason, Request, SchedulerConfig};
 use eidola_engine::executor::{Executor, ExecutorError, StepInput, StepOutput};
 use eidola_engine::kv::CachePolicy;
+use eidola_engine::kv::Prefix;
 use eidola_engine::sampling::{SamplingParams, mix64};
 use eidola_engine::secret::{BootKey, CacheKey, Lineage, SaltDeriver};
 use eidola_engine::spec::{Bucket, Coverage, ModelSpec};
@@ -972,7 +973,7 @@ impl Run<'_> {
 
             // A required prefix: exactly the hit is admitted; one token more is refused
             // before anything is mapped, decrypted or computed.
-            let looked = h.eng.kv().lookup(&salt(2), &second, h.now);
+            let looked = h.eng.kv().lookup(Prefix::plain(&salt(2), &second), h.now);
             assert!(looked > 280, "its own regeneration point: {looked}");
             let steps = h.compared().steps;
             let required = |id, n| Request {
