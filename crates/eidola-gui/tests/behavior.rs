@@ -5689,7 +5689,7 @@ fn space_composer_edit_arms_caret_scroll_into_view(cx: &mut TestAppContext) {
     // (`create_draft_node`), and the composer body's `caret_into_view` canvas —
     // which paints under `TestAppContext`, reading the real laid-out caret
     // geometry — moves `composer_scroll` on the next draw. (The pure offset
-    // math is additionally unit-tested by `composer::caret_scroll_offset`.)
+    // math is additionally unit-tested by `gpui_markdown_editor::scroll::reveal`.)
     //
     // The composer only owns its own scroll when it *floats with overflow*
     // (capped at COMPOSER_MAX_FRACTION); a docked / fit-height composer has

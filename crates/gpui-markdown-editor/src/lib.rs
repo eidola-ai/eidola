@@ -30,6 +30,7 @@ pub mod math;
 pub mod parser;
 pub mod render;
 pub mod render_spec;
+pub mod scroll;
 pub mod state;
 pub mod style;
 pub mod syntax;

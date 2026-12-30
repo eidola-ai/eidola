@@ -2333,13 +2333,12 @@ impl SpaceView {
             .max(0.0);
         let scroll_max = (natural - body_h).max(0.0);
         let cur = self.composer_scroll.offset().y.as_f32();
-        let next = super::composer::caret_scroll_offset(
-            top,
-            bottom,
+        let next = gpui_markdown_editor::scroll::reveal(
+            top..bottom,
             body_h,
             cur,
             scroll_max,
-            FIND_REVEAL_MARGIN,
+            (FIND_REVEAL_MARGIN, FIND_REVEAL_MARGIN),
         );
         if (next - cur).abs() > 0.5 {
             let off = self.composer_scroll.offset();

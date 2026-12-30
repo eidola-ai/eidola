@@ -16,6 +16,7 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 use gpui_component::{ActiveTheme, menu::ContextMenuExt};
+use gpui_markdown_editor::scroll;
 use gpui_markdown_editor::{
     Accessibility, Copy, Cut, EditorCommand, MarkdownEditor, MarkdownEditorEvent,
     MarkdownEditorState, Paste, SelectAll,
@@ -540,19 +541,15 @@ impl DocumentView {
             return;
         }
         let bounds = self.scroll.bounds();
-        let mouse = window.mouse_position().y.as_f32();
-        let top = bounds.top().as_f32() + TITLE_BAR_RESERVE.as_f32();
-        let bottom = bounds.bottom().as_f32();
-        let speed = if mouse < top + DRAG_SCROLL_BAND {
-            -((top + DRAG_SCROLL_BAND - mouse) / DRAG_SCROLL_BAND).min(1.)
-        } else if mouse > bottom - DRAG_SCROLL_BAND {
-            ((mouse - (bottom - DRAG_SCROLL_BAND)) / DRAG_SCROLL_BAND).min(1.)
-        } else {
-            return;
-        };
+        let step = scroll::drag_step(
+            window.mouse_position().y.as_f32(),
+            (bounds.top() + TITLE_BAR_RESERVE).as_f32()..bounds.bottom().as_f32(),
+            DRAG_SCROLL_BAND,
+            DRAG_SCROLL_MAX_SPEED,
+        );
         let offset = self.scroll.offset();
         let max = self.scroll.max_offset().y.as_f32();
-        let next = (offset.y.as_f32() - speed * DRAG_SCROLL_MAX_SPEED).clamp(-max, 0.);
+        let next = (offset.y.as_f32() + step).clamp(-max, 0.);
         if (next - offset.y.as_f32()).abs() < 0.5 {
             return;
         }
@@ -654,8 +651,13 @@ impl Render for DocumentView {
                         let offset = scroll.offset();
                         let viewport = scroll.bounds().size.height.as_f32();
                         let max = scroll.max_offset().y.as_f32();
-                        let next =
-                            caret_offset(caret_top, caret_bottom, viewport, offset.y.as_f32(), max);
+                        let next = scroll::reveal(
+                            caret_top..caret_bottom,
+                            viewport,
+                            offset.y.as_f32(),
+                            max,
+                            (CARET_MARGIN + TITLE_BAR_RESERVE.as_f32(), CARET_MARGIN),
+                        );
                         if (next - offset.y.as_f32()).abs() > 0.5 {
                             scroll.set_offset(point(offset.x, px(next)));
                             window.refresh();
@@ -755,22 +757,6 @@ impl Render for DocumentView {
     }
 }
 
-/// The page offset that brings a caret spanning `caret_top..caret_bottom`
-/// (page coordinates) into the visible page — below the title band, a margin
-/// clear of either edge — moving as little as it can. Offsets are gpui's:
-/// zero at the top, negative further down.
-fn caret_offset(caret_top: f32, caret_bottom: f32, viewport: f32, current: f32, max: f32) -> f32 {
-    let view_top = -current;
-    let visible_top = view_top + TITLE_BAR_RESERVE.as_f32();
-    let mut next_top = view_top;
-    if caret_top - CARET_MARGIN < visible_top {
-        next_top = caret_top - CARET_MARGIN - TITLE_BAR_RESERVE.as_f32();
-    } else if caret_bottom + CARET_MARGIN > view_top + viewport {
-        next_top = caret_bottom + CARET_MARGIN - viewport;
-    }
-    -next_top.clamp(0., max.max(0.))
-}
-
 /// Tell the reader something that needs no answer: a sheet with an OK button.
 pub(crate) fn alert(
     window: &mut Window,
@@ -788,36 +774,4 @@ pub(crate) fn parent_dir(path: &Path) -> Option<PathBuf> {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_caret_already_in_view_moves_nothing() {
-        assert_eq!(caret_offset(300., 320., 800., -100., 2000.), -100.);
-    }
-
-    #[test]
-    fn a_caret_below_the_page_scrolls_just_far_enough() {
-        // Viewport 800 at the top of the page; caret at 900..920.
-        assert_eq!(
-            caret_offset(900., 920., 800., 0., 2000.),
-            -(920. + CARET_MARGIN - 800.)
-        );
-    }
-
-    #[test]
-    fn a_caret_above_the_page_clears_the_title_band() {
-        let reserve = TITLE_BAR_RESERVE.as_f32();
-        let next = caret_offset(500., 520., 800., -600., 2000.);
-        assert_eq!(-next, 500. - CARET_MARGIN - reserve);
-    }
-
-    #[test]
-    fn the_offset_never_leaves_the_page() {
-        assert_eq!(caret_offset(10., 30., 800., -50., 2000.), 0.);
-        assert_eq!(caret_offset(5000., 5020., 800., 0., 2000.), -2000.);
-    }
 }

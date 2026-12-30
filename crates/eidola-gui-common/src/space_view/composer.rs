@@ -26,6 +26,7 @@ use gpui::{
     hsla, linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{ActiveTheme, h_flex, v_flex};
+use gpui_markdown_editor::scroll::reveal;
 use gpui_markdown_editor::{MarkdownEditor, MarkdownEditorEvent, MarkdownEditorState};
 
 use std::collections::HashSet;
@@ -2364,47 +2365,11 @@ fn approach_glide_offset(off: f32, r_prev: f32, r_now: f32) -> f32 {
 /// scrolling it into view, so the caret never lands flush against the fold.
 const CARET_SCROLL_MARGIN: f32 = 8.0;
 
-/// Given the caret's content-local vertical span (`caret_top`/`caret_bot`,
-/// relative to the scroll content's top), the scroll `viewport_h`, the current
-/// scroll offset `cur_off` (`<= 0`, more-negative = scrolled down), and the
-/// valid scroll depth `scroll_max` (`>= 0`, `content − viewport`), return the
-/// new scroll offset that brings the caret inside the viewport with
-/// [`CARET_SCROLL_MARGIN`] of breath. A no-op (returns `cur_off`) when the
-/// caret is already comfortably visible or when `scroll_max == 0` (a fit-height
-/// composer can't scroll — the phantom-scroll invariant). Pure so the geometry
-/// is unit-testable without a real render.
-///
-/// Shared with the find bar's composer reveal ([`SpaceView::scroll_composer_to`]):
-/// bringing a *match* into the floating bar's viewport is the same geometry with
-/// a different span and a different margin, and one rule is what keeps the two
-/// motions from disagreeing about where the fold is.
-pub(crate) fn caret_scroll_offset(
-    caret_top: f32,
-    caret_bot: f32,
-    viewport_h: f32,
-    cur_off: f32,
-    scroll_max: f32,
-    margin: f32,
-) -> f32 {
-    // Scroll-space top currently shown at the viewport's top edge.
-    let view_top = -cur_off;
-    let mut new_top = view_top;
-    if caret_top - margin < view_top {
-        // Caret is above the fold — reveal it near the top.
-        new_top = caret_top - margin;
-    } else if caret_bot + margin > view_top + viewport_h {
-        // Caret is below the fold — reveal it near the bottom.
-        new_top = caret_bot + margin - viewport_h;
-    }
-    new_top = new_top.clamp(0.0, scroll_max.max(0.0));
-    -new_top
-}
-
 /// A zero-visual paint probe that, when [`SpaceView::composer_caret_scroll_pending`]
 /// is armed (an edit just landed), scrolls the caret into view. Reads the
 /// editor's caret span + natural height in the **paint** phase — as a later
 /// sibling of the editor it sees this frame's post-edit layout — computes the
-/// target offset with [`caret_scroll_offset`], and writes it to the scroll
+/// target offset with [`reveal`], and writes it to the scroll
 /// handle that actually governs the caret's visibility, chosen by the composer's
 /// configuration this frame:
 ///
@@ -2483,13 +2448,12 @@ fn caret_into_view(
                 view.update(cx, |this, _cx| {
                     this.composer_caret_scroll_pending.set(false);
                     let cur = this.composer_scroll.offset().y.as_f32();
-                    let next = caret_scroll_offset(
-                        caret_top,
-                        caret_bot,
+                    let next = reveal(
+                        caret_top..caret_bot,
                         body_h,
                         cur,
                         scroll_max,
-                        CARET_SCROLL_MARGIN,
+                        (CARET_SCROLL_MARGIN, CARET_SCROLL_MARGIN),
                     );
                     if (next - cur).abs() > 0.5 {
                         let off = this.composer_scroll.offset();
@@ -2566,13 +2530,12 @@ fn caret_into_view(
                 view.update(cx, |this, _cx| {
                     this.composer_caret_scroll_pending.set(false);
                     let cur = this.page_scroll.offset().y.as_f32();
-                    let next = caret_scroll_offset(
-                        caret_doc_top,
-                        caret_doc_bot,
+                    let next = reveal(
+                        caret_doc_top..caret_doc_bot,
                         window_h,
                         cur,
                         scroll_max,
-                        CARET_SCROLL_MARGIN,
+                        (CARET_SCROLL_MARGIN, CARET_SCROLL_MARGIN),
                     );
                     // Record the slot-relative offset the branch folded into the
                     // caret's document position (`page_slot_doc_top +
@@ -2737,10 +2700,7 @@ fn compact_draft_references(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        CARET_SCROLL_MARGIN, approach_glide_offset, caret_scroll_offset, compact_draft_references,
-        composer_bar_h, dock_runway,
-    };
+    use super::{approach_glide_offset, compact_draft_references, composer_bar_h, dock_runway};
     use crate::space_view::PendingReference;
 
     #[test]
@@ -2763,8 +2723,6 @@ mod tests {
         assert_eq!(posted, "\\{{ embed 1 }}\n\n{{ embed 1 }}\n\n{{ embed 7 }}");
         assert_eq!(specs.len(), 1);
     }
-
-    const M: f32 = CARET_SCROLL_MARGIN;
 
     // -- The pre-dock glide (`glide_composer_toward_dock`'s pure core) -------
     //
@@ -2939,48 +2897,5 @@ mod tests {
             true,
         );
         assert!(mid > float_bar_h && mid < full_h, "mid={mid}");
-    }
-
-    #[test]
-    fn caret_already_visible_is_a_noop() {
-        // Viewport 100 tall, scrolled to top; caret at y=40..58 sits well
-        // inside with margin — offset unchanged.
-        assert_eq!(caret_scroll_offset(40.0, 58.0, 100.0, 0.0, 200.0, M), 0.0);
-    }
-
-    #[test]
-    fn fit_height_composer_never_scrolls() {
-        // scroll_max == 0 (content fits the viewport): even a caret past the
-        // bottom can't move the offset — the phantom-scroll invariant.
-        assert_eq!(caret_scroll_offset(90.0, 108.0, 100.0, 0.0, 0.0, M), 0.0);
-    }
-
-    #[test]
-    fn caret_below_fold_scrolls_down() {
-        // Caret bottom at 300 with a 100-tall viewport at top → reveal it near
-        // the bottom: new view_top = 300 + margin − 100, offset = −(that).
-        let off = caret_scroll_offset(282.0, 300.0, 100.0, 0.0, 400.0, M);
-        assert!((off - -(300.0 + M - 100.0)).abs() < 0.01, "off={off}");
-        // And the caret is now inside the viewport.
-        let view_top = -off;
-        assert!(view_top <= 282.0 && 300.0 <= view_top + 100.0);
-    }
-
-    #[test]
-    fn caret_above_fold_scrolls_up() {
-        // Scrolled down (offset −250, so view_top 250); caret at 120..138 is
-        // above the fold → reveal near the top: view_top = 120 − margin.
-        let off = caret_scroll_offset(120.0, 138.0, 100.0, -250.0, 400.0, M);
-        assert!((off - -(120.0 - M)).abs() < 0.01, "off={off}");
-    }
-
-    #[test]
-    fn target_is_clamped_into_valid_range() {
-        // A caret past content end still can't scroll beyond scroll_max.
-        let off = caret_scroll_offset(1000.0, 1018.0, 100.0, 0.0, 150.0, M);
-        assert_eq!(off, -150.0);
-        // Nor above the top (positive offset is impossible).
-        let off = caret_scroll_offset(-50.0, -32.0, 100.0, -80.0, 150.0, M);
-        assert_eq!(off, 0.0);
     }
 }
