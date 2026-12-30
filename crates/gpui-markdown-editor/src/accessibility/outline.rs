@@ -10,7 +10,9 @@ use std::ops::Range;
 use gpui::accesskit::{Role, Toggled};
 use gpui::{Bounds, Pixels};
 
-use super::{AccessibilityWords, Block, Part, Press, Shown, bounds_on, roles};
+use crate::visible::Visible;
+
+use super::{AccessibilityWords, Block, Part, Press, bounds_on, roles};
 use crate::embed::EmbedMap;
 use crate::link::LinkSpan;
 use crate::render_spec::{BlockKind, Container, ListItemKind};
@@ -165,7 +167,7 @@ impl Outline<'_> {
             .iter()
             .filter_map(|inline| {
                 let block = self.shown(inline.range()).first()?;
-                let shown = Shown::new(self.source, &block.block);
+                let shown = Visible::new(self.source, &block.block);
                 Some(self.inline(inline, block, &shown))
             })
             .collect()
@@ -260,7 +262,7 @@ impl Outline<'_> {
             bounds: None,
         };
         for block in self.shown(&range) {
-            let shown = Shown::new(self.source, &block.block);
+            let shown = Visible::new(self.source, &block.block);
             let mut at = range.start.max(block.block.source_range.start);
             let end = range.end.min(block.block.source_range.end);
             let whole = shown.text(at..end);
@@ -299,7 +301,7 @@ impl Outline<'_> {
         (!leaf.pieces.is_empty()).then_some(leaf)
     }
 
-    fn inline(&self, inline: &Inline, block: &Block, shown: &Shown) -> Part {
+    fn inline(&self, inline: &Inline, block: &Block, shown: &Visible) -> Part {
         let (mut part, range) = match inline {
             Inline::Link { text, url, .. } => {
                 let words = shown.text((*text).clone());
@@ -411,7 +413,7 @@ impl Outline<'_> {
             Some(language) => (self.words.code_in)(language),
             None => self.words.code.clone(),
         };
-        let shown = Shown::new(self.source, &block.block).text(content.clone());
+        let shown = Visible::new(self.source, &block.block).text(content.clone());
         let shown = shown.trim_end_matches('\n');
         let bounds = Some(block.bounds);
         let mut code = Part::labelled(Role::Code, label.as_ref()).at(bounds, self.scale);

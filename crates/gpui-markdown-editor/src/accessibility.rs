@@ -37,7 +37,7 @@ use gpui::accesskit::{Action, Node, NodeId, Rect, Role};
 use gpui::{A11ySubtreeBuilder, App, Bounds, Pixels, SharedString, Window, point, px, size};
 
 use crate::editor::{EmbedClickHandler, LinkClickHandler};
-use crate::element::{BlockIndex, LaidOutLine};
+use crate::element::LaidOutLine;
 use crate::embed::EmbedMap;
 use crate::link::{LinkSpan, LinkTarget};
 use crate::render_spec::RenderBlock;
@@ -406,99 +406,6 @@ fn rect(bounds: Bounds<Pixels>, scale: f32) -> Rect {
         y0: at(bounds.top()),
         x1: at(bounds.right()),
         y1: at(bounds.bottom()),
-    }
-}
-
-/// The text a block shows for a span of its source.
-struct Shown<'a> {
-    source: &'a str,
-    block: &'a RenderBlock,
-    index: BlockIndex,
-    /// The images and typeset math, whose bytes the block hides, as
-    /// `(start, end, what they read as)` in source order.
-    drawn: Vec<(usize, usize, Drawn)>,
-}
-
-enum Drawn {
-    /// Alt text.
-    Image(Range<usize>),
-    /// LaTeX.
-    Math(Range<usize>),
-}
-
-impl<'a> Shown<'a> {
-    fn new(source: &'a str, block: &'a RenderBlock) -> Self {
-        let math = block.math_overlays.iter().map(|math| {
-            (
-                math.source_range.start,
-                math.source_range.end,
-                Drawn::Math(math.content_range.clone()),
-            )
-        });
-        let images = block.image_overlays.iter().map(|image| {
-            (
-                image.source_range.start,
-                image.source_range.end,
-                Drawn::Image(image.alt_range.clone()),
-            )
-        });
-        let mut drawn: Vec<_> = math.chain(images).collect();
-        drawn.sort_by_key(|(start, ..)| *start);
-        Self {
-            source,
-            block,
-            index: BlockIndex::new(block),
-            drawn,
-        }
-    }
-
-    /// What `range` shows, a line break where one is shown.
-    fn text(&self, range: Range<usize>) -> String {
-        let mut out = String::new();
-        self.push(range, &mut out);
-        out
-    }
-
-    fn push(&self, range: Range<usize>, out: &mut String) {
-        let mut at = range.start.max(self.block.source_range.start);
-        let end = range.end.min(self.block.source_range.end);
-        while at < end {
-            let next = self.drawn.partition_point(|(start, ..)| *start < at);
-            let next = self.drawn.get(next);
-            if let Some((start, past, drawn)) = next
-                && *start == at
-            {
-                match drawn {
-                    Drawn::Image(alt) => out.push_str(self.source[alt.clone()].trim()),
-                    Drawn::Math(latex) => out.push_str(self.source[latex.clone()].trim()),
-                }
-                at = (*past).max(at + 1);
-                continue;
-            }
-            let limit = self.block.source_range.end;
-            if let Some(sub) = self.index.substitution_at(self.block, at, limit) {
-                out.push_str(&sub.display);
-                at = sub.source_range.end.max(at + 1);
-                continue;
-            }
-            if let Some(hidden) = self.index.hidden_end_at(at) {
-                at = [
-                    Some(hidden),
-                    self.index.next_substitution_after(at),
-                    next.map(|(start, ..)| *start),
-                ]
-                .into_iter()
-                .flatten()
-                .min()
-                .unwrap_or(hidden);
-                continue;
-            }
-            let Some(ch) = self.source[at..].chars().next() else {
-                break;
-            };
-            out.push(ch);
-            at += ch.len_utf8();
-        }
     }
 }
 

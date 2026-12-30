@@ -42,6 +42,7 @@ pub mod post;
 pub mod references;
 pub mod shared_drafts;
 mod shared_edits;
+pub mod spoken;
 pub mod traces;
 
 pub(crate) use crate::stores::drafts::PendingReference;
@@ -966,6 +967,7 @@ pub struct SpaceView {
     /// pass needs to know that the snapshot moved without comparing a thousand
     /// posts to find out. A counter, because identity is all that is asked.
     pub(crate) posts_generation: u64,
+    pub(crate) spoken: std::cell::RefCell<spoken::SpokenPosts>,
     /// How many searchable projections this window has ever built.
     ///
     /// A test seam, in the class of [`Self::docked_caret_slot_offset`]: the
@@ -1356,6 +1358,7 @@ impl SpaceView {
             marks_seen: HashSet::new(),
             find: None,
             posts_generation: 0,
+            spoken: Default::default(),
             projections_built: Cell::new(0),
             scans_run: Cell::new(0),
             draft_seeds_built: Cell::new(0),
@@ -2468,6 +2471,7 @@ impl SpaceView {
             return;
         }
         let live: HashSet<SharedString> = next.iter().filter_map(|p| p.action_id.clone()).collect();
+        self.spoken.get_mut().retain(|id| live.contains(id));
 
         // Seeing a mark's generation once is what turns "pending" into
         // "prunable" — the evidence a later snapshot's silence then means

@@ -13,13 +13,14 @@ use gpui::{A11ySubtreeBuilder, Bounds, Pixels, point, px, size};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::outline::is_inline;
-use super::{AccessibilityWords, Block, Shown, rect};
+use super::{AccessibilityWords, Block, rect};
 use crate::element::{BlockIndex, LaidOutLine, LineGlyphs, MATH_PAD_CHAR};
 use crate::embed::EmbedMap;
 use crate::render_spec::{BlockKind, Container, RenderBlock};
 use crate::state::{EditorState, Selection};
 use crate::style::MarkdownStyle;
 use crate::syntax::{NodeKind, SyntaxNode};
+use crate::visible::Visible;
 
 /// AccessKit counts characters and word starts within a run in bytes.
 const MAX_RUN: usize = u8::MAX as usize;
@@ -1002,7 +1003,7 @@ fn drawn_block(
             let shown = spec.blocks.iter().map(|block| {
                 drawn_block(source, block, &EmbedMap::default(), words, style).unwrap_or_else(
                     || {
-                        Shown::new(source, block)
+                        Visible::new(source, block)
                             .text(block.source_range.clone())
                             .trim()
                             .to_owned()

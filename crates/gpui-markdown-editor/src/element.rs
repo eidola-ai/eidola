@@ -1289,18 +1289,13 @@ fn typeset_math_overlay(
     crate::math::typeset(&sanitized_latex, mode).ok()
 }
 
-/// Whether `overlay` renders as typeset math rather than as its own
-/// raw `$..$` source.
-///
-/// **The two outcomes look nothing alike to a reader**, and callers
-/// outside the paint path need to tell them apart: on success the
-/// element layer substitutes a width-matched pad run and paints the
-/// math over it, so no source byte is visible; on failure
-/// [`push_failed_overlay_fallback`] styles the source bytes and they
-/// shape as themselves — dim delimiters, mono content — every one of
-/// them on screen. Deciding through [`typeset_math_overlay`] is what
-/// keeps that answer identical to the one the paint path acts on.
-pub fn math_overlay_typesets(block: &RenderBlock, source: &str, overlay: &MathOverlay) -> bool {
+/// Whether `overlay` shows as typeset math rather than as its own source,
+/// which [`push_failed_overlay_fallback`] styles.
+pub(crate) fn math_overlay_typesets(
+    block: &RenderBlock,
+    source: &str,
+    overlay: &MathOverlay,
+) -> bool {
     typeset_math_overlay(block, source, overlay).is_some()
 }
 
@@ -3352,7 +3347,7 @@ impl Element for BlockElement {
                 Vec::new()
             };
             frame.blocks.borrow_mut().push(crate::accessibility::Block {
-                block: self.block.clone(),
+                block: augmented_block.clone().into(),
                 bounds: Bounds::new(
                     point(block_left, block_top),
                     laid_out.block_bounds.size - size(container_indent, px(0.)),
@@ -5358,7 +5353,7 @@ fn line_is_fully_in_a_delimiter(line: &Range<usize>, block: &RenderBlock) -> boo
         .any(|d| d.start <= line.start && d.end >= line.end)
 }
 
-fn build_display_line(
+pub(crate) fn build_display_line(
     source: &str,
     line: &Range<usize>,
     block: &RenderBlock,
@@ -5622,6 +5617,12 @@ impl BlockIndex {
     pub(crate) fn next_substitution_after(&self, pos: usize) -> Option<usize> {
         let after = self.subs.partition_point(|&(start, _)| start <= pos);
         self.subs.get(after).map(|&(start, _)| start)
+    }
+
+    /// The start of the first hidden span after `pos`.
+    pub(crate) fn next_hidden_after(&self, pos: usize) -> Option<usize> {
+        let after = self.hidden.partition_point(|r| r.start <= pos);
+        self.hidden.get(after).map(|r| r.start)
     }
 
     /// The end of the hidden span covering `pos`, if one does.

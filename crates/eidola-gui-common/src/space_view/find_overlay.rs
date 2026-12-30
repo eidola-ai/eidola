@@ -61,7 +61,7 @@ use gpui::{
     WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{ActiveTheme, h_flex, v_flex};
-use gpui_markdown_editor::{HighlightLayer, MarkdownEditor, MarkdownEditorState};
+use gpui_markdown_editor::{EmbedMap, HighlightLayer, MarkdownEditor, MarkdownEditorState};
 
 use super::find::{FIND_BAR_H, MatchAnchor};
 use super::model::{NodeSrc, TreeNode};
@@ -2838,7 +2838,7 @@ impl SpaceView {
             .unwrap_or_default();
         // No references: a fragment's own bytes are what it paints, and an
         // embed marker inside one is hidden there exactly as it is in the post.
-        let snippet = super::minimap::spoken_text(text, &[]);
+        let snippet = super::spoken::spoken_text(text, &EmbedMap::default());
         crate::i18n::msg::find_result_name(cx, fragment.byline.to_string(), snippet)
     }
 

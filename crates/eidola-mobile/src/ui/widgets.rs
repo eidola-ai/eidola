@@ -660,9 +660,9 @@ impl Prose {
 
     /// What the page is called: its first line, which is a heading.
     pub fn title(&self) -> SharedString {
-        eidola_gui_common::space_view::minimap::spoken_text(
+        eidola_gui_common::space_view::spoken::spoken_text(
             self.shown.lines().next().unwrap_or_default(),
-            &[],
+            &Default::default(),
         )
         .into()
     }

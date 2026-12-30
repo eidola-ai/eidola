@@ -141,12 +141,7 @@ impl SpaceView {
                         i,
                         article_label(&post.byline, post.byline_backend.as_deref(), &post.time),
                         // The body's editor says the text itself.
-                        (!self.bodies.contains_key(&node.id)).then(|| {
-                            SharedString::from(super::minimap::spoken_text(
-                                &post.content,
-                                &post.references,
-                            ))
-                        }),
+                        (!self.bodies.contains_key(&node.id)).then(|| self.spoken_post(post)),
                     ));
                     (
                         post.byline.clone(),
@@ -1254,8 +1249,7 @@ impl SpaceView {
             // that alone; its quotes are read in the rail below them.
             {
                 let embeds = gpui_markdown_editor::EmbedMap::new(draft.embed_map());
-                let text = super::references::strip_embeds(editor.read(cx).value(), &embeds);
-                let text = super::minimap::spoken_text(&text, &[]);
+                let text = super::spoken::spoken_text(editor.read(cx).value(), &embeds);
                 if text.is_empty() {
                     msg::chat_draft_open(cx)
                 } else {
