@@ -808,12 +808,13 @@ fn engine_status_lines(
     ];
     for pin in &trust.trusted_pins {
         let m = &pin.measurement;
-        let platform = match m.platform {
-            eidola_app_core::MeasurementPlatform::SevSnp => "sev_snp",
-            eidola_app_core::MeasurementPlatform::Tdx => "tdx",
+        let platform = match m {
+            eidola_app_core::LaunchIdentity::SevSnp { .. } => "sev_snp",
+            eidola_app_core::LaunchIdentity::Tdx { .. } => "tdx",
         };
-        out.push(format!("    - {platform}.measurement = {}", m.measurement));
-        out.push(format!("      {platform}.config_sha256 = {}", m.host_data));
+        let (image, config) = m.digests();
+        out.push(format!("    - {platform}.measurement = {image}"));
+        out.push(format!("      {platform}.config_sha256 = {config}"));
         if let Some(gpus) = pin.expected_gpus {
             out.push(format!("      expected_gpus = {gpus}"));
         }
@@ -871,15 +872,19 @@ fn gateway_status_lines(
         ),
     ];
     for m in &trust.trusted_measurements {
-        match m.platform {
-            eidola_app_core::MeasurementPlatform::SevSnp => {
-                out.push(format!("    - sev_snp.measurement = {}", m.measurement));
-                out.push(format!("      sev_snp.host_data = {}", m.host_data));
-                out.push(format!("      sev_snp.guest_policy = {}", m.guest_policy));
+        match m {
+            eidola_app_core::LaunchIdentity::SevSnp {
+                measurement,
+                host_data,
+                guest_policy,
+            } => {
+                out.push(format!("    - sev_snp.measurement = {measurement}"));
+                out.push(format!("      sev_snp.host_data = {host_data}"));
+                out.push(format!("      sev_snp.guest_policy = {guest_policy}"));
             }
-            eidola_app_core::MeasurementPlatform::Tdx => {
-                out.push(format!("    - tdx.mrtd = {}", m.measurement));
-                out.push(format!("      tdx.config_sha256 = {}", m.host_data));
+            eidola_app_core::LaunchIdentity::Tdx { mrtd, config_hash } => {
+                out.push(format!("    - tdx.mrtd = {mrtd}"));
+                out.push(format!("      tdx.config_sha256 = {config_hash}"));
             }
         }
     }
@@ -1297,15 +1302,19 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 }
             );
             for m in &trust.trusted_measurements {
-                match m.platform {
-                    eidola_app_core::MeasurementPlatform::SevSnp => {
-                        println!("  - sev_snp.measurement = {}", m.measurement);
-                        println!("    sev_snp.host_data = {}", m.host_data);
-                        println!("    sev_snp.guest_policy = {}", m.guest_policy);
+                match m {
+                    eidola_app_core::LaunchIdentity::SevSnp {
+                        measurement,
+                        host_data,
+                        guest_policy,
+                    } => {
+                        println!("  - sev_snp.measurement = {measurement}");
+                        println!("    sev_snp.host_data = {host_data}");
+                        println!("    sev_snp.guest_policy = {guest_policy}");
                     }
-                    eidola_app_core::MeasurementPlatform::Tdx => {
-                        println!("  - tdx.mrtd = {}", m.measurement);
-                        println!("    tdx.config_sha256 = {}", m.host_data);
+                    eidola_app_core::LaunchIdentity::Tdx { mrtd, config_hash } => {
+                        println!("  - tdx.mrtd = {mrtd}");
+                        println!("    tdx.config_sha256 = {config_hash}");
                     }
                 }
             }
@@ -3769,7 +3778,8 @@ async fn configure_trust(
         let added = core
             .trust_measurement_spec(backend, spec.to_string())
             .await?;
-        let (measurement, config_hash) = m.identity();
+        let identity = eidola_app_core::LaunchIdentity::of(&m);
+        let (measurement, config_hash) = identity.digests();
         if added {
             println!(
                 "added trusted measurement: measurement={measurement}, \
@@ -5751,11 +5761,9 @@ mod tests {
             created_at: 0,
         };
         let pin = eidola_app_core::EnginePinInfo {
-            measurement: eidola_app_core::MeasurementInfo {
-                platform: eidola_app_core::MeasurementPlatform::Tdx,
-                measurement: "m".into(),
-                host_data: "h".into(),
-                guest_policy: String::new(),
+            measurement: eidola_app_core::LaunchIdentity::Tdx {
+                mrtd: "m".into(),
+                config_hash: "h".into(),
             },
             expected_gpus: Some(1),
             pin_json: "{}".into(),
@@ -5812,8 +5820,7 @@ mod tests {
             base_url_is_override: true,
             trusted_measurements: Vec::new(),
             trusted_measurements_are_override: false,
-            pinned_measurement: eidola_app_core::MeasurementInfo {
-                platform: eidola_app_core::MeasurementPlatform::SevSnp,
+            pinned_measurement: eidola_app_core::LaunchIdentity::SevSnp {
                 measurement: "m".into(),
                 host_data: "h".into(),
                 guest_policy: "p".into(),

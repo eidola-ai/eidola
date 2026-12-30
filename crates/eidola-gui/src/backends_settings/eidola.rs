@@ -4,7 +4,7 @@
 //! verb swapping in the input in place. Nothing hides behind a disclosure, and
 //! an always-visible danger band names every override that is active.
 
-use eidola_app_core::{BackendInfo, EidolaTrust, MeasurementInfo};
+use eidola_app_core::{BackendInfo, EidolaTrust, LaunchIdentity};
 use gpui::{
     Context, Entity, Focusable as _, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
@@ -848,7 +848,7 @@ impl BackendsSettingsView {
     /// is never untrustable); Trust re-adds a dropped pin.
     fn measurement_line(
         &self,
-        m: &MeasurementInfo,
+        m: &LaunchIdentity,
         role: MeasurementRole,
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
@@ -1207,12 +1207,9 @@ fn hex_summary(hex: &str) -> String {
 
 /// A launch identity, short: the digest names the release image, HOST_DATA
 /// which deployment of it (the digest alone is the same for every one).
-pub(super) fn measurement_summary(m: &MeasurementInfo) -> String {
-    format!(
-        "{} · {}",
-        hex_summary(&m.measurement),
-        hex_summary(&m.host_data)
-    )
+pub(super) fn measurement_summary(m: &LaunchIdentity) -> String {
+    let (image, config) = m.digests();
+    format!("{} · {}", hex_summary(image), hex_summary(config))
 }
 
 /// The prominent danger-tinted band shown at the top of the Eidola trust

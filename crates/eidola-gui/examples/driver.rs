@@ -2156,8 +2156,7 @@ mod driver {
         weights: Option<&str>,
     ) -> eidola_app_core::EnginePinInfo {
         eidola_app_core::EnginePinInfo {
-            measurement: eidola_app_core::MeasurementInfo {
-                platform: eidola_app_core::MeasurementPlatform::SevSnp,
+            measurement: eidola_app_core::LaunchIdentity::SevSnp {
                 measurement: measurement.repeat(96 / measurement.len()),
                 host_data: host_data.repeat(64 / host_data.len()),
                 guest_policy: "0x30133".into(),
@@ -2505,8 +2504,7 @@ mod driver {
             base_url_is_override: false,
             trusted_measurements: Vec::new(),
             trusted_measurements_are_override: false,
-            pinned_measurement: eidola_app_core::MeasurementInfo {
-                platform: eidola_app_core::MeasurementPlatform::SevSnp,
+            pinned_measurement: eidola_app_core::LaunchIdentity::SevSnp {
                 measurement: "112233445566778811223344556677881122334455667788112233445566778811223344556677881122334455667788".into(),
                 host_data: "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
                     .into(),

@@ -70,7 +70,7 @@ pub use backends::{
 };
 use changes::{BroadcastSource, Change, ChangeSource};
 use config::Config;
-pub use config::DEFAULT_TEMPLATE_ID;
+pub use config::{DEFAULT_TEMPLATE_ID, LaunchIdentity};
 pub use db::HUMAN_PARTICIPANT_ID;
 pub use db::MAX_PARTICIPANT_SEED;
 pub use direct_engine::EngineRefusal;
@@ -171,7 +171,7 @@ pub struct EidolaTrust {
     /// Whether `base_url` is a row override (`true`) or the pin (`false`).
     pub base_url_is_override: bool,
     /// The resolved measurements the client will accept on handshake.
-    pub trusted_measurements: Vec<MeasurementInfo>,
+    pub trusted_measurements: Vec<LaunchIdentity>,
     /// Whether `trusted_measurements` is a row override list (`true`) or the
     /// single pinned build measurement (`false`).
     pub trusted_measurements_are_override: bool,
@@ -179,7 +179,7 @@ pub struct EidolaTrust {
     /// override state, so a UI can display/copy it for audit and (since an
     /// override *replaces* the pin in the trusted set) re-add it alongside
     /// custom measurements.
-    pub pinned_measurement: MeasurementInfo,
+    pub pinned_measurement: LaunchIdentity,
     pub has_hardware_root_ca: bool,
     /// The custom root-CA PEM override, if set (`None` = the built-in AMD/Intel
     /// vendor chain). Exposed so a UI can display/copy the certificate that is
@@ -219,7 +219,7 @@ pub struct EngineTrust {
 /// and (for a compiled pin) the weights hash it is bound to.
 #[derive(Clone, Debug)]
 pub struct EnginePinInfo {
-    pub measurement: MeasurementInfo,
+    pub measurement: LaunchIdentity,
     pub expected_gpus: Option<u32>,
     pub pin_json: String,
     pub weights_sha256: Option<String>,
@@ -228,7 +228,7 @@ pub struct EnginePinInfo {
 impl EnginePinInfo {
     fn of(pin: &tinfoil_verifier::AllowedMeasurement, weights_sha256: Option<&str>) -> Self {
         Self {
-            measurement: MeasurementInfo::of(&config::TrustedMeasurement::from_pin(pin.clone())),
+            measurement: LaunchIdentity::of(pin),
             expected_gpus: pin.expected_gpus,
             pin_json: serde_json::to_string(pin).expect("a pin serializes"),
             weights_sha256: weights_sha256.map(str::to_string),
@@ -241,77 +241,6 @@ enum EngineServes {
     NotAnEngine,
     Undiscovered,
     Weights(String),
-}
-
-/// The TEE a trusted server launch identity is for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MeasurementPlatform {
-    /// AMD SEV-SNP.
-    SevSnp,
-    /// Intel TDX.
-    Tdx,
-}
-
-/// One trusted server launch identity (IGVM launch model), on either TEE.
-#[derive(Clone, Debug)]
-pub struct MeasurementInfo {
-    /// The TEE it is for.
-    pub platform: MeasurementPlatform,
-    /// The launch measurement of the release image (96 hex): the SEV-SNP
-    /// launch digest, or the TDX MRTD.
-    pub measurement: String,
-    /// The SHA-256 of the server's config (64 hex): SEV-SNP HOST_DATA, or the
-    /// config hash TDX MRCONFIGID carries.
-    pub host_data: String,
-    /// The guest policy an SEV-SNP launch must carry (`0x30133`); empty for
-    /// TDX, whose machine policy comes with the release's pin.
-    pub guest_policy: String,
-}
-
-impl MeasurementInfo {
-    /// The key it is untrusted by: `<measurement>:<host_data>`.
-    pub fn key(&self) -> String {
-        format!("{}:{}", self.measurement, self.host_data)
-    }
-
-    /// Its trust spec, the form `trust_measurement` reads back:
-    /// `<measurement>:<host_data>:<guest_policy>` on SEV-SNP,
-    /// `tdx:<mrtd>:<config hash>` on TDX.
-    pub fn spec(&self) -> String {
-        match self.platform {
-            MeasurementPlatform::SevSnp => format!(
-                "{}:{}:{}",
-                self.measurement, self.host_data, self.guest_policy
-            ),
-            MeasurementPlatform::Tdx => format!("tdx:{}:{}", self.measurement, self.host_data),
-        }
-    }
-
-    fn of(m: &config::TrustedMeasurement) -> Self {
-        let (measurement, host_data) = m.identity();
-        match m {
-            config::TrustedMeasurement::SevSnp(snp) => Self {
-                platform: MeasurementPlatform::SevSnp,
-                measurement,
-                host_data,
-                guest_policy: snp.guest_policy.clone(),
-            },
-            config::TrustedMeasurement::Pin(pin) => match &pin.platform {
-                tinfoil_verifier::PlatformMeasurement::SevSnp(snp) => Self {
-                    platform: MeasurementPlatform::SevSnp,
-                    measurement,
-                    host_data,
-                    guest_policy: snp.guest_policy.clone(),
-                },
-                tinfoil_verifier::PlatformMeasurement::Tdx(_) => Self {
-                    platform: MeasurementPlatform::Tdx,
-                    measurement,
-                    host_data,
-                    guest_policy: String::new(),
-                },
-            },
-        }
-    }
 }
 
 // --- Participants & space templates (Participants v1) ----------------------
@@ -4129,16 +4058,17 @@ impl Inner {
     /// override-vs-pin honesty flags the UIs render.
     async fn eidola_trust(&self, backend: &str) -> Result<EidolaTrust, AppError> {
         let resolved = self.eidola_resolved(backend).await?;
-        let to_info = MeasurementInfo::of;
         Ok(EidolaTrust {
             base_url: resolved.base_url.clone(),
             base_url_pin: trust_root::SERVER_URL.to_string(),
             base_url_is_override: resolved.base_url_is_override,
-            trusted_measurements: resolved.measurements.iter().map(to_info).collect(),
+            trusted_measurements: resolved
+                .measurements
+                .iter()
+                .map(LaunchIdentity::of)
+                .collect(),
             trusted_measurements_are_override: resolved.measurements_are_override,
-            pinned_measurement: to_info(&config::TrustedMeasurement::from_pin(
-                trust_root::server_pin(),
-            )),
+            pinned_measurement: LaunchIdentity::of(&trust_root::server_pin()),
             has_hardware_root_ca: resolved.hardware_root_ca.is_some(),
             hardware_root_ca_pem: resolved.hardware_root_ca.clone(),
             has_hardware_intermediate_ca: resolved.hardware_intermediate_ca.is_some(),
@@ -4165,7 +4095,7 @@ impl Inner {
             resolved
                 .measurements
                 .iter()
-                .map(|m| EnginePinInfo::of(&m.allowed(), None))
+                .map(|m| EnginePinInfo::of(m, None))
                 .collect()
         } else {
             compiled_pins.clone()
@@ -4189,17 +4119,10 @@ impl Inner {
     async fn eidola_measurement_overrides(
         &self,
         backend: &str,
-    ) -> Result<Vec<config::TrustedMeasurement>, AppError> {
+    ) -> Result<Vec<tinfoil_verifier::AllowedMeasurement>, AppError> {
         let conn = self.db_conn().await?;
         let row = db::get_backend(&conn, backend).await?;
-        match row.and_then(|r| r.trusted_measurements) {
-            Some(json) if !json.trim().is_empty() => {
-                serde_json::from_str(&json).map_err(|e| AppError::Database {
-                    message: format!("invalid trusted_measurements JSON on eidola row: {e}"),
-                })
-            }
-            _ => Ok(Vec::new()),
-        }
+        config::read_trusted_measurements(row.and_then(|r| r.trusted_measurements).as_deref())
     }
 
     /// Add a measurement to the eidola row's override list (idempotent by
@@ -4209,14 +4132,14 @@ impl Inner {
     async fn trust_measurement(
         &self,
         backend: &str,
-        entry: config::TrustedMeasurement,
+        entry: tinfoil_verifier::AllowedMeasurement,
     ) -> Result<bool, AppError> {
         // The list is read and written back under the backend's own gate, so
         // two edits of one backend's list never lose one another.
         let _config = self.lock_backend_config(backend).await;
         let mut list = self.eidola_measurement_overrides(backend).await?;
-        let key = config::measurement_key(&entry);
-        if list.iter().any(|m| config::measurement_key(m) == key) {
+        let key = LaunchIdentity::of(&entry).key();
+        if list.iter().any(|m| LaunchIdentity::of(m).key() == key) {
             return Ok(false);
         }
         list.push(entry);
@@ -4240,7 +4163,7 @@ impl Inner {
     async fn untrust_measurement(&self, backend: &str, key: String) -> Result<bool, AppError> {
         let _config = self.lock_backend_config(backend).await;
         let mut list = self.eidola_measurement_overrides(backend).await?;
-        let Some(pos) = list.iter().position(|m| config::measurement_key(m) == key) else {
+        let Some(pos) = list.iter().position(|m| LaunchIdentity::of(m).key() == key) else {
             return Ok(false);
         };
         list.remove(pos);
@@ -4343,11 +4266,7 @@ impl Inner {
             if eidola.role == backends::EidolaRole::Engine && !eidola.measurements_are_override {
                 self.engine_catalog().all_pins()
             } else {
-                eidola
-                    .measurements
-                    .iter()
-                    .map(config::TrustedMeasurement::allowed)
-                    .collect()
+                eidola.measurements.clone()
             };
         transport::attesting_client(
             &self.transport,
@@ -5053,7 +4972,7 @@ struct EidolaResolved {
     engine_token: Option<backends::EngineToken>,
     base_url: String,
     base_url_is_override: bool,
-    measurements: Vec<config::TrustedMeasurement>,
+    measurements: Vec<tinfoil_verifier::AllowedMeasurement>,
     measurements_are_override: bool,
     hardware_root_ca: Option<String>,
     hardware_intermediate_ca: Option<String>,
@@ -5129,29 +5048,18 @@ impl EidolaResolved {
             }
         };
 
-        let measurements_override: Vec<config::TrustedMeasurement> =
-            match row.and_then(|r| r.trusted_measurements.as_deref()) {
-                Some(json) if !json.trim().is_empty() => {
-                    serde_json::from_str(json).map_err(|e| AppError::Database {
-                        message: format!("invalid trusted_measurements JSON on eidola row: {e}"),
-                    })?
-                }
-                _ => Vec::new(),
-            };
+        let measurements_override =
+            config::read_trusted_measurements(row.and_then(|r| r.trusted_measurements.as_deref()))?;
         let measurements_are_override = !measurements_override.is_empty();
         let measurements = match (measurements_are_override, role) {
             (true, _) => measurements_override,
-            (false, backends::EidolaRole::Gateway) => vec![config::TrustedMeasurement::from_pin(
-                trust_root::server_pin(),
-            )],
+            (false, backends::EidolaRole::Gateway) => vec![trust_root::server_pin()],
             // Every engine pin compiled into this build: the attestation a
             // connection presents decides which, and the weights the engine
             // then reports must be bound to it (`direct_engine`).
-            (false, backends::EidolaRole::Engine) => direct_engine::EngineCatalog::compiled()
-                .all_pins()
-                .into_iter()
-                .map(config::TrustedMeasurement::from_pin)
-                .collect(),
+            (false, backends::EidolaRole::Engine) => {
+                direct_engine::EngineCatalog::compiled().all_pins()
+            }
         };
 
         Ok(EidolaResolved {

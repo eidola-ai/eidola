@@ -12,7 +12,7 @@
 //! found, kept by `ModelsStore`, and a check is a request the reader made.
 
 use eidola_app_core::error::AppError;
-use eidola_app_core::{BackendInfo, EnginePinInfo, EngineTrust, MeasurementPlatform};
+use eidola_app_core::{BackendInfo, EnginePinInfo, EngineTrust, LaunchIdentity};
 use gpui::{
     App, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
@@ -915,9 +915,9 @@ impl BackendsSettingsView {
             }
             PinRole::Trusted { own: false, .. } => {}
         }
-        let platform = match pin.measurement.platform {
-            MeasurementPlatform::SevSnp => "SEV-SNP",
-            MeasurementPlatform::Tdx => "TDX",
+        let platform = match pin.measurement {
+            LaunchIdentity::SevSnp { .. } => "SEV-SNP",
+            LaunchIdentity::Tdx { .. } => "TDX",
         };
         let weights = match &pin.weights_sha256 {
             Some(sha256) => {

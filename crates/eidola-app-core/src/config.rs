@@ -697,68 +697,98 @@ pub const TRUST_SPEC_FORM: &str = "<measurement>:<host_data>:<guest_policy>";
 /// The prefix of a TDX trust spec.
 const TDX_SPEC_PREFIX: &str = "tdx:";
 
-/// One trusted server measurement, as the eidola row stores it: an SEV-SNP
-/// launch identity in [`SevSnpPin`]'s shape (the form every trust spec
-/// writes, and the form the build pin takes when it is SEV-SNP), or the
-/// build's own pin whole, which is how a TDX one is kept: its machine policy
-/// comes with the release, and no trust spec carries it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum TrustedMeasurement {
-    SevSnp(SevSnpPin),
-    Pin(AllowedMeasurement),
+/// Read a backend row's stored trust overrides: an array of whole pins.
+/// An SEV-SNP entry may also be a bare [`SevSnpPin`], as 0.1.x wrote it.
+pub(crate) fn read_trusted_measurements(
+    json: Option<&str>,
+) -> Result<Vec<AllowedMeasurement>, AppError> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Pin(AllowedMeasurement),
+        BareSevSnp(SevSnpPin),
+    }
+    let Some(json) = json.filter(|json| !json.trim().is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let stored: Vec<Stored> = serde_json::from_str(json).map_err(|e| AppError::Database {
+        message: format!("invalid trusted_measurements JSON on eidola row: {e}"),
+    })?;
+    Ok(stored
+        .into_iter()
+        .map(|entry| match entry {
+            Stored::Pin(pin) => pin,
+            Stored::BareSevSnp(snp) => AllowedMeasurement::sev_snp(snp),
+        })
+        .collect())
 }
 
-impl TrustedMeasurement {
-    /// The stored form of `pin`: SEV-SNP in [`SevSnpPin`]'s shape, anything
-    /// else whole.
-    pub fn from_pin(pin: AllowedMeasurement) -> Self {
-        match pin {
-            AllowedMeasurement {
-                platform: PlatformMeasurement::SevSnp(snp),
-                expected_gpus: None,
-            } => Self::SevSnp(snp),
-            other => Self::Pin(other),
-        }
-    }
+/// What a server launch identity names: which image, and which deployment of
+/// it. The digests are lowercase hex.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchIdentity {
+    SevSnp {
+        /// The launch digest (96 hex).
+        measurement: String,
+        /// HOST_DATA, the SHA-256 of the server's config (64 hex).
+        host_data: String,
+        /// The guest policy a launch must carry (`0x30133`).
+        guest_policy: String,
+    },
+    /// A TDX pin's machine policy comes with the release and is not part of
+    /// its identity.
+    Tdx {
+        /// The MRTD (96 hex).
+        mrtd: String,
+        /// The config hash MRCONFIGID carries (64 hex).
+        config_hash: String,
+    },
+}
 
-    /// The pin the attesting client is given.
-    pub fn allowed(&self) -> AllowedMeasurement {
-        match self {
-            Self::SevSnp(snp) => AllowedMeasurement::sev_snp(snp.clone()),
-            Self::Pin(pin) => pin.clone(),
-        }
-    }
-
-    /// Whether it is a TDX launch identity.
-    pub fn is_tdx(&self) -> bool {
-        matches!(
-            self,
-            Self::Pin(AllowedMeasurement {
-                platform: PlatformMeasurement::Tdx(_),
-                ..
-            })
-        )
-    }
-
-    /// Its launch measurement (the SEV-SNP launch digest or the TDX MRTD) and
-    /// config hash (HOST_DATA, or the config hash MRCONFIGID carries),
-    /// lowercase: which image, and which deployment of it.
-    pub fn identity(&self) -> (String, String) {
-        let (measurement, config) = match &self.allowed().platform {
-            PlatformMeasurement::SevSnp(snp) => (snp.measurement.clone(), snp.host_data.clone()),
-            PlatformMeasurement::Tdx(tdx) => (
-                tdx.mrtd.clone(),
-                tdx.mrconfigid
+impl LaunchIdentity {
+    pub fn of(pin: &AllowedMeasurement) -> Self {
+        match &pin.platform {
+            PlatformMeasurement::SevSnp(snp) => Self::SevSnp {
+                measurement: snp.measurement.to_ascii_lowercase(),
+                host_data: snp.host_data.to_ascii_lowercase(),
+                guest_policy: snp.guest_policy.clone(),
+            },
+            PlatformMeasurement::Tdx(tdx) => Self::Tdx {
+                mrtd: tdx.mrtd.to_ascii_lowercase(),
+                config_hash: tdx
+                    .mrconfigid
                     .get(..64)
                     .unwrap_or(&tdx.mrconfigid)
-                    .to_string(),
-            ),
-        };
-        (
-            measurement.to_ascii_lowercase(),
-            config.to_ascii_lowercase(),
-        )
+                    .to_ascii_lowercase(),
+            },
+        }
+    }
+
+    /// The launch digest or MRTD, and the hash of the server's config.
+    pub fn digests(&self) -> (&str, &str) {
+        match self {
+            Self::SevSnp {
+                measurement,
+                host_data,
+                ..
+            } => (measurement, host_data),
+            Self::Tdx { mrtd, config_hash } => (mrtd, config_hash),
+        }
+    }
+
+    /// The key it is untrusted by, on either TEE: its two digests, joined by
+    /// a colon ([`parse_untrust_key`]).
+    pub fn key(&self) -> String {
+        let (image, config) = self.digests();
+        format!("{image}:{config}")
+    }
+
+    /// Its trust spec, the form [`parse_trust_measurement`] reads back.
+    pub fn spec(&self) -> String {
+        match self {
+            Self::SevSnp { guest_policy, .. } => format!("{}:{guest_policy}", self.key()),
+            Self::Tdx { .. } => format!("{TDX_SPEC_PREFIX}{}", self.key()),
+        }
     }
 }
 
@@ -770,12 +800,12 @@ impl TrustedMeasurement {
 ///   `0x30133`);
 /// - `tdx:<mrtd>:<config hash>`: this build's own pin, when it is TDX, and
 ///   nothing else (a TDX pin's machine policy is the release's).
-pub fn parse_trust_measurement(spec: &str) -> Result<TrustedMeasurement, AppError> {
+pub fn parse_trust_measurement(spec: &str) -> Result<AllowedMeasurement, AppError> {
     if let Some(tdx) = spec.strip_prefix(TDX_SPEC_PREFIX) {
         let key = parse_untrust_key(tdx)?;
-        let pin = TrustedMeasurement::from_pin(crate::trust_root::server_pin());
-        let (measurement, config) = pin.identity();
-        if !pin.is_tdx() || key != format!("{measurement}:{config}") {
+        let pin = crate::trust_root::server_pin();
+        let identity = LaunchIdentity::of(&pin);
+        if !matches!(identity, LaunchIdentity::Tdx { .. }) || key != identity.key() {
             return Err(AppError::Config {
                 message: "a TDX launch identity is trusted only as this build's own pin, whose \
                           machine policy comes with the release"
@@ -793,23 +823,22 @@ pub fn parse_trust_measurement(spec: &str) -> Result<TrustedMeasurement, AppErro
             ),
         });
     };
-    let pin = SevSnpPin {
+    let pin = AllowedMeasurement::sev_snp(SevSnpPin {
         measurement: validate_hex_field(measurement, "measurement", 48)?,
         host_data: validate_hex_field(host_data, "host_data", 32)?,
         guest_policy: guest_policy.to_string(),
-    };
-    tinfoil_verifier::validate_pins(&[tinfoil_verifier::AllowedMeasurement::sev_snp(pin.clone())])
-        .map_err(|e| AppError::Config {
-            message: format!("trust_measurement: {e}"),
-        })?;
-    Ok(TrustedMeasurement::SevSnp(pin))
+    });
+    tinfoil_verifier::validate_pins(std::slice::from_ref(&pin)).map_err(|e| AppError::Config {
+        message: format!("trust_measurement: {e}"),
+    })?;
+    Ok(pin)
 }
 
 /// Parse a whole pin, as a direct engine's trusted list takes one: an
 /// `AllowedMeasurement` in JSON (an SEV-SNP or TDX launch identity, its
 /// machine policy and the GPUs it attests), refused unless the attesting
 /// client's own pin compiler accepts it.
-pub fn parse_engine_pin(json: &str) -> Result<TrustedMeasurement, AppError> {
+pub fn parse_engine_pin(json: &str) -> Result<AllowedMeasurement, AppError> {
     let pin: AllowedMeasurement =
         serde_json::from_str(json.trim()).map_err(|e| AppError::Config {
             message: format!("an engine pin is an AllowedMeasurement in JSON: {e}"),
@@ -817,14 +846,7 @@ pub fn parse_engine_pin(json: &str) -> Result<TrustedMeasurement, AppError> {
     tinfoil_verifier::validate_pins(std::slice::from_ref(&pin)).map_err(|e| AppError::Config {
         message: format!("engine pin: {e}"),
     })?;
-    Ok(TrustedMeasurement::from_pin(pin))
-}
-
-/// The key a trusted measurement is untrusted by: its launch identity,
-/// `<measurement>:<config hash>`, lowercase.
-pub fn measurement_key(pin: &TrustedMeasurement) -> String {
-    let (measurement, config) = pin.identity();
-    format!("{measurement}:{config}")
+    Ok(pin)
 }
 
 /// Read a domain-separator override as it will be stored: trimmed, not
@@ -931,17 +953,17 @@ mod tests {
         let measurement = "A".repeat(96);
         let host_data = "b".repeat(64);
         let spec = format!("{measurement}:{host_data}:0x30133");
-        let TrustedMeasurement::SevSnp(m) = parse_trust_measurement(&spec).unwrap() else {
-            panic!("an SEV-SNP spec is an SEV-SNP pin");
-        };
-        assert_eq!(m.measurement, "a".repeat(96));
-        assert_eq!(m.host_data, host_data);
-        assert_eq!(m.guest_policy, "0x30133");
-        let m = TrustedMeasurement::SevSnp(m);
+        let identity = LaunchIdentity::of(&parse_trust_measurement(&spec).unwrap());
         assert_eq!(
-            measurement_key(&m),
-            format!("{}:{host_data}", "a".repeat(96))
+            identity,
+            LaunchIdentity::SevSnp {
+                measurement: "a".repeat(96),
+                host_data: host_data.clone(),
+                guest_policy: "0x30133".into(),
+            }
         );
+        assert_eq!(identity.key(), format!("{}:{host_data}", "a".repeat(96)));
+        assert_eq!(identity.spec(), format!("{}:0x30133", identity.key()));
     }
 
     #[test]
@@ -969,10 +991,11 @@ mod tests {
     /// needs comes with the release.
     #[test]
     fn a_tdx_spec_names_the_build_pin_only() {
-        let pin = TrustedMeasurement::from_pin(crate::trust_root::server_pin());
-        let (m, h) = pin.identity();
-        let spec = format!("tdx:{m}:{h}");
-        if pin.is_tdx() {
+        let pin = crate::trust_root::server_pin();
+        let identity = LaunchIdentity::of(&pin);
+        let spec = format!("tdx:{}", identity.key());
+        if matches!(identity, LaunchIdentity::Tdx { .. }) {
+            assert_eq!(identity.spec(), spec);
             assert_eq!(parse_trust_measurement(&spec).unwrap(), pin);
         } else {
             assert!(parse_trust_measurement(&spec).is_err());
@@ -986,28 +1009,26 @@ mod tests {
         );
     }
 
-    /// The stored list reads both forms: an SEV-SNP pin in its own shape, as
-    /// every override has been written, and a whole pin.
     #[test]
-    fn a_stored_measurement_is_either_form() {
+    fn stored_overrides_are_whole_pins_or_the_bare_sev_snp_ones_of_0_1() {
         let snp = SevSnpPin {
             measurement: "a".repeat(96),
             host_data: "b".repeat(64),
             guest_policy: "0x30133".into(),
         };
-        let stored = serde_json::to_string(&[TrustedMeasurement::SevSnp(snp.clone())]).unwrap();
-        assert_eq!(
-            stored,
-            serde_json::to_string(std::slice::from_ref(&snp)).unwrap()
-        );
-        let read: Vec<TrustedMeasurement> = serde_json::from_str(&stored).unwrap();
-        assert_eq!(read, [TrustedMeasurement::SevSnp(snp.clone())]);
-        let whole = serde_json::to_string(&[AllowedMeasurement::sev_snp(snp.clone())]).unwrap();
-        let read: Vec<TrustedMeasurement> = serde_json::from_str(&whole).unwrap();
-        assert_eq!(read[0].allowed(), AllowedMeasurement::sev_snp(snp));
-        assert!(
-            serde_json::from_str::<Vec<TrustedMeasurement>>("[{\"measurement\": \"a\"}]").is_err()
-        );
+        let pin = AllowedMeasurement::sev_snp(snp.clone());
+        let bare = serde_json::to_string(&[&snp]).unwrap();
+        assert!(bare.starts_with("[{\"measurement\":"), "{bare}");
+        for json in [bare, serde_json::to_string(&[&pin]).unwrap()] {
+            assert_eq!(
+                read_trusted_measurements(Some(&json)).unwrap(),
+                std::slice::from_ref(&pin)
+            );
+        }
+        for absent in [None, Some(""), Some(" ")] {
+            assert!(read_trusted_measurements(absent).unwrap().is_empty());
+        }
+        assert!(read_trusted_measurements(Some("[{\"measurement\": \"a\"}]")).is_err());
     }
 
     #[test]
