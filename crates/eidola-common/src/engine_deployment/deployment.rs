@@ -1131,6 +1131,7 @@ fn is_repo(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::DeviceBudgets;
     use super::*;
 
     const CONFIG: &str = "\
@@ -1337,8 +1338,7 @@ shim:
                 &d.measured.cache,
                 &ExecutorSettings::Cuda {
                     kernels_dir: "/opt/eidola/kernels".into(),
-                    kv_device_bytes: kv,
-                    further_kv_device_bytes: Vec::new(),
+                    kv_device_bytes: DeviceBudgets::new(vec![kv]).unwrap(),
                     graphs: super::super::CudaGraphs::On,
                     gpu_cc: GpuCc::Required,
                 },
@@ -1389,8 +1389,7 @@ shim:
             m.executor,
             ExecutorSettings::Cuda {
                 kernels_dir: "/opt/eidola/kernels".into(),
-                kv_device_bytes: 85_899_345_920,
-                further_kv_device_bytes: Vec::new(),
+                kv_device_bytes: DeviceBudgets::new(vec![85_899_345_920]).unwrap(),
                 graphs: super::super::CudaGraphs::On,
                 gpu_cc: GpuCc::Required,
             }

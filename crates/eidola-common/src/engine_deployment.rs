@@ -1619,8 +1619,15 @@ pub fn check_resources(
         if gpus == 0 {
             return Err("the cuda executor needs a GPU, and the VM has none".into());
         }
+        let [kv_device_bytes] = kv_device_bytes.for_devices().ok_or_else(|| {
+            format!(
+                "{} names {} budgets; the model runs on one device",
+                env::KV_DEVICE_BYTES,
+                kv_device_bytes.as_slice().len()
+            )
+        })?;
         let needed = cuda_kv_min_bytes(shape, sizing, cache);
-        if *kv_device_bytes < needed {
+        if kv_device_bytes < needed {
             return Err(format!(
                 "{} ({kv_device_bytes}) is less than the {needed} bytes the KV pools need at \
                  their smallest (one {} sequence, every seat's sliding window, pad blocks)",
@@ -1628,7 +1635,7 @@ pub fn check_resources(
                 env::MAX_MODEL_LEN
             ));
         }
-        let host_needed = cuda_kv_host_min_bytes(shape, sizing, cache, *kv_device_bytes);
+        let host_needed = cuda_kv_host_min_bytes(shape, sizing, cache, kv_device_bytes);
         if kv_host_bytes > 0 && kv_host_bytes < host_needed {
             return Err(format!(
                 "{} ({kv_host_bytes}) is less than the {host_needed} bytes that give every KV \
@@ -1745,7 +1752,7 @@ pub fn check_device_resources(
     }
     let mut device_weights = 0u64;
     let mut host_needed = 0u64;
-    for (d, (shape, &budget)) in devices.iter().zip(&budgets).enumerate() {
+    for (d, (shape, &budget)) in devices.iter().zip(budgets).enumerate() {
         let weights = shape
             .weights_bytes
             .ok_or_else(|| format!("device {d} states no weights bound"))?;
@@ -1916,6 +1923,28 @@ impl GpuCc {
     }
 }
 
+/// Device memory for the KV pools, in bytes: one budget per device the model
+/// runs on, in device order. Never empty.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceBudgets(Vec<u64>);
+
+impl DeviceBudgets {
+    /// `None` for no budget at all.
+    pub fn new(budgets: Vec<u64>) -> Option<Self> {
+        (!budgets.is_empty()).then_some(Self(budgets))
+    }
+
+    pub fn as_slice(&self) -> &[u64] {
+        &self.0
+    }
+
+    /// The budgets of a model on exactly `N` devices; `None` if they name
+    /// another number of devices.
+    pub fn for_devices<const N: usize>(&self) -> Option<[u64; N]> {
+        self.0.as_slice().try_into().ok()
+    }
+}
+
 /// The executor and the settings only it takes. A setting of the other
 /// executor is refused rather than ignored, so the measured configuration
 /// never shows a value that does nothing.
@@ -1928,11 +1957,7 @@ pub enum ExecutorSettings {
     Cuda {
         /// The kernel build output: an absolute, clean path.
         kernels_dir: String,
-        /// Device memory for the KV pools of device 0, in bytes.
-        kv_device_bytes: u64,
-        /// The KV pools' budgets of devices 1 onwards, in device order: empty
-        /// for a model on one device.
-        further_kv_device_bytes: Vec<u64>,
+        kv_device_bytes: DeviceBudgets,
         graphs: CudaGraphs,
         /// Whether the GPUs must be in confidential-computing mode.
         gpu_cc: GpuCc,
@@ -1950,16 +1975,12 @@ impl ExecutorSettings {
 
     /// The KV budget of every device, in device order (`cuda`); empty for the
     /// `cpu` executor.
-    pub fn kv_device_budgets(&self) -> Vec<u64> {
+    pub fn kv_device_budgets(&self) -> &[u64] {
         match self {
-            ExecutorSettings::Cpu { .. } => Vec::new(),
+            ExecutorSettings::Cpu { .. } => &[],
             ExecutorSettings::Cuda {
-                kv_device_bytes,
-                further_kv_device_bytes,
-                ..
-            } => core::iter::once(*kv_device_bytes)
-                .chain(further_kv_device_bytes.iter().copied())
-                .collect(),
+                kv_device_bytes, ..
+            } => kv_device_bytes.as_slice(),
         }
     }
 }
@@ -2119,11 +2140,8 @@ pub fn parse_measured(
         }
         Executor::Cuda => {
             refuse_unless(env::KV_BLOCKS, "cpu")?;
-            let mut budgets =
-                parse_kv_device_bytes(&n(env::KV_DEVICE_BYTES), &get(env::KV_DEVICE_BYTES)?)?
-                    .into_iter();
-            let kv_device_bytes = budgets.next().expect("at least one budget");
-            let further_kv_device_bytes: Vec<u64> = budgets.collect();
+            let kv_device_bytes =
+                parse_kv_device_bytes(&n(env::KV_DEVICE_BYTES), &get(env::KV_DEVICE_BYTES)?)?;
             let kernels_dir = get(env::KERNELS_DIR)?;
             if !is_clean_absolute_path(&kernels_dir) {
                 return Err(ConfigError(format!(
@@ -2154,7 +2172,6 @@ pub fn parse_measured(
             ExecutorSettings::Cuda {
                 kernels_dir,
                 kv_device_bytes,
-                further_kv_device_bytes,
                 graphs,
                 gpu_cc,
             }
@@ -2310,7 +2327,7 @@ pub fn parse_measured(
 /// [`CUDA_GPU_COUNTS`] allows GPUs. How many devices the model runs on is its
 /// architecture's ([`check_device_resources`]); the node holds the count to
 /// its weights.
-pub fn parse_kv_device_bytes(name: &str, text: &str) -> Result<Vec<u64>, ConfigError> {
+pub fn parse_kv_device_bytes(name: &str, text: &str) -> Result<DeviceBudgets, ConfigError> {
     let mut budgets = Vec::new();
     for part in text.split(',') {
         let n = match part.parse::<u64>() {
@@ -2338,7 +2355,7 @@ pub fn parse_kv_device_bytes(name: &str, text: &str) -> Result<Vec<u64>, ConfigE
             CUDA_GPU_COUNTS.end()
         )));
     }
-    Ok(budgets)
+    Ok(DeviceBudgets(budgets))
 }
 
 /// A deployment path component (a deployment's name, a variant):
@@ -2826,20 +2843,13 @@ mod tests {
     }
 
     fn cuda(kv_device_bytes: u64) -> ExecutorSettings {
-        ExecutorSettings::Cuda {
-            kernels_dir: "/opt/eidola/kernels".into(),
-            kv_device_bytes,
-            further_kv_device_bytes: Vec::new(),
-            graphs: CudaGraphs::On,
-            gpu_cc: GpuCc::Required,
-        }
+        cuda_on(&[kv_device_bytes])
     }
 
     fn cuda_on(budgets: &[u64]) -> ExecutorSettings {
         ExecutorSettings::Cuda {
             kernels_dir: "/opt/eidola/kernels".into(),
-            kv_device_bytes: budgets[0],
-            further_kv_device_bytes: budgets[1..].to_vec(),
+            kv_device_bytes: DeviceBudgets::new(budgets.to_vec()).unwrap(),
             graphs: CudaGraphs::On,
             gpu_cc: GpuCc::Required,
         }
@@ -3440,27 +3450,37 @@ mod tests {
         assert!(host(needed / (1 << 20) - 1).is_err());
     }
 
+    #[test]
+    fn device_budgets_are_read_for_one_device_count() {
+        assert_eq!(DeviceBudgets::new(Vec::new()), None);
+        let two = DeviceBudgets::new(vec![7, 9]).unwrap();
+        assert_eq!(two.as_slice(), [7, 9]);
+        assert_eq!(two.for_devices(), Some([7, 9]));
+        assert_eq!(two.for_devices::<1>(), None);
+        assert_eq!(two.for_devices::<3>(), None);
+    }
+
     /// A one-device model's budget is unchanged by the list grammar.
     #[test]
     fn kv_device_bytes_name_one_budget_per_device() {
         assert_eq!(
             parse_kv_device_bytes(env::KV_DEVICE_BYTES, "85899345920"),
-            Ok(vec![85_899_345_920])
+            Ok(DeviceBudgets(vec![85_899_345_920]))
         );
         assert_eq!(
             parse_kv_device_bytes(env::KV_DEVICE_BYTES, "1,2"),
-            Ok(vec![1, 2])
+            Ok(DeviceBudgets(vec![1, 2]))
         );
         assert_eq!(
             parse_kv_device_bytes(env::KV_DEVICE_BYTES, &["1"; 8].join(","))
                 .unwrap()
-                .len(),
-            8
+                .as_slice(),
+            [1; 8]
         );
         let cap = caps::KV_DEVICE_BYTES;
         assert_eq!(
             parse_kv_device_bytes(env::KV_DEVICE_BYTES, &format!("{cap},{cap}")),
-            Ok(vec![cap, cap])
+            Ok(DeviceBudgets(vec![cap, cap]))
         );
         for bad in [
             "".to_string(),
@@ -4359,13 +4379,12 @@ mod tests {
 
         // A tier is none (0) or holds two blocks of every pool: the node
         // refuses to boot with less.
-        let ExecutorSettings::Cuda {
-            kv_device_bytes, ..
-        } = m.executor
-        else {
-            panic!("the cuda executor");
-        };
-        let least = cuda_kv_host_min_bytes(FLASH, &m.sizing, &m.cache, kv_device_bytes);
+        let least = cuda_kv_host_min_bytes(
+            FLASH,
+            &m.sizing,
+            &m.cache,
+            m.executor.kv_device_budgets()[0],
+        );
         assert!(least > 1 && least < 32 << 30, "{least}");
         assert!(fits(0, mib(room)).is_ok());
         assert!(fits(least, mib(room)).is_ok());
@@ -4425,8 +4444,7 @@ mod tests {
             parse_map(&cuda).unwrap().executor,
             ExecutorSettings::Cuda {
                 kernels_dir: "/opt/eidola/kernels".into(),
-                kv_device_bytes: 64 << 30,
-                further_kv_device_bytes: Vec::new(),
+                kv_device_bytes: DeviceBudgets(vec![64 << 30]),
                 graphs: CudaGraphs::On,
                 gpu_cc: GpuCc::Required,
             }
