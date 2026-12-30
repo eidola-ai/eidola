@@ -1132,6 +1132,8 @@ fn is_repo(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine_deployment::env;
+    use crate::test_fixtures::{DeploymentFixture, FixtureTee, FixtureWeights, edit, edit_all};
 
     const CONFIG: &str = "\
 cvm-version: 0.15.3-rc.1+gpu@sha256:1111111111111111111111111111111111111111111111111111111111111111
@@ -1158,13 +1160,14 @@ shim:
     fn env_text_is_the_same_to_every_reader() {
         let env = env_of(CONFIG).unwrap();
         assert_eq!(env["ENGINE_KV_BLOCK_SIZE"], "16");
-        let env = env_of(&CONFIG.replace("\"16\"", "\"0100\"")).unwrap();
+        let env = env_of(&edit(CONFIG, "\"16\"", "\"0100\"")).unwrap();
         assert_eq!(env["ENGINE_KV_BLOCK_SIZE"], "0100");
         for plain in ["0100", "1_000", "cuda8"] {
-            let err = env_of(&CONFIG.replace("\"16\"", plain)).unwrap_err();
+            let err = env_of(&edit(CONFIG, "\"16\"", plain)).unwrap_err();
             assert!(err.contains("with a quoted string value"), "{plain}: {err}");
         }
-        let twice = CONFIG.replace(
+        let twice = edit(
+            CONFIG,
             "      - ENGINE_EXECUTOR: \"cuda\"\n",
             "      - ENGINE_EXECUTOR: \"cuda\"\n        ENGINE_EXECUTOR: \"cpu\"\n",
         );
@@ -1285,32 +1288,34 @@ shim:
     /// `sev_snp`, an empty object, or `tdx` with its machines.
     #[test]
     fn the_sidecar_names_exactly_one_tee() {
-        let d = check_deployment("config", MIMO_CONFIG, "sidecar", MIMO_SIDECAR).unwrap();
-        assert_eq!(d.platform.tee(), Tee::Tdx);
-        let text = std::str::from_utf8(MIMO_SIDECAR).unwrap();
-        let tdx_at = text.find("  \"tdx\": {").unwrap();
-        let snp = format!("{}  \"sev_snp\": {{}}\n}}\n", &text[..tdx_at]);
-        let d = check_deployment("config", MIMO_CONFIG, "sidecar", snp.as_bytes()).unwrap();
+        let fixture = DeploymentFixture::cuda(Architecture::MimoV26Flash);
+        let config = fixture.config_yaml();
+        let check = |sidecar: &str| {
+            check_deployment("config", config.as_bytes(), "sidecar", sidecar.as_bytes())
+        };
+        let refused = |sidecar: &str| check(sidecar).unwrap_err();
+        let tdx = fixture.sidecar_json();
+        assert_eq!(check(&tdx).unwrap().platform.tee(), Tee::Tdx);
+        let snp = DeploymentFixture {
+            tee: FixtureTee::SevSnp,
+            ..fixture.clone()
+        }
+        .sidecar_json();
+        let d = check(&snp).unwrap();
         assert_eq!(d.platform, DeploymentPlatform::SevSnp);
         assert_eq!(d.platform.tdx(), None);
-        let check = |sidecar: &str| {
-            check_deployment("config", MIMO_CONFIG, "sidecar", sidecar.as_bytes()).unwrap_err()
-        };
-        let neither = format!("{}}}\n", text[..tdx_at].trim_end().trim_end_matches(','));
-        assert!(check(&neither).contains("exactly one TEE"), "{neither}");
-        let both = text.replacen("  \"tdx\": {", "  \"sev_snp\": {},\n  \"tdx\": {", 1);
-        assert!(check(&both).contains("exactly one TEE"));
-        let filled = snp.replace("{}", "{\"chips\": []}");
-        assert!(
-            check(&filled).contains("unknown field"),
-            "{}",
-            check(&filled)
-        );
-        let null = snp.replace("{}", "null");
-        assert!(check(&null).contains("invalid type"), "{}", check(&null));
-        // A GPU name is not a member any more: nothing reads it.
-        let gpu = text.replacen("  \"tdx\"", "  \"gpu\": \"NVIDIA B200\",\n  \"tdx\"", 1);
-        assert!(check(&gpu).contains("unknown field"), "{}", check(&gpu));
+        let neither = edit(&snp, ",\n  \"sev_snp\": {}", "");
+        assert!(refused(&neither).contains("exactly one TEE"), "{neither}");
+        let both = edit(&tdx, "  \"tdx\": {", "  \"sev_snp\": {},\n  \"tdx\": {");
+        assert!(refused(&both).contains("exactly one TEE"));
+        let err = refused(&edit(&snp, "{}", "{\"chips\": []}"));
+        assert!(err.contains("unknown field"), "{err}");
+        let err = refused(&edit(&snp, "{}", "null"));
+        assert!(err.contains("invalid type"), "{err}");
+        // A GPU name is not a member: nothing would read it.
+        let gpu = edit(&tdx, "  \"tdx\"", "  \"gpu\": \"NVIDIA B200\",\n  \"tdx\"");
+        let err = refused(&gpu);
+        assert!(err.contains("unknown field"), "{err}");
     }
 
     /// What the platform does not attest is not pinned: the VM's shape, and
@@ -1321,12 +1326,14 @@ shim:
     #[test]
     fn sizing_is_not_pinned() {
         let text = std::str::from_utf8(MIMO_CONFIG).unwrap();
-        let unsized_config = text
-            .replace("cpus: 24\n", "cpus: 1\n")
-            .replace("memory: 196608\n", "memory: 1\n")
-            .replace("\"85899345920\"", "\"1,1\"")
-            .replace("\"68719476736\"", "\"1\"");
-        assert_ne!(unsized_config, text);
+        let unsized_config = [
+            ("cpus: 24\n", "cpus: 1\n"),
+            ("memory: 196608\n", "memory: 1\n"),
+            ("\"85899345920\"", "\"1,1\""),
+            ("\"68719476736\"", "\"1\""),
+        ]
+        .iter()
+        .fold(text.to_string(), |text, (from, to)| edit(&text, from, to));
         let d =
             check_deployment("config", unsized_config.as_bytes(), "sidecar", MIMO_SIDECAR).unwrap();
         assert_eq!(d.measured.executor.kv_device_budgets(), [1, 1]);
@@ -1353,8 +1360,8 @@ shim:
         assert!(fits(85_899_345_920, 1).unwrap_err().contains("memory"));
         fits(85_899_345_920, 196_608).unwrap();
         for zero in [
-            text.replace("cpus: 24\n", "cpus: 0\n"),
-            text.replace("memory: 196608\n", "memory: 0\n"),
+            edit(text, "cpus: 24\n", "cpus: 0\n"),
+            edit(text, "memory: 196608\n", "memory: 0\n"),
         ] {
             let err =
                 check_deployment("config", zero.as_bytes(), "sidecar", MIMO_SIDECAR).unwrap_err();
@@ -1440,29 +1447,33 @@ shim:
             check_deployment("config", config.as_bytes(), "sidecar", MIMO_SIDECAR).unwrap_err()
         };
         let declared = "      - EIDOLA_ENV_PREFIX: \"ENGINE_\"\n";
-        assert!(text.contains(declared));
-        let err = check(&text.replace(declared, ""));
+        let err = check(&edit(text, declared, ""));
         assert!(err.contains("must set EIDOLA_ENV_PREFIX"), "{err}");
-        let err = check(&text.replace(declared, "      - EIDOLA_ENV_PREFIX: \"\"\n"));
+        let err = check(&edit(text, declared, "      - EIDOLA_ENV_PREFIX: \"\"\n"));
         assert!(err.contains("must set EIDOLA_ENV_PREFIX"), "{err}");
-        let err = check(&text.replace("\"ENGINE_\"", "\"engine_\""));
+        let err = check(&edit(text, "\"ENGINE_\"", "\"engine_\""));
         assert!(err.contains("EIDOLA_ENV_PREFIX must be"), "{err}");
-        let err = check(&text.replace("\"ENGINE_\"", "\"NODE_\""));
+        let err = check(&edit(text, "\"ENGINE_\"", "\"NODE_\""));
         assert!(err.contains("NODE_MODEL_ID is not set"), "{err}");
         // Renamed whole, it reads the same.
-        let node = text.replace("ENGINE_", "NODE_");
+        let node = edit_all(text, "ENGINE_", "NODE_");
         let d = check_deployment("config", node.as_bytes(), "sidecar", MIMO_SIDECAR).unwrap();
         let committed = check_deployment("config", MIMO_CONFIG, "sidecar", MIMO_SIDECAR).unwrap();
         assert_eq!(d.env.prefix(), "NODE_");
         assert_eq!(d.measured, committed.measured);
         // The secret without the prefix, or the token in the measured env.
-        let err = check(&text.replace("      - ENGINE_GATEWAY_TOKEN\n", "      - GATEWAY_TOKEN\n"));
+        let err = check(&edit(
+            text,
+            "      - ENGINE_GATEWAY_TOKEN\n",
+            "      - GATEWAY_TOKEN\n",
+        ));
         assert!(
             err.contains("[\"ENGINE_GATEWAY_TOKEN\", \"ENGINE_OTEL_EXPORTER_OTLP_ENDPOINT\""),
             "{err}"
         );
         for token in ["ENGINE_GATEWAY_TOKEN", "GATEWAY_TOKEN"] {
-            let err = check(&text.replace(
+            let err = check(&edit(
+                text,
                 declared,
                 &format!("{declared}      - {token}: \"dev-gateway-token\"\n"),
             ));
@@ -1473,43 +1484,72 @@ shim:
         }
     }
 
-    /// The MiMo deployment's shape for DeepSeek-V4.1-Flash on two B300s: two
-    /// GPUs attested, a KV budget per device, the published text-only pack,
-    /// a `max_model_len` context and steps of `step` tokens.
+    /// DeepSeek-V4.1-Flash's published text-only pack on two B300s, a KV
+    /// budget for each.
+    fn deepseek() -> DeploymentFixture {
+        DeploymentFixture {
+            weights: FixtureWeights {
+                sha256: "d".repeat(64),
+                repo: "deepseek-ai/DeepSeek-V4.1-Flash-1214".into(),
+                revision: "1589ebaad349c28fa53ee02584ff0b48c1728522".into(),
+                pack_bytes: 510_300_000_000,
+            },
+            ..DeploymentFixture::cuda(Architecture::DeepSeekV41Flash)
+        }
+        .with_env(env::KV_BLOCK_SIZE, "16")
+        .with_env(env::MAX_SEQS, "64")
+        .with_env(env::MAX_REQUESTS, "64")
+        .with_env(env::DRAFT_TOKENS, "3")
+        .with_env(env::KV_HOST_BYTES, "68719476736")
+    }
+
+    /// [`deepseek`] on `gpus` GPUs with the KV budgets `kv`, a
+    /// `max_model_len` context and steps of `step` tokens.
     fn deepseek_stepped(kv: &str, gpus: u64, max_model_len: u32, step: u32) -> (String, String) {
-        let config = std::str::from_utf8(MIMO_CONFIG)
-            .unwrap()
-            .replace(
-                "ENGINE_MAX_BATCHED_TOKENS: \"8192\"",
-                &format!("ENGINE_MAX_BATCHED_TOKENS: \"{step}\""),
-            )
-            .replace("gpus: 1\n", &format!("gpus: {gpus}\n"))
-            .replace("\"85899345920\"", &format!("\"{kv}\""))
-            .replace(
-                "ENGINE_MAX_MODEL_LEN: \"1048576\"",
-                &format!("ENGINE_MAX_MODEL_LEN: \"{max_model_len}\""),
-            )
-            .replace(
-                "XiaomiMiMo/MiMo-V2.6-Flash-MOPD@2479e2d0029eca9a34cc7e7f55a121925f81908e",
-                "deepseek-ai/DeepSeek-V4.1-Flash-1214@1589ebaad349c28fa53ee02584ff0b48c1728522",
-            )
-            .replace("_177765052416_", "_510300000000_");
-        let sidecar = std::str::from_utf8(MIMO_SIDECAR)
-            .unwrap()
-            .replace("MimoV26Flash", "DeepSeekV41Flash")
-            .replace(
-                "XiaomiMiMo/MiMo-V2.6-Flash-MOPD",
-                "deepseek-ai/DeepSeek-V4.1-Flash-1214",
-            )
-            .replace(
-                "2479e2d0029eca9a34cc7e7f55a121925f81908e",
-                "1589ebaad349c28fa53ee02584ff0b48c1728522",
-            )
-            .replace(
-                "\"expected_gpus\": 1",
-                &format!("\"expected_gpus\": {gpus}"),
-            );
-        (config, sidecar)
+        let fixture = DeploymentFixture { gpus, ..deepseek() }
+            .with_env(env::KV_DEVICE_BYTES, kv)
+            .with_env(env::MAX_MODEL_LEN, max_model_len.to_string())
+            .with_env(env::MAX_BATCHED_TOKENS, step.to_string());
+        (fixture.config_yaml(), fixture.sidecar_json())
+    }
+
+    /// The DeepSeek deployment these tests read serves DeepSeek's weights:
+    /// nothing that names a model in it is the committed MiMo deployment's,
+    /// and either file of the one beside the other's is refused.
+    #[test]
+    fn the_deepseek_deployment_shares_no_weights_with_the_committed_one() {
+        let (config, sidecar) = deepseek_stepped("16000000000,8000000000", 2, 1 << 17, 8192);
+        let d = check_deployment("config", config.as_bytes(), "sidecar", sidecar.as_bytes())
+            .expect("the fixture is valid");
+        let mimo = check_deployment("config", MIMO_CONFIG, "sidecar", MIMO_SIDECAR).unwrap();
+        let weights = deepseek().weights;
+        assert_eq!(d.architecture, Architecture::DeepSeekV41Flash);
+        assert_eq!(d.measured.model_id, weights.sha256);
+        assert_eq!(d.measured.weights_sha256, weights.sha256);
+        assert_eq!(d.weights_repo, weights.repo);
+        assert_eq!(d.weights_revision, weights.revision);
+        assert!(config.contains(&format!("_{}_", weights.pack_bytes)));
+        let committed = std::str::from_utf8(MIMO_CONFIG).unwrap();
+        let mpk = |config: &str| {
+            let line = config.lines().find_map(|l| l.trim().strip_prefix("mpk: "));
+            line.expect("a weights pack").to_string()
+        };
+        assert_ne!(mpk(&config), mpk(committed));
+        for of_mimo in [
+            &mimo.measured.weights_sha256,
+            &mimo.weights_repo,
+            &mimo.weights_revision,
+        ] {
+            assert!(!config.contains(of_mimo), "{of_mimo}");
+            assert!(!sidecar.contains(of_mimo), "{of_mimo}");
+        }
+        for (config, sidecar) in [
+            (MIMO_CONFIG, sidecar.as_bytes()),
+            (config.as_bytes(), MIMO_SIDECAR),
+        ] {
+            let err = check_deployment("config", config, "sidecar", sidecar).unwrap_err();
+            assert!(err.contains("weights"), "{err}");
+        }
     }
 
     /// A DeepSeek-V4.1 deployment checks with a budget per device, and its
@@ -1575,31 +1615,6 @@ shim:
         assert!(err.contains("device 1:"), "{err}");
     }
 
-    /// The committed MiMo deployment, moved onto the `cpu` executor and
-    /// SEV-SNP: the release's plain CPU image, no GPU attached or asked
-    /// evidence for, and the CPU executor's settings in the env.
-    fn cpu_deployment() -> (String, String) {
-        let config = std::str::from_utf8(MIMO_CONFIG)
-            .unwrap()
-            .replace("+gpu@sha256:", "@sha256:")
-            .replace("gpus: 1\n", "")
-            .replace("    runtime: nvidia\n", "")
-            .replace("    gpus: all\n", "")
-            .replace("ENGINE_EXECUTOR: \"cuda\"", "ENGINE_EXECUTOR: \"cpu\"")
-            .replace(
-                "      - ENGINE_KV_DEVICE_BYTES: \"85899345920\"\n",
-                "      - ENGINE_KV_BLOCKS: \"65536\"\n",
-            )
-            .replace("      - ENGINE_KERNELS_DIR: \"/opt/eidola/kernels\"\n", "")
-            .replace("      - ENGINE_CUDA_GRAPHS: \"on\"\n", "")
-            .replace("      - ENGINE_GPU_CC: \"required\"\n", "");
-        let text = std::str::from_utf8(MIMO_SIDECAR).unwrap();
-        let tdx_at = text.find("  \"tdx\": {").unwrap();
-        let sidecar = format!("{}  \"sev_snp\": {{}}\n}}\n", &text[..tdx_at])
-            .replace("  \"expected_gpus\": 1,\n", "");
-        (config, sidecar)
-    }
-
     /// A pinned deployment may run the `cpu` executor, on the release's CPU
     /// image with no GPU, from verified read-only weights like any other; a
     /// GPU, GPU evidence, the GPU image or GPU access in the container is
@@ -1607,20 +1622,23 @@ shim:
     /// settings.
     #[test]
     fn a_cpu_deployment_is_pinned_without_gpus() {
-        let (config, sidecar) = cpu_deployment();
+        let fixture = DeploymentFixture::cpu(Architecture::MimoV26Flash);
+        let (config, sidecar) = (fixture.config_yaml(), fixture.sidecar_json());
         let d =
             check_deployment("config", config.as_bytes(), "sidecar", sidecar.as_bytes()).unwrap();
         assert_eq!(
             d.measured.executor,
-            ExecutorSettings::Cpu { kv_blocks: 65536 }
+            ExecutorSettings::Cpu { kv_blocks: 4096 }
         );
         assert_eq!(d.expected_gpus, None);
         assert_eq!(d.platform, DeploymentPlatform::SevSnp);
         assert_eq!(d.measured.weights_storage, WeightsStorage::VerifiedReadonly);
         // On TDX too.
-        let tdx = std::str::from_utf8(MIMO_SIDECAR)
-            .unwrap()
-            .replace("  \"expected_gpus\": 1,\n", "");
+        let tdx = DeploymentFixture {
+            tee: FixtureTee::Tdx,
+            ..fixture.clone()
+        }
+        .sidecar_json();
         let d = check_deployment("config", config.as_bytes(), "sidecar", tdx.as_bytes()).unwrap();
         assert_eq!(d.platform.tee(), Tee::Tdx);
 
@@ -1628,20 +1646,30 @@ shim:
             check_deployment("config", config.as_bytes(), "sidecar", sidecar.as_bytes())
                 .unwrap_err()
         };
-        let gpu_image = config.replacen("@sha256:", "+gpu@sha256:", 1);
+        let gpu_image = edit(
+            &config,
+            &fixture.cvm_version(),
+            &DeploymentFixture::cuda(fixture.architecture).cvm_version(),
+        );
         assert!(refused(&gpu_image, &sidecar).contains("plain CPU image"));
-        let gpus = config.replace("memory: 196608\n", "memory: 196608\ngpus: 1\n");
+        let gpus = edit(&config, "shim:\n", "gpus: 1\nshim:\n");
         assert!(refused(&gpus, &sidecar).contains("attaches no GPUs"));
-        let evidence = sidecar.replacen("{\n", "{\n  \"expected_gpus\": 1,\n", 1);
+        let evidence = edit(
+            &sidecar,
+            "  \"sev_snp\"",
+            "  \"expected_gpus\": 1,\n  \"sev_snp\"",
+        );
         assert!(refused(&config, &evidence).contains("attaches no GPUs"));
-        let runtime = config.replace(
+        let runtime = edit(
+            &config,
             "    models: [\"weights\"]\n",
             "    runtime: nvidia\n    models: [\"weights\"]\n",
         );
         assert!(refused(&runtime, &sidecar).contains("takes no `runtime` or `gpus`"));
-        let writable = config.replace("\"verified-readonly\"", "\"dev-writable\"");
+        let writable = edit(&config, "\"verified-readonly\"", "\"dev-writable\"");
         assert!(refused(&writable, &sidecar).contains("verified-readonly"));
-        let cc = config.replace(
+        let cc = edit(
+            &config,
             "      - ENGINE_MAX_MODEL_LEN",
             "      - ENGINE_GPU_CC: \"required\"\n      - ENGINE_MAX_MODEL_LEN",
         );
