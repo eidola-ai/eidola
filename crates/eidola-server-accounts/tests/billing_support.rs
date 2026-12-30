@@ -832,3 +832,76 @@ async fn a_dated_version_holds_existing_accounts_from_the_earliest_date_they_ski
     );
     drop(c);
 }
+
+/// Send `method path` as `account`, and return its answer with the paths
+/// Stripe was asked for meanwhile, in order.
+async fn asked(
+    app: &axum::Router,
+    provider: &Provider,
+    account: Uuid,
+    (method, path): (&str, &str),
+    status: StatusCode,
+) -> (Value, Vec<String>) {
+    provider.requests.lock().unwrap().clear();
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("authorization", auth(account))
+        .body(Body::empty())
+        .unwrap();
+    let answer = response_json(app.clone().oneshot(request).await.unwrap(), status).await;
+    let requests = provider.requests.lock().unwrap();
+    let paths = requests
+        .iter()
+        .map(|r| format!("{} {}", r.method, r.uri.split('?').next().unwrap()))
+        .collect();
+    (answer, paths)
+}
+
+/// Reading the subscription asks Stripe for nothing but the subscription: a
+/// portal session is a write, and its latency would hold up the answer. The
+/// portal asks Stripe about a subscription only when no recorded payment
+/// already shows a relationship to manage.
+#[tokio::test]
+#[ignore = "requires BILLING_TEST_DATABASE_URL"]
+async fn the_subscription_read_and_the_portal_ask_stripe_for_no_more_than_they_need() {
+    const READ: (&str, &str) = ("GET", "/v1/account/subscription");
+    const PORTAL: (&str, &str) = ("POST", "/v1/account/portal");
+    let db = TestDb::new().await;
+    let mut responses = empty_provider();
+    responses.insert(
+        "/billing_portal/sessions".into(),
+        json!({"url":"https://billing.stripe.test/session"}),
+    );
+    let (stripe, provider) = stripe(responses).await;
+    let app = router(db.state(Some(stripe)));
+
+    let new = db.account("cus_new", "open").await;
+    let (answer, paths) = asked(&app, &provider, new, READ, StatusCode::OK).await;
+    assert_eq!(answer["state"], "none");
+    assert_eq!(paths, ["GET /subscriptions"]);
+    let (_, paths) = asked(&app, &provider, new, PORTAL, StatusCode::NOT_FOUND).await;
+    assert_eq!(paths, ["GET /subscriptions"]);
+
+    let paid = db.account("cus_paid", "open").await;
+    db.pool
+        .get()
+        .await
+        .unwrap()
+        .execute(
+            "WITH operation AS (INSERT INTO billing_operation(account_id,kind,reason) \
+                 VALUES ($1,'purchase','test') RETURNING id) \
+             INSERT INTO billing_purchase(id,account_id,operation_id,currency,paid_minor,credits, \
+                 expires_at,purchased_at,kind) \
+             SELECT 'free',$1,id,'usd',0,100,now()+interval '1 day',now(),'purchase' FROM operation",
+            &[&paid],
+        )
+        .await
+        .unwrap();
+    let (answer, paths) = asked(&app, &provider, paid, READ, StatusCode::OK).await;
+    assert_eq!(answer["state"], "inactive");
+    assert_eq!(paths, ["GET /subscriptions"]);
+    let (answer, paths) = asked(&app, &provider, paid, PORTAL, StatusCode::OK).await;
+    assert_eq!(answer["portal_url"], "https://billing.stripe.test/session");
+    assert_eq!(paths, ["POST /billing_portal/sessions"]);
+}

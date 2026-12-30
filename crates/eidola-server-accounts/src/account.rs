@@ -1073,19 +1073,6 @@ mod tests {
     use super::*;
     use eidola_billing::stripe::{Subscription, SubscriptionItem, SubscriptionItems};
 
-    /// One handler's source, from its signature to the next item at column
-    /// zero. The seam the two ordering/absence scans below share.
-    fn handler_body(signature: &str) -> &'static str {
-        let source = include_str!("account.rs");
-        let start = source.find(signature).expect("the handler");
-        let body = &source[start..];
-        let end = body[1..]
-            .find("\npub ")
-            .map(|i| i + 1)
-            .unwrap_or(body.len());
-        &body[..end]
-    }
-
     fn in_force_sub(period_end: i64) -> Subscription {
         Subscription {
             id: "sub_1".to_string(),
@@ -1096,61 +1083,6 @@ mod tests {
                 }],
             },
         }
-    }
-
-    /// The subscription read must not mint a billing-portal session.
-    ///
-    /// This seam came back three times. Coupling the two calls with
-    /// `try_join!` made a failed portal mint destroy the answer; `join!`
-    /// fixed the error path and left the **latency** — both futures are
-    /// still awaited, so a slow (not failing) mint holds the standing, and
-    /// for that whole time the Account pane shows "unknown" and offers
-    /// recurring plans to a live subscriber. Only removing the call makes
-    /// the standing independent of the portal.
-    ///
-    /// A source scan because there is no other seam: the handler needs a
-    /// database, and what is being asserted is the *absence* of a call.
-    #[test]
-    fn the_subscription_read_mints_no_portal_session() {
-        let body = handler_body("pub async fn get_subscription(");
-        assert!(
-            !body.contains("create_portal_session"),
-            "get_subscription must not mint a portal session — minting is a \
-             Stripe write whose latency the standing would then wait on; it \
-             lives at POST /v1/account/portal"
-        );
-        assert!(
-            body.contains("in_force_subscription"),
-            "sanity: the scan found the right function body"
-        );
-    }
-
-    /// The portal must not put a Stripe round trip in front of an answer the
-    /// ledger already holds.
-    ///
-    /// `||` short-circuits left to right, so the *order* of the two operands
-    /// is the whole behavior: with the subscription walk first, every
-    /// returning customer paid for a remote call whose result could not
-    /// change the outcome, and a slow or failing `/subscriptions` withheld
-    /// their billing portal while the portal itself was healthy.
-    ///
-    /// A source scan for the same reason as the sibling below: the handler
-    /// needs a database, and what is asserted is an ordering, not a value.
-    #[test]
-    fn the_portal_asks_the_ledger_before_it_asks_stripe() {
-        let body = handler_body("pub async fn create_portal_session(");
-        let ledger = body
-            .find("has_stripe_ledger_history")
-            .expect("the ledger check");
-        let stripe = body
-            .find("in_force_subscription")
-            .expect("the subscription walk");
-        assert!(
-            ledger < stripe,
-            "the local answer must be evaluated first — `||` short-circuits, \
-             so putting the walk first spends a Stripe round trip on every \
-             customer whose ledger already settles it"
-        );
     }
 
     #[test]
