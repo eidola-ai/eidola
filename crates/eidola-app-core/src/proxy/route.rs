@@ -48,9 +48,10 @@ use uuid::Uuid;
 use super::LocalExposure;
 use crate::changes::Change;
 use crate::error::AppError;
+use crate::keyed::{CACHE_KEY_PLACEHOLDER, KeyedBody};
 use crate::peer_read::MAX_RESPONSE_BYTES;
 use crate::prefix_cache::{CacheScope, KeyIdentity, ResumePoint};
-use crate::proxy_cache::{ProxyCacheStore, ProxyClaim, ProxyLineage};
+use crate::proxy_cache::{ProxyCacheStore, ProxyLineage};
 use crate::route::Catalog;
 use crate::whole_answer::WholeAnswer;
 use crate::{
@@ -1841,7 +1842,7 @@ impl Inner {
         {
             object.insert(
                 "cache_key".to_string(),
-                Value::String(crate::CACHE_KEY_PLACEHOLDER.to_string()),
+                Value::String(CACHE_KEY_PLACEHOLDER.to_string()),
             );
         }
 
@@ -3320,38 +3321,14 @@ fn build_upstream_request(
     Ok(request)
 }
 
-/// A keyed request's body, as the transport will write it: the serialized
-/// body with its lineage's key **claimed at the moment the transport first
-/// asks for the body's bytes** — after the connection is open, TLS is up and
-/// the gateway's attestation has passed. The app's `keyed_body`, against the
-/// proxy's store ([`ProxyCacheStore::claim`]) rather than the database, and
-/// for the same one invariant: a key is judged at the instant it becomes
-/// observable, and the claim is the use.
-///
-/// **The claim also binds the client** ([`client_pool`]): an unbound client
-/// is bound to the key it was handed and kept for the lineage's later
-/// requests; a client already bound is handed only that key, and is retired
-/// when the claim is [`ProxyClaim::Moved`]. A request whose lineage was
-/// forgotten after it was prepared ([`ProxyClaim::Unsendable`]), or that was
-/// moved, carries a one-use key — as unlinkable as none, and the same length.
-/// Only if the OS supplies no randomness at all does the body fail.
+/// A keyed proxied request's body ([`crate::keyed`]), its key claimed from the
+/// proxy's store ([`ProxyCacheStore::claim`]).
 fn proxy_keyed_body(
     cache: &RouteCache,
     client: &Arc<client_pool::TurnClient>,
     sent: &Value,
     padding: crate::Padding,
 ) -> (crate::transport::Body, usize) {
-    let mut bytes = crate::wire_body(sent, padding);
-    // Members serialize sorted, and `cache_key` sorts first among a request
-    // body's, so the first occurrence is the member itself (a message's text
-    // holding the same characters is escaped).
-    let needle = format!("\"cache_key\":\"{}\"", crate::CACHE_KEY_PLACEHOLDER);
-    let at = bytes
-        .windows(needle.len())
-        .position(|w| w == needle.as_bytes())
-        .expect("a keyed body carries the placeholder")
-        + "\"cache_key\":\"".len();
-    let len = bytes.len();
     let lineage = cache.lineage.clone();
     let key_model = cache.key_model.clone();
     let scope = cache.scope.clone();
@@ -3362,7 +3339,7 @@ fn proxy_keyed_body(
     let claimed = Arc::clone(&cache.claimed);
     *claimed.lock().expect("claimed key lock poisoned") = None;
     let client = Arc::clone(client);
-    let chunk = async move {
+    KeyedBody::new(sent, padding).claimed_by(async move {
         let carrying = client.carrying();
         let outcome = store.claim(
             &lineage,
@@ -3372,33 +3349,15 @@ fn proxy_keyed_body(
             carrying,
             clock.now_ms(),
         );
-        let key = match outcome {
-            Some(ProxyClaim::Claimed(key, identity)) => {
-                *claimed.lock().expect("claimed key lock poisoned") = Some(identity);
-                if carrying.is_none()
-                    && client.bind(client_pool::Binding {
-                        lineage: client_pool::Lineage::Proxy(lineage),
-                        key: identity,
-                        key_model,
-                        scope,
-                    })
-                {
-                    pool.adopt(&client);
-                }
-                key
+        pool.key_to_send(&client, carrying, outcome, &claimed, |key| {
+            client_pool::Binding {
+                lineage: client_pool::Lineage::Proxy(lineage),
+                key,
+                key_model,
+                scope,
             }
-            Some(ProxyClaim::Moved | ProxyClaim::Unsendable) => {
-                if carrying.is_some() {
-                    pool.evict(&client);
-                }
-                crate::one_use_key()?
-            }
-            None => crate::one_use_key()?,
-        };
-        bytes[at..at + crate::CACHE_KEY_PLACEHOLDER.len()].copy_from_slice(key.as_str().as_bytes());
-        Ok::<_, std::io::Error>(bytes::Bytes::from(bytes))
-    };
-    (crate::transport::deferred_body(chunk), len)
+        })
+    })
 }
 
 /// Send one event downstream, and let a failed send be the fact it is.
@@ -4676,7 +4635,7 @@ mod tests {
             .claim(&lineage, "m", &scope, 0, None, 1_000)
             .expect("claim")
         {
-            ProxyClaim::Claimed(_, id) => id,
+            crate::prefix_cache::ClaimOutcome::Claimed(_, id) => id,
             _ => panic!("expected claim"),
         };
 

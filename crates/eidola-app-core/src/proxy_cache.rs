@@ -54,7 +54,7 @@ use zeroize::Zeroizing;
 use eidola_common::engine_protocol::{CACHE_KEY_BYTES, CachedPrefix};
 
 use crate::prefix_cache::{
-    CacheKey, CacheScope, Claim, KeyIdentity, ResumePoint, StoredKeyAge, decide, mint,
+    CacheKey, CacheScope, Claim, ClaimOutcome, KeyIdentity, ResumePoint, StoredKeyAge, decide, mint,
 };
 
 /// The most lineages the store holds at once, across every proxy key.
@@ -150,19 +150,6 @@ pub(crate) fn head_digest(tools: &[Value], messages: &[Value]) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// What a claim handed a request ([`ProxyCacheStore::claim`]).
-pub(crate) enum ProxyClaim {
-    /// The lineage's key, and which of its keys it is.
-    Claimed(CacheKey, KeyIdentity),
-    /// The client carrying the request carries another of the lineage's
-    /// keys, which no longer holds: nothing is handed out, and the request
-    /// carries a one-use key.
-    Moved,
-    /// A forget landed after the request was prepared: the lineage may no
-    /// longer send, and the request carries a one-use key.
-    Unsendable,
-}
-
 /// One lineage's key and what it may declare.
 struct Entry {
     key: Zeroizing<[u8; CACHE_KEY_BYTES]>,
@@ -203,7 +190,7 @@ impl Entry {
 struct State {
     entries: HashMap<ProxyLineage, Entry>,
     /// Moved by every forget, so a request prepared before one claims
-    /// nothing after it ([`ProxyClaim::Unsendable`]).
+    /// nothing after it ([`ClaimOutcome::Unsendable`]).
     epoch: u64,
     /// The last key generation handed out, across the store: a key's
     /// identity is never reused.
@@ -231,9 +218,9 @@ impl ProxyCacheStore {
     /// app's claim ([`crate::db::claim_prefix_cache_key`]) in memory.
     ///
     /// A request prepared at an earlier `epoch` than the store's gets nothing
-    /// ([`ProxyClaim::Unsendable`]). A request on a client that carries one
+    /// ([`ClaimOutcome::Unsendable`]). A request on a client that carries one
     /// of the lineage's keys (`carrying`) is handed that key or nothing
-    /// ([`ProxyClaim::Moved`]). Otherwise the stored key is reused while the
+    /// ([`ClaimOutcome::Moved`]). Otherwise the stored key is reused while the
     /// rotation rule keeps it, and a fresh one minted when it does not —
     /// clearing every anchor, since nothing the old key left is reachable
     /// under the new one. **The claim is the use**: it stamps the key's last
@@ -247,10 +234,10 @@ impl ProxyCacheStore {
         epoch: u64,
         carrying: Option<KeyIdentity>,
         now: i64,
-    ) -> Option<ProxyClaim> {
+    ) -> Option<ClaimOutcome> {
         let mut state = self.state();
         if state.epoch != epoch {
-            return Some(ProxyClaim::Unsendable);
+            return Some(ClaimOutcome::Unsendable);
         }
         state.entries.retain(|_, entry| !entry.expired(now));
         let held = state
@@ -261,12 +248,12 @@ impl ProxyCacheStore {
         if let Some(carrying) = carrying
             && held != Some(carrying)
         {
-            return Some(ProxyClaim::Moved);
+            return Some(ClaimOutcome::Moved);
         }
         if held.is_some() {
             let entry = state.entries.get_mut(lineage).expect("held above");
             entry.age.last_used_at = now;
-            return Some(ProxyClaim::Claimed(
+            return Some(ClaimOutcome::Claimed(
                 CacheKey::from_bytes(&entry.key),
                 entry.identity,
             ));
@@ -296,7 +283,7 @@ impl ProxyCacheStore {
                 anchors: VecDeque::new(),
             },
         );
-        Some(ProxyClaim::Claimed(claimed, identity))
+        Some(ClaimOutcome::Claimed(claimed, identity))
     }
 
     /// Whether `identity` is still `lineage`'s key and the rotation rule
@@ -452,9 +439,9 @@ mod tests {
             .expect("keyed")
     }
 
-    fn claimed(claim: Option<ProxyClaim>) -> (String, KeyIdentity) {
+    fn claimed(claim: Option<ClaimOutcome>) -> (String, KeyIdentity) {
         match claim {
-            Some(ProxyClaim::Claimed(key, identity)) => (key.as_str().to_string(), identity),
+            Some(ClaimOutcome::Claimed(key, identity)) => (key.as_str().to_string(), identity),
             _ => panic!("expected a claimed key"),
         }
     }
@@ -574,13 +561,13 @@ mod tests {
         let (_, id) = claimed(store.claim(&l, "w", &scope(), epoch, None, 1_000));
         assert!(matches!(
             store.claim(&l, "w", &scope(), epoch, Some(id), 2_000),
-            Some(ProxyClaim::Claimed(..))
+            Some(ClaimOutcome::Claimed(..))
         ));
         // The key rotates; a client still carrying the old one gets nothing.
         let late = 2_000 + POLICY.idle_ttl_ms;
         assert!(matches!(
             store.claim(&l, "w", &scope(), epoch, Some(id), late),
-            Some(ProxyClaim::Moved)
+            Some(ClaimOutcome::Moved)
         ));
         assert!(!store.holds(&l, id, "w", &scope(), late));
     }
@@ -598,11 +585,11 @@ mod tests {
         assert!(store.holds(&b, idb, "w", &scope(), 1_001));
         assert!(matches!(
             store.claim(&b, "w", &scope(), epoch, None, 1_002),
-            Some(ProxyClaim::Unsendable)
+            Some(ClaimOutcome::Unsendable)
         ));
         assert!(matches!(
             store.claim(&b, "w", &scope(), store.epoch(), None, 1_002),
-            Some(ProxyClaim::Claimed(..))
+            Some(ClaimOutcome::Claimed(..))
         ));
     }
 
