@@ -12,7 +12,7 @@ use clap::{Parser, Subcommand};
 use eidola_app_core::EIDOLA_BACKEND_ID;
 use eidola_app_core::accounts::backend_or_default;
 use eidola_app_core::error::AppError;
-use eidola_app_core::ipc::ProtocolError;
+use eidola_app_core::ipc::{ProtocolError, verb};
 use eidola_app_core::{ChatStreamEvent, TermsAcceptance, TermsDocument, UpcomingTerms, config};
 
 use client::Failure;
@@ -1413,9 +1413,10 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
         }
         Some(Command::Account { backend, command }) => {
             let backend = backend.as_deref();
+            let named = || backend.map(str::to_string);
             match command {
                 None => {
-                    let info = session.account_show(backend).await?;
+                    let info = session.call(verb::AccountShow { backend: named() }).await?;
                     println!("id: {}", info.id);
                     if let Some(customer_id) = &info.stripe_customer_id {
                         println!("stripe_customer_id: {customer_id}");
@@ -1537,7 +1538,10 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     Ok(())
                 }
                 Some(AccountCommand::Prices) => {
-                    let prices = session.account_prices(backend).await?;
+                    let prices = session
+                        .call(verb::AccountPrices { backend: named() })
+                        .await?
+                        .prices;
                     if prices.is_empty() {
                         println!("no prices available");
                         return Ok(());
@@ -1574,13 +1578,23 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     // there is nothing weaker to fall back *to* that this process
                     // could trust, since every look it can take of its own is the
                     // one that swap defeats.
-                    let mint = session.account_checkout(backend, price_id).await?;
+                    let mint = session
+                        .call(verb::AccountCheckout {
+                            price_id,
+                            backend: named(),
+                        })
+                        .await?;
                     let Some(minted_for) = mint.minted_for.as_deref() else {
                         return Err(Failure::Incomplete {
                             what: "which account it minted that link for",
                         });
                     };
-                    if session.account_fingerprint(backend).await?.as_deref() != Some(minted_for) {
+                    // The pair, never the account id alone: a profile can be linked
+                    // again with the same id and another secret.
+                    let held = session
+                        .call(verb::AccountFingerprint { backend: named() })
+                        .await?;
+                    if held.fingerprint.as_deref() != Some(minted_for) {
                         return Err(Failure::AccountReplaced {
                             what: "that checkout link",
                         });
@@ -1594,7 +1608,9 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     Ok(())
                 }
                 Some(AccountCommand::Balances) => {
-                    let balances = session.account_balances(backend).await?;
+                    let balances = session
+                        .call(verb::AccountBalances { backend: named() })
+                        .await?;
                     println!("available: {} credits", balances.available);
                     for pool in &balances.pools {
                         let expires = pool
@@ -1626,9 +1642,13 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
         }
         Some(Command::Wallet { backend, command }) => {
             let backend = backend.as_deref();
+            let named = || backend.map(str::to_string);
             match command {
                 WalletCommand::Status => {
-                    let expiry = session.wallet_expiry(backend).await?;
+                    let expiry = session
+                        .call(verb::WalletExpiry { backend: named() })
+                        .await?
+                        .expiry;
                     for line in expiry_report(&expiry, eidola_app_core::now_ms()) {
                         println!("{line}");
                     }
@@ -1663,9 +1683,14 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     CredentialsCommand::Recover => {
                         // Both doors, always: a conversion whose answer was lost
                         // leaves nothing in flight to announce it.
-                        let spends = session.recover_spending_credentials(backend).await?;
-                        let still_spending =
-                            session.wallet_spending_credentials(backend).await?.len();
+                        let spends = session
+                            .call(verb::WalletRecover { backend: named() })
+                            .await?
+                            .recovered;
+                        let spending = session
+                            .call(verb::WalletSpending { backend: named() })
+                            .await?;
+                        let still_spending = spending.credentials.len();
                         // The resident provisioner recovers authenticated issuances on its own schedule.
                         for line in recovery_report(&spends, still_spending, None) {
                             println!("{line}");
@@ -1674,7 +1699,10 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     }
                 },
                 WalletCommand::Timings => {
-                    for line in timings_report(&session.wallet_funding_timings(backend).await?) {
+                    let answer = session
+                        .call(verb::WalletTimings { backend: named() })
+                        .await?;
+                    for line in timings_report(&answer.timings) {
                         println!("{line}");
                     }
                     Ok(())
@@ -1704,10 +1732,18 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 match continue_post {
                     // The stream opens with the text being continued, so
                     // stdout ends holding the whole answer, as for any turn.
-                    Some(post) => session.continue_stream(post, tx).await,
+                    Some(action_id) => session.stream(verb::ChatContinue { action_id }, tx).await,
                     None => {
                         let prompt = prompt.expect("clap requires a prompt without --continue");
-                        session.chat_stream(prompt, model, space, tx).await
+                        // An unnamed model goes unnamed: the default is resolved by
+                        // the process taking the turn, as it starts, so an app whose
+                        // default just changed is never sent the old one as a choice.
+                        let ask = verb::ChatStream {
+                            prompt,
+                            model,
+                            space_id: space,
+                        };
+                        session.stream(ask, tx).await
                     }
                 }
             };
@@ -1748,7 +1784,12 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
         }
         Some(Command::Spaces { command }) => match command {
             SpacesCommand::List { archived } => {
-                let spaces = session.list_spaces(archived).await?;
+                let spaces = session
+                    .call(verb::SpacesList {
+                        include_archived: archived,
+                    })
+                    .await?
+                    .spaces;
                 if spaces.is_empty() {
                     println!("no active spaces");
                     return Ok(());
@@ -1769,8 +1810,9 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 Ok(())
             }
             SpacesCommand::Archive { id } => {
-                let archived = session.archive_space(id.clone()).await?;
-                if archived {
+                let space_id = id.clone();
+                let answer = session.call(verb::SpacesArchive { space_id }).await?;
+                if answer.archived {
                     println!("archived space {id}");
                 } else {
                     println!("space not found or already archived: {id}");
@@ -1778,16 +1820,16 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 Ok(())
             }
             SpacesCommand::Rename { id, title } => {
-                session.rename_space(id.clone(), title).await?;
+                let space_id = id.clone();
+                session.call(verb::SpacesRename { space_id, title }).await?;
                 println!("renamed space {id}");
                 Ok(())
             }
         },
         Some(Command::Model { command }) => match command {
             ModelCommand::List => {
-                // The rows and the registry, from one moment — see
-                // `Session::models`.
-                let snapshot = session.models().await?;
+                // The rows and the registry, from one moment.
+                let snapshot = session.call(verb::ModelList {}).await?;
                 let state = &snapshot.state;
                 match &state.engine_path {
                     Some(p) => println!("engine: {p}"),
@@ -1844,7 +1886,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 Ok(())
             }
             ModelCommand::Scan => {
-                let found = session.detect_local_models().await?;
+                let found = session.call(verb::ModelScan {}).await?.models;
                 if found.is_empty() {
                     println!(
                         "no GGUF models found — add a folder with `eidola model folder add \
@@ -1857,7 +1899,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 Ok(())
             }
             ModelCommand::Add { model } => {
-                let found = session.detect_local_models().await?;
+                let found = session.call(verb::ModelScan {}).await?.models;
                 let as_path = std::path::absolute(&model).ok().filter(|p| p.is_file());
                 let spec = match choose_detected(&found, &model, as_path.as_deref())
                     .map_err(|message| AppError::LocalModel { message })?
@@ -1881,24 +1923,24 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     },
                 };
                 eprintln!("reading {} to record its hash…", spec.locator);
-                let id = session.add_local_model(spec).await?;
+                let id = session.call(verb::ModelAdd { spec }).await?.id;
                 println!("added {id}");
                 println!("chat with it: `eidola chat \"hi\" --model {id}`");
                 Ok(())
             }
             ModelCommand::Forget { id } => {
-                session.forget_local_model(id.clone()).await?;
+                session.call(verb::ModelForget { id: id.clone() }).await?;
                 println!("forgot {id} — its file is where it was");
                 Ok(())
             }
             ModelCommand::Accept { id } => {
-                session.accept_local_model_change(id.clone()).await?;
+                session.call(verb::ModelAccept { id: id.clone() }).await?;
                 println!("accepted {id}'s new file");
                 Ok(())
             }
             ModelCommand::Verify { id } => {
                 eprintln!("reading {id}'s file…");
-                session.verify_local_model(id.clone()).await?;
+                session.call(verb::ModelVerify { id: id.clone() }).await?;
                 println!("{id}'s file is the one accepted");
                 Ok(())
             }
@@ -1907,18 +1949,22 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     let path = std::path::absolute(&path)
                         .map(|p| p.display().to_string())
                         .unwrap_or(path);
-                    session.add_local_model_folder(path.clone()).await?;
+                    session
+                        .call(verb::ModelAddFolder { path: path.clone() })
+                        .await?;
                     println!("`eidola model scan` now looks in {path}");
                     Ok(())
                 }
                 ModelFolderCommand::Remove { path } => {
-                    session.remove_local_model_folder(path.clone()).await?;
+                    session
+                        .call(verb::ModelRemoveFolder { path: path.clone() })
+                        .await?;
                     println!("stopped looking in {path}");
                     Ok(())
                 }
             },
             ModelCommand::Download { url } => {
-                let id = session.download_local_model(url).await?;
+                let id = session.call(verb::ModelDownload { url }).await?.id;
                 println!("downloading {id}…");
                 println!(
                     "the running Eidola owns this transfer — it continues if you stop watching"
@@ -1926,7 +1972,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 let slug = eidola_app_core::parse_model_ref(&id).model;
                 loop {
                     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                    let state = session.models().await?.state;
+                    let state = session.call(verb::ModelList {}).await?.state;
                     let Some(m) = state.models.iter().find(|m| m.slug == slug) else {
                         return Err(AppError::LocalModel {
                             message: "model disappeared during download".into(),
@@ -1964,14 +2010,14 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 Ok(())
             }
             ModelCommand::Delete { id } => {
-                session.delete_local_model(id.clone()).await?;
+                session.call(verb::ModelDelete { id: id.clone() }).await?;
                 println!("deleted {id}");
                 Ok(())
             }
             ModelCommand::Load { id } => {
                 println!("loading {id} (this can take a while for large models)…");
-                session.load_local_model(id.clone()).await?;
-                let state = session.models().await?.state;
+                session.call(verb::ModelLoad { id: id.clone() }).await?;
+                let state = session.call(verb::ModelList {}).await?.state;
                 let mref = eidola_app_core::parse_model_ref(&id);
                 if let Some(m) = state.models.iter().find(|m| {
                     matches!(m.status, eidola_app_core::LocalModelStatus::Loaded { .. })
@@ -1988,17 +2034,27 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 Ok(())
             }
             ModelCommand::Unload { id } => {
-                session.unload_local_model(id.clone()).await?;
+                session.call(verb::ModelUnload { id: id.clone() }).await?;
                 println!("unloaded {id}");
                 Ok(())
             }
             ModelCommand::Pin { id } => {
-                session.set_local_model_pinned(id.clone(), true).await?;
+                session
+                    .call(verb::ModelSetPinned {
+                        id: id.clone(),
+                        pinned: true,
+                    })
+                    .await?;
                 println!("pinned {id} — protected from automatic unloading");
                 Ok(())
             }
             ModelCommand::Unpin { id } => {
-                session.set_local_model_pinned(id.clone(), false).await?;
+                session
+                    .call(verb::ModelSetPinned {
+                        id: id.clone(),
+                        pinned: false,
+                    })
+                    .await?;
                 println!("unpinned {id}");
                 Ok(())
             }
@@ -2007,7 +2063,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
         },
         Some(Command::Backend { command }) => match command {
             BackendCommand::List => {
-                let backends = session.list_backends().await?;
+                let backends = session.call(verb::BackendList {}).await?.backends;
                 for b in &backends {
                     let state = if b.enabled { "enabled" } else { "disabled" };
                     let kind = match b.role {
@@ -2031,7 +2087,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                         println!("    pinned models: {}", pinned.join(", "));
                     }
                 }
-                let profile = session.transport_default().await?;
+                let profile = session.call(verb::TransportDefault {}).await?.transport;
                 println!("default transport: {profile}");
                 // Tor's status, from the process that holds the profile (and
                 // so the Tor client), whenever anything resolves to Tor: a
@@ -2041,7 +2097,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                         .iter()
                         .any(|b| b.resolved_transport == eidola_app_core::BackendTransport::Tor)
                 {
-                    let state = session.tor_status().await?;
+                    let state = session.call(verb::TorStatus {}).await?.state;
                     println!("tor: {}", tor_state_line(&state));
                 }
                 if profile == eidola_app_core::BackendTransport::Socks5h
@@ -2049,7 +2105,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                         .iter()
                         .any(|b| b.resolved_transport == eidola_app_core::BackendTransport::Socks5h)
                 {
-                    let pool = session.socks_pool().await?;
+                    let pool = session.call(verb::SocksPool {}).await?;
                     println!("socks5h: {}", socks_pool_line(&pool));
                 }
                 Ok(())
@@ -2122,12 +2178,22 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 Ok(())
             }
             BackendCommand::Enable { id } => {
-                session.set_backend_enabled(id.clone(), true).await?;
+                session
+                    .call(verb::BackendSetEnabled {
+                        id: id.clone(),
+                        enabled: true,
+                    })
+                    .await?;
                 println!("enabled backend `{id}`");
                 Ok(())
             }
             BackendCommand::Disable { id } => {
-                session.set_backend_enabled(id.clone(), false).await?;
+                session
+                    .call(verb::BackendSetEnabled {
+                        id: id.clone(),
+                        enabled: false,
+                    })
+                    .await?;
                 println!("disabled backend `{id}`");
                 if id == "eidola" {
                     println!(
@@ -2138,11 +2204,15 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             }
             BackendCommand::Transport { id, setting } => {
                 session
-                    .set_backend_transport(id.clone(), setting.setting())
+                    .call(verb::BackendSetTransport {
+                        id: id.clone(),
+                        transport: setting.setting(),
+                    })
                     .await?;
                 let resolved = session
-                    .list_backends()
+                    .call(verb::BackendList {})
                     .await?
+                    .backends
                     .into_iter()
                     .find(|b| b.id == id)
                     .map(|b| transport_line(&b));
@@ -2201,7 +2271,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 Ok(())
             }
             BackendCommand::Models { id } => {
-                let models = session.backend_models(id.clone()).await?;
+                let models = session.call(verb::BackendModels { id }).await?.models;
                 if models.is_empty() {
                     println!("no models offered (for engine-backed backends, load one first)");
                     return Ok(());
@@ -2235,7 +2305,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             // client mode the process that ran it is the app. Say whose
             // verdict this is before printing it.
             let checked_by = session.app_version().await;
-            let snapshot = session.update_check().await?;
+            let snapshot = session.call(verb::UpdateCheck {}).await?;
             if let Some(note) = update_check_attribution(checked_by.as_deref()) {
                 eprintln!("{note}");
             }
@@ -2257,7 +2327,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
         }) => {
             use eidola_app_core::updates::{InstallStatus, UpdateCheckResult};
             let checked_by = session.app_version().await;
-            let snapshot = session.update_check().await?;
+            let snapshot = session.call(verb::UpdateCheck {}).await?;
             if let Some(note) = update_check_attribution(checked_by.as_deref()) {
                 eprintln!("{note}");
             }
@@ -2275,11 +2345,13 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     };
                 }
             }
-            match session.update_install().await? {
+            match session.call(verb::UpdateInstall {}).await? {
                 InstallStatus::Installed { version, restart } => {
                     if checked_by.is_some() && restart {
                         // The response has arrived; only now may the app quit.
-                        session.update_restart().await;
+                        // It quits as it answers, so a dropped connection is the
+                        // expected outcome, not a failure.
+                        let _ = session.call(verb::UpdateRestart {}).await;
                         println!("Installed Eidola {version}. The app is restarting into it.");
                     } else {
                         println!("Installed Eidola {version}. Restart Eidola to run it.");
@@ -2328,7 +2400,12 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             let fetcher = match fixtures_dir.as_deref() {
                 Some(dir) => eidola_app_core::updater::Fetcher::fixtures(dir),
                 None => {
-                    if !session.transport_default().await?.is_direct() {
+                    if !session
+                        .call(verb::TransportDefault {})
+                        .await?
+                        .transport
+                        .is_direct()
+                    {
                         return Err(AppError::Config { message: "use `eidola update check` for verification using the owner’s configured transport".into() }.into());
                     }
                     eidola_app_core::updater::Fetcher::network()?
@@ -2389,7 +2466,11 @@ async fn wallet_listing(
     session: &Session,
     backend: Option<&str>,
 ) -> Result<Vec<eidola_app_core::CredentialLifecycleInfo>, Failure> {
-    session.wallet_lifecycle(backend).await
+    let backend = backend.map(str::to_string);
+    Ok(session
+        .call(verb::WalletLifecycle { backend })
+        .await?
+        .credentials)
 }
 
 /// The two sections `eidola wallet credentials list` prints, split out of one
@@ -3532,7 +3613,7 @@ async fn socks_command(session: &Session, command: SocksCommand) -> Result<(), F
     let endpoint = |s: &str| eidola_app_core::SocksEndpoint::parse(s);
     match command {
         SocksCommand::List => {
-            let pool = session.socks_pool().await?;
+            let pool = session.call(verb::SocksPool {}).await?;
             if pool.proxies.is_empty() {
                 println!("The SOCKS pool has no proxies.");
             }
@@ -3569,14 +3650,21 @@ async fn socks_command(session: &Session, command: SocksCommand) -> Result<(), F
                 _ => None,
             };
             session
-                .add_socks_proxy(endpoint.clone(), credentials)
+                .call(verb::SocksAdd {
+                    endpoint: endpoint.clone(),
+                    credentials,
+                })
                 .await?;
             println!("added {endpoint} to the SOCKS pool");
             Ok(())
         }
         SocksCommand::Remove { endpoint: spec } => {
             let endpoint = endpoint(&spec)?;
-            session.remove_socks_proxy(endpoint.clone()).await?;
+            session
+                .call(verb::SocksRemove {
+                    endpoint: endpoint.clone(),
+                })
+                .await?;
             println!("removed {endpoint} from the SOCKS pool");
             Ok(())
         }
@@ -3591,14 +3679,14 @@ async fn socks_command(session: &Session, command: SocksCommand) -> Result<(), F
                 }),
                 SocksPresetArg::None => None,
             };
-            session.set_socks_preset(preset).await?;
-            let pool = session.socks_pool().await?;
+            session.call(verb::SocksSetPreset { preset }).await?;
+            let pool = session.call(verb::SocksPool {}).await?;
             println!("SOCKS pool: {}", socks_pool_line(&pool));
             Ok(())
         }
         SocksCommand::Refresh => {
-            session.refresh_socks_preset().await?;
-            let pool = session.socks_pool().await?;
+            session.call(verb::SocksRefresh {}).await?;
+            let pool = session.call(verb::SocksPool {}).await?;
             println!("SOCKS pool: {}", socks_pool_line(&pool));
             Ok(())
         }

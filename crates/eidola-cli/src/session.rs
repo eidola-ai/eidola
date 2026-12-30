@@ -1,19 +1,9 @@
 //! Profile operations use IPC. Only offline administration opens the database.
 use std::path::PathBuf;
 
-use eidola_app_core::backends::BackendInfo;
 use eidola_app_core::error::AppError;
-use eidola_app_core::ipc::{
-    AccountCheckoutResult, AccountPricesResult, BackendModelsResult, Call, Done, ModelAddResult,
-    ModelDownloadResult, ModelListResult, ModelScanResult, SpacesArchiveResult, SpacesListResult,
-    WalletExpiryResult, WalletLifecycleResult, WalletRecoverResult, WalletSpendingResult,
-    WalletTimingsResult,
-};
-use eidola_app_core::updates::UpdateCheckSnapshot;
-use eidola_app_core::{
-    AccountShowResult, AppCore, BalancesResult, ChatResult, ChatStreamEvent,
-    CredentialLifecycleInfo, InFlightCredentialInfo, ModelInfo, PriceInfo, SpaceInfo,
-};
+use eidola_app_core::ipc::{Verb, verb};
+use eidola_app_core::{AppCore, ChatStreamEvent};
 
 use crate::client::{Client, Dial, Failure};
 
@@ -134,34 +124,6 @@ impl Session {
         }
     }
 
-    /// The credentials Eidola backend `backend` (`None`: the default one)
-    /// holds **right now**, named by [`eidola_app_core::config::fingerprint_of`]
-    /// — never the credentials themselves.
-    ///
-    /// Read from the owner on each call, not cached at handshake.
-    ///
-    /// The **pair**, not the account id: a profile can be reset and
-    /// reconfigured with the same id and a different secret, and an id-only
-    /// answer would call those two the same thing.
-    ///
-    /// `None` is a real answer (no account linked): either way the
-    /// credentials on record are not the ones a caller captured, which is the
-    /// conservative direction for the one thing this is used for.
-    pub async fn account_fingerprint(
-        &self,
-        backend: Option<&str>,
-    ) -> Result<Option<String>, Failure> {
-        let client = self.client()?;
-        let r: eidola_app_core::ipc::AccountFingerprintResult = client
-            .lock()
-            .await
-            .call(&Call::AccountFingerprint {
-                backend: backend.map(str::to_string),
-            })
-            .await?;
-        Ok(r.fingerprint)
-    }
-
     /// The runtime this session's work runs on.
     pub fn runtime(&self) -> &tokio::runtime::Runtime {
         match &self.mode {
@@ -204,229 +166,18 @@ impl Session {
         }
     }
 
-    // -- verbs ------------------------------------------------------------
+    /// Ask the process holding the profile to run `verb`.
+    pub async fn call<V: Verb>(&self, verb: V) -> Result<V::Answer, Failure> {
+        self.client()?.lock().await.call(verb).await
+    }
 
-    pub async fn proxy<T: serde::de::DeserializeOwned>(
+    /// Ask it for a turn, whose events go to `events` as they arrive.
+    pub async fn stream<V: Verb>(
         &self,
-        action: eidola_app_core::proxy::Control,
-    ) -> Result<T, Failure> {
-        self.client()?.lock().await.call(&Call::Proxy(action)).await
-    }
-
-    pub async fn list_spaces(&self, include_archived: bool) -> Result<Vec<SpaceInfo>, Failure> {
-        let client = self.client()?;
-        let r: SpacesListResult = client
-            .lock()
-            .await
-            .call(&Call::SpacesList { include_archived })
-            .await?;
-        Ok(r.spaces)
-    }
-
-    pub async fn archive_space(&self, space_id: String) -> Result<bool, Failure> {
-        let client = self.client()?;
-        let r: SpacesArchiveResult = client
-            .lock()
-            .await
-            .call(&Call::SpacesArchive { space_id })
-            .await?;
-        Ok(r.archived)
-    }
-
-    pub async fn rename_space(&self, space_id: String, title: String) -> Result<(), Failure> {
-        let client = self.client()?;
-        let _: Done = client
-            .lock()
-            .await
-            .call(&Call::SpacesRename { space_id, title })
-            .await?;
-        Ok(())
-    }
-
-    pub async fn account_show(&self, backend: Option<&str>) -> Result<AccountShowResult, Failure> {
-        let client = self.client()?;
-        client
-            .lock()
-            .await
-            .call(&Call::AccountShow {
-                backend: backend.map(str::to_string),
-            })
-            .await
-    }
-
-    pub async fn account_prices(&self, backend: Option<&str>) -> Result<Vec<PriceInfo>, Failure> {
-        let client = self.client()?;
-        let r: AccountPricesResult = client
-            .lock()
-            .await
-            .call(&Call::AccountPrices {
-                backend: backend.map(str::to_string),
-            })
-            .await?;
-        Ok(r.prices)
-    }
-
-    pub async fn account_balances(&self, backend: Option<&str>) -> Result<BalancesResult, Failure> {
-        let client = self.client()?;
-        client
-            .lock()
-            .await
-            .call(&Call::AccountBalances {
-                backend: backend.map(str::to_string),
-            })
-            .await
-    }
-
-    /// Mint a checkout link, **with the identity the mint ran under**.
-    ///
-    /// The identity comes from whichever process signed the request, because
-    /// that is the only one that knows which credentials it used. A caller's
-    /// own before-and-after look cannot settle it alone: an account replaced
-    /// and replaced back inside the round trip leaves those two looks
-    /// agreeing about a link minted for something else in between.
-    pub async fn account_checkout(
-        &self,
-        backend: Option<&str>,
-        price_id: String,
-    ) -> Result<AccountCheckoutResult, Failure> {
-        let client = self.client()?;
-        client
-            .lock()
-            .await
-            .call(&Call::AccountCheckout {
-                price_id,
-                backend: backend.map(str::to_string),
-            })
-            .await
-    }
-
-    /// Every credential with its lifecycle state, from one read.
-    ///
-    /// The listing's two sections are split out of this rather than fetched
-    /// one each: settlement removes a `spending` credential and creates its
-    /// `active` successor atomically, so two reads either side of it can show
-    /// a credential in flight *beside* the successor it already became. That
-    /// pair never existed, and one snapshot cannot claim it. **Embedded mode
-    /// reads it the same way** — it had the same two-read shape and was
-    /// coherent only because nothing else holds the profile to write during a
-    /// one-shot command, which is a fact about deployment rather than a
-    /// property of the code.
-    pub async fn wallet_lifecycle(
-        &self,
-        backend: Option<&str>,
-    ) -> Result<Vec<CredentialLifecycleInfo>, Failure> {
-        let client = self.client()?;
-        let r: WalletLifecycleResult = client
-            .lock()
-            .await
-            .call(&Call::WalletLifecycle {
-                backend: backend.map(str::to_string),
-            })
-            .await?;
-        Ok(r.credentials)
-    }
-
-    /// The wallet's value by issuer key and deadline.
-    pub async fn wallet_expiry(
-        &self,
-        backend: Option<&str>,
-    ) -> Result<eidola_app_core::wallet_expiry::WalletExpiry, Failure> {
-        let client = self.client()?;
-        let r: WalletExpiryResult = client
-            .lock()
-            .await
-            .call(&Call::WalletExpiry {
-                backend: backend.map(str::to_string),
-            })
-            .await?;
-        Ok(r.expiry)
-    }
-
-    pub async fn wallet_spending_credentials(
-        &self,
-        backend: Option<&str>,
-    ) -> Result<Vec<InFlightCredentialInfo>, Failure> {
-        let client = self.client()?;
-        let r: WalletSpendingResult = client
-            .lock()
-            .await
-            .call(&Call::WalletSpending {
-                backend: backend.map(str::to_string),
-            })
-            .await?;
-        Ok(r.credentials)
-    }
-
-    pub async fn wallet_funding_timings(
-        &self,
-        backend: Option<&str>,
-    ) -> Result<eidola_app_core::FundingTimings, Failure> {
-        let client = self.client()?;
-        let r: WalletTimingsResult = client
-            .lock()
-            .await
-            .call(&Call::WalletTimings {
-                backend: backend.map(str::to_string),
-            })
-            .await?;
-        Ok(r.timings)
-    }
-
-    pub async fn recover_spending_credentials(
-        &self,
-        backend: Option<&str>,
-    ) -> Result<Vec<String>, Failure> {
-        let client = self.client()?;
-        let r: WalletRecoverResult = client
-            .lock()
-            .await
-            .call(&Call::WalletRecover {
-                backend: backend.map(str::to_string),
-            })
-            .await?;
-        Ok(r.recovered)
-    }
-
-    pub async fn list_backends(&self) -> Result<Vec<BackendInfo>, Failure> {
-        let client = self.client()?;
-        let r: eidola_app_core::ipc::BackendListResult =
-            client.lock().await.call(&Call::BackendList).await?;
-        Ok(r.backends)
-    }
-
-    pub async fn set_backend_enabled(&self, id: String, enabled: bool) -> Result<(), Failure> {
-        let client = self.client()?;
-        let _: Done = client
-            .lock()
-            .await
-            .call(&Call::BackendSetEnabled { id, enabled })
-            .await?;
-        Ok(())
-    }
-
-    /// What a backend's requests are carried over: the profile's transport,
-    /// or one of its own. In client mode the app sets it, since the Tor
-    /// client belongs to the process that holds the profile.
-    pub async fn set_backend_transport(
-        &self,
-        id: String,
-        transport: eidola_app_core::TransportSetting,
-    ) -> Result<(), Failure> {
-        let client = self.client()?;
-        let _: Done = client
-            .lock()
-            .await
-            .call(&Call::BackendSetTransport { id, transport })
-            .await?;
-        Ok(())
-    }
-
-    /// The profile's transport.
-    pub async fn transport_default(&self) -> Result<eidola_app_core::BackendTransport, Failure> {
-        let client = self.client()?;
-        let r: eidola_app_core::ipc::TransportDefaultParams =
-            client.lock().await.call(&Call::TransportDefault).await?;
-        Ok(r.transport)
+        verb: V,
+        events: tokio::sync::mpsc::UnboundedSender<ChatStreamEvent>,
+    ) -> Result<V::Answer, Failure> {
+        self.client()?.lock().await.stream(verb, &events).await
     }
 
     /// Set the profile's transport, which the app applies in client mode.
@@ -436,274 +187,18 @@ impl Session {
     ) -> Result<(), Failure> {
         match &self.mode {
             Mode::OfflineAdmin(core) => Ok(core.set_transport_default(transport).await?),
-            Mode::Client { client, .. } => {
-                let _: Done = client
-                    .lock()
-                    .await
-                    .call(&Call::TransportSetDefault { transport })
-                    .await?;
+            Mode::Client { .. } => {
+                self.call(verb::TransportSetDefault { transport }).await?;
                 Ok(())
             }
         }
-    }
-
-    /// What the Tor client of the process holding the profile is doing.
-    pub async fn tor_status(&self) -> Result<eidola_app_core::TorState, Failure> {
-        let client = self.client()?;
-        let r: eidola_app_core::ipc::TorStatusResult =
-            client.lock().await.call(&Call::TorStatus).await?;
-        Ok(r.state)
-    }
-
-    /// The SOCKS pool.
-    pub async fn socks_pool(&self) -> Result<eidola_app_core::SocksPoolInfo, Failure> {
-        let client = self.client()?;
-        client.lock().await.call(&Call::SocksPool).await
-    }
-
-    /// Add a proxy to the SOCKS pool, which the app applies in client mode.
-    pub async fn add_socks_proxy(
-        &self,
-        endpoint: eidola_app_core::SocksEndpoint,
-        credentials: Option<eidola_app_core::SocksCredentials>,
-    ) -> Result<(), Failure> {
-        let client = self.client()?;
-        let _: Done = client
-            .lock()
-            .await
-            .call(&Call::SocksAdd {
-                endpoint,
-                credentials,
-            })
-            .await?;
-        Ok(())
-    }
-
-    /// Remove a proxy from the SOCKS pool.
-    pub async fn remove_socks_proxy(
-        &self,
-        endpoint: eidola_app_core::SocksEndpoint,
-    ) -> Result<(), Failure> {
-        let client = self.client()?;
-        let _: Done = client
-            .lock()
-            .await
-            .call(&Call::SocksRemove { endpoint })
-            .await?;
-        Ok(())
-    }
-
-    /// Fill the SOCKS pool from a provider's list, or stop; in client mode
-    /// the app fetches it.
-    pub async fn set_socks_preset(
-        &self,
-        preset: Option<eidola_app_core::SocksPreset>,
-    ) -> Result<(), Failure> {
-        let client = self.client()?;
-        let _: Done = client
-            .lock()
-            .await
-            .call(&Call::SocksSetPreset { preset })
-            .await?;
-        Ok(())
-    }
-
-    /// Fetch the SOCKS pool's provider list again.
-    pub async fn refresh_socks_preset(&self) -> Result<(), Failure> {
-        let client = self.client()?;
-        let _: Done = client.lock().await.call(&Call::SocksRefresh).await?;
-        Ok(())
-    }
-
-    pub async fn backend_models(&self, id: String) -> Result<Vec<ModelInfo>, Failure> {
-        let client = self.client()?;
-        let r: BackendModelsResult = client
-            .lock()
-            .await
-            .call(&Call::BackendModels { id })
-            .await?;
-        Ok(r.models)
-    }
-
-    /// The added local models and the engine registry, from one moment.
-    ///
-    /// They travel together because they only answer the question between
-    /// them: the rows are what is added, the registry is what is running, and
-    /// reconciling the two is the caller's whole job here.
-    pub async fn models(&self) -> Result<ModelListResult, Failure> {
-        let client = self.client()?;
-        client.lock().await.call(&Call::ModelList).await
-    }
-
-    pub async fn download_local_model(&self, url: String) -> Result<String, Failure> {
-        let client = self.client()?;
-        let r: ModelDownloadResult = client
-            .lock()
-            .await
-            .call(&Call::ModelDownload { url })
-            .await?;
-        Ok(r.id)
-    }
-
-    pub async fn delete_local_model(&self, id: String) -> Result<(), Failure> {
-        let client = self.client()?;
-        let _: Done = client.lock().await.call(&Call::ModelDelete { id }).await?;
-        Ok(())
-    }
-
-    pub async fn load_local_model(&self, id: String) -> Result<(), Failure> {
-        let client = self.client()?;
-        let _: Done = client.lock().await.call(&Call::ModelLoad { id }).await?;
-        Ok(())
-    }
-
-    pub async fn unload_local_model(&self, id: String) -> Result<(), Failure> {
-        let client = self.client()?;
-        let _: Done = client.lock().await.call(&Call::ModelUnload { id }).await?;
-        Ok(())
-    }
-
-    pub async fn set_local_model_pinned(&self, id: String, pinned: bool) -> Result<(), Failure> {
-        let client = self.client()?;
-        let _: Done = client
-            .lock()
-            .await
-            .call(&Call::ModelSetPinned { id, pinned })
-            .await?;
-        Ok(())
-    }
-
-    /// Every GGUF model the process holding the profile can see on this
-    /// machine (`AppCore::detect_local_models`).
-    pub async fn detect_local_models(
-        &self,
-    ) -> Result<Vec<eidola_app_core::DetectedLocalModel>, Failure> {
-        let client = self.client()?;
-        let r: ModelScanResult = client.lock().await.call(&Call::ModelScan).await?;
-        Ok(r.models)
-    }
-
-    /// Add a detected model, or a single file; resolves once it is hashed.
-    pub async fn add_local_model(
-        &self,
-        spec: eidola_app_core::LocalModelSpec,
-    ) -> Result<String, Failure> {
-        let client = self.client()?;
-        let r: ModelAddResult = client.lock().await.call(&Call::ModelAdd { spec }).await?;
-        Ok(r.id)
-    }
-
-    pub async fn forget_local_model(&self, id: String) -> Result<(), Failure> {
-        let client = self.client()?;
-        let _: Done = client.lock().await.call(&Call::ModelForget { id }).await?;
-        Ok(())
-    }
-
-    pub async fn accept_local_model_change(&self, id: String) -> Result<(), Failure> {
-        let client = self.client()?;
-        let _: Done = client.lock().await.call(&Call::ModelAccept { id }).await?;
-        Ok(())
-    }
-
-    pub async fn verify_local_model(&self, id: String) -> Result<(), Failure> {
-        let client = self.client()?;
-        let _: Done = client.lock().await.call(&Call::ModelVerify { id }).await?;
-        Ok(())
-    }
-
-    pub async fn add_local_model_folder(&self, path: String) -> Result<(), Failure> {
-        let client = self.client()?;
-        let _: Done = client
-            .lock()
-            .await
-            .call(&Call::ModelAddFolder { path })
-            .await?;
-        Ok(())
-    }
-
-    pub async fn remove_local_model_folder(&self, path: String) -> Result<(), Failure> {
-        let client = self.client()?;
-        let _: Done = client
-            .lock()
-            .await
-            .call(&Call::ModelRemoveFolder { path })
-            .await?;
-        Ok(())
-    }
-
-    pub async fn update_check(&self) -> Result<UpdateCheckSnapshot, Failure> {
-        let client = self.client()?;
-        client.lock().await.call(&Call::UpdateCheck).await
-    }
-
-    /// Ask the running app to restart into the update it installed. Only
-    /// meaningful in client mode; the app quits as it answers, so a dropped
-    /// connection here is the expected outcome, not a failure.
-    pub async fn update_restart(&self) {
-        if let Mode::Client { client, .. } = &self.mode {
-            let _ = client
-                .lock()
-                .await
-                .call::<serde_json::Value>(&Call::UpdateRestart)
-                .await;
-        }
-    }
-
-    /// Install the offered update: in the app's process when the app is
-    /// running, so the app is what restarts into it.
-    pub async fn update_install(&self) -> Result<eidola_app_core::updates::InstallStatus, Failure> {
-        match &self.mode {
-            Mode::OfflineAdmin(core) => Ok(core.update_install().await),
-            Mode::Client { client, .. } => {
-                Ok(client.lock().await.call(&Call::UpdateInstall).await?)
-            }
-        }
-    }
-
-    /// Take a turn, streaming its events to `tx`.
-    ///
-    /// **An unnamed model stays unnamed all the way to the turn.** `None` is
-    /// not "we have not looked it up yet" — it is the request that the
-    /// process taking the turn resolve the default at the moment it starts
-    /// one. Resolving it here and sending the answer would serialize a value
-    /// the app can change between the lookup and the turn (the default
-    /// template, or that template's agent model), and the app would then be
-    /// unable to tell a stale default from a deliberate choice, because on
-    /// the wire they are the same field.
-    pub async fn chat_stream(
-        &self,
-        prompt: String,
-        model: Option<String>,
-        space_id: Option<String>,
-        tx: tokio::sync::mpsc::UnboundedSender<ChatStreamEvent>,
-    ) -> Result<ChatResult, Failure> {
-        let client = self.client()?;
-        let call = Call::ChatStream {
-            prompt,
-            model,
-            space_id,
-        };
-        client.lock().await.chat_stream(&call, &tx).await
-    }
-
-    /// Continue an answer that stopped at its length limit
-    /// (`AppCore::continue_stream`), streamed like [`Self::chat_stream`] — the
-    /// text being continued first, then what the model adds. Nothing is
-    /// resolved here: the answer names its own participant and model.
-    pub async fn continue_stream(
-        &self,
-        action_id: String,
-        tx: tokio::sync::mpsc::UnboundedSender<ChatStreamEvent>,
-    ) -> Result<ChatResult, Failure> {
-        let client = self.client()?;
-        let call = Call::ChatContinue { action_id };
-        client.lock().await.chat_stream(&call, &tx).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eidola_app_core::CredentialLifecycleInfo;
     use eidola_app_core::ipc::{
         HelloResult, PROTOCOL_VERSION, Response, decode_request, encode_line, socket_path,
     };
@@ -760,7 +255,7 @@ mod tests {
         dir: &std::path::Path,
         seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     ) -> std::thread::JoinHandle<()> {
-        use eidola_app_core::ipc::{WalletCredentialsResult, WalletLifecycleResult};
+        use eidola_app_core::ipc::WalletLifecycleResult;
         let config_dir = eidola_app_core::ipc::path_bytes(dir);
         let listener =
             std::os::unix::net::UnixListener::bind(socket_path(dir)).expect("bind the socket");
@@ -794,25 +289,15 @@ mod tests {
                                 credentials: vec![lifecycle_row("successor", 2, "active", None)],
                             },
                         ),
-                        // The stale halves a second read could still return.
+                        // The stale half a second read could still return.
                         "wallet.spending" => Response::end(
                             request.id,
                             &eidola_app_core::ipc::WalletSpendingResult {
-                                credentials: vec![InFlightCredentialInfo {
+                                credentials: vec![eidola_app_core::InFlightCredentialInfo {
                                     nonce: "predecessor".into(),
                                     credits: 100,
                                     generation: 1,
                                     spend_amount: 40,
-                                }],
-                            },
-                        ),
-                        "wallet.credentials" => Response::end(
-                            request.id,
-                            &WalletCredentialsResult {
-                                credentials: vec![eidola_app_core::CredentialInfo {
-                                    nonce: "successor".into(),
-                                    credits: 60,
-                                    generation: 2,
                                 }],
                             },
                         ),
@@ -1029,8 +514,11 @@ mod tests {
         let ask = |backend: Option<&str>| {
             session
                 .runtime()
-                .block_on(session.account_fingerprint(backend))
+                .block_on(session.call(verb::AccountFingerprint {
+                    backend: backend.map(str::to_string),
+                }))
                 .expect("the app answers")
+                .fingerprint
         };
 
         assert_eq!(ask(None), None, "nothing linked yet");

@@ -32,10 +32,9 @@ use std::sync::Arc;
 use chat_harness::{ChatBehavior, MODEL, MockConfig, core_for, with_account};
 use eidola_app_core::AppCore;
 use eidola_app_core::ipc::{
-    Call, DefaultModelResult, Done, HelloResult, MAX_FRAME_BYTES, ModelListResult, NO_REQUEST,
-    PROTOCOL_VERSION, ProtocolError, RemoteError, Request, Response, ResponseBody, Shutdown,
-    SpacesArchiveResult, SpacesListResult, WalletCredentialsResult, decode_response, encode_line,
-    serve_connection, serve_connection_with_shutdown,
+    Call, HelloResult, MAX_FRAME_BYTES, ModelListResult, NO_REQUEST, PROTOCOL_VERSION,
+    ProtocolError, RemoteError, Request, Response, ResponseBody, Shutdown, Verb, decode_response,
+    encode_line, serve_connection, serve_connection_with_shutdown, verb,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
@@ -141,7 +140,7 @@ impl Client {
     /// Complete the handshake and answer with what the server said about
     /// itself.
     async fn hello(&mut self) -> HelloResult {
-        let id = self.send(&Call::Hello).await;
+        let id = self.send(&Call::from(verb::Hello {})).await;
         let frame = self.expect_frame().await;
         assert_eq!(frame.id, id);
         serde_json::from_value(end_of(&frame)).expect("a hello result")
@@ -165,10 +164,10 @@ impl Client {
     }
 
     /// Run a call that must succeed, and deserialize its result.
-    async fn ok<T: serde::de::DeserializeOwned>(&mut self, call: &Call) -> T {
-        match self.call(call).await {
+    async fn ok<V: Verb>(&mut self, verb: V) -> V::Answer {
+        match self.call(&verb.into()).await {
             (_, Outcome::End(data)) => serde_json::from_value(data).expect("the verb's result"),
-            (_, Outcome::Err(e)) => panic!("expected `{}` to succeed: {e}", call.verb()),
+            (_, Outcome::Err(e)) => panic!("expected `{}` to succeed: {e}", V::NAME),
         }
     }
 
@@ -227,15 +226,15 @@ fn nothing_is_answered_before_the_handshake() {
         core.runtime().block_on(async {
             let mut client = Client::connect(&core);
             let refusal = client
-                .refused(&Call::SpacesList {
+                .refused(&Call::from(verb::SpacesList {
                     include_archived: false,
-                })
+                }))
                 .await;
             assert_eq!(refusal, ProtocolError::HandshakeRequired);
             // …and the connection is still good for the handshake it was owed.
             client.hello().await;
-            let listing: SpacesListResult = client
-                .ok(&Call::SpacesList {
+            let listing = client
+                .ok(verb::SpacesList {
                     include_archived: false,
                 })
                 .await;
@@ -307,8 +306,8 @@ fn an_unknown_verb_costs_one_request_and_not_the_connection() {
                 },
                 other => panic!("unexpected: {other:?}"),
             }
-            let listing: SpacesListResult = client
-                .ok(&Call::SpacesList {
+            let listing = client
+                .ok(verb::SpacesList {
                     include_archived: false,
                 })
                 .await;
@@ -434,8 +433,8 @@ fn the_read_verbs_answer_from_the_open_profile() {
             let mut client = Client::connect(&core);
             client.hello().await;
 
-            let listing: SpacesListResult = client
-                .ok(&Call::SpacesList {
+            let listing = client
+                .ok(verb::SpacesList {
                     include_archived: false,
                 })
                 .await;
@@ -443,15 +442,13 @@ fn the_read_verbs_answer_from_the_open_profile() {
             assert_eq!(ids, vec![space.id.as_str()]);
             assert_eq!(listing.spaces[0].title.as_deref(), Some("Field notes"));
 
-            let backends: eidola_app_core::ipc::BackendListResult =
-                client.ok(&Call::BackendList).await;
+            let backends = client.ok(verb::BackendList {}).await;
             assert!(
                 backends.backends.iter().any(|b| b.id == "eidola"),
                 "the seeded registry came back through the socket"
             );
 
-            let wallet: WalletCredentialsResult =
-                client.ok(&Call::WalletCredentials { backend: None }).await;
+            let wallet = client.ok(verb::WalletLifecycle { backend: None }).await;
             assert!(
                 wallet.credentials.is_empty(),
                 "a fresh profile has spent nothing"
@@ -473,14 +470,14 @@ fn a_write_verb_changes_the_profile_it_speaks_for() {
             let mut client = Client::connect(&core);
             client.hello().await;
 
-            let _: Done = client
-                .ok(&Call::SpacesRename {
+            let _ = client
+                .ok(verb::SpacesRename {
                     space_id: space.id.clone(),
                     title: "Renamed over the socket".into(),
                 })
                 .await;
-            let listing: SpacesListResult = client
-                .ok(&Call::SpacesList {
+            let listing = client
+                .ok(verb::SpacesList {
                     include_archived: false,
                 })
                 .await;
@@ -490,22 +487,22 @@ fn a_write_verb_changes_the_profile_it_speaks_for() {
                 "the write landed in the profile, not in a copy of it"
             );
 
-            let archived: SpacesArchiveResult = client
-                .ok(&Call::SpacesArchive {
+            let archived = client
+                .ok(verb::SpacesArchive {
                     space_id: space.id.clone(),
                 })
                 .await;
             assert!(archived.archived);
-            let listing: SpacesListResult = client
-                .ok(&Call::SpacesList {
+            let listing = client
+                .ok(verb::SpacesList {
                     include_archived: false,
                 })
                 .await;
             assert!(listing.spaces.is_empty(), "and the listing agrees");
 
             // Archiving what is already archived is an answer, not a failure.
-            let again: SpacesArchiveResult = client
-                .ok(&Call::SpacesArchive {
+            let again = client
+                .ok(verb::SpacesArchive {
                     space_id: space.id.clone(),
                 })
                 .await;
@@ -522,14 +519,13 @@ fn the_backend_registry_answers_and_takes_a_choice() {
             let mut client = Client::connect(&core);
             client.hello().await;
 
-            let _: Done = client
-                .ok(&Call::BackendSetEnabled {
+            let _ = client
+                .ok(verb::BackendSetEnabled {
                     id: "eidola".into(),
                     enabled: false,
                 })
                 .await;
-            let backends: eidola_app_core::ipc::BackendListResult =
-                client.ok(&Call::BackendList).await;
+            let backends = client.ok(verb::BackendList {}).await;
             let eidola = backends
                 .backends
                 .iter()
@@ -544,11 +540,6 @@ fn the_backend_registry_answers_and_takes_a_choice() {
 fn the_model_verbs_answer_for_the_process_that_owns_the_engines() {
     run(|| {
         let (_mock, core, _dir) = served(MockConfig::default());
-        let expected = core
-            .runtime()
-            .block_on(core.default_model())
-            .expect("a default model");
-
         core.runtime().block_on(async {
             let mut client = Client::connect(&core);
             client.hello().await;
@@ -559,7 +550,7 @@ fn the_model_verbs_answer_for_the_process_that_owns_the_engines() {
             // engine in it needs a real `llama-server` and a real `.gguf`, so
             // the value's honesty rests on `running_engines` itself and on the
             // CLI's reconciliation tests, not on this one.
-            let (_, outcome) = client.call(&Call::ModelList).await;
+            let (_, outcome) = client.call(&Call::from(verb::ModelList {})).await;
             let data = match outcome {
                 Outcome::End(data) => data,
                 other => panic!("expected a result, got {other:?}"),
@@ -570,12 +561,6 @@ fn the_model_verbs_answer_for_the_process_that_owns_the_engines() {
             );
             let models: ModelListResult = serde_json::from_value(data).expect("the verb's result");
             assert!(models.state.models.is_empty(), "a fresh profile has none");
-
-            // Which model a turn that names none would use — the resolution
-            // that needs the database, which is why it has a verb at all.
-            let default: DefaultModelResult = client.ok(&Call::ChatDefaultModel).await;
-            assert_eq!(default.model, expected);
-            assert_eq!(default.model, MODEL);
         });
     });
 }
@@ -588,7 +573,10 @@ fn a_verb_whose_operation_fails_comes_back_typed() {
         core.runtime().block_on(async {
             let mut client = Client::connect(&core);
             client.hello().await;
-            match client.call(&Call::AccountShow { backend: None }).await {
+            match client
+                .call(&Call::from(verb::AccountShow { backend: None }))
+                .await
+            {
                 (_, Outcome::Err(RemoteError::App(e))) => {
                     assert!(
                         !e.to_string().is_empty(),
@@ -598,8 +586,8 @@ fn a_verb_whose_operation_fails_comes_back_typed() {
                 other => panic!("expected a typed app failure, got {other:?}"),
             }
             // The failed verb took nothing else with it.
-            let listing: SpacesListResult = client
-                .ok(&Call::SpacesList {
+            let listing = client
+                .ok(verb::SpacesList {
                     include_archived: false,
                 })
                 .await;
@@ -621,11 +609,11 @@ fn a_turn_streams_its_chunks_and_then_its_result() {
             let mut client = Client::connect(&core);
             client.hello().await;
             client
-                .call(&Call::ChatStream {
+                .call(&Call::from(verb::ChatStream {
                     prompt: "stream me".into(),
                     model: Some(MODEL.into()),
                     space_id: None,
-                })
+                }))
                 .await
         });
 
@@ -676,11 +664,11 @@ fn a_turn_that_names_no_model_uses_the_profiles_default() {
             let mut client = Client::connect(&core);
             client.hello().await;
             client
-                .call(&Call::ChatStream {
+                .call(&Call::from(verb::ChatStream {
                     prompt: "no model named".into(),
                     model: None,
                     space_id: None,
-                })
+                }))
                 .await
                 .1
         });
@@ -711,16 +699,16 @@ fn a_slow_turn_does_not_hold_the_connection_shut() {
             let mut client = Client::connect(&core);
             client.hello().await;
             let turn = client
-                .send(&Call::ChatStream {
+                .send(&Call::from(verb::ChatStream {
                     prompt: "take your time".into(),
                     model: Some(MODEL.into()),
                     space_id: None,
-                })
+                }))
                 .await;
             let listing = client
-                .send(&Call::SpacesList {
+                .send(&Call::from(verb::SpacesList {
                     include_archived: false,
-                })
+                }))
                 .await;
 
             // The read verb answers while the turn is still upstream — which
@@ -771,9 +759,9 @@ fn the_reserved_request_id_is_refused_before_anything_is_dispatched() {
             }
             // Refused before dispatch, so it is not a handshake either.
             let refusal = client
-                .refused(&Call::SpacesList {
+                .refused(&Call::from(verb::SpacesList {
                     include_archived: false,
-                })
+                }))
                 .await;
             assert_eq!(
                 refusal,
@@ -807,11 +795,11 @@ fn a_turn_already_upstream_outlives_the_caller_that_asked_for_it() {
             let mut client = Client::connect(&core);
             client.hello().await;
             client
-                .send(&Call::ChatStream {
+                .send(&Call::from(verb::ChatStream {
                     prompt: "asked and abandoned".into(),
                     model: Some(MODEL.into()),
                     space_id: None,
-                })
+                }))
                 .await;
             // Wait for the request to actually be upstream — that is the moment
             // the turn stops being free to discard. Dropping earlier would race
@@ -871,11 +859,11 @@ fn an_id_already_in_flight_is_refused_and_freed_again_when_it_ends() {
             client
                 .send_with_id(
                     5,
-                    &Call::ChatStream {
+                    &Call::from(verb::ChatStream {
                         prompt: "the slow one".into(),
                         model: Some(MODEL.into()),
                         space_id: None,
-                    },
+                    }),
                 )
                 .await;
             for _ in 0..600 {
@@ -890,9 +878,9 @@ fn an_id_already_in_flight_is_refused_and_freed_again_when_it_ends() {
             client
                 .send_with_id(
                     5,
-                    &Call::SpacesList {
+                    &Call::from(verb::SpacesList {
                         include_archived: false,
-                    },
+                    }),
                 )
                 .await;
 
@@ -929,9 +917,9 @@ fn an_id_already_in_flight_is_refused_and_freed_again_when_it_ends() {
             client
                 .send_with_id(
                     5,
-                    &Call::SpacesList {
+                    &Call::from(verb::SpacesList {
                         include_archived: false,
-                    },
+                    }),
                 )
                 .await;
             let frame = client.expect_frame().await;
@@ -962,9 +950,9 @@ fn a_caller_that_stops_reading_stops_being_served() {
                 .flat_map(|id| {
                     encode_line(&Request::new(
                         id,
-                        &Call::SpacesList {
+                        &Call::from(verb::SpacesList {
                             include_archived: false,
-                        },
+                        }),
                     ))
                 })
                 .collect();
@@ -1004,7 +992,7 @@ fn a_pipelined_hello_is_answered_before_anything_sent_behind_it() {
 
         core.runtime().block_on(async {
             let mut client = Client::connect(&core);
-            let mut opening = encode_line(&Request::new(1, &Call::Hello));
+            let mut opening = encode_line(&Request::new(1, &Call::from(verb::Hello {})));
             // A version this build does not speak: refused by the read loop
             // itself, in the iteration straight after `hello`'s.
             opening.extend(encode_line(&serde_json::json!({
@@ -1016,11 +1004,11 @@ fn a_pipelined_hello_is_answered_before_anything_sent_behind_it() {
             // …and a turn, which is what makes the ordering cost money.
             opening.extend(encode_line(&Request::new(
                 3,
-                &Call::ChatStream {
+                &Call::from(verb::ChatStream {
                     prompt: "pipelined behind the handshake".into(),
                     model: Some(MODEL.into()),
                     space_id: None,
-                },
+                }),
             )));
             client.send_raw(&opening).await;
 
@@ -1083,9 +1071,9 @@ fn a_malformed_hello_does_not_complete_the_handshake() {
 
             // The sharp end: it established nothing.
             let refusal = client
-                .refused(&Call::SpacesList {
+                .refused(&Call::from(verb::SpacesList {
                     include_archived: false,
-                })
+                }))
                 .await;
             assert_eq!(
                 refusal,
@@ -1121,9 +1109,9 @@ fn a_reused_id_never_overlaps_the_exchange_it_reuses() {
             // buffered when the first releases its claim. Either outcome is
             // legal — the reuse is refused while the claim is live, and served
             // once it is not — and the property under test is what they share.
-            let ask = Call::SpacesList {
+            let ask = Call::from(verb::SpacesList {
                 include_archived: false,
-            };
+            });
             let mut pipelined = encode_line(&Request::new(9, &ask));
             pipelined.extend(encode_line(&Request::new(9, &ask)));
             client.send_raw(&pipelined).await;
@@ -1162,7 +1150,7 @@ fn a_reused_id_never_overlaps_the_exchange_it_reuses() {
 
             // Reuse after the terminal frame is ordinary, which is the other
             // half of holding the claim only until the answer is queued.
-            let reused: SpacesListResult = client.ok(&ask).await;
+            let reused = client.ok(&ask).await;
             let _ = reused;
             client.hello().await;
         });
@@ -1200,7 +1188,7 @@ fn a_latched_shutdown_starts_no_more_work_on_a_connection_already_serving() {
             let mut reader = BufReader::new(client_reads);
 
             writer
-                .write_all(&encode_line(&Request::new(1, &Call::Hello)))
+                .write_all(&encode_line(&Request::new(1, &Call::from(verb::Hello {}))))
                 .await
                 .expect("write");
             read_frame(&mut reader).await.expect("the handshake");
@@ -1211,11 +1199,11 @@ fn a_latched_shutdown_starts_no_more_work_on_a_connection_already_serving() {
             writer
                 .write_all(&encode_line(&Request::new(
                     2,
-                    &Call::ChatStream {
+                    &Call::from(verb::ChatStream {
                         prompt: "asked as the lights go out".into(),
                         model: Some(MODEL.into()),
                         space_id: None,
-                    },
+                    }),
                 )))
                 .await
                 .expect("write");
@@ -1291,7 +1279,7 @@ fn cancelling_the_connection_ends_its_writer_and_its_forwarder_too() {
             let mut reader = BufReader::new(client_reads);
 
             writer
-                .write_all(&encode_line(&Request::new(1, &Call::Hello)))
+                .write_all(&encode_line(&Request::new(1, &Call::from(verb::Hello {}))))
                 .await
                 .expect("write");
             read_frame(&mut reader).await.expect("the handshake");
@@ -1299,11 +1287,11 @@ fn cancelling_the_connection_ends_its_writer_and_its_forwarder_too() {
             writer
                 .write_all(&encode_line(&Request::new(
                     2,
-                    &Call::ChatStream {
+                    &Call::from(verb::ChatStream {
                         prompt: "running when the connection ends".into(),
                         model: Some(MODEL.into()),
                         space_id: None,
-                    },
+                    }),
                 )))
                 .await
                 .expect("write");
@@ -1364,7 +1352,7 @@ fn a_caller_that_half_closes_still_gets_the_answers_it_asked_for() {
             let mut reader = BufReader::new(client_reads);
 
             writer
-                .write_all(&encode_line(&Request::new(1, &Call::Hello)))
+                .write_all(&encode_line(&Request::new(1, &Call::from(verb::Hello {}))))
                 .await
                 .expect("write");
             read_frame(&mut reader).await.expect("the handshake");
@@ -1372,11 +1360,11 @@ fn a_caller_that_half_closes_still_gets_the_answers_it_asked_for() {
             writer
                 .write_all(&encode_line(&Request::new(
                     2,
-                    &Call::ChatStream {
+                    &Call::from(verb::ChatStream {
                         prompt: "asked before saying goodbye".into(),
                         model: Some(MODEL.into()),
                         space_id: None,
-                    },
+                    }),
                 )))
                 .await
                 .expect("write");
@@ -1455,7 +1443,7 @@ fn a_caller_that_will_never_read_again_is_asked_for_nothing_more() {
             let mut reader = BufReader::new(client_reads);
 
             writer
-                .write_all(&encode_line(&Request::new(1, &Call::Hello)))
+                .write_all(&encode_line(&Request::new(1, &Call::from(verb::Hello {}))))
                 .await
                 .expect("write");
             read_frame(&mut reader)
@@ -1465,11 +1453,11 @@ fn a_caller_that_will_never_read_again_is_asked_for_nothing_more() {
             // From here the app can be told things and can answer none of them.
             drop(reader);
 
-            let turn = Call::ChatStream {
+            let turn = Call::from(verb::ChatStream {
                 prompt: "the one that was asked in good faith".into(),
                 model: Some(MODEL.into()),
                 space_id: None,
-            };
+            });
             writer
                 .write_all(&encode_line(&Request::new(2, &turn)))
                 .await
@@ -1541,11 +1529,11 @@ fn no_refusal_ever_wears_an_id_a_live_request_holds() {
             client
                 .send_with_id(
                     5,
-                    &Call::ChatStream {
+                    &Call::from(verb::ChatStream {
                         prompt: "the slow one".into(),
                         model: Some(MODEL.into()),
                         space_id: None,
-                    },
+                    }),
                 )
                 .await;
             for _ in 0..600 {

@@ -55,12 +55,12 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
+use eidola_app_core::ChatStreamEvent;
 use eidola_app_core::error::AppError;
 use eidola_app_core::ipc::{
-    Call, FrameReader, HelloResult, NO_REQUEST, PROTOCOL_VERSION, ProtocolError, RemoteError,
-    Request, Response, ResponseBody, decode_response, encode_line, path_from_bytes, socket_path,
+    Call, FrameReader, NO_REQUEST, PROTOCOL_VERSION, ProtocolError, RemoteError, Request, Response,
+    ResponseBody, Verb, decode_response, encode_line, path_from_bytes, socket_path, verb,
 };
-use eidola_app_core::{ChatResult, ChatStreamEvent};
 use serde::de::DeserializeOwned;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
@@ -277,7 +277,7 @@ impl Client {
             app_version: String::new(),
             unread_events: 0,
         };
-        let greeting = client.call::<HelloResult>(&Call::Hello);
+        let greeting = client.call(verb::Hello {});
         let hello = match tokio::time::timeout(HANDSHAKE_TIMEOUT, greeting).await {
             Ok(Ok(hello)) => hello,
             Ok(Err(e)) => return Err(Dial::Failed(e)),
@@ -335,8 +335,8 @@ impl Client {
     }
 
     /// Run one non-streaming verb and decode its `end` payload.
-    pub async fn call<T: DeserializeOwned>(&mut self, call: &Call) -> Result<T, Failure> {
-        let id = self.send(call).await?;
+    pub async fn call<V: Verb>(&mut self, verb: V) -> Result<V::Answer, Failure> {
+        let id = self.send(&verb.into()).await?;
         loop {
             match self.step(id).await? {
                 // A verb this build reads as one-shot that the far side chose
@@ -360,12 +360,12 @@ impl Client {
     /// costs carries the whole rule, including the one racy edge (a caller that
     /// vanishes before the turn is handed to the runtime, where nothing runs
     /// and nothing is spent).
-    pub async fn chat_stream(
+    pub async fn stream<V: Verb>(
         &mut self,
-        call: &Call,
+        verb: V,
         events: &tokio::sync::mpsc::UnboundedSender<ChatStreamEvent>,
-    ) -> Result<ChatResult, Failure> {
-        let id = self.send(call).await?;
+    ) -> Result<V::Answer, Failure> {
+        let id = self.send(&verb.into()).await?;
         loop {
             match self.step(id).await? {
                 Step::Chunk(data) => match serde_json::from_value::<ChatStreamEvent>(data) {
@@ -446,7 +446,7 @@ fn transport(message: String) -> Failure {
 mod tests {
     use super::*;
     use eidola_app_core::ipc::{
-        AccountPricesResult, DefaultModelResult, Request, WireError, decode_request, path_bytes,
+        AccountFingerprintResult, HelloResult, Request, WireError, decode_request, path_bytes,
     };
 
     /// A stand-in for the app: one connection, every request answered from
@@ -492,10 +492,10 @@ mod tests {
     fn ordinary_with(hello: &HelloResult, request: &Request) -> Vec<Response> {
         match request.verb.as_str() {
             "hello" => vec![Response::end(request.id, hello)],
-            "chat.default_model" => vec![Response::end(
+            "account.fingerprint" => vec![Response::end(
                 request.id,
-                &DefaultModelResult {
-                    model: "m@local".into(),
+                &AccountFingerprintResult {
+                    fingerprint: Some("f1".into()),
                 },
             )],
             other => vec![Response::err(
@@ -732,11 +732,11 @@ mod tests {
             .await
             .expect("connect");
         assert_eq!(client.app_version(), "9.9.9");
-        let model: DefaultModelResult = client
-            .call(&Call::ChatDefaultModel)
+        let answer = client
+            .call(verb::AccountFingerprint { backend: None })
             .await
             .expect("the verb answers");
-        assert_eq!(model.model, "m@local");
+        assert_eq!(answer.fingerprint.as_deref(), Some("f1"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -838,8 +838,8 @@ mod tests {
         let mut client = Client::connect(dir.path(), dir.path())
             .await
             .expect("connect");
-        let listing: WalletRecoverResult = client
-            .call(&Call::WalletRecover { backend: None })
+        let listing = client
+            .call(verb::WalletRecover { backend: None })
             .await
             .expect("a large listing is an answer, not a malfunction");
         assert_eq!(listing.recovered.len(), expected);
@@ -856,9 +856,7 @@ mod tests {
         let mut client = Client::connect(dir.path(), dir.path())
             .await
             .expect("connect");
-        let refused = client
-            .call::<AccountPricesResult>(&Call::AccountPrices { backend: None })
-            .await;
+        let refused = client.call(verb::AccountPrices { backend: None }).await;
         match refused {
             Err(Failure::Protocol(ProtocolError::UnknownVerb { verb })) => {
                 assert_eq!(verb, "account.prices");
@@ -866,8 +864,11 @@ mod tests {
             other => panic!("unexpected: {:?}", other.map(|_| ())),
         }
         // The connection is still good: one refusal is one request's.
-        let model: DefaultModelResult = client.call(&Call::ChatDefaultModel).await.expect("still");
-        assert_eq!(model.model, "m@local");
+        let answer = client
+            .call(verb::AccountFingerprint { backend: None })
+            .await
+            .expect("still");
+        assert_eq!(answer.fingerprint.as_deref(), Some("f1"));
     }
 
     #[tokio::test]
@@ -902,7 +903,7 @@ mod tests {
                 .await
                 .expect("connect");
             match client
-                .call::<DefaultModelResult>(&Call::ChatDefaultModel)
+                .call(verb::AccountFingerprint { backend: None })
                 .await
             {
                 Err(Failure::Protocol(e)) => {
@@ -939,10 +940,7 @@ mod tests {
         let mut client = Client::connect(dir.path(), dir.path())
             .await
             .expect("connect");
-        match client
-            .call::<AccountPricesResult>(&Call::AccountPrices { backend: None })
-            .await
-        {
+        match client.call(verb::AccountPrices { backend: None }).await {
             Err(Failure::App(AppError::InsufficientBalance {
                 available,
                 required,
@@ -995,12 +993,12 @@ mod tests {
             .await
             .expect("connect");
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let call = Call::ChatStream {
+        let ask = verb::ChatStream {
             prompt: "hi".into(),
             model: None,
             space_id: None,
         };
-        let result = client.chat_stream(&call, &tx).await.expect("a turn");
+        let result = client.stream(ask, &tx).await.expect("a turn");
         drop(tx);
         let mut seen = Vec::new();
         while let Some(event) = rx.recv().await {
