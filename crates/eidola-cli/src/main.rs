@@ -5248,7 +5248,7 @@ mod tests {
                     )],
                     "transport.default" => vec![Response::end(
                         request.id,
-                        &eidola_app_core::ipc::TransportDefaultParams {
+                        &eidola_app_core::ipc::TransportDefaultResult {
                             transport: answered.clone(),
                         },
                     )],
@@ -5396,8 +5396,9 @@ mod tests {
         assert_eq!(
             session
                 .runtime()
-                .block_on(session.account_fingerprint(None))
-                .expect("the app answers"),
+                .block_on(session.call(verb::AccountFingerprint { backend: None }))
+                .expect("the app answers")
+                .fingerprint,
             fingerprint_at(&config),
             "the profile ends where it started, which is the whole trap"
         );

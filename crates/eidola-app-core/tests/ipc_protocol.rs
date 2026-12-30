@@ -1109,11 +1109,11 @@ fn a_reused_id_never_overlaps_the_exchange_it_reuses() {
             // buffered when the first releases its claim. Either outcome is
             // legal — the reuse is refused while the claim is live, and served
             // once it is not — and the property under test is what they share.
-            let ask = Call::from(verb::SpacesList {
+            let ask = || verb::SpacesList {
                 include_archived: false,
-            });
-            let mut pipelined = encode_line(&Request::new(9, &ask));
-            pipelined.extend(encode_line(&Request::new(9, &ask)));
+            };
+            let mut pipelined = encode_line(&Request::new(9, &Call::from(ask())));
+            pipelined.extend(encode_line(&Request::new(9, &Call::from(ask()))));
             client.send_raw(&pipelined).await;
 
             let mut answered = 0;
@@ -1150,7 +1150,7 @@ fn a_reused_id_never_overlaps_the_exchange_it_reuses() {
 
             // Reuse after the terminal frame is ordinary, which is the other
             // half of holding the claim only until the answer is queued.
-            let reused = client.ok(&ask).await;
+            let reused = client.ok(ask()).await;
             let _ = reused;
             client.hello().await;
         });
