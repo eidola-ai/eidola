@@ -12,9 +12,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::linear::{Fp8Linear, lin8};
-use super::numeric::{bf16_round, pinned_sum, rsqrt32, sigmoid32};
 use crate::error::{Error, Result};
 use crate::numeric::{e8m0_to_f32, fp8_e4m3_to_f32};
+use crate::rounding::{bf16_round, pinned_sum, rsqrt32, sigmoid32};
 use crate::safetensors::{Dtype, WeightSet};
 use crate::tensor::{Matrix, dot};
 

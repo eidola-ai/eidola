@@ -25,11 +25,6 @@ pub mod quant;
 pub mod rope;
 pub mod weights;
 
-/// The shared rounding points, under the path [`engram`] imports them by.
-mod numeric {
-    pub(super) use crate::rounding::{bf16_round, pinned_sum, rsqrt32, sigmoid32};
-}
-
 use std::path::Path;
 use std::sync::Arc;
 

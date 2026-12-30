@@ -31,7 +31,7 @@ use eidola_engine_model::qwen4::Qwen4Config;
 
 use crate::BootError;
 use crate::config::{CacheConfig, Sizing, env};
-use crate::model::LoadedModel;
+use crate::model::{LoadedModel, Served};
 
 /// The device the node runs on. A node serves one model on one GPU; which physical GPU
 /// that is is the deployment's choice (`CUDA_VISIBLE_DEVICES`, or the one device a
@@ -263,6 +263,9 @@ pub fn mimo_config(
     kv_host_bytes: u64,
     graphs: CudaGraphs,
 ) -> Result<CudaExecutorConfig, BootError> {
+    let Served::Mimo { config: mimo, .. } = model.served() else {
+        return Err(BootError("the loaded model is not a MiMo model".into()));
+    };
     let drafting = sizing.draft_tokens > 0;
     let mut config = CudaExecutorConfig {
         block_size: sizing.kv_block_size,
@@ -286,7 +289,7 @@ pub fn mimo_config(
         mtp_hidden: MtpHidden::Normed,
     };
     let spec = CudaExecutor::preflight(model.store(), None, &config).map_err(refused)?;
-    let hidden = u32::try_from(model.config().hidden_size)
+    let hidden = u32::try_from(mimo.hidden_size)
         .map_err(|_| BootError("the model's hidden size does not fit u32".into()))?;
     config.num_blocks = derive_kv_blocks(&spec, hidden, kv_device_bytes, sizing, cache)?;
     config.host_blocks =

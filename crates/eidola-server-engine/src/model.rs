@@ -615,21 +615,6 @@ impl LoadedModel {
         }
     }
 
-    /// MiMo-V2.6's configuration (`config.json`, verified).
-    ///
-    /// # Panics
-    ///
-    /// For another architecture; read [`LoadedModel::served`] for those.
-    pub fn config(&self) -> &MimoConfig {
-        match &self.served {
-            Served::Mimo { config, .. } => config,
-            Served::DeepSeek { .. } => panic!("a DeepSeek-V4.1 model has no MiMo configuration"),
-            Served::Qwen { .. } | Served::Qwen4 { .. } => {
-                panic!("a Qwen model has no MiMo configuration")
-            }
-        }
-    }
-
     /// The verified shards, memory-mapped: the bytes the weights hash covers.
     pub fn store(&self) -> &Arc<WeightSet> {
         &self.store
