@@ -69,11 +69,8 @@ engine-direct:
     measurement=$(printf '31%.0s' $(seq 48))
     host_data=$(printf '42%.0s' $(seq 32))
     cargo build -q -p eidola-server-engine -p tinfoil-shim-mock
-    MODEL_ID="$hash" WEIGHTS_DIR="$dir" WEIGHTS_SHA256="$hash" WEIGHTS_STORAGE=dev-writable \
-    GATEWAY_TOKEN=dev-gateway-token EXECUTOR=cpu BIND_ADDR=127.0.0.1:8090 KV_BLOCK_SIZE=16 \
-    KV_BLOCKS=1024 MAX_MODEL_LEN=4096 MAX_SEQS=8 MAX_BATCHED_TOKENS=512 MAX_PREFILL_CHUNK=512 \
-    DRAFT_TOKENS=2 MAX_REQUESTS=32 PREFIX_CACHE=true CACHE_IDLE_TTL_SECS=900 \
-    CACHE_MAX_AGE_SECS=7200 KV_HOST_BYTES=0 \
+    set -a; . scripts/dev-engine.env; set +a
+    MODEL_ID="$hash" WEIGHTS_DIR="$dir" WEIGHTS_SHA256="$hash" \
       target/debug/eidola-server-engine &
     node=$!
     UPSTREAM_URL=http://127.0.0.1:8090 LISTEN_ADDR=127.0.0.1:8453 CERT_DIR=.dev-certs \
@@ -321,25 +318,8 @@ run system *args:
         fi
         hash=$(cargo run -q -p eidola-server-engine --example dev_model -- ${family:+"$family"} "$dir")
         echo "weights hash: $hash"
-        MODEL_ID="$id" \
-        WEIGHTS_DIR="$dir" \
-        WEIGHTS_SHA256="$hash" \
-        WEIGHTS_STORAGE=dev-writable \
-        GATEWAY_TOKEN=dev-gateway-token \
-        EXECUTOR=cpu \
-        BIND_ADDR=127.0.0.1:8090 \
-        KV_BLOCK_SIZE=16 \
-        KV_BLOCKS=1024 \
-        MAX_MODEL_LEN=4096 \
-        MAX_SEQS=8 \
-        MAX_BATCHED_TOKENS=512 \
-        MAX_PREFILL_CHUNK=512 \
-        DRAFT_TOKENS=2 \
-        MAX_REQUESTS=32 \
-        PREFIX_CACHE=true \
-        CACHE_IDLE_TTL_SECS=900 \
-        CACHE_MAX_AGE_SECS=7200 \
-        KV_HOST_BYTES=0 \
+        set -a; . scripts/dev-engine.env; set +a
+        MODEL_ID="$id" WEIGHTS_DIR="$dir" WEIGHTS_SHA256="$hash" \
           cargo run -p eidola-server-engine -- "$@"
         ;;
       *)
