@@ -54,7 +54,7 @@ pub fn job_type_label(kind: &str) -> &'static str {
         .unwrap_or("unsupported")
 }
 
-/// Stripe API calls, by `operation` (`stripe::STRIPE_OPERATIONS`), `status`
+/// Stripe API calls, by `operation` (`stripe::Operation`), `status`
 /// (`2xx`; `400`, `401`, `402`, `403`, `404`, `409` or `429`; else `4xx`,
 /// `5xx` or `other`; `timeout` or `network` when no response arrived) and
 /// `error_type` (`none` for a success or no response, else Stripe's error
@@ -78,11 +78,12 @@ static STRIPE_REQUEST_DURATION: LazyLock<Histogram<f64>> = LazyLock::new(|| {
 });
 
 pub(crate) fn stripe_request(
-    operation: &'static str,
+    operation: crate::stripe::Operation,
     status: &'static str,
     error_type: &'static str,
     elapsed: Duration,
 ) {
+    let operation = operation.label();
     STRIPE_REQUESTS.add(
         1,
         &[

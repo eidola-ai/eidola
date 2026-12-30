@@ -79,9 +79,10 @@ impl From<eidola_billing::BillingError> for ServerError {
             | BillingError::SchemaBehind
             | BillingError::ProtocolUnconfigured
             | BillingError::ProtocolIncompatible) => Self::ServiceUnavailable(error.to_string()),
-            BillingError::ProviderRejected(_) => {
-                Self::ServiceUnavailable("payment provider could not complete the operation".into())
-            }
+            // The message is the provider's HTTP status and nothing else.
+            BillingError::ProviderRejected(message) => Self::ServiceUnavailable(format!(
+                "payment provider could not complete the operation ({message})"
+            )),
         }
     }
 }
