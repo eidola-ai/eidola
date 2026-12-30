@@ -1469,146 +1469,9 @@ impl WireError {
         Self::build(e.kind(), e.to_string(), fields)
     }
 
-    /// Render an app failure with its fields.
-    ///
-    /// The match is exhaustive on purpose: a new [`AppError`] variant does not
-    /// compile until it has decided what it puts on the wire, which is the only
-    /// way "typed, never prose-only" survives the next variant.
+    /// Render an app failure with its fields ([`travelling`]).
     pub fn from_app_error(e: &AppError) -> Self {
-        use serde_json::json;
-        let (kind, fields) = match e {
-            AppError::NotConfigured { message } => ("NotConfigured", json!({ "message": message })),
-            AppError::SpaceArchived { space_id } => {
-                ("SpaceArchived", json!({ "space_id": space_id }))
-            }
-            AppError::NotJoined { space_id } => ("NotJoined", json!({ "space_id": space_id })),
-            AppError::DrivenConversation { space_id } => {
-                ("DrivenConversation", json!({ "space_id": space_id }))
-            }
-            AppError::WrongPostKind { message } => ("WrongPostKind", json!({ "message": message })),
-            // The refusal is a typed enum of its own, and this is deliberately
-            // the one variant that does not carry its fields: reconstructing it
-            // would put a second copy of that enum's shape on the wire for a
-            // value whose whole purpose is the sentence it renders to. The
-            // reader gets `message` — the sentence — and the variant name.
-            AppError::SpawnRefused { .. } => ("SpawnRefused", json!({})),
-            // The same reasoning, for the same shape: a typed refusal whose
-            // purpose on this side is the sentence `message` already carries.
-            AppError::ProxyRefused { .. } => ("ProxyRefused", json!({})),
-            // Raised only on the proxy's own surface, never over IPC; the
-            // member it names is the one field a reader could act on.
-            AppError::UnsupportedRequest { refusal } => {
-                ("UnsupportedRequest", json!({ "param": refusal.param }))
-            }
-            AppError::Network { message } => ("Network", json!({ "message": message })),
-            AppError::Attestation { message } => ("Attestation", json!({ "message": message })),
-            AppError::Tor { failure } => ("Tor", json!({ "failure": failure })),
-            AppError::Socks { failure } => ("Socks", json!({ "failure": failure })),
-            AppError::TransportUnsupported { transport } => {
-                ("TransportUnsupported", json!({ "transport": transport }))
-            }
-            AppError::TransportTargetRefused { transport, refusal } => (
-                "TransportTargetRefused",
-                json!({ "transport": transport, "refusal": refusal }),
-            ),
-            AppError::Server { status, message } => {
-                ("Server", json!({ "status": status, "message": message }))
-            }
-            AppError::Credential { message } => ("Credential", json!({ "message": message })),
-            AppError::IssuerKeyRefused { refusal } => {
-                ("IssuerKeyRefused", json!({ "refusal": refusal }))
-            }
-            AppError::NoAccount => ("NoAccount", json!({})),
-            AppError::InsufficientBalance {
-                available,
-                required,
-            } => (
-                "InsufficientBalance",
-                json!({ "available": available, "required": required }),
-            ),
-            AppError::HoldExceedsDenomination { hold, denomination } => (
-                "HoldExceedsDenomination",
-                json!({ "hold": hold, "denomination": denomination }),
-            ),
-            AppError::ProvisioningTimeout { message } => {
-                ("ProvisioningTimeout", json!({ "message": message }))
-            }
-            AppError::UncachedRetryUnfunded => ("UncachedRetryUnfunded", json!({})),
-            AppError::TermsAcceptanceRequired { message } => {
-                ("TermsAcceptanceRequired", json!({ "message": message }))
-            }
-            AppError::NotAParticipant {
-                participant_id,
-                action_id,
-            } => (
-                "NotAParticipant",
-                json!({ "participant_id": participant_id, "action_id": action_id }),
-            ),
-            AppError::Database { message } => ("Database", json!({ "message": message })),
-            AppError::DatabaseInUse { pid, message } => {
-                ("DatabaseInUse", json!({ "pid": pid, "message": message }))
-            }
-            AppError::Config { message } => ("Config", json!({ "message": message })),
-            // The secret never goes on the wire: no IPC door creates an
-            // account, and a socket is not where the only copy of a
-            // credential should travel. The far side reads this as
-            // unrecognized and renders `message`, which names the account.
-            AppError::AccountNotSaved { account, reason } => (
-                "AccountNotSaved",
-                json!({
-                    "account_id": account.account_id,
-                    "reason": reason,
-                    "recovery_file": account.recovery_file,
-                }),
-            ),
-            AppError::Internal { message } => ("Internal", json!({ "message": message })),
-            AppError::LocalModel { message } => ("LocalModel", json!({ "message": message })),
-            AppError::LocalEngine { failure } => ("LocalEngine", json!({ "failure": failure })),
-            AppError::LocalModelNotDownloaded { model } => {
-                ("LocalModelNotDownloaded", json!({ "model": model }))
-            }
-            AppError::LocalModelMissing { model, path } => {
-                ("LocalModelMissing", json!({ "model": model, "path": path }))
-            }
-            AppError::LocalModelChanged {
-                model,
-                accepted_sha256,
-                found_sha256,
-            } => (
-                "LocalModelChanged",
-                json!({
-                    "model": model,
-                    "accepted_sha256": accepted_sha256,
-                    "found_sha256": found_sha256,
-                }),
-            ),
-            AppError::Update { message } => ("Update", json!({ "message": message })),
-            AppError::ToolLoop { message } => ("ToolLoop", json!({ "message": message })),
-            AppError::RegenerationInFlight { item_id } => {
-                ("RegenerationInFlight", json!({ "item_id": item_id }))
-            }
-            AppError::ModelUnavailable { model } => ("ModelUnavailable", json!({ "model": model })),
-            AppError::ModelNotServing { model } => ("ModelNotServing", json!({ "model": model })),
-            AppError::EngineRefused { backend, refusal } => (
-                "EngineRefused",
-                json!({ "backend": backend, "refusal": refusal }),
-            ),
-            AppError::ModelNoticeStale { participant_id } => (
-                "ModelNoticeStale",
-                json!({ "participant_id": participant_id }),
-            ),
-            AppError::BackendHeld { backend, holdings } => (
-                "BackendHeld",
-                json!({ "backend": backend, "holdings": holdings }),
-            ),
-            AppError::BackendRestorable { backend, holdings } => (
-                "BackendRestorable",
-                json!({ "backend": backend, "holdings": holdings }),
-            ),
-            AppError::BackendDisabled { backend } => {
-                ("BackendDisabled", json!({ "backend": backend }))
-            }
-        };
+        let (kind, fields) = app_error_fields(e);
         Self::build(kind, e.to_string(), fields)
     }
 
@@ -1637,128 +1500,127 @@ impl WireError {
         serde_json::from_value(serde_json::Value::Object(map)).ok()
     }
 
-    /// Reconstruct the typed [`AppError`], where this build knows the variant.
-    ///
-    /// `None` for a variant it does not know — and for `SpawnRefused`, whose
-    /// payload deliberately does not travel (see [`Self::from_app_error`]); the
-    /// caller renders `message` for both.
+    /// Reconstruct the typed [`AppError`]; `None` for a variant this build
+    /// does not know or whose payload is withheld ([`travelling`]), and for
+    /// fields it cannot read. The caller renders `message` for each.
     fn to_app_error(&self) -> Option<AppError> {
-        let f = &self.fields;
-        let s =
-            |k: &str| -> Option<String> { f.get(k).and_then(|v| v.as_str()).map(str::to_string) };
-        let i = |k: &str| -> Option<i64> { f.get(k).and_then(serde_json::Value::as_i64) };
-        // A field the sender did carry but this build reads as the wrong type
-        // is a broken sender, not a skew case; falling back to the rendered
-        // message keeps the shape of the answer honest either way.
-        let msg = || s("message").unwrap_or_else(|| self.message.clone());
-        Some(match self.kind.as_str() {
-            "NotConfigured" => AppError::NotConfigured { message: msg() },
-            "SpaceArchived" => AppError::SpaceArchived {
-                space_id: s("space_id")?,
-            },
-            "NotJoined" => AppError::NotJoined {
-                space_id: s("space_id")?,
-            },
-            "DrivenConversation" => AppError::DrivenConversation {
-                space_id: s("space_id")?,
-            },
-            "WrongPostKind" => AppError::WrongPostKind { message: msg() },
-            "Network" => AppError::Network { message: msg() },
-            "Attestation" => AppError::Attestation { message: msg() },
-            "Tor" => AppError::Tor {
-                failure: serde_json::from_value(f.get("failure")?.clone()).ok()?,
-            },
-            "Socks" => AppError::Socks {
-                failure: serde_json::from_value(f.get("failure")?.clone()).ok()?,
-            },
-            "TransportUnsupported" => AppError::TransportUnsupported {
-                transport: serde_json::from_value(f.get("transport")?.clone()).ok()?,
-            },
-            "TransportTargetRefused" => AppError::TransportTargetRefused {
-                transport: serde_json::from_value(f.get("transport")?.clone()).ok()?,
-                refusal: serde_json::from_value(f.get("refusal")?.clone()).ok()?,
-            },
-            "Server" => AppError::Server {
-                status: u16::try_from(i("status")?).ok()?,
-                message: msg(),
-            },
-            "Credential" => AppError::Credential { message: msg() },
-            "IssuerKeyRefused" => AppError::IssuerKeyRefused {
-                refusal: serde_json::from_value(f.get("refusal")?.clone()).ok()?,
-            },
-            "NoAccount" => AppError::NoAccount,
-            "UncachedRetryUnfunded" => AppError::UncachedRetryUnfunded,
-            "InsufficientBalance" => AppError::InsufficientBalance {
-                available: i("available")?,
-                required: i("required")?,
-            },
-            "HoldExceedsDenomination" => AppError::HoldExceedsDenomination {
-                hold: i("hold")?,
-                denomination: i("denomination")?,
-            },
-            "ProvisioningTimeout" => AppError::ProvisioningTimeout { message: msg() },
-            "TermsAcceptanceRequired" => AppError::TermsAcceptanceRequired { message: msg() },
-            "NotAParticipant" => AppError::NotAParticipant {
-                participant_id: s("participant_id")?,
-                action_id: s("action_id")?,
-            },
-            "Database" => AppError::Database { message: msg() },
-            "DatabaseInUse" => AppError::DatabaseInUse {
-                pid: f
-                    .get("pid")
-                    .and_then(serde_json::Value::as_u64)
-                    .and_then(|p| u32::try_from(p).ok()),
-                message: msg(),
-            },
-            "Config" => AppError::Config { message: msg() },
-            "Internal" => AppError::Internal { message: msg() },
-            "LocalModel" => AppError::LocalModel { message: msg() },
+        match app_error_from(&self.kind, &self.fields)? {
             // One this build has no kind for is worth only its `message`.
-            "LocalEngine" => {
-                let failure: crate::LocalModelFailure =
-                    serde_json::from_value(f.get("failure")?.clone()).ok()?;
-                if !failure.is_known() {
-                    return None;
-                }
-                AppError::LocalEngine { failure }
+            AppError::LocalEngine { failure } if !failure.is_known() => None,
+            e => Some(e),
+        }
+    }
+}
+
+/// One field of a variant, read back; an absent one reads as `null`.
+fn wire_field<T: serde::de::DeserializeOwned>(
+    fields: &serde_json::Map<String, serde_json::Value>,
+    name: &str,
+) -> Option<T> {
+    serde_json::from_value(fields.get(name).cloned().unwrap_or_default()).ok()
+}
+
+/// How each [`AppError`] variant crosses the socket, both ways from one list.
+///
+/// A variant under `whole` carries the fields it names, all of them, and is
+/// read back as itself. One under `withheld` sends only what its arm spells
+/// and is never read back: the far side has its name and `message`. The match
+/// is exhaustive on purpose: a new variant does not compile until it is in one
+/// list or the other.
+macro_rules! travelling {
+    (
+        whole { $($variant:ident { $($field:ident),* })* }
+        withheld { $($withheld:pat => $spelled:expr,)* }
+    ) => {
+        fn app_error_fields(e: &AppError) -> (&'static str, serde_json::Value) {
+            match e {
+                $(AppError::$variant { $($field),* } => (
+                    stringify!($variant),
+                    serde_json::json!({ $(stringify!($field): $field),* }),
+                ),)*
+                $($withheld => $spelled,)*
             }
-            "LocalModelNotDownloaded" => AppError::LocalModelNotDownloaded { model: s("model")? },
-            "LocalModelMissing" => AppError::LocalModelMissing {
-                model: s("model")?,
-                path: s("path")?,
-            },
-            "LocalModelChanged" => AppError::LocalModelChanged {
-                model: s("model")?,
-                accepted_sha256: s("accepted_sha256")?,
-                found_sha256: s("found_sha256")?,
-            },
-            "Update" => AppError::Update { message: msg() },
-            "ToolLoop" => AppError::ToolLoop { message: msg() },
-            "RegenerationInFlight" => AppError::RegenerationInFlight {
-                item_id: s("item_id")?,
-            },
-            "ModelUnavailable" => AppError::ModelUnavailable { model: s("model")? },
-            "ModelNotServing" => AppError::ModelNotServing { model: s("model")? },
-            "EngineRefused" => AppError::EngineRefused {
-                backend: s("backend")?,
-                refusal: serde_json::from_value(f.get("refusal")?.clone()).ok()?,
-            },
-            "ModelNoticeStale" => AppError::ModelNoticeStale {
-                participant_id: s("participant_id")?,
-            },
-            "BackendHeld" => AppError::BackendHeld {
-                backend: s("backend")?,
-                holdings: serde_json::from_value(f.get("holdings")?.clone()).ok()?,
-            },
-            "BackendRestorable" => AppError::BackendRestorable {
-                backend: s("backend")?,
-                holdings: serde_json::from_value(f.get("holdings")?.clone()).ok()?,
-            },
-            "BackendDisabled" => AppError::BackendDisabled {
-                backend: s("backend")?,
-            },
-            _ => return None,
-        })
+        }
+
+        fn app_error_from(
+            kind: &str,
+            fields: &serde_json::Map<String, serde_json::Value>,
+        ) -> Option<AppError> {
+            Some(match kind {
+                $(stringify!($variant) => AppError::$variant {
+                    $($field: wire_field(fields, stringify!($field))?),*
+                },)*
+                _ => return None,
+            })
+        }
+    };
+}
+
+travelling! {
+    whole {
+        NotConfigured { message }
+        SpaceArchived { space_id }
+        NotJoined { space_id }
+        DrivenConversation { space_id }
+        WrongPostKind { message }
+        Network { message }
+        Attestation { message }
+        Tor { failure }
+        Socks { failure }
+        TransportUnsupported { transport }
+        TransportTargetRefused { transport, refusal }
+        Server { status, message }
+        Credential { message }
+        IssuerKeyRefused { refusal }
+        NoAccount {}
+        InsufficientBalance { available, required }
+        HoldExceedsDenomination { hold, denomination }
+        ProvisioningTimeout { message }
+        UncachedRetryUnfunded {}
+        TermsAcceptanceRequired { message }
+        NotAParticipant { participant_id, action_id }
+        Database { message }
+        DatabaseInUse { pid, message }
+        Config { message }
+        Internal { message }
+        LocalModel { message }
+        LocalEngine { failure }
+        LocalModelNotDownloaded { model }
+        LocalModelMissing { model, path }
+        LocalModelChanged { model, accepted_sha256, found_sha256 }
+        Update { message }
+        ToolLoop { message }
+        RegenerationInFlight { item_id }
+        ModelUnavailable { model }
+        ModelNotServing { model }
+        EngineRefused { backend, refusal }
+        ModelNoticeStale { participant_id }
+        BackendHeld { backend, holdings }
+        BackendRestorable { backend, holdings }
+        BackendDisabled { backend }
+    }
+    withheld {
+        // A typed refusal of its own, whose whole purpose on this side is the
+        // sentence `message` already carries.
+        AppError::SpawnRefused { .. } => ("SpawnRefused", serde_json::json!({})),
+        AppError::ProxyRefused { .. } => ("ProxyRefused", serde_json::json!({})),
+        // Raised only on the proxy's own surface, never over IPC; the member
+        // it names is the one field a reader could act on.
+        AppError::UnsupportedRequest { refusal } => (
+            "UnsupportedRequest",
+            serde_json::json!({ "param": refusal.param }),
+        ),
+        // The secret never goes on the wire: no IPC door creates an account,
+        // and a socket is not where the only copy of a credential should
+        // travel. `message` names the account.
+        AppError::AccountNotSaved { account, reason } => (
+            "AccountNotSaved",
+            serde_json::json!({
+                "account_id": account.account_id,
+                "reason": reason,
+                "recovery_file": account.recovery_file,
+            }),
+        ),
     }
 }
 
