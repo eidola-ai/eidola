@@ -131,7 +131,8 @@ impl crate::Inner {
             .unwrap_or_else(|| provider::list_url(preset.provider).to_string());
         #[cfg(not(feature = "test-support"))]
         let url = provider::list_url(preset.provider).to_string();
-        let client = crate::local_models::plain_http_client(&self.transport)?;
+        let client =
+            crate::transport::plain_client(&self.transport, crate::transport::Purpose::Fetch)?;
         let response = client
             .get(url)
             .timeout(std::time::Duration::from_secs(30))

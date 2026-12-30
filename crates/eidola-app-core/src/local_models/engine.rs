@@ -1382,7 +1382,7 @@ impl Inner {
             .remove(&slug);
         self.bus.emit(Change::LocalModels);
 
-        let client = self.plain_client()?;
+        let client = self.plain_client(crate::transport::Purpose::Fetch)?;
         let bus = self.bus.clone();
         let local = self.local.clone();
         let slug_task = slug.clone();
@@ -1765,7 +1765,7 @@ impl Inner {
         let bus = self.bus.clone();
         let local = self.local.clone();
         // Refuses redirects: the key check sends the engine's key.
-        let http = self.completion_client()?;
+        let http = self.plain_client(crate::transport::Purpose::Completion)?;
         let slug = slug.to_string();
         reservation.defuse();
         // Supervisor task: owns the child for its whole life. Cancellation
@@ -3422,9 +3422,11 @@ mod tests {
     #[tokio::test]
     async fn the_key_check_passes_only_an_engine_that_holds_its_key() {
         let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
-        let client =
-            crate::local_models::completion_http_client(&crate::transport::Transport::default())
-                .unwrap();
+        let client = crate::transport::plain_client(
+            &crate::transport::Transport::default(),
+            crate::transport::Purpose::Completion,
+        )
+        .unwrap();
         let secret = EngineSecret::generate();
 
         let guarded = props_server(true, secret.expose().to_string()).await;

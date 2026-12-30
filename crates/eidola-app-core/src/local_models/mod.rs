@@ -64,7 +64,6 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
-use crate::transport::{Redirects, Transport};
 
 /// Context window requested from `llama-server` (`-c`). Deliberately
 /// bounded — KV-cache memory scales with it; a later change can make this
@@ -699,76 +698,6 @@ pub(crate) fn gguf_stem(name: &str) -> Option<&str> {
     let cut = name.len().checked_sub(".gguf".len())?;
     let ext = name.get(cut..)?;
     ext.eq_ignore_ascii_case(".gguf").then(|| &name[..cut])
-}
-
-/// A plain (non-attesting) HTTPS-capable client: native trust roots, used
-/// for model downloads and loopback engine traffic.
-///
-/// **Follows redirects, deliberately**: a model download is a `GET` for public
-/// bytes whose integrity is checked afterwards, and every large-file host
-/// redirects to a CDN. See [`proxy_http_client`] for the client that does not,
-/// and why the difference is about what the request *carries*.
-pub(crate) fn plain_http_client(
-    transport: &Transport,
-) -> Result<crate::transport::Client, AppError> {
-    crate::transport::plain_client(
-        transport,
-        Some(concat!("eidola-app-core/", env!("CARGO_PKG_VERSION"))),
-        Redirects::Follow,
-    )
-}
-
-/// The client the **local inference proxy's** own upstream requests go out on.
-///
-/// Two differences from [`plain_http_client`], and both are about the fact that
-/// a proxied request carries somebody's prompt to a destination the reader
-/// ticked by name:
-///
-/// - **No `User-Agent`.** The proxy's upstream header set is an enumerated
-///   allowlist whose "and nothing else" is a claim the Record repeats back to
-///   the reader (`proxy::route::UpstreamHeaders`), so a header the
-///   *builder* adds would travel on every proxied completion — a version
-///   fingerprint on an external backend's wire — while the row said it did not.
-/// - **No redirects.** reqwest's default follows up to ten and replays a
-///   cloneable body on `307`/`308`, so an exposed external backend could answer
-///   `/v1/chat/completions` with a `Location` pointing anywhere and receive the
-///   whole prompt at an origin the reader never exposed — while the Record went
-///   on naming the configured backend, because that is the backend the request
-///   was made to. reqwest strips a cross-origin `Authorization`; it does not
-///   strip the body, and the body is the sensitive part here. A redirect is
-///   therefore handed back as the answer it is: the caller sees the upstream's
-///   own `3xx`, the Record shows it, and nothing of the reader's leaves for a
-///   destination they did not choose.
-///
-/// The app's own completions refuse redirects for the same reason
-/// ([`completion_http_client`]), and so does the attested client
-/// (`tinfoil_verifier::attesting_client`).
-#[cfg(feature = "desktop")]
-pub(crate) fn proxy_http_client(
-    transport: &Transport,
-) -> Result<crate::transport::Client, AppError> {
-    crate::transport::plain_client(transport, None, Redirects::Refuse)
-}
-
-/// The client a **chat turn or a chore** sends its completion on, to a local
-/// engine or an external OpenAI-compatible backend.
-///
-/// **No redirects**, for the proxy's reason ([`proxy_http_client`]): a turn's
-/// body is the conversation, and a `307`/`308` would have reqwest replay it to
-/// whatever origin the `Location` names — one the reader never configured,
-/// while the Record goes on naming the backend they did. A redirect is handed
-/// back as the answer it is, and the turn fails on the upstream's own status.
-/// It keeps [`plain_http_client`]'s `User-Agent`: the turn path's header set is
-/// not an allowlist the Record repeats back, which is the proxy's reason for
-/// dropping it.
-pub(crate) fn completion_http_client(
-    transport: &Transport,
-) -> Result<crate::transport::Client, AppError> {
-    crate::transport::plain_client(
-        transport,
-        Some(concat!("eidola-app-core/", env!("CARGO_PKG_VERSION"))),
-        Redirects::Refuse,
-    )
 }
 
 #[cfg(test)]

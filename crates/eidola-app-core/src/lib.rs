@@ -4533,45 +4533,20 @@ impl Inner {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The plain-HTTP client used for local-engine and generic
-    /// OpenAI-compatible backends (no enclave, so nothing to attest). Under
-    /// the `test-support` feature an injected test client takes its place so
-    /// the chat harness can intercept these paths too.
-    fn plain_client(&self) -> Result<crate::transport::Client, AppError> {
-        #[cfg(feature = "test-support")]
-        if let Some(client) = &self.http_override {
-            return Ok(client.clone());
-        }
-        local_models::plain_http_client(&self.transport)
-    }
-
-    /// The client a chat turn's or a chore's completion goes out on, to an
-    /// engine or an external backend: [`Inner::plain_client`] **without
-    /// following redirects**, so the conversation reaches the origin the
-    /// reader configured or nowhere. See
-    /// [`local_models::completion_http_client`]. Under the `test-support`
-    /// feature an injected test client takes its place, so a test of the
+    /// The plain client for `purpose`, for local engines, external backends and
+    /// public downloads (no enclave, so nothing to attest). Under the
+    /// `test-support` feature an injected test client takes its place so the
+    /// chat harness can intercept these paths too, and a test of the redirect
     /// policy itself runs on an ordinary core.
-    fn completion_client(&self) -> Result<crate::transport::Client, AppError> {
+    fn plain_client(
+        &self,
+        purpose: transport::Purpose,
+    ) -> Result<crate::transport::Client, AppError> {
         #[cfg(feature = "test-support")]
         if let Some(client) = &self.http_override {
             return Ok(client.clone());
         }
-        local_models::completion_http_client(&self.transport)
-    }
-
-    /// The client a **proxied** completion goes out on: [`Inner::plain_client`]
-    /// without the identifying `User-Agent`, because the proxy's upstream
-    /// header set is an allowlist the Record repeats back to the reader and a
-    /// header the builder adds would travel outside it. See
-    /// [`local_models::proxy_http_client`].
-    #[cfg(feature = "desktop")]
-    fn proxy_client(&self) -> Result<crate::transport::Client, AppError> {
-        #[cfg(feature = "test-support")]
-        if let Some(client) = &self.http_override {
-            return Ok(client.clone());
-        }
-        local_models::proxy_http_client(&self.transport)
+        transport::plain_client(&self.transport, purpose)
     }
 
     /// **The one place an external (OpenAI-compatible) backend's client is
@@ -4590,7 +4565,7 @@ impl Inner {
     pub(crate) async fn external_client(
         &self,
         row: &db::BackendRow,
-        purpose: ExternalPurpose,
+        purpose: transport::Purpose,
     ) -> Result<crate::transport::Client, AppError> {
         // A disabled backend is sent nothing (`AppError::BackendDisabled`).
         if !row.enabled {
@@ -4601,13 +4576,7 @@ impl Inner {
         let network = self.network().await?;
         let transport = backends::resolved_transport(row, &network.transport)?;
         if transport.is_direct() {
-            let client = match purpose {
-                ExternalPurpose::Catalog => self.plain_client()?,
-                ExternalPurpose::Completion => self.completion_client()?,
-                #[cfg(feature = "desktop")]
-                ExternalPurpose::Proxy => self.proxy_client()?,
-            };
-            return Ok(client);
+            return self.plain_client(purpose);
         }
         self.check_transport_supported(&transport)?;
         backends::check_external_target(&transport, row.base_url.as_deref())?;
@@ -4621,11 +4590,10 @@ impl Inner {
         row: &db::BackendRow,
         transport: &backends::BackendTransport,
         network: &backends::Network,
-        purpose: ExternalPurpose,
+        purpose: transport::Purpose,
     ) -> Result<crate::transport::Client, AppError> {
         let (dialer, route) = self.external_dialer(row, transport, network)?;
-        let (user_agent, redirects) = purpose.shape();
-        transport::external_dialed_client(&self.transport, dialer, route, user_agent, redirects)
+        transport::dialed_client(&self.transport, dialer, route, purpose)
     }
 
     #[cfg(target_family = "wasm")]
@@ -4634,7 +4602,7 @@ impl Inner {
         _row: &db::BackendRow,
         transport: &backends::BackendTransport,
         _network: &backends::Network,
-        _purpose: ExternalPurpose,
+        _purpose: transport::Purpose,
     ) -> Result<crate::transport::Client, AppError> {
         Err(AppError::TransportUnsupported {
             transport: transport.clone(),
@@ -4884,34 +4852,6 @@ struct KeptDialer {
     identity: String,
     route: transport::Route,
     dialer: Arc<dyn transport::Dialer>,
-}
-
-/// What an external backend's client is for: the `User-Agent` and redirect
-/// rule of the plain client a direct connection uses for it, which a client
-/// over another transport keeps.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ExternalPurpose {
-    /// Its catalog ([`local_models::plain_http_client`]).
-    Catalog,
-    /// A turn's or a chore's completion
-    /// ([`local_models::completion_http_client`]).
-    Completion,
-    /// A proxied request ([`local_models::proxy_http_client`]).
-    #[cfg(feature = "desktop")]
-    Proxy,
-}
-
-impl ExternalPurpose {
-    #[cfg(not(target_family = "wasm"))]
-    fn shape(self) -> (Option<&'static str>, transport::Redirects) {
-        let agent = Some(concat!("eidola-app-core/", env!("CARGO_PKG_VERSION")));
-        match self {
-            ExternalPurpose::Catalog => (agent, transport::Redirects::Follow),
-            ExternalPurpose::Completion => (agent, transport::Redirects::Refuse),
-            #[cfg(feature = "desktop")]
-            ExternalPurpose::Proxy => (None, transport::Redirects::Refuse),
-        }
-    }
 }
 
 /// The `eidola` backend's resolved connection + trust bundle. Overrides come
@@ -9723,7 +9663,7 @@ impl Inner {
                 let engine_auth = leased.secret.bearer();
                 let client = client_pool::TurnClient::plain(
                     self.next_client_serial(),
-                    self.completion_client()?,
+                    self.plain_client(transport::Purpose::Completion)?,
                 );
                 (
                     client,
@@ -9744,7 +9684,7 @@ impl Inner {
                         message: format!("backend `{}` has no base URL", backend.id),
                     })?;
                 let external = self
-                    .external_client(&backend, ExternalPurpose::Completion)
+                    .external_client(&backend, transport::Purpose::Completion)
                     .await?;
                 let client = client_pool::TurnClient::plain(self.next_client_serial(), external);
                 let auth = backend.api_key.as_ref().map(|k| format!("Bearer {k}"));

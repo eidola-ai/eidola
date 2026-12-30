@@ -53,6 +53,7 @@ use crate::peer_read::MAX_RESPONSE_BYTES;
 use crate::prefix_cache::{CacheScope, KeyIdentity, ResumePoint};
 use crate::proxy_cache::{ProxyCacheStore, ProxyLineage};
 use crate::route::Catalog;
+use crate::transport::Purpose;
 use crate::whole_answer::WholeAnswer;
 use crate::{
     ChargePricing, EidolaResolved, EventScan, Inner, ModelInfo, backends, client_pool, db,
@@ -375,11 +376,10 @@ impl StreamDelivery {
 /// decide to send does not go.
 ///
 /// **Including the ones nobody wrote here.** An enumeration is only true if
-/// nothing underneath it adds a header of its own, and `plain_http_client`'s
-/// builder installs `User-Agent: eidola-app-core/<version>` — so a proxied
-/// route is built from [`local_models::proxy_http_client`] instead, which sets
-/// none. What is left on the wire besides this list is HTTP's own framing
-/// (`Host`, `Content-Length`): the protocol, not a fact about this app.
+/// nothing underneath it adds a header of its own, so a proxied route's client
+/// is built for [`Purpose::Proxy`], which sets no `User-Agent`. What is left on
+/// the wire besides this list is HTTP's own framing (`Host`,
+/// `Content-Length`): the protocol, not a fact about this app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpstreamHeaders {
     /// `Some` iff the route carries an external backend's key, or a direct
@@ -931,7 +931,7 @@ impl Inner {
         // **Every catalog is asked at once, and each one is asked with a
         // deadline.** One dead backend must not blank the whole listing — the
         // rule the GUI's per-backend catalog slots take — but `.ok()` only
-        // isolates a future that *resolves*, and `plain_http_client` sets no
+        // isolates a future that *resolves*, and an external catalog's client sets no
         // request timeout: a backend that accepts the connection and then says
         // nothing left this `await` outstanding for ever, so `/v1/models` never
         // answered at all and every healthy backend's models went with it.
@@ -1126,10 +1126,7 @@ impl Inner {
                     }
                 };
                 Ok(ProxyRoute {
-                    // Not `plain_client`: its builder adds a `User-Agent`, which
-                    // would travel outside the enumerated header set the Record
-                    // shows the reader (`local_models::proxy_http_client`).
-                    client: self.proxy_client()?,
+                    client: self.plain_client(Purpose::Proxy)?,
                     base_url: engine_url,
                     wire_model: target.canonical.clone(),
                     canonical: target.canonical.clone(),
@@ -1154,12 +1151,7 @@ impl Inner {
                     .ok_or_else(|| AppError::NotConfigured {
                         message: format!("backend `{}` has no base URL", backend.id),
                     })?;
-                // Not `plain_client`: its builder adds a `User-Agent`, which
-                // would travel outside the enumerated header set the Record
-                // shows the reader (`local_models::proxy_http_client`).
-                let client = self
-                    .external_client(backend, crate::ExternalPurpose::Proxy)
-                    .await?;
+                let client = self.external_client(backend, Purpose::Proxy).await?;
                 Ok(ProxyRoute {
                     client,
                     base_url,

@@ -1660,7 +1660,7 @@ impl Inner {
                     message: format!("backend `{id}` has no base URL"),
                 })?;
                 let client = self
-                    .external_client(row, crate::ExternalPurpose::Catalog)
+                    .external_client(row, crate::transport::Purpose::Fetch)
                     .await?;
                 let mut req = client.get(format!("{base_url}/v1/models"));
                 if let Some(key) = &row.api_key {

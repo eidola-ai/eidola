@@ -229,7 +229,7 @@ impl Inner {
                     }
                 };
                 Ok(UtilityRoute {
-                    client: self.completion_client()?,
+                    client: self.plain_client(crate::transport::Purpose::Completion)?,
                     base_url: leased.url,
                     wire_model: target.canonical.clone(),
                     pricing: None,
@@ -249,7 +249,7 @@ impl Inner {
                     })?;
                 Ok(UtilityRoute {
                     client: self
-                        .external_client(backend, crate::ExternalPurpose::Completion)
+                        .external_client(backend, crate::transport::Purpose::Completion)
                         .await?,
                     base_url,
                     wire_model: target.model.clone(),

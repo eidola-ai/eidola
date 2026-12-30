@@ -4283,13 +4283,12 @@ fn a_removed_backend_takes_its_exposure_with_it() {
 
 /// REGRESSION: **"and nothing else" includes the headers the *builder* adds.**
 ///
-/// `plain_http_client` installs `User-Agent: eidola-app-core/<version>`, so
-/// every proxied completion to a local engine or an external backend carried a
-/// version fingerprint outside the enumerated set. The proxy's routes build a
-/// client of their own.
+/// The core's other plain clients send `User-Agent: eidola-app-core/<version>`,
+/// a version fingerprint outside the enumerated set, so a proxied completion to
+/// a local engine or an external backend goes over a client that sends none.
 ///
 /// The core here is an **ordinary** one, deliberately: the harness's injected
-/// client would answer for `proxy_client` too, and what is being held is the
+/// client would answer for the proxy's too, and what is being held is the
 /// client the route really builds.
 #[test]
 fn a_proxied_completion_carries_no_user_agent() {
@@ -4400,7 +4399,7 @@ fn a_proxied_completion_carries_no_user_agent() {
 
 /// REGRESSION: **one wedged backend must not take the listing with it.**
 ///
-/// `plain_http_client` sets no request timeout, so a backend that accepts the
+/// A plain client sets no request timeout, so a backend that accepts the
 /// connection and then says nothing left the catalog `await` outstanding for
 /// ever: `.ok()` only isolates a future that *resolves*, so `/v1/models` never
 /// answered at all and every healthy backend's models went with it. Awaiting
