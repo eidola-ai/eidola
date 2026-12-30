@@ -1092,6 +1092,13 @@ const EMBED_AUDIT_CORPORA: &[(&str, &str, f32)] = &[
         240.,
     ),
     (
+        "alert",
+        "> [!WARNING]\n> Mind the *gap*, and $x^2$ with it.\n\n\
+         > a plain quote with $y^2$\n\n\
+         after the quotes",
+        260.,
+    ),
+    (
         "thematic_break",
         "above the rule\n\n---\n\nbelow the rule",
         200.,

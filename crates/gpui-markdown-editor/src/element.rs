@@ -1867,6 +1867,7 @@ struct EmbedMathPiece {
     rel_origin: Point<Pixels>,
     layout: crate::math::MathLayout,
     em_px: Pixels,
+    color: gpui::Hsla,
 }
 
 /// The stacked layout of an embed's mapped markdown.
@@ -1874,11 +1875,11 @@ struct EmbedLayoutOut {
     pieces: Vec<EmbedPiece>,
     math: Vec<EmbedMathPiece>,
     /// Hairline rules (embedded tables' row boundaries, thematic breaks),
-    /// relative bounds, all at `table_rule_color`.
-    rules: Vec<Bounds<Pixels>>,
+    /// relative bounds.
+    rules: Vec<(Bounds<Pixels>, gpui::Hsla)>,
     /// Blockquote border bars for nested blockquotes *inside* the embedded
     /// content, relative bounds.
-    bars: Vec<Bounds<Pixels>>,
+    bars: Vec<(Bounds<Pixels>, gpui::Hsla)>,
     /// Rounded background panels for embedded fenced code blocks. One flat
     /// fill rather than the main editor's two-layer fence-frame-plus-inset-
     /// strip, because an embed collapses the fence rows that frame would
@@ -1951,6 +1952,7 @@ fn place_embed_inline_math(
     row_height: Pixels,
     body_ascent: Pixels,
     body_descent: Pixels,
+    color: gpui::Hsla,
     out: &mut Vec<EmbedMathPiece>,
 ) {
     if specs.is_empty() {
@@ -1981,6 +1983,7 @@ fn place_embed_inline_math(
             ),
             layout: spec.layout,
             em_px: spec.em_px,
+            color,
         });
     }
     *specs = unplaced;
@@ -2078,8 +2081,17 @@ fn layout_embed(
     for (block_ix, block) in spec.blocks.iter().enumerate() {
         let font_size = font_size_for_block(&block.kind, style);
         let line_height = line_height_for_block(&block.kind, style);
-        let above = spacing_above_for_block(&block.kind, &block.containers, style);
-        let below = spacing_below_for_block(&block.kind, &block.containers, style);
+        let prev = block_ix
+            .checked_sub(1)
+            .map(|i| spec.blocks[i].containers.as_slice());
+        let next = spec
+            .blocks
+            .get(block_ix + 1)
+            .map(|b| b.containers.as_slice());
+        let above = container_boundary_extra(&block.containers, prev, style)
+            + spacing_above_for_block(&block.kind, &block.containers, style);
+        let below = container_boundary_extra(&block.containers, next, style)
+            + spacing_below_for_block(&block.kind, &block.containers, style);
         let indent = containers_left_indent(&block.containers, style, window);
         let inner_w = (avail_w - indent).max(px(1.0));
         let bar_top = y;
@@ -2091,6 +2103,7 @@ fn layout_embed(
         // row its bytes belong to (the main editor reads the same thing off
         // `LaidOutLine`).
         let mut shaped_rows: Vec<(Range<usize>, Pixels)> = Vec::new();
+        let text_color = style.text_color_in(&block.containers);
 
         match &block.kind {
             BlockKind::Table { .. } => {
@@ -2135,10 +2148,11 @@ fn layout_embed(
                         });
                     }
                     for ry in &t.rule_ys {
-                        out.rules.push(Bounds::new(
+                        let rule = Bounds::new(
                             point(indent, block_top + *ry - px(0.5)),
                             size(t.size.width.max(px(1.0)), px(1.0)),
-                        ));
+                        );
+                        out.rules.push((rule, style.table_rule_color));
                     }
                     if indent + t.size.width > max_w {
                         max_w = indent + t.size.width;
@@ -2149,10 +2163,12 @@ fn layout_embed(
             BlockKind::ThematicBreak => {
                 // The source bytes are hidden in readonly render; paint the
                 // rule the editor would paint, centered on the row.
-                out.rules.push(Bounds::new(
-                    point(indent, block_top + line_height * 0.5 - px(0.5)),
-                    size(inner_w, px(1.0)),
-                ));
+                let thickness = style.thematic_break_thickness;
+                let rule = Bounds::new(
+                    point(indent, block_top + (line_height - thickness) / 2.0),
+                    size(inner_w, thickness),
+                );
+                out.rules.push((rule, style.thematic_break_color));
                 y = block_top + line_height;
             }
             _ => {
@@ -2168,6 +2184,7 @@ fn layout_embed(
                         rel_origin: point(indent, block_top),
                         layout,
                         em_px: font_size,
+                        color: text_color,
                     });
                     if indent + msize.width > max_w {
                         max_w = indent + msize.width;
@@ -2246,6 +2263,7 @@ fn layout_embed(
                             row_stride,
                             body_ascent,
                             body_descent,
+                            text_color,
                             &mut out.math,
                         );
                         shaped_rows.push((sl.source_range.clone(), row_y));
@@ -2312,13 +2330,6 @@ fn layout_embed(
         // the layout box where the neighbour shares the level, so
         // consecutive quoted leaves read as one bar, and at the content
         // where the quote begins or ends.
-        let prev = block_ix
-            .checked_sub(1)
-            .map(|i| spec.blocks[i].containers.as_slice());
-        let next = spec
-            .blocks
-            .get(block_ix + 1)
-            .map(|b| b.containers.as_slice());
         for (level, container) in block.containers.iter().enumerate() {
             if matches!(container, Container::BlockQuote { .. }) {
                 let left = container_x_at_level(&block.containers, level, style, window)
@@ -2333,10 +2344,11 @@ fn layout_embed(
                 } else {
                     y - below
                 };
-                out.bars.push(Bounds::new(
+                let bar = Bounds::new(
                     point(left, top),
                     size(style.blockquote_border_width, (bottom - top).max(px(0.0))),
-                ));
+                );
+                out.bars.push((bar, blockquote_bar_color(container, style)));
             }
         }
     }
@@ -2350,8 +2362,8 @@ fn layout_embed(
 struct EmbedPaint {
     pieces: Vec<EmbedPiece>,
     math: Vec<EmbedMathPiece>,
-    rules: Vec<Bounds<Pixels>>,
-    bars: Vec<Bounds<Pixels>>,
+    rules: Vec<(Bounds<Pixels>, gpui::Hsla)>,
+    bars: Vec<(Bounds<Pixels>, gpui::Hsla)>,
     code_panels: Vec<Bounds<Pixels>>,
     emphasis_dots: Vec<Bounds<Pixels>>,
     code_chips: Vec<Bounds<Pixels>>,
@@ -3245,11 +3257,11 @@ impl Element for BlockElement {
                     m.rel_origin.x += origin.x;
                     m.rel_origin.y += origin.y;
                 }
-                for rule in &mut layout.rules {
+                for (rule, _) in &mut layout.rules {
                     rule.origin.x += origin.x;
                     rule.origin.y += origin.y;
                 }
-                for bar in &mut layout.bars {
+                for (bar, _) in &mut layout.bars {
                     bar.origin.x += origin.x;
                     bar.origin.y += origin.y;
                 }
@@ -3482,13 +3494,7 @@ impl Element for BlockElement {
                             point(left, bar_top),
                             size(self.style.blockquote_border_width, bar_height),
                         );
-                        let color = match container {
-                            Container::BlockQuote {
-                                alert: Some(kind), ..
-                            } => self.style.alert_color(*kind),
-                            _ => self.style.blockquote_border_color,
-                        };
-                        window.paint_quad(fill(bar, color));
+                        window.paint_quad(fill(bar, blockquote_bar_color(container, &self.style)));
                     }
                     Container::ListItem { .. } => {
                         // List items have no left-edge chrome of their
@@ -3608,11 +3614,8 @@ impl Element for BlockElement {
                             BorderStyle::default(),
                         ));
                     }
-                    for bar in &ep.bars {
-                        window.paint_quad(fill(*bar, self.style.blockquote_border_color));
-                    }
-                    for rule in &ep.rules {
-                        window.paint_quad(fill(*rule, self.style.table_rule_color));
+                    for (rect, color) in ep.bars.iter().chain(&ep.rules) {
+                        window.paint_quad(fill(*rect, *color));
                     }
                     // Inline-code chips first, then glyphs — the same two-pass
                     // order as the regular content path.
@@ -3633,8 +3636,7 @@ impl Element for BlockElement {
                         let _ = crate::math::register_katex_fonts(&window.text_system().clone());
                     }
                     for m in &ep.math {
-                        m.layout
-                            .paint(m.rel_origin, m.em_px, self.style.text_color, window, cx);
+                        m.layout.paint(m.rel_origin, m.em_px, m.color, window, cx);
                     }
                     for dot in &ep.emphasis_dots {
                         let radius = dot.size.width / 2.0;
@@ -3863,8 +3865,8 @@ impl Element for BlockElement {
                 .collect(),
             code_panels: ep.code_panels,
             math_origins: ep.math.into_iter().map(|m| m.rel_origin).collect(),
-            rules: ep.rules,
-            bars: ep.bars,
+            rules: ep.rules.into_iter().map(|(rule, _)| rule).collect(),
+            bars: ep.bars.into_iter().map(|(bar, _)| bar).collect(),
         });
 
         // Horizontal scroll-wheel routing for the no-wrap blocks
@@ -4669,6 +4671,16 @@ fn container_boundary_extra(
         return px(0.0);
     }
     px(f32::from(style.font_size) * style.container_boundary_gap.0 / 2.0)
+}
+
+/// The colour of the bar beside a quote: its kind's, for an alert.
+fn blockquote_bar_color(container: &Container, style: &MarkdownStyle) -> gpui::Hsla {
+    match container {
+        Container::BlockQuote {
+            alert: Some(kind), ..
+        } => style.alert_color(*kind),
+        _ => style.blockquote_border_color,
+    }
 }
 
 /// Does `neighbor`'s chain match `containers` up to *and including*
@@ -6459,6 +6471,26 @@ mod tests {
             f(window, &style)
         })
         .expect("update window")
+    }
+
+    #[gpui::test]
+    fn an_embed_is_coloured_as_its_content_would_be(cx: &mut TestAppContext) {
+        let content = "> [!WARNING]\n> Mind the *gap*.\n\n> aside $x^2$\n\n---\n\nand $y$";
+        with_style(cx, |window, style| {
+            let mut style = style.clone();
+            style.thematic_break_color = gpui::red();
+            style.thematic_break_thickness = px(3.0);
+            let out = layout_embed(content, &style, px(600.0), window);
+            let bars: Vec<_> = out.bars.iter().map(|(_, color)| *color).collect();
+            let alert = style.alert_color(crate::syntax::AlertKind::Warning);
+            assert_ne!(alert, style.blockquote_border_color);
+            assert_eq!(bars, [alert, alert, style.blockquote_border_color]);
+            let math: Vec<_> = out.math.iter().map(|math| math.color).collect();
+            assert_ne!(style.blockquote_text_color, style.text_color);
+            assert_eq!(math, [style.blockquote_text_color, style.text_color]);
+            let (rule, color) = out.rules[0];
+            assert_eq!((rule.size.height, color), (px(3.0), gpui::red()));
+        });
     }
 
     #[gpui::test]
