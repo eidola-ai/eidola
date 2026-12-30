@@ -10004,31 +10004,7 @@ impl Inner {
         // precedes every rendering it feeds.
         let members = db::space_participants(&db_conn, &space_id).await?;
 
-        // Resolve how the inference attaches to the thread.
-        let (inf_item_id, inf_supersedes, inf_reply_to) = match mode {
-            ResponseMode::Reply => (
-                Uuid::now_v7().to_string(),
-                None,
-                Some(target_action_id.to_string()),
-            ),
-            ResponseMode::Revise | ResponseMode::Continue => {
-                let (item_id, _sp) = db::action_item_and_space(&db_conn, target_action_id)
-                    .await?
-                    .ok_or_else(|| AppError::NotConfigured {
-                        message: format!("target action not found: {target_action_id}"),
-                    })?;
-                let reply_to = db::reply_antecedent(&db_conn, target_action_id).await?;
-                (item_id, Some(target_action_id.to_string()), reply_to)
-            }
-        };
-        // Where a tool round's trace attaches. Tool traces hang off the post
-        // the turn answers (or the trace they follow), deliberately NOT off
-        // the inference: the inference may never exist (a round-cap or
-        // budget exit ends the turn without one), and `get_space_tree` filters
-        // trace action types out of the render, so a trace chain hanging from
-        // a post simply disappears from the thread while staying fully
-        // resolvable in the Record.
-        let inf_reply_to_for_trace = inf_reply_to.clone();
+        let attach = AttachPlan::new(&db_conn, mode, target_action_id).await?;
 
         // Assemble the **upstream thread** of this turn, each item at its most
         // recent version (`get_upstream_context`): a Reply walks from the post
@@ -10590,7 +10566,7 @@ impl Inner {
                     self.self_ref.clone(),
                     responder.participant_id.clone(),
                     space_id.clone(),
-                    inf_reply_to.clone(),
+                    attach.reply_to.clone(),
                     // **Which turn this is.** The answer a delegation reports
                     // beneath is this turn's, and the same agent can have two
                     // turns running against the same post (two explicit asks,
@@ -10599,7 +10575,7 @@ impl Inner {
                     // minted here, before the first request, precisely because
                     // the answer's own action id does not exist yet and may
                     // never exist at all.
-                    inf_item_id.clone(),
+                    attach.item_id.clone(),
                     seat_candidates.clone(),
                 )));
             }
@@ -10656,15 +10632,19 @@ impl Inner {
             answer: AnswerSoFar::default(),
             continues: continuation.is_some(),
             continuation,
-            inf_item_id,
-            inf_supersedes,
-            inf_reply_to,
             attached_references: attached,
             mechanical: directive.mechanical,
             reporting_on: directive.reporting_on.clone(),
             context_action_ids,
             trace_action_ids: Vec::new(),
-            trace_reply_to: inf_reply_to_for_trace,
+            // Tool traces hang off the post the turn answers (or the trace they
+            // follow), not off the inference: that may never exist (a round-cap
+            // or budget exit ends the turn without one), and `get_space_tree`
+            // filters trace action types out of the render, so a trace chain
+            // hanging from a post disappears from the thread while staying
+            // fully resolvable in the Record.
+            trace_reply_to: attach.reply_to.clone(),
+            attach,
             messages,
             tools: tool_registry,
             tool_schemas,
@@ -18143,6 +18123,49 @@ impl From<db::EffectiveParticipantRow> for Responder {
     }
 }
 
+/// How a turn's answer attaches to the thread.
+struct AttachPlan {
+    /// The item the answer is a generation of. Known before the first request,
+    /// so a room this turn opens can name the answer it reports beneath.
+    item_id: String,
+    /// The generation it replaces.
+    supersedes: Option<String>,
+    /// The post it answers. `None` only when a replaced generation had no reply
+    /// antecedent.
+    reply_to: Option<String>,
+}
+
+impl AttachPlan {
+    /// A reply is a fresh item answering the target; a revision or a
+    /// continuation is a new generation of the target's own item, answering
+    /// what the target answered.
+    async fn new(
+        conn: &turso::Connection,
+        mode: ResponseMode,
+        target_action_id: &str,
+    ) -> Result<Self, AppError> {
+        match mode {
+            ResponseMode::Reply => Ok(Self {
+                item_id: Uuid::now_v7().to_string(),
+                supersedes: None,
+                reply_to: Some(target_action_id.to_string()),
+            }),
+            ResponseMode::Revise | ResponseMode::Continue => {
+                let (item_id, _) = db::action_item_and_space(conn, target_action_id)
+                    .await?
+                    .ok_or_else(|| AppError::NotConfigured {
+                        message: format!("target action not found: {target_action_id}"),
+                    })?;
+                Ok(Self {
+                    item_id,
+                    supersedes: Some(target_action_id.to_string()),
+                    reply_to: db::reply_antecedent(conn, target_action_id).await?,
+                })
+            }
+        }
+    }
+}
+
 /// The shared preparation of a turn, built by [`Inner::prepare_turn`]:
 /// the attested client, the thread attach plan, the assembled upstream
 /// context, and the in-flight spend (proof + pending refund). The blocking
@@ -18234,11 +18257,7 @@ struct TurnPrep {
     /// ([`Continuation::extend`]): whatever that round writes is the continued
     /// text, and a later round of the same turn is an ordinary one.
     continuation: Option<Continuation>,
-    /// The inference's attach plan (Reply → fresh item; Revise → a new
-    /// generation superseding the target).
-    inf_item_id: String,
-    inf_supersedes: Option<String>,
-    inf_reply_to: Option<String>,
+    attach: AttachPlan,
     /// The references the turn machinery attached to this turn (see
     /// [`AttachedReference`]): validated and rendered into the context at
     /// preparation, written onto the persisted `inference` as
@@ -19963,7 +19982,7 @@ impl TurnPrep {
     /// Persist the agent's decline as a `decision` action (see [`decline`]).
     ///
     /// Threading is deliberately different from the tool trace: a decision is
-    /// *about the post it declines*, so it hangs off `inf_reply_to` — the
+    /// *about the post it declines*, so it hangs off `attach.reply_to` — the
     /// antecedent the suppressed inference would have had — not off the trace
     /// chain. It carries the responding agent's model (what decided) but no
     /// tokens or credits: those belong to the round's `tool_call` action, which
@@ -20026,7 +20045,7 @@ impl TurnPrep {
             },
         )
         .await?;
-        if let Some(ref ante) = self.inf_reply_to {
+        if let Some(ref ante) = self.attach.reply_to {
             db::insert_action_antecedent(&self.db_conn, &action_id, ante, 0, "reply").await?;
         }
         if let Some(root) = self.trace_action_ids.first() {
@@ -20143,7 +20162,7 @@ impl TurnPrep {
                 return Ok(MechanicalReportGate::Stale);
             }
         }
-        if let Some(target) = &self.inf_reply_to {
+        if let Some(target) = &self.attach.reply_to {
             let tip = db::visible_tip_of_action(&self.db_conn, target).await?;
             if tip.as_deref() != Some(target.as_str()) {
                 return Ok(MechanicalReportGate::Stale);
@@ -20188,8 +20207,8 @@ impl TurnPrep {
                 id: inference_action_id.clone(),
                 space_id: self.space_id.clone(),
                 participant_id: self.responder.participant_id.clone(),
-                item_id: self.inf_item_id.clone(),
-                supersedes_action_id: self.inf_supersedes.clone(),
+                item_id: self.attach.item_id.clone(),
+                supersedes_action_id: self.attach.supersedes.clone(),
                 action_type: "inference".to_string(),
                 status: "complete".to_string(),
                 intent: self.action_intent(),
@@ -20215,7 +20234,7 @@ impl TurnPrep {
         )
         .await?;
         self.record_resolved_hash(&inference_action_id).await?;
-        if let Some(ref ante) = self.inf_reply_to {
+        if let Some(ref ante) = self.attach.reply_to {
             db::insert_action_antecedent(&self.db_conn, &inference_action_id, ante, 0, "reply")
                 .await?;
         }

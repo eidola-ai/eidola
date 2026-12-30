@@ -8459,14 +8459,14 @@ async fn is_visible_post_in_space(
 /// It exists for the one question an action id cannot answer: *has the turn
 /// that opened this delegated room written its answer yet?* A turn mints the
 /// item its answer will be written under before it makes a single request
-/// (`TurnPrep::inf_item_id`), and that item is the only thing that identifies
+/// (`AttachPlan::item_id`), and that item is the only thing that identifies
 /// one turn among several the same agent may be running against the same post
 /// — the answer's own action id does not exist until the turn ends, and a
 /// capped or budget-stopped turn never writes one at all.
 ///
 /// **`after_row` is still required, and the two rules are not redundant.** An
 /// item names the turn but not the *generation*: a regeneration's
-/// `inf_item_id` is the item it is revising, whose visible post until the turn
+/// `AttachPlan::item_id` is the item it is revising, whose visible post until the turn
 /// lands is the answer being replaced. So the item rules out an answer from
 /// **another** turn, and the watermark rules out an answer that predates the
 /// room; each covers exactly what the other cannot. See
