@@ -578,8 +578,8 @@ impl Executor for Paired {
         self.compared.triangles += step
             .seqs
             .iter()
-            .zip(&step.aux.chain_start)
-            .filter(|(e, s)| **s > e.context_len)
+            .zip(&step.aux)
+            .filter(|(e, a)| a.chain_start.is_some_and(|s| s > e.context_len))
             .count() as u64;
         self.compared.chain_work = self.dev.chain_layer_positions();
         for (e, produced) in step.seqs.iter().zip(&got.num_tokens) {

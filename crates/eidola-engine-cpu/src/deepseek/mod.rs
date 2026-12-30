@@ -386,12 +386,12 @@ impl Executor for DsCpuExecutor {
         let h = self.shape.history;
         let (vocab, sampleable) = (self.spec.vocab_size, self.spec.sampleable_vocab_size);
         let mut rows: Vec<Row> = Vec::with_capacity(step.seqs.len());
-        for (ri, e) in step.seqs.iter().enumerate() {
+        for (e, aux) in step.seqs.iter().zip(&step.aux) {
             let start = e.token_start as usize;
             let end = start + e.num_tokens as usize;
             let p = e.context_len + e.num_tokens - 1;
             let k = if e.sample { e.num_drafts } else { 0 };
-            let chain_start = step.aux.chain_start[ri];
+            let chain_start = aux.chain_start.expect("checked: a window chain's start");
             assert!(
                 !e.sample || chain_start <= p,
                 "slot {}: sampling at {p}, where the chain's top layer does not run",
@@ -402,7 +402,7 @@ impl Executor for DsCpuExecutor {
                 "slot {}: a drafting row runs every chain layer at every position",
                 e.slot
             );
-            let given = &step.aux.history_ids[ri * h..(ri + 1) * h];
+            let given = &aux.history;
             let history = h.min(e.context_len as usize);
             let mut known = given[h - history..].to_vec();
             known.extend_from_slice(&step.token_ids[start..end]);

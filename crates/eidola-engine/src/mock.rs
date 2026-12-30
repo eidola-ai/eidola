@@ -39,7 +39,7 @@ pub use chain::Reference;
 pub use recurrent::{RecState, recurrent_state, recurrent_state_with};
 
 use crate::executor::{
-    Executor, ExecutorError, Maintenance, SeqEntry, StateWrite, StepInput, StepOutput,
+    Executor, ExecutorError, Maintenance, RowAux, SeqEntry, StepInput, StepOutput,
 };
 use crate::kv_cipher::{KvKeystream, KvNonce};
 use crate::sampling::{self, SamplingParams, mix64};
@@ -668,7 +668,7 @@ impl MockExecutor {
         &self.rows_used
     }
 
-    /// Per step, which rows ran chunked ([`StepAux::chunked`](crate::executor::StepAux));
+    /// Per step, which rows ran chunked ([`RowState::chunked`](crate::executor::RowState));
     /// kept only under a chunk grid, so a mock without one records nothing a step.
     pub fn chunked_used(&self) -> &[Vec<bool>] {
         &self.chunked_used
@@ -1002,29 +1002,37 @@ impl MockExecutor {
         Ok(true)
     }
 
-    /// Checks a step's state rows and writes as a whole: one base per row, and no buffer
-    /// written twice.
-    fn check_state_step(&self, step: &StepInput) -> Result<(), ExecutorError> {
-        let aux = &step.aux;
-        if self.recurrent.is_none() {
-            if !aux.state_rows.is_empty() || !aux.state_writes.is_empty() {
-                return Err(ExecutorError("state rows for a model without state".into()));
-            }
-            return Ok(());
-        }
-        if aux.state_rows.len() != step.seqs.len() {
-            return Err(ExecutorError("every row needs its state base".into()));
+    /// Checks a step's row inputs as a whole: what the spec calls for and nothing else, and
+    /// no state buffer written twice.
+    fn check_aux(&self, step: &StepInput) -> Result<(), ExecutorError> {
+        let err = |m: String| Err(ExecutorError(m));
+        let needs = self.spec.token_history > 0 || self.chain.is_some() || self.recurrent.is_some();
+        if step.aux.len() != step.seqs.len() && (needs || !step.aux.is_empty()) {
+            return err(format!(
+                "{} rows with the inputs of {}",
+                step.seqs.len(),
+                step.aux.len()
+            ));
         }
         let mut written = std::collections::HashSet::new();
-        for w in &aux.state_writes {
-            if w.row as usize >= step.seqs.len() {
-                return Err(ExecutorError(format!("a state write names row {}", w.row)));
+        for a in &step.aux {
+            if a.history.len() != self.spec.token_history as usize {
+                return err("a row needs its token history".into());
             }
-            if !written.insert(w.buffer) {
-                return Err(ExecutorError(format!(
-                    "state buffer {} written twice in a step",
-                    w.buffer
-                )));
+            if a.chain_start.is_some() != self.chain.is_some() {
+                return err("a chain row, and no other, needs its chain_start".into());
+            }
+            if a.state.is_some() != self.recurrent.is_some() {
+                return err("a row of a model with state, and no other, needs its base".into());
+            }
+            let Some(state) = &a.state else { continue };
+            if state.chunked && self.spec.chunk_grid().is_none() {
+                return err("a chunked row without a chunk grid".into());
+            }
+            for w in &state.writes {
+                if !written.insert(w.buffer) {
+                    return err(format!("state buffer {} written twice in a step", w.buffer));
+                }
             }
         }
         Ok(())
@@ -1042,20 +1050,11 @@ impl MockExecutor {
         let Some(pool) = self.recurrent.as_mut() else {
             return Ok(None);
         };
-        let writes: Vec<StateWrite> = step
-            .aux
-            .state_writes
-            .iter()
-            .filter(|w| w.row as usize == row)
-            .copied()
-            .collect();
-        let others: Vec<u32> = step
-            .aux
-            .state_rows
-            .iter()
-            .enumerate()
-            .filter(|&(i, r)| i != row && r.base != NULL_STATE)
-            .map(|(_, r)| r.base)
+        let state = step.aux[row].state.as_ref().expect("checked: a state");
+        let others: Vec<u32> = (step.aux.iter().enumerate())
+            .filter(|&(i, _)| i != row)
+            .filter_map(|(_, a)| Some(a.state.as_ref()?.base.base))
+            .filter(|&b| b != NULL_STATE)
             .collect();
         pool.begin_row(
             &cfg,
@@ -1064,8 +1063,7 @@ impl MockExecutor {
             row,
             e.context_len,
             e.num_tokens,
-            step.aux.state_rows[row],
-            writes,
+            state,
             &others,
         )
         .map(Some)
@@ -1087,7 +1085,9 @@ impl Executor for MockExecutor {
         self.buckets_used.push(step.bucket);
         self.rows_used.push(step.seqs.clone());
         if self.spec.chunk_grid().is_some() {
-            self.chunked_used.push(step.aux.chunked.clone());
+            let chunked = |a: &RowAux| a.state.as_ref().is_some_and(|s| s.chunked);
+            self.chunked_used
+                .push(step.aux.iter().map(chunked).collect());
         }
         for m in &step.maintenance {
             if self.state_maintenance(step, m)? {
@@ -1188,17 +1188,7 @@ impl Executor for MockExecutor {
             }
             self.set_table(u.slot, u.group, u.index, u.block);
         }
-        self.check_state_step(step)?;
-        let chunked_rows = match self.spec.chunk_grid() {
-            Some(_) if step.aux.chunked.len() != step.seqs.len() => {
-                return Err(ExecutorError("every row needs its method".into()));
-            }
-            None if !step.aux.chunked.is_empty() => {
-                return Err(ExecutorError("chunked rows without a chunk grid".into()));
-            }
-            _ => step.aux.chunked.clone(),
-        };
-
+        self.check_aux(step)?;
         let stride = self.spec.max_draft_tokens + 1;
         let mut out = StepOutput {
             tokens: vec![0; step.seqs.len() * stride as usize],
@@ -1222,12 +1212,7 @@ impl Executor for MockExecutor {
             // The row's tokens from `context_len - h` on: its history, its host tokens,
             // then its drafts as they are drawn; `hist(q)` is what the ids before `q` add.
             let h = self.spec.token_history as usize;
-            let mut known = step
-                .aux
-                .history_ids
-                .get(row * h..(row + 1) * h)
-                .ok_or_else(|| ExecutorError("a row without its token history".into()))?
-                .to_vec();
+            let mut known = (step.aux.get(row)).map_or_else(Vec::new, |a| a.history.clone());
             known.extend_from_slice(toks);
             let (cfg, context_len) = (self.cfg, e.context_len);
             let hist = move |known: &[u32], q: u32| {
@@ -1235,7 +1220,8 @@ impl Executor for MockExecutor {
                 history_word(&cfg, &known[i..i + h])
             };
             let mut rec = self.begin_state_row(step, row, e)?;
-            let chunked = chunked_rows.get(row).copied().unwrap_or(false);
+            let chunked =
+                (step.aux.get(row).and_then(|a| a.state.as_ref())).is_some_and(|s| s.chunked);
             if chunked && e.num_drafts > 0 {
                 return Err(ExecutorError(format!("row {row}: a chunked row drafts")));
             }

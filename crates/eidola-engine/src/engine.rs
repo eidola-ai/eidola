@@ -43,7 +43,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
-use crate::executor::{Executor, ExecutorError, SeqEntry, StateWrite, StepAux, StepInput};
+use crate::executor::{Executor, ExecutorError, RowAux, RowState, SeqEntry, StateWrite, StepInput};
 use crate::kv::{AwaitedSnapshot, CachePolicy, KvManager, Millis, PendingWork, Prefix, Release};
 use crate::sampling::SamplingParams;
 use crate::secret::Lineage;
@@ -616,7 +616,7 @@ impl<E: Executor> Engine<E> {
                 token_ids: Vec::new(),
                 positions: Vec::new(),
                 return_logits: false,
-                aux: StepAux::default(),
+                aux: Vec::new(),
             };
             self.exec.execute(&step)?;
             self.stats.steps += 1;
@@ -1045,7 +1045,7 @@ impl<E: Executor> Engine<E> {
     ) -> Result<Vec<Event>, ExecutorError> {
         let mut token_ids = Vec::new();
         let mut positions = Vec::new();
-        let mut aux = StepAux::default();
+        let mut aux = Vec::with_capacity(planned.len());
         let history = self.spec.token_history as usize;
         for p in &mut planned {
             let seq = &self.seqs[&p.id];
@@ -1054,35 +1054,27 @@ impl<E: Executor> Engine<E> {
             let end = start + p.entry.num_tokens as usize;
             token_ids.extend_from_slice(&seq.tokens[start..end]);
             positions.extend(p.entry.context_len..p.entry.context_len + p.entry.num_tokens);
-            aux.history_ids
-                .extend(std::iter::repeat_n(0, history.saturating_sub(start)));
-            aux.history_ids
-                .extend_from_slice(&seq.tokens[start.saturating_sub(history)..start]);
-            if self.spec.window_chain.is_some() {
+            let mut row_history = vec![0; history.saturating_sub(start)];
+            row_history.extend_from_slice(&seq.tokens[start.saturating_sub(history)..start]);
+            let chain_start = self.spec.window_chain.map(|_| {
                 // The row's target: the retention point it is prefilling toward, or the
                 // sequence's last known token.
                 let last = seq.tokens.len() as u32 - 1;
                 let target = self.kv.next_target(p.id).map_or(last, |t| t.min(last));
-                aux.chain_start.push(self.kv.chain_row(
-                    p.id,
-                    p.entry.context_len,
-                    end as u32,
-                    target,
-                ));
-            }
-            if let Some(m) = &seq.methods {
-                aux.chunked.push(m.is_chunked(p.entry.context_len));
-            }
-            if let Some((row, writes)) = self.kv.state_row(p.id) {
-                let index = aux.state_rows.len() as u32;
-                aux.state_rows.push(row);
-                aux.state_writes
-                    .extend(writes.into_iter().map(|(len, buffer)| StateWrite {
-                        row: index,
-                        len,
-                        buffer,
-                    }));
-            }
+                (self.kv).chain_row(p.id, p.entry.context_len, end as u32, target)
+            });
+            let state = self.kv.state_row(p.id).map(|(base, writes)| RowState {
+                base,
+                writes: (writes.into_iter())
+                    .map(|(len, buffer)| StateWrite { len, buffer })
+                    .collect(),
+                chunked: (seq.methods.as_ref()).is_some_and(|m| m.is_chunked(p.entry.context_len)),
+            });
+            aux.push(RowAux {
+                chain_start,
+                history: row_history,
+                state,
+            });
         }
         let rows = planned.len() as u32;
         let query: u32 = planned

@@ -162,8 +162,8 @@ impl ChunkStats {
         let mut rows = 0u64;
         let mut tokens = 0u64;
         let mut has_serial = false;
-        for (i, e) in step.seqs.iter().enumerate() {
-            if step.aux.chunked.get(i).copied().unwrap_or(false) {
+        for (e, a) in step.seqs.iter().zip(&step.aux) {
+            if a.state.as_ref().is_some_and(|s| s.chunked) {
                 rows += 1;
                 tokens += u64::from(e.num_tokens);
             } else {

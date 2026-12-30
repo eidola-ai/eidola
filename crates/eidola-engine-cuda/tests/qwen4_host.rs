@@ -224,8 +224,8 @@ fn span_hybrid_configurations() {
 }
 
 /// The executor refuses a chunked row it cannot run chunked: one starting off the grid,
-/// one writing a state off the grid, one beside a flag per row missing, and one under an
-/// executor without the chunked spans; the well-formed steps beside them run.
+/// one writing a state off the grid, and one under an executor without the chunked spans;
+/// the well-formed steps beside them run.
 #[test]
 fn span_hybrid_refuses_ill_formed_chunked_rows() {
     use eidola_engine::executor::Executor;
@@ -267,30 +267,22 @@ fn span_hybrid_refuses_ill_formed_chunked_rows() {
     // at its end, then a serial row off the grid.
     let mut ex = exec(&ok);
     let steps = [
-        (0, g, vec![true], vec![(g, 1)]),
-        (g, g + 8, vec![true], vec![(2 * g, 2), (2 * g + 8, 3)]),
-        (2 * g + 8, 3, vec![false], vec![]),
+        (0, g, true, vec![(g, 1)]),
+        (g, g + 8, true, vec![(2 * g, 2), (2 * g + 8, 3)]),
+        (2 * g + 8, 3, false, vec![]),
     ];
     for s in run(&mut ex, &steps) {
         ex.execute(&s).expect("a well-formed step");
     }
     refused(
         &ok,
-        vec![
-            (0, 8, vec![false], vec![(8, 1)]),
-            (8, g, vec![true], vec![]),
-        ],
+        vec![(0, 8, false, vec![(8, 1)]), (8, g, true, vec![])],
         "a chunked row at 8",
     );
     refused(
         &ok,
-        vec![(0, g, vec![true], vec![(8, 1), (g, 2)])],
+        vec![(0, g, true, vec![(8, 1), (g, 2)])],
         "state write off the grid",
-    );
-    refused(
-        &ok,
-        vec![(0, g, vec![true, true], vec![])],
-        "chunked rows marked for some rows",
     );
     let plain = eidola_engine_cuda::qwen4::executor::Qwen4CudaExecutorConfig {
         span_hybrid: false,
@@ -298,7 +290,7 @@ fn span_hybrid_refuses_ill_formed_chunked_rows() {
     };
     refused(
         &plain,
-        vec![(0, g, vec![true], vec![])],
+        vec![(0, g, true, vec![])],
         "a chunked row without a chunk grid",
     );
 }
@@ -326,7 +318,9 @@ impl eidola_engine::executor::Executor for Twin {
         let out = self.hybrid.execute(step)?;
         let h = self.hybrid.device().take_log();
         let mut plain = step.clone();
-        plain.aux.chunked.clear();
+        for a in &mut plain.aux {
+            a.state.as_mut().expect("a state").chunked = false;
+        }
         self.serial.device().start_log();
         self.serial.execute(&plain)?;
         let s = self.serial.device().take_log();
@@ -335,8 +329,12 @@ impl eidola_engine::executor::Executor for Twin {
             self.serial.scratch_held(),
             "the chunked spans' scratch differs from the serial steps'"
         );
-        let chunked = step.aux.chunked.contains(&true);
-        let serial = step.aux.chunked.len() > step.aux.chunked.iter().filter(|&&c| c).count();
+        let marks = || {
+            step.aux
+                .iter()
+                .map(|a| a.state.as_ref().is_some_and(|s| s.chunked))
+        };
+        let (chunked, serial) = (marks().any(|c| c), marks().any(|c| !c));
         self.steps.push((h, s, chunked, serial));
         Ok(out)
     }

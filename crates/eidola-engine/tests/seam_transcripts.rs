@@ -111,21 +111,22 @@ fn render_step(step: &StepInput) -> String {
         )
         .unwrap();
     }
+    let chain_starts: Vec<u32> = step.aux.iter().filter_map(|a| a.chain_start).collect();
+    let histories: Vec<u32> = step.aux.iter().flat_map(|a| a.history.clone()).collect();
     write!(
         s,
         "tokens {:?}; positions {:?}; logits {}; chain {:?}; history {:?};",
-        step.token_ids,
-        step.positions,
-        step.return_logits,
-        step.aux.chain_start,
-        step.aux.history_ids
+        step.token_ids, step.positions, step.return_logits, chain_starts, histories
     )
     .unwrap();
-    for r in &step.aux.state_rows {
-        write!(s, "base {} {};", r.base, r.base_len).unwrap();
+    let states = || step.aux.iter().filter_map(|a| a.state.as_ref());
+    for st in states() {
+        write!(s, "base {} {};", st.base.base, st.base.base_len).unwrap();
     }
-    for w in &step.aux.state_writes {
-        write!(s, "state {} {} {};", w.row, w.len, w.buffer).unwrap();
+    for (row, st) in states().enumerate() {
+        for w in &st.writes {
+            write!(s, "state {row} {} {};", w.len, w.buffer).unwrap();
+        }
     }
     s
 }

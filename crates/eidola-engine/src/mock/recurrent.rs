@@ -23,7 +23,7 @@
 //! a state anywhere but at a grid point or its end, or not at its end.
 
 use super::{MockConfig, fingerprint};
-use crate::executor::{ExecutorError, StateRow, StateWrite};
+use crate::executor::{self, ExecutorError, StateRow, StateWrite};
 use crate::kv_cipher::{KvKeystream, KvNonce};
 use crate::sampling::mix64;
 use crate::secret::KvKey;
@@ -344,11 +344,11 @@ impl Pool {
         row: usize,
         context_len: u32,
         num_tokens: u32,
-        state_row: StateRow,
-        writes: Vec<StateWrite>,
+        given: &executor::RowState,
         other_bases: &[u32],
     ) -> Result<RowState, ExecutorError> {
-        let StateRow { base, base_len } = state_row;
+        let StateRow { base, base_len } = given.base;
+        let writes = given.writes.clone();
         let s = &self.slots[slot as usize];
         match s.base {
             Some(b) if b != (base, base_len) => {

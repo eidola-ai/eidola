@@ -40,10 +40,8 @@ mod program;
 #[path = "executor_tests.rs"]
 mod tests;
 
-use std::collections::HashMap;
-
 use eidola_engine::executor::{
-    Executor, ExecutorError, SeqEntry, Slot, StateRow, StateWrite, StepInput, StepOutput,
+    Executor, ExecutorError, RowState, SeqEntry, Slot, StateRow, StepInput, StepOutput,
 };
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::spec::{
@@ -1191,7 +1189,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
 // ---- a step ----
 
 impl<D: QwenDevice> QwenCudaExecutor<D> {
-    fn row_of(&self, step: &StepInput, i: usize, e: &SeqEntry, writes: Vec<StateWrite>) -> Row {
+    fn row_of(&self, step: &StepInput, e: &SeqEntry, state: &RowState) -> Row {
         assert!(e.num_tokens >= 1, "a row needs at least one host token");
         let start = e.token_start as usize;
         let end = start + e.num_tokens as usize;
@@ -1220,7 +1218,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
             e.slot,
             e.num_tokens
         );
-        let base = step.aux.state_rows[i];
+        let RowState { base, writes, .. } = state;
         let toks = step.token_ids[start..end].to_vec();
         Row {
             slot: e.slot,
@@ -1362,41 +1360,13 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
             );
             self.tables[u.slot as usize][u.group as usize][u.index as usize] = u.block;
         }
-        assert_eq!(
-            step.aux.state_rows.len(),
-            step.seqs.len(),
-            "every row names its state base"
-        );
-        let mut by_row: HashMap<u32, Vec<StateWrite>> = HashMap::new();
-        let mut written = std::collections::HashSet::new();
-        for w in &step.aux.state_writes {
-            assert!(
-                written.insert(w.buffer),
-                "state buffer {} written twice",
-                w.buffer
-            );
-            by_row.entry(w.row).or_default().push(*w);
-        }
-        for (i, r) in step.aux.state_rows.iter().enumerate() {
-            if r.base != NULL_STATE {
-                let foreign = step
-                    .aux
-                    .state_writes
-                    .iter()
-                    .any(|w| w.buffer == r.base && w.row as usize != i);
-                assert!(
-                    !foreign,
-                    "state buffer {}: written while another row reads it",
-                    r.base
-                );
-            }
-        }
+        let states = step.row_states();
         let mut rows: Vec<Row> = Vec::with_capacity(step.seqs.len());
-        for (i, e) in step.seqs.iter().enumerate() {
-            rows.push(self.row_of(step, i, e, by_row.remove(&n32(i)).unwrap_or_default()));
+        for (e, state) in step.seqs.iter().zip(&states) {
+            rows.push(self.row_of(step, e, state));
         }
-        for (i, row) in rows.iter_mut().enumerate() {
-            self.check_row(row, step.aux.state_rows[i]);
+        for (row, state) in rows.iter_mut().zip(&states) {
+            self.check_row(row, state.base);
         }
         let real = rows.len();
         if real == 0 {

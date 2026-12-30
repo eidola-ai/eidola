@@ -6,7 +6,7 @@
 
 use eidola_engine::engine::CacheScope;
 use eidola_engine::executor::{
-    Executor, SeqEntry, StateRow, StateWrite, StepAux, StepInput, TableUpdate,
+    Executor, RowAux, RowState, SeqEntry, StateRow, StateWrite, StepInput, TableUpdate,
 };
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::spec::NULL_STATE;
@@ -210,20 +210,24 @@ pub fn drafts_across_scrubs<D: Qwen4Device>(make: &dyn Fn() -> D) {
             token_ids: (1..=n).collect(),
             positions: (0..n).collect(),
             return_logits: true,
-            aux: StepAux {
-                history_ids: vec![0; ex.spec().token_history as usize],
-                state_rows: vec![StateRow {
-                    base: NULL_STATE,
-                    base_len: 0,
-                }],
-                ..StepAux::default()
-            },
+            aux: vec![RowAux {
+                history: vec![0; ex.spec().token_history as usize],
+                state: Some(RowState {
+                    base: StateRow {
+                        base: NULL_STATE,
+                        base_len: 0,
+                    },
+                    writes: Vec::new(),
+                    chunked: false,
+                }),
+                chain_start: None,
+            }],
         };
         for decode in [false, true] {
             if decode {
                 for &token in &step.token_ids {
-                    step.aux.history_ids.rotate_left(1);
-                    *step.aux.history_ids.last_mut().expect("token history") = token;
+                    step.aux[0].history.rotate_left(1);
+                    *step.aux[0].history.last_mut().expect("token history") = token;
                 }
                 step.table_updates.clear();
                 step.seqs[0].num_tokens = 1;
@@ -232,8 +236,8 @@ pub fn drafts_across_scrubs<D: Qwen4Device>(make: &dyn Fn() -> D) {
                 step.token_ids = vec![n + 1];
                 step.positions = vec![n];
                 if (n + 1).is_multiple_of(cfg.block_size) {
-                    step.aux.state_writes.push(StateWrite {
-                        row: 0,
+                    let state = step.aux[0].state.as_mut().expect("a state");
+                    state.writes.push(StateWrite {
                         buffer: 1,
                         len: n + 1,
                     });

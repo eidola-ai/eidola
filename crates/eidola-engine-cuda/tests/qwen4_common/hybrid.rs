@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use eidola_engine::engine::{CacheScope, Engine, Request, SchedulerConfig};
 use eidola_engine::executor::{
-    Executor, ExecutorError, SeqEntry, StateRow, StateWrite, StepAux, StepInput, StepOutput,
-    TableUpdate,
+    Executor, ExecutorError, RowAux, RowState, SeqEntry, StateRow, StateWrite, StepInput,
+    StepOutput, TableUpdate,
 };
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::spec::{ModelSpec, NULL_STATE};
@@ -118,7 +118,9 @@ impl<D: Qwen4Device> Executor for Rows<D> {
             "the scratch holds {held:?}, past its bound {:?}",
             self.bound
         );
-        let chunked = step.aux.chunked.iter().filter(|&&c| c).count() as u64;
+        let chunked = (step.aux.iter())
+            .filter(|a| a.state.as_ref().is_some_and(|s| s.chunked))
+            .count() as u64;
         self.chunked_rows += chunked;
         self.chunked_steps += u64::from(chunked > 0);
         for e in &step.seqs {
@@ -621,9 +623,9 @@ pub fn preemption<D: Qwen4Device>(make: &dyn Fn() -> D) {
     }
 }
 
-/// A hand-built step of slot 0: its first position, its length, its rows' chunked flags
-/// and its state writes `(length, buffer)`.
-pub type HandStep = (u32, u32, Vec<bool>, Vec<(u32, u32)>);
+/// A hand-built step of slot 0: its first position, its length, whether it runs
+/// chunked and its state writes `(length, buffer)`.
+pub type HandStep = (u32, u32, bool, Vec<(u32, u32)>);
 
 /// The inputs of `steps` of `slot` in order, each over the last state written before it,
 /// position `p` holding token `token(p)` and the slot's blocks numbered from
@@ -667,23 +669,21 @@ pub fn hand_steps<D: Qwen4Device>(
                 token_ids: (c..c + n).map(token).collect(),
                 positions: (c..c + n).collect(),
                 return_logits: false,
-                aux: StepAux {
-                    history_ids: vec![0; ex.spec().token_history as usize],
-                    state_rows: vec![StateRow {
-                        base: base.0,
-                        base_len: base.1,
-                    }],
-                    state_writes: writes
-                        .iter()
-                        .map(|&(len, buffer)| StateWrite {
-                            row: 0,
-                            buffer,
-                            len,
-                        })
-                        .collect(),
-                    chunked: chunked.clone(),
-                    ..StepAux::default()
-                },
+                aux: vec![RowAux {
+                    history: vec![0; ex.spec().token_history as usize],
+                    state: Some(RowState {
+                        base: StateRow {
+                            base: base.0,
+                            base_len: base.1,
+                        },
+                        writes: writes
+                            .iter()
+                            .map(|&(len, buffer)| StateWrite { len, buffer })
+                            .collect(),
+                        chunked: *chunked,
+                    }),
+                    chain_start: None,
+                }],
             };
             if let Some(&(len, buffer)) = writes.last() {
                 base = (buffer, len);
@@ -709,8 +709,8 @@ pub fn partial_chunk_blocks<D: Qwen4Device>(make: &dyn Fn() -> D) {
     let run = |tail: u32, token: &dyn Fn(u32) -> u32| {
         let mut ex = Qwen4CudaExecutor::new(make(), &model, cfg.clone()).expect("the executor");
         let steps = [
-            (0, g, vec![true], vec![(g, 1)]),
-            (g, tail, vec![true], vec![(g + tail, 2)]),
+            (0, g, true, vec![(g, 1)]),
+            (g, tail, true, vec![(g + tail, 2)]),
         ];
         for s in hand_steps(&ex, 0, &steps, token) {
             ex.execute(&s).expect("a step");
@@ -767,7 +767,6 @@ pub fn joined_step(steps: Vec<StepInput>) -> StepInput {
     let mut it = steps.into_iter();
     let mut all = it.next().expect("a step");
     for s in it {
-        let row = u32::try_from(all.seqs.len()).expect("small");
         let start = u32::try_from(all.token_ids.len()).expect("small");
         all.table_updates.extend(s.table_updates);
         all.seqs.extend(s.seqs.into_iter().map(|e| SeqEntry {
@@ -776,15 +775,7 @@ pub fn joined_step(steps: Vec<StepInput>) -> StepInput {
         }));
         all.token_ids.extend(s.token_ids);
         all.positions.extend(s.positions);
-        all.aux.history_ids.extend(s.aux.history_ids);
-        all.aux.state_rows.extend(s.aux.state_rows);
-        all.aux
-            .state_writes
-            .extend(s.aux.state_writes.into_iter().map(|w| StateWrite {
-                row: row + w.row,
-                ..w
-            }));
-        all.aux.chunked.extend(s.aux.chunked);
+        all.aux.extend(s.aux);
     }
     all
 }
@@ -800,10 +791,8 @@ pub fn overlap_joins_on_failure(dev: eidola_engine_cuda::qwen::host::HostDevice)
         ..hybrid_config(&model, &Setup::reference())
     };
     let mut ex = Qwen4CudaExecutor::new(dev, &model, cfg).expect("the executor");
-    let chunked = hand_steps(&ex, 0, &[(0, GRID, vec![true], vec![(GRID, 1)])], &|p| {
-        p + 1
-    });
-    let serial = hand_steps(&ex, 1, &[(0, 3, vec![false], vec![])], &|p| p + 7);
+    let chunked = hand_steps(&ex, 0, &[(0, GRID, true, vec![(GRID, 1)])], &|p| p + 1);
+    let serial = hand_steps(&ex, 1, &[(0, 3, false, vec![])], &|p| p + 7);
     let step = joined_step(chunked.into_iter().chain(serial).collect());
     ex.device().refuse_family(Some("qwen4_gdn_chunk"));
     ex.device().start_log();

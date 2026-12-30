@@ -2,11 +2,11 @@
 //! numerics. It decides what runs where, and keeps what the seam says it keeps; every
 //! computation is the model's ([`RecurrentModel`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use eidola_engine::executor::{
-    Executor, ExecutorError, SeqEntry, Slot, StateRow, StateWrite, StepInput, StepOutput,
+    Executor, ExecutorError, RowState, SeqEntry, Slot, StateRow, StateWrite, StepInput, StepOutput,
 };
 use eidola_engine::sampling::{Logits, SamplingParams};
 use eidola_engine::spec::{
@@ -684,12 +684,11 @@ impl<M: RecurrentModel> RecurrentExecutor<M> {
         Ok(row)
     }
 
-    fn row_of(&self, step: &StepInput, i: usize, e: &SeqEntry, writes: Vec<StateWrite>) -> Row {
+    fn row_of(&self, step: &StepInput, e: &SeqEntry, history: &[u32], state: &RowState) -> Row {
         let start = e.token_start as usize;
         let end = start + e.num_tokens as usize;
         let p = e.context_len + e.num_tokens - 1;
         let k = if e.sample { e.num_drafts } else { 0 };
-        let h = self.spec.token_history as usize;
         Row {
             slot: e.slot,
             c: e.context_len,
@@ -698,9 +697,9 @@ impl<M: RecurrentModel> RecurrentExecutor<M> {
             sample: e.sample,
             params: e.sampling,
             toks: step.token_ids[start..end].to_vec(),
-            history: step.aux.history_ids[i * h..(i + 1) * h].to_vec(),
-            base: step.aux.state_rows[i],
-            writes,
+            history: history.to_vec(),
+            base: state.base,
+            writes: state.writes.clone(),
             drafts: Vec::new(),
             produced: Vec::new(),
             target_logits: PositionLogits::new(),
@@ -773,34 +772,10 @@ impl<M: RecurrentModel> Executor for RecurrentExecutor<M> {
             });
             group.set_table(u.slot, u.index, u.block);
         }
-        let mut by_row: HashMap<u32, Vec<StateWrite>> = HashMap::new();
-        let mut written = std::collections::HashSet::new();
-        for w in &step.aux.state_writes {
-            assert!(
-                written.insert(w.buffer),
-                "state buffer {} written twice",
-                w.buffer
-            );
-            by_row.entry(w.row).or_default().push(*w);
-        }
-        for (i, r) in step.aux.state_rows.iter().enumerate() {
-            if r.base != NULL_STATE {
-                let foreign = step
-                    .aux
-                    .state_writes
-                    .iter()
-                    .any(|w| w.buffer == r.base && w.row as usize != i);
-                assert!(
-                    !foreign,
-                    "state buffer {}: written while another row reads it",
-                    r.base
-                );
-            }
-        }
-
+        let states = step.row_states();
         let mut rows: Vec<Row> = Vec::with_capacity(step.seqs.len());
-        for (i, e) in step.seqs.iter().enumerate() {
-            rows.push(self.row_of(step, i, e, by_row.remove(&(i as u32)).unwrap_or_default()));
+        for ((e, aux), state) in step.seqs.iter().zip(&step.aux).zip(states) {
+            rows.push(self.row_of(step, e, &aux.history, state));
         }
         // Every row's fold, then the target's pass over every row's host tokens at once,
         // and the head over the rows that need logits, then the rest of each row in turn.

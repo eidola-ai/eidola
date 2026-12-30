@@ -205,7 +205,7 @@ pub struct ModelSpec {
     pub window_chain: Option<WindowChain>,
     /// Token ids before a row's first host token the executor needs beside KV (a
     /// lookup addressed by the current token and the ones before it); 0 for none. The
-    /// host passes them with every row ([`crate::executor::StepAux::history_ids`]), so
+    /// host passes them with every row ([`crate::executor::RowAux::history`]), so
     /// no slot holds them.
     pub token_history: u32,
     /// Per-sequence fixed-size state beside the KV groups; `None` for a model whose only
