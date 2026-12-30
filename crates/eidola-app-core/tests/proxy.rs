@@ -8159,6 +8159,102 @@ fn a_proxied_request_to_a_padding_node_is_ended_by_the_request_bound() {
     });
 }
 
+/// **A completion goes to the backend it was authorized to use, whatever its
+/// id names by the time the route is opened**: the address and the key are the
+/// authorized row's, whether the reader has since edited that backend or put
+/// another in its place, and the new address is asked nothing.
+#[test]
+fn a_backend_replaced_after_a_completion_was_authorized_is_never_sent_it() {
+    run(|| {
+        for replaced in [false, true] {
+            let (authorized, core, _dir) = core_for(MockConfig {
+                chat: ChatBehavior::OkBlocking,
+                ..Default::default()
+            });
+            let other = core
+                .runtime()
+                .block_on(chat_harness::start(MockConfig::default()));
+            let external = |url: &str, key: &str| eidola_app_core::NewBackend {
+                id: "acme".into(),
+                kind: eidola_app_core::BackendKind::OpenAi,
+                display_name: "Acme".into(),
+                base_url: Some(url.into()),
+                api_key: Some(key.into()),
+                model_overrides: None,
+            };
+            let key = core.runtime().block_on(async {
+                core.add_backend(external(&authorized.base_url, "sk-authorized"))
+                    .await
+                    .expect("add");
+                core.set_proxy_backend_exposed("acme".to_string(), true)
+                    .await
+                    .expect("expose");
+                core.create_proxy_key("a tool".to_string())
+                    .await
+                    .expect("mint")
+                    .key
+            });
+            let core = Arc::new(core);
+            let runtime = core.runtime();
+            let mut window =
+                core.test_open_window(eidola_app_core::test_seams::Window::ProxyAuthorized);
+            let asking = {
+                let core = Arc::clone(&core);
+                let request = post(
+                    "/v1/chat/completions",
+                    &key,
+                    r#"{"model":"m@acme","messages":[{"role":"user","content":"hi"}]}"#,
+                );
+                runtime.spawn(async move { exchange(&core, &request).await })
+            };
+            let (status, body) = runtime.block_on(async {
+                let resume = window.recv().await.expect("the request is authorized");
+                if replaced {
+                    core.remove_backend("acme".to_string())
+                        .await
+                        .expect("remove");
+                    core.add_backend(external(&other.base_url, "sk-other"))
+                        .await
+                        .expect("re-add under the same id");
+                } else {
+                    core.update_backend(
+                        "acme".to_string(),
+                        eidola_app_core::BackendUpdate {
+                            base_url: Some(Some(other.base_url.clone())),
+                            api_key: Some(Some("sk-other".into())),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("edit");
+                }
+                let _ = resume.send(());
+                asking.await.expect("the request finishes")
+            });
+
+            assert_eq!(status, 200, "replaced={replaced}: {body}");
+            assert_eq!(authorized.chat_hits(), 1, "replaced={replaced}");
+            assert_eq!(other.chat_hits(), 0, "replaced={replaced}");
+            let sent = runtime
+                .block_on(core.list_requests(20, 0))
+                .expect("record")
+                .into_iter()
+                .find(|r| r.path == "/v1/chat/completions")
+                .expect("the completion's row");
+            let headers = runtime
+                .block_on(core.request_detail(sent.id))
+                .expect("read")
+                .expect("the row")
+                .request_headers
+                .unwrap_or_default();
+            assert!(
+                headers.contains("Bearer sk-authorized") && !headers.contains("sk-other"),
+                "replaced={replaced}: {headers}"
+            );
+        }
+    });
+}
+
 /// **A direct engine's token travels only with the configuration it was read
 /// with.** A listing authorized against one engine, whose id is removed and
 /// re-added at another address with another token before its scan, asks the

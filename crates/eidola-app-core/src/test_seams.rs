@@ -37,8 +37,8 @@ pub enum Window {
     /// Between a proxied request's settings snapshot and the read that
     /// authorizes it.
     ProxyResolve,
-    /// Between the read that authorized a proxy action and the action, an
-    /// engine start or a catalog scan.
+    /// Between the read that authorized a proxy action and the action, a
+    /// route's opening or a catalog scan.
     ProxyAuthorized,
     /// Before and after a summary request is admitted.
     SummaryRequest,

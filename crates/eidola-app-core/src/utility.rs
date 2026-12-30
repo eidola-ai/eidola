@@ -23,79 +23,49 @@
 //! decide what is stale before it starts an engine at all.
 
 use crate::error::AppError;
+use crate::route::{Opening, Requester, Route, Target};
 use crate::test_seams::Window;
-use crate::whole_answer::WholeAnswer;
-use crate::{
-    ChargePricing, EidolaResolved, Inner, backends, db, estimate_charge_credits, local_models,
-    now_ms,
-};
+use crate::{Inner, backends, db, estimate_charge_credits, now_ms};
 
 /// A summary's lifecycle reader must not wait indefinitely for its peer.
 /// Sized like the direct engine's header bound, with the route's connection
 /// allowance added at send time; response bodies and refunds run outside it.
 pub(crate) const SUMMARY_HEADERS_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Where a chore call would go, and what it would cost — resolved without
-/// starting an engine or opening a connection.
+/// Where a chore call would go, resolved without starting an engine or opening
+/// a connection.
 pub(crate) struct UtilityTarget {
-    pub(crate) backend: db::BackendRow,
-    pub(crate) kind: backends::BackendKind,
-    /// The model id the backend's own API expects.
-    pub(crate) model: String,
-    /// The canonical `<model>@<backend>` selection string.
-    pub(crate) canonical: String,
+    pub(crate) to: Target,
     /// What to call this chore in a diagnostic ("router", "branch summary").
     pub(crate) chore: &'static str,
 }
 
-/// An opened route: everything one HTTP call needs, plus the engine lease that
-/// must outlive it.
-struct UtilityRoute {
-    client: crate::transport::Client,
-    base_url: String,
-    wire_model: String,
-    /// The complete catalog price, including prompt-length tiers, only for
-    /// a remote call that bills.
-    pricing: Option<ChargePricing>,
-    /// An external backend's bearer key, when it has one.
-    external_auth: Option<String>,
-    /// Held for the life of the call so the engine is not evicted underneath
-    /// it; dropped on return.
-    #[allow(dead_code)]
-    engine_lease: Option<local_models::EngineLease>,
-    /// A direct engine's route: its weights, token and binding
-    /// ([`crate::direct_engine::EngineRoute`]).
-    engine: Option<std::sync::Arc<crate::direct_engine::EngineRoute>>,
-    /// The output a reasoning model must be given room for, when its catalog
-    /// row says it reasons: see [`UtilityRoute::completion_tokens`]. `None`
-    /// for a model that declares no reasoning (every `local` and `openai`
-    /// one: they declare nothing).
-    reasoning_room: Option<u32>,
-    /// The prompt format of the architecture an Eidola route's catalog row
-    /// names, when known (`None` for plain routes and unknown Eidola rows).
-    prompt_format: Option<eidola_common::prompt_rules::PromptFormat>,
-}
-
-impl UtilityRoute {
-    /// The completion ceiling a chore asks this route for, given the one the
-    /// chore itself needs.
-    ///
-    /// **A model that thinks before it answers spends its first tokens
-    /// thinking**, and a chore's own ceiling is sized for its answer alone —
-    /// a one-line summary, a tiny JSON object. Asked for that, a reasoning
-    /// model is cut off mid-thought and answers nothing, every time: the call
-    /// is paid for and the chore always degrades. So a model whose catalog
-    /// row declares the reasoning budget class is asked for the first rung of
-    /// the public ceiling ladder ([`crate::FIRST_CEILING_RUNG`]),
-    /// within its declared output limit. A function of the model's published
-    /// row and nothing else, like every ceiling on the wire; the charge is
-    /// still what the answer used, and only the hold is larger.
-    fn completion_tokens(&self, chore: u32) -> u32 {
-        match self.reasoning_room {
-            Some(room) => chore.max(room),
-            None => chore,
-        }
+/// The completion ceiling a chore asks `route` for, given the one the chore
+/// itself needs.
+///
+/// **A model that thinks before it answers spends its first tokens
+/// thinking**, and a chore's own ceiling is sized for its answer alone — a
+/// one-line summary, a tiny JSON object. Asked for that, a reasoning model is
+/// cut off mid-thought and answers nothing, every time: the call is paid for
+/// and the chore always degrades. So a model whose catalog row declares the
+/// reasoning budget class is asked for the first rung of the public ceiling
+/// ladder ([`crate::FIRST_CEILING_RUNG`]), within its declared output limit. A
+/// function of the model's published row and nothing else, like every ceiling
+/// on the wire; the charge is still what the answer used, and only the hold is
+/// larger.
+fn chore_ceiling(route: &Route, chore: u32) -> u32 {
+    let reasons = route.upstream.listed().is_some_and(|listed| {
+        listed.entry.declared_budget_class() == Some(crate::OutputBudgetClass::Reasoning)
+    });
+    if !reasons {
+        return chore;
     }
+    let limit = crate::completion_ceiling(route.max_output(), route.context_length());
+    chore.max(
+        u32::try_from(crate::FIRST_CEILING_RUNG)
+            .unwrap_or(u32::MAX)
+            .min(limit),
+    )
 }
 
 /// Truncate to at most `max_bytes`, on a char boundary, marking the cut.
@@ -160,32 +130,6 @@ pub(crate) fn clip_middle(text: &str, max_bytes: usize) -> String {
     format!("{}…{}", &text[..head], &text[tail..])
 }
 
-/// Build the target from a backend row already read, so the two callers that
-/// read that row differently still produce the same target.
-///
-/// The chore runner reads it by id ([`Inner::resolve_utility_target`]); the
-/// proxy reads it **joined to its own permission**, because there the row's
-/// liveness is not the whole question (`proxy::route`'s
-/// `resolve_proxy_target`). Everything after the read is identical, and this is
-/// that everything.
-pub(crate) fn utility_target_for(
-    backend: db::BackendRow,
-    mref: backends::ModelRef,
-    chore: &'static str,
-) -> Result<UtilityTarget, AppError> {
-    let kind = backends::BackendKind::parse(&backend.kind).ok_or_else(|| AppError::Database {
-        message: format!("unknown backend kind `{}`", backend.kind),
-    })?;
-    let canonical = backends::qualified_model_id(&mref.model, &backend.id);
-    Ok(UtilityTarget {
-        backend,
-        kind,
-        model: mref.model,
-        canonical,
-        chore,
-    })
-}
-
 impl Inner {
     /// Resolve a chore's model reference through the backend registry.
     ///
@@ -200,110 +144,10 @@ impl Inner {
     ) -> Result<UtilityTarget, AppError> {
         let mref = backends::parse_model_ref(model_ref);
         let backend = self.require_backend(db_conn, &mref.backend_id).await?;
-        utility_target_for(backend, mref, chore)
-    }
-
-    /// Open the route: lease or start the engine, build the client, and read
-    /// the remote catalog's pricing when the call bills.
-    async fn open_utility_route(&self, target: &UtilityTarget) -> Result<UtilityRoute, AppError> {
-        let backend = &target.backend;
-        match target.kind {
-            backends::BackendKind::Local => {
-                // The change gate, as a turn passes it: an unadded, missing or
-                // changed model refuses before anything is sent.
-                self.gate_local_model_for_turn(&target.model).await?;
-                let leased = match self.local.lease_engine(&target.model) {
-                    Some(leased) => leased,
-                    None => {
-                        self.load_local_model(&target.canonical).await?;
-                        self.local.lease_engine(&target.model).ok_or_else(|| {
-                            AppError::LocalEngine {
-                                failure: crate::LocalModelFailure::EngineLoadStopped {
-                                    message: format!(
-                                        "{} model `{}` was unloaded while starting",
-                                        target.chore, target.canonical
-                                    ),
-                                },
-                            }
-                        })?
-                    }
-                };
-                Ok(UtilityRoute {
-                    client: self.completion_client()?,
-                    base_url: leased.url,
-                    wire_model: target.canonical.clone(),
-                    pricing: None,
-                    external_auth: Some(leased.secret.bearer()),
-                    engine_lease: Some(leased.lease),
-                    engine: None,
-                    reasoning_room: None,
-                    prompt_format: None,
-                })
-            }
-            backends::BackendKind::OpenAi => {
-                let base_url = backend
-                    .base_url
-                    .clone()
-                    .ok_or_else(|| AppError::NotConfigured {
-                        message: format!("backend `{}` has no base URL", backend.id),
-                    })?;
-                Ok(UtilityRoute {
-                    client: self
-                        .external_client(backend, crate::ExternalPurpose::Completion)
-                        .await?,
-                    base_url,
-                    wire_model: target.model.clone(),
-                    pricing: None,
-                    external_auth: backend.api_key.as_ref().map(|k| format!("Bearer {k}")),
-                    engine_lease: None,
-                    engine: None,
-                    reasoning_room: None,
-                    prompt_format: None,
-                })
-            }
-            backends::BackendKind::Eidola => {
-                let conn = self.db_conn().await?;
-                let eidola = EidolaResolved::from_row(
-                    &backend.id,
-                    Some(backend),
-                    &backends::network(&conn).await?,
-                )?;
-                let client = self.build_client(&eidola).await?;
-                let catalog = self.read_catalog(&eidola, &client).await?;
-                // A chore's model reference goes stale, or finds nothing
-                // serving it, exactly as a turn's does, and takes the same
-                // refusal (see [`AppError::ModelUnavailable`] and
-                // [`AppError::ModelNotServing`]). What each chore then does
-                // with it is its own doctrine — the router degrades and lets
-                // the post through, unrefined, rather than routing through
-                // some other model.
-                let selected =
-                    self.select_model(&catalog, &backend.id, &target.model, &target.canonical)?;
-                let entry = selected.entry;
-                let reasoning_room = (entry.declared_budget_class()
-                    == Some(crate::OutputBudgetClass::Reasoning))
-                .then(|| {
-                    let limit =
-                        crate::completion_ceiling(entry.max_output_tokens, entry.context_length);
-                    u32::try_from(crate::FIRST_CEILING_RUNG)
-                        .unwrap_or(u32::MAX)
-                        .min(limit)
-                });
-                Ok(UtilityRoute {
-                    client,
-                    base_url: eidola.base_url.clone(),
-                    wire_model: selected.wire_model,
-                    pricing: selected.pricing,
-                    external_auth: None,
-                    engine_lease: None,
-                    engine: catalog.engine.clone(),
-                    reasoning_room,
-                    prompt_format: entry
-                        .architecture()
-                        .map(eidola_common::architecture::Architecture::prompt_format),
-                })
-            }
-        }
+        Ok(UtilityTarget {
+            to: Target::new(backend, mref)?,
+            chore,
+        })
     }
 
     /// One whole chat completion against a resolved chore target: a blocking
@@ -331,8 +175,16 @@ impl Inner {
         space_id: Option<&str>,
     ) -> Result<String, AppError> {
         let now = now_ms();
-        let route = self.open_utility_route(target).await?;
-        let max_completion_tokens = route.completion_tokens(max_completion_tokens);
+        // On a client of its own: a chore belongs to no lineage. A selection
+        // the catalog refuses is refused as a turn's is, and what each chore
+        // does with that is its own doctrine.
+        let opening = Opening {
+            by: Requester::App,
+            lineage: None,
+        };
+        let (route, client) = Box::pin(self.open_route(db_conn, &target.to, opening)).await?;
+        let client = client.client();
+        let max_completion_tokens = chore_ceiling(&route, max_completion_tokens);
         if space_id.is_some() {
             self.pause(Window::SummaryRequest).await;
         }
@@ -361,7 +213,7 @@ impl Inner {
 
         // A backend that answers chat only as a stream is asked for one, and
         // its answer assembled into the body read below (`whole_answer`).
-        let whole = WholeAnswer::for_route(target.kind, route.engine.as_deref());
+        let whole = route.upstream.whole_answer();
         let mut body = serde_json::json!({
             "model": route.wire_model,
             "messages": messages,
@@ -373,12 +225,12 @@ impl Inner {
 
         // The spend side runs only for a remote (eidola) target.
         let mut spend = None;
-        let auth_value = match route.pricing {
-            None => route.external_auth.clone(),
+        let auth_value = match route.upstream.pricing() {
+            None => route.upstream.plain_authorization(),
             Some(pricing) => {
                 // Validate the projected prompt against the gateway contract
                 // and known prompt format before asking for a spend hold.
-                if let Some(format) = route.prompt_format {
+                if let Some(format) = route.prompt_format() {
                     crate::preflight_eidola_prompt(format, &body)?;
                 }
                 // A chore call advertises no tools, so the tool-schema term of
@@ -395,7 +247,7 @@ impl Inner {
                 }
                 spend = Some(
                     self.acquire_spend(
-                        &target.backend.id,
+                        &route.backend_id,
                         db_conn,
                         charge,
                         now,
@@ -407,34 +259,30 @@ impl Inner {
             }
         };
 
-        let mut request = route
-            .client
+        let mut request = client
             .post(format!("{}/v1/chat/completions", route.base_url))
-            .record_backend(&target.backend.id)
+            .record_backend(&route.backend_id)
             .record_credential(spend.as_ref().map(|spend| spend.first_nonce().to_string()));
         if whole.streams() {
             request = request.header("Accept", "text/event-stream");
         }
         // A node answers only a stream carrying its usage.
-        if route.engine.is_some() {
+        if route.upstream.node().is_some() {
             body["stream_options"] = serde_json::json!({ "include_usage": true });
         }
         let mut request = crate::with_chat_body(
             request,
             &crate::body_with_spend(&body, spend.as_ref()),
-            crate::Padding::of_route(
-                target.kind == backends::BackendKind::Eidola,
-                route.engine.is_some(),
-            ),
+            route.upstream.padding(),
         );
         request = crate::with_authorization(request, auth_value.as_deref());
         // A direct engine's request is prepared and sent by its route alone
         // (`EngineRoute::{prepare, exchange}`). It is billed nothing, so a
         // refusal there has no hold to settle.
-        let sent = match &route.engine {
-            Some(engine) => match engine.exchange(engine.prepare(request).send()).await {
+        let sent = match route.upstream.node() {
+            Some(node) => match node.exchange(node.prepare(request).send()).await {
                 Ok(response) => Ok(response),
-                Err(e) => return Err(e.into_app_error(&target.backend.id)),
+                Err(e) => return Err(e.into_app_error(&route.backend_id)),
             },
             None if space_id.is_some() => {
                 #[cfg(not(feature = "test-support"))]
@@ -445,7 +293,7 @@ impl Inner {
                         .summary_headers_timeout_ms
                         .load(std::sync::atomic::Ordering::Relaxed),
                 );
-                crate::rt::timeout(limit + route.client.connection_allowance(), request.send())
+                crate::rt::timeout(limit + client.connection_allowance(), request.send())
                     .await
                     .unwrap_or_else(|_| Err(crate::transport::Error::timed_out()))
             }
@@ -464,15 +312,8 @@ impl Inner {
                 if e.never_left() {
                     spend = Box::pin(self.release_unsent_spend(db_conn, spend)).await;
                 }
-                self.settle_call(
-                    db_conn,
-                    &mut spend,
-                    &route.client,
-                    &route.base_url,
-                    None,
-                    "chore",
-                )
-                .await;
+                self.settle_call(db_conn, &mut spend, client, &route.base_url, None, "chore")
+                    .await;
                 return Err(AppError::from_request(e));
             }
         };
@@ -504,7 +345,7 @@ impl Inner {
             .read(
                 response,
                 crate::peer_read::API_ANSWER_MAX_BYTES,
-                &target.backend.id,
+                &route.backend_id,
             )
             .await;
         let (text, settled_with) = match read {
@@ -517,7 +358,7 @@ impl Inner {
                 self.settle_call(
                     db_conn,
                     &mut spend,
-                    &route.client,
+                    client,
                     &route.base_url,
                     settled_with.as_ref(),
                     "chore",
@@ -534,7 +375,7 @@ impl Inner {
         self.settle_call(
             db_conn,
             &mut spend,
-            &route.client,
+            client,
             &route.base_url,
             crate::inline_refund(&parsed),
             "chore",
@@ -542,15 +383,7 @@ impl Inner {
         .await;
 
         if !status.is_success() {
-            if route.engine.is_some()
-                && let Some(refusal) = crate::direct_engine::refusal_of(status.as_u16(), &text)
-            {
-                return Err(crate::direct_engine::refused(&target.backend.id, refusal));
-            }
-            return Err(AppError::Server {
-                status: status.as_u16(),
-                message: crate::parse_server_error_message(&text),
-            });
+            return Err(route.answered_error(status.as_u16(), &text));
         }
 
         Ok(parsed
