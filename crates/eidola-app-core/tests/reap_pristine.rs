@@ -661,7 +661,7 @@ const STAMP_LEDGER: &[(&str, &str)] = &[
     ),
     ("ensure_space_participant", "stamps before the write"),
     (
-        "update_space_participant_override_if",
+        "update_space_participant_override",
         "stamps before the write",
     ),
     ("leave_space_participant", "stamps before the write"),

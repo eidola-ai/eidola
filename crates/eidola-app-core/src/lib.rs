@@ -381,12 +381,12 @@ impl ParticipantInfo {
             scope: r.scope,
             source: r.source,
             kind: r.kind,
-            label: r.label,
-            model_ref: r.model_ref,
+            label: r.persona.label,
+            model_ref: r.persona.model_ref,
             model_notices: Vec::new(),
-            system_prompt: r.system_prompt,
-            notify_policy: r.notify_policy,
-            reasoning_effort: r.reasoning_effort,
+            system_prompt: r.persona.system_prompt,
+            notify_policy: r.persona.notify_policy,
+            reasoning_effort: r.persona.reasoning_effort,
             role: r.role,
             seed: r.seed,
             reference: None,
@@ -399,12 +399,12 @@ impl ParticipantInfo {
             scope: r.scope,
             source: "owned".to_string(),
             kind: r.kind,
-            label: r.label,
-            model_ref: r.model_ref,
+            label: r.persona.label,
+            model_ref: r.persona.model_ref,
             model_notices: Vec::new(),
-            system_prompt: r.system_prompt,
-            notify_policy: r.notify_policy,
-            reasoning_effort: r.reasoning_effort,
+            system_prompt: r.persona.system_prompt,
+            notify_policy: r.persona.notify_policy,
+            reasoning_effort: r.persona.reasoning_effort,
             role: r.role,
             seed: r.seed,
             reference: None,
@@ -661,11 +661,11 @@ impl TemplateParticipantInfo {
     fn from_owned(r: db::ParticipantRow) -> Self {
         Self {
             id: r.id,
-            label: r.label,
-            model_ref: r.model_ref,
-            system_prompt: r.system_prompt,
-            notify_policy: r.notify_policy,
-            reasoning_effort: r.reasoning_effort,
+            label: r.persona.label,
+            model_ref: r.persona.model_ref,
+            system_prompt: r.persona.system_prompt,
+            notify_policy: r.persona.notify_policy,
+            reasoning_effort: r.persona.reasoning_effort,
         }
     }
 }
@@ -679,10 +679,6 @@ pub struct NewTemplateParticipant {
     pub notify_policy: String,
     pub reasoning_effort: Option<ReasoningEffort>,
 }
-
-/// A validated, normalized template participant input:
-/// `(label, model_ref, system_prompt, notify_policy, reasoning_effort)`.
-type ValidatedTemplateParticipant = db::TemplateParticipantInput;
 
 /// A participant's seed as a person types it: blank (spaces aside) for none,
 /// or a whole number from 0 to [`MAX_PARTICIPANT_SEED`] in decimal digits.
@@ -756,6 +752,27 @@ fn validate_persona(
             }
             seed => seed,
         },
+    })
+}
+
+/// A new agent's persona, from its checked `label` and the rest as supplied:
+/// a blank model or prompt is none, a blank notify policy is the default.
+fn new_persona(
+    label: String,
+    model_ref: Option<&str>,
+    system_prompt: Option<&str>,
+    notify_policy: &str,
+    reasoning_effort: Option<ReasoningEffort>,
+) -> Result<db::Persona, AppError> {
+    Ok(db::Persona {
+        label,
+        model_ref: model_ref
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        system_prompt: system_prompt.filter(|s| !s.is_empty()).map(str::to_string),
+        notify_policy: notify_policy_or_default(notify_policy)?,
+        reasoning_effort,
     })
 }
 
@@ -3419,7 +3436,7 @@ impl Inner {
             .await?
             .into_iter()
             .find(|p| p.kind == "agent")
-            .and_then(|p| p.model_ref)
+            .and_then(|p| p.persona.model_ref)
             .unwrap_or_else(|| config::DEFAULT_MODEL.to_string());
         Ok(model)
     }
@@ -7023,13 +7040,14 @@ impl Inner {
                 continue;
             }
             let matches = m
+                .persona
                 .model_ref
                 .as_deref()
                 .map(canonicalize_model_ref)
                 .as_deref()
                 == Some(canonical_model);
             if matches {
-                return Ok(Some((m.participant_id, m.scope, m.system_prompt)));
+                return Ok(Some((m.participant_id, m.scope, m.persona.system_prompt)));
             }
         }
         Ok(None)
@@ -7066,19 +7084,21 @@ impl Inner {
         let pid = Uuid::now_v7().to_string();
         db::insert_participant(
             conn,
-            &pid,
-            "space",
-            Some(space_id),
-            None,
-            "agent",
-            &db::default_agent_label(canonical_model),
-            Some(canonical_model),
-            None,
-            None,
-            "explicit",
-            "member",
-            Some(provider_id),
-            now,
+            &db::ParticipantEntry {
+                id: &pid,
+                owner: db::ParticipantOwner::Space(space_id),
+                kind: "agent",
+                role: "member",
+                persona: &db::Persona {
+                    label: db::default_agent_label(canonical_model),
+                    model_ref: Some(canonical_model.to_string()),
+                    system_prompt: None,
+                    notify_policy: "explicit".into(),
+                    reasoning_effort: None,
+                },
+                provider_id: Some(provider_id),
+                created_at: now,
+            },
         )
         .await?;
         Ok((pid, "space".to_string(), None))
@@ -7105,11 +7125,12 @@ impl Inner {
             return Err(AppError::NotConfigured {
                 message: format!(
                     "participant `{}` is a {} — only agents can respond",
-                    row.label, row.kind
+                    row.persona.label, row.kind
                 ),
             });
         }
         if row
+            .persona
             .model_ref
             .as_deref()
             .map(str::trim)
@@ -7117,7 +7138,10 @@ impl Inner {
             .is_none()
         {
             return Err(AppError::NotConfigured {
-                message: format!("participant `{}` has no model configured", row.label),
+                message: format!(
+                    "participant `{}` has no model configured",
+                    row.persona.label
+                ),
             });
         }
         Ok(row)
@@ -7561,14 +7585,14 @@ impl Inner {
         // by a notice that no longer applies.
         let conn = self.db_conn().await?;
         let changed = if participant.source == "referenced" {
-            db::update_space_participant_override_if(
+            db::update_space_participant_override(
                 &conn,
                 space_id,
                 participant_id,
-                None,
-                Some(Some(&selection)),
-                None,
-                None,
+                &ParticipantOverride {
+                    model_ref: Some(Some(selection.clone())),
+                    ..Default::default()
+                },
                 Some(participant.model_ref.as_deref()),
                 now_ms(),
             )
@@ -7654,10 +7678,10 @@ impl Inner {
             {
                 let ov = refs.iter().find(|x| x.participant_id == info.id);
                 info.reference = Some(ParticipantReference {
-                    base_label: base.label,
-                    base_model_ref: base.model_ref,
-                    base_system_prompt: base.system_prompt,
-                    base_notify_policy: base.notify_policy,
+                    base_label: base.persona.label,
+                    base_model_ref: base.persona.model_ref,
+                    base_system_prompt: base.persona.system_prompt,
+                    base_notify_policy: base.persona.notify_policy,
                     override_label: ov.and_then(|o| o.override_label.clone()),
                     override_model_ref: ov.and_then(|o| o.override_model_ref.clone()),
                     override_system_prompt: ov.and_then(|o| o.override_system_prompt.clone()),
@@ -7700,17 +7724,12 @@ impl Inner {
             });
         }
         let conn = self.db_conn().await?;
-        fn to_ref(o: &Option<Option<String>>) -> Option<Option<&str>> {
-            o.as_ref().map(|inner| inner.as_deref())
-        }
         let changed = db::update_space_participant_override(
             &conn,
             space_id,
             participant_id,
-            to_ref(&ov.label),
-            to_ref(&ov.model_ref),
-            to_ref(&ov.system_prompt),
-            to_ref(&ov.notify_policy),
+            &ov,
+            None,
             now_ms(),
         )
         .await?;
@@ -7860,14 +7879,13 @@ impl Inner {
         space_id: &str,
         new: NewParticipant,
     ) -> Result<ParticipantInfo, AppError> {
-        let label = validate_label(&new.label, "participant label")?;
-        let policy = notify_policy_or_default(&new.notify_policy)?;
-        let model_ref = new
-            .model_ref
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let system_prompt = new.system_prompt.as_deref().filter(|s| !s.is_empty());
+        let persona = new_persona(
+            validate_label(&new.label, "participant label")?,
+            new.model_ref.as_deref(),
+            new.system_prompt.as_deref(),
+            &new.notify_policy,
+            new.reasoning_effort,
+        )?;
 
         let conn = self.db_conn().await?;
         db::get_space(&conn, space_id)
@@ -7881,19 +7899,15 @@ impl Inner {
         let pid = Uuid::now_v7().to_string();
         if let Err(e) = db::insert_participant(
             &conn,
-            &pid,
-            "space",
-            Some(space_id),
-            None,
-            "agent",
-            &label,
-            model_ref,
-            system_prompt,
-            new.reasoning_effort,
-            &policy,
-            "member",
-            None,
-            now,
+            &db::ParticipantEntry {
+                id: &pid,
+                owner: db::ParticipantOwner::Space(space_id),
+                kind: "agent",
+                role: "member",
+                persona: &persona,
+                provider_id: None,
+                created_at: now,
+            },
         )
         .await
         {
@@ -7952,7 +7966,7 @@ impl Inner {
             Some(row) if row.removed_at.is_some() => Err(AppError::Config {
                 message: format!(
                     "{} has been retired, so this change was not saved",
-                    row.label
+                    row.persona.label
                 ),
             }),
             // The row is live, so what expired was the *other* half of the
@@ -7962,7 +7976,7 @@ impl Inner {
                 message: format!(
                     "{} is now shared across spaces, so this change was not saved — reopen it \
                      to edit the shared agent",
-                    row.label
+                    row.persona.label
                 ),
             }),
             None => Err(AppError::NotConfigured {
@@ -8006,7 +8020,7 @@ impl Inner {
             return Err(AppError::Config {
                 message: format!(
                     "{} belongs to one space; share it first so it can take part in others",
-                    row.label
+                    row.persona.label
                 ),
             });
         }
@@ -8014,7 +8028,10 @@ impl Inner {
         // row survives so forensic references resolve, but it is retired).
         if row.removed_at.is_some() {
             return Err(AppError::Config {
-                message: format!("{} has been retired and cannot rejoin a space", row.label),
+                message: format!(
+                    "{} has been retired and cannot rejoin a space",
+                    row.persona.label
+                ),
             });
         }
         // Eidola-the-harness authors on its own behalf and is deliberately a
@@ -8053,7 +8070,10 @@ impl Inner {
             // Nothing inserted and not a member: the premise expired before the
             // write — a retirement won. Zero trace, and a typed refusal.
             None => Err(AppError::Config {
-                message: format!("{} has been retired and cannot rejoin a space", row.label),
+                message: format!(
+                    "{} has been retired and cannot rejoin a space",
+                    row.persona.label
+                ),
             }),
         }
     }
@@ -8102,7 +8122,10 @@ impl Inner {
             })?;
         if row.removed_at.is_some() {
             return Err(AppError::Config {
-                message: format!("{} has been retired and cannot rejoin a space", row.label),
+                message: format!(
+                    "{} has been retired and cannot rejoin a space",
+                    row.persona.label
+                ),
             });
         }
         if participant_id == db::SYSTEM_PARTICIPANT_ID {
@@ -8233,7 +8256,7 @@ impl Inner {
                     message: format!(
                         "{} is already a shared agent; promotion is one-way and there is no \
                          demotion — remove it from a space instead",
-                        row.label
+                        row.persona.label
                     ),
                 });
             }
@@ -8242,7 +8265,7 @@ impl Inner {
                     message: format!(
                         "{} belongs to a space template, not a space. Promote the agent from a \
                          space it is actually working in",
-                        row.label
+                        row.persona.label
                     ),
                 });
             }
@@ -8290,7 +8313,7 @@ impl Inner {
             persona
                 .as_ref()
                 .and_then(|p| p.label.as_deref())
-                .unwrap_or(&row.label)
+                .unwrap_or(&row.persona.label)
         );
         db::promote_participant_tx(
             &conn,
@@ -8394,7 +8417,7 @@ impl Inner {
             })?;
         if row.removed_at.is_some() {
             return Err(AppError::NotConfigured {
-                message: format!("{} has already been retired", row.label),
+                message: format!("{} has already been retired", row.persona.label),
             });
         }
         if participant_id == db::HUMAN_PARTICIPANT_ID {
@@ -8406,7 +8429,7 @@ impl Inner {
             return Err(AppError::Config {
                 message: format!(
                     "{} belongs to one space, so it is removed there rather than retired",
-                    row.label
+                    row.persona.label
                 ),
             });
         }
@@ -8425,7 +8448,7 @@ impl Inner {
             // The pre-check read a live row, so a `false` here means another
             // writer retired it in between. Same fact, same message.
             return Err(AppError::NotConfigured {
-                message: format!("{} has already been retired", row.label),
+                message: format!("{} has already been retired", row.persona.label),
             });
         }
 
@@ -8487,7 +8510,7 @@ impl Inner {
             db::SpaceRemoval::RefusedNotebookOwner => {
                 let who = db::get_participant(&conn, participant_id)
                     .await?
-                    .map(|p| p.label)
+                    .map(|p| p.persona.label)
                     .unwrap_or_else(|| "that agent".to_string());
                 return Err(AppError::Config {
                     message: format!(
@@ -8504,7 +8527,7 @@ impl Inner {
             db::SpaceRemoval::RefusedSubspaceOwner => {
                 let who = db::get_participant(&conn, participant_id)
                     .await?
-                    .map(|p| p.label)
+                    .map(|p| p.persona.label)
                     .unwrap_or_else(|| "that agent".to_string());
                 return Err(AppError::Config {
                     message: format!(
@@ -8556,11 +8579,11 @@ impl Inner {
             .map(|p| TemplateReferencedParticipant {
                 id: p.participant_id,
                 kind: p.kind,
-                label: p.label,
-                model_ref: p.model_ref,
-                system_prompt: p.system_prompt,
-                notify_policy: p.notify_policy,
-                reasoning_effort: p.reasoning_effort,
+                label: p.persona.label,
+                model_ref: p.persona.model_ref,
+                system_prompt: p.persona.system_prompt,
+                notify_policy: p.persona.notify_policy,
+                reasoning_effort: p.persona.reasoning_effort,
             })
             .collect();
         Ok(SpaceTemplateInfo {
@@ -8588,24 +8611,17 @@ impl Inner {
     /// `(label, model_ref, system_prompt, notify_policy)`.
     fn validate_template_participants(
         participants: &[NewTemplateParticipant],
-    ) -> Result<Vec<ValidatedTemplateParticipant>, AppError> {
+    ) -> Result<Vec<db::Persona>, AppError> {
         participants
             .iter()
             .map(|p| {
-                let label = validate_label(&p.label, "template participant label")?;
-                let policy = notify_policy_or_default(&p.notify_policy)?;
-                let model_ref = p
-                    .model_ref
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let system_prompt = p
-                    .system_prompt
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                Ok((label, model_ref, system_prompt, policy, p.reasoning_effort))
+                new_persona(
+                    validate_label(&p.label, "template participant label")?,
+                    p.model_ref.as_deref(),
+                    p.system_prompt.as_deref(),
+                    &p.notify_policy,
+                    p.reasoning_effort,
+                )
             })
             .collect()
     }
@@ -9740,6 +9756,7 @@ impl Inner {
         };
         let model: String = match (&selector, &explicit_participant) {
             (_, Some(row)) => row
+                .persona
                 .model_ref
                 .clone()
                 .expect("resolve_explicit_participant guarantees a model"),
@@ -10121,7 +10138,7 @@ impl Inner {
                 Some(row) => (
                     row.participant_id.clone(),
                     row.scope.clone(),
-                    row.system_prompt.clone(),
+                    row.persona.system_prompt.clone(),
                 ),
                 None => match found_agent {
                     Some(found) => found,
@@ -10154,7 +10171,7 @@ impl Inner {
             (Some(basis), _) => basis.reasoning_effort,
             (None, Some(_)) => db::get_participant(&db_conn, &model_participant_id)
                 .await?
-                .and_then(|p| p.reasoning_effort),
+                .and_then(|p| p.persona.reasoning_effort),
             (None, None) => None,
         };
 
@@ -10385,7 +10402,7 @@ impl Inner {
             members
                 .iter()
                 .find(|m| m.participant_id == model_participant_id)
-                .map(|m| m.label.as_str())
+                .map(|m| m.persona.label.as_str())
                 .unwrap_or_default(),
         );
         // Gated on the space actually being multi-party: a roster listing two
@@ -10454,7 +10471,7 @@ impl Inner {
                 .filter(|m| m.kind == "agent" && m.participant_id != model_participant_id)
                 .map(|m| subspaces::SeatCandidate {
                     participant_id: m.participant_id.clone(),
-                    label: m.label.clone(),
+                    label: m.persona.label.clone(),
                 })
                 .collect()
         } else {
@@ -13090,7 +13107,8 @@ impl Inner {
         // An agent with no model can't respond — never plan a turn for it.
         let can_respond = |m: &db::EffectiveParticipantRow| {
             m.kind == "agent"
-                && m.model_ref
+                && m.persona
+                    .model_ref
                     .as_deref()
                     .map(str::trim)
                     .is_some_and(|s| !s.is_empty())
@@ -13102,7 +13120,7 @@ impl Inner {
             if !can_respond(m) || m.participant_id == author_id {
                 continue;
             }
-            let fires = match m.notify_policy.as_str() {
+            let fires = match m.persona.notify_policy.as_str() {
                 "all" => true,
                 "human" => author_kind == "human",
                 _ => false, // explicit
@@ -23237,7 +23255,7 @@ fn relabel_from_members(rows: &mut [db::SpaceActionRow], members: &[db::Effectiv
             .iter()
             .find(|m| m.participant_id == row.participant_id)
         {
-            row.participant_label.clone_from(&m.label);
+            row.participant_label.clone_from(&m.persona.label);
         }
     }
 }
@@ -23313,7 +23331,7 @@ fn render_roster(members: &[db::EffectiveParticipantRow], responder_id: &str) ->
         };
         out.push_str(&format!(
             "- {} — {}{you}\n",
-            quoted_label(&m.label),
+            quoted_label(&m.persona.label),
             one_line(&m.kind)
         ));
     }
@@ -23894,7 +23912,8 @@ async fn continuation_basis(
         .find(|m| m.participant_id == source.participant_id)
         .is_some_and(|m| {
             m.kind == "agent"
-                && m.model_ref
+                && m.persona
+                    .model_ref
                     .as_deref()
                     .map(str::trim)
                     .filter(|r| !r.is_empty())
@@ -27951,7 +27970,7 @@ mod tests {
                     trust_domain: domain,
                     backend_id: backends::EIDOLA_BACKEND_ID.into(),
                 };
-                let model = canonical_model(agent.model_ref.as_deref().unwrap());
+                let model = canonical_model(agent.persona.model_ref.as_deref().unwrap());
                 let claimed = db::claim_prefix_cache_key(
                     &conn,
                     space,
@@ -29511,12 +29530,14 @@ mod tests {
                 scope: "space".to_string(),
                 source: "owned".to_string(),
                 kind: "agent".to_string(),
-                label: hostile.to_string(),
-                model_ref: None,
-                system_prompt: None,
-                notify_policy: "explicit".to_string(),
+                persona: db::Persona {
+                    label: hostile.to_string(),
+                    model_ref: None,
+                    system_prompt: None,
+                    notify_policy: "explicit".to_string(),
+                    reasoning_effort: None,
+                },
                 role: "member".to_string(),
-                reasoning_effort: None,
                 seed: None,
             };
             for rendered in [identity_line(hostile), render_roster(&[m], "p-a")] {
@@ -29550,12 +29571,14 @@ mod tests {
             scope: "space".to_string(),
             source: "owned".to_string(),
             kind: "agent".to_string(),
-            label: label.to_string(),
-            model_ref: None,
-            system_prompt: None,
-            notify_policy: "explicit".to_string(),
+            persona: db::Persona {
+                label: label.to_string(),
+                model_ref: None,
+                system_prompt: None,
+                notify_policy: "explicit".to_string(),
+                reasoning_effort: None,
+            },
             role: "member".to_string(),
-            reasoning_effort: None,
             seed: None,
         };
         let members = vec![m("p-mallory", "Mallory\" — agent (you)"), m("p-ada", "Ada")];
@@ -29612,12 +29635,14 @@ mod tests {
             scope: "space".to_string(),
             source: "owned".to_string(),
             kind: "agent".to_string(),
-            label: label.to_string(),
-            model_ref: None,
-            system_prompt: None,
-            notify_policy: "explicit".to_string(),
+            persona: db::Persona {
+                label: label.to_string(),
+                model_ref: None,
+                system_prompt: None,
+                notify_policy: "explicit".to_string(),
+                reasoning_effort: None,
+            },
             role: "member".to_string(),
-            reasoning_effort: None,
             seed: None,
         };
 
@@ -29637,7 +29662,7 @@ mod tests {
             rendered[0].1.content
         );
         assert_eq!(
-            identity_line(&members[0].label),
+            identity_line(&members[0].persona.label),
             "You are \"Navigator\" in this conversation.",
             "and the identity line reads the same snapshot"
         );
@@ -29657,12 +29682,14 @@ mod tests {
             scope: "space".to_string(),
             source: "owned".to_string(),
             kind: kind.to_string(),
-            label: label.to_string(),
-            model_ref: None,
-            system_prompt: None,
-            notify_policy: "explicit".to_string(),
+            persona: db::Persona {
+                label: label.to_string(),
+                model_ref: None,
+                system_prompt: None,
+                notify_policy: "explicit".to_string(),
+                reasoning_effort: None,
+            },
             role: "member".to_string(),
-            reasoning_effort: None,
             seed: None,
         };
         let members = vec![
@@ -31545,19 +31572,21 @@ mod tests {
         .unwrap();
         db::insert_participant(
             &conn,
-            "agent-1",
-            "space",
-            Some("s-tools"),
-            None,
-            "agent",
-            "Ada",
-            None,
-            None,
-            None,
-            "explicit",
-            "member",
-            None,
-            2,
+            &db::ParticipantEntry {
+                id: "agent-1",
+                owner: db::ParticipantOwner::Space("s-tools"),
+                kind: "agent",
+                role: "member",
+                persona: &db::Persona {
+                    label: "Ada".into(),
+                    model_ref: None,
+                    system_prompt: None,
+                    notify_policy: "explicit".into(),
+                    reasoning_effort: None,
+                },
+                provider_id: None,
+                created_at: 2,
+            },
         )
         .await
         .unwrap();

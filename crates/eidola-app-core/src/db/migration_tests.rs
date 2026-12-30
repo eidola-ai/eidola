@@ -970,11 +970,11 @@ async fn a_v0_1_1_profiles_agents_keep_their_models_reasoning() {
     let ada = get_participant(&conn, "ada").await.unwrap().unwrap();
     assert_eq!(
         (
-            ada.label.as_str(),
-            ada.model_ref.as_deref(),
-            ada.system_prompt.as_deref(),
-            ada.notify_policy.as_str(),
-            ada.reasoning_effort,
+            ada.persona.label.as_str(),
+            ada.persona.model_ref.as_deref(),
+            ada.persona.system_prompt.as_deref(),
+            ada.persona.notify_policy.as_str(),
+            ada.persona.reasoning_effort,
         ),
         ("Ada", Some("qwen@eidola"), Some("Be brief."), "human", None)
     );
@@ -990,10 +990,10 @@ async fn a_v0_1_1_profiles_agents_keep_their_models_reasoning() {
             .unwrap()
     );
     let ada = get_participant(&conn, "ada").await.unwrap().unwrap();
-    assert_eq!(ada.reasoning_effort, Some(ReasoningEffort::High));
+    assert_eq!(ada.persona.reasoning_effort, Some(ReasoningEffort::High));
     assert!(set(None).apply(&conn, "ada", 5).await.unwrap());
     let ada = get_participant(&conn, "ada").await.unwrap().unwrap();
-    assert_eq!(ada.reasoning_effort, None);
+    assert_eq!(ada.persona.reasoning_effort, None);
     // Only OpenAI's levels are stored.
     assert!(
         conn.execute(
@@ -1063,8 +1063,8 @@ async fn a_v0_1_1_profile_keeps_its_wallet_and_its_participants_unseeded() {
     let agent = get_participant(&conn, "agent").await.unwrap().unwrap();
     assert_eq!(
         (
-            agent.label.as_str(),
-            agent.system_prompt.as_deref(),
+            agent.persona.label.as_str(),
+            agent.persona.system_prompt.as_deref(),
             agent.seed
         ),
         ("Critic", Some("Be terse."), None)

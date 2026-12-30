@@ -3370,19 +3370,21 @@ pub async fn ensure_participant(
     let id = uuid::Uuid::now_v7().to_string();
     insert_participant(
         conn,
-        &id,
-        "global",
-        None,
-        None,
-        kind,
-        label,
-        None,
-        None,
-        None,
-        "explicit",
-        "member",
-        provider_id,
-        created_at,
+        &ParticipantEntry {
+            id: &id,
+            owner: ParticipantOwner::Global,
+            kind,
+            role: "member",
+            persona: &Persona {
+                label: label.to_string(),
+                model_ref: None,
+                system_prompt: None,
+                notify_policy: "explicit".to_string(),
+                reasoning_effort: None,
+            },
+            provider_id,
+            created_at,
+        },
     )
     .await?;
     Ok(id)
@@ -4350,7 +4352,10 @@ pub(crate) async fn test_insert_space_capability(
 /// one. An agent without one is skipped by every planner
 /// (`Inner::mechanical_plan`), so seating it schedules nothing.
 fn has_model(p: &ParticipantRow) -> bool {
-    p.model_ref.as_deref().is_some_and(|m| !m.trim().is_empty())
+    p.persona
+        .model_ref
+        .as_deref()
+        .is_some_and(|m| !m.trim().is_empty())
 }
 
 /// Everything a spawn needs, with every id already minted by the caller so the
@@ -4517,7 +4522,7 @@ async fn spawn_subspace_tx_body(
     if !has_model(&owner) {
         refuse!(SpawnRefusal::NoModelConfigured {
             participant_id: plan.owner_participant_id.to_string(),
-            label: Some(owner.label.clone()),
+            label: Some(owner.persona.label.clone()),
         });
     }
 
@@ -4620,13 +4625,13 @@ async fn spawn_subspace_tx_body(
                 if !is_space_member(conn, plan.parent_space_id, id).await? {
                     refuse!(SpawnRefusal::ParticipantHasLeft {
                         participant_id: id.to_string(),
-                        label: Some(p.label.clone()),
+                        label: Some(p.persona.label.clone()),
                     });
                 }
                 if !has_model(&p) {
                     refuse!(SpawnRefusal::NoModelConfigured {
                         participant_id: id.to_string(),
-                        label: Some(p.label.clone()),
+                        label: Some(p.persona.label.clone()),
                     });
                 }
             }
@@ -4659,7 +4664,7 @@ async fn spawn_subspace_tx_body(
     let title = plan
         .title
         .map(str::to_string)
-        .unwrap_or_else(|| owner.label.clone());
+        .unwrap_or_else(|| owner.persona.label.clone());
 
     // ---- writes -----------------------------------------------------------
     //
@@ -4708,12 +4713,7 @@ async fn spawn_subspace_tx_body(
     // so this decides one thing only: who a post in this room wakes.
     insert_participant_ref(
         conn,
-        "space_participant",
-        "space_id",
-        plan.space_id,
-        plan.owner_participant_id,
-        "owner",
-        plan.now,
+        RosterOwner::Space(plan.space_id),
         &ParticipantRefRow {
             participant_id: plan.owner_participant_id.to_string(),
             role: "owner".to_string(),
@@ -4729,12 +4729,7 @@ async fn spawn_subspace_tx_body(
     for id in plan.participant_ids {
         insert_participant_ref(
             conn,
-            "space_participant",
-            "space_id",
-            plan.space_id,
-            id,
-            "member",
-            plan.now,
+            RosterOwner::Space(plan.space_id),
             &ParticipantRefRow {
                 participant_id: id.to_string(),
                 role: "member".to_string(),
@@ -4814,6 +4809,19 @@ async fn spawn_subspace_tx_body(
 // config of a referenced global is COALESCE(override, global config).
 // ---------------------------------------------------------------------------
 
+/// How a participant takes part: what a template, a space or the library gives
+/// an agent, and what a copy between them carries. Its **seed** is not here:
+/// a copy deliberately does not take it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Persona {
+    pub label: String,
+    pub model_ref: Option<String>,
+    pub system_prompt: Option<String>,
+    pub notify_policy: String,
+    /// The reasoning level its turns ask for; `None` = the model's default.
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
 /// A participant's own row — the config lives here (scope-owned).
 #[derive(Clone, Debug)]
 pub struct ParticipantRow {
@@ -4822,14 +4830,9 @@ pub struct ParticipantRow {
     pub owner_space_id: Option<String>,
     pub owner_template_id: Option<String>,
     pub kind: String,
-    pub label: String,
-    pub model_ref: Option<String>,
-    pub system_prompt: Option<String>,
-    pub notify_policy: String,
+    pub persona: Persona,
     pub role: String,
     pub removed_at: Option<i64>,
-    /// The reasoning level its turns ask for; `None` = the model's default.
-    pub reasoning_effort: Option<ReasoningEffort>,
     /// The sampler seed the participant's own turns are sent with
     /// ([`read_seed`]).
     pub seed: Option<u32>,
@@ -4846,13 +4849,9 @@ pub struct EffectiveParticipantRow {
     pub scope: String,
     pub source: String,
     pub kind: String,
-    pub label: String,
-    pub model_ref: Option<String>,
-    pub system_prompt: Option<String>,
-    pub notify_policy: String,
+    /// Every field but the reasoning effort may be a membership's override.
+    pub persona: Persona,
     pub role: String,
-    /// The participant row's own: no membership overrides it.
-    pub reasoning_effort: Option<ReasoningEffort>,
     /// The participant row's own seed: a sampling setting, with no
     /// per-membership override.
     pub seed: Option<u32>,
@@ -4917,32 +4916,39 @@ fn read_seed(row: &turso::Row, index: usize) -> Result<Option<u32>, AppError> {
         .transpose()
 }
 
-/// Insert a participant row with an explicit scope + owner. `provider_id` is
-/// transport/forensic linkage (not a mirrored config column); copied instances
-/// carry `None`.
+/// Who a participant row belongs to: its scope, and the space or template that
+/// owns it.
+#[derive(Clone, Copy, Debug)]
+pub enum ParticipantOwner<'a> {
+    /// The shared library.
+    Global,
+    Space(&'a str),
+    Template(&'a str),
+}
+
+/// A participant row to insert.
+pub struct ParticipantEntry<'a> {
+    pub id: &'a str,
+    pub owner: ParticipantOwner<'a>,
+    pub kind: &'a str,
+    pub role: &'a str,
+    pub persona: &'a Persona,
+    /// Transport/forensic linkage, not configuration: a copied row has none.
+    pub provider_id: Option<&'a str>,
+    pub created_at: i64,
+}
+
+/// Insert a participant row.
 ///
-/// A `scope = 'space'` row **stamps its owner space** — a space's agent roster
+/// A row a space owns **stamps its space** — a space's agent roster
 /// is part of its configuration footprint, and both doors that grow it (the
 /// roster's Add, and the model picker's mint of an agent for an unmatched
 /// model) are changes to the space. Instantiation uses this primitive too and
 /// takes its stamp back at the end of its own transaction, which is where the
 /// birth-vs-change distinction belongs (see [`instantiate_template`]).
-#[allow(clippy::too_many_arguments)]
 pub async fn insert_participant(
     conn: &Connection,
-    id: &str,
-    scope: &str,
-    owner_space_id: Option<&str>,
-    owner_template_id: Option<&str>,
-    kind: &str,
-    label: &str,
-    model_ref: Option<&str>,
-    system_prompt: Option<&str>,
-    reasoning_effort: Option<ReasoningEffort>,
-    notify_policy: &str,
-    role: &str,
-    provider_id: Option<&str>,
-    created_at: i64,
+    entry: &ParticipantEntry<'_>,
 ) -> Result<(), AppError> {
     // **Before the insert, not after.** turso autocommits each statement, so a
     // stamp written afterwards leaves a window in which the new participant is
@@ -4951,28 +4957,34 @@ pub async fn insert_participant(
     // nothing and the roster change is simply gone. Marking first can only
     // over-mark (a failed insert leaves a space nothing changed looking
     // touched), which costs a listing row.
-    if let Some(space_id) = owner_space_id.filter(|_| scope == "space") {
-        touch_space(conn, space_id, created_at).await?;
+    if let ParticipantOwner::Space(space_id) = entry.owner {
+        touch_space(conn, space_id, entry.created_at).await?;
     }
+    let (scope, owner_space_id, owner_template_id) = match entry.owner {
+        ParticipantOwner::Global => ("global", None, None),
+        ParticipantOwner::Space(id) => ("space", Some(id), None),
+        ParticipantOwner::Template(id) => ("template", None, Some(id)),
+    };
+    let persona = entry.persona;
     conn.execute(
         "INSERT INTO participant \
          (id, scope, owner_space_id, owner_template_id, kind, label, model_ref, \
           system_prompt, notify_policy, role, provider_id, created_at, reasoning_effort) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         (
-            Value::Text(id.to_string()),
+            Value::Text(entry.id.to_string()),
             Value::Text(scope.to_string()),
             opt_str(owner_space_id),
             opt_str(owner_template_id),
-            Value::Text(kind.to_string()),
-            Value::Text(label.to_string()),
-            opt_str(model_ref),
-            opt_str(system_prompt),
-            Value::Text(notify_policy.to_string()),
-            Value::Text(role.to_string()),
-            opt_str(provider_id),
-            Value::Integer(created_at),
-            opt_str(reasoning_effort.map(ReasoningEffort::as_str)),
+            Value::Text(entry.kind.to_string()),
+            Value::Text(persona.label.clone()),
+            opt_text(&persona.model_ref),
+            opt_text(&persona.system_prompt),
+            Value::Text(persona.notify_policy.clone()),
+            Value::Text(entry.role.to_string()),
+            opt_str(entry.provider_id),
+            Value::Integer(entry.created_at),
+            opt_str(persona.reasoning_effort.map(ReasoningEffort::as_str)),
         ),
     )
     .await
@@ -4993,13 +5005,15 @@ fn participant_row(row: &turso::Row) -> Result<ParticipantRow, AppError> {
         owner_space_id: row.get::<Option<String>>(2).map_err(AppError::db)?,
         owner_template_id: row.get::<Option<String>>(3).map_err(AppError::db)?,
         kind: row.get::<String>(4).map_err(AppError::db)?,
-        label: row.get::<String>(5).map_err(AppError::db)?,
-        model_ref: row.get::<Option<String>>(6).map_err(AppError::db)?,
-        system_prompt: row.get::<Option<String>>(7).map_err(AppError::db)?,
-        notify_policy: row.get::<String>(8).map_err(AppError::db)?,
+        persona: Persona {
+            label: row.get::<String>(5).map_err(AppError::db)?,
+            model_ref: row.get::<Option<String>>(6).map_err(AppError::db)?,
+            system_prompt: row.get::<Option<String>>(7).map_err(AppError::db)?,
+            notify_policy: row.get::<String>(8).map_err(AppError::db)?,
+            reasoning_effort: effort_column(row, 11)?,
+        },
         role: row.get::<String>(9).map_err(AppError::db)?,
         removed_at: row.get::<Option<i64>>(10).map_err(AppError::db)?,
-        reasoning_effort: effort_column(row, 11)?,
         seed: read_seed(row, 12)?,
     })
 }
@@ -5152,7 +5166,7 @@ pub async fn list_space_owned_participants(
     conn: &Connection,
     space_id: &str,
 ) -> Result<Vec<ParticipantRow>, AppError> {
-    owned_participants(conn, "owner_space_id", space_id).await
+    owned_participants(conn, RosterOwner::Space(space_id)).await
 }
 
 /// Owned participants of a template (`scope='template'`, not removed).
@@ -5160,14 +5174,14 @@ pub async fn list_template_owned_participants(
     conn: &Connection,
     template_id: &str,
 ) -> Result<Vec<ParticipantRow>, AppError> {
-    owned_participants(conn, "owner_template_id", template_id).await
+    owned_participants(conn, RosterOwner::Template(template_id)).await
 }
 
 async fn owned_participants(
     conn: &Connection,
-    owner_col: &str,
-    owner_id: &str,
+    owner: RosterOwner<'_>,
 ) -> Result<Vec<ParticipantRow>, AppError> {
+    let owner_col = owner.owned_column();
     let sql = format!(
         "SELECT {PARTICIPANT_COLUMNS} \
          FROM participant WHERE {owner_col} = ?1 AND removed_at IS NULL \
@@ -5175,7 +5189,7 @@ async fn owned_participants(
     );
     let mut stmt = conn.prepare(&sql).await.map_err(AppError::db)?;
     let mut rows = stmt
-        .query((Value::Text(owner_id.to_string()),))
+        .query((Value::Text(owner.id().to_string()),))
         .await
         .map_err(AppError::db)?;
     let mut out = Vec::new();
@@ -5678,7 +5692,10 @@ async fn grant_space_membership_tx_body(
         })?;
     if row.removed_at.is_some() {
         return Err(AppError::Config {
-            message: format!("{} has been retired and cannot rejoin a space", row.label),
+            message: format!(
+                "{} has been retired and cannot rejoin a space",
+                row.persona.label
+            ),
         });
     }
     // A sub-space has exactly one owner and it is minted with the room. Asked
@@ -5716,7 +5733,7 @@ async fn grant_space_membership_tx_body(
             // twice (a second insert on the same key fails the transaction) —
             // `promote_participant`'s own rule, applied here.
             let grant = (space_id != home_space_id).then_some(MembershipGrant { space_id, role });
-            let notebook_title = format!("{} — notebook", row.label);
+            let notebook_title = format!("{} — notebook", row.persona.label);
             promote_participant_tx_body(
                 conn,
                 &Promotion {
@@ -5741,7 +5758,7 @@ async fn grant_space_membership_tx_body(
                 message: format!(
                     "{} belongs to a space template, not a space, so it cannot be given \
                      membership (scope: {other})",
-                    row.label
+                    row.persona.label
                 ),
             });
         }
@@ -6327,12 +6344,7 @@ async fn insert_space_participant(
 ) -> Result<(), AppError> {
     insert_participant_ref(
         conn,
-        "space_participant",
-        "space_id",
-        space_id,
-        participant_id,
-        role,
-        joined_at,
+        RosterOwner::Space(space_id),
         &ParticipantRefRow {
             participant_id: participant_id.to_string(),
             role: role.to_string(),
@@ -6434,16 +6446,44 @@ async fn ensure_space_participant(
     Ok(n > 0)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The space or template a set of participants belongs to.
+#[derive(Clone, Copy)]
+enum RosterOwner<'a> {
+    Space(&'a str),
+    Template(&'a str),
+}
+
+impl<'a> RosterOwner<'a> {
+    fn id(self) -> &'a str {
+        match self {
+            Self::Space(id) | Self::Template(id) => id,
+        }
+    }
+
+    /// The table its references to shared participants are in, and that table's
+    /// owner column.
+    fn references(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Space(_) => ("space_participant", "space_id"),
+            Self::Template(_) => ("space_template_participant", "template_id"),
+        }
+    }
+
+    /// The column naming it on the participant rows it owns.
+    fn owned_column(self) -> &'static str {
+        match self {
+            Self::Space(_) => "owner_space_id",
+            Self::Template(_) => "owner_template_id",
+        }
+    }
+}
+
+/// Write `reference` into `owner`'s roster. `ignore` leaves a participant
+/// already in it as it stands.
 async fn insert_participant_ref(
     conn: &Connection,
-    table: &str,
-    owner_col: &str,
-    owner_id: &str,
-    participant_id: &str,
-    role: &str,
-    joined_at: i64,
-    overrides: &ParticipantRefRow,
+    owner: RosterOwner<'_>,
+    reference: &ParticipantRefRow,
     ignore: bool,
 ) -> Result<(), AppError> {
     // A space's membership is part of its configuration footprint, so a join
@@ -6451,9 +6491,10 @@ async fn insert_participant_ref(
     // before the insert for the ordering reason `update_participant_config`
     // states; instantiation's own copies are un-stamped wholesale at the end of
     // its transaction, so birth is still pristine.
-    if table == "space_participant" {
-        touch_space(conn, owner_id, joined_at).await?;
+    if let RosterOwner::Space(space_id) = owner {
+        touch_space(conn, space_id, reference.joined_at).await?;
     }
+    let (table, owner_col) = owner.references();
     let verb = if ignore { "INSERT OR IGNORE" } else { "INSERT" };
     let sql = format!(
         "{verb} INTO {table} \
@@ -6464,14 +6505,14 @@ async fn insert_participant_ref(
     conn.execute(
         &sql,
         (
-            Value::Text(owner_id.to_string()),
-            Value::Text(participant_id.to_string()),
-            Value::Text(role.to_string()),
-            Value::Integer(joined_at),
-            opt_text(&overrides.override_label),
-            opt_text(&overrides.override_model_ref),
-            opt_text(&overrides.override_system_prompt),
-            opt_text(&overrides.override_notify_policy),
+            Value::Text(owner.id().to_string()),
+            Value::Text(reference.participant_id.clone()),
+            Value::Text(reference.role.clone()),
+            Value::Integer(reference.joined_at),
+            opt_text(&reference.override_label),
+            opt_text(&reference.override_model_ref),
+            opt_text(&reference.override_system_prompt),
+            opt_text(&reference.override_notify_policy),
         ),
     )
     .await
@@ -6491,45 +6532,16 @@ async fn insert_participant_ref(
 /// retired) is refused rather than parked in columns nothing reads, which is
 /// what keeps "your write was refused" from meaning "your write is waiting to
 /// reappear".
-#[allow(clippy::too_many_arguments)]
+///
+/// `model_premise` is the model the caller believed the membership resolves to
+/// (`COALESCE(override, base)`): `Some` makes a membership whose effective model
+/// has since changed strike nothing, so a write derived from that model (the
+/// newer-weights switch) cannot overwrite a newer choice.
 pub async fn update_space_participant_override(
     conn: &Connection,
     space_id: &str,
     participant_id: &str,
-    override_label: Option<Option<&str>>,
-    override_model_ref: Option<Option<&str>>,
-    override_system_prompt: Option<Option<&str>>,
-    override_notify_policy: Option<Option<&str>>,
-    now: i64,
-) -> Result<bool, AppError> {
-    update_space_participant_override_if(
-        conn,
-        space_id,
-        participant_id,
-        override_label,
-        override_model_ref,
-        override_system_prompt,
-        override_notify_policy,
-        None,
-        now,
-    )
-    .await
-}
-
-/// [`update_space_participant_override`], also conditioned on the model the
-/// caller believed the membership resolves to (`COALESCE(override, base)`):
-/// `Some` makes a membership whose effective model has since changed strike
-/// nothing, so a write derived from that model (the newer-weights switch)
-/// cannot overwrite a newer choice.
-#[allow(clippy::too_many_arguments)]
-pub async fn update_space_participant_override_if(
-    conn: &Connection,
-    space_id: &str,
-    participant_id: &str,
-    override_label: Option<Option<&str>>,
-    override_model_ref: Option<Option<&str>>,
-    override_system_prompt: Option<Option<&str>>,
-    override_notify_policy: Option<Option<&str>>,
+    write: &crate::ParticipantOverride,
     model_premise: Option<Option<&str>>,
     now: i64,
 ) -> Result<bool, AppError> {
@@ -6540,13 +6552,13 @@ pub async fn update_space_participant_override_if(
     ];
     let mut policy_param: Option<usize> = None;
     for (col, val) in [
-        ("override_label", override_label),
-        ("override_model_ref", override_model_ref),
-        ("override_system_prompt", override_system_prompt),
-        ("override_notify_policy", override_notify_policy),
+        ("override_label", &write.label),
+        ("override_model_ref", &write.model_ref),
+        ("override_system_prompt", &write.system_prompt),
+        ("override_notify_policy", &write.notify_policy),
     ] {
         if let Some(inner) = val {
-            params.push(opt_str(inner));
+            params.push(opt_text(inner));
             sets.push(format!("{col} = ?{}", params.len()));
             if col == "override_notify_policy" {
                 policy_param = Some(params.len());
@@ -6624,18 +6636,7 @@ pub async fn insert_template_participant(
     template_id: &str,
     r: &ParticipantRefRow,
 ) -> Result<(), AppError> {
-    insert_participant_ref(
-        conn,
-        "space_template_participant",
-        "template_id",
-        template_id,
-        &r.participant_id,
-        &r.role,
-        r.joined_at,
-        r,
-        false,
-    )
-    .await
+    insert_participant_ref(conn, RosterOwner::Template(template_id), r, false).await
 }
 
 /// What [`remove_space_participant_tx`] did — decided by the write, not by the
@@ -6936,7 +6937,7 @@ pub async fn list_space_participant_refs(
     conn: &Connection,
     space_id: &str,
 ) -> Result<Vec<ParticipantRefRow>, AppError> {
-    list_participant_refs(conn, "space_participant", "space_id", space_id).await
+    list_participant_refs(conn, RosterOwner::Space(space_id)).await
 }
 
 /// The live reference rows of a template, for copying.
@@ -6944,21 +6945,14 @@ pub async fn list_template_participant_refs(
     conn: &Connection,
     template_id: &str,
 ) -> Result<Vec<ParticipantRefRow>, AppError> {
-    list_participant_refs(
-        conn,
-        "space_template_participant",
-        "template_id",
-        template_id,
-    )
-    .await
+    list_participant_refs(conn, RosterOwner::Template(template_id)).await
 }
 
 async fn list_participant_refs(
     conn: &Connection,
-    table: &str,
-    owner_col: &str,
-    owner_id: &str,
+    owner: RosterOwner<'_>,
 ) -> Result<Vec<ParticipantRefRow>, AppError> {
+    let (table, owner_col) = owner.references();
     let sql = format!(
         "SELECT participant_id, role, joined_at, override_label, override_model_ref, \
                 override_system_prompt, override_notify_policy \
@@ -6967,7 +6961,7 @@ async fn list_participant_refs(
     );
     let mut stmt = conn.prepare(&sql).await.map_err(AppError::db)?;
     let mut rows = stmt
-        .query((Value::Text(owner_id.to_string()),))
+        .query((Value::Text(owner.id().to_string()),))
         .await
         .map_err(AppError::db)?;
     let mut out = Vec::new();
@@ -6986,14 +6980,7 @@ pub async fn space_participants(
     conn: &Connection,
     space_id: &str,
 ) -> Result<Vec<EffectiveParticipantRow>, AppError> {
-    effective_participants(
-        conn,
-        "space_participant",
-        "space_id",
-        "owner_space_id",
-        space_id,
-    )
-    .await
+    effective_participants(conn, RosterOwner::Space(space_id)).await
 }
 
 /// The effective participants of a template (same shape as [`space_participants`]).
@@ -7001,23 +6988,16 @@ pub async fn template_participants(
     conn: &Connection,
     template_id: &str,
 ) -> Result<Vec<EffectiveParticipantRow>, AppError> {
-    effective_participants(
-        conn,
-        "space_template_participant",
-        "template_id",
-        "owner_template_id",
-        template_id,
-    )
-    .await
+    effective_participants(conn, RosterOwner::Template(template_id)).await
 }
 
 async fn effective_participants(
     conn: &Connection,
-    ref_table: &str,
-    owner_col: &str,
-    participant_owner_col: &str,
-    owner_id: &str,
+    owner: RosterOwner<'_>,
 ) -> Result<Vec<EffectiveParticipantRow>, AppError> {
+    let (ref_table, owner_col) = owner.references();
+    let participant_owner_col = owner.owned_column();
+    let owner_id = owner.id();
     // Two arms: owned rows (own config), then referenced globals
     // (COALESCE(override, config)). Wrapped so ORDER BY can reference the
     // unioned output columns cleanly. `?1`/`?2` are both the owner id.
@@ -7056,12 +7036,14 @@ async fn effective_participants(
             scope: row.get::<String>(1).map_err(AppError::db)?,
             source: row.get::<String>(2).map_err(AppError::db)?,
             kind: row.get::<String>(3).map_err(AppError::db)?,
-            label: row.get::<String>(4).map_err(AppError::db)?,
-            model_ref: row.get::<Option<String>>(5).map_err(AppError::db)?,
-            system_prompt: row.get::<Option<String>>(6).map_err(AppError::db)?,
-            notify_policy: row.get::<String>(7).map_err(AppError::db)?,
+            persona: Persona {
+                label: row.get::<String>(4).map_err(AppError::db)?,
+                model_ref: row.get::<Option<String>>(5).map_err(AppError::db)?,
+                system_prompt: row.get::<Option<String>>(6).map_err(AppError::db)?,
+                notify_policy: row.get::<String>(7).map_err(AppError::db)?,
+                reasoning_effort: effort_column(&row, 9)?,
+            },
             role: row.get::<String>(8).map_err(AppError::db)?,
-            reasoning_effort: effort_column(&row, 9)?,
             seed: read_seed(&row, 10)?,
         });
     }
@@ -7079,7 +7061,7 @@ pub async fn space_agent_participant_by_model(
 ) -> Result<Option<(String, String)>, AppError> {
     let members = space_participants(conn, space_id).await?;
     Ok(members.into_iter().find_map(|m| {
-        if m.kind == "agent" && m.model_ref.as_deref() == Some(model_ref) {
+        if m.kind == "agent" && m.persona.model_ref.as_deref() == Some(model_ref) {
             Some((m.participant_id, m.scope))
         } else {
             None
@@ -7315,17 +7297,6 @@ pub async fn set_template_router_model(
     Ok(n > 0)
 }
 
-/// A validated template-participant tuple for the transactional update:
-/// `(label, model_ref, system_prompt, notify_policy, reasoning_effort)`
-/// (agents only).
-pub type TemplateParticipantInput = (
-    String,
-    Option<String>,
-    Option<String>,
-    String,
-    Option<ReasoningEffort>,
-);
-
 /// Create a template with its agents in one transaction, so none is ever
 /// listed, or instantiated from, without the agents it was made with.
 pub(crate) async fn create_template_tx(
@@ -7333,7 +7304,7 @@ pub(crate) async fn create_template_tx(
     id: &str,
     title: &str,
     cascade_limit: i64,
-    participants: &[TemplateParticipantInput],
+    participants: &[Persona],
     now: i64,
 ) -> Result<(), AppError> {
     begin_write(conn).await?;
@@ -7354,7 +7325,7 @@ async fn create_template_tx_body(
     id: &str,
     title: &str,
     cascade_limit: i64,
-    participants: &[TemplateParticipantInput],
+    participants: &[Persona],
     now: i64,
 ) -> Result<(), AppError> {
     insert_space_template(conn, id, title, cascade_limit, None, now).await?;
@@ -7365,25 +7336,21 @@ async fn create_template_tx_body(
 async fn insert_template_agents(
     conn: &Connection,
     id: &str,
-    participants: &[TemplateParticipantInput],
+    participants: &[Persona],
     now: i64,
 ) -> Result<(), AppError> {
-    for (label, model_ref, system_prompt, notify_policy, reasoning_effort) in participants {
+    for persona in participants {
         insert_participant(
             conn,
-            &uuid::Uuid::now_v7().to_string(),
-            "template",
-            None,
-            Some(id),
-            "agent",
-            label,
-            model_ref.as_deref(),
-            system_prompt.as_deref(),
-            *reasoning_effort,
-            notify_policy,
-            "member",
-            None,
-            now,
+            &ParticipantEntry {
+                id: &uuid::Uuid::now_v7().to_string(),
+                owner: ParticipantOwner::Template(id),
+                kind: "agent",
+                role: "member",
+                persona,
+                provider_id: None,
+                created_at: now,
+            },
         )
         .await?;
     }
@@ -7407,7 +7374,7 @@ pub(crate) async fn update_template_tx(
     id: &str,
     title: Option<&str>,
     cascade_limit: Option<i64>,
-    participants: Option<&[TemplateParticipantInput]>,
+    participants: Option<&[Persona]>,
     now: i64,
 ) -> Result<(), AppError> {
     begin_write(conn).await?;
@@ -7429,7 +7396,7 @@ async fn update_template_tx_body(
     id: &str,
     title: Option<&str>,
     cascade_limit: Option<i64>,
-    participants: Option<&[TemplateParticipantInput]>,
+    participants: Option<&[Persona]>,
     now: i64,
 ) -> Result<(), AppError> {
     if title.is_some() || cascade_limit.is_some() {
@@ -7543,19 +7510,15 @@ async fn instantiate_template_body(
     for p in list_template_owned_participants(conn, template_id).await? {
         insert_participant(
             conn,
-            &uuid::Uuid::now_v7().to_string(),
-            "space",
-            Some(new_space_id),
-            None,
-            &p.kind,
-            &p.label,
-            p.model_ref.as_deref(),
-            p.system_prompt.as_deref(),
-            p.reasoning_effort,
-            &p.notify_policy,
-            &p.role,
-            None,
-            now,
+            &ParticipantEntry {
+                id: &uuid::Uuid::now_v7().to_string(),
+                owner: ParticipantOwner::Space(new_space_id),
+                kind: &p.kind,
+                role: &p.role,
+                persona: &p.persona,
+                provider_id: None,
+                created_at: now,
+            },
         )
         .await?;
     }
@@ -7564,15 +7527,14 @@ async fn instantiate_template_body(
     for r in list_template_participant_refs(conn, template_id).await? {
         insert_participant_ref(
             conn,
-            "space_participant",
-            "space_id",
-            new_space_id,
-            &r.participant_id,
-            &r.role,
-            now,
-            &r,
-            true, // OR IGNORE — a template that already references "User" won't
-                  // collide with the ensure below.
+            RosterOwner::Space(new_space_id),
+            &ParticipantRefRow {
+                joined_at: now,
+                ..r
+            },
+            // A template that already references "User" won't collide with the
+            // ensure below.
+            true,
         )
         .await?;
     }
@@ -7656,19 +7618,15 @@ async fn template_from_space_tx_body(
     for p in list_space_owned_participants(conn, space_id).await? {
         insert_participant(
             conn,
-            &uuid::Uuid::now_v7().to_string(),
-            "template",
-            None,
-            Some(new_template_id),
-            &p.kind,
-            &p.label,
-            p.model_ref.as_deref(),
-            p.system_prompt.as_deref(),
-            p.reasoning_effort,
-            &p.notify_policy,
-            &p.role,
-            None,
-            now,
+            &ParticipantEntry {
+                id: &uuid::Uuid::now_v7().to_string(),
+                owner: ParticipantOwner::Template(new_template_id),
+                kind: &p.kind,
+                role: &p.role,
+                persona: &p.persona,
+                provider_id: None,
+                created_at: now,
+            },
         )
         .await?;
     }
@@ -12147,6 +12105,17 @@ mod tests {
 
     use super::*;
 
+    /// An agent's persona with nothing but its name and its model.
+    fn persona(label: &str, model_ref: Option<&str>) -> Persona {
+        Persona {
+            label: label.to_string(),
+            model_ref: model_ref.map(str::to_string),
+            system_prompt: None,
+            notify_policy: "explicit".to_string(),
+            reasoning_effort: None,
+        }
+    }
+
     /// REGRESSION: **the exposure write carries its own premise.**
     ///
     /// Asking whether the backend is live and *then* inserting leaves a gap a
@@ -15672,7 +15641,7 @@ mod tests {
             .expect("the shared human is seeded");
         assert_eq!(you.scope, "global");
         assert_eq!(you.kind, "human");
-        assert_eq!(you.label, "User");
+        assert_eq!(you.persona.label, "User");
         assert!(you.owner_space_id.is_none() && you.owner_template_id.is_none());
 
         let templates = list_space_templates(&conn).await.unwrap();
@@ -15693,10 +15662,10 @@ mod tests {
         );
         assert_eq!(owned[0].kind, "agent");
         assert_eq!(
-            owned[0].model_ref.as_deref(),
+            owned[0].persona.model_ref.as_deref(),
             Some(crate::config::DEFAULT_MODEL)
         );
-        assert_eq!(owned[0].notify_policy, "human");
+        assert_eq!(owned[0].persona.notify_policy, "human");
     }
 
     /// The primitive behind task 41: a re-seed must not re-populate a template
@@ -15715,13 +15684,10 @@ mod tests {
             crate::config::DEFAULT_TEMPLATE_ID,
             None,
             None,
-            Some(&[(
-                "Mine".to_string(),
-                Some("gemma-4-e2b@local".to_string()),
-                None,
-                "human".to_string(),
-                None,
-            )]),
+            Some(&[Persona {
+                notify_policy: "human".into(),
+                ..persona("Mine", Some("gemma-4-e2b@local"))
+            }]),
             2_000,
         )
         .await
@@ -15733,7 +15699,7 @@ mod tests {
         let owned = list_template_owned_participants(&conn, crate::config::DEFAULT_TEMPLATE_ID)
             .await
             .unwrap();
-        let labels: Vec<&str> = owned.iter().map(|p| p.label.as_str()).collect();
+        let labels: Vec<&str> = owned.iter().map(|p| p.persona.label.as_str()).collect();
         assert_eq!(
             labels,
             vec!["Mine"],
@@ -15758,19 +15724,15 @@ mod tests {
 
         insert_participant(
             &conn,
-            DEFAULT_TEMPLATE_AGENT_ID,
-            "global",
-            None,
-            None,
-            "agent",
-            "Squatter",
-            None,
-            None,
-            None,
-            "explicit",
-            "member",
-            None,
-            1_000,
+            &ParticipantEntry {
+                id: DEFAULT_TEMPLATE_AGENT_ID,
+                owner: ParticipantOwner::Global,
+                kind: "agent",
+                role: "member",
+                persona: &persona("Squatter", None),
+                provider_id: None,
+                created_at: 1_000,
+            },
         )
         .await
         .unwrap();
@@ -15836,19 +15798,21 @@ mod tests {
         // A value outside ('explicit','human','all') must violate the CHECK.
         let bad = insert_participant(
             &conn,
-            &uuid::Uuid::now_v7().to_string(),
-            "global",
-            None,
-            None,
-            "agent",
-            "Bad",
-            Some("gemma4-31b"),
-            None,
-            None,
-            "sometimes",
-            "member",
-            None,
-            1_000,
+            &ParticipantEntry {
+                id: &uuid::Uuid::now_v7().to_string(),
+                owner: ParticipantOwner::Global,
+                kind: "agent",
+                role: "member",
+                persona: &Persona {
+                    label: "Bad".into(),
+                    model_ref: Some("gemma4-31b".into()),
+                    system_prompt: None,
+                    notify_policy: "sometimes".into(),
+                    reasoning_effort: None,
+                },
+                provider_id: None,
+                created_at: 1_000,
+            },
         )
         .await;
         assert!(bad.is_err(), "notify_policy CHECK must reject 'sometimes'");
@@ -15870,19 +15834,15 @@ mod tests {
         let owned = uuid::Uuid::now_v7().to_string();
         insert_participant(
             &conn,
-            &owned,
-            "space",
-            Some("space-i"),
-            None,
-            "agent",
-            "Owned",
-            Some("m"),
-            None,
-            None,
-            "explicit",
-            "member",
-            None,
-            1_000,
+            &ParticipantEntry {
+                id: &owned,
+                owner: ParticipantOwner::Space("space-i"),
+                kind: "agent",
+                role: "member",
+                persona: &persona("Owned", Some("m")),
+                provider_id: None,
+                created_at: 1_000,
+            },
         )
         .await
         .unwrap();
@@ -15933,6 +15893,7 @@ mod tests {
                     .into_iter()
                     .find(|m| m.participant_id == id)
                     .unwrap()
+                    .persona
                     .model_ref
             }
         };
@@ -15950,13 +15911,13 @@ mod tests {
         );
         assert_eq!(
             model_of(agent.participant_id.clone()).await,
-            agent.model_ref
+            agent.persona.model_ref
         );
         assert!(
             update_participant_config(
                 &conn,
                 &agent.participant_id,
-                &write(agent.model_ref.as_deref()),
+                &write(agent.persona.model_ref.as_deref()),
                 2_000
             )
             .await
@@ -15972,14 +15933,14 @@ mod tests {
             let conn = conn.clone();
             let expected = expected.map(str::to_string);
             async move {
-                update_space_participant_override_if(
+                update_space_participant_override(
                     &conn,
                     "space-p",
                     HUMAN_PARTICIPANT_ID,
-                    None,
-                    Some(Some("pinned")),
-                    None,
-                    None,
+                    &crate::ParticipantOverride {
+                        model_ref: Some(Some("pinned".into())),
+                        ..Default::default()
+                    },
                     Some(expected.as_deref()),
                     2_000,
                 )
@@ -15989,7 +15950,7 @@ mod tests {
         };
         assert!(!set(Some("moved")).await, "a stale base premise");
         assert!(
-            set(human.model_ref.as_deref()).await,
+            set(human.persona.model_ref.as_deref()).await,
             "the base it inherits"
         );
         assert_eq!(
@@ -15997,7 +15958,7 @@ mod tests {
             Some("pinned")
         );
         assert!(
-            !set(human.model_ref.as_deref()).await,
+            !set(human.persona.model_ref.as_deref()).await,
             "the override now decides the effective model"
         );
         assert!(set(Some("pinned")).await);
@@ -16048,7 +16009,7 @@ mod tests {
         assert_eq!(agent.source, "owned");
         assert_eq!(agent.scope, "space");
         assert_eq!(
-            agent.model_ref.as_deref(),
+            agent.persona.model_ref.as_deref(),
             Some(crate::config::DEFAULT_MODEL)
         );
         assert_ne!(
@@ -16071,11 +16032,12 @@ mod tests {
                 &conn,
                 "space-x",
                 HUMAN_PARTICIPANT_ID,
-                Some(Some("Mike")),
+                &crate::ParticipantOverride {
+                    label: Some(Some("Mike".into())),
+                    ..Default::default()
+                },
                 None,
-                None,
-                None,
-                2_000,
+                2_000
             )
             .await
             .unwrap()
@@ -16098,10 +16060,10 @@ mod tests {
         // COALESCE resolution: You now reads "Mike" (override), the agent its edit.
         let members = space_participants(&conn, "space-x").await.unwrap();
         let you = members.iter().find(|m| m.kind == "human").unwrap();
-        assert_eq!(you.label, "Mike", "override wins via COALESCE");
+        assert_eq!(you.persona.label, "Mike", "override wins via COALESCE");
         let agent = members.iter().find(|m| m.kind == "agent").unwrap();
-        assert_eq!(agent.label, "Justin");
-        assert_eq!(agent.model_ref.as_deref(), Some("kimi-k2-6"));
+        assert_eq!(agent.persona.label, "Justin");
+        assert_eq!(agent.persona.model_ref.as_deref(), Some("kimi-k2-6"));
 
         // Turn the may-decline router on for this space, so the projection
         // below carries it exactly like cascade_limit.
@@ -16135,10 +16097,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(owned.len(), 1, "the edited agent, owned");
-        assert_eq!(owned[0].label, "Justin");
-        assert_eq!(owned[0].model_ref.as_deref(), Some("kimi-k2-6"));
-        assert_eq!(owned[0].system_prompt.as_deref(), Some("Be terse."));
-        assert_eq!(owned[0].notify_policy, "all");
+        assert_eq!(owned[0].persona.label, "Justin");
+        assert_eq!(owned[0].persona.model_ref.as_deref(), Some("kimi-k2-6"));
+        assert_eq!(owned[0].persona.system_prompt.as_deref(), Some("Be terse."));
+        assert_eq!(owned[0].persona.notify_policy, "all");
 
         let refs = list_template_participant_refs(&conn, "tmpl-x")
             .await
@@ -16184,10 +16146,10 @@ mod tests {
         assert_eq!(space_router_model(&conn, "space-z").await.unwrap(), None);
         let members = space_participants(&conn, "space-y").await.unwrap();
         let you = members.iter().find(|m| m.kind == "human").unwrap();
-        assert_eq!(you.label, "Mike");
+        assert_eq!(you.persona.label, "Mike");
         let agent = members.iter().find(|m| m.kind == "agent").unwrap();
         assert_eq!(agent.source, "owned");
-        assert_eq!(agent.model_ref.as_deref(), Some("kimi-k2-6"));
+        assert_eq!(agent.persona.model_ref.as_deref(), Some("kimi-k2-6"));
     }
 
     /// Override-COALESCE edge cases: NULL inherits, '' overrides to empty.
@@ -16204,39 +16166,44 @@ mod tests {
 
         // No override → inherits the global's label "User".
         let m = space_participants(&conn, "space-o").await.unwrap();
-        assert_eq!(m[0].label, "User");
+        assert_eq!(m[0].persona.label, "User");
 
         // '' override → effective empty (override to empty, not inherit).
         update_space_participant_override(
             &conn,
             "space-o",
             HUMAN_PARTICIPANT_ID,
-            Some(Some("")),
-            None,
-            None,
+            &crate::ParticipantOverride {
+                label: Some(Some("".into())),
+                ..Default::default()
+            },
             None,
             2_000,
         )
         .await
         .unwrap();
         let m = space_participants(&conn, "space-o").await.unwrap();
-        assert_eq!(m[0].label, "", "empty-string override wins over inherit");
+        assert_eq!(
+            m[0].persona.label, "",
+            "empty-string override wins over inherit"
+        );
 
         // NULL override → back to inherit.
         update_space_participant_override(
             &conn,
             "space-o",
             HUMAN_PARTICIPANT_ID,
-            Some(None),
-            None,
-            None,
+            &crate::ParticipantOverride {
+                label: Some(None),
+                ..Default::default()
+            },
             None,
             2_000,
         )
         .await
         .unwrap();
         let m = space_participants(&conn, "space-o").await.unwrap();
-        assert_eq!(m[0].label, "User", "NULL override inherits again");
+        assert_eq!(m[0].persona.label, "User", "NULL override inherits again");
     }
 
     #[tokio::test]
@@ -16308,19 +16275,15 @@ mod tests {
 
         let err = insert_participant(
             &conn,
-            "p-race",
-            "space",
-            Some("space-race"),
-            None,
-            "agent",
-            "Ada",
-            None,
-            None,
-            None,
-            "explicit",
-            "member",
-            None,
-            2_000,
+            &ParticipantEntry {
+                id: "p-race",
+                owner: ParticipantOwner::Space("space-race"),
+                kind: "agent",
+                role: "member",
+                persona: &persona("Ada", None),
+                provider_id: None,
+                created_at: 2_000,
+            },
         )
         .await
         .expect_err("a roster add into a space that is gone must fail its foreign key");
@@ -16366,19 +16329,15 @@ mod tests {
         let taken = HUMAN_PARTICIPANT_ID;
         let err = insert_participant(
             &conn,
-            taken,
-            "space",
-            Some("space-mark"),
-            None,
-            "agent",
-            "Ada",
-            None,
-            None,
-            None,
-            "explicit",
-            "member",
-            None,
-            2_000,
+            &ParticipantEntry {
+                id: taken,
+                owner: ParticipantOwner::Space("space-mark"),
+                kind: "agent",
+                role: "member",
+                persona: &persona("Ada", None),
+                provider_id: None,
+                created_at: 2_000,
+            },
         )
         .await
         .expect_err("inserting a participant at a taken id must fail");
@@ -16485,19 +16444,15 @@ mod tests {
         for (pid, label, model) in [("a1", "One", "m1"), ("a2", "Two", "m2")] {
             insert_participant(
                 &conn,
-                pid,
-                "template",
-                None,
-                Some("t-atomic"),
-                "agent",
-                label,
-                Some(model),
-                None,
-                None,
-                "explicit",
-                "member",
-                None,
-                1_000,
+                &ParticipantEntry {
+                    id: pid,
+                    owner: ParticipantOwner::Template("t-atomic"),
+                    kind: "agent",
+                    role: "member",
+                    persona: &persona(label, Some(model)),
+                    provider_id: None,
+                    created_at: 1_000,
+                },
             )
             .await
             .unwrap();
@@ -16505,21 +16460,12 @@ mod tests {
 
         // Replacement whose SECOND participant has an invalid notify_policy —
         // its insert violates the CHECK mid-transaction, forcing a rollback.
-        let bad: Vec<TemplateParticipantInput> = vec![
-            (
-                "New1".into(),
-                Some("nm1".into()),
-                None,
-                "explicit".into(),
-                None,
-            ),
-            (
-                "New2".into(),
-                Some("nm2".into()),
-                None,
-                "bogus".into(),
-                None,
-            ),
+        let bad = [
+            persona("New1", Some("nm1")),
+            Persona {
+                notify_policy: "bogus".into(),
+                ..persona("New2", Some("nm2"))
+            },
         ];
         let r = update_template_tx(
             &conn,
@@ -16536,7 +16482,7 @@ mod tests {
         let after = list_template_owned_participants(&conn, "t-atomic")
             .await
             .unwrap();
-        let labels: Vec<&str> = after.iter().map(|p| p.label.as_str()).collect();
+        let labels: Vec<&str> = after.iter().map(|p| p.persona.label.as_str()).collect();
         assert_eq!(labels, vec!["One", "Two"], "owned set survives rollback");
         // …and the settings rolled back too (one transaction).
         let tmpl = get_space_template(&conn, "t-atomic")
@@ -16554,9 +16500,10 @@ mod tests {
         let db = open_memory_fresh().await;
         let conn = fk_conn(&db).await;
         // The second agent's notify_policy violates the CHECK.
-        let bad: Vec<TemplateParticipantInput> = ["explicit", "bogus"]
-            .map(|policy| ("Agent".into(), Some("m".into()), None, policy.into(), None))
-            .into();
+        let bad = ["explicit", "bogus"].map(|policy| Persona {
+            notify_policy: policy.into(),
+            ..persona("Agent", Some("m"))
+        });
         create_template_tx(&conn, "t-new", "New", 4, &bad, 1_000)
             .await
             .expect_err("the second agent cannot be written");
@@ -16607,30 +16554,23 @@ mod tests {
             .unwrap();
         insert_participant(
             &conn,
-            "a1",
-            "template",
-            None,
-            Some("t-ok"),
-            "agent",
-            "Old",
-            Some("m"),
-            None,
-            None,
-            "explicit",
-            "member",
-            None,
-            1_000,
+            &ParticipantEntry {
+                id: "a1",
+                owner: ParticipantOwner::Template("t-ok"),
+                kind: "agent",
+                role: "member",
+                persona: &persona("Old", Some("m")),
+                provider_id: None,
+                created_at: 1_000,
+            },
         )
         .await
         .unwrap();
 
-        let new: Vec<TemplateParticipantInput> = vec![(
-            "Fresh".into(),
-            Some("nm".into()),
-            None,
-            "human".into(),
-            None,
-        )];
+        let new: Vec<Persona> = vec![Persona {
+            notify_policy: "human".into(),
+            ..persona("Fresh", Some("nm"))
+        }];
         update_template_tx(&conn, "t-ok", Some("Renamed"), Some(7), Some(&new), 2_000)
             .await
             .unwrap();
@@ -16639,8 +16579,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(after.len(), 1);
-        assert_eq!(after[0].label, "Fresh");
-        assert_eq!(after[0].notify_policy, "human");
+        assert_eq!(after[0].persona.label, "Fresh");
+        assert_eq!(after[0].persona.notify_policy, "human");
         let tmpl = get_space_template(&conn, "t-ok").await.unwrap().unwrap();
         assert_eq!(tmpl.title, "Renamed");
         assert_eq!(tmpl.cascade_limit, 7);
@@ -16670,19 +16610,15 @@ mod tests {
                 .unwrap();
             insert_participant(
                 conn,
-                agent,
-                "space",
-                Some(space),
-                None,
-                "agent",
-                "Cartographer",
-                None,
-                None,
-                None,
-                "explicit",
-                "member",
-                None,
-                1,
+                &ParticipantEntry {
+                    id: agent,
+                    owner: ParticipantOwner::Space(space),
+                    kind: "agent",
+                    role: "member",
+                    persona: &persona("Cartographer", None),
+                    provider_id: None,
+                    created_at: 1,
+                },
             )
             .await
             .unwrap();
@@ -16798,8 +16734,16 @@ mod tests {
             .await
             .unwrap();
         insert_participant(
-            &conn, "g", "global", None, None, "agent", "Ada", None, None, None, "explicit",
-            "member", None, 1,
+            &conn,
+            &ParticipantEntry {
+                id: "g",
+                owner: ParticipantOwner::Global,
+                kind: "agent",
+                role: "member",
+                persona: &persona("Ada", None),
+                provider_id: None,
+                created_at: 1,
+            },
         )
         .await
         .unwrap();
@@ -16827,8 +16771,16 @@ mod tests {
 
         // The ordinary case still joins, and stays idempotent.
         insert_participant(
-            &conn, "h", "global", None, None, "agent", "Bo", None, None, None, "explicit",
-            "member", None, 1,
+            &conn,
+            &ParticipantEntry {
+                id: "h",
+                owner: ParticipantOwner::Global,
+                kind: "agent",
+                role: "member",
+                persona: &persona("Bo", None),
+                provider_id: None,
+                created_at: 1,
+            },
         )
         .await
         .unwrap();
@@ -16859,8 +16811,16 @@ mod tests {
             .unwrap();
         for (id, label) in [("g", "Ada"), ("r", "Cy"), ("t", "User")] {
             insert_participant(
-                &conn, id, "global", None, None, "agent", label, None, None, None, "explicit",
-                "member", None, 1,
+                &conn,
+                &ParticipantEntry {
+                    id,
+                    owner: ParticipantOwner::Global,
+                    kind: "agent",
+                    role: "member",
+                    persona: &persona(label, None),
+                    provider_id: None,
+                    created_at: 1,
+                },
             )
             .await
             .unwrap();
@@ -16923,12 +16883,7 @@ mod tests {
         // follows must leave both standing).
         insert_participant_ref(
             &conn,
-            "space_participant",
-            "space_id",
-            "s",
-            "t",
-            "member",
-            9,
+            RosterOwner::Space("s"),
             &ParticipantRefRow {
                 participant_id: "t".into(),
                 role: "member".into(),
@@ -16956,7 +16911,7 @@ mod tests {
             .expect("still a member");
         assert_eq!(kept.role, "member", "its role was not overwritten");
         assert_eq!(
-            kept.label, "Scribe",
+            kept.persona.label, "Scribe",
             "nor were the overrides it was inserted with"
         );
     }
@@ -16987,9 +16942,10 @@ mod tests {
             &conn,
             "space-b",
             human,
-            Some(Some("Space-B Alias")),
-            None,
-            None,
+            &crate::ParticipantOverride {
+                label: Some(Some("Space-B Alias".into())),
+                ..Default::default()
+            },
             None,
             2,
         )
@@ -17219,37 +17175,29 @@ mod tests {
             .unwrap();
         insert_participant(
             &conn,
-            "agent-a",
-            "space",
-            Some("space-tr"),
-            None,
-            "agent",
-            "Ada",
-            None,
-            None,
-            None,
-            "explicit",
-            "member",
-            None,
-            1,
+            &ParticipantEntry {
+                id: "agent-a",
+                owner: ParticipantOwner::Space("space-tr"),
+                kind: "agent",
+                role: "member",
+                persona: &persona("Ada", None),
+                provider_id: None,
+                created_at: 1,
+            },
         )
         .await
         .unwrap();
         insert_participant(
             &conn,
-            "agent-b",
-            "space",
-            Some("space-tr"),
-            None,
-            "agent",
-            "Bo",
-            None,
-            None,
-            None,
-            "explicit",
-            "member",
-            None,
-            1,
+            &ParticipantEntry {
+                id: "agent-b",
+                owner: ParticipantOwner::Space("space-tr"),
+                kind: "agent",
+                role: "member",
+                persona: &persona("Bo", None),
+                provider_id: None,
+                created_at: 1,
+            },
         )
         .await
         .unwrap();
@@ -17640,22 +17588,7 @@ mod tests {
                 db::insert_space(&conn, "here", Some("Here"), "unlinked", 1)
                     .await
                     .expect("destination");
-                db::insert_participant(
-                    &conn,
-                    "agent",
-                    "space",
-                    Some("home"),
-                    None,
-                    "agent",
-                    "Mara",
-                    None,
-                    None,
-                    None,
-                    "explicit",
-                    "member",
-                    None,
-                    1,
-                )
+                db::insert_participant(&conn, &db::ParticipantEntry { id: "agent", owner: db::ParticipantOwner::Space("home"), kind: "agent", role: "member", persona: &super::persona("Mara", None), provider_id: None, created_at: 1 })
                 .await
                 .expect("a space-owned agent");
 
@@ -17668,7 +17601,7 @@ mod tests {
                     db::GrantDecision::Promoted { .. }
                 ));
                 assert_eq!(outcome.member.role, "observer");
-                assert_eq!(outcome.member.label, "Mara");
+                assert_eq!(outcome.member.persona.label, "Mara");
 
                 // Another window ends the membership the instant the grant commits —
                 // the window a post-commit read would have raced.
@@ -17722,22 +17655,7 @@ mod tests {
                 db::insert_space(&setup, "here", Some("Here"), "unlinked", 1)
                     .await
                     .expect("destination space");
-                db::insert_participant(
-                    &setup,
-                    "agent",
-                    "space",
-                    Some("home"),
-                    None,
-                    "agent",
-                    "Mara",
-                    None,
-                    None,
-                    None,
-                    "explicit",
-                    "member",
-                    None,
-                    1,
-                )
+                db::insert_participant(&setup, &db::ParticipantEntry { id: "agent", owner: db::ParticipantOwner::Space("home"), kind: "agent", role: "member", persona: &super::persona("Mara", None), provider_id: None, created_at: 1 })
                 .await
                 .expect("a space-owned agent");
 
