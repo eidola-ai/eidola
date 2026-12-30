@@ -9981,6 +9981,115 @@ impl Inner {
             (None, None) => None,
         };
 
+        let attach = AttachPlan::new(&db_conn, mode, target_action_id).await?;
+        let frame = TurnFrame {
+            conn: &db_conn,
+            space_id: &space_id,
+            responder: &responder,
+            attach: &attach,
+            directive,
+            now,
+        };
+        // Boxed: assembly is a long chain of reads, and `prepare_turn` would
+        // otherwise hold room for it across its own awaits.
+        let context = match continuation_basis {
+            Some(basis) => {
+                Box::pin(self.continued_context(&frame, basis, target_action_id)).await?
+            }
+            None => Box::pin(self.assemble_context(&frame, backend_accepts_tools)).await?,
+        };
+
+        // The spend side runs only for eidola turns. Local and external
+        // turns carry no charge estimate, no credential, and no ACT header
+        // (a local engine's or an openai backend's bearer key rides in
+        // `external_auth` instead)
+        // — which also means non-eidola inference needs no account or
+        // onboarding.
+        let auth_value = match remote_pricing {
+            None => external_auth,
+            Some(_) => None,
+        };
+
+        let mut prep = TurnPrep {
+            db_conn,
+            backend_id: backend.id,
+            engine_lease,
+            client_slot: Arc::new(Mutex::new(client)),
+            pool: Arc::clone(&self.client_pool),
+            lineage: client_pool::Lineage::Space {
+                space_id: space_id.clone(),
+                participant_id: responder.participant_id.clone(),
+            },
+            eidola: turn_eidola,
+            inner: self.self_ref.clone(),
+            base_url,
+            now,
+            space_id,
+            model: model.to_string(),
+            wire_model,
+            resolved_sha256,
+            weights_moved: false,
+            responder,
+            prompt_format: route_architecture
+                .map(eidola_common::architecture::Architecture::prompt_format),
+            reasoning_effort,
+            max_completion_tokens,
+            output_limit: max_completion_tokens,
+            answer: AnswerSoFar::default(),
+            continues: context.continuation.is_some(),
+            mechanical: directive.mechanical,
+            reporting_on: directive.reporting_on.clone(),
+            context,
+            trace_action_ids: Vec::new(),
+            // Tool traces hang off the post the turn answers (or the trace they
+            // follow), not off the inference: that may never exist (a round-cap
+            // or budget exit ends the turn without one), and `get_space_tree`
+            // filters trace action types out of the render, so a trace chain
+            // hanging from a post disappears from the thread while staying
+            // fully resolvable in the Record.
+            trace_reply_to: attach.reply_to.clone(),
+            attach,
+            tool_policy,
+            cache_scope,
+            cache_clock: self.cache_clock.clone(),
+            claimed_key: Arc::new(Mutex::new(None)),
+            declared: None,
+            context_length,
+            remote_pricing,
+            budget,
+            charge_credits: 0,
+            total_credits: 0,
+            spend: None,
+            external_auth: auth_value,
+            plain_route: backend_kind != BackendKind::Eidola,
+            strictness: whole_answer::WholeAnswer::for_route(backend_kind, engine_route.as_deref())
+                .strictness(),
+            engine: engine_route,
+            bus: self.bus.clone(),
+        };
+        // The spend side runs only for eidola turns (a no-op otherwise): the
+        // first round's hold, priced by a declared cached prefix where the
+        // lineage has one to declare.
+        self.fund_round(&mut prep, Funding::MayConvert, true)
+            .await?;
+        Ok(prep)
+    }
+
+    /// The context of a turn that is asked something: the upstream thread as
+    /// the responder reads it, with the tools this turn offers.
+    /// `accepts_tools` is whether its endpoint can carry a `tools` field.
+    async fn assemble_context(
+        &self,
+        frame: &TurnFrame<'_>,
+        accepts_tools: bool,
+    ) -> Result<TurnContext, AppError> {
+        let TurnFrame {
+            conn,
+            space_id,
+            responder,
+            ..
+        } = *frame;
+
         // ---- The turn's participant snapshot (task 64) --------------------
         //
         // Taken **first**, and it is the single authority on what every
@@ -10002,9 +10111,7 @@ impl Inner {
         // Reading it before `get_upstream_context` rather than after is what
         // makes that claim structural rather than incidental — the snapshot
         // precedes every rendering it feeds.
-        let members = db::space_participants(&db_conn, &space_id).await?;
-
-        let attach = AttachPlan::new(&db_conn, mode, target_action_id).await?;
+        let members = db::space_participants(conn, space_id).await?;
 
         // Assemble the **upstream thread** of this turn, each item at its most
         // recent version (`get_upstream_context`): a Reply walks from the post
@@ -10012,17 +10119,11 @@ impl Inner {
         // thread, exactly the target's branch on a branched space (sibling
         // branches never leak into the context); a Revise (regenerate) walks
         // from the generation being replaced *exclusive*, so the model never
-        // sees its own prior output or anything downstream of it. A Continue
-        // walks the same thread a Revise does — the conversation the target
-        // answered — and gets the target back as the partial message it
-        // continues, below, rather than as a post in the transcript.
-        let mut context_rows: Vec<db::SpaceActionRow> = match mode {
-            ResponseMode::Reply => {
-                db::get_upstream_context(&db_conn, target_action_id, true).await?
-            }
-            ResponseMode::Revise | ResponseMode::Continue => {
-                db::get_upstream_context(&db_conn, target_action_id, false).await?
-            }
+        // sees its own prior output or anything downstream of it.
+        let mut context_rows = match (&frame.attach.supersedes, &frame.attach.reply_to) {
+            (Some(replaced), _) => db::get_upstream_context(conn, replaced, false).await?,
+            (None, Some(asked)) => db::get_upstream_context(conn, asked, true).await?,
+            (None, None) => Vec::new(),
         };
         // Every header naming a current member is named by the snapshot above,
         // so the transcript and the identity line cannot disagree. An author
@@ -10034,16 +10135,13 @@ impl Inner {
         // results are this snapshot (stale-ok by contract) — and it is read
         // **before** the references are rendered, because it is what decides
         // which of them may be named by handle (see `reference_entries`).
-        let thread = ThreadSnapshot::new(
-            build_post_tree(db::get_space_tree_data(&db_conn, &space_id).await?),
-            now,
-        );
+        let thread = self.turn_thread(frame).await?;
         // Render each post's references the way the human reads them: markers
         // expanded into their attributed passages, and the ones the body never
         // embedded listed in a trailing block. Charge estimation below runs on
         // the rendered array, so the hold covers those bytes.
         let context_rows = self
-            .expand_context_embeds(&db_conn, &thread, context_rows)
+            .expand_context_embeds(conn, &thread, context_rows)
             .await?;
 
         // ---- Attached references ------------------------------------------
@@ -10056,43 +10154,9 @@ impl Inner {
         // else and are written onto the persisted `inference` by
         // `TurnPrep::persist_turn`, which is what makes the words the model
         // reads and the edge the record keeps one thing.
-        // **A regeneration carries the superseded generation's references
-        // forward.** `edit_post` has always done this — an edge can be a fact
-        // of the *turn* rather than of its wording — and a regenerated report
-        // is the sharpest case there is: the finding it quotes and the ending
-        // it records are facts of the delegation, not of the sentence the model
-        // happened to produce. Dropping them would take the visible footnote
-        // away while the delegation went on counting as reported, which is the
-        // one state the whole derived lifecycle must not reach.
-        //
-        // It is also what makes the regenerated turn *honest*: `Revise`
-        // withholds the generation being replaced from the context, so without
-        // this the model would be asked to re-word a report on a finding it was
-        // never shown.
-        // A continuation carries them forward for the same reasons: it is the
-        // same answer, finished.
-        let mut attached = directive.attached.clone();
-        if matches!(mode, ResponseMode::Revise | ResponseMode::Continue) {
-            for r in db::reference_antecedents(&db_conn, target_action_id).await? {
-                attached.push(AttachedReference {
-                    // The ordinal it already had — stable across generations,
-                    // exactly as an edit keeps them.
-                    ordinal: r.ordinal,
-                    origin: AttachmentOrigin::Replicated,
-                    author_label: db::post_author_label(&db_conn, &r.antecedent_action_id).await?,
-                    spec: ReferenceSpec {
-                        antecedent_action_id: r.antecedent_action_id,
-                        content_block_id: r.content_block_id,
-                        range_start: r.range_start,
-                        range_end: r.range_end,
-                        annotation: r.annotation,
-                    },
-                    delegation_end: r.delegation_end,
-                });
-            }
-        }
+        let attached = attached_references(frame).await?;
         let attached_block = self
-            .render_attached_references(&db_conn, &thread, &responder.participant_id, &attached)
+            .render_attached_references(conn, &thread, &responder.participant_id, &attached)
             .await?;
 
         // ---- Thread map (task 21) -----------------------------------------
@@ -10115,35 +10179,10 @@ impl Inner {
                 }
             }
         }
-        // Branch summaries are **read** here and nowhere else in the turn path:
-        // whatever the background summarizer has committed is rendered, and a
-        // missing or lagging one costs the turn nothing (see [`summaries`]). A
-        // linear space never even asks. The map's per-participant annotation
-        // (task 33) needs the same gate and the same one extra read: which
-        // branches this responder has posted in.
-        let thread = Arc::new(if thread.has_forks() {
-            let stored = db::current_branch_summaries(&db_conn, &space_id)
-                .await?
-                .into_iter()
-                .map(|s| (s.branch_item_id, s.text))
-                .collect();
-            let authors = db::post_authors(&db_conn, &space_id).await?;
-            thread
-                .with_summaries(stored)
-                .with_viewer(authors, responder.participant_id.clone())
-        } else {
-            thread
-        });
         // A Revise turn must not learn about the generation it replaces (nor
         // anything downstream of it) — the same rule `get_upstream_context`
         // applies to the messages, applied to the map.
-        // A Continue is shown the map its target was shown, which did not yet
-        // hold the target.
-        let map_exclude = match mode {
-            ResponseMode::Revise | ResponseMode::Continue => Some(target_action_id),
-            ResponseMode::Reply => None,
-        };
-        let forks = thread.spine_forks(&spine, map_exclude);
+        let forks = thread.spine_forks(&spine, frame.attach.supersedes.as_deref());
         let has_map = !forks.is_empty();
         // Navigation tools attach only when there is a map to descend from AND
         // the backend can carry a `tools` field. A linear space therefore sends
@@ -10152,7 +10191,7 @@ impl Inner {
         // byte-stable after. (Task 21 also held that such a turn was
         // byte-*identical* to pre-task-21; that is history, not an invariant —
         // see `AGENTS.md` → Thread map.)
-        let nav_tools = has_map && backend_accepts_tools;
+        let nav_tools = has_map && accepts_tools;
 
         // ---- Identity and roster (task 64) --------------------------------
         //
@@ -10209,12 +10248,12 @@ impl Inner {
         // the process registry (see [`memory`]).
         let memory_on = self.memory_enabled();
         let memory_entries = if memory_on {
-            self.load_memory(&db_conn, &responder.participant_id, &space_id)
+            self.load_memory(conn, &responder.participant_id, space_id)
                 .await?
         } else {
             Vec::new()
         };
-        let memory_tool = memory_on && backend_accepts_tools;
+        let memory_tool = memory_on && accepts_tools;
 
         // ---- Cross-space discovery (task 36) ------------------------------
         //
@@ -10229,7 +10268,7 @@ impl Inner {
         // Both selector paths already guarantee the responder is an agent
         // (`resolve_explicit_participant` refuses any other kind; the model
         // path resolves or mints one), so the scope is the whole test.
-        let spaces_tool = responder.scope == "global" && backend_accepts_tools;
+        let spaces_tool = responder.scope == "global" && accepts_tools;
 
         // ---- Delegation ---------------------------------------------------
         //
@@ -10241,26 +10280,7 @@ impl Inner {
         // The guards themselves — depth, live rooms per owner, seats — are the
         // spawn door's and are decided inside its transaction; the tool adds
         // none of its own, so it cannot be a way around any of them.
-        let delegate_tool = responder.scope == "global" && backend_accepts_tools;
-        // The seats a delegation may name are exactly the agents this turn's
-        // roster carries — read off the same participant snapshot the roster
-        // renders from, so what a model can name is what it was shown, and no
-        // second query can disagree with the first. The human is not a
-        // candidate (a delegated room has no human member by construction) and
-        // neither is the responder, which the spawn seats itself.
-        let seat_candidates: Vec<subspaces::SeatCandidate> = if delegate_tool {
-            members
-                .iter()
-                .filter(|m| m.kind == "agent" && m.participant_id != responder.participant_id)
-                .map(|m| subspaces::SeatCandidate {
-                    participant_id: m.participant_id.clone(),
-                    label: m.persona.label.clone(),
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
+        let delegate_tool = responder.scope == "global" && accepts_tools;
         // Render the rows from the *responding participant's* point of view:
         // only its own prior posts are `assistant`, everyone else's are `user`,
         // and every message carries its uniform `#<handle> · <label>` header
@@ -10288,7 +10308,7 @@ impl Inner {
         // `LIMIT 1` and nothing else. When traces exist, trace action ids are
         // deduplicated across `own_inferences` in spine order before their
         // `content_block` payloads are fetched once per unique trace action.
-        let mut own_traces = load_own_traces(&db_conn, &space_id, &own_inferences).await?;
+        let mut own_traces = load_own_traces(conn, space_id, &own_inferences).await?;
 
         // Prepend the responding participant's effective system prompt as a
         // leading `system` message (Participants v1), with the header
@@ -10320,7 +10340,7 @@ impl Inner {
             notes.push(THREAD_MAP_NOTE);
         }
         // Every note from here on describes a tool this turn attaches, so a
-        // turn that withdraws them (`TurnPrep::withdraw_auto_tools`) drops
+        // turn that withdraws them (`TurnPrep::withdraw_turn_tools`) drops
         // exactly these and keeps the rest.
         let toolless_notes = notes.len();
         if nav_tools {
@@ -10374,11 +10394,6 @@ impl Inner {
             content
         };
         let system_content = compose_system(&notes);
-        // The system message this turn sends if it withdraws its own tools:
-        // the one a turn whose endpoint is known to refuse them composes, so
-        // the retry promises nothing it no longer offers.
-        let toolless_system =
-            (notes.len() > toolless_notes).then(|| compose_system(&notes[..toolless_notes]));
         // The OpenAI messages array — built *before* the charge estimate so
         // both the estimate and the wire request read one array. Rounds 2+ of
         // a tool loop append to exactly this vector, which is what keeps their
@@ -10394,7 +10409,7 @@ impl Inner {
         // the wire — between the post it answered and the answer it produced —
         // rather than being appended after the conversation. (This turn's own
         // rounds are appended by the loop, which is where they were sent.)
-        let (mut messages, mut context_action_ids) =
+        let (mut messages, action_ids) =
             assemble_context_messages(system_content, &posts, &mut own_traces);
 
         // The trailing volatile block: appended *after* the post being
@@ -10435,75 +10450,157 @@ impl Inner {
             messages.push(serde_json::json!({"role": "user", "content": trailing}));
         }
 
-        // ---- The continued answer ------------------------------------------
-        //
-        // **A continuation sends the request its target was written to, as it
-        // was sent**, followed by the target's own output as the final message
-        // (`continuation_basis`). Not the conversation as it stands now: an
-        // edit to a post the answer answered, a renamed participant, a new
-        // branch on the map or a changed charter would have the model continue
-        // an answer to one prompt while reading another, and would lose the
-        // prefix the engine cached for that request. The context assembled
-        // above is therefore not what this turn sends; it still supplies the
-        // tools a continued round can call, and the attached references the
-        // new generation carries forward. The record of what was fed is the
-        // target's own, plus the target.
-        //
+        let offer = TurnToolOffer {
+            navigation: nav_tools,
+            memory: memory_tool,
+            spaces: spaces_tool,
+            delegate: delegate_tool,
+        };
+        let consumer_tools = self.consumer_tools(frame.directive);
+        let tools = self.turn_tools(frame, offer, &consumer_tools, &thread, &members);
+        // Serialize the advertised schemas once: the charge estimate and every
+        // round's request body read this same array, so the hold covers
+        // exactly the tool bytes that go on the wire.
+        let tool_schemas = tools.schemas();
+        Ok(TurnContext {
+            messages,
+            action_ids,
+            continuation: None,
+            attached,
+            tools,
+            tool_schemas,
+            // The system message is the one a turn whose endpoint is known to
+            // refuse the tools composes, so the retry promises nothing it no
+            // longer offers.
+            without_turn_tools: offer.any().then(|| WithoutTurnTools {
+                tools: consumer_tools,
+                system: compose_system(&notes[..toolless_notes]),
+            }),
+        })
+    }
+
+    /// The context of a turn that continues an answer: **the request that
+    /// answer was written to, as it was sent**, followed by the answer's own
+    /// output as the final message ([`continuation_basis`]).
+    ///
+    /// Not the conversation as it stands now: an edit to a post the answer
+    /// answered, a renamed participant, a new branch on the map or a changed
+    /// charter would have the model continue an answer to one prompt while
+    /// reading another, and would lose the prefix the engine cached for that
+    /// request. The record of what was fed is the target's own, plus the
+    /// target.
+    ///
+    /// It offers the tools that request offered, as that request spelled them,
+    /// so its prefix is that request's; a round that calls one runs it against
+    /// the space as it stands. Nothing here is this turn's to withdraw: the
+    /// endpoint already answered those tools, so a failure is no evidence
+    /// about them.
+    async fn continued_context(
+        &self,
+        frame: &TurnFrame<'_>,
+        basis: ContinuationBasis,
+        target_action_id: &str,
+    ) -> Result<TurnContext, AppError> {
+        let offered = |name: &str| {
+            basis
+                .tools
+                .iter()
+                .any(|tool| tool.pointer("/function/name").and_then(|n| n.as_str()) == Some(name))
+        };
+        let offer = TurnToolOffer {
+            navigation: offered(tools::READ_THREAD_TOOL_NAME),
+            // An install that has turned memory off since writes none.
+            memory: self.memory_enabled() && offered(memory::REMEMBER_TOOL_NAME),
+            spaces: offered(discovery::LIST_MY_SPACES_TOOL_NAME),
+            delegate: offered(subspaces::DELEGATE_TOOL_NAME),
+        };
+        let consumer_tools = self.consumer_tools(frame.directive);
+        let tools = if offer.any() {
+            let thread = self.turn_thread(frame).await?;
+            let members = db::space_participants(frame.conn, frame.space_id).await?;
+            self.turn_tools(frame, offer, &consumer_tools, &thread, &members)
+        } else {
+            consumer_tools
+        };
+
         // The partial message is the model's own text, exactly: no header line,
         // nothing quoted. The answer is continued once there is any; before
         // there is, the reasoning is, and the prompt ends inside an open
         // reasoning block. Reasoning is otherwise never sent upstream — this is
         // the one message whose reasoning the model reads, because it is the
         // model's own unfinished thought.
-        let mut continued_tools: Option<Vec<serde_json::Value>> = None;
-        let continuation = match continuation_basis {
-            None => None,
-            Some(basis) => {
-                messages = basis.messages;
-                context_action_ids = basis.context_action_ids;
-                continued_tools = Some(basis.tools);
-                let field = if basis.text.is_empty() {
-                    ContinueField::ReasoningContent
-                } else {
-                    ContinueField::Content
-                };
-                messages.push(prefix_cache::continuation_message(
-                    &basis.thinking,
-                    &basis.text,
-                ));
-                if !context_action_ids.iter().any(|id| id == target_action_id) {
-                    context_action_ids.push(target_action_id.to_string());
-                }
-                Some(Continuation {
-                    field,
-                    reasoning: basis.thinking,
-                    content: basis.text,
-                })
-            }
+        let field = if basis.text.is_empty() {
+            ContinueField::ReasoningContent
+        } else {
+            ContinueField::Content
         };
+        let mut messages = basis.messages;
+        messages.push(prefix_cache::continuation_message(
+            &basis.thinking,
+            &basis.text,
+        ));
+        let mut action_ids = basis.context_action_ids;
+        if !action_ids.iter().any(|id| id == target_action_id) {
+            action_ids.push(target_action_id.to_string());
+        }
+        Ok(TurnContext {
+            messages,
+            action_ids,
+            continuation: Some(Continuation {
+                field,
+                reasoning: basis.thinking,
+                content: basis.text,
+            }),
+            attached: attached_references(frame).await?,
+            tools,
+            tool_schemas: basis.tools,
+            without_turn_tools: None,
+        })
+    }
 
-        // Snapshot the tool registry for this turn (see `tools`). An empty
-        // registry sends no `tools` field at all, so today's requests stay
-        // byte-identical.
-        //
-        // The navigation tools and `remember` are added on top of that
-        // snapshot, per turn, rather than living in the process registry: they
-        // are scoped to *this* space and read *this* turn's `ThreadSnapshot`
-        // (and, for `remember`, *this* responding participant), so there is
-        // nothing sensible for them to be at process scope. The seam stays
-        // additive — a consumer's own registrations are unaffected, and a turn
-        // that adds none leaves the registry exactly as it found it.
-        //
-        // The pre-attach snapshot is kept alongside: if the backend turns out
-        // to reject a `tools` field, the round loop withdraws what this turn
-        // added and retries against exactly the registry the consumer asked
-        // for (see `TurnPrep::withdraw_auto_tools`).
-        // **The withdrawal is applied to the fallback too.** A turn that
-        // withdraws the decline checkpoint (below) must still not offer it
-        // after a tool-rejection degrade, and the degrade falls back to
-        // *exactly* this snapshot — so taking it out here is what makes the
-        // withdrawal hold on both paths rather than on the happy one only.
-        let consumer_tools = Arc::new({
+    /// The space's thread as this turn's responder is shown it: what the map
+    /// renders and what the navigation tools read.
+    async fn turn_thread(&self, frame: &TurnFrame<'_>) -> Result<Arc<ThreadSnapshot>, AppError> {
+        let TurnFrame { conn, space_id, .. } = *frame;
+        let thread = ThreadSnapshot::new(
+            build_post_tree(db::get_space_tree_data(conn, space_id).await?),
+            frame.now,
+        );
+        // Branch summaries are **read** here and nowhere else in the turn path:
+        // whatever the background summarizer has committed is rendered, and a
+        // missing or lagging one costs the turn nothing (see [`summaries`]). A
+        // linear space never even asks. The map's per-participant annotation needs
+        // the same gate and the same one extra read: which branches this
+        // responder has posted in.
+        if !thread.has_forks() {
+            return Ok(Arc::new(thread));
+        }
+        let stored = db::current_branch_summaries(conn, space_id)
+            .await?
+            .into_iter()
+            .map(|s| (s.branch_item_id, s.text))
+            .collect();
+        let authors = db::post_authors(conn, space_id).await?;
+        Ok(Arc::new(thread.with_summaries(stored).with_viewer(
+            authors,
+            frame.responder.participant_id.clone(),
+        )))
+    }
+
+    /// The process registry as this turn takes it. An empty one sends no
+    /// `tools` field at all.
+    fn consumer_tools(&self, directive: &TurnDirective) -> Arc<tools::ToolRegistry> {
+        // **A turn nobody invited takes the decline checkpoint back out.** It
+        // is the one tool a *consumer* registered that this turn must not
+        // offer: declining is how an agent bows out of a conversation it has
+        // nothing to add to, and a mechanical notification is not one — a
+        // decline there would write a `decision` instead of the post the
+        // notification exists to be, and the thing being notified about would
+        // vanish. Done at the snapshot, which is also what a tool-rejection
+        // degrade falls back to, so the model never sees the schema and
+        // `declined_reason` (which keys on the registry, not the name) cannot
+        // fire even if it guesses the name.
+        Arc::new({
             let mut registry = self
                 .tools
                 .read()
@@ -10513,168 +10610,96 @@ impl Inner {
                 registry.withdraw(decline::DECLINE_TOOL_NAME);
             }
             registry
-        });
-        // **A turn nobody invited takes the decline checkpoint back out.** It
-        // is the one tool a *consumer* registered that this turn must not
-        // offer: declining is how an agent bows out of a conversation it has
-        // nothing to add to, and a mechanical notification is not one — a
-        // decline there would write a `decision` instead of the post the
-        // notification exists to be, and the thing being notified about would
-        // vanish. Done at the snapshot, so the model never sees the schema and
-        // `declined_reason` (which keys on the registry, not the name) cannot
-        // fire even if it guesses the name.
-        let auto_tools = nav_tools || memory_tool || spaces_tool || delegate_tool;
-        let tool_registry = if auto_tools {
-            let mut registry = (*consumer_tools).clone();
-            if nav_tools {
-                registry.register(Arc::new(tools::ListBranchesTool::new(thread.clone())));
-                registry.register(Arc::new(tools::ReadThreadTool::new(thread.clone())));
-                // `read_post` also follows a quote into the space it came
-                // from, which is membership-gated per call — so unlike its two
-                // siblings it is bound to the responding participant and needs
-                // a handle back to the core (task 37).
-                registry.register(Arc::new(tools::ReadPostTool::new(
-                    thread.clone(),
-                    self.self_ref.clone(),
-                    responder.participant_id.clone(),
-                    space_id.clone(),
-                )));
-            }
-            if memory_tool {
-                registry.register(Arc::new(memory::RememberTool::new(
-                    self.self_ref.clone(),
-                    responder.participant_id.clone(),
-                    space_id.clone(),
-                    thread.clone(),
-                )));
-            }
-            if spaces_tool {
-                registry.register(Arc::new(discovery::ListMySpacesTool::new(
-                    self.self_ref.clone(),
-                    responder.participant_id.clone(),
-                    space_id.clone(),
-                )));
-            }
-            if delegate_tool {
-                // The anchor is this turn's own reply target — the post the
-                // work is being asked for on. Only the turn knows it, which is
-                // the whole reason the spawn door takes it from its caller: a
-                // delegation opened here reports back beneath this agent's
-                // answer to *this* post, rather than beneath wherever it
-                // happened to speak last.
-                registry.register(Arc::new(subspaces::DelegateTool::new(
-                    self.self_ref.clone(),
-                    responder.participant_id.clone(),
-                    space_id.clone(),
-                    attach.reply_to.clone(),
-                    // **Which turn this is.** The answer a delegation reports
-                    // beneath is this turn's, and the same agent can have two
-                    // turns running against the same post (two explicit asks,
-                    // a regeneration beside a reply) — so the room records the
-                    // item this turn's answer will be written under, which is
-                    // minted here, before the first request, precisely because
-                    // the answer's own action id does not exist yet and may
-                    // never exist at all.
-                    attach.item_id.clone(),
-                    seat_candidates.clone(),
-                )));
-            }
-            Arc::new(registry)
-        } else {
-            consumer_tools.clone()
-        };
-        // Serialize the advertised schemas once: the charge estimate below
-        // and every round's request body read this same array, so the hold
-        // covers exactly the tool bytes that go on the wire. If the backend
-        // rejects the tools field, `withdraw_auto_tools` re-derives this
-        // array from the restored registry so the retry's estimate and body
-        // agree again.
-        // A continuation offers the tools its target's request offered, as
-        // that request spelled them, so its prefix is that request's.
-        let tool_schemas = continued_tools.unwrap_or_else(|| tool_registry.schemas());
+        })
+    }
 
-        // The spend side runs only for eidola turns. Local and external
-        // turns carry no charge estimate, no credential, and no ACT header
-        // (a local engine's or an openai backend's bearer key rides in
-        // `external_auth` instead)
-        // — which also means non-eidola inference needs no account or
-        // onboarding.
-        let auth_value = match remote_pricing {
-            None => external_auth,
-            Some(_) => None,
-        };
-
-        let mut prep = TurnPrep {
-            db_conn,
-            backend_id: backend.id,
-            engine_lease,
-            client_slot: Arc::new(Mutex::new(client)),
-            pool: Arc::clone(&self.client_pool),
-            lineage: client_pool::Lineage::Space {
-                space_id: space_id.clone(),
-                participant_id: responder.participant_id.clone(),
-            },
-            eidola: turn_eidola,
-            inner: self.self_ref.clone(),
-            base_url,
-            now,
-            space_id,
-            model: model.to_string(),
-            wire_model,
-            resolved_sha256,
-            weights_moved: false,
-            responder,
-            prompt_format: route_architecture
-                .map(eidola_common::architecture::Architecture::prompt_format),
-            reasoning_effort,
-            max_completion_tokens,
-            output_limit: max_completion_tokens,
-            answer: AnswerSoFar::default(),
-            continues: continuation.is_some(),
-            continuation,
-            attached_references: attached,
-            mechanical: directive.mechanical,
-            reporting_on: directive.reporting_on.clone(),
-            context_action_ids,
-            trace_action_ids: Vec::new(),
-            // Tool traces hang off the post the turn answers (or the trace they
-            // follow), not off the inference: that may never exist (a round-cap
-            // or budget exit ends the turn without one), and `get_space_tree`
-            // filters trace action types out of the render, so a trace chain
-            // hanging from a post disappears from the thread while staying
-            // fully resolvable in the Record.
-            trace_reply_to: attach.reply_to.clone(),
-            attach,
-            messages,
-            tools: tool_registry,
-            tool_schemas,
-            consumer_tools,
-            auto_tools,
-            toolless_system,
-            tool_policy,
-            cache_scope,
-            cache_clock: self.cache_clock.clone(),
-            claimed_key: Arc::new(Mutex::new(None)),
-            declared: None,
-            context_length,
-            remote_pricing,
-            budget,
-            charge_credits: 0,
-            total_credits: 0,
-            spend: None,
-            external_auth: auth_value,
-            plain_route: backend_kind != BackendKind::Eidola,
-            strictness: whole_answer::WholeAnswer::for_route(backend_kind, engine_route.as_deref())
-                .strictness(),
-            engine: engine_route,
-            bus: self.bus.clone(),
-        };
-        // The spend side runs only for eidola turns (a no-op otherwise): the
-        // first round's hold, priced by a declared cached prefix where the
-        // lineage has one to declare.
-        self.fund_round(&mut prep, Funding::MayConvert, true)
-            .await?;
-        Ok(prep)
+    /// The consumer's registry with the tools this turn offers on top.
+    ///
+    /// They are added per turn rather than living in the process registry: they
+    /// are scoped to *this* space and read *this* turn's `ThreadSnapshot` (and,
+    /// for `remember`, *this* responding participant), so there is nothing
+    /// sensible for them to be at process scope. A consumer's own registrations
+    /// are unaffected.
+    fn turn_tools(
+        &self,
+        frame: &TurnFrame<'_>,
+        offer: TurnToolOffer,
+        consumer_tools: &Arc<tools::ToolRegistry>,
+        thread: &Arc<ThreadSnapshot>,
+        members: &[db::EffectiveParticipantRow],
+    ) -> Arc<tools::ToolRegistry> {
+        if !offer.any() {
+            return Arc::clone(consumer_tools);
+        }
+        let mut registry = (**consumer_tools).clone();
+        if offer.navigation {
+            registry.register(Arc::new(tools::ListBranchesTool::new(thread.clone())));
+            registry.register(Arc::new(tools::ReadThreadTool::new(thread.clone())));
+            // `read_post` also follows a quote into the space it came
+            // from, which is membership-gated per call — so unlike its two
+            // siblings it is bound to the responding participant and needs
+            // a handle back to the core.
+            registry.register(Arc::new(tools::ReadPostTool::new(
+                thread.clone(),
+                self.self_ref.clone(),
+                frame.responder.participant_id.clone(),
+                frame.space_id.to_string(),
+            )));
+        }
+        if offer.memory {
+            registry.register(Arc::new(memory::RememberTool::new(
+                self.self_ref.clone(),
+                frame.responder.participant_id.clone(),
+                frame.space_id.to_string(),
+                thread.clone(),
+            )));
+        }
+        if offer.spaces {
+            registry.register(Arc::new(discovery::ListMySpacesTool::new(
+                self.self_ref.clone(),
+                frame.responder.participant_id.clone(),
+                frame.space_id.to_string(),
+            )));
+        }
+        if offer.delegate {
+            // The seats a delegation may name are exactly the agents this turn's
+            // roster carries — read off the same participant snapshot the roster
+            // renders from, so what a model can name is what it was shown, and no
+            // second query can disagree with the first. The human is not a
+            // candidate (a delegated room has no human member by construction) and
+            // neither is the responder, which the spawn seats itself.
+            let seats = members
+                .iter()
+                .filter(|m| m.kind == "agent" && m.participant_id != frame.responder.participant_id)
+                .map(|m| subspaces::SeatCandidate {
+                    participant_id: m.participant_id.clone(),
+                    label: m.persona.label.clone(),
+                })
+                .collect();
+            // The anchor is this turn's own reply target — the post the
+            // work is being asked for on. Only the turn knows it, which is
+            // the whole reason the spawn door takes it from its caller: a
+            // delegation opened here reports back beneath this agent's
+            // answer to *this* post, rather than beneath wherever it
+            // happened to speak last.
+            registry.register(Arc::new(subspaces::DelegateTool::new(
+                self.self_ref.clone(),
+                frame.responder.participant_id.clone(),
+                frame.space_id.to_string(),
+                frame.attach.reply_to.clone(),
+                // **Which turn this is.** The answer a delegation reports
+                // beneath is this turn's, and the same agent can have two
+                // turns running against the same post (two explicit asks,
+                // a regeneration beside a reply) — so the room records the
+                // item this turn's answer will be written under, which is
+                // minted here, before the first request, precisely because
+                // the answer's own action id does not exist yet and may
+                // never exist at all.
+                frame.attach.item_id.clone(),
+                seats,
+            )));
+        }
+        Arc::new(registry)
     }
 
     /// The **agent-side decline checkpoint** (see [`decline`]).
@@ -10705,11 +10730,11 @@ impl Inner {
             .iter()
             .map(|c| (c.name.as_str(), c.arguments.as_str()))
             .collect();
-        let Some(reason) = decline::declined_reason(&prep.tools, &calls) else {
+        let Some(reason) = decline::declined_reason(&prep.context.tools, &calls) else {
             return Ok(None);
         };
 
-        let outcomes = execute_tool_calls(&prep.tools, tool_calls).await;
+        let outcomes = execute_tool_calls(&prep.context.tools, tool_calls).await;
         prep.persist_tool_result_action(&outcomes).await?;
         let decision_id = prep.persist_decision(&reason).await?;
 
@@ -11012,7 +11037,7 @@ impl Inner {
                 cached_tokens: u64::from(prefix.cached_tokens),
                 new_tokens: u64::from(prefix.new_tokens),
             },
-            None => pricing.counted_prompt(&prep.messages, &prep.tool_schemas),
+            None => pricing.counted_prompt(&prep.context.messages, &prep.context.tool_schemas),
         };
         // The declaration fixes the bound; the rung covers every rate
         // schedule reachable within it. A turn whose answers cannot be
@@ -11138,9 +11163,9 @@ impl Inner {
     /// Round 1 only: from round 2 the messages array carries `tool_calls` /
     /// `tool` entries that cannot be replayed to an endpoint without a `tools`
     /// field, and a round past the first proves the endpoint accepted one.
-    /// `auto_tools` only: a consumer's registrations are an explicit opt-in and
-    /// stay, failing honestly as task 20 decided. **Only a refusal that names
-    /// the tools counts** ([`rejects_tools_field`]): llama.cpp answers `500`
+    /// Only for tools the turn attached itself: a consumer's registrations are
+    /// an explicit opt-in and stay, failing honestly. **Only a refusal that
+    /// names the tools counts** ([`rejects_tools_field`]): llama.cpp answers `500`
     /// for both of its tool-rejection shapes, so the status alone cannot
     /// separate them from an upstream that is merely failing, and reading a
     /// transient failure as a capability verdict costs a learned model its
@@ -11154,15 +11179,11 @@ impl Inner {
     /// silently loses its tools for the rest of the process — having been
     /// charged for both attempts. See [`ToolPolicy`].
     ///
-    /// **Never a continuation** ([`ResponseMode::Continue`]): it offers the
-    /// tools its target's request offered, as that request spelled them, not
-    /// this turn's registry — an endpoint that already answered them, or none
-    /// at all — so its failure is no evidence about tools, and withdrawing the
-    /// registry's would send a request that is no longer its target's.
+    /// So never a continuation, which has none to withdraw
+    /// ([`Self::continued_context`]).
     fn should_degrade_tools(&self, prep: &TurnPrep, round: usize, err: &AppError) -> bool {
         round == 1
-            && !prep.continues
-            && prep.auto_tools
+            && prep.context.without_turn_tools.is_some()
             && prep.tool_policy.probes_on_failure()
             && rejects_tools_field(err)
     }
@@ -11239,7 +11260,7 @@ impl Inner {
         // model adds, so a consumer that accumulates the stream — a window
         // drawing it in place, a terminal printing it — ends holding exactly
         // that generation without having to find the target's text itself.
-        if let Some(continuation) = &prep.continuation {
+        if let Some(continuation) = &prep.context.continuation {
             if !continuation.reasoning.is_empty() {
                 let _ = sender.send(ChatStreamEvent::ReasoningDelta(
                     continuation.reasoning.clone(),
@@ -11298,7 +11319,7 @@ impl Inner {
             if let Err(e) = &outcome
                 && self.should_degrade_tools(&prep, round, e)
             {
-                prep.withdraw_auto_tools();
+                prep.withdraw_turn_tools();
                 // The rejected attempt consumed its hold, so the retry acquires
                 // a fresh one — exactly what a tool round does, and re-estimated
                 // over the array it will actually send, so the withdrawn
@@ -11360,10 +11381,11 @@ impl Inner {
              stood: {cause}"
         );
         let continuation = prep
+            .context
             .continuation
             .take()
             .expect("a carried answer has its continuation");
-        prep.messages.pop();
+        prep.context.messages.pop();
         let tokens = prep.answer.tokens;
         let response_action_id = prep
             .persist_turn(
@@ -11847,7 +11869,7 @@ impl Inner {
                 });
             }
 
-            let mut outcomes = execute_tool_calls(&prep.tools, &tool_calls).await;
+            let mut outcomes = execute_tool_calls(&prep.context.tools, &tool_calls).await;
             note_last_tool_round(&mut outcomes, round);
             prep.persist_tool_result_action(&outcomes).await?;
             prep.append_tool_round_messages(&tool_calls, &content, &outcomes);
@@ -18166,6 +18188,138 @@ impl AttachPlan {
     }
 }
 
+/// What a turn's context is built from.
+struct TurnFrame<'a> {
+    conn: &'a turso::Connection,
+    space_id: &'a str,
+    responder: &'a Responder,
+    attach: &'a AttachPlan,
+    directive: &'a TurnDirective,
+    now: i64,
+}
+
+/// Which of its own tools a turn offers.
+#[derive(Clone, Copy)]
+struct TurnToolOffer {
+    /// `list_branches`, `read_thread` and `read_post`.
+    navigation: bool,
+    /// `remember`.
+    memory: bool,
+    /// `list_my_spaces`.
+    spaces: bool,
+    /// `delegate`.
+    delegate: bool,
+}
+
+impl TurnToolOffer {
+    fn any(self) -> bool {
+        self.navigation || self.memory || self.spaces || self.delegate
+    }
+}
+
+/// What a turn's requests send, and what they are built from: assembled from
+/// the conversation as it stands ([`Inner::assemble_context`]), or, for a
+/// continuation, taken from the request it extends
+/// ([`Inner::continued_context`]).
+struct TurnContext {
+    /// The OpenAI messages array. Built at preparation and
+    /// **grown in place** by the tool loop: each round appends the assistant
+    /// message carrying its `tool_calls` (verbatim) plus one `tool` message per
+    /// result. Every round's charge estimate and wire request read this one
+    /// array, so the hold always covers the bytes actually sent.
+    messages: Vec<serde_json::Value>,
+    /// The tool registry snapshot for this turn (see [`tools`]). Empty ⇒ the
+    /// request body carries no `tools` field at all.
+    tools: Arc<tools::ToolRegistry>,
+    /// The advertised tool schemas, serialized **once** at preparation from
+    /// that snapshot (and re-derived by
+    /// [`TurnPrep::withdraw_turn_tools`] when a rejection degrade shrinks the
+    /// registry). Every round's charge estimate
+    /// and every round's wire request read this one array, exactly as they
+    /// both read `messages` — the schemas are part of the prompt the model
+    /// reads, so the pricing contract charges their bytes (see
+    /// `eidola_common::prompt_charge`).
+    tool_schemas: Vec<serde_json::Value>,
+    /// The actions fed upstream at preparation, **in the order their messages
+    /// were sent** — the posts of the spine with each one's replayed trace
+    /// rounds spliced in ahead of the answer they produced. Built by
+    /// the same loop that builds `messages`, so the context assembly this
+    /// becomes is the ordered composition of the prompt rather than a
+    /// re-derivation of it. (Replayed traces belong in the record for the same
+    /// reason everything else here does — they were fed — and their presence
+    /// is what lets the *next* turn attribute each trace to the turn that
+    /// produced it: first occurrence on the spine wins.)
+    action_ids: Vec<String>,
+    /// The partial answer the turn's next request continues — a
+    /// [`ResponseMode::Continue`] turn's target, or an answer this turn is
+    /// continuing by itself ([`TurnPrep::carry_answer`]) — which is the last
+    /// entry of `messages` while it is set. Taken by the round that answers it
+    /// ([`Continuation::extend`]): whatever that round writes is the continued
+    /// text, and a later round of the same turn is an ordinary one.
+    continuation: Option<Continuation>,
+    /// The references the turn machinery attached to this turn (see
+    /// [`AttachedReference`]): validated and rendered into the context at
+    /// preparation, written onto the persisted `inference` as
+    /// `relation='reference'` edges at ordinals `1..=N` by
+    /// [`TurnPrep::persist_turn`]. Empty for every turn a consumer asked for.
+    attached: Vec<AttachedReference>,
+    /// What this turn falls back to if its endpoint refuses the tools it
+    /// attached itself ([`TurnPrep::withdraw_turn_tools`]). `None` when it
+    /// attached none, once they are withdrawn, and for a continuation.
+    without_turn_tools: Option<WithoutTurnTools>,
+}
+
+/// A turn's request without the tools the turn attached itself. A consumer's
+/// registrations are an explicit opt-in whose wire compatibility is the
+/// consumer's call, so they are never silently dropped.
+struct WithoutTurnTools {
+    /// The consumer's registry, as the turn took it.
+    tools: Arc<tools::ToolRegistry>,
+    /// The system message without the notes describing the tools.
+    system: String,
+}
+
+/// The references this turn's answer will carry: what the directive attaches,
+/// and, for a new generation, what the one it replaces carried.
+async fn attached_references(frame: &TurnFrame<'_>) -> Result<Vec<AttachedReference>, AppError> {
+    // **A regeneration carries the superseded generation's references
+    // forward.** `edit_post` has always done this — an edge can be a fact
+    // of the *turn* rather than of its wording — and a regenerated report
+    // is the sharpest case there is: the finding it quotes and the ending
+    // it records are facts of the delegation, not of the sentence the model
+    // happened to produce. Dropping them would take the visible footnote
+    // away while the delegation went on counting as reported, which is the
+    // one state the whole derived lifecycle must not reach.
+    //
+    // It is also what makes the regenerated turn *honest*: `Revise`
+    // withholds the generation being replaced from the context, so without
+    // this the model would be asked to re-word a report on a finding it was
+    // never shown.
+    // A continuation carries them forward for the same reasons: it is the
+    // same answer, finished.
+    let mut attached = frame.directive.attached.clone();
+    if let Some(replaced) = &frame.attach.supersedes {
+        for r in db::reference_antecedents(frame.conn, replaced).await? {
+            attached.push(AttachedReference {
+                // The ordinal it already had — stable across generations,
+                // exactly as an edit keeps them.
+                ordinal: r.ordinal,
+                origin: AttachmentOrigin::Replicated,
+                author_label: db::post_author_label(frame.conn, &r.antecedent_action_id).await?,
+                spec: ReferenceSpec {
+                    antecedent_action_id: r.antecedent_action_id,
+                    content_block_id: r.content_block_id,
+                    range_start: r.range_start,
+                    range_end: r.range_end,
+                    annotation: r.annotation,
+                },
+                delegation_end: r.delegation_end,
+            });
+        }
+    }
+    Ok(attached)
+}
+
 /// The shared preparation of a turn, built by [`Inner::prepare_turn`]:
 /// the attested client, the thread attach plan, the assembled upstream
 /// context, and the in-flight spend (proof + pending refund). The blocking
@@ -18250,34 +18404,13 @@ struct TurnPrep {
     output_limit: u32,
     /// The requests the answer under way took before the current one.
     answer: AnswerSoFar,
-    /// The partial answer the turn's next request continues — a
-    /// [`ResponseMode::Continue`] turn's target, or an answer this turn is
-    /// continuing by itself ([`TurnPrep::carry_answer`]) — which is the last
-    /// entry of `messages` while it is set. Taken by the round that answers it
-    /// ([`Continuation::extend`]): whatever that round writes is the continued
-    /// text, and a later round of the same turn is an ordinary one.
-    continuation: Option<Continuation>,
     attach: AttachPlan,
-    /// The references the turn machinery attached to this turn (see
-    /// [`AttachedReference`]): validated and rendered into the context at
-    /// preparation, written onto the persisted `inference` as
-    /// `relation='reference'` edges at ordinals `1..=N` by
-    /// [`TurnPrep::persist_turn`]. Empty for every turn a consumer asked for.
-    attached_references: Vec<AttachedReference>,
+    /// What its next request sends.
+    context: TurnContext,
     /// See [`TurnDirective::mechanical`].
     mechanical: bool,
     /// See [`TurnDirective::reporting_on`].
     reporting_on: Option<String>,
-    /// The actions fed upstream at preparation, **in the order their messages
-    /// were sent** — the posts of the spine with each one's replayed trace
-    /// rounds (task 33) spliced in ahead of the answer they produced. Built by
-    /// the same loop that builds `messages`, so the context assembly this
-    /// becomes is the ordered composition of the prompt rather than a
-    /// re-derivation of it. (Replayed traces belong in the record for the same
-    /// reason everything else here does — they were fed — and their presence
-    /// is what lets the *next* turn attribute each trace to the turn that
-    /// produced it: first occurrence on the spine wins.)
-    context_action_ids: Vec<String>,
     /// The `tool_call` / `tool_result` actions this turn wrote, in order.
     /// They were fed upstream too (as the in-flight `assistant`/`tool`
     /// messages), so `persist_turn` records them in the context assembly
@@ -18287,35 +18420,6 @@ struct TurnPrep {
     /// answers for round 1, then each round's `tool_result` action. `None`
     /// only when the turn's target had no reply antecedent at all.
     trace_reply_to: Option<String>,
-    /// The OpenAI messages array. Built from `context_rows` at preparation and
-    /// **grown in place** by the tool loop: each round appends the assistant
-    /// message carrying its `tool_calls` (verbatim) plus one `tool` message per
-    /// result. Every round's charge estimate and wire request read this one
-    /// array, so the hold always covers the bytes actually sent.
-    messages: Vec<serde_json::Value>,
-    /// The tool registry snapshot for this turn (see [`tools`]). Empty ⇒ the
-    /// request body carries no `tools` field at all.
-    tools: Arc<tools::ToolRegistry>,
-    /// The advertised tool schemas, serialized **once** at preparation from
-    /// that snapshot (and re-derived by `withdraw_auto_tools` when a
-    /// rejection degrade shrinks the registry). Every round's charge estimate
-    /// and every round's wire request read this one array, exactly as they
-    /// both read `messages` — the schemas are part of the prompt the model
-    /// reads, so the pricing contract charges their bytes (see
-    /// `eidola_common::prompt_charge`).
-    tool_schemas: Vec<serde_json::Value>,
-    /// The registry as it stood *before* this turn attached its navigation
-    /// tools — what a tool-rejection degrade falls back to.
-    consumer_tools: Arc<tools::ToolRegistry>,
-    /// Whether this turn attached the navigation tools itself. Only tools the
-    /// turn added are the turn's to withdraw: a consumer's registrations are
-    /// an explicit opt-in whose wire compatibility is the consumer's call, so
-    /// they are never silently dropped.
-    auto_tools: bool,
-    /// The system message without the notes describing the tools this turn
-    /// attached, for `withdraw_auto_tools` to send in place of the one that
-    /// describes them. `None` when no such note was sent.
-    toolless_system: Option<String>,
     /// On whose authority this turn decided its endpoint could carry a
     /// `tools` field. Read by [`Inner::should_degrade_tools`]: only a policy
     /// that was never declared may be probed.
@@ -19011,7 +19115,7 @@ enum MechanicalReportGate {
 }
 
 impl TurnPrep {
-    /// Withdraw the navigation tools this turn attached, falling back to the
+    /// Withdraw the tools this turn attached itself, falling back to the
     /// registry the consumer configured. Idempotent, and a no-op for a turn
     /// that attached none — a consumer's own tools are never dropped.
     ///
@@ -19020,21 +19124,20 @@ impl TurnPrep {
     /// that never had them would send it, so the retry neither promises a
     /// tool it no longer offers nor differs from the request the next turn,
     /// knowing the endpoint refuses them, will send.
-    fn withdraw_auto_tools(&mut self) {
-        if self.auto_tools {
-            self.tools = self.consumer_tools.clone();
-            // The serialized schemas are what `request_body` sends and what
-            // every round's estimate charges, so they must shrink with the
-            // registry — or the "toolless" retry would still advertise (and
-            // hold for) the tools the backend just refused.
-            self.tool_schemas = self.tools.schemas();
-            if let Some(system) = self.toolless_system.take()
-                && let Some(first) = self.messages.first_mut()
-                && first.get("role").and_then(|r| r.as_str()) == Some("system")
-            {
-                first["content"] = serde_json::Value::String(system);
-            }
-            self.auto_tools = false;
+    fn withdraw_turn_tools(&mut self) {
+        let Some(without) = self.context.without_turn_tools.take() else {
+            return;
+        };
+        self.context.tools = without.tools;
+        // The serialized schemas are what `request_body` sends and what every
+        // round's estimate charges, so they must shrink with the registry — or
+        // the "toolless" retry would still advertise (and hold for) the tools
+        // the backend just refused.
+        self.context.tool_schemas = self.context.tools.schemas();
+        if let Some(first) = self.context.messages.first_mut()
+            && first.get("role").and_then(|r| r.as_str()) == Some("system")
+        {
+            first["content"] = serde_json::Value::String(without.system);
         }
     }
 
@@ -19098,13 +19201,13 @@ impl TurnPrep {
     ) -> serde_json::Value {
         let mut body = eidola_common::chat_completion_request_body(
             &self.wire_model,
-            &self.messages,
+            &self.context.messages,
             max_completion_tokens,
-            &self.tool_schemas,
+            &self.context.tool_schemas,
             true,
             include_usage,
             self.cache_scope.as_ref().map(|_| CACHE_KEY_PLACEHOLDER),
-            self.continuation.as_ref().map(|c| c.field),
+            self.context.continuation.as_ref().map(|c| c.field),
         );
         if let Some(prefix) = declared {
             prefix.insert_into(&mut body);
@@ -19128,7 +19231,7 @@ impl TurnPrep {
         // the reasoning is what is continued. An answer begun with reasoning
         // off should have none to continue; where a server gave some anyway,
         // its continuation is sent without a setting.
-        let continues_reasoning = self.continuation.as_ref().map(|c| c.field)
+        let continues_reasoning = self.context.continuation.as_ref().map(|c| c.field)
             == Some(eidola_common::engine_protocol::ContinueField::ReasoningContent);
         self.reasoning_effort
             .filter(|effort| !(continues_reasoning && *effort == ReasoningEffort::None))
@@ -19199,8 +19302,8 @@ impl TurnPrep {
                 enable_thinking: None,
                 reasoning_effort: effort.as_ref(),
             },
-            &self.tool_schemas,
-            &self.messages,
+            &self.context.tool_schemas,
+            &self.context.messages,
             self.context_length,
         )?;
         let declared = pricing.hold(
@@ -19211,7 +19314,7 @@ impl TurnPrep {
             self.max_completion_tokens,
         );
         let counted = pricing.hold(
-            pricing.counted_prompt(&self.messages, &self.tool_schemas),
+            pricing.counted_prompt(&self.context.messages, &self.context.tool_schemas),
             self.max_completion_tokens,
         );
         (declared != 0 && declared < counted).then_some(prefix)
@@ -19290,7 +19393,8 @@ impl TurnPrep {
     /// Whether this round's request continues an answer already begun (rather
     /// than reasoning, or nothing), so its content is the rest of that answer.
     fn continues_an_answer(&self) -> bool {
-        self.continuation
+        self.context
+            .continuation
             .as_ref()
             .is_some_and(|c| c.field == ContinueField::Content)
     }
@@ -19302,10 +19406,10 @@ impl TurnPrep {
     /// round that follows replays its call with this text as its narration, as
     /// any tool round does, and the round after that is an ordinary request.
     fn round_text(&mut self, reasoning: &str, content: &str) -> (String, String) {
-        match self.continuation.take() {
+        match self.context.continuation.take() {
             None => (reasoning.to_string(), content.to_string()),
             Some(continuation) => {
-                self.messages.pop();
+                self.context.messages.pop();
                 continuation.extend(reasoning, content)
             }
         }
@@ -19393,9 +19497,10 @@ impl TurnPrep {
         } else {
             ContinueField::Content
         };
-        self.messages
+        self.context
+            .messages
             .push(prefix_cache::continuation_message(&reasoning, &content));
-        self.continuation = Some(Continuation {
+        self.context.continuation = Some(Continuation {
             field,
             reasoning,
             content,
@@ -19406,7 +19511,7 @@ impl TurnPrep {
     /// Whether an answer is being carried into a continuation that has not
     /// been answered yet: what a failure of that request must not lose.
     fn carries_answer(&self) -> bool {
-        self.continuation.is_some() && !self.answer.request_ids.is_empty()
+        self.context.continuation.is_some() && !self.answer.request_ids.is_empty()
     }
 
     /// Attach `body` to `request`: as JSON for every turn without a prefix
@@ -19972,9 +20077,10 @@ impl TurnPrep {
                 eidola_common::chat_request::UnknownMember::Drop,
             );
         }
-        self.messages.push(assistant);
+        self.context.messages.push(assistant);
         for outcome in outcomes {
-            self.messages
+            self.context
+                .messages
                 .push(tool_result_message(&outcome.call_id, &outcome.content));
         }
     }
@@ -20152,7 +20258,7 @@ impl TurnPrep {
         {
             return Ok(MechanicalReportGate::Closed);
         }
-        for attached in &self.attached_references {
+        for attached in &self.context.attached {
             if attached.origin != AttachmentOrigin::Authored {
                 continue;
             }
@@ -20246,7 +20352,7 @@ impl TurnPrep {
         // no longer name the visible generations the model was shown. A turn
         // that ends without an inference (a decline, the round cap) writes
         // none of them, because there is no post for a quote to hang on.
-        for attached in &self.attached_references {
+        for attached in &self.context.attached {
             db::insert_reference_antecedent(
                 &self.db_conn,
                 &inference_action_id,
@@ -20278,13 +20384,13 @@ impl TurnPrep {
         )
         .await?;
 
-        let mut fed_ids: Vec<String> = self.context_action_ids.clone();
+        let mut fed_ids: Vec<String> = self.context.action_ids.clone();
         // A tool loop's own rounds were fed upstream too (as the in-flight
         // assistant/`tool` messages), so they belong in the assembly record —
         // "exactly the actions fed into this inference" stays literally true.
         if !self.trace_action_ids.is_empty() {
             let mut fed_id_set: std::collections::HashSet<&str> =
-                self.context_action_ids.iter().map(String::as_str).collect();
+                self.context.action_ids.iter().map(String::as_str).collect();
             for id in &self.trace_action_ids {
                 if fed_id_set.insert(id.as_str()) {
                     fed_ids.push(id.clone());

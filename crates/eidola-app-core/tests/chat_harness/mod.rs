@@ -516,7 +516,8 @@ pub enum ChatBehavior {
     /// the reasoning — so a continuation is continued.
     ContinueAfterLength { cut: Cut, again: bool },
     /// A reasoning-only cut whose continuation calls the harness's tool (one
-    /// round, [`TOOL_NAME`]), after which the ordinary request that follows
+    /// round, [`TOOL_NAME`]), or what [`MockConfig::tool_script`] holds, after
+    /// which the ordinary request that follows
     /// the tool round answers [`TOOL_FINAL_CONTENT`]. Whichever transport
     /// asked.
     ContinueIntoToolRound,
@@ -4042,6 +4043,10 @@ async fn handle_chat(
         ChatBehavior::ContinueIntoToolRound => {
             let streamed = request.get("stream").and_then(|s| s.as_bool()) == Some(true);
             if request.get("continue_final_message").is_some() {
+                let script = std::mem::take(&mut *config.tool_script.lock().unwrap());
+                if !script.is_empty() {
+                    return write_sse_script_stream(stream, &script).await;
+                }
                 if streamed {
                     return write_sse_tool_stream(stream, 1, false).await;
                 }

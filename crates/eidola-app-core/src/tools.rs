@@ -173,6 +173,9 @@ impl ToolRegistry {
     }
 }
 
+/// One of the navigation tools, which a turn offers together or not at all.
+pub(crate) const READ_THREAD_TOOL_NAME: &str = "read_thread";
+
 /// Tool names [`crate::AppCore::register_tool`] refuses.
 ///
 /// These are the **turn-scoped** tools `prepare_turn` attaches on top of the
@@ -191,7 +194,7 @@ impl ToolRegistry {
 /// moment a space branches or memory is switched on.
 pub const RESERVED_TOOL_NAMES: [&str; 6] = [
     "list_branches",
-    "read_thread",
+    READ_THREAD_TOOL_NAME,
     "read_post",
     crate::memory::REMEMBER_TOOL_NAME,
     crate::discovery::LIST_MY_SPACES_TOOL_NAME,
@@ -467,7 +470,7 @@ impl ReadThreadTool {
 
 impl Tool for ReadThreadTool {
     fn name(&self) -> &str {
-        "read_thread"
+        READ_THREAD_TOOL_NAME
     }
 
     fn description(&self) -> &str {

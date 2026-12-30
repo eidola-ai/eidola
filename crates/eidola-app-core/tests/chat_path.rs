@@ -10245,6 +10245,61 @@ fn a_continuation_that_calls_a_tool_continues_as_a_tool_round() {
     });
 }
 
+/// **A continuation runs the turn's own tools exactly where its answer's
+/// request offered them.** `remember` is attached per turn, not registered, so
+/// the continued round finds it only because the request it extends advertised
+/// it — and not once memory has been turned off since, nor where that request
+/// never offered it.
+#[test]
+fn a_continuation_runs_the_turn_tools_its_request_offered() {
+    for (offered, still_on, written) in [(true, true, 1), (true, false, 0), (false, true, 0)] {
+        run(move || {
+            let label = format!("offered {offered}, still on {still_on}");
+            let script = chat_harness::tool_script();
+            let (mock, core, _dir) = setup(MockConfig {
+                chat: ChatBehavior::ContinueIntoToolRound,
+                tool_script: script.clone(),
+                ..MockConfig::default()
+            });
+            with_account(&core);
+            core.set_memory_enabled(offered);
+            let cut = core
+                .runtime()
+                .block_on(core.chat("Keep this in mind.".into(), MODEL.into(), None))
+                .expect("the cut-off turn");
+            core.set_memory_enabled(still_on);
+            *script.lock().unwrap() = vec![(
+                "remember".into(),
+                serde_json::json!({"block": "note", "text": "kept"}).to_string(),
+            )];
+            let res = core
+                .runtime()
+                .block_on(core.continue_answer(cut.response_action_id.clone().unwrap()))
+                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            assert_eq!(res.content, TOOL_FINAL_CONTENT, "{label}");
+
+            let bodies = mock.chat_bodies();
+            assert_eq!(bodies[0].get("tools").is_some(), offered, "{label}");
+            for body in &bodies[1..] {
+                assert_eq!(body.get("tools"), bodies[0].get("tools"), "{label}");
+            }
+            let agent = core
+                .runtime()
+                .block_on(core.list_space_participants(cut.space_id.clone()))
+                .expect("participants")
+                .into_iter()
+                .find(|p| p.kind == "agent" && p.model_ref.as_deref() == Some(MODEL))
+                .expect("the author")
+                .id;
+            let blocks = core
+                .runtime()
+                .block_on(core.memory_blocks(agent))
+                .expect("memory");
+            assert_eq!(blocks.len(), written, "{label}");
+        });
+    }
+}
+
 /// **A continuation sends the request its answer was written to**, not the
 /// conversation as it stands now. The question is edited after the answer was
 /// cut off; continuing the answer still sends the original question, byte for

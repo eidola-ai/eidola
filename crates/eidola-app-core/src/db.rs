@@ -8465,9 +8465,9 @@ async fn is_visible_post_in_space(
 /// capped or budget-stopped turn never writes one at all.
 ///
 /// **`after_row` is still required, and the two rules are not redundant.** An
-/// item names the turn but not the *generation*: a regeneration's
-/// `AttachPlan::item_id` is the item it is revising, whose visible post until the turn
-/// lands is the answer being replaced. So the item rules out an answer from
+/// item names the turn but not the *generation*: a regeneration's is the item
+/// it is revising, whose visible post until the turn lands is the answer being
+/// replaced. So the item rules out an answer from
 /// **another** turn, and the watermark rules out an answer that predates the
 /// room; each covers exactly what the other cannot. See
 /// [`last_reply_by_participant`] for the watermark's own argument.
