@@ -54,7 +54,6 @@ mod removal;
 
 pub use removal::{ExportState, RemovalState};
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 
 use eidola_app_core::error::AppError;
@@ -79,6 +78,7 @@ use crate::i18n::{fmt, msg};
 use crate::loadable::Loadable;
 use crate::network_copy;
 use crate::probe::{Probe as _, readable};
+use crate::settings_kit::{self, FocusSlots, Refusal, field_row};
 use crate::stores::{
     BackendOp, BackendsStore, ConfigStore, LocalModelsStore, ModelsStore, NetworkStore, Stores,
 };
@@ -231,7 +231,7 @@ pub struct BackendsSettingsView {
     /// from them. Interior-mutable because `render` is `&self` (the height
     /// cache and the space view's reference queue are the same shape).
     /// Bounded by the rows the pane has painted.
-    row_focus: RefCell<HashMap<String, FocusHandle>>,
+    row_focus: FocusSlots,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -350,7 +350,7 @@ impl BackendsSettingsView {
             adding_pin: false,
             focus_handle: cx.focus_handle(),
             page_focus: cx.focus_handle(),
-            row_focus: RefCell::new(HashMap::new()),
+            row_focus: FocusSlots::default(),
             _subscriptions,
         }
     }
@@ -361,26 +361,17 @@ impl BackendsSettingsView {
         self.focus_handle.clone()
     }
 
-    /// The handle of one subtree a verb can unmount, minted once and reused.
-    fn row_focus(&self, key: &str, cx: &App) -> FocusHandle {
-        self.row_focus
-            .borrow_mut()
-            .entry(key.to_string())
-            .or_insert_with(|| cx.focus_handle())
-            .clone()
-    }
-
-    /// [`Self::row_focus`] for a key that a verb itself tracks. gpui takes a
+    /// The slot's handle for a key that a verb itself tracks. gpui takes a
     /// tracked handle's own word on whether Tab stops at it, whatever the
     /// element it is on asks for.
     fn verb_focus(&self, key: &str, cx: &App) -> FocusHandle {
-        self.row_focus(key, cx).tab_index(0).tab_stop(true)
+        self.row_focus.slot(key, cx).tab_index(0).tab_stop(true)
     }
 
     /// Test seam: the handle a model row tracks, once it has painted.
     #[doc(hidden)]
     pub fn model_row_focus_for_test(&self, id: &str) -> Option<FocusHandle> {
-        self.row_focus.borrow().get(id).cloned()
+        self.row_focus.get(id)
     }
 
     /// Test seam: the handle the open page's container tracks.
@@ -392,7 +383,7 @@ impl BackendsSettingsView {
     /// Test seam: the handle the list row of `id` tracks, once painted.
     #[doc(hidden)]
     pub fn list_row_focus_for_test(&self, id: &str) -> Option<FocusHandle> {
-        self.row_focus.borrow().get(&list_row_key(id)).cloned()
+        self.row_focus.get(&list_row_key(id))
     }
 
     /// Hand the keyboard back to the pane, but **only from a verb that was
@@ -426,7 +417,7 @@ impl BackendsSettingsView {
         cx: &mut Context<Self>,
         act: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) -> bool,
     ) {
-        let held = self.row_focus(key, cx).contains_focused(window, cx);
+        let held = self.row_focus.holds_focus(key, window, cx);
         let went = act(self, window, cx);
         self.hand_back_focus(held && went, window, cx);
     }
@@ -494,7 +485,8 @@ impl BackendsSettingsView {
     /// keyboard — hand it to the detail, since the press unmounts the row.
     pub fn open_backend_from_row(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let held = self
-            .row_focus(&list_row_key(id), cx)
+            .row_focus
+            .slot(&list_row_key(id), cx)
             .contains_focused(window, cx);
         self.open_backend(id.to_string(), cx);
         if held {
@@ -525,7 +517,7 @@ impl BackendsSettingsView {
                             .iter()
                             .any(|b| list_row_key(&b.id) == *k)
                 })
-                .map(|k| self.row_focus(&k, cx))
+                .map(|k| self.row_focus.slot(&k, cx))
                 .unwrap_or_else(|| self.focus_handle.clone());
             window.focus(&target, cx);
         }
@@ -587,7 +579,8 @@ impl BackendsSettingsView {
         cx: &mut Context<Self>,
     ) {
         let held = self
-            .row_focus(&backend_band_key(op), cx)
+            .row_focus
+            .slot(&backend_band_key(op), cx)
             .contains_focused(window, cx);
         self.backends.update(cx, |s, cx| s.clear_op_error(op, cx));
         self.hand_back_focus(held, window, cx);
@@ -598,7 +591,8 @@ impl BackendsSettingsView {
     /// stands in (a failure panel, a stale strip), so it hands back.
     pub fn retry_registry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let held = self
-            .row_focus(REGISTRY_RETRY_KEY, cx)
+            .row_focus
+            .slot(REGISTRY_RETRY_KEY, cx)
             .contains_focused(window, cx);
         self.backends.update(cx, |s, cx| s.refresh(cx));
         self.hand_back_focus(held, window, cx);
@@ -634,7 +628,8 @@ impl BackendsSettingsView {
         cx: &mut Context<Self>,
     ) {
         let held = self
-            .row_focus(&transport_band(id), cx)
+            .row_focus
+            .slot(&transport_band(id), cx)
             .contains_focused(window, cx);
         self.backends
             .update(cx, |s, cx| s.clear_transport_error(id, cx));
@@ -768,7 +763,7 @@ impl BackendsSettingsView {
     /// Test seam: the handle the add form's Add verb tracks, once painted.
     #[doc(hidden)]
     pub fn add_submit_focus_for_test(&self) -> Option<FocusHandle> {
-        self.row_focus.borrow().get(ADD_SUBMIT_KEY).cloned()
+        self.row_focus.get(ADD_SUBMIT_KEY)
     }
 
     /// Restore the removed backend an add was refused for
@@ -801,7 +796,7 @@ impl BackendsSettingsView {
     /// Test seam: the handle the add refusal's Restore tracks, once painted.
     #[doc(hidden)]
     pub fn add_restore_focus_for_test(&self) -> Option<FocusHandle> {
-        self.row_focus.borrow().get(ADD_RESTORE_KEY).cloned()
+        self.row_focus.get(ADD_RESTORE_KEY)
     }
 
     /// The open add form's kind, if any (test accessor).
@@ -832,7 +827,8 @@ impl BackendsSettingsView {
     /// Acknowledge the add form's own refusal; its × hands the keyboard back.
     pub fn dismiss_add_refusal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let held = self
-            .row_focus(ADD_REFUSAL_KEY, cx)
+            .row_focus
+            .slot(ADD_REFUSAL_KEY, cx)
             .contains_focused(window, cx);
         if let Page::Add(form) = &mut self.page {
             form.refusal = None;
@@ -873,7 +869,7 @@ impl BackendsSettingsView {
                 out.push(
                     div()
                         .w_full()
-                        .track_focus(&self.row_focus(REGISTRY_RETRY_KEY, cx).tab_stop(false))
+                        .track_focus(&self.row_focus.slot(REGISTRY_RETRY_KEY, cx).tab_stop(false))
                         .child(crate::participants::load_error_panel(
                             "settings/backends/retry",
                             msg::backends_load_failed(cx),
@@ -1214,7 +1210,7 @@ impl BackendsSettingsView {
                 .child(
                     h_flex().child(
                         div()
-                            .track_focus(&self.row_focus(MODELS_RETRY_KEY, cx))
+                            .track_focus(&self.row_focus.slot(MODELS_RETRY_KEY, cx))
                             .child(
                                 quiet_verb(
                                     SharedString::from(format!("models-retry-{}", backend.id)),
@@ -1251,7 +1247,7 @@ impl BackendsSettingsView {
     /// Test seam: the handle a failed catalog's Retry tracks, once painted.
     #[doc(hidden)]
     pub fn models_retry_focus_for_test(&self) -> Option<FocusHandle> {
-        self.row_focus.borrow().get(MODELS_RETRY_KEY).cloned()
+        self.row_focus.get(MODELS_RETRY_KEY)
     }
 
     /// A backend's heading: name + a one-line subtitle on the left, the
@@ -1422,7 +1418,7 @@ impl BackendsSettingsView {
                 .child(
                     h_flex().child(
                         div()
-                            .track_focus(&self.row_focus(ADD_RESTORE_KEY, cx))
+                            .track_focus(&self.row_focus.slot(ADD_RESTORE_KEY, cx))
                             .child(
                                 quiet_verb(
                                     "add-restore",
@@ -1458,35 +1454,18 @@ impl BackendsSettingsView {
         dismiss: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
-        let theme = cx.theme();
-        let dismiss_probe = format!("{probe_name}/dismiss");
-        h_flex()
-            .id(SharedString::from(probe_name.to_string()))
-            .track_focus(&self.row_focus(focus_key, cx))
-            .probe(
-                probe_name.to_string(),
-                gpui::Role::Alert,
-                msg::backends_error_about(cx, subject.to_string(), message.to_string()),
-            )
-            .w_full()
-            .gap_2()
-            .items_start()
-            .child(div().flex_1().min_w_0().child(error_banner(&message, cx)))
-            .child(
-                div()
-                    .id(SharedString::from(dismiss_probe.clone()))
-                    .probe(
-                        dismiss_probe,
-                        gpui::Role::Button,
-                        msg::backends_error_dismiss_name(cx, subject.to_string()),
-                    )
-                    .cursor_pointer()
-                    .text_color(theme.muted_foreground)
-                    .hover(|s| s.text_color(theme.foreground))
-                    .child("×")
-                    .on_click(cx.listener(move |this, _, window, cx| dismiss(this, window, cx))),
-            )
-            .into_any_element()
+        let refusal = Refusal {
+            probe: probe_name.to_string(),
+            focus: self.row_focus.slot(focus_key, cx),
+            label: msg::backends_error_about(cx, subject.to_string(), message.to_string()),
+            dismiss_label: msg::backends_error_dismiss_name(cx, subject.to_string()),
+            message: error_banner(&message, cx).into_any_element(),
+        };
+        settings_kit::refusal_band(
+            refusal,
+            cx,
+            cx.listener(move |this, _, window, cx| dismiss(this, window, cx)),
+        )
     }
 
     /// The add flow: which kind, that kind's fields, Add and Cancel.
@@ -1629,7 +1608,7 @@ impl BackendsSettingsView {
                     } else {
                         row.child(
                             div()
-                                .track_focus(&self.row_focus(ADD_SUBMIT_KEY, cx))
+                                .track_focus(&self.row_focus.slot(ADD_SUBMIT_KEY, cx))
                                 .child(
                                     quiet_verb("add-submit", msg::backends_add_submit(cx), cx)
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1749,7 +1728,7 @@ impl BackendsSettingsView {
             name.clone(),
             network_copy::route(&resolves, cx).to_string(),
         );
-        let mut col = v_flex().w_full().gap_1().child(trust_row(
+        let mut col = v_flex().w_full().gap_1().child(field_row(
             msg::network_backend_row(cx),
             cx,
             v_flex().flex_1().min_w_0().gap_1().child(chips).child(
@@ -1778,7 +1757,7 @@ impl BackendsSettingsView {
             col = col.child(
                 h_flex()
                     .id(SharedString::from(band.clone()))
-                    .track_focus(&self.row_focus(&transport_band(&backend.id), cx))
+                    .track_focus(&self.row_focus.slot(&transport_band(&backend.id), cx))
                     .probe(
                         band,
                         gpui::Role::Alert,
@@ -1873,7 +1852,7 @@ impl Render for BackendsSettingsView {
     }
 }
 
-// --- Local helpers (the settings voice — mirrors general.rs) --------------
+// --- Local helpers (the settings voice) --------------
 
 /// What a list row says about its backend: the kind-and-state line, and the
 /// note asking for the reader's attention (its words, and whether it is a
@@ -2011,31 +1990,6 @@ fn section_header(label: &str, cx: &gpui::App) -> gpui::Div {
         .text_color(theme.foreground)
         .font_medium()
         .child(readable(SharedString::from(label.to_string())))
-}
-
-/// A two-column label/value field row (mirrors general.rs's `field_row`),
-/// used by the Eidola detail's connection + trust surface and the Network
-/// row.
-fn trust_row<C: IntoElement>(
-    label: impl Into<SharedString>,
-    cx: &gpui::App,
-    child: C,
-) -> impl IntoElement {
-    let theme = cx.theme();
-    h_flex()
-        .w_full()
-        .gap_4()
-        .py_1()
-        .items_start()
-        .child(
-            div()
-                .w(px(144.))
-                .flex_none()
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child(label.into()),
-        )
-        .child(div().flex_1().min_w_0().child(child))
 }
 
 fn subsection_header(label: impl Into<SharedString>, cx: &gpui::App) -> impl IntoElement {

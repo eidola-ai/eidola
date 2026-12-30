@@ -24,9 +24,6 @@
 //! (`locales/*/network.ftl`, worded through `network_copy`); the nav label is
 //! with the other panes' in `menus.ftl`.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-
 use eidola_app_core::{
     BackendInfo, BackendKind, BackendTransport, SocksPoolInfo, SocksProxyInfo, TorState,
 };
@@ -47,6 +44,9 @@ use crate::loadable::Loadable;
 use crate::network_copy;
 use crate::participants::{ghost_button_labeled, load_error_panel};
 use crate::probe::{Probe as _, readable};
+use crate::settings_kit::{
+    self, FocusSlots, Refusal, loading_line, notice_band, refusal_band, section_header,
+};
 use crate::stores::network::{NetworkOp, parse_countries, parse_credentials, parse_proxy_address};
 use crate::stores::{BackendsStore, NetworkStore, Stores};
 
@@ -88,7 +88,7 @@ pub struct NetworkSettingsView {
     /// The country list the field was last seeded from, so a change made
     /// elsewhere reseeds it and the reader's own typing is left alone.
     countries_seeded: Option<Vec<String>>,
-    slot_focus: RefCell<HashMap<String, FocusHandle>>,
+    slots: FocusSlots,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -121,7 +121,7 @@ impl NetworkSettingsView {
             password,
             countries,
             countries_seeded: None,
-            slot_focus: RefCell::new(HashMap::new()),
+            slots: FocusSlots::default(),
             _subscriptions,
         }
     }
@@ -129,7 +129,7 @@ impl NetworkSettingsView {
     /// Test seam: the handle a disappearing subtree tracks, once painted.
     #[doc(hidden)]
     pub fn slot_focus_for_test(&self, key: &str) -> Option<FocusHandle> {
-        self.slot_focus.borrow().get(key).cloned()
+        self.slots.get(key)
     }
 
     /// Test seam: the slot key a hand-entered proxy's row lives in.
@@ -176,7 +176,8 @@ impl NetworkSettingsView {
     /// Start Tor now. **The verb is replaced by the status it starts**, so the
     /// press hands the keyboard back from its slot.
     pub fn warm_tor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.hand_back_focus_from(TOR_START_SLOT, window, cx);
+        self.slots
+            .hand_back(TOR_START_SLOT, &self.focus_handle, window, cx);
         self.network.update(cx, |s, cx| s.warm_tor(cx));
         cx.notify();
     }
@@ -218,7 +219,12 @@ impl NetworkSettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.hand_back_focus_from(&proxy_slot(&endpoint.to_string()), window, cx);
+        self.slots.hand_back(
+            &proxy_slot(&endpoint.to_string()),
+            &self.focus_handle,
+            window,
+            cx,
+        );
         self.network
             .update(cx, |s, cx| s.remove_proxy(endpoint, cx));
         cx.notify();
@@ -263,20 +269,22 @@ impl NetworkSettingsView {
     /// panel goes with the press (the read leaves `Failed`), so the keyboard
     /// is handed back from it.
     pub fn retry_tor_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.hand_back_focus_from(TOR_RETRY_SLOT, window, cx);
+        self.slots
+            .hand_back(TOR_RETRY_SLOT, &self.focus_handle, window, cx);
         self.network.update(cx, |s, cx| s.refresh_tor(cx));
         cx.notify();
     }
 
     /// Fetch Mullvad's list again. The verb becomes "Fetching…".
     pub fn refresh_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.hand_back_focus_from(MULLVAD_REFRESH_SLOT, window, cx);
+        self.slots
+            .hand_back(MULLVAD_REFRESH_SLOT, &self.focus_handle, window, cx);
         self.network.update(cx, |s, cx| s.refresh_preset(cx));
         cx.notify();
     }
 
     fn refresh(&mut self, slot: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.hand_back_focus_from(slot, window, cx);
+        self.slots.hand_back(slot, &self.focus_handle, window, cx);
         self.network.update(cx, |s, cx| s.refresh(cx));
         cx.notify();
     }
@@ -285,7 +293,7 @@ impl NetworkSettingsView {
     /// left under "What uses it" or the stale strip a failed re-read did:
     /// that section is the registry's, so its retry is the registry's too.
     pub fn refresh_backends(&mut self, slot: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.hand_back_focus_from(slot, window, cx);
+        self.slots.hand_back(slot, &self.focus_handle, window, cx);
         self.backends.update(cx, |s, cx| s.refresh(cx));
         cx.notify();
     }
@@ -297,27 +305,9 @@ impl NetworkSettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.hand_back_focus_from(band, window, cx);
+        self.slots.hand_back(band, &self.focus_handle, window, cx);
         self.network.update(cx, |s, cx| s.clear_op_error(&op, cx));
         cx.notify();
-    }
-
-    fn slot(&self, key: &str, cx: &App) -> FocusHandle {
-        self.slot_focus
-            .borrow_mut()
-            .entry(key.to_string())
-            .or_insert_with(|| cx.focus_handle())
-            .clone()
-    }
-
-    /// Put the keyboard back on the pane when the subtree named by `key` — the
-    /// one this verb is about to unmount — is where it was (the Proxy pane's
-    /// rule: asked of the disappearing subtree, never of the pane).
-    fn hand_back_focus_from(&self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.slot(key, cx).contains_focused(window, cx) {
-            return;
-        }
-        self.focus_handle.focus(window, cx);
     }
 
     /// Reseed the countries field when the stored list moved under it.
@@ -351,41 +341,21 @@ impl NetworkSettingsView {
         cx: &Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let message = network_copy::network_error(self.network.read(cx).op_error(&op)?, cx);
-        let theme = cx.theme();
         let band = format!("{probe_base}/error");
-        let dismiss = format!("{band}/dismiss");
-        let slot = band.clone();
-        Some(
-            h_flex()
-                .id(SharedString::from(band.clone()))
-                .track_focus(&self.slot(&band, cx))
-                .probe(
-                    band.clone(),
-                    gpui::Role::Alert,
-                    msg::network_error_about(cx, subject.to_string(), message.to_string()),
-                )
-                .w_full()
-                .gap_2()
-                .items_start()
-                .child(div().flex_1().min_w_0().child(notice_band(message, cx)))
-                .child(
-                    div()
-                        .id(SharedString::from(dismiss.clone()))
-                        .probe(
-                            dismiss,
-                            gpui::Role::Button,
-                            msg::network_error_dismiss_name(cx, subject.to_string()),
-                        )
-                        .cursor_pointer()
-                        .text_color(theme.muted_foreground)
-                        .hover(|s| s.text_color(theme.foreground))
-                        .child("×")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.dismiss_refusal(op.clone(), &slot, window, cx)
-                        })),
-                )
-                .into_any_element(),
-        )
+        let refusal = Refusal {
+            focus: self.slots.slot(&band, cx),
+            label: msg::network_error_about(cx, subject.to_string(), message.to_string()),
+            dismiss_label: msg::network_error_dismiss_name(cx, subject.to_string()),
+            message: notice_band(message, cx).into_any_element(),
+            probe: band.clone(),
+        };
+        Some(refusal_band(
+            refusal,
+            cx,
+            cx.listener(move |this, _, window, cx| {
+                this.dismiss_refusal(op.clone(), &band, window, cx)
+            }),
+        ))
     }
 }
 
@@ -444,7 +414,7 @@ impl Render for NetworkSettingsView {
             return col.child(
                 div()
                     .id("network-retry-slot")
-                    .track_focus(&self.slot(RETRY_SLOT, cx))
+                    .track_focus(&self.slots.slot(RETRY_SLOT, cx))
                     .child(load_error_panel(
                         "settings/network/retry",
                         msg::network_failed(cx),
@@ -472,7 +442,7 @@ impl Render for NetworkSettingsView {
             choices = choices.child(self.default_choice(&transport, &default_value, cx));
         }
         col = col
-            .child(section_header(msg::network_default(cx), cx))
+            .child(section_header(msg::network_default(cx), cx).pt_2())
             .child(choices);
         if let Some(band) = self.refusal_band(
             NetworkOp::Default,
@@ -489,14 +459,14 @@ impl Render for NetworkSettingsView {
         // no backend, and a failed re-read keeps the rows it last had,
         // marked, with a retry of its own. The updater follows the default
         // whatever the registry says.
-        col = col.child(section_header(msg::network_follows(cx), cx));
+        col = col.child(section_header(msg::network_follows(cx), cx).pt_2());
         let mut follows = v_flex().gap_1();
         match &registry {
             Loadable::Failed { error, prior: None } => {
                 follows = follows.child(
                     div()
                         .id("network-follows-retry-slot")
-                        .track_focus(&self.slot(FOLLOWS_RETRY_SLOT, cx))
+                        .track_focus(&self.slots.slot(FOLLOWS_RETRY_SLOT, cx))
                         .child(load_error_panel(
                             "settings/network/follows/retry",
                             msg::network_follows_failed(cx),
@@ -563,7 +533,7 @@ impl Render for NetworkSettingsView {
         let tor_state = tor.value().cloned();
         let tor_active = !matches!(tor_state, None | Some(TorState::Off));
         if tor_in_use || tor_active {
-            col = col.child(section_header(msg::network_tor(cx), cx));
+            col = col.child(section_header(msg::network_tor(cx), cx).pt_2());
             // "Failed is not empty": a first read that failed is a Retry, not
             // a "Checking Tor…" with nothing behind it; a failed re-read
             // keeps the last status, marked as such, with its own retry.
@@ -572,7 +542,7 @@ impl Render for NetworkSettingsView {
                     col = col.child(
                         div()
                             .id("network-tor-retry-slot")
-                            .track_focus(&self.slot(TOR_RETRY_SLOT, cx))
+                            .track_focus(&self.slots.slot(TOR_RETRY_SLOT, cx))
                             .child(load_error_panel(
                                 "settings/network/tor/retry",
                                 msg::network_tor_failed(cx),
@@ -604,7 +574,7 @@ impl Render for NetworkSettingsView {
         }
 
         // --- 4. SOCKS proxies -----------------------------------------------
-        col = col.child(section_header(msg::network_socks(cx), cx));
+        col = col.child(section_header(msg::network_socks(cx), cx).pt_2());
         col = col.child(
             v_flex()
                 .gap_2()
@@ -623,7 +593,7 @@ impl Render for NetworkSettingsView {
                 col = col.child(
                     div()
                         .id("network-pool-retry-slot")
-                        .track_focus(&self.slot(POOL_RETRY_SLOT, cx))
+                        .track_focus(&self.slots.slot(POOL_RETRY_SLOT, cx))
                         .child(load_error_panel(
                             "settings/network/socks/retry",
                             msg::network_pool_failed(cx),
@@ -732,7 +702,7 @@ impl NetworkSettingsView {
             .child(
                 h_flex()
                     .id("network-tor-row")
-                    .track_focus(&self.slot(TOR_START_SLOT, cx))
+                    .track_focus(&self.slots.slot(TOR_START_SLOT, cx))
                     .gap_3()
                     .items_center()
                     .child(
@@ -917,7 +887,7 @@ impl NetworkSettingsView {
         let endpoint = proxy.endpoint.clone();
         h_flex()
             .id(SharedString::from(format!("network-socks-row-{index}")))
-            .track_focus(&self.slot(&proxy_slot(&address), cx))
+            .track_focus(&self.slots.slot(&proxy_slot(&address), cx))
             .w_full()
             .gap_2()
             .items_center()
@@ -1037,7 +1007,7 @@ impl NetworkSettingsView {
             col = col.child(
                 h_flex()
                     .id("network-mullvad-row")
-                    .track_focus(&self.slot(MULLVAD_REFRESH_SLOT, cx))
+                    .track_focus(&self.slots.slot(MULLVAD_REFRESH_SLOT, cx))
                     .gap_3()
                     .items_center()
                     .child(
@@ -1097,7 +1067,7 @@ impl NetworkSettingsView {
         let theme = cx.theme();
         h_flex()
             .id(probe_name)
-            .track_focus(&self.slot(probe_name, cx))
+            .track_focus(&self.slots.slot(probe_name, cx))
             .gap_2()
             .items_center()
             .child(
@@ -1182,24 +1152,10 @@ fn choice_chip(
     cx: &App,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    let theme = cx.theme();
-    let el = div()
-        .id(id)
+    settings_kit::choice_chip(id, label, active, cx)
         .probe(probe_name, gpui::Role::Button, name)
         .aria_toggled(active.into())
-        .cursor_pointer()
-        .px_2()
-        .py_0p5()
-        .rounded_md()
-        .text_sm();
-    let el = if active {
-        el.bg(theme.sidebar_accent)
-            .text_color(theme.sidebar_accent_foreground)
-    } else {
-        el.text_color(theme.muted_foreground)
-            .hover(|s| s.text_color(theme.foreground))
-    };
-    el.child(label).on_click(on_click)
+        .on_click(on_click)
 }
 
 /// A one-line readout on its own `Label` node, the sentence as its value.
@@ -1236,41 +1192,6 @@ fn text_field(
                 })
                 .py(crate::theme::INPUT_PY),
         )
-}
-
-fn loading_line(probe_name: &'static str, message: SharedString, cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    div()
-        .id(probe_name)
-        .probe(probe_name, gpui::Role::Label, message.clone())
-        .text_xs()
-        .text_color(theme.muted_foreground)
-        .child(message)
-}
-
-/// A danger band whose message wraps (the Proxy pane's `notice_band`).
-fn notice_band(message: SharedString, cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    div()
-        .w_full()
-        .max_w(px(520.))
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .bg(theme.danger.opacity(0.08))
-        .text_color(theme.danger)
-        .text_xs()
-        .child(message)
-}
-
-fn section_header(label: SharedString, cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    div()
-        .pt_2()
-        .text_color(theme.muted_foreground)
-        .text_sm()
-        .font_medium()
-        .child(readable(label))
 }
 
 #[cfg(test)]

@@ -26,10 +26,11 @@ use gpui_component::{
 };
 
 use super::eidola::{measurement_summary, trust_warning_band};
-use super::{BackendsSettingsView, CaKind, copy_verb, quiet_verb, short_hash, trust_row};
+use super::{BackendsSettingsView, CaKind, copy_verb, quiet_verb, short_hash};
 use crate::i18n::msg;
 use crate::loadable::Loadable;
 use crate::probe::{Probe as _, readable};
+use crate::settings_kit::field_row;
 use crate::stores::config::{EngineWriteError, TrustControl};
 
 /// The focus key of the address row's value column.
@@ -289,7 +290,8 @@ impl BackendsSettingsView {
         cx: &mut Context<Self>,
     ) {
         let held = self
-            .row_focus(&band_key(control), cx)
+            .row_focus
+            .slot(&band_key(control), cx)
             .contains_focused(window, cx);
         if let Some(id) = self.open_engine_id(cx) {
             self.config
@@ -310,7 +312,7 @@ impl BackendsSettingsView {
             "pins" => PINS_ROW_KEY,
             _ => return None,
         };
-        self.row_focus.borrow().get(key).cloned()
+        self.row_focus.get(key)
     }
 
     // -- Rendering ---------------------------------------------------------------
@@ -429,7 +431,7 @@ impl BackendsSettingsView {
         let theme = cx.theme();
         let label = msg::engines_url(cx);
         let mut value = v_flex()
-            .track_focus(&self.row_focus(URL_ROW_KEY, cx))
+            .track_focus(&self.row_focus.slot(URL_ROW_KEY, cx))
             .flex_1()
             .gap_1();
         if self.editing_base_url {
@@ -510,7 +512,7 @@ impl BackendsSettingsView {
         {
             value = value.child(band);
         }
-        trust_row(label, cx, value).into_any_element()
+        field_row(label, cx, value).into_any_element()
     }
 
     /// The token: whether one is set — never the token — and the verbs that
@@ -529,7 +531,7 @@ impl BackendsSettingsView {
             msg::engines_token_unset(cx)
         };
         let mut value = v_flex()
-            .track_focus(&self.row_focus(TOKEN_ROW_KEY, cx))
+            .track_focus(&self.row_focus.slot(TOKEN_ROW_KEY, cx))
             .flex_1()
             .gap_1()
             .child(
@@ -632,7 +634,7 @@ impl BackendsSettingsView {
         {
             value = value.child(band);
         }
-        trust_row(label, cx, value).into_any_element()
+        field_row(label, cx, value).into_any_element()
     }
 
     /// The model the engine serves, as the last check found it, and Check.
@@ -643,7 +645,7 @@ impl BackendsSettingsView {
         let checking = models.engine_checking(&backend.id);
         let cell = models.catalog(&backend.id).clone();
         let mut value = v_flex()
-            .track_focus(&self.row_focus(MODEL_ROW_KEY, cx))
+            .track_focus(&self.row_focus.slot(MODEL_ROW_KEY, cx))
             .flex_1()
             .gap_1();
         let status_node = |text: SharedString, value_text: Option<String>, color| {
@@ -730,7 +732,7 @@ impl BackendsSettingsView {
                 ),
             );
         }
-        trust_row(label, cx, value).into_any_element()
+        field_row(label, cx, value).into_any_element()
     }
 
     /// The measurements the engine is checked against, each with the weights
@@ -751,7 +753,7 @@ impl BackendsSettingsView {
             msg::engines_pins_build(cx, count)
         };
         let mut value = v_flex()
-            .track_focus(&self.row_focus(PINS_ROW_KEY, cx))
+            .track_focus(&self.row_focus.slot(PINS_ROW_KEY, cx))
             .flex_1()
             .gap_1()
             .child(
@@ -858,7 +860,7 @@ impl BackendsSettingsView {
         {
             value = value.child(band);
         }
-        trust_row(label, cx, value).into_any_element()
+        field_row(label, cx, value).into_any_element()
     }
 
     /// One measurement: its launch identity, short (the whole pin travels by

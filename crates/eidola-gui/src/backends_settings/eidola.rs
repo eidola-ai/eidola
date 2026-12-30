@@ -19,10 +19,11 @@ use gpui_component::{
 
 use tokio::sync::oneshot;
 
-use super::{BackendsSettingsView, CaKind, copy_verb, quiet_verb, trust_row};
+use super::{BackendsSettingsView, CaKind, copy_verb, quiet_verb};
 use crate::actions::OpenRecord;
 use crate::i18n::{fmt, msg};
 use crate::probe::{Probe as _, readable};
+use crate::settings_kit::field_row;
 
 /// How a measurement line in the trusted-measurements row should present —
 /// which verbs it carries and how it's tagged. See `measurement_line`.
@@ -271,7 +272,7 @@ impl BackendsSettingsView {
             "ca/intermediate" => ca_row_key(CaKind::Intermediate),
             _ => return None,
         };
-        self.row_focus.borrow().get(key).cloned()
+        self.row_focus.get(key)
     }
 
     /// Untrust a single measurement (by its SNP key). Removing the last one
@@ -427,7 +428,7 @@ impl BackendsSettingsView {
         // swaps its own control away, so each press asks this column whether
         // it held the keyboard.
         let mut base_value = v_flex()
-            .track_focus(&self.row_focus(URL_ROW_KEY, cx))
+            .track_focus(&self.row_focus.slot(URL_ROW_KEY, cx))
             .flex_1()
             .gap_1();
         if self.editing_base_url {
@@ -581,7 +582,7 @@ impl BackendsSettingsView {
             );
             base_value = base_value.child(links);
         }
-        out.push(trust_row(msg::backends_eidola_url(cx), cx, base_value).into_any_element());
+        out.push(field_row(msg::backends_eidola_url(cx), cx, base_value).into_any_element());
 
         // --- Trusted measurements: one row, display + editor ------------
         out.push(self.measurements_row(&trust, cx));
@@ -657,7 +658,7 @@ impl BackendsSettingsView {
         // their own control away, so each press asks this column whether it
         // held the keyboard.
         let mut value = v_flex()
-            .track_focus(&self.row_focus(MEASUREMENTS_ROW_KEY, cx))
+            .track_focus(&self.row_focus.slot(MEASUREMENTS_ROW_KEY, cx))
             .flex_1()
             .gap_1();
 
@@ -845,7 +846,7 @@ impl BackendsSettingsView {
             ),
         );
 
-        trust_row(msg::backends_eidola_measurements(cx), cx, value).into_any_element()
+        field_row(msg::backends_eidola_measurements(cx), cx, value).into_any_element()
     }
 
     /// One compact measurement line: the middle-truncated SEV-SNP launch
@@ -1001,7 +1002,7 @@ impl BackendsSettingsView {
         // Set, Cancel and Clear each take their own control away, so each
         // press asks this column whether it held the keyboard.
         let mut value = v_flex()
-            .track_focus(&self.row_focus(ca_row_key(kind), cx))
+            .track_focus(&self.row_focus.slot(ca_row_key(kind), cx))
             .flex_1()
             .gap_1()
             .child({
@@ -1166,7 +1167,7 @@ impl BackendsSettingsView {
             value = value.child(verbs);
         }
 
-        trust_row(label, cx, value).into_any_element()
+        field_row(label, cx, value).into_any_element()
     }
 }
 
