@@ -53,6 +53,51 @@ fn the_bundles_declare_the_languages_the_apps_ship() {
     assert_eq!(declared("mobile/ios/Info.plist"), shipped("eidola-mobile"));
 }
 
+/// The names of a directory's entries that carry `prefix` and `suffix`, less
+/// both, sorted.
+fn named(dir: &str, prefix: &str, suffix: &str) -> Vec<String> {
+    let mut tags: Vec<String> = std::fs::read_dir(repo().join(dir))
+        .unwrap_or_else(|e| panic!("{dir}: {e}"))
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            Some(name.strip_prefix(prefix)?.strip_suffix(suffix)?.to_string())
+        })
+        .collect();
+    tags.sort();
+    tags
+}
+
+/// The shells' own words, which the system shows before the app is running.
+#[test]
+fn the_phone_shells_speak_the_languages_the_app_ships() {
+    let shipped = shipped("eidola-mobile");
+    assert_eq!(named("mobile/ios/Shell", "", ".lproj"), shipped);
+
+    let project = read("mobile/ios/EidolaShell.xcodeproj/project.pbxproj");
+    let (_, rest) = project
+        .split_once("knownRegions = (")
+        .expect("the project lists its regions");
+    let mut regions: Vec<&str> = rest
+        .split(')')
+        .next()
+        .unwrap()
+        .split(',')
+        .map(|region| region.trim().trim_matches('"'))
+        .filter(|region| !region.is_empty() && *region != "Base")
+        .collect();
+    regions.sort_unstable();
+    assert_eq!(regions, shipped);
+
+    // `res/values` is English; a tag with a script is spelled `b+zh+Hant`.
+    let mut resources: Vec<String> = named("mobile/android/res", "values-", "")
+        .iter()
+        .map(|tag| tag.trim_start_matches("b+").replace('+', "-"))
+        .collect();
+    resources.push("en".into());
+    resources.sort();
+    assert_eq!(resources, shipped);
+}
+
 /// Every key the desktop entry translates, it translates into every language.
 #[test]
 fn the_desktop_entry_speaks_the_languages_the_app_ships() {

@@ -1,10 +1,7 @@
 //! Shared, backend-free post fixtures for the chat/space render surface.
 //!
 //! These build `PostNode` trees (the `get_space_tree` render DTO) directly,
-//! with no `Core` and no HTTP, so the chat surface can be exercised both by the
-//! visual snapshot cases and by the `eidola_space` example. Depends only on
-//! public `eidola_app_core` types — keep it that way so the example (which
-//! links the library, not the test tree) can `#[path]`-include it.
+//! with no `Core` and no HTTP.
 
 use eidola_app_core::{DelegationEnd, PostBlock, PostNode, PostParticipant, PostReference};
 

@@ -5,13 +5,9 @@
 //! requesting store. Dropping that receiver never cancels a committed write
 //! or a turn in the core.
 //!
-//! This module keeps the small set of *non-store* bridges that the doctrine
-//! schedules to become entities in step 3 (the per-`Space` entity owns chat
-//! streaming + transcript loads; window-scoped reader entities own the Record
-//! fetches). For now they live here as plain free functions taking an
-//! `Arc<AppCore>`, with no `Core` god-object wrapper — the views that use them
-//! pull the `Arc<AppCore>` out of their store bundle and own the resulting
-//! gpui `Task` themselves.
+//! Beside [`bridge`] itself are plain functions for the reads and turns no
+//! global store owns: a space's transcript and its streamed turns, and the
+//! Record's pages. The view or entity that asks owns the `Task` awaiting them.
 
 use std::sync::Arc;
 
@@ -63,12 +59,12 @@ pub fn spawn(
 /// atomicity rules in `crates/eidola-gui/STATE.md`).
 pub async fn bridge<MakeFut, Fut, T>(core: Arc<AppCore>, make_fut: MakeFut) -> Result<T, AppError>
 where
-    MakeFut: FnOnce(Arc<AppCore>) -> Fut + crate::bridge::MaybeSend + 'static,
-    Fut: std::future::Future<Output = Result<T, AppError>> + crate::bridge::MaybeSend + 'static,
-    T: crate::bridge::MaybeSend + 'static,
+    MakeFut: FnOnce(Arc<AppCore>) -> Fut + MaybeSend + 'static,
+    Fut: std::future::Future<Output = Result<T, AppError>> + MaybeSend + 'static,
+    T: MaybeSend + 'static,
 {
     let (tx, rx) = oneshot::channel();
-    crate::bridge::spawn(core.clone(), async move {
+    spawn(core.clone(), async move {
         let _ = tx.send(make_fut(core).await);
     });
     rx.await.unwrap_or_else(|_| {
@@ -78,34 +74,25 @@ where
     })
 }
 
-// ---------------------------------------------------------------------------
-// Chat streaming (becomes the `Space` entity in step 3).
-// ---------------------------------------------------------------------------
+/// A turn being streamed: its events as they arrive (the channel closes when
+/// the stream ends), and the finished turn or why there is none.
+pub struct TurnStream {
+    pub events: mpsc::UnboundedReceiver<ChatStreamEvent>,
+    pub done: oneshot::Receiver<Result<ChatResult, AppError>>,
+}
 
-/// Streaming chat. Spawns the streaming call on the core's tokio runtime and
-/// returns an `mpsc` receiver of incremental deltas (closes when the stream
-/// ends) plus a `oneshot` receiver for the terminal `ChatResult`. Both are
-/// drained from gpui's main thread by the `Space` entity's submit runner. `reply_to`,
-/// when set, branches the new turn off that post (vs the linear tail).
-pub fn chat_stream(
+/// Run a streaming turn on the core's runtime. Dropping the [`TurnStream`]
+/// cancels nothing: the turn runs to its end.
+fn stream_turn<Fut>(
     core: Arc<AppCore>,
-    prompt: String,
-    model: String,
-    space_id: Option<String>,
-    reply_to: Option<String>,
-) -> (
-    mpsc::UnboundedReceiver<ChatStreamEvent>,
-    oneshot::Receiver<Result<ChatResult, AppError>>,
-) {
-    let (event_tx, event_rx) = mpsc::unbounded_channel();
-    let (done_tx, done_rx) = oneshot::channel();
-    crate::bridge::spawn(core.clone(), async move {
-        let res = core
-            .chat_stream_reply(prompt, model, space_id, reply_to, event_tx)
-            .await;
-        let _ = done_tx.send(res);
-    });
-    (event_rx, done_rx)
+    turn: impl FnOnce(Arc<AppCore>, mpsc::UnboundedSender<ChatStreamEvent>) -> Fut + MaybeSend + 'static,
+) -> TurnStream
+where
+    Fut: Future<Output = Result<ChatResult, AppError>> + MaybeSend + 'static,
+{
+    let (event_tx, events) = mpsc::unbounded_channel();
+    let done = spawn_oneshot(core, move |core| turn(core, event_tx));
+    TurnStream { events, done }
 }
 
 /// Streaming turn **as a participant**: request a response to an
@@ -113,25 +100,17 @@ pub fn chat_stream(
 /// model + system prompt), without posting a new user turn. This is both the
 /// fan-out driver (one call per [`eidola_app_core::PlannedTurn`] a submit
 /// returned) and the explicit-ask / retry entry point — explicit asks bypass
-/// the cascade guard by construction. Same channels as [`chat_stream`].
+/// the cascade guard by construction.
 pub fn respond_stream_as(
     core: Arc<AppCore>,
     space_id: String,
     participant_id: String,
     target_action_id: String,
-) -> (
-    mpsc::UnboundedReceiver<ChatStreamEvent>,
-    oneshot::Receiver<Result<ChatResult, AppError>>,
-) {
-    let (event_tx, event_rx) = mpsc::unbounded_channel();
-    let (done_tx, done_rx) = oneshot::channel();
-    crate::bridge::spawn(core.clone(), async move {
-        let res = core
-            .respond_stream_as(space_id, participant_id, target_action_id, event_tx)
-            .await;
-        let _ = done_tx.send(res);
-    });
-    (event_rx, done_rx)
+) -> TurnStream {
+    stream_turn(core, move |core, events| async move {
+        core.respond_stream_as(space_id, participant_id, target_action_id, events)
+            .await
+    })
 }
 
 /// Compute the auto-response plan for an already-persisted post, after the
@@ -288,47 +267,24 @@ pub fn action_location(
 }
 
 /// Regenerate an inference — append a new agent generation of its item,
-/// **streaming**. Same event/completion pair as [`respond_stream_as`]: deltas
-/// arrive on the first channel, the finished turn on the second.
+/// **streaming**.
 ///
 /// The streaming door is the one a window uses. A regeneration can run for many
 /// minutes on a reasoning model, and the blocking twin shows nothing at all
 /// until it lands — indistinguishable, from the reader's side, from a button
 /// that did nothing.
-pub fn regenerate_stream(
-    core: Arc<AppCore>,
-    action_id: String,
-    model: String,
-) -> (
-    mpsc::UnboundedReceiver<ChatStreamEvent>,
-    oneshot::Receiver<Result<ChatResult, AppError>>,
-) {
-    let (event_tx, event_rx) = mpsc::unbounded_channel();
-    let (done_tx, done_rx) = oneshot::channel();
-    crate::bridge::spawn(core.clone(), async move {
-        let res = core.regenerate_stream(action_id, model, event_tx).await;
-        let _ = done_tx.send(res);
-    });
-    (event_rx, done_rx)
+pub fn regenerate_stream(core: Arc<AppCore>, action_id: String, model: String) -> TurnStream {
+    stream_turn(core, move |core, events| async move {
+        core.regenerate_stream(action_id, model, events).await
+    })
 }
 
 /// Continue an answer that stopped at its length limit
-/// (`AppCore::continue_stream`): deltas on the first channel — opening with the
-/// text being continued — and the finished turn on the second.
-pub fn continue_stream(
-    core: Arc<AppCore>,
-    action_id: String,
-) -> (
-    mpsc::UnboundedReceiver<ChatStreamEvent>,
-    oneshot::Receiver<Result<ChatResult, AppError>>,
-) {
-    let (event_tx, event_rx) = mpsc::unbounded_channel();
-    let (done_tx, done_rx) = oneshot::channel();
-    crate::bridge::spawn(core.clone(), async move {
-        let res = core.continue_stream(action_id, event_tx).await;
-        let _ = done_tx.send(res);
-    });
-    (event_rx, done_rx)
+/// (`AppCore::continue_stream`). The events open with the text being continued.
+pub fn continue_stream(core: Arc<AppCore>, action_id: String) -> TurnStream {
+    stream_turn(core, move |core, events| async move {
+        core.continue_stream(action_id, events).await
+    })
 }
 
 /// **When the regeneration running against `item_id` ends** — however it ends.
@@ -341,7 +297,7 @@ pub fn continue_stream(
 /// tree.
 pub fn regeneration_settled(core: Arc<AppCore>, item_id: String) -> oneshot::Receiver<()> {
     let (tx, rx) = oneshot::channel();
-    crate::bridge::spawn(core.clone(), async move {
+    spawn(core.clone(), async move {
         core.regeneration_settled(item_id).await;
         let _ = tx.send(());
     });
@@ -372,8 +328,7 @@ pub fn get_space_tree(
 }
 
 // ---------------------------------------------------------------------------
-// The Record — windowed read-only queries (becomes a window-scoped reader
-// entity in step 3).
+// The Record: windowed read-only queries.
 // ---------------------------------------------------------------------------
 
 pub fn list_attestations(
@@ -433,12 +388,12 @@ fn spawn_oneshot<MakeFut, Fut, T>(
     make_fut: MakeFut,
 ) -> oneshot::Receiver<Result<T, AppError>>
 where
-    MakeFut: FnOnce(Arc<AppCore>) -> Fut + crate::bridge::MaybeSend + 'static,
-    Fut: std::future::Future<Output = Result<T, AppError>> + crate::bridge::MaybeSend + 'static,
-    T: crate::bridge::MaybeSend + 'static,
+    MakeFut: FnOnce(Arc<AppCore>) -> Fut + MaybeSend + 'static,
+    Fut: std::future::Future<Output = Result<T, AppError>> + MaybeSend + 'static,
+    T: MaybeSend + 'static,
 {
     let (tx, rx) = oneshot::channel();
-    crate::bridge::spawn(core.clone(), async move {
+    spawn(core.clone(), async move {
         let _ = tx.send(make_fut(core).await);
     });
     rx
