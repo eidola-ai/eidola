@@ -1112,10 +1112,7 @@ mod tests {
     /// special tokens only beside it.
     #[test]
     fn the_hashed_files_are_the_catalogs() {
-        use eidola_common::weights_manifest::{
-            COVERED_FILES, OPTIONAL_FILES, QWEN4_REQUIRED_FILES, REQUIRED_FILES, is_covered,
-            is_covered_in,
-        };
+        use eidola_common::weights_manifest::{COVERED_FILES, is_covered, is_covered_in};
         let mut node: Vec<&str> = SEMANTIC_FILES
             .iter()
             .chain(CHAT_FILES.iter())
@@ -1125,17 +1122,17 @@ mod tests {
         let mut covered = COVERED_FILES.to_vec();
         covered.sort_unstable();
         assert_eq!(node, covered);
-        let mut shared: Vec<&str> = REQUIRED_FILES
-            .iter()
-            .chain(OPTIONAL_FILES.iter())
-            .chain(QWEN4_REQUIRED_FILES.iter())
+        // Some architecture's node reads every covered file but the index.
+        let mut required: Vec<&str> = Architecture::ALL
+            .into_iter()
+            .flat_map(weights_manifest::required_files)
             .copied()
             .filter(|n| is_covered(n))
+            .chain(["model.safetensors.index.json"])
             .collect();
-        shared.sort_unstable();
-        shared.dedup();
-        assert_eq!(node, shared);
-        assert_eq!(OPTIONAL_FILES, ["model.safetensors.index.json"]);
+        required.sort_unstable();
+        required.dedup();
+        assert_eq!(node, required);
         assert!(!is_covered(TIKTOKEN_CONFIG_FILE));
         assert!(is_covered_in(TIKTOKEN_CONFIG_FILE, true));
     }

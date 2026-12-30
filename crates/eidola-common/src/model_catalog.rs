@@ -275,7 +275,7 @@ pub fn parse(path: &str, bytes: &[u8]) -> Result<Row, String> {
     }
 
     // The per-file manifest, and its aggregate.
-    let manifest = weights_manifest::canonical_manifest_for(
+    let manifest = weights_manifest::canonical_manifest(
         architecture,
         raw.files
             .iter()

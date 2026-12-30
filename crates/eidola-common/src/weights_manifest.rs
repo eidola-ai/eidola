@@ -46,18 +46,13 @@ pub const TIKTOKEN_FILE: &str = "tiktoken.model";
 pub const TIKTOKEN_CONFIG_FILE: &str = "tokenizer_config.json";
 
 /// The files a MiMo-V2.6 or Qwen3.8 manifest must list besides its shards:
-/// the semantic file and the chat artifacts its node reads
-/// ([`required_files`]).
-pub const REQUIRED_FILES: [&str; 4] = [
+/// the semantic file and the chat artifacts its node reads.
+pub const MIMO_QWEN3_8_REQUIRED_FILES: [&str; 4] = [
     "config.json",
     "tokenizer.json",
     "chat_template.jinja",
     "generation_config.json",
 ];
-
-/// Covered when present, for MiMo-V2.6: the covered files outside
-/// [`REQUIRED_FILES`].
-pub const OPTIONAL_FILES: [&str; 1] = ["model.safetensors.index.json"];
 
 /// The files a DeepSeek-V4.1 manifest must list besides its shards: the
 /// configuration and the tokenizer. Its prompt encoder is compiled in, so
@@ -92,7 +87,7 @@ pub fn required_files(architecture: Architecture) -> &'static [&'static str] {
         // and `generation_config.json` for its end-of-sequence ids and
         // sampling defaults.
         Architecture::MimoV26Flash | Architecture::MimoV26Pro | Architecture::Qwen38Dense27B => {
-            &REQUIRED_FILES
+            &MIMO_QWEN3_8_REQUIRED_FILES
         }
         Architecture::DeepSeekV41Flash => &DEEPSEEK_V4_1_REQUIRED_FILES,
         Architecture::Qwen35Dense2B | Architecture::Qwen35Dense08B => &QWEN3_5_REQUIRED_FILES,
@@ -150,21 +145,12 @@ impl core::fmt::Display for ManifestError {
 
 impl std::error::Error for ManifestError {}
 
-/// The canonical manifest of a **complete** set of a MiMo-V2.6 model's
-/// covered files ([`canonical_manifest_for`] with
-/// [`Architecture::MimoV26Flash`]).
-pub fn canonical_manifest<'a>(
-    files: impl IntoIterator<Item = (&'a str, &'a str)>,
-) -> Result<String, ManifestError> {
-    canonical_manifest_for(Architecture::MimoV26Flash, files)
-}
-
 /// The canonical manifest of a **complete** set of covered files of a model
 /// of `architecture`, given as `(file name, sha256 hex)` in any order: every
 /// name safe and covered ([`is_covered_in`] a directory of these files),
 /// none repeated, every file [`required_files`] names present, at least one
 /// shard, every digest 64 lowercase hex digits.
-pub fn canonical_manifest_for<'a>(
+pub fn canonical_manifest<'a>(
     architecture: Architecture,
     files: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Result<String, ManifestError> {
@@ -223,6 +209,7 @@ pub fn manifest_text<'a>(sorted: impl IntoIterator<Item = (&'a str, &'a str)>) -
 mod tests {
     use super::*;
 
+    const MIMO: Architecture = Architecture::MimoV26Flash;
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
     fn complete() -> Vec<(&'static str, &'static str)> {
@@ -238,7 +225,7 @@ mod tests {
 
     #[test]
     fn the_manifest_is_sha256sums_output_sorted_by_name() {
-        let text = canonical_manifest(complete()).unwrap();
+        let text = canonical_manifest(MIMO, complete()).unwrap();
         let names: Vec<&str> = text.lines().map(|l| &l[66..]).collect();
         assert_eq!(
             names,
@@ -263,14 +250,17 @@ mod tests {
                 .filter(|(n, _)| *n != name)
                 .collect::<Vec<_>>()
         };
-        for required in REQUIRED_FILES {
-            assert!(canonical_manifest(without(required)).is_err(), "{required}");
+        for required in MIMO_QWEN3_8_REQUIRED_FILES {
+            assert!(
+                canonical_manifest(MIMO, without(required)).is_err(),
+                "{required}"
+            );
         }
         let no_shards: Vec<_> = complete()
             .into_iter()
             .filter(|(n, _)| !n.ends_with(SHARD_SUFFIX))
             .collect();
-        assert!(canonical_manifest(no_shards).is_err());
+        assert!(canonical_manifest(MIMO, no_shards).is_err());
 
         for extra in [
             ("README.md", A),
@@ -284,12 +274,12 @@ mod tests {
         ] {
             let mut files = complete();
             files.push(extra);
-            assert!(canonical_manifest(files).is_err(), "{extra:?}");
+            assert!(canonical_manifest(MIMO, files).is_err(), "{extra:?}");
         }
 
         let mut with_index = complete();
         with_index.push(("model.safetensors.index.json", A));
-        assert!(canonical_manifest(with_index).is_ok());
+        assert!(canonical_manifest(MIMO, with_index).is_ok());
     }
 
     /// A text-only DeepSeek-V4.1 directory, as published: shards (the
@@ -313,7 +303,7 @@ mod tests {
     fn each_architecture_requires_the_files_its_node_reads() {
         let ds = Architecture::DeepSeekV41Flash;
         assert_eq!(required_files(ds), ["config.json", "tokenizer.json"]);
-        assert_eq!(required_files(Architecture::MimoV26Flash), REQUIRED_FILES);
+        assert_eq!(required_files(MIMO), MIMO_QWEN3_8_REQUIRED_FILES);
         for qwen35 in [Architecture::Qwen35Dense2B, Architecture::Qwen35Dense08B] {
             assert_eq!(
                 required_files(qwen35),
@@ -336,7 +326,7 @@ mod tests {
                 assert!(is_covered_in(name, holds_tiktoken), "{arch}: {name}");
             }
         }
-        let text = canonical_manifest_for(ds, deepseek()).unwrap();
+        let text = canonical_manifest(ds, deepseek()).unwrap();
         assert_eq!(text.lines().count(), 6);
         // Without the template it is still complete; without the tokenizer
         // or the configuration it is not.
@@ -346,17 +336,17 @@ mod tests {
                 .filter(|(n, _)| *n != name)
                 .collect::<Vec<_>>()
         };
-        assert!(canonical_manifest_for(ds, without("chat_template.jinja")).is_ok());
-        assert!(canonical_manifest_for(ds, without("model.safetensors.index.json")).is_ok());
+        assert!(canonical_manifest(ds, without("chat_template.jinja")).is_ok());
+        assert!(canonical_manifest(ds, without("model.safetensors.index.json")).is_ok());
         for required in ["config.json", "tokenizer.json"] {
-            assert!(canonical_manifest_for(ds, without(required)).is_err());
+            assert!(canonical_manifest(ds, without(required)).is_err());
         }
         // The same listing is not a MiMo manifest: it has no generation
         // defaults.
-        assert!(canonical_manifest(deepseek()).is_err());
+        assert!(canonical_manifest(MIMO, deepseek()).is_err());
         let mut with_defaults = deepseek();
         with_defaults.push(("generation_config.json", A));
-        assert!(canonical_manifest_for(ds, with_defaults).is_ok());
+        assert!(canonical_manifest(ds, with_defaults).is_ok());
     }
 
     /// The manifest of a directory is the same text whichever architecture
@@ -364,8 +354,8 @@ mod tests {
     #[test]
     fn the_spelling_does_not_depend_on_the_architecture() {
         assert_eq!(
-            canonical_manifest(complete()).unwrap(),
-            canonical_manifest_for(Architecture::DeepSeekV41Flash, complete()).unwrap()
+            canonical_manifest(MIMO, complete()).unwrap(),
+            canonical_manifest(Architecture::DeepSeekV41Flash, complete()).unwrap()
         );
     }
 
@@ -397,7 +387,7 @@ mod tests {
             .map(|name| (name, A.to_string()))
             .collect();
         listed.sort();
-        let text = canonical_manifest_for(
+        let text = canonical_manifest(
             Architecture::DeepSeekV41Flash,
             listed.iter().map(|(n, d)| (n.as_str(), d.as_str())),
         )
@@ -438,7 +428,7 @@ mod tests {
     #[test]
     fn the_tiktoken_config_is_covered_only_beside_a_tiktoken_vocabulary() {
         let q4 = Architecture::Qwen4Moe35BA3B;
-        let text = canonical_manifest_for(q4, qwen4()).unwrap();
+        let text = canonical_manifest(q4, qwen4()).unwrap();
         assert_eq!(text.lines().count(), 7);
         assert!(text.contains("  tokenizer_config.json\n"));
         let without = |name: &str| {
@@ -449,13 +439,13 @@ mod tests {
         };
         for required in QWEN4_REQUIRED_FILES {
             assert!(
-                canonical_manifest_for(q4, without(required)).is_err(),
+                canonical_manifest(q4, without(required)).is_err(),
                 "{required}"
             );
         }
-        assert!(canonical_manifest_for(q4, without("model.safetensors.index.json")).is_ok());
+        assert!(canonical_manifest(q4, without("model.safetensors.index.json")).is_ok());
         // Without the vocabulary, its companion is not a covered file.
-        let err = canonical_manifest_for(
+        let err = canonical_manifest(
             Architecture::MimoV26Flash,
             without("tiktoken.model")
                 .into_iter()
