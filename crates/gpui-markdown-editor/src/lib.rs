@@ -17,6 +17,7 @@ pub mod accessibility;
 pub mod analysis;
 pub mod cjk;
 pub mod editor;
+mod edits;
 pub mod element;
 pub mod embed;
 pub mod escapes;

@@ -2755,7 +2755,7 @@ impl Element for BlockElement {
         let source = self.source.clone();
         let (selection, scroll_offset, caret_downstream, highlight_layers) = {
             let editor = self.editor.read(cx);
-            let scroll = editor.code_block_scroll(self.block_index);
+            let scroll = editor.horizontal_scroll(self.block.source_range.start);
             (
                 editor.state.selection,
                 scroll,
@@ -3042,13 +3042,12 @@ impl Element for BlockElement {
         // `visible_content_width`.
         let max_scroll = (max_content_line_width - visible_content_width).max(px(0.0));
         let scroll_x = scroll_offset.min(max_scroll).max(px(0.0));
-        if no_wrap && scroll_x != scroll_offset {
-            // Out-of-range cached scroll (e.g. content shrank) — clamp
-            // it on the editor so subsequent frames see the corrected
-            // value.
-            let block_index = self.block_index;
+        if no_wrap && scroll_offset != px(0.0) {
+            // Kept with the block as it is now: how far it can scroll,
+            // and where it ends.
+            let block = self.block.source_range.clone();
             self.editor.update(cx, |editor, _| {
-                editor.set_code_block_scroll(block_index, scroll_x);
+                editor.set_horizontal_scroll(&block, scroll_x);
             });
         }
         // Only *content* lines translate with horizontal scroll —
@@ -3890,7 +3889,7 @@ impl Element for BlockElement {
         if let Some((bg_bounds, max_scroll)) = scroll_wheel_area {
             // Capture for the scroll-wheel listener.
             let editor = self.editor.clone();
-            let block_index = self.block_index;
+            let block = self.block.source_range.clone();
             window.on_mouse_event(move |event: &ScrollEvent, phase, _window, cx| {
                 if !phase.bubble() {
                     return;
@@ -3909,7 +3908,7 @@ impl Element for BlockElement {
                     return;
                 }
                 editor.update(cx, |editor, cx| {
-                    let prev = editor.code_block_scroll(block_index);
+                    let prev = editor.horizontal_scroll(block.start);
                     // Scroll wheel deltas on macOS are inverted (a
                     // swipe-left on the trackpad gives positive dx
                     // and means "scroll right" — i.e. show content
@@ -3917,7 +3916,7 @@ impl Element for BlockElement {
                     // content tracks the swipe direction.
                     let next = (prev - dx).clamp(px(0.0), max_scroll);
                     if next != prev {
-                        editor.set_code_block_scroll(block_index, next);
+                        editor.set_horizontal_scroll(&block, next);
                         cx.notify();
                     }
                 });
