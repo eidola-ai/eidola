@@ -12,8 +12,50 @@ pub(super) struct Surroundings<'a> {
     /// The containers of the blocks before and after.
     pub(super) prev: Option<&'a [Container]>,
     pub(super) next: Option<&'a [Container]>,
-    pub(super) cache: &'a RefCell<ShapeCache>,
+    /// `None` in a quote, whose blocks are not the document's to be kept by
+    /// their place in it.
+    pub(super) cache: Option<&'a RefCell<ShapeCache>>,
     pub(super) images: &'a BlockImages,
+    /// What the host has for the block, if it is an embed.
+    pub(super) embed: Option<&'a str>,
+    /// Whether the block is part of an embed. There it is only to be read: a
+    /// fenced block has no fence rows, nothing scrolls, and an image shows its
+    /// markup, since there is nowhere to ask for it from.
+    pub(super) quoted: bool,
+}
+
+impl Surroundings<'_> {
+    fn shape(
+        &self,
+        block: &RenderBlock,
+        font_size: Pixels,
+        width: Option<Pixels>,
+        window: &mut Window,
+    ) -> Rc<Vec<ShapedLine>> {
+        let Self { source, style, .. } = *self;
+        match self.cache {
+            Some(cache) => {
+                shape_block_lines_cached(cache, source, block, style, font_size, width, window)
+            }
+            None => shape_block_lines(source, block, style, font_size, width, window).into(),
+        }
+    }
+
+    fn table(
+        &self,
+        block: &RenderBlock,
+        font_size: Pixels,
+        width: Pixels,
+        window: &mut Window,
+    ) -> Rc<Option<TableLayoutOut>> {
+        let Self { source, style, .. } = *self;
+        match self.cache {
+            Some(cache) => {
+                layout_table_cached(cache, block, source, font_size, style, width, window)
+            }
+            None => layout_table(block, source, font_size, style, width, window).into(),
+        }
+    }
 }
 
 /// The images a block shows. They are asked for before it is laid out:
@@ -69,12 +111,16 @@ pub(super) enum Chrome {
     Code {
         strip: Range<Pixels>,
     },
+    /// A quoted fenced block's background, which is all content.
+    Panel,
     /// The rules between a table's rows, from the block's own top.
     Table {
         rules: Vec<Pixels>,
     },
     Math(crate::math::MathLayout),
     Image(Arc<gpui::RenderImage>, Size<Pixels>),
+    /// The blocks of a quoted passage, in a quote of its own.
+    Embed(Vec<BlockLayout>),
 }
 
 /// The bar beside a quote. It reaches the edge of the block's box on a side
@@ -114,10 +160,13 @@ pub(super) struct BlockLayout {
     lines_bottom: Pixels,
     gap_below: Pixels,
     pub(super) line_height: Pixels,
+    quoted: bool,
     /// The widest line that scrolls, for a block that does not wrap.
     content_width: Pixels,
     pub(super) scroll_x: Pixels,
-    pub(super) chrome: Chrome,
+    chrome: Chrome,
+    /// Over an embed's whole box, under what is in it.
+    pub(super) wash: Option<gpui::Hsla>,
     bars: Vec<Bar>,
     markers: Vec<Marker>,
     inline_math: Vec<InlineMathPaintSpec>,
@@ -145,8 +194,16 @@ impl BlockLayout {
         let gap_below = spacing_below_for_block(kind, containers, style)
             + container_boundary_extra(containers, among.next, style);
 
+        let math = typeset_display_math_block(block, source);
+        let mut shaped = block.clone();
+        if among.quoted {
+            show_image_markup(&mut shaped);
+            if math.is_none() && matches!(kind, BlockKind::DisplayMath { .. }) {
+                shaped.hidden_ranges.clear();
+            }
+        }
         let (shaped, inline_math) =
-            augment_block_with_math(block, source, font_size, style, window);
+            augment_block_with_math(&shaped, source, font_size, style, window);
         let (mut shaped, inline_images) = augment_block_with_images(
             &shaped,
             &among.images.inline,
@@ -167,17 +224,13 @@ impl BlockLayout {
         {
             shaped.hidden_ranges.push(block.source_range.clone());
         }
-        let math = typeset_display_math_block(block, source);
 
         let mut lines = Vec::new();
         let mut content_width = px(0.0);
         let mut chrome = Chrome::None;
         let mut y = top + pad;
         let table = is_table_block(kind)
-            .then(|| {
-                let cache = among.cache;
-                layout_table_cached(cache, &shaped, source, font_size, style, width, window)
-            })
+            .then(|| among.table(&shaped, font_size, width, window))
             .and_then(|table| Option::clone(&table));
         if let Some(table) = table {
             lines.extend(table.pieces.into_iter().map(|piece| LaidOutLine {
@@ -197,22 +250,18 @@ impl BlockLayout {
             y += table.size.height;
         } else {
             let wrap_width = (!is_code && !is_table_block(kind)).then_some(width);
-            let rows = shape_block_lines_cached(
-                among.cache,
-                source,
-                &shaped,
-                style,
-                font_size,
-                wrap_width,
-                window,
-            );
+            let rows = among.shape(&shaped, font_size, wrap_width, window);
             let (ascent, descent) = body_metrics_for_block(kind, style, font_size, window);
             let mut strip: (Option<Pixels>, Option<Pixels>) = (None, None);
             // The content is set in from the fence rows, and from the block's
             // own edge where a fence is missing.
             let mut after_fence = true;
+            let framed = is_code && !among.quoted;
             for row in rows.iter() {
-                if is_code && row.is_delimiter != after_fence {
+                if among.quoted && row.is_delimiter {
+                    continue;
+                }
+                if framed && row.is_delimiter != after_fence {
                     if after_fence {
                         strip.0 = Some(y);
                     }
@@ -252,15 +301,17 @@ impl BlockLayout {
                 });
                 y += row_stride * rows as f32;
             }
-            if is_code && !after_fence {
+            if framed && !after_fence {
                 y += style.code_block_content_padding_y;
                 strip.1 = Some(y);
             }
-            if is_code {
+            if framed {
                 let (from, to) = strip;
                 chrome = Chrome::Code {
                     strip: from.unwrap_or(top + pad)..to.unwrap_or(y.max(top + pad + line_height)),
                 };
+            } else if is_code {
+                chrome = Chrome::Panel;
             }
         }
         if lines.is_empty() {
@@ -301,6 +352,16 @@ impl BlockLayout {
                 }
                 (*edit_mode, size.height)
             }),
+            (BlockKind::Embed { .. }, _) => among.embed.map(|content| {
+                let inset = style.blockquote_indent;
+                let mut blocks = quoted_blocks(content, style, width - inset, window);
+                let height = blocks.last().map_or(px(0.0), |b| b.origin.y + b.height());
+                for block in &mut blocks {
+                    block.translate(point(left + inset, top));
+                }
+                chrome = Chrome::Embed(blocks);
+                (false, height)
+            }),
             (BlockKind::ThematicBreak, _) => {
                 chrome = Chrome::Rule;
                 None
@@ -336,9 +397,11 @@ impl BlockLayout {
             lines_bottom,
             gap_below,
             line_height,
+            quoted: among.quoted,
             content_width,
             scroll_x: px(0.0),
             chrome,
+            wash: None,
             bars,
             markers,
             inline_math,
@@ -355,12 +418,19 @@ impl BlockLayout {
     /// edges to the device's pixels, which moves them a little.
     pub(super) fn place(&mut self, origin: Point<Pixels>, height: Pixels) {
         self.bottom = (height - self.gap_below).max(self.lines_bottom);
-        self.origin += origin;
+        self.translate(origin);
+    }
+
+    fn translate(&mut self, by: Point<Pixels>) {
+        self.origin += by;
         for line in &mut self.lines {
-            line.origin += origin;
+            line.origin += by;
         }
         for marker in &mut self.markers {
-            marker.origin += origin;
+            marker.origin += by;
+        }
+        if let Chrome::Embed(blocks) = &mut self.chrome {
+            blocks.iter_mut().for_each(|block| block.translate(by));
         }
     }
 
@@ -376,7 +446,7 @@ impl BlockLayout {
 
     /// How far the block scrolls at most.
     pub(super) fn max_scroll(&self) -> Pixels {
-        if !self.scrolls() {
+        if !self.scrolls() || self.quoted {
             return px(0.0);
         }
         (self.content_width - self.visible_width()).max(px(0.0))
@@ -458,6 +528,29 @@ impl BlockLayout {
             }
             Chrome::Image(image, size) => {
                 crate::image::paint(image.clone(), Bounds::new(origin, *size), window);
+            }
+            Chrome::Panel => paint_panel(
+                self.content_bounds(),
+                style.code_block_content_background,
+                style,
+                window,
+            ),
+            Chrome::Embed(blocks) => {
+                let bounds = self.content_bounds();
+                let bar = Bounds::new(
+                    bounds.origin + point(style.blockquote_border_inset, px(0.0)),
+                    size(style.blockquote_border_width, bounds.size.height),
+                );
+                if let Some(wash) = self.wash {
+                    window.paint_quad(fill(bounds, wash));
+                }
+                window.paint_quad(fill(bar, style.blockquote_border_color));
+                // A table or a line of code too wide for the quote ends at it.
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    for block in blocks {
+                        block.paint(&block.lines, Live::default(), style, window, cx);
+                    }
+                });
             }
         }
 
@@ -547,6 +640,84 @@ impl BlockLayout {
             self.visible_width(),
             self.scroll_x,
         );
+    }
+}
+
+/// The blocks of a quoted passage, each below the last, from its top left.
+/// It is rendered as a post is, with nothing revealed for a caret.
+fn quoted_blocks(
+    content: &str,
+    style: &MarkdownStyle,
+    width: Pixels,
+    window: &mut Window,
+) -> Vec<BlockLayout> {
+    let state = crate::state::EditorState::with_markdown(content);
+    let tree = crate::parser::parse(content);
+    let mut spec = crate::render::render_readonly(
+        &state,
+        &tree,
+        &crate::embed::EmbedMap::default(),
+        crate::render::FrontMatter::Show,
+    );
+    style.title_alerts(&mut spec.blocks);
+
+    let containers = |i: usize| spec.blocks.get(i).map(|b| b.containers.as_slice());
+    let images = BlockImages::default();
+    let mut top = px(0.0);
+    let mut out = Vec::with_capacity(spec.blocks.len());
+    for (i, block) in spec.blocks.iter().enumerate() {
+        let among = Surroundings {
+            source: content,
+            style,
+            prev: i.checked_sub(1).and_then(containers),
+            next: containers(i + 1),
+            cache: None,
+            images: &images,
+            embed: None,
+            quoted: true,
+        };
+        let mut layout = BlockLayout::new(block, &among, width.max(px(1.0)), window);
+        layout.translate(point(px(0.0), top));
+        top += layout.height();
+        out.push(layout);
+    }
+    out
+}
+
+/// What an embed has drawn, for a test to ask after.
+#[derive(Default)]
+pub(crate) struct QuotedContent {
+    pub(crate) texts: Vec<(SharedString, Point<Pixels>)>,
+    pub(crate) code_panels: usize,
+    pub(crate) math: usize,
+    pub(crate) rules: usize,
+    pub(crate) bars: usize,
+}
+
+impl BlockLayout {
+    pub(super) fn quoted_content(&self) -> Option<QuotedContent> {
+        let Chrome::Embed(blocks) = &self.chrome else {
+            return None;
+        };
+        let mut out = QuotedContent::default();
+        for block in blocks {
+            let lines = block.lines.iter().map(|line| (&line.line, line.origin));
+            let markers = block.markers.iter().map(|m| (&m.glyph, m.origin));
+            let texts = lines
+                .chain(markers)
+                .map(|(line, at)| (line.text.clone(), at));
+            out.texts.extend(texts.filter(|(text, _)| !text.is_empty()));
+            out.bars += block.bars.len();
+            out.math += block.inline_math.len();
+            match &block.chrome {
+                Chrome::Panel => out.code_panels += 1,
+                Chrome::Math(_) => out.math += 1,
+                Chrome::Rule => out.rules += 1,
+                Chrome::Table { rules } => out.rules += rules.len(),
+                _ => {}
+            }
+        }
+        Some(out)
     }
 }
 
@@ -694,4 +865,76 @@ fn shape_quote_marker(
         .into_iter()
         .next()
         .map(Arc::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::with_style;
+    use super::*;
+
+    #[gpui::test]
+    fn a_quoted_alert_has_its_kinds_colour(cx: &mut gpui::TestAppContext) {
+        let content = "> [!WARNING]\n> Mind the gap.\n\n> aside";
+        with_style(cx, |window, style| {
+            let blocks = quoted_blocks(content, style, px(600.0), window);
+            let bars: Vec<_> = blocks.iter().flat_map(|b| &b.bars).collect();
+            let alert = style.alert_color(crate::syntax::AlertKind::Warning);
+            assert_ne!(alert, style.blockquote_border_color);
+            let colors: Vec<_> = bars.iter().map(|bar| bar.color).collect();
+            assert_eq!(colors, [alert, alert, style.blockquote_border_color]);
+            assert!(bars[0].joins_below && bars[1].joins_above && !bars[1].joins_below);
+        });
+    }
+
+    /// A quote's blocks are as wide and as tall as the same blocks in a
+    /// document, but for what a quote leaves out.
+    #[gpui::test]
+    fn a_quoted_block_is_laid_out_as_the_documents_is(cx: &mut gpui::TestAppContext) {
+        let content = "# One\n\nSome *words* and $x^2$.\n\n- a\n  - b\n\n\
+                       | a | b |\n| - | - |\n| c | d |\n\n$$\ny\n$$\n\n---";
+        with_style(cx, |window, style| {
+            let quoted = quoted_blocks(content, style, px(300.0), window);
+            let state = crate::state::EditorState::with_markdown(content);
+            let spec = crate::render::render_readonly(
+                &state,
+                &crate::parser::parse(content),
+                &crate::embed::EmbedMap::default(),
+                crate::render::FrontMatter::Show,
+            );
+            let (cache, images) = (RefCell::default(), BlockImages::default());
+            let containers = |i: usize| spec.blocks.get(i).map(|b| b.containers.as_slice());
+            assert_eq!(quoted.len(), spec.blocks.len());
+            let mut top = px(0.0);
+            for (i, (quoted, block)) in quoted.iter().zip(&spec.blocks).enumerate() {
+                let among = Surroundings {
+                    source: content,
+                    style,
+                    prev: i.checked_sub(1).and_then(containers),
+                    next: containers(i + 1),
+                    cache: Some(&cache),
+                    images: &images,
+                    embed: None,
+                    quoted: false,
+                };
+                let own = BlockLayout::new(block, &among, px(300.0), window);
+                assert_eq!(quoted.origin.y, top, "block {i}");
+                assert_eq!(quoted.height(), own.height(), "block {i}");
+                let at = |layout: &BlockLayout| -> Vec<_> {
+                    let lines = layout.lines.iter().map(|line| line.origin);
+                    let markers = layout.markers.iter().map(|marker| marker.origin);
+                    lines.chain(markers).map(|o| o - layout.origin).collect()
+                };
+                let (places, expected) = (at(quoted), at(&own));
+                assert_eq!(places.len(), expected.len(), "block {i}");
+                for (place, expected) in places.iter().zip(&expected) {
+                    let off = *place - *expected;
+                    assert!(
+                        off.x.abs() < px(0.01) && off.y.abs() < px(0.01),
+                        "block {i}"
+                    );
+                }
+                top += own.height();
+            }
+        });
+    }
 }

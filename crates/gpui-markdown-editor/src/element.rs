@@ -33,7 +33,7 @@ use crate::style::MarkdownStyle;
 
 mod layout;
 
-use layout::{BlockImages, BlockLayout, Live, Surroundings};
+use layout::{BlockImages, BlockLayout, Live, QuotedContent, Surroundings};
 
 pub struct BlockElement {
     block: Rc<RenderBlock>,
@@ -537,15 +537,9 @@ pub struct LaidOutBlock {
     /// — an incidental cross-module invariant no test owned; recording the
     /// ordinal at render removes the coupling (and the per-click parse).
     pub embed_ordinal: Option<u64>,
-    /// `Some` for a rendered embed: what its quote container actually painted
-    /// this frame. Moved out of the paint state once painting is done rather
-    /// than cloned, so recording it costs one `Vec` per embed per frame.
-    ///
-    /// The pieces are display-only — no caret, no hit-testing — so nothing in
-    /// the interaction path reads this; it exists so the embed-fidelity
-    /// regressions can assert on real laid-out chrome (a list's bullet
-    /// glyphs, a code block's panel) instead of eyeballing a snapshot.
-    pub embed_content: Option<EmbedContentGeometry>,
+    /// `Some` for a rendered embed: what it drew, which is not in the
+    /// document and so in none of the above. Tests read it.
+    pub(crate) embed_content: Option<QuotedContent>,
     /// `Some` only for a block that scrolls horizontally instead of wrapping
     /// (a fenced code block or a table). What it records is the clip the
     /// reader is looking through — see [`HorizontalBand`].
@@ -573,33 +567,11 @@ pub struct HorizontalBand {
     pub max_scroll: Pixels,
 }
 
-/// Laid-out content of one rendered embed block, in window coordinates.
-/// See [`LaidOutBlock::embed_content`].
-#[derive(Default)]
-pub struct EmbedContentGeometry {
-    /// Every painted text piece: shaped text plus its origin. Includes the
-    /// list-marker glyphs (`• `, `1. `, `☑ `), which are chrome rather than
-    /// document text and so appear in no shaped line.
-    pub pieces: Vec<(SharedString, Point<Pixels>)>,
-    /// Rounded background panels behind embedded fenced code blocks.
-    pub code_panels: Vec<Bounds<Pixels>>,
-    /// Origins of the typeset math (inline and display) painted inside.
-    pub math_origins: Vec<Point<Pixels>>,
-    /// Hairline rules — embedded tables' row boundaries and thematic breaks.
-    pub rules: Vec<Bounds<Pixels>>,
-    /// Border bars of blockquotes nested inside the embedded content.
-    pub bars: Vec<Bounds<Pixels>>,
-}
-
 pub struct PrepaintState {
     /// The block laid out, but for its lines, which are `laid_out`'s.
     layout: BlockLayout,
     laid_out: LaidOutBlock,
     live: Live,
-    /// `Some` only for `BlockKind::Embed`. The laid-out mapped markdown
-    /// plus the quote chrome (see [`EmbedPaint`]). The block's own line is
-    /// the hidden marker's (caret / hit-test anchor); this is what paints.
-    embed_paint: Option<EmbedPaint>,
 }
 
 /// One inline-math overlay that's been typeset and is awaiting
@@ -1779,97 +1751,10 @@ fn layout_table(
     })
 }
 
-// ---------------------------------------------------------------------------
-// Embed blocks — layout + paint of a `BlockKind::Embed`'s mapped markdown
-// (see `crate::embed` for the plugin contract). The mapped content is
-// rendered read-only: parsed and run through `render_readonly` (every
-// delimiter hidden, exactly like a disabled editor), then each sub-block is
-// shaped with the same machinery the editor uses for its own blocks and
-// stacked vertically inside a quiet quote-like container (left border bar +
-// blockquote indent). The sub-lines are display-only — no cursor, no
-// hit-testing inside; the *outer* block's atomicity rules own interaction.
-//
-// Chrome that isn't shaped text has to be re-emitted here explicitly, since
-// only the shaping path is shared: list markers (`emit_embed_marker_overlays`
-// — bullets, numbers, task checkboxes), code-block panels, thematic-break and
-// table rules, nested blockquote bars, and typeset math.
-//
-// Remaining fidelity notes: an embedded table reuses `layout_table` but takes
-// no horizontal scroll (a wide one clips at the embed mask, as does a long
-// code line); a code block gets one flat panel rather than the editor's
-// fence-frame-plus-inset-strip, because the embed collapses the fence rows
-// that frame would need; and **images render as their raw markdown source**
-// (`strip_embed_image_overlays` un-hides their bytes so nothing silently
-// vanishes) — resolving one calls `Window::use_asset`, which needs the
-// rendering entity on the window stack, and `layout_embed` also runs from the
-// measure closure, where it isn't.
-// ---------------------------------------------------------------------------
-
-/// One shaped line of an embed's rendered content. Origins are relative to
-/// the embed's content origin; prepaint re-bases them into window
-/// coordinates.
-struct EmbedPiece {
-    line: Arc<WrappedLine>,
-    /// The origin to *paint* at, already lifted by half of any row
-    /// reservation — see `LaidOutLine::paint_origin`.
-    rel_origin: Point<Pixels>,
-    /// Distance between the tops of consecutive visual rows, which is
-    /// also what gpui is handed as the line height — see
-    /// `LaidOutLine::row_stride`.
-    row_stride: Pixels,
-}
-
-/// One typeset display-math sub-block of an embed.
-struct EmbedMathPiece {
-    rel_origin: Point<Pixels>,
-    layout: crate::math::MathLayout,
-    em_px: Pixels,
-    color: gpui::Hsla,
-}
-
-/// The stacked layout of an embed's mapped markdown.
-struct EmbedLayoutOut {
-    pieces: Vec<EmbedPiece>,
-    math: Vec<EmbedMathPiece>,
-    /// Hairline rules (embedded tables' row boundaries, thematic breaks),
-    /// relative bounds.
-    rules: Vec<(Bounds<Pixels>, gpui::Hsla)>,
-    /// Blockquote border bars for nested blockquotes *inside* the embedded
-    /// content, relative bounds.
-    bars: Vec<(Bounds<Pixels>, gpui::Hsla)>,
-    /// Rounded background panels for embedded fenced code blocks. One flat
-    /// fill rather than the main editor's two-layer fence-frame-plus-inset-
-    /// strip, because an embed collapses the fence rows that frame would
-    /// need — the panel *is* the content area.
-    code_panels: Vec<Bounds<Pixels>>,
-    /// 着重号 emphasis dots under emphasized CJK characters, relative
-    /// bounds — the same pass the editor's own lines get, re-emitted here
-    /// because only the *shaping* path is shared.
-    emphasis_dots: Vec<Bounds<Pixels>>,
-    /// Inline-code chip fills, relative bounds — re-emitted here for the
-    /// same reason, and drawn by us rather than gpui for the reason in
-    /// [`run_background_bounds`].
-    code_chips: Vec<Bounds<Pixels>>,
-    size: Size<Pixels>,
-}
-
-/// Un-hide the byte ranges of image overlays and drop the records, so the raw
-/// markdown shapes honestly instead of silently vanishing under a hide with
-/// nothing painted in its place.
-///
-/// Images are the one overlay an embed can't resolve: `crate::image::load`
-/// calls `Window::use_asset`, which needs the rendering entity on the window's
-/// stack — and `layout_embed` also runs from the measure closure, after
-/// `request_layout` has returned. Inline math has no such constraint and does
-/// run its augment pass inside embeds.
-fn strip_embed_image_overlays(block: &mut RenderBlock) {
-    let cuts: Vec<Range<usize>> = block
-        .image_overlays
-        .drain(..)
-        .map(|o| o.source_range)
-        .collect();
-    for cut in &cuts {
-        subtract_hidden_range(&mut block.hidden_ranges, cut);
+/// Take back the hiding of images' source, so that it is what shows.
+fn show_image_markup(block: &mut RenderBlock) {
+    for image in std::mem::take(&mut block.image_overlays) {
+        subtract_hidden_range(&mut block.hidden_ranges, &image.source_range);
     }
 }
 
@@ -1890,447 +1775,6 @@ fn subtract_hidden_range(hidden: &mut Vec<Range<usize>>, cut: &Range<usize>) {
         }
     }
     *hidden = out;
-}
-
-/// Position every inline-math construct that lives on `row` as an embed math
-/// piece. The embed twin of `paint_inline_math_overlays`: the substitution's
-/// display offset gives x; the y puts the math's baseline on the row's text
-/// baseline, mirroring gpui's vertical centering of a shaped line inside
-/// `row_height`.
-///
-/// Consumes the specs it places (`MathLayout` isn't `Clone`, and a construct
-/// belongs to exactly one row anyway) — the caller's vector keeps only the
-/// specs still awaiting a row.
-#[allow(clippy::too_many_arguments)]
-fn place_embed_inline_math(
-    specs: &mut Vec<InlineMathPaintSpec>,
-    row: &ShapedLine,
-    row_origin: Point<Pixels>,
-    row_height: Pixels,
-    body_ascent: Pixels,
-    body_descent: Pixels,
-    color: gpui::Hsla,
-    out: &mut Vec<EmbedMathPiece>,
-) {
-    if specs.is_empty() {
-        return;
-    }
-    let half_leading = ((row_height - body_ascent - body_descent) / 2.0).max(px(0.0));
-    let mut unplaced = Vec::with_capacity(specs.len());
-    for spec in specs.drain(..) {
-        let on_this_row = spec.source_range.start >= row.source_range.start
-            && spec.source_range.start < row.source_range.end;
-        let local = on_this_row
-            .then(|| {
-                row.display_to_source
-                    .iter()
-                    .position(|&src| src == spec.source_range.start)
-                    .and_then(|off| row.line.position_for_index(off, row_height))
-            })
-            .flatten();
-        let Some(local) = local else {
-            unplaced.push(spec);
-            continue;
-        };
-        let text_baseline = row_origin.y + local.y + half_leading + body_ascent;
-        out.push(EmbedMathPiece {
-            rel_origin: point(
-                row_origin.x + local.x,
-                text_baseline - spec.layout.baseline(spec.em_px),
-            ),
-            layout: spec.layout,
-            em_px: spec.em_px,
-            color,
-        });
-    }
-    *specs = unplaced;
-}
-
-/// Re-emit a block's [`MarkerOverlay`](crate::render_spec::MarkerOverlay)
-/// chrome as embed pieces.
-///
-/// A list item's marker (`• `, `1. `, `☑ `) is **not** shaped text: the
-/// render layer hides the marker bytes so content shapes at column 0, and the
-/// element paints the glyph into the item's indent strip. `layout_embed`
-/// shapes lines only, so before this every embedded list rendered as bare
-/// indented paragraphs — no bullets, no numbers, no checkboxes.
-///
-/// Positioning mirrors `layout::markers` exactly (right-aligned
-/// against the level's content edge, so short and long markers in one list
-/// share a content edge); the row comes from the shaped row whose source
-/// range contains the marker's first byte, falling back to the block's top.
-///
-/// Blockquote markers are deliberately not handled: `render::attach_marker`
-/// records them only when the cursor is *inside*, and embed content renders
-/// through `render_readonly` (cursor nowhere), so an embed never has one.
-/// The bar itself is drawn by `layout_embed`'s container pass.
-fn emit_embed_marker_overlays(
-    block: &RenderBlock,
-    shaped_rows: &[(Range<usize>, Pixels)],
-    block_top: Pixels,
-    line_height: Pixels,
-    style: &MarkdownStyle,
-    window: &mut Window,
-    pieces: &mut Vec<EmbedPiece>,
-) {
-    for marker in &block.marker_overlays {
-        let Some(Container::ListItem {
-            kind,
-            cursor_inside,
-            ..
-        }) = block.containers.get(marker.level)
-        else {
-            continue;
-        };
-        let text = list_marker_display_text(*kind, *cursor_inside);
-        let Some(glyph) = shape_marker_text(&text, style, window) else {
-            continue;
-        };
-        let strip_right = container_x_at_level(&block.containers, marker.level + 1, style, window);
-        let row_y = shaped_rows
-            .iter()
-            .find(|(r, _)| {
-                r.start <= marker.source_range.start && marker.source_range.start < r.end
-            })
-            .map(|(_, y)| *y)
-            .unwrap_or(block_top);
-        pieces.push(EmbedPiece {
-            rel_origin: point((strip_right - glyph.width()).max(px(0.0)), row_y),
-            line: glyph,
-            row_stride: line_height,
-        });
-    }
-}
-
-/// Lay out an embed's mapped markdown at `avail_w`: parse + readonly-render
-/// the content, then stack each sub-block using the editor's own shaping and
-/// spacing rules (per-block font size, symmetric half-gaps, container
-/// indents). Pure function of its inputs — the measure closure and prepaint
-/// both call it so the two phases can't drift.
-fn layout_embed(
-    content: &str,
-    style: &MarkdownStyle,
-    avail_w: Pixels,
-    window: &mut Window,
-) -> EmbedLayoutOut {
-    let state = crate::state::EditorState::with_markdown(content.to_string());
-    let tree = crate::parser::parse(content);
-    let mut spec = crate::render::render_readonly(
-        &state,
-        &tree,
-        &crate::embed::EmbedMap::default(),
-        crate::render::FrontMatter::Show,
-    );
-    style.title_alerts(&mut spec.blocks);
-
-    let mut out = EmbedLayoutOut {
-        pieces: Vec::new(),
-        math: Vec::new(),
-        rules: Vec::new(),
-        bars: Vec::new(),
-        code_panels: Vec::new(),
-        emphasis_dots: Vec::new(),
-        code_chips: Vec::new(),
-        size: Size::default(),
-    };
-    let mut y = px(0.0);
-    let mut max_w = px(0.0);
-    for (block_ix, block) in spec.blocks.iter().enumerate() {
-        let font_size = font_size_for_block(&block.kind, style);
-        let line_height = line_height_for_block(&block.kind, style);
-        let prev = block_ix
-            .checked_sub(1)
-            .map(|i| spec.blocks[i].containers.as_slice());
-        let next = spec
-            .blocks
-            .get(block_ix + 1)
-            .map(|b| b.containers.as_slice());
-        let above = container_boundary_extra(&block.containers, prev, style)
-            + spacing_above_for_block(&block.kind, &block.containers, style);
-        let below = container_boundary_extra(&block.containers, next, style)
-            + spacing_below_for_block(&block.kind, &block.containers, style);
-        let indent = containers_left_indent(&block.containers, style, window);
-        let inner_w = (avail_w - indent).max(px(1.0));
-        let bar_top = y;
-        y += above;
-        let block_top = y;
-
-        // Source range + y origin of each shaped row this block emitted —
-        // what `emit_embed_marker_overlays` needs to put a list marker on the
-        // row its bytes belong to (the main editor reads the same thing off
-        // `LaidOutLine`).
-        let mut shaped_rows: Vec<(Range<usize>, Pixels)> = Vec::new();
-        let text_color = style.text_color_in(&block.containers);
-
-        match &block.kind {
-            BlockKind::Table { .. } => {
-                if let Some(t) = layout_table(block, content, font_size, style, inner_w, window) {
-                    let (body_ascent, body_descent) =
-                        body_metrics_for_block(&block.kind, style, font_size, window);
-                    let index = BlockIndex::new(block);
-                    for piece in t.pieces {
-                        let rel_origin =
-                            point(indent + piece.rel_origin.x, block_top + piece.rel_origin.y);
-                        // A cell is a shaped line like any other, so its
-                        // emphasized CJK takes dots — and the embed has to
-                        // ask for them, since only the shaping path is
-                        // shared (the editor's own table pieces become
-                        // `LaidOutLine`s and are covered by the regular
-                        // per-line pass).
-                        out.emphasis_dots.extend(emphasis_dot_bounds(
-                            &piece.line,
-                            &piece.display_to_source,
-                            rel_origin,
-                            line_height,
-                            line_height,
-                            &index,
-                            style,
-                            font_size,
-                            body_ascent,
-                            body_descent,
-                        ));
-                        out.code_chips.extend(run_background_bounds(
-                            &piece.line,
-                            &piece.display_to_source,
-                            rel_origin,
-                            line_height,
-                            line_height,
-                            &index,
-                            style,
-                        ));
-                        out.pieces.push(EmbedPiece {
-                            line: piece.line,
-                            rel_origin,
-                            row_stride: line_height,
-                        });
-                    }
-                    for ry in &t.rule_ys {
-                        let rule = Bounds::new(
-                            point(indent, block_top + *ry - px(0.5)),
-                            size(t.size.width.max(px(1.0)), px(1.0)),
-                        );
-                        out.rules.push((rule, style.table_rule_color));
-                    }
-                    if indent + t.size.width > max_w {
-                        max_w = indent + t.size.width;
-                    }
-                    y = block_top + t.size.height.max(line_height);
-                }
-            }
-            BlockKind::ThematicBreak => {
-                // The source bytes are hidden in readonly render; paint the
-                // rule the editor would paint, centered on the row.
-                let thickness = style.thematic_break_thickness;
-                let rule = Bounds::new(
-                    point(indent, block_top + (line_height - thickness) / 2.0),
-                    size(inner_w, thickness),
-                );
-                out.rules.push((rule, style.thematic_break_color));
-                y = block_top + line_height;
-            }
-            _ => {
-                // Display math: typeset like the editor's display mode; a
-                // typeset failure (malformed LaTeX) falls through to the raw
-                // text path with the block hide cleared so the source shows.
-                let mut handled_math = false;
-                if matches!(block.kind, BlockKind::DisplayMath { .. })
-                    && let Some(layout) = typeset_display_math_block(block, content)
-                {
-                    let msize = layout.size(font_size);
-                    out.math.push(EmbedMathPiece {
-                        rel_origin: point(indent, block_top),
-                        layout,
-                        em_px: font_size,
-                        color: text_color,
-                    });
-                    if indent + msize.width > max_w {
-                        max_w = indent + msize.width;
-                    }
-                    y = block_top + msize.height.max(line_height);
-                    handled_math = true;
-                }
-                if !handled_math {
-                    let mut b = block.clone();
-                    if matches!(b.kind, BlockKind::DisplayMath { .. }) {
-                        b.hidden_ranges.clear();
-                    }
-                    // Inline math typesets inside an embed exactly as it does
-                    // in the editor: the augment pass replaces each construct
-                    // with a width-matched padding run and returns a paint
-                    // spec. Images can't take this path — see
-                    // `strip_embed_image_overlays`.
-                    let (mut b, mut math_specs) =
-                        augment_block_with_math(&b, content, font_size, style, window);
-                    strip_embed_image_overlays(&mut b);
-                    let (body_ascent, body_descent) =
-                        body_metrics_for_block(&b.kind, style, font_size, window);
-                    let is_code = is_code_block(&b.kind);
-                    let wrap_w = if is_code { None } else { Some(inner_w) };
-                    // A code block insets its content from its background
-                    // panel on all four sides, exactly as the main editor
-                    // does — without the pad the first and last code rows sit
-                    // flush against the panel edge.
-                    let pad = if is_code {
-                        style.code_block_padding
-                    } else {
-                        px(0.0)
-                    };
-                    let text_left = indent + pad;
-                    y += pad;
-                    let shaped = shape_block_lines(content, &b, style, font_size, wrap_w, window);
-                    let index = BlockIndex::new(&b);
-                    let mut advanced = false;
-                    for sl in shaped {
-                        // Fence rows are hidden in readonly render but still
-                        // reserve a row in the main editor; inside an embed we
-                        // collapse them instead — the quote shows code, not
-                        // the fences' blank rows.
-                        if sl.is_delimiter {
-                            continue;
-                        }
-                        // A row whose math overshoots the body font's natural
-                        // half-leading reserves extra space above/below, the
-                        // same shift the editor's own line layout applies —
-                        // otherwise a tall construct paints over its
-                        // neighbours.
-                        let extra = compute_math_row_extra(
-                            &sl.source_range,
-                            &math_specs,
-                            body_ascent,
-                            body_descent,
-                            line_height,
-                        );
-                        let row_stride = line_height + extra.total();
-                        let wrap_count = (sl.line.wrap_boundaries().len() as f32) + 1.0;
-                        let h = row_stride * wrap_count;
-                        let row_y = y + extra.top;
-                        // The reservation belongs to the stride (see
-                        // `LaidOutLine::row_stride`), and gpui centers the
-                        // text in whatever height it is handed, so the paint
-                        // origin lifts by half of it to leave the baseline
-                        // where a reservation-free row puts it.
-                        let paint_y = row_y - (row_stride - line_height) / 2.0;
-                        if text_left + sl.line.width() > max_w {
-                            max_w = text_left + sl.line.width();
-                        }
-                        place_embed_inline_math(
-                            &mut math_specs,
-                            &sl,
-                            point(text_left, paint_y),
-                            row_stride,
-                            body_ascent,
-                            body_descent,
-                            text_color,
-                            &mut out.math,
-                        );
-                        shaped_rows.push((sl.source_range.clone(), row_y));
-                        out.emphasis_dots.extend(emphasis_dot_bounds(
-                            &sl.line,
-                            &sl.display_to_source,
-                            point(text_left, row_y),
-                            row_stride,
-                            line_height,
-                            &index,
-                            style,
-                            font_size,
-                            body_ascent,
-                            body_descent,
-                        ));
-                        out.code_chips.extend(run_background_bounds(
-                            &sl.line,
-                            &sl.display_to_source,
-                            point(text_left, row_y),
-                            row_stride,
-                            line_height,
-                            &index,
-                            style,
-                        ));
-                        out.pieces.push(EmbedPiece {
-                            line: sl.line,
-                            rel_origin: point(text_left, paint_y),
-                            row_stride,
-                        });
-                        y += h;
-                        advanced = true;
-                    }
-                    if !advanced {
-                        // Keep the layout total even for a blank block.
-                        y = block_top + line_height + pad;
-                    }
-                    y += pad;
-                    if is_code {
-                        out.code_panels.push(Bounds::new(
-                            point(indent, block_top),
-                            size(inner_w, (y - block_top).max(px(0.0))),
-                        ));
-                        if indent + inner_w > max_w {
-                            max_w = indent + inner_w;
-                        }
-                    }
-                }
-            }
-        }
-
-        emit_embed_marker_overlays(
-            block,
-            &shaped_rows,
-            block_top,
-            line_height,
-            style,
-            window,
-            &mut out.pieces,
-        );
-
-        y += below;
-
-        // Nested blockquote bars follow the editor's own rule: flush to
-        // the layout box where the neighbour shares the level, so
-        // consecutive quoted leaves read as one bar, and at the content
-        // where the quote begins or ends.
-        for (level, container) in block.containers.iter().enumerate() {
-            if matches!(container, Container::BlockQuote { .. }) {
-                let left = container_x_at_level(&block.containers, level, style, window)
-                    + style.blockquote_border_inset;
-                let top = if level_shared_with_neighbor(level, &block.containers, prev) {
-                    bar_top
-                } else {
-                    bar_top + above
-                };
-                let bottom = if level_shared_with_neighbor(level, &block.containers, next) {
-                    y
-                } else {
-                    y - below
-                };
-                let bar = Bounds::new(
-                    point(left, top),
-                    size(style.blockquote_border_width, (bottom - top).max(px(0.0))),
-                );
-                out.bars.push((bar, blockquote_bar_color(container, style)));
-            }
-        }
-    }
-
-    out.size = size(max_w, y);
-    out
-}
-
-/// Paint state for a `BlockKind::Embed` block: the re-based (window-coord)
-/// content pieces plus the quote chrome.
-struct EmbedPaint {
-    pieces: Vec<EmbedPiece>,
-    math: Vec<EmbedMathPiece>,
-    rules: Vec<(Bounds<Pixels>, gpui::Hsla)>,
-    bars: Vec<(Bounds<Pixels>, gpui::Hsla)>,
-    code_panels: Vec<Bounds<Pixels>>,
-    emphasis_dots: Vec<Bounds<Pixels>>,
-    code_chips: Vec<Bounds<Pixels>>,
-    /// The embed's own quote bar (the container chrome).
-    bar: Bounds<Pixels>,
-    /// Full content bounds — the clip mask and the selection-wash rect.
-    bounds: Bounds<Pixels>,
-    /// True when the outer selection covers the whole marker — the visual
-    /// "selected as one unit" cue.
-    selected: bool,
 }
 
 impl Element for BlockElement {
@@ -2357,7 +1801,7 @@ impl Element for BlockElement {
         let images = self.images(window, cx);
         let editor = self.editor.read(cx);
         let cache = editor.shape_cache.clone();
-        let embed_content = self.embed_content(editor).map(str::to_string);
+        let embed = self.embed_content(editor).map(str::to_string);
         let (block, source, style) = (self.block.clone(), self.source.clone(), self.style.clone());
         let (prev, next) = (self.prev_containers.clone(), self.next_containers.clone());
         let id = window.request_measured_layout(
@@ -2375,17 +1819,16 @@ impl Element for BlockElement {
                     style: &style,
                     prev: prev.as_deref(),
                     next: next.as_deref(),
-                    cache: &cache,
+                    cache: Some(&cache),
                     images: &images,
+                    embed: embed.as_deref(),
+                    quoted: false,
                 };
                 let layout = BlockLayout::new(&block, &among, width, window);
-                let mut height = layout.height();
-                if let Some(content) = &embed_content {
-                    let inner_w = (layout.width - style.blockquote_indent).max(px(1.0));
-                    let content = layout_embed(content, &style, inner_w, window).size.height;
-                    height += content.max(layout.line_height) - (layout.bottom - layout.top);
+                Size {
+                    width,
+                    height: layout.height(),
                 }
-                Size { width, height }
             },
         );
         (id, ())
@@ -2409,13 +1852,16 @@ impl Element for BlockElement {
         let caret_downstream = editor.caret_downstream();
         let highlight_layers = editor.highlight_layers().merged_by_layer();
         let cache = editor.shape_cache.clone();
+        let embed = self.embed_content(editor).map(str::to_string);
         let among = Surroundings {
             source: &source,
             style: &style,
             prev: self.prev_containers.as_deref(),
             next: self.next_containers.as_deref(),
-            cache: &cache,
+            cache: Some(&cache),
             images: &images,
+            embed: embed.as_deref(),
+            quoted: false,
         };
         let mut layout = BlockLayout::new(&self.block, &among, bounds.size.width, window);
         layout.place(bounds.origin, bounds.size.height);
@@ -2513,68 +1959,6 @@ impl Element for BlockElement {
             });
         }
 
-        // Embed block: lay the mapped markdown out inside the quote
-        // container and re-base into window coordinates. The regular
-        // shaped path above produced only the fully-hidden marker line
-        // (the caret / hit-test anchor); this is what paints.
-        let embed_paint = if matches!(self.block.kind, BlockKind::Embed { .. }) {
-            let content = self.embed_content(self.editor.read(cx)).map(str::to_string);
-            content.map(|content| {
-                let inset = style.blockquote_indent;
-                let inner_w = (layout.width - inset).max(px(1.0));
-                let mut layout = layout_embed(&content, &style, inner_w, window);
-                let origin = content_bounds.origin + point(inset, px(0.0));
-                for piece in &mut layout.pieces {
-                    piece.rel_origin.x += origin.x;
-                    piece.rel_origin.y += origin.y;
-                }
-                for m in &mut layout.math {
-                    m.rel_origin.x += origin.x;
-                    m.rel_origin.y += origin.y;
-                }
-                for (rule, _) in &mut layout.rules {
-                    rule.origin.x += origin.x;
-                    rule.origin.y += origin.y;
-                }
-                for (bar, _) in &mut layout.bars {
-                    bar.origin.x += origin.x;
-                    bar.origin.y += origin.y;
-                }
-                for panel in &mut layout.code_panels {
-                    panel.origin.x += origin.x;
-                    panel.origin.y += origin.y;
-                }
-                for dot in &mut layout.emphasis_dots {
-                    dot.origin.x += origin.x;
-                    dot.origin.y += origin.y;
-                }
-                for chip in &mut layout.code_chips {
-                    chip.origin.x += origin.x;
-                    chip.origin.y += origin.y;
-                }
-                let selected = !selection.is_collapsed()
-                    && selection.lower_bound() <= self.block.source_range.start
-                    && selection.upper_bound() >= self.block.source_range.end;
-                EmbedPaint {
-                    pieces: layout.pieces,
-                    math: layout.math,
-                    rules: layout.rules,
-                    bars: layout.bars,
-                    code_panels: layout.code_panels,
-                    emphasis_dots: layout.emphasis_dots,
-                    code_chips: layout.code_chips,
-                    bar: Bounds::new(
-                        content_bounds.origin + point(style.blockquote_border_inset, px(0.0)),
-                        size(style.blockquote_border_width, content_bounds.size.height),
-                    ),
-                    bounds: content_bounds,
-                    selected,
-                }
-            })
-        } else {
-            None
-        };
-
         // Embed caret affinity: the marker's shaped line is fully hidden, so
         // it has zero width and *both* edges of the block map to display
         // column 0 — a caret before and a caret after the embed painted in the
@@ -2583,7 +1967,7 @@ impl Element for BlockElement {
         // left (already the case), trailing edge at its **right**, on the
         // block's last row. Only the x/y move — the caret keeps its own width
         // and row height, so it reads as a caret, not a border.
-        if let Some(ep) = embed_paint.as_ref()
+        if embed.is_some()
             && let Some(caret) = cursor_quad.as_mut()
             && selection.is_collapsed()
             && selection.head() == self.block.source_range.end
@@ -2591,8 +1975,8 @@ impl Element for BlockElement {
             let w = caret.quad.bounds.size.width;
             let h = caret.quad.bounds.size.height;
             caret.quad.bounds.origin = point(
-                (ep.bounds.origin.x + ep.bounds.size.width - w).max(ep.bounds.origin.x),
-                (ep.bounds.origin.y + ep.bounds.size.height - h).max(ep.bounds.origin.y),
+                (content_bounds.right() - w).max(content_bounds.left()),
+                (content_bounds.bottom() - h).max(content_bounds.top()),
             );
         }
 
@@ -2611,6 +1995,14 @@ impl Element for BlockElement {
 
         let mut washes = highlight_quads;
         washes.extend(selection_quads);
+        // An embed is selected as one thing or not at all.
+        if embed.is_some()
+            && !selection.is_collapsed()
+            && selection.lower_bound() <= self.block.source_range.start
+            && selection.upper_bound() >= self.block.source_range.end
+        {
+            layout.wash = Some(style.selection_color);
+        }
         PrepaintState {
             layout,
             laid_out,
@@ -2618,7 +2010,6 @@ impl Element for BlockElement {
                 washes,
                 caret: cursor_quad,
             },
-            embed_paint,
         }
     }
 
@@ -2653,70 +2044,10 @@ impl Element for BlockElement {
             );
         }
 
-        let embed_paint = prepaint.embed_paint.take();
-
         // Only a block inside the clip is drawn. Every block still records
         // its geometry below: hit-testing, caret motion and the host's
         // scroll-into-view all ask about rows that are off screen.
         if window.content_mask().bounds.intersects(&bounds) {
-            // Embed block: the quote chrome + the mapped markdown's shaped
-            // pieces, clipped to the block bounds (an over-wide embedded code
-            // line or table never leaks outside the container). Painted before
-            // the regular line pass — the marker's own shaped line is empty, so
-            // ordering only matters vs. the caret, which paints last.
-            if let Some(ep) = &embed_paint {
-                if ep.selected {
-                    window.paint_quad(fill(ep.bounds, self.style.selection_color));
-                }
-                window.paint_quad(fill(ep.bar, self.style.blockquote_border_color));
-                let mask = ContentMask { bounds: ep.bounds };
-                window.with_content_mask(Some(mask), |window| {
-                    for panel in &ep.code_panels {
-                        window.paint_quad(quad(
-                            *panel,
-                            self.style.code_block_radius,
-                            self.style.code_block_content_background,
-                            Edges::default(),
-                            gpui::transparent_black(),
-                            BorderStyle::default(),
-                        ));
-                    }
-                    for (rect, color) in ep.bars.iter().chain(&ep.rules) {
-                        window.paint_quad(fill(*rect, *color));
-                    }
-                    // Inline-code chips first, then glyphs — the same two-pass
-                    // order as the regular content path.
-                    for chip in &ep.code_chips {
-                        window.paint_quad(fill(*chip, self.style.inline_code_background));
-                    }
-                    for piece in &ep.pieces {
-                        let _ = piece.line.paint(
-                            piece.rel_origin,
-                            piece.row_stride,
-                            gpui::TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        );
-                    }
-                    if !ep.math.is_empty() {
-                        let _ = crate::math::register_katex_fonts(&window.text_system().clone());
-                    }
-                    for m in &ep.math {
-                        m.layout.paint(m.rel_origin, m.em_px, m.color, window, cx);
-                    }
-                    for dot in &ep.emphasis_dots {
-                        let radius = dot.size.width / 2.0;
-                        window.paint_quad(
-                            fill(*dot, self.style.emphasis_dot_color)
-                                .corner_radii(Corners::all(radius)),
-                        );
-                    }
-                });
-                // Record what was painted (moving, not cloning — `ep` is dropped
-                // here regardless). See `LaidOutBlock::embed_content`.
-            }
-
             let mut live = std::mem::take(&mut prepaint.live);
             if disabled || !focus_handle.is_focused(window) {
                 live.caret = None;
@@ -2725,17 +2056,7 @@ impl Element for BlockElement {
             prepaint.layout.paint(lines, live, &self.style, window, cx);
         }
 
-        let embed_content = embed_paint.map(|ep| EmbedContentGeometry {
-            pieces: ep
-                .pieces
-                .into_iter()
-                .map(|p| (p.line.text.clone(), p.rel_origin))
-                .collect(),
-            code_panels: ep.code_panels,
-            math_origins: ep.math.into_iter().map(|m| m.rel_origin).collect(),
-            rules: ep.rules.into_iter().map(|(rule, _)| rule).collect(),
-            bars: ep.bars.into_iter().map(|(bar, _)| bar).collect(),
-        });
+        let embed_content = prepaint.layout.quoted_content();
 
         // Horizontal scroll-wheel routing for the no-wrap blocks
         // (code + table): one listener over the block's scrollable
@@ -5055,7 +4376,7 @@ mod tests {
     }
 
     /// Open a window and run `f` with a theme-derived style.
-    fn with_style<R>(
+    pub(super) fn with_style<R>(
         cx: &mut TestAppContext,
         f: impl FnOnce(&mut Window, &MarkdownStyle) -> R,
     ) -> R {
@@ -5068,45 +4389,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn an_embed_is_coloured_as_its_content_would_be(cx: &mut TestAppContext) {
-        let content = "> [!WARNING]\n> Mind the *gap*.\n\n> aside $x^2$\n\n---\n\nand $y$";
-        with_style(cx, |window, style| {
-            let mut style = style.clone();
-            style.thematic_break_color = gpui::red();
-            style.thematic_break_thickness = px(3.0);
-            let out = layout_embed(content, &style, px(600.0), window);
-            let bars: Vec<_> = out.bars.iter().map(|(_, color)| *color).collect();
-            let alert = style.alert_color(crate::syntax::AlertKind::Warning);
-            assert_ne!(alert, style.blockquote_border_color);
-            assert_eq!(bars, [alert, alert, style.blockquote_border_color]);
-            let math: Vec<_> = out.math.iter().map(|math| math.color).collect();
-            assert_ne!(style.blockquote_text_color, style.text_color);
-            assert_eq!(math, [style.blockquote_text_color, style.text_color]);
-            let (rule, color) = out.rules[0];
-            assert_eq!((rule.size.height, color), (px(3.0), gpui::red()));
-        });
-    }
-
-    #[gpui::test]
-    fn an_embedded_table_cell_gets_its_emphasis_dots(cx: &mut TestAppContext) {
-        // Only the *shaping* path is shared with an embed, so every
-        // non-text decoration has to be re-emitted there. The editor's
-        // own table pieces become `LaidOutLine`s and ride the regular
-        // per-line pass; the embed's do not, and shaping has already
-        // dropped the italic face — so without this the cell showed
-        // upright unmarked text.
-        let content = "| head | col |\n| --- | --- |\n| *中文* | plain |\n";
-        let dots = with_style(cx, |window, style| {
-            layout_embed(content, style, px(600.0), window)
-                .emphasis_dots
-                .len()
-        });
-        assert_eq!(dots, 2, "one dot per emphasized character in the cell");
-    }
-
-    #[gpui::test]
-    fn a_table_cell_gets_its_emphasis_dots_outside_an_embed_too(cx: &mut TestAppContext) {
-        // The control for the case above — the editor's own table path.
+    fn a_table_cell_gets_its_emphasis_dots(cx: &mut TestAppContext) {
         let src = "| head | col |\n| --- | --- |\n| *中文* | plain |\n";
         let state = EditorState {
             markdown: src.into(),

@@ -662,17 +662,17 @@ impl MarkdownEditorState {
             .find(|b| b.embed_ordinal == Some(ordinal))?;
         let content = block.embed_content.as_ref()?;
         let pieces = content
-            .pieces
+            .texts
             .iter()
             .map(|(text, origin)| (text.to_string(), origin.x.as_f32(), origin.y.as_f32()))
             .collect();
         Some((
             pieces,
             EmbedChromeCounts {
-                code_panels: content.code_panels.len(),
-                math: content.math_origins.len(),
-                rules: content.rules.len(),
-                bars: content.bars.len(),
+                code_panels: content.code_panels,
+                math: content.math,
+                rules: content.rules,
+                bars: content.bars,
             },
         ))
     }
