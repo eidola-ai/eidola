@@ -39,6 +39,8 @@
 
 use std::ops::Range;
 
+use crate::edits::{Change, SourceEdit, SourceEditList};
+
 // ---------------------------------------------------------------------------
 // Fenced code block scanning
 // ---------------------------------------------------------------------------
@@ -2577,7 +2579,7 @@ pub fn fence_bq_outdent_edits(markdown: &str, cursor: usize) -> Option<Vec<Sourc
     if edits.is_empty() { None } else { Some(edits) }
 }
 
-pub fn empty_bq_paragraph_exit_edit(markdown: &str, cursor: usize) -> Option<DepthDecreaseEdit> {
+pub fn empty_bq_paragraph_exit_edit(markdown: &str, cursor: usize) -> Option<Change> {
     // Inside any verbatim region (fenced code or block-level math)
     // the innermost block is the verbatim construct — its rules win,
     // and its `\n` bytes are literal line separators rather than
@@ -2599,11 +2601,13 @@ pub fn empty_bq_paragraph_exit_edit(markdown: &str, cursor: usize) -> Option<Dep
     let (blank_prefix, content_prefix) = chain_pair_shape(new_chain);
     let replacement = format!("\n{blank_prefix}\n{content_prefix}");
     let new_cursor = pair_start + replacement.len();
-    Some(DepthDecreaseEdit {
-        range: pair_start..cursor,
-        replacement,
-        cursor: new_cursor,
-    })
+    Some(Change::caret(
+        vec![SourceEdit {
+            range: pair_start..cursor,
+            replacement,
+        }],
+        new_cursor,
+    ))
 }
 
 /// `Some(edit)` when the user pressed Enter inside an *unterminated*
@@ -2624,7 +2628,7 @@ pub fn empty_bq_paragraph_exit_edit(markdown: &str, cursor: usize) -> Option<Dep
 /// least its length; both the body row and the closer row carry the
 /// cursor's chain continuation prefix so the new bytes stay inside
 /// every enclosing BQ / LI scope.
-pub fn auto_close_fence_edit(markdown: &str, cursor: usize) -> Option<DepthDecreaseEdit> {
+pub fn auto_close_fence_edit(markdown: &str, cursor: usize) -> Option<Change> {
     let blocks = fenced_code_blocks(markdown);
     let block = blocks.iter().find(|b| {
         cursor >= b.range.start
@@ -2648,11 +2652,13 @@ pub fn auto_close_fence_edit(markdown: &str, cursor: usize) -> Option<DepthDecre
     let replacement = format!("{body_row}{closer_row}");
     let new_cursor = cursor + body_row.len();
 
-    Some(DepthDecreaseEdit {
-        range: cursor..cursor,
-        replacement,
-        cursor: new_cursor,
-    })
+    Some(Change::caret(
+        vec![SourceEdit {
+            range: cursor..cursor,
+            replacement,
+        }],
+        new_cursor,
+    ))
 }
 
 /// `Some(edit)` when the user pressed Enter inside an *unterminated*
@@ -2668,7 +2674,7 @@ pub fn auto_close_fence_edit(markdown: &str, cursor: usize) -> Option<DepthDecre
 /// The closer is always `$$` (matching the opener's literal); both the
 /// body row and the closer row carry the cursor's chain continuation
 /// prefix so the new bytes stay inside every enclosing BQ / LI scope.
-pub fn auto_close_math_edit(markdown: &str, cursor: usize) -> Option<DepthDecreaseEdit> {
+pub fn auto_close_math_edit(markdown: &str, cursor: usize) -> Option<Change> {
     let blocks = display_math_blocks(markdown);
     let block = blocks.iter().find(|b| {
         cursor >= b.range.start
@@ -2683,11 +2689,13 @@ pub fn auto_close_math_edit(markdown: &str, cursor: usize) -> Option<DepthDecrea
     let closer_row = format!("\n{prefix}$$");
     let replacement = format!("{body_row}{closer_row}");
     let new_cursor = cursor + body_row.len();
-    Some(DepthDecreaseEdit {
-        range: cursor..cursor,
-        replacement,
-        cursor: new_cursor,
-    })
+    Some(Change::caret(
+        vec![SourceEdit {
+            range: cursor..cursor,
+            replacement,
+        }],
+        new_cursor,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -2952,8 +2960,7 @@ pub fn list_item_dedent_edits(markdown: &str, cursor: usize) -> Option<Vec<Sourc
 /// byte (`line_start + outer_skip`). The strip walker is bounded to
 /// the line's terminator (`\n` or end of buffer) so a strip on an
 /// empty / shorter-than-expected line cannot leak into the next
-/// line's bytes — which is what produced the overlapping-edit panic
-/// in `[LI, LI, BQ]` chains before refactor C.
+/// line's bytes.
 ///
 /// Inputs:
 /// - `line_start` is the byte right after the previous `\n` (or 0).
@@ -3113,22 +3120,6 @@ pub fn line_break_insertion(markdown: &str, cursor: usize) -> String {
 // Empty-item / depth-decrease detection
 // ---------------------------------------------------------------------------
 
-/// Edit prescribed by an "exit list" (empty-item Enter or
-/// backspace-at-start-of-item) intent.
-///
-/// `range_to_replace` is the source slice the editor should splice
-/// out; `replacement` is what to put in its place; `cursor_offset`
-/// (relative to `replacement.start()`) is where to land the cursor
-/// after the splice.
-#[derive(Debug, Clone, PartialEq)]
-pub struct DepthDecreaseEdit {
-    pub range: Range<usize>,
-    pub replacement: String,
-    /// Where the cursor lands, in the *post-splice* buffer, given as
-    /// an absolute byte offset.
-    pub cursor: usize,
-}
-
 /// `Some(edit)` when the user pressed Enter on an *empty* list item
 /// at `cursor` (cursor at end of an item line whose content beyond
 /// the marker is empty).
@@ -3138,7 +3129,7 @@ pub struct DepthDecreaseEdit {
 /// result is a paragraph break with the item line removed; for a
 /// nested item the marker bytes are dropped and the line becomes a
 /// continuation of the parent item.
-pub fn empty_item_exit_edit(markdown: &str, cursor: usize) -> Option<DepthDecreaseEdit> {
+pub fn empty_item_exit_edit(markdown: &str, cursor: usize) -> Option<Change> {
     // Same reasoning as `empty_bq_paragraph_exit_edit`: inside a
     // verbatim body (fenced code or block math) the construct's
     // rules win — Enter inserts `\n` + chain prefix, not a
@@ -3150,7 +3141,7 @@ pub fn empty_item_exit_edit(markdown: &str, cursor: usize) -> Option<DepthDecrea
     if !item_is_empty_at_cursor(markdown, &item, cursor) {
         return None;
     }
-    Some(build_depth_decrease_edit(markdown, &item))
+    Some(build_item_exit_edit(markdown, &item))
 }
 
 /// True when `cursor` sits at the byte right after the marker of
@@ -3208,7 +3199,7 @@ fn cursor_at_end_of_first_line(markdown: &str, item: &ListItemContext, cursor: u
 /// is correct for empty items (nothing to preserve), whereas
 /// dedent uses `marker_range.end` so a non-empty item's content
 /// survives.
-fn build_depth_decrease_edit(markdown: &str, item: &ListItemContext) -> DepthDecreaseEdit {
+fn build_item_exit_edit(markdown: &str, item: &ListItemContext) -> Change {
     let bytes = markdown.as_bytes();
     // Use the chain-aware [`chain_continuation_prefix`] so list-item
     // ancestors contribute their indent (mirrors the
@@ -3237,11 +3228,13 @@ fn build_depth_decrease_edit(markdown: &str, item: &ListItemContext) -> DepthDec
         format!("\n{scope_prefix}\n{scope_prefix}")
     };
     let cursor = prev_sep_start + replacement.len();
-    DepthDecreaseEdit {
-        range: prev_sep_start..item.item_range.end,
-        replacement,
+    Change::caret(
+        vec![SourceEdit {
+            range: prev_sep_start..item.item_range.end,
+            replacement,
+        }],
         cursor,
-    }
+    )
 }
 
 fn line_start_offset(bytes: &[u8], pos: usize) -> usize {
@@ -3255,107 +3248,6 @@ fn line_start_offset(bytes: &[u8], pos: usize) -> usize {
 // ---------------------------------------------------------------------------
 // List canonicalization
 // ---------------------------------------------------------------------------
-
-/// One byte-range edit produced by `list_normalization_edits`. Edits
-/// are emitted in *original* (pre-edit) coordinates and applied
-/// sweep-style: the apply step at the call site walks them in order
-/// and produces the new buffer plus a cursor remap.
-#[derive(Debug, Clone)]
-pub struct SourceEdit {
-    pub range: Range<usize>,
-    pub replacement: String,
-}
-
-/// Accumulates [`SourceEdit`]s during construction, then emits a
-/// sorted, non-overlapping list ready for `apply_edits`. Producers
-/// push edits in arbitrary order; [`finish`](Self::finish) sorts
-/// them by `(range.start, range.end)` and resolves any overlap
-/// between adjacent edits deterministically — adjacent strips with
-/// empty replacements merge into one larger strip, and strictly
-/// overlapping non-strip edits drop the later edit (matching the
-/// "longer / earlier wins" rule).
-///
-/// `apply_edits`'s panic on overlap is a defensive invariant; this
-/// builder is the friendlier failure mode that resolves the overlap
-/// rather than crashing the editor when a producer emits a malformed
-/// edit list (the headline case from refactor C, where two strip
-/// edits overlapped by one byte in `[LI, LI, BQ]` chains).
-#[derive(Debug, Default)]
-pub struct SourceEditList {
-    edits: Vec<SourceEdit>,
-}
-
-impl SourceEditList {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn push(&mut self, edit: SourceEdit) {
-        // Drop true no-ops (zero-length range with empty replacement).
-        if edit.range.start == edit.range.end && edit.replacement.is_empty() {
-            return;
-        }
-        self.edits.push(edit);
-    }
-
-    pub fn extend(&mut self, iter: impl IntoIterator<Item = SourceEdit>) {
-        for e in iter {
-            self.push(e);
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.edits.is_empty()
-    }
-
-    /// Sort edits by `(range.start, range.end)` and merge overlapping
-    /// strips. Insertions (zero-length ranges) precede replacements
-    /// at the same start; consecutive strip edits (empty replacement,
-    /// overlapping or adjacent ranges) collapse into one combined
-    /// strip. The result satisfies the
-    /// `prev.range.end <= next.range.start` invariant `apply_edits`
-    /// asserts.
-    pub fn finish(mut self) -> Vec<SourceEdit> {
-        if self.edits.is_empty() {
-            return self.edits;
-        }
-        self.edits
-            .sort_by_key(|e| (e.range.start, e.range.end, !e.replacement.is_empty()));
-        let mut out: Vec<SourceEdit> = Vec::with_capacity(self.edits.len());
-        for e in self.edits {
-            match out.last_mut() {
-                Some(prev) if prev.range.end > e.range.start => {
-                    // Overlap. Two cases collapse here:
-                    //
-                    // 1. Both edits are pure strips (empty
-                    //    replacement). Merging extends `prev.range`
-                    //    forward to `max(prev.end, e.end)`. This is
-                    //    the symmetric Tab/Shift+Tab path: when two
-                    //    strip producers race on the same line in a
-                    //    deeply-nested chain, one combined strip is
-                    //    the right semantics.
-                    // 2. Otherwise, prefer the longer edit (the one
-                    //    whose range covers more bytes). On a tie,
-                    //    keep the existing `prev` (earlier in input
-                    //    order — typically the one closer to the
-                    //    cursor's intended action).
-                    if prev.replacement.is_empty() && e.replacement.is_empty() {
-                        prev.range.end = prev.range.end.max(e.range.end);
-                    } else {
-                        let prev_len = prev.range.end - prev.range.start;
-                        let e_len = e.range.end - e.range.start;
-                        if e_len > prev_len {
-                            *prev = e;
-                        }
-                        // else: drop `e`.
-                    }
-                }
-                _ => out.push(e),
-            }
-        }
-        out
-    }
-}
 
 /// Detect every pair of *consecutive* hard breaks in the buffer and
 /// emit edits that drop both pairs of trailing `  ` (the hard-break

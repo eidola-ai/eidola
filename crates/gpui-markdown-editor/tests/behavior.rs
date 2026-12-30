@@ -6888,19 +6888,10 @@ fn cursor_at_eof_of_unterminated_fence_classifies_as_inside(_cx: &mut TestAppCon
 
 #[gpui::test]
 fn shift_tab_in_li_li_bq_does_not_panic_on_overlapping_strips(cx: &mut TestAppContext) {
-    // Headline regression for refactor C. With chain `[LI, LI, BQ]`,
-    // pressing Shift+Tab on a row inside the BQ used to compute
-    // `above_parent_chain = &chain[..chain.len() - 2]` — which
-    // assumed the trailing two chain entries were parent-LI and
-    // innermost-LI. With BQ trailing the inner LI, that slice still
-    // included the parent LI itself, so `above_skip` was 2 (the
-    // parent's marker_width). The strip walker then walked past line
-    // terminators into adjacent lines, producing overlapping byte
-    // ranges that panicked `apply_edits`'s sortedness check.
-    //
-    // The fix in refactor C: locate the parent LI's actual position
-    // in the chain (rather than slicing by `chain.len() - 2`) and
-    // bound the strip walker to a single line.
+    // The parent item is not second to last in the chain `[LI, LI, BQ]`,
+    // so its place there has to be looked for: taken from the chain's
+    // length, the strip runs past line ends into the next line's, and the
+    // overlapping edits fail `splice`'s assertion.
     let src = "- List\n  - Child\n\n    > Blockquote\n    > \n    > ```js\n    > content\n    > ```\n    > ";
     let initial = EditorState {
         markdown: src.into(),
@@ -6917,14 +6908,14 @@ fn shift_tab_in_li_li_bq_does_not_panic_on_overlapping_strips(cx: &mut TestAppCo
 
 #[gpui::test]
 fn auto_close_fence_fires_in_li_li_bq_chain(cx: &mut TestAppContext) {
-    // Headline regression for refactor A. The cursor sits inside an
+    // The cursor sits inside an
     // unterminated fence in chain `[LI, LI, BQ]`; pressing Enter
     // should auto-close the fence. The byte scanner's
     // `count_line_markers` only tolerates 3 spaces between consecutive
     // `>` markers, so two LIs of 2sp each (= 4sp before the inner `> `)
     // makes the fence invisible to a byte scan — but pulldown sees it.
-    // After refactor A, every fence containment query reads off the
-    // parse tree, and auto-close fires correctly here.
+    // Every fence containment query reads off the parse tree, so
+    // auto-close fires here.
     let initial = EditorState {
         markdown: "- List\n  - Child\n\n    > Blockquote\n    > \n    > ```js".into(),
         selection: Selection::Cursor(53), // end of `> ```js`

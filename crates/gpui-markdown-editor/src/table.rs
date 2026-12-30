@@ -43,7 +43,8 @@
 
 use std::ops::Range;
 
-use crate::analysis::SourceEdit;
+use crate::edits::{Bias, Change, SourceEdit, map_offset};
+use crate::state::Selection;
 use crate::syntax::{NodeKind, SyntaxNode, TableAlignment};
 
 /// Which of the three GFM row kinds a line is.
@@ -574,48 +575,6 @@ pub fn is_table_chrome_interior(source: &str, tree: &[SyntaxNode], pos: usize) -
 // Structural edits
 // ---------------------------------------------------------------------------
 
-/// A computed structural table edit: source edits (sorted,
-/// non-overlapping) plus an explicit caret placement in
-/// **post-edit** coordinates, and optionally a selection range
-/// (Tab selecting the target cell's content).
-#[derive(Debug, Clone)]
-pub struct TableEdit {
-    pub edits: Vec<SourceEdit>,
-    /// Caret (or selection head) in post-edit byte offsets.
-    pub cursor: usize,
-    /// Selection anchor in post-edit offsets, when the edit selects
-    /// a range (Tab landing on a non-empty cell).
-    pub anchor: Option<usize>,
-}
-
-impl TableEdit {
-    fn caret(edits: Vec<SourceEdit>, cursor: usize) -> Self {
-        Self {
-            edits,
-            cursor,
-            anchor: None,
-        }
-    }
-}
-
-/// Map a pre-edit offset through `edits` (mirrors
-/// `update::apply_edits`' remap so callers can compute post-edit
-/// targets from pre-edit geometry).
-pub fn map_offset(edits: &[SourceEdit], off: usize) -> usize {
-    let mut shift: isize = 0;
-    for e in edits {
-        if e.range.end <= off {
-            shift += e.replacement.len() as isize - (e.range.end - e.range.start) as isize;
-        } else if e.range.start < off && off < e.range.end {
-            let new_pos = (e.range.start as isize + shift) + e.replacement.len() as isize;
-            return new_pos.max(0) as usize;
-        } else {
-            break;
-        }
-    }
-    ((off as isize) + shift).max(0) as usize
-}
-
 /// Navigable cells in Tab order: every row except the delimiter row.
 fn nav_cells(geo: &TableGeometry) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
@@ -634,7 +593,7 @@ fn nav_cells(geo: &TableGeometry) -> Vec<(usize, usize)> {
 /// selection of the target cell's content (non-empty) or a caret
 /// (empty). Tab past the last cell appends a new empty row and lands
 /// in its first cell.
-pub fn tab_move(geo: &TableGeometry, pos: usize, forward: bool) -> Option<TableEdit> {
+pub fn tab_move(geo: &TableGeometry, pos: usize, forward: bool) -> Option<Change> {
     let (row, cell) = geo.cell_at(pos)?;
     let order = nav_cells(geo);
     let here = order.iter().position(|&(r, c)| (r, c) == (row, cell))?;
@@ -650,13 +609,12 @@ pub fn tab_move(geo: &TableGeometry, pos: usize, forward: bool) -> Option<TableE
     match target {
         Some((r, c)) => {
             let cr = geo.rows[r].cells[c].clone();
-            Some(TableEdit {
+            Some(Change {
                 edits: Vec::new(),
-                cursor: cr.end,
-                anchor: if cr.start < cr.end {
-                    Some(cr.start)
+                selection: if cr.start < cr.end {
+                    Selection::range(cr.start, cr.end)
                 } else {
-                    None
+                    Selection::Cursor(cr.end)
                 },
             })
         }
@@ -668,7 +626,7 @@ pub fn tab_move(geo: &TableGeometry, pos: usize, forward: bool) -> Option<TableE
             let insert_at = last.line.end;
             let text = format!("\n{row_text}");
             let cursor = insert_at + 1 + EMPTY_ROW_FIRST_CELL_OFFSET;
-            Some(TableEdit::caret(
+            Some(Change::caret(
                 vec![SourceEdit {
                     range: insert_at..insert_at,
                     replacement: text,
@@ -690,7 +648,7 @@ pub fn tab_move(geo: &TableGeometry, pos: usize, forward: bool) -> Option<TableE
 ///
 /// The caret lands in the new row's first cell (or on the fresh
 /// paragraph for the exit case).
-pub fn enter_edit(geo: &TableGeometry, source: &str, pos: usize) -> Option<TableEdit> {
+pub fn enter_edit(geo: &TableGeometry, source: &str, pos: usize) -> Option<Change> {
     let row_idx = geo.row_at(pos)?;
     let row = &geo.rows[row_idx];
 
@@ -710,7 +668,7 @@ pub fn enter_edit(geo: &TableGeometry, source: &str, pos: usize) -> Option<Table
             replacement: "\n\n".to_string(),
         }];
         let cursor = del_start + 2;
-        return Some(TableEdit::caret(edits, cursor));
+        return Some(Change::caret(edits, cursor));
     }
 
     // Insert below: header inserts after the delimiter row.
@@ -724,7 +682,7 @@ pub fn enter_edit(geo: &TableGeometry, source: &str, pos: usize) -> Option<Table
     let text = format!("\n{}", empty_row(n));
     let insert_at = after.line.end;
     let cursor = insert_at + 1 + EMPTY_ROW_FIRST_CELL_OFFSET;
-    Some(TableEdit::caret(
+    Some(Change::caret(
         vec![SourceEdit {
             range: insert_at..insert_at,
             replacement: text,
@@ -744,7 +702,7 @@ pub fn enter_edit(geo: &TableGeometry, source: &str, pos: usize) -> Option<Table
 ///   caret to the previous navigable row's last cell end (structure
 ///   is protected, nothing is deleted);
 /// * anywhere else → `None` (the generic delete path applies).
-pub fn backspace_edit(geo: &TableGeometry, source: &str, pos: usize) -> Option<TableEdit> {
+pub fn backspace_edit(geo: &TableGeometry, source: &str, pos: usize) -> Option<Change> {
     let (row_idx, cell_idx) = geo.cell_at(pos)?;
     let row = &geo.rows[row_idx];
     let cell = row.cells.get(cell_idx)?;
@@ -764,8 +722,8 @@ pub fn backspace_edit(geo: &TableGeometry, source: &str, pos: usize) -> Option<T
             replacement: String::new(),
         }];
         let target = prev_nav_cell_end(geo, row_idx).unwrap_or(geo.range.start);
-        let cursor = map_offset(&edits, target);
-        return Some(TableEdit::caret(edits, cursor));
+        let cursor = map_offset(&edits, target, Bias::After);
+        return Some(Change::caret(edits, cursor));
     }
 
     if cell_idx > 0 {
@@ -794,8 +752,8 @@ pub fn backspace_edit(geo: &TableGeometry, source: &str, pos: usize) -> Option<T
             }
         }
         edits.sort_by_key(|e| e.range.start);
-        let cursor = map_offset(&edits, pos);
-        return Some(TableEdit::caret(edits, cursor));
+        let cursor = map_offset(&edits, pos, Bias::After);
+        return Some(Change::caret(edits, cursor));
     }
 
     // First cell of a row: protected. Body rows hop to the previous
@@ -806,7 +764,7 @@ pub fn backspace_edit(geo: &TableGeometry, source: &str, pos: usize) -> Option<T
         return None;
     }
     let target = prev_nav_cell_end(geo, row_idx)?;
-    Some(TableEdit::caret(Vec::new(), target))
+    Some(Change::caret(Vec::new(), target))
 }
 
 /// Content end of the last cell of the nearest navigable row above
@@ -822,7 +780,7 @@ fn prev_nav_cell_end(geo: &TableGeometry, row_idx: usize) -> Option<usize> {
 /// Delete-forward at a cell's content end: hop to the next navigable
 /// cell's content start (selection only — symmetric to the protected
 /// first-cell Backspace). `None` anywhere else.
-pub fn delete_forward_hop(geo: &TableGeometry, pos: usize) -> Option<TableEdit> {
+pub fn delete_forward_hop(geo: &TableGeometry, pos: usize) -> Option<Change> {
     let (row_idx, cell_idx) = geo.cell_at(pos)?;
     let row = &geo.rows[row_idx];
     let cell = row.cells.get(cell_idx)?;
@@ -831,12 +789,12 @@ pub fn delete_forward_hop(geo: &TableGeometry, pos: usize) -> Option<TableEdit> 
     }
     // Next cell on this row, else first cell of the next navigable row.
     if let Some(next) = row.cells.get(cell_idx + 1) {
-        return Some(TableEdit::caret(Vec::new(), next.start));
+        return Some(Change::caret(Vec::new(), next.start));
     }
     let next_row = geo.rows[row_idx + 1..]
         .iter()
         .find(|r| r.kind != RowKind::Delimiter && !r.cells.is_empty())?;
-    Some(TableEdit::caret(
+    Some(Change::caret(
         Vec::new(),
         next_row.cells.first().unwrap().start,
     ))
@@ -849,7 +807,7 @@ pub fn delete_forward_hop(geo: &TableGeometry, pos: usize) -> Option<TableEdit> 
 /// count mismatch would dissolve the whole construct before the
 /// canonicalizer could repair it). Other body rows are left to the
 /// canonicalizer, which pads them on the same keystroke.
-pub fn pipe_insert_edit(geo: &TableGeometry, source: &str, pos: usize) -> Option<TableEdit> {
+pub fn pipe_insert_edit(geo: &TableGeometry, source: &str, pos: usize) -> Option<Change> {
     let (row_idx, cell_idx) = geo.cell_at(pos)?;
     let row = &geo.rows[row_idx];
     let cell = row.cells.get(cell_idx)?;
@@ -910,25 +868,25 @@ pub fn pipe_insert_edit(geo: &TableGeometry, source: &str, pos: usize) -> Option
         // Land the caret at the start of the right-hand cell: the
         // replacement pins an interior offset to its end, so walk
         // back over the right cell's text.
-        let cursor = map_offset(&edits, cell.end) - alignment_cell(right).len();
-        return Some(TableEdit::caret(edits, cursor));
+        let cursor = map_offset(&edits, cell.end, Bias::After) - alignment_cell(right).len();
+        return Some(Change::caret(edits, cursor));
     }
     edits.push(SourceEdit {
         range: pos..pos,
         replacement: " | ".to_string(),
     });
     edits.sort_by_key(|e| e.range.start);
-    // `map_offset` treats an insertion at exactly `pos` as preceding
+    // `Bias::After` takes an insertion at exactly `pos` as preceding
     // it, so the mapped caret already lands after the inserted
     // ` | ` — at the start of the split-off cell.
-    let cursor = map_offset(&edits, pos);
-    Some(TableEdit::caret(edits, cursor))
+    let cursor = map_offset(&edits, pos, Bias::After);
+    Some(Change::caret(edits, cursor))
 }
 
 /// The scaffold: Enter at the end of a pipe-shaped paragraph line
 /// (`| a | b |`) that is not yet a table. Inserts the delimiter row
 /// and one empty body row; the caret lands in the first body cell.
-pub fn scaffold_edit(source: &str, pos: usize) -> Option<TableEdit> {
+pub fn scaffold_edit(source: &str, pos: usize) -> Option<Change> {
     // Cursor must sit at the end of its line.
     let bytes = source.as_bytes();
     if pos < source.len() && bytes[pos] != b'\n' {
@@ -954,7 +912,7 @@ pub fn scaffold_edit(source: &str, pos: usize) -> Option<TableEdit> {
     let body = empty_row(n);
     let text = format!("\n{delim}\n{body}");
     let cursor = pos + 1 + delim.len() + 1 + EMPTY_ROW_FIRST_CELL_OFFSET;
-    Some(TableEdit::caret(
+    Some(Change::caret(
         vec![SourceEdit {
             range: pos..pos,
             replacement: text,
@@ -1093,11 +1051,11 @@ mod tests {
         let g = geo(T, 2);
         // From header `a` → header `b` (selects content).
         let e = tab_move(&g, 2, true).unwrap();
-        assert_eq!((e.anchor, e.cursor), (Some(6), 7));
+        assert_eq!(e.selection, Selection::range(6, 7));
         // From header `b` forward skips the delimiter row → body c1.
         let e = tab_move(&g, 7, true).unwrap();
         let c1 = T.find("c1").unwrap();
-        assert_eq!((e.anchor, e.cursor), (Some(c1), c1 + 2));
+        assert_eq!(e.selection, Selection::range(c1, c1 + 2));
         // From last cell → appends a row.
         let c2 = T.find("c2").unwrap();
         let e = tab_move(&g, c2 + 2, true).unwrap();
@@ -1105,7 +1063,7 @@ mod tests {
         assert_eq!(e.edits[0].replacement, "\n|  |  |");
         // Shift-Tab from body c1 lands on header `b`.
         let e = tab_move(&g, c1, false).unwrap();
-        assert_eq!((e.anchor, e.cursor), (Some(6), 7));
+        assert_eq!(e.selection, Selection::range(6, 7));
     }
 
     #[test]
@@ -1148,7 +1106,7 @@ mod tests {
         assert_eq!(e.edits[0].replacement, "");
         // Caret lands at the previous row's `x` end.
         let x_end = src.find('x').unwrap() + 1;
-        assert_eq!(e.cursor, x_end);
+        assert_eq!(e.selection, Selection::Cursor(x_end));
     }
 
     #[test]
@@ -1171,7 +1129,7 @@ mod tests {
         let c1 = T.find("c1").unwrap();
         let e = backspace_edit(&g, T, c1).unwrap();
         assert!(e.edits.is_empty());
-        assert_eq!(e.cursor, 7); // header `b` end
+        assert_eq!(e.selection, Selection::Cursor(7)); // header `b` end
     }
 
     #[test]
@@ -1196,7 +1154,10 @@ mod tests {
         let src = "| a | b |";
         let e = scaffold_edit(src, src.len()).unwrap();
         assert_eq!(e.edits[0].replacement, "\n| --- | --- |\n|  |  |");
-        assert_eq!(e.cursor, src.len() + 1 + "| --- | --- |".len() + 1 + 2);
+        assert_eq!(
+            e.selection,
+            Selection::Cursor(src.len() + 1 + "| --- | --- |".len() + 1 + 2)
+        );
     }
 
     #[test]
