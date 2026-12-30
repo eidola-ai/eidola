@@ -1069,9 +1069,12 @@ pub(crate) fn local_slug(id: &str) -> Result<String, AppError> {
     let mref = crate::backends::parse_model_ref(id);
     // Bare parses as `eidola`, the chat sugar.
     if mref.backend_id != LOCAL_BACKEND_ID && mref.backend_id != EIDOLA_BACKEND_ID {
-        return Err(AppError::LocalModel {
-            message: format!("backend `{}` has no local models", mref.backend_id),
-        });
+        return Err(load_refused(
+            Some(id),
+            LoadRefusal::WrongBackend {
+                backend: mref.backend_id,
+            },
+        ));
     }
     Ok(mref.model)
 }
@@ -1763,6 +1766,7 @@ impl Inner {
         let local = self.local.clone();
         // Refuses redirects: the key check sends the engine's key.
         let http = self.completion_client()?;
+        let slug = slug.to_string();
         reservation.defuse();
         // Supervisor task: owns the child for its whole life. Cancellation
         // authority is the shutdown channel (map removal → send) — and if
@@ -1779,7 +1783,7 @@ impl Inner {
                 ready_tx,
                 bus,
                 local,
-                key,
+                slug,
                 instance,
             )
             .await;
@@ -2692,7 +2696,7 @@ mod tests {
             runtime.lease_engine("old").is_none(),
             "a victim is out of the registry the moment it is chosen"
         );
-        assert!(!runtime.engine_present(&"old".to_string()));
+        assert!(!runtime.engine_present("old"));
     }
 
     /// **A load starts its engine only once the engines it evicted are
@@ -3295,7 +3299,15 @@ mod tests {
         // A bare slug is the shorthand for the management verbs
         // (`eidola model load tiny`).
         assert_eq!(local_slug("tiny").unwrap(), "tiny");
-        assert!(local_slug("tiny@acme").is_err());
+        assert!(matches!(
+            local_slug("tiny@acme"),
+            Err(AppError::LocalEngine {
+                failure: LocalModelFailure::EngineLoadRefused {
+                    refusal: LoadRefusal::WrongBackend { backend },
+                    ..
+                }
+            }) if backend == "acme"
+        ));
     }
 
     // -- The engine's key -------------------------------------------------

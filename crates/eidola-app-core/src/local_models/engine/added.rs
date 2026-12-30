@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{DownloadEntry, HashEntry, PROGRESS_EMIT_INTERVAL, models_dir, prettify_stem};
+use super::{
+    DownloadEntry, HashEntry, PROGRESS_EMIT_INTERVAL, local_slug, models_dir, prettify_stem,
+};
 use crate::Inner;
 use crate::backends::LOCAL_BACKEND_ID;
 use crate::changes::Change;
