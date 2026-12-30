@@ -665,7 +665,15 @@ async fn separate_workers_do_not_duplicate_a_claim_and_a_later_repair_is_not_los
         (pending.requested_generation, pending.completed_generation),
         (2, 1)
     );
-    assert_eq!(second.drain_events(32).await.unwrap().completed, 1);
+    // The server frees the first worker's lock only once it sees that worker's
+    // connection close, so the job may be unclaimable for a moment.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while second.drain_events(32).await.unwrap().completed == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     let complete = f
         .service
         .store()
