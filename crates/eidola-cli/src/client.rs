@@ -90,11 +90,6 @@ pub enum Failure {
     /// The conversation broke: the socket died, or said something that is not
     /// a frame.
     Transport { message: String },
-    /// The command needs the profile open in *this* process, and a running
-    /// Eidola has it. Named rather than dressed up as an app error, because
-    /// nothing was attempted and the remedy is about which process should be
-    /// running, not about the command's arguments.
-    EmbeddedOnly { what: &'static str },
     /// The account was replaced while something was being minted against it,
     /// so what came back belongs to an account this machine no longer speaks
     /// for. Its own variant because nothing failed — the work succeeded, for
@@ -119,10 +114,6 @@ impl std::fmt::Display for Failure {
             Failure::Protocol(e) => write!(f, "{e}"),
             Failure::Unrecognized { message, .. } => write!(f, "{message}"),
             Failure::Transport { message } => write!(f, "{message}"),
-            Failure::EmbeddedOnly { what } => write!(
-                f,
-                "{what} needs the local profile in this process, and Eidola is running"
-            ),
             Failure::AccountReplaced { what } => write!(
                 f,
                 "the account changed while {what} was being prepared, so nothing was opened"
@@ -445,53 +436,15 @@ fn transport(message: String) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake_app::{FakeApp, greeting};
     use eidola_app_core::ipc::{
-        AccountFingerprintResult, HelloResult, Request, WireError, decode_request, path_bytes,
+        AccountFingerprintResult, HelloResult, Request, WireError, path_bytes,
     };
 
-    /// A stand-in for the app: one connection, every request answered from
-    /// `script`. Written with the protocol's own codec rather than hand-rolled
-    /// bytes, so what it proves is the contract and not a spelling.
-    fn serve<F>(dir: &std::path::Path, script: F)
-    where
-        F: Fn(&Request) -> Vec<Response> + Send + 'static,
-    {
-        let listener = tokio::net::UnixListener::bind(socket_path(dir)).expect("bind");
-        tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("accept");
-            let (reader, mut writer) = stream.into_split();
-            let mut frames = FrameReader::new(tokio::io::BufReader::new(reader));
-            while let Ok(Some(line)) = frames.next_line().await {
-                let request = decode_request(line).expect("a frame");
-                for response in script(&request) {
-                    if writer.write_all(&encode_line(&response)).await.is_err() {
-                        return;
-                    }
-                }
-            }
-        });
-    }
-
-    /// The greeting an app serving `dir` as its profile gives. Every process
-    /// speaking this protocol states its config root, so a fixture that wants
-    /// to be adopted has to state one too.
-    fn greeting(dir: &std::path::Path) -> HelloResult {
-        HelloResult {
-            protocol: PROTOCOL_VERSION,
-            app_version: "9.9.9".into(),
-            config_dir: Some(path_bytes(dir)),
-        }
-    }
-
-    /// The ordinary app: greets, and answers the two verbs these tests ask for.
-    fn ordinary(dir: &std::path::Path) -> impl Fn(&Request) -> Vec<Response> + Send + 'static {
-        let hello = greeting(dir);
-        move |request: &Request| ordinary_with(&hello, request)
-    }
-
-    fn ordinary_with(hello: &HelloResult, request: &Request) -> Vec<Response> {
+    /// The app's answers to the one verb these tests ask for, and its refusal
+    /// of every other.
+    fn ordinary(request: &Request) -> Vec<Response> {
         match request.verb.as_str() {
-            "hello" => vec![Response::end(request.id, hello)],
             "account.fingerprint" => vec![Response::end(
                 request.id,
                 &AccountFingerprintResult {
@@ -564,7 +517,7 @@ mod tests {
     /// its profile from, and answers nothing else — reaching a verb at all
     /// would mean the gate did not hold.
     fn serve_profile(dir: &std::path::Path, config_dir: Option<Vec<u8>>) {
-        serve(dir, move |request| {
+        FakeApp::start_ungreeted(dir, move |request| {
             assert_eq!(
                 request.verb, "hello",
                 "the profile gate has to refuse before any verb is dispatched"
@@ -727,7 +680,7 @@ mod tests {
     #[tokio::test]
     async fn the_handshake_names_the_app_and_the_verbs_answer() {
         let dir = tempfile::tempdir().expect("tempdir");
-        serve(dir.path(), ordinary(dir.path()));
+        FakeApp::start(dir.path(), ordinary);
         let mut client = Client::connect(dir.path(), dir.path())
             .await
             .expect("connect");
@@ -761,7 +714,7 @@ mod tests {
     #[tokio::test]
     async fn an_app_speaking_another_protocol_names_both_versions() {
         let dir = tempfile::tempdir().expect("tempdir");
-        serve(dir.path(), |request| {
+        FakeApp::start_ungreeted(dir.path(), |request| {
             vec![Response::end(
                 request.id,
                 &HelloResult {
@@ -786,7 +739,7 @@ mod tests {
     #[tokio::test]
     async fn an_app_that_refuses_our_protocol_is_reported_as_it_said_it() {
         let dir = tempfile::tempdir().expect("tempdir");
-        serve(dir.path(), |request| {
+        FakeApp::start_ungreeted(dir.path(), |request| {
             vec![Response::err(
                 request.id,
                 WireError::from_protocol(&ProtocolError::UnsupportedProtocol {
@@ -826,7 +779,7 @@ mod tests {
         );
 
         let hello = greeting(dir.path());
-        serve(dir.path(), move |request| match request.verb.as_str() {
+        FakeApp::start_ungreeted(dir.path(), move |request| match request.verb.as_str() {
             "hello" => vec![Response::end(request.id, &hello)],
             _ => vec![Response::end(
                 request.id,
@@ -852,7 +805,7 @@ mod tests {
     #[tokio::test]
     async fn a_verb_the_app_does_not_have_costs_one_command() {
         let dir = tempfile::tempdir().expect("tempdir");
-        serve(dir.path(), ordinary(dir.path()));
+        FakeApp::start(dir.path(), ordinary);
         let mut client = Client::connect(dir.path(), dir.path())
             .await
             .expect("connect");
@@ -892,7 +845,7 @@ mod tests {
             let dir = tempfile::tempdir().expect("tempdir");
             let refusal = refusal.clone();
             let hello = greeting(dir.path());
-            serve(dir.path(), move |request| match request.verb.as_str() {
+            FakeApp::start_ungreeted(dir.path(), move |request| match request.verb.as_str() {
                 "hello" => vec![Response::end(request.id, &hello)],
                 _ => vec![Response::err(
                     NO_REQUEST,
@@ -927,7 +880,7 @@ mod tests {
     async fn a_typed_app_failure_arrives_typed() {
         let dir = tempfile::tempdir().expect("tempdir");
         let hello = greeting(dir.path());
-        serve(dir.path(), move |request| match request.verb.as_str() {
+        FakeApp::start_ungreeted(dir.path(), move |request| match request.verb.as_str() {
             "hello" => vec![Response::end(request.id, &hello)],
             _ => vec![Response::err(
                 request.id,
@@ -955,7 +908,7 @@ mod tests {
     async fn a_turn_streams_its_events_and_ends_with_its_result() {
         let dir = tempfile::tempdir().expect("tempdir");
         let hello = greeting(dir.path());
-        serve(dir.path(), move |request| match request.verb.as_str() {
+        FakeApp::start_ungreeted(dir.path(), move |request| match request.verb.as_str() {
             "hello" => vec![Response::end(request.id, &hello)],
             _ => vec![
                 // A frame answering another request: this connection has one
