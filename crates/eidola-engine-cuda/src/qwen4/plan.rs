@@ -178,12 +178,12 @@ pub(super) struct DraftRow {
 impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     /// Conv rows (of `conv_dim` f32) per image.
     fn conv_rows_per_image(&self) -> u32 {
-        n32(self.pools.image_stride / (self.dims.conv_dim() as usize * 4))
+        n32(self.slots.pools.image_stride / (self.dims.conv_dim() as usize * 4))
     }
 
     /// N-gram rows (of `streams · hidden` f32) per image.
     fn ng_rows_per_image(&self) -> u32 {
-        n32(self.pools.image_stride / (self.dims.sw() as usize * 4))
+        n32(self.slots.pools.image_stride / (self.dims.sw() as usize * 4))
     }
 
     /// Row `j` of a source's conv history at any DeltaNet layer.
@@ -203,14 +203,6 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             Src::Zero => (buf::N_ZERO, j),
             Src::Live(slot) => (buf::N_LIVE, slot * rpi + j),
             Src::Buffer(b) => (buf::N_STATES, b * rpi + j),
-        }
-    }
-
-    fn src_addr(&self, s: Src) -> u64 {
-        match s {
-            Src::Zero => 0,
-            Src::Live(slot) => self.live_addr(slot),
-            Src::Buffer(b) => self.state_addr(b),
         }
     }
 
@@ -277,9 +269,9 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 "more state writes in one row than the kernel takes"
             );
             let mut seq = DnSeq {
-                src: self.src_addr(r.src),
+                src: self.slots.src_addr(r.src),
                 live: if r.live_store {
-                    self.live_addr(r.slot)
+                    self.slots.live_addr(r.slot)
                 } else {
                     0
                 },
@@ -296,7 +288,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             };
             for (j, &(len, b)) in r.writes.iter().enumerate() {
                 seq.write_after[j] = len - r.src_pos;
-                seq.write_dst[j] = self.state_addr(b);
+                seq.write_dst[j] = self.slots.pools.state_addr(b);
             }
             if r.chunked {
                 gdn_chunk::check_piece(&seq)?;
@@ -315,7 +307,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 ng_stage.push(Item::new(b, row, buf::N_CONV, nv + j));
             }
             for j in 0..f {
-                let ti = self.tail_index(r.slot, r.src_pos + j);
+                let ti = self.slots.tail_index(r.slot, r.src_pos + j);
                 stage_conv.push(Item::new(buf::C_TAIL, ti, buf::C_CONV, cv + 3 + j));
                 stage_ab.push(Item::new(buf::A_TAIL, ti, buf::A_STAGED, st + j));
                 ng_stage.push(Item::new(buf::N_TAIL, ti, buf::N_CONV, nv + hn + j));
@@ -368,7 +360,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             for j in 0..n {
                 let pos = r.start + j;
                 if pos >= r.tail_from {
-                    let ti = self.tail_index(r.slot, pos);
+                    let ti = self.slots.tail_index(r.slot, pos);
                     post_conv.push(Item::new(buf::C_CONV, cv + 3 + f + j, buf::C_TAIL, ti));
                     post_ab.push(Item::new(buf::A_STAGED, st + f + j, buf::A_TAIL, ti));
                     ng_post.push(Item::new(buf::N_CONV, nv + hn + f + j, buf::N_TAIL, ti));

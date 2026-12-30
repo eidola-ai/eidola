@@ -105,7 +105,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 NULL_BLOCK
             }
         } else {
-            self.tables[slot as usize][group]
+            self.slots.tables[slot as usize][group]
                 .get(index as usize)
                 .copied()
                 .unwrap_or(NULL_BLOCK)
@@ -171,7 +171,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let per = (self.cfg.block_size / self.dims.group) as usize;
         let t = &self.seat_tables;
         for group in 0..t.groups {
-            let mapped = self.tables[slot as usize][group]
+            let mapped = self.slots.tables[slot as usize][group]
                 .iter()
                 .rposition(|&b| b != NULL_BLOCK)
                 .map_or(0, |i| i + 1);

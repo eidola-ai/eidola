@@ -45,6 +45,7 @@ pub mod qwen4;
 pub mod qwen_sampler;
 pub mod rungs;
 pub mod sampler;
+mod slots;
 
 use std::fmt;
 
