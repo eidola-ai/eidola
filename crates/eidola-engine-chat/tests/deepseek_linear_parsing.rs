@@ -6,11 +6,11 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
 
 use eidola_engine_chat::deepseek::output::DsmlParser;
 use eidola_engine_chat::deepseek::tool_schemas;
 use eidola_engine_chat::{PrefixedCallIds, json};
+use rustix::time::{ClockId, clock_gettime};
 
 struct Counting;
 
@@ -59,16 +59,22 @@ fn shapes(n: usize) -> [(String, usize); 3] {
     [(blocks, n), (calls, n), (parameters, 1)]
 }
 
-/// Bytes allocated and seconds spent parsing `text` given in one push.
+/// This thread's CPU time in seconds, which a busy machine does not stretch.
+fn cpu_seconds() -> f64 {
+    let t = clock_gettime(ClockId::ThreadCPUTime);
+    t.tv_sec as f64 + t.tv_nsec as f64 / 1e9
+}
+
+/// Bytes allocated and CPU seconds spent parsing `text` given in one push.
 fn parsing(text: &str, calls: usize) -> (usize, f64) {
     let schemas =
         tool_schemas(&json::parse(r#"[{"type":"function","function":{"name":"run"}}]"#).unwrap())
             .unwrap();
     let mut parser = DsmlParser::new(schemas, PrefixedCallIds("c".into()));
     let before = ALLOCATED.load(Ordering::Relaxed);
-    let start = Instant::now();
+    let start = cpu_seconds();
     let delta = parser.push(text);
-    let seconds = start.elapsed().as_secs_f64();
+    let seconds = cpu_seconds() - start;
     let allocated = ALLOCATED.load(Ordering::Relaxed) - before;
     assert_eq!(delta.calls.len(), calls);
     (allocated, seconds)

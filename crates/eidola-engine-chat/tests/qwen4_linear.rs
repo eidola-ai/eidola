@@ -11,11 +11,11 @@ mod support;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
 
 use eidola_engine_chat::PrefixedCallIds;
 use eidola_engine_chat::json;
 use eidola_engine_chat::qwen4::{OutputParser, tool_schemas};
+use rustix::time::{ClockId, clock_gettime};
 use support::tokenizer;
 
 struct Counting;
@@ -72,14 +72,20 @@ fn shapes(n: usize) -> [(Vec<u32>, usize); 3] {
     [(blocks, n), (parameters, 1), (reasoning, 0)]
 }
 
-/// Bytes allocated and seconds spent parsing `ids`.
+/// This thread's CPU time in seconds, which a busy machine does not stretch.
+fn cpu_seconds() -> f64 {
+    let t = clock_gettime(ClockId::ThreadCPUTime);
+    t.tv_sec as f64 + t.tv_nsec as f64 / 1e9
+}
+
+/// Bytes allocated and CPU seconds spent parsing `ids`.
 fn parsing(ids: &[u32], calls: usize) -> (usize, f64) {
     let t = tokenizer();
     let schemas = tool_schemas(Some(&json::parse(r#"[{"name": "run"}]"#).unwrap())).unwrap();
     let mut parser =
         OutputParser::new(t, false, Some(schemas), PrefixedCallIds("c".into())).unwrap();
     let before = ALLOCATED.load(Ordering::Relaxed);
-    let start = Instant::now();
+    let start = cpu_seconds();
     let mut emitted = 0;
     for &id in ids {
         emitted += parser.push_token(t, id).unwrap().tool_calls.len();
@@ -89,7 +95,7 @@ fn parsing(ids: &[u32], calls: usize) -> (usize, f64) {
         .0
         .tool_calls
         .len();
-    let seconds = start.elapsed().as_secs_f64();
+    let seconds = cpu_seconds() - start;
     assert_eq!(emitted, calls);
     (ALLOCATED.load(Ordering::Relaxed) - before, seconds)
 }
@@ -114,9 +120,9 @@ fn parsing_and_tokenizing_are_linear() {
 
     // One piece of 256 KiB that BPE merges, and one it barely can.
     for word in ["a".repeat(1 << 18), "ʘ\u{301}".repeat(1 << 16)] {
-        let start = Instant::now();
+        let start = cpu_seconds();
         let ids = tokenizer().encode_ordinary(&word).unwrap();
-        let seconds = start.elapsed().as_secs_f64();
+        let seconds = cpu_seconds() - start;
         assert_eq!(tokenizer().decode(&ids).unwrap(), word);
         assert!(seconds < 10.0, "{} ids: {seconds} s", ids.len());
         println!("{} bytes, {} ids: {seconds:.3} s", word.len(), ids.len());
