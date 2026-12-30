@@ -4581,70 +4581,73 @@ mod tests {
         assert!(parse_map(&most).is_ok());
     }
 
-    /// Every shape but the sparse-MoE one sizes its pools independently of the sparse-MoE
-    /// state margin: the shared minimums (device, and host but for the recurrent shapes,
-    /// whose tier is split by conversation) and reserves of MiMo's, DeepSeek's devices',
-    /// Qwen3.8's and Qwen3.5's shapes across block sizes, context lengths, seats, draft
-    /// widths and the cache switch, folded into one digest that moves only with a
-    /// deliberate change to those shapes' sizing (such as the sampler's rows). Host memory, which follows live requests' reading, is held by
-    /// `resources_fit_the_vm_and_gpus` and the deployments' fit tests.
+    /// What every device of every architecture is counted at: its least device
+    /// and host pools, reserve, loaded weights, host memory and CPU pools, across block sizes,
+    /// context lengths, seats, draft widths and the cache switch, folded into
+    /// one digest a device. A digest moves only with a deliberate change to
+    /// that device's sizing.
     #[test]
-    fn other_shapes_keep_their_pool_sizes() {
-        let mut digest = 0xcbf2_9ce4_8422_2325u64;
-        let mut fold = |v: u64| {
-            for b in v.to_le_bytes() {
-                digest = (digest ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-            }
-        };
-        let mut shapes = 0;
-        for arch in Architecture::ALL {
-            if matches!(
-                arch,
-                Architecture::MimoV26Pro | Architecture::Qwen4Moe35BA3B
-            ) {
-                continue;
-            }
-            for shape in arch.devices() {
-                assert!(shape.sparse_moe.is_none(), "{arch}");
-                shapes += 1;
-                for block in [16u32, 64, 256] {
-                    for len in [4096u32, 262_144] {
-                        for seats in [1u32, 64, 256] {
-                            for draft in [0u32, 3] {
-                                for enabled in [false, true] {
-                                    let sizing = Sizing {
-                                        kv_block_size: block,
-                                        max_model_len: len,
-                                        max_seqs: seats,
-                                        max_batched_tokens: 2048,
-                                        max_prefill_chunk: 256,
-                                        draft_tokens: draft,
-                                        max_requests: seats,
-                                    };
-                                    let cache = CacheConfig {
-                                        enabled,
-                                        ..DS_CACHE
-                                    };
-                                    let least = cuda_kv_min_bytes(shape, &sizing, &cache);
-                                    fold(least);
-                                    // A recurrent shape's host tier is split by
-                                    // conversation (`hybrid_host_pools`).
-                                    if shape.recurrent.is_none() {
-                                        for budget in [least, least * 3 + 12_345] {
-                                            fold(cuda_kv_host_min_bytes(
-                                                shape, &sizing, &cache, budget,
-                                            ));
-                                        }
-                                    }
-                                    fold(cuda_device_reserve_bytes(shape, &sizing));
+    fn every_device_keeps_its_sizing() {
+        let digest = |shape: &Shape| {
+            let mut digest = 0xcbf2_9ce4_8422_2325u64;
+            let mut fold = |v: u64| {
+                for b in v.to_le_bytes() {
+                    digest = (digest ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+                }
+            };
+            for block in [16u32, 64, 256] {
+                for len in [4096u32, 262_144] {
+                    for seats in [1u32, 64, 256] {
+                        for draft in [0u32, 1, 3] {
+                            for enabled in [false, true] {
+                                let sizing = Sizing {
+                                    kv_block_size: block,
+                                    max_model_len: len,
+                                    max_seqs: seats,
+                                    max_batched_tokens: 2048,
+                                    max_prefill_chunk: 256,
+                                    draft_tokens: draft,
+                                    max_requests: seats,
+                                };
+                                let cache = CacheConfig {
+                                    enabled,
+                                    ..DS_CACHE
+                                };
+                                let least = cuda_kv_min_bytes(shape, &sizing, &cache);
+                                fold(least);
+                                for budget in [least, least * 3 + 12_345] {
+                                    fold(cuda_kv_host_min_bytes(shape, &sizing, &cache, budget));
                                 }
+                                fold(cuda_device_reserve_bytes(shape, &sizing));
+                                fold(device_weights_bytes(shape, &sizing).unwrap_or(0));
+                                fold(host_memory_bytes(shape, &sizing));
+                                fold(cpu_kv_bytes(shape, &sizing, &cache, 4097));
                             }
                         }
                     }
                 }
             }
-        }
-        assert_eq!(shapes, 6);
-        assert_eq!(digest, 8_032_819_773_035_442_500);
+            digest
+        };
+        let digests: Vec<(&str, usize, u64)> = Architecture::ALL
+            .into_iter()
+            .filter(|a| a.is_implemented())
+            .flat_map(|a| {
+                let devices = a.devices().iter().enumerate();
+                devices.map(move |(d, shape)| (a.name(), d, digest(shape)))
+            })
+            .collect();
+        assert_eq!(
+            digests,
+            [
+                ("MimoV26Flash", 0, 14_252_883_489_116_761_269),
+                ("DeepSeekV41Flash", 0, 28_014_894_849_381_882),
+                ("DeepSeekV41Flash", 1, 18_189_816_342_129_413_187),
+                ("Qwen38Dense27B", 0, 11_475_553_423_679_137_001),
+                ("Qwen35Dense2B", 0, 14_232_060_059_303_803_942),
+                ("Qwen35Dense08B", 0, 15_392_188_348_466_886_750),
+                ("Qwen4Moe35BA3B", 0, 6_602_027_281_626_060_649),
+            ]
+        );
     }
 }
