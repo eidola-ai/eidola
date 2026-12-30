@@ -576,7 +576,7 @@ pub const IMAGE_DB_NAME: &str = "eidola.db";
 /// the winner's committed state and decides against *that*, which is what the
 /// grant's promote-or-join branch (and #279's promote / retire / remove
 /// guards) were always meant to do (Codex review, PR #280).
-pub(crate) async fn begin_write(conn: &Connection) -> Result<(), AppError> {
+async fn begin_write(conn: &Connection) -> Result<(), AppError> {
     conn.execute("BEGIN IMMEDIATE", ())
         .await
         .map_err(AppError::db)?;
@@ -7994,32 +7994,34 @@ pub(crate) async fn test_insert_error_generation(
             message: format!("action not found: {action_id}"),
         })?;
     let id = uuid::Uuid::now_v7().to_string();
-    begin_write(conn).await?;
-    conn.execute(
-        "INSERT INTO action (id, space_id, participant_id, participant_scope, item_id, \
+    write_tx(conn, async {
+        conn.execute(
+            "INSERT INTO action (id, space_id, participant_id, participant_scope, item_id, \
          supersedes_action_id, supersedes_item_id, action_type, status, created_at) \
          SELECT ?1, a.space_id, a.participant_id, p.scope, a.item_id, a.id, a.item_id, \
                 'inference', 'error', ?2 \
          FROM action a JOIN participant p ON p.id = a.participant_id WHERE a.id = ?3",
-        (
-            Value::Text(id.clone()),
-            Value::Integer(crate::now_ms()),
-            Value::Text(action_id.to_string()),
-        ),
-    )
-    .await
-    .map_err(AppError::db)?;
-    conn.execute(
-        "INSERT INTO action_antecedent (action_id, antecedent_action_id, ordinal, relation, \
+            (
+                Value::Text(id.clone()),
+                Value::Integer(crate::now_ms()),
+                Value::Text(action_id.to_string()),
+            ),
+        )
+        .await
+        .map_err(AppError::db)?;
+        conn.execute(
+            "INSERT INTO action_antecedent (action_id, antecedent_action_id, ordinal, relation, \
          content_block_id, range_start, range_end, annotation) \
          SELECT ?1, antecedent_action_id, ordinal, relation, content_block_id, range_start, \
                 range_end, annotation \
          FROM action_antecedent WHERE action_id = ?2",
-        (Value::Text(id.clone()), Value::Text(action_id.to_string())),
-    )
-    .await
-    .map_err(AppError::db)?;
-    conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
+            (Value::Text(id.clone()), Value::Text(action_id.to_string())),
+        )
+        .await
+        .map_err(AppError::db)?;
+        Ok(())
+    })
+    .await?;
     Ok((id, space_id))
 }
 
@@ -17496,7 +17498,7 @@ mod tests {
     ///   IMMEDIATE` for exactly A's hold, then acquires and reads A's committed
     ///   state, deciding against *that*.
     ///
-    /// So every transaction goes through `db::begin_write`. These tests pin the
+    /// So every transaction goes through `db::write_tx`. These tests pin the
     /// consequence at the layer the finding is about (Codex review, PR #280).
     ///
     /// **They live beside the writers rather than in `tests/`** because the

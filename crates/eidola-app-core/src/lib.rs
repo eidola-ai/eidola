@@ -19911,32 +19911,21 @@ impl TurnPrep {
         output_tokens: Option<i64>,
         record_id: Option<String>,
     ) -> Result<String, AppError> {
-        db::begin_write(&self.db_conn).await?;
-        let written = self
-            .persist_tool_call_action_body(
+        let conn = self.db_conn.clone();
+        let id = db::write_tx(
+            &conn,
+            self.persist_tool_call_action_body(
                 calls,
                 reasoning,
                 content,
                 input_tokens,
                 output_tokens,
                 record_id,
-            )
-            .await;
-        match written {
-            Ok(id) => {
-                self.db_conn
-                    .execute("COMMIT", ())
-                    .await
-                    .map_err(AppError::db)?;
-                self.announce_moved_weights();
-                Ok(id)
-            }
-            Err(e) => {
-                // Best-effort rollback; propagate the original error regardless.
-                let _ = self.db_conn.execute("ROLLBACK", ()).await;
-                Err(e)
-            }
-        }
+            ),
+        )
+        .await?;
+        self.announce_moved_weights();
+        Ok(id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -20042,22 +20031,8 @@ impl TurnPrep {
         &mut self,
         outcomes: &[ToolOutcome],
     ) -> Result<String, AppError> {
-        db::begin_write(&self.db_conn).await?;
-        let written = self.persist_tool_result_action_body(outcomes).await;
-        match written {
-            Ok(id) => {
-                self.db_conn
-                    .execute("COMMIT", ())
-                    .await
-                    .map_err(AppError::db)?;
-                Ok(id)
-            }
-            Err(e) => {
-                // Best-effort rollback; propagate the original error regardless.
-                let _ = self.db_conn.execute("ROLLBACK", ()).await;
-                Err(e)
-            }
-        }
+        let conn = self.db_conn.clone();
+        db::write_tx(&conn, self.persist_tool_result_action_body(outcomes)).await
     }
 
     async fn persist_tool_result_action_body(
@@ -20178,22 +20153,8 @@ impl TurnPrep {
     /// visible in the Record, invisible as a post. Rendering it as "saw this,
     /// declined" is a GUI follow-up, not something the write side decides.
     async fn persist_decision(&mut self, reason: &str) -> Result<String, AppError> {
-        db::begin_write(&self.db_conn).await?;
-        let written = self.persist_decision_body(reason).await;
-        match written {
-            Ok(id) => {
-                self.db_conn
-                    .execute("COMMIT", ())
-                    .await
-                    .map_err(AppError::db)?;
-                Ok(id)
-            }
-            Err(e) => {
-                // Best-effort rollback; propagate the original error regardless.
-                let _ = self.db_conn.execute("ROLLBACK", ()).await;
-                Err(e)
-            }
-        }
+        let conn = self.db_conn.clone();
+        db::write_tx(&conn, self.persist_decision_body(reason)).await
     }
 
     async fn persist_decision_body(&mut self, reason: &str) -> Result<String, AppError> {
@@ -20291,25 +20252,14 @@ impl TurnPrep {
         content: &str,
         exchange: Option<Exchange>,
     ) -> Result<Option<String>, AppError> {
-        db::begin_write(&self.db_conn).await?;
-        let persisted = self
-            .persist_turn_body(truncated, resumable, tokens, reasoning, content, exchange)
-            .await;
-        match persisted {
-            Ok(id) => {
-                self.db_conn
-                    .execute("COMMIT", ())
-                    .await
-                    .map_err(AppError::db)?;
-                self.announce_moved_weights();
-                Ok(id)
-            }
-            Err(e) => {
-                // Best-effort rollback; propagate the original error regardless.
-                let _ = self.db_conn.execute("ROLLBACK", ()).await;
-                Err(e)
-            }
-        }
+        let conn = self.db_conn.clone();
+        let id = db::write_tx(
+            &conn,
+            self.persist_turn_body(truncated, resumable, tokens, reasoning, content, exchange),
+        )
+        .await?;
+        self.announce_moved_weights();
+        Ok(id)
     }
 
     /// Whether this mechanical report may still be written. Called inside the
