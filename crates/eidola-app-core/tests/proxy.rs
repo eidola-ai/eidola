@@ -3758,7 +3758,7 @@ fn a_ready_engine_offers_only_a_model_the_route_would_serve() {
                 .key
         });
         // One ready engine with no model behind it, one with an added model.
-        core.test_register_loaded_local_model("local", "orphaned", 5199, chat_harness::ANY_WEIGHTS);
+        core.test_register_loaded_local_model("orphaned", 5199, chat_harness::ANY_WEIGHTS);
         chat_harness::local_engine(&core, "added", mock.port());
         let core = Arc::new(core);
         let runtime = core.runtime();
@@ -5253,7 +5253,7 @@ fn a_proxied_completion_whose_engine_does_not_come_up_is_refused_before_sending(
             let port = mock.port();
             for (nth, stream) in [(1, false), (2, true)] {
                 if unloaded {
-                    core.test_register_warming_local_model("local", "m", port);
+                    core.test_register_warming_local_model("m", port);
                 }
                 let mut window = unloaded.then(|| {
                     core.test_open_window(eidola_app_core::test_seams::Window::EngineJoin)
@@ -5267,12 +5267,7 @@ fn a_proxied_completion_whose_engine_does_not_come_up_is_refused_before_sending(
                     tokio::join!(exchange(&core, &request), async {
                         let Some(window) = &mut window else { return };
                         let resume = window.recv().await.expect("the request joins the load");
-                        core.test_register_loaded_local_model(
-                            "local",
-                            "m",
-                            port,
-                            chat_harness::ANY_WEIGHTS,
-                        );
+                        core.test_register_loaded_local_model("m", port, chat_harness::ANY_WEIGHTS);
                         resume.send(()).expect("the request waits");
                         let resume = window.recv().await.expect("the request sees it ready");
                         core.unload_local_model("m@local".into())
@@ -5650,7 +5645,7 @@ fn a_listing_offers_only_the_engines_of_the_incarnation_it_authorized() {
                 .expect("mint")
                 .key
         });
-        core.test_register_loaded_local_model("local", "m", mock.port(), chat_harness::ANY_WEIGHTS);
+        core.test_register_loaded_local_model("m", mock.port(), chat_harness::ANY_WEIGHTS);
         let core = Arc::new(core);
         let runtime = core.runtime();
 
@@ -5674,12 +5669,7 @@ fn a_listing_offers_only_the_engines_of_the_incarnation_it_authorized() {
             retire_and_re_enable_local(&core).await;
             // The new incarnation loads the same slug: a ready engine under the
             // same key, belonging to an incarnation this listing never read.
-            core.test_register_loaded_local_model(
-                "local",
-                "m",
-                mock.port(),
-                chat_harness::ANY_WEIGHTS,
-            );
+            core.test_register_loaded_local_model("m", mock.port(), chat_harness::ANY_WEIGHTS);
             let _ = resume.send(());
             listing.await.expect("the listing finishes")
         });
@@ -5947,7 +5937,7 @@ fn a_replacement_engine_under_the_same_slug(
 fn a_ready_engine_of_the_replacement_is_never_leased() {
     run(|| {
         let (status, body, _, hits) = a_replacement_engine_under_the_same_slug(|core, port| {
-            core.test_register_loaded_local_model("local", "m", port, chat_harness::ANY_WEIGHTS);
+            core.test_register_loaded_local_model("m", port, chat_harness::ANY_WEIGHTS);
         });
         assert_ne!(status, 200, "the request cannot be served: {body}");
         assert_eq!(
@@ -5966,7 +5956,7 @@ fn a_ready_engine_of_the_replacement_is_never_leased() {
 fn a_warming_engine_of_the_replacement_is_never_joined() {
     run(|| {
         let (status, body, took, hits) = a_replacement_engine_under_the_same_slug(|core, port| {
-            core.test_register_warming_local_model("local", "m", port);
+            core.test_register_warming_local_model("m", port);
         });
         assert_ne!(status, 200, "{body}");
         assert!(

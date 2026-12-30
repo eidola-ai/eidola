@@ -443,18 +443,18 @@ pub struct RunningEngine {
 // Shared helpers
 // ============================================================================
 
-/// What retiring a backend actually did.
+/// What retiring the engines actually did.
 ///
-/// Retirement has **two** effects — it stops that backend's engines and it
+/// Retirement has **two** effects — it stops the engines and it
 /// forgets what those engines had to say — and a caller deciding whether
 /// anything needs re-rendering has to hear about both. (It has a third: the
-/// backend's `BackendEpoch` moves, invalidating loads that are still
+/// `EngineEpoch` moves, invalidating loads that are still
 /// in flight. That one is deliberately not summarised here, because it
 /// changes nothing anyone is rendering — a load far enough along to be
 /// visible has an entry, and entries are counted.) A count of engines was
 /// an honest summary while stopping them was the only effect; the moment
 /// forgetting reports joined it, that count started answering a different
-/// question than the one its caller was asking, and a backend whose engine had
+/// question than the one its caller was asking, and an engine that had
 /// already failed (a standing report, nothing running) retired in silence.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Retirement {

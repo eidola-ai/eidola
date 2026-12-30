@@ -9702,19 +9702,19 @@ impl Inner {
                 // it was loaded from, as an Eidola turn records the weights its
                 // tag resolved to — never a second read of the row, which an
                 // accept can move after the gate.
-                let leased = match self.local.lease_engine(&backend.id, &mref.model) {
+                let leased = match self.local.lease_engine(&mref.model) {
                     Some(leased) => leased,
                     None => {
                         self.load_local_model(model).await?;
-                        self.local
-                            .lease_engine(&backend.id, &mref.model)
-                            .ok_or_else(|| AppError::LocalEngine {
+                        self.local.lease_engine(&mref.model).ok_or_else(|| {
+                            AppError::LocalEngine {
                                 failure: crate::LocalModelFailure::EngineLoadStopped {
                                     message: format!(
                                         "`{model}` was unloaded while the request was starting"
                                     ),
                                 },
-                            })?
+                            }
+                        })?
                     }
                 };
                 resolved_sha256 = Some(leased.sha256);
@@ -15722,24 +15722,15 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    /// Test-only seam: mark `slug` as a loaded engine model for
-    /// `backend_id` served at `127.0.0.1:<port>`, loaded from weights of
+    /// Test-only seam: mark `slug` as a loaded engine model served at `127.0.0.1:<port>`, loaded from weights of
     /// `sha256` (the hash a turn leasing it records), so integration tests
     /// can drive engine-backed chat turns against a mock upstream without
     /// spawning a real `llama-server`. Returns the engine's API key, which
     /// every request to it carries as a bearer token.
     #[doc(hidden)]
     #[cfg(feature = "test-support")]
-    pub fn test_register_loaded_local_model(
-        &self,
-        backend_id: &str,
-        slug: &str,
-        port: u16,
-        sha256: &str,
-    ) -> String {
-        self.inner
-            .local
-            .register_for_test(backend_id, slug, port, sha256)
+    pub fn test_register_loaded_local_model(&self, slug: &str, port: u16, sha256: &str) -> String {
+        self.inner.local.register_for_test(slug, port, sha256)
     }
 
     /// Test-only seam: add `slug` as a local model whose file is a small GGUF
@@ -15767,15 +15758,12 @@ impl AppCore {
         self.inner.local.set_detection_home_for_test(home);
     }
 
-    /// Test-only seam: register an engine that is **still warming** for
-    /// `backend_id`'s current incarnation — a load in flight, as another
+    /// Test-only seam: register an engine that is **still warming** — a load in flight, as another
     /// caller would find it.
     #[doc(hidden)]
     #[cfg(all(feature = "test-support", feature = "desktop"))]
-    pub fn test_register_warming_local_model(&self, backend_id: &str, slug: &str, port: u16) {
-        self.inner
-            .local
-            .register_warming_for_test(backend_id, slug, port);
+    pub fn test_register_warming_local_model(&self, slug: &str, port: u16) {
+        self.inner.local.register_warming_for_test(slug, port);
     }
 
     /// Test-only seam: register a fake ready engine with explicit
@@ -15785,21 +15773,15 @@ impl AppCore {
     #[allow(clippy::too_many_arguments)]
     pub fn test_register_engine(
         &self,
-        backend_id: &str,
         slug: &str,
         port: u16,
         footprint: u64,
         pinned: bool,
         last_used_ms: i64,
     ) {
-        self.inner.local.register_engine_for_test(
-            backend_id,
-            slug,
-            port,
-            footprint,
-            pinned,
-            last_used_ms,
-        );
+        self.inner
+            .local
+            .register_engine_for_test(slug, port, footprint, pinned, last_used_ms);
     }
 
     /// Test-only seam: `chat` with an explicit per-round spend `budget`.

@@ -212,20 +212,20 @@ impl Inner {
                 // The change gate, as a turn passes it: an unadded, missing or
                 // changed model refuses before anything is sent.
                 self.gate_local_model_for_turn(&target.model).await?;
-                let leased = match self.local.lease_engine(&backend.id, &target.model) {
+                let leased = match self.local.lease_engine(&target.model) {
                     Some(leased) => leased,
                     None => {
                         self.load_local_model(&target.canonical).await?;
-                        self.local
-                            .lease_engine(&backend.id, &target.model)
-                            .ok_or_else(|| AppError::LocalEngine {
+                        self.local.lease_engine(&target.model).ok_or_else(|| {
+                            AppError::LocalEngine {
                                 failure: crate::LocalModelFailure::EngineLoadStopped {
                                     message: format!(
                                         "{} model `{}` was unloaded while starting",
                                         target.chore, target.canonical
                                     ),
                                 },
-                            })?
+                            }
+                        })?
                     }
                 };
                 Ok(UtilityRoute {

@@ -1601,7 +1601,7 @@ fn a_router_whose_engine_does_not_come_up_degrades_to_the_mechanical_set() {
                 .expect("engine path");
             let port = mock.port();
             if unloaded {
-                core.test_register_warming_local_model("local", chat_harness::ROUTER_SLUG, port);
+                core.test_register_warming_local_model(chat_harness::ROUTER_SLUG, port);
             }
             let mut window = unloaded
                 .then(|| core.test_open_window(eidola_app_core::test_seams::Window::EngineJoin));
@@ -1615,7 +1615,6 @@ fn a_router_whose_engine_does_not_come_up_degrades_to_the_mechanical_set() {
                         let Some(window) = &mut window else { return };
                         let resume = window.recv().await.expect("the router joins the load");
                         core.test_register_loaded_local_model(
-                            "local",
                             chat_harness::ROUTER_SLUG,
                             port,
                             chat_harness::ANY_WEIGHTS,

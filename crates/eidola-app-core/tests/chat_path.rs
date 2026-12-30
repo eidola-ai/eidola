@@ -6595,7 +6595,7 @@ fn a_turn_whose_engine_load_is_refused_starts_nothing() {
         (
             |core, _| {
                 core.test_set_memory_budget(8 * GIB);
-                core.test_register_engine("local", "pinned", 1, 8 * GIB, true, 1);
+                core.test_register_engine("pinned", 1, 8 * GIB, true, 1);
             },
             |r| matches!(r, LoadRefusal::NoRoom { held, .. } if *held == 8 * GIB),
             1,
@@ -6705,13 +6705,12 @@ fn a_turn_whose_engine_is_unloaded_while_it_loads_ends_as_stopped() {
         run(move || {
             let (mock, core, _dir) = core_loading(NEVER_READY);
             let port = mock.port();
-            core.test_register_warming_local_model("local", LOADED_ON_DEMAND, port);
+            core.test_register_warming_local_model(LOADED_ON_DEMAND, port);
             let mut window = core.test_open_window(eidola_app_core::test_seams::Window::EngineJoin);
             let failure = turn_ended_by_its_engine(&mock, &core, None, 1, |core| async move {
                 let mut resume = window.recv().await.expect("the turn joins the load");
                 if ready {
                     core.test_register_loaded_local_model(
-                        "local",
                         LOADED_ON_DEMAND,
                         port,
                         chat_harness::ANY_WEIGHTS,
@@ -6737,7 +6736,7 @@ fn a_turn_that_outwaits_the_load_it_joined_leaves_it_loading() {
     run(|| {
         let (mock, core, _dir) = core_loading(NEVER_READY);
         core.test_set_engine_ready_timeout(std::time::Duration::ZERO);
-        core.test_register_warming_local_model("local", LOADED_ON_DEMAND, mock.port());
+        core.test_register_warming_local_model(LOADED_ON_DEMAND, mock.port());
         let failure = turn_ended_by_its_engine(&mock, &core, None, 0, |_| async {});
         assert_eq!(
             failure,
@@ -13813,7 +13812,7 @@ fn a_local_turn_records_its_models_hash_and_an_unadded_one_is_refused() {
             .runtime()
             .block_on(core.test_add_local_model("engine"))
             .expect("add the model");
-        core.test_register_loaded_local_model("local", "engine", mock.port(), &sha256);
+        core.test_register_loaded_local_model("engine", mock.port(), &sha256);
         let result = core
             .runtime()
             .block_on(core.chat("hi".into(), "engine@local".into(), None))
@@ -13831,12 +13830,7 @@ fn a_local_turn_records_its_models_hash_and_an_unadded_one_is_refused() {
         // The hash recorded is the leased engine's, the weights it was loaded
         // from, not a second read of the row: an accept can move the row
         // between the gate and the lease.
-        core.test_register_loaded_local_model(
-            "local",
-            "engine",
-            mock.port(),
-            chat_harness::ANY_WEIGHTS,
-        );
+        core.test_register_loaded_local_model("engine", mock.port(), chat_harness::ANY_WEIGHTS);
         let result = core
             .runtime()
             .block_on(core.chat("hi".into(), "engine@local".into(), None))
@@ -13851,12 +13845,7 @@ fn a_local_turn_records_its_models_hash_and_an_unadded_one_is_refused() {
             .collect();
         assert_eq!(recorded, [Some(chat_harness::ANY_WEIGHTS.to_string())]);
 
-        core.test_register_loaded_local_model(
-            "local",
-            "unadded",
-            mock.port(),
-            chat_harness::ANY_WEIGHTS,
-        );
+        core.test_register_loaded_local_model("unadded", mock.port(), chat_harness::ANY_WEIGHTS);
         let err = core
             .runtime()
             .block_on(core.chat("hi".into(), "unadded@local".into(), None))
@@ -13887,12 +13876,7 @@ fn a_local_turn_carries_the_key_of_the_engine_it_leased() {
             .expect("add the model");
         let mut keys = Vec::new();
         for _ in 0..2 {
-            keys.push(core.test_register_loaded_local_model(
-                "local",
-                "engine",
-                mock.port(),
-                &sha256,
-            ));
+            keys.push(core.test_register_loaded_local_model("engine", mock.port(), &sha256));
             core.runtime()
                 .block_on(core.chat("hi".into(), "engine@local".into(), None))
                 .expect("the turn completes");
