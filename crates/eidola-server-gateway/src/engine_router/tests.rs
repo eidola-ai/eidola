@@ -810,11 +810,6 @@ async fn traffic_waits_for_a_probe_and_carries_the_pinned_headers() {
     let key = key_text(1);
     let sent = request(MODEL_A, Some(&key), true);
     let response = router.send(&sent).await.unwrap();
-    assert_eq!(response.meta.provider, PROVIDER);
-    assert!(matches!(
-        response.meta.tee_type,
-        Some(TeeType::EidolaEngine)
-    ));
     assert_eq!(response.content, "hello");
 
     let chats = a.chats();
@@ -1589,7 +1584,6 @@ async fn the_engines_usage_settles_the_charge() {
     }
     assert_eq!(text, "hello");
     let meta = done.expect("a completed stream ends with Done");
-    assert_eq!(meta.provider, PROVIDER);
     assert_eq!(settle(meta.usage.as_ref()), expected);
     // The forwarded stream request asked for usage.
     let body: serde_json::Value = serde_json::from_slice(&a.chats()[1].body).unwrap();

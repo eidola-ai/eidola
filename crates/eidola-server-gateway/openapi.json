@@ -516,20 +516,11 @@
           }
         }
       },
-      "AttestationStatus": {
-        "type": "string",
-        "description": "Attestation status.",
-        "enum": [
-          "unavailable",
-          "verified"
-        ]
-      },
       "AuthMethod": {
         "type": "string",
         "description": "Supported authorization methods.",
         "enum": [
-          "anonymous_credential",
-          "none"
+          "anonymous_credential"
         ]
       },
       "AuthorizationInfo": {
@@ -547,39 +538,6 @@
           "method": {
             "$ref": "#/components/schemas/AuthMethod",
             "description": "The authorization method used."
-          }
-        }
-      },
-      "BackendAttestation": {
-        "type": "object",
-        "description": "A per-response attestation from the inference backend. No response\ncarries one: Eidola's engines are attested at the connection.",
-        "required": [
-          "provider",
-          "signing_address",
-          "signature",
-          "signed_content",
-          "signing_algorithm"
-        ],
-        "properties": {
-          "provider": {
-            "type": "string",
-            "description": "The provider that issued the attestation."
-          },
-          "signature": {
-            "type": "string",
-            "description": "The ECDSA signature over the signed content."
-          },
-          "signed_content": {
-            "type": "string",
-            "description": "What was signed: \"sha256(request_body):sha256(response_body)\"."
-          },
-          "signing_address": {
-            "type": "string",
-            "description": "The signing address."
-          },
-          "signing_algorithm": {
-            "type": "string",
-            "description": "The signing algorithm (e.g., \"ecdsa\")."
           }
         }
       },
@@ -1015,15 +973,15 @@
         "properties": {
           "confidentiality": {
             "type": "string",
-            "description": "How confidentiality is enforced: \"tee\" or \"provider-policy\"."
+            "description": "How confidentiality is enforced: \"process\" or \"tee\"."
           },
           "logged": {
             "type": "string",
-            "description": "Whether this party logs requests: \"none\", \"unknown\", \"yes\"."
+            "description": "Whether this party logs requests: \"none\"."
           },
           "party": {
             "type": "string",
-            "description": "The party (e.g., \"eidola-proxy\", \"phala-gpu-tee\", \"anthropic\")."
+            "description": "The party: \"eidola-proxy\" (this gateway) or \"eidola-engine-tee\" (the\nengine that answered)."
           },
           "sees": {
             "type": "array",
@@ -1734,7 +1692,7 @@
       },
       "PrivacyMetadata": {
         "type": "object",
-        "description": "Privacy metadata describing how the request was authorized, what data is\nvisible to which parties, and transport security properties.",
+        "description": "Privacy metadata describing how the request was authorized, what data is\nvisible to which parties, and transport security properties. Every\nresponse states the same: the gateway takes only anonymous credentials and\nhas no upstream but Eidola's own engines.",
         "required": [
           "authorization",
           "data_exposure",
@@ -1818,19 +1776,6 @@
             "type": "integer",
             "format": "int64",
             "minimum": 1
-          }
-        }
-      },
-      "ProxyAttestation": {
-        "type": "object",
-        "description": "Proxy attestation. No response carries one.",
-        "required": [
-          "status"
-        ],
-        "properties": {
-          "status": {
-            "$ref": "#/components/schemas/AttestationStatus",
-            "description": "Current attestation status."
           }
         }
       },
@@ -2050,31 +1995,7 @@
       },
       "VerificationMetadata": {
         "type": "object",
-        "description": "Verification metadata with cryptographic attestations for the proxy and backend.",
-        "properties": {
-          "backend": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/BackendAttestation",
-                "description": "Backend attestation. Always absent: the gateway attests each engine\non its own connection to it and relays no per-response evidence."
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "proxy": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/ProxyAttestation",
-                "description": "Proxy attestation. Always absent: the gateway's enclave is attested\nto the client on every TLS handshake, not in the response."
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        }
+        "description": "Verification metadata: an empty object. Nothing is attested in a response:\nthe client verifies the gateway's enclave on every TLS handshake, and the\ngateway each engine's on its own connection to it."
       },
       "WeightsFileEntry": {
         "type": "object",

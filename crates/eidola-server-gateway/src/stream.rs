@@ -7,7 +7,6 @@ use opentelemetry::KeyValue;
 use tokio::sync::mpsc;
 
 use crate::AppState;
-use crate::auth::{AuthContext, AuthMethod};
 use crate::backend::{BackendStreamEvent, ResolvedModel};
 use crate::charge::{RequestPrice, early_cost, settled_cost};
 use crate::credentials;
@@ -15,9 +14,7 @@ use crate::engine_trust::protocol::ValidatedRequest;
 use crate::error::ServerError;
 use crate::handlers::{Opened, open_upstream};
 use crate::padding::{self, Cadence, StreamEvent};
-use crate::response::{
-    EidolaStreamMetadata, RefundInfo, build_privacy_metadata, build_verification_metadata,
-};
+use crate::response::{EidolaStreamMetadata, RefundInfo};
 use crate::settlement::{PaidInputs, settle_inputs};
 use crate::types::{ChatCompletionChunk, Usage};
 
@@ -306,9 +303,6 @@ pub(crate) async fn handle_streaming_request(
 ) -> Result<axum::response::Response, ServerError> {
     let model = &resolved.model;
     let charge_credits = inputs.hold();
-    let auth_context = AuthContext {
-        method: AuthMethod::AnonymousCredential,
-    };
 
     // Stream timing is measured from upstream dispatch, not from request
     // arrival: everything before this point is our own verification work,
@@ -328,7 +322,6 @@ pub(crate) async fn handle_streaming_request(
     let spent = inputs;
     let model_id = model.sha256.clone();
     let echo = resolved.echo.clone();
-    let provider = crate::engine_router::PROVIDER;
 
     tokio::spawn(async move {
         // Every terminal metadata write is abandoned by then.
@@ -338,7 +331,6 @@ pub(crate) async fn handle_streaming_request(
             forward_stream(upstream_rx, &tx, &limit, &echo, &mut timing).await;
         match ending {
             StreamEnding::Done(meta, at) => {
-                let is_tee = meta.tee_type.is_some();
                 timing.finish(
                     "done",
                     final_usage.as_ref().map(|u| u.completion_tokens as u64),
@@ -370,9 +362,6 @@ pub(crate) async fn handle_streaming_request(
                     );
                 }
 
-                let privacy = build_privacy_metadata(&auth_context, is_tee, &meta.provider);
-                let verification = build_verification_metadata(None);
-
                 // Compute the refund from usage, with the charge clamped
                 // to the pricing contract.
                 let cost = settled_cost(final_usage.as_ref(), &price, charge_credits);
@@ -384,8 +373,6 @@ pub(crate) async fn handle_streaming_request(
                 send_metadata_event(
                     &tx,
                     refunds,
-                    privacy,
-                    verification,
                     meta.chat_id.unwrap_or_default(),
                     true,
                     delivery_until,
@@ -412,20 +399,9 @@ pub(crate) async fn handle_streaming_request(
                     } else {
                         delivery_until
                     };
-                    let privacy = build_privacy_metadata(&auth_context, true, provider);
-                    let verification = build_verification_metadata(None);
                     // No `[DONE]`: the answer did not finish, and the
                     // client must not take what arrived for a whole one.
-                    send_metadata_event(
-                        &tx,
-                        refunds,
-                        privacy,
-                        verification,
-                        String::new(),
-                        false,
-                        until,
-                    )
-                    .await;
+                    send_metadata_event(&tx, refunds, String::new(), false, until).await;
                 }
             }
         }
@@ -444,17 +420,14 @@ pub(crate) async fn handle_streaming_request(
 /// connection open without reading holds the task no longer than it could
 /// while the engine was still answering, and the refund is stored before
 /// this runs.
-#[allow(clippy::too_many_arguments)]
 async fn send_metadata_event(
     tx: &padding::EventSender,
     refunds: Vec<RefundInfo>,
-    privacy: crate::response::PrivacyMetadata,
-    verification: crate::response::VerificationMetadata,
     chat_id: String,
     finished: bool,
     until: tokio::time::Instant,
 ) {
-    let stream_meta = EidolaStreamMetadata::new(chat_id, privacy, verification, refunds);
+    let stream_meta = EidolaStreamMetadata::new(chat_id, refunds);
     let json_str = serde_json::to_string(&stream_meta).unwrap();
     let delivered = async {
         let _ = tx.send(StreamEvent::Json(json_str)).await;
@@ -858,10 +831,7 @@ pub(crate) mod tests {
                     up_tx.send(Ok(delta(&text, Some((30, c))))).await.unwrap();
                 }
                 let meta = BackendMeta {
-                    provider: "eidola".to_string(),
                     chat_id: Some("c".to_string()),
-                    backend_model: "m".to_string(),
-                    tee_type: None,
                     usage: None,
                 };
                 let _ = up_tx
@@ -975,9 +945,6 @@ pub(crate) mod tests {
             use futures_util::StreamExt;
             for finished in [false, true] {
                 let (tx, padded) = padding::channel(CADENCE);
-                let auth = AuthContext {
-                    method: AuthMethod::AnonymousCredential,
-                };
                 let refund = RefundInfo {
                     refund: "r".to_string(),
                     issuer_key_id: "k".to_string(),
@@ -985,8 +952,6 @@ pub(crate) mod tests {
                 send_metadata_event(
                     &tx,
                     vec![refund],
-                    build_privacy_metadata(&auth, true, "p"),
-                    build_verification_metadata(None),
                     String::new(),
                     finished,
                     tokio::time::Instant::now() + Duration::from_secs(5),
@@ -1014,9 +979,6 @@ pub(crate) mod tests {
             tx.send(StreamEvent::Json("x".repeat(CADENCE.max_backlog_bytes)))
                 .await
                 .unwrap();
-            let auth = AuthContext {
-                method: AuthMethod::AnonymousCredential,
-            };
             let refund = RefundInfo {
                 refund: "r".to_string(),
                 issuer_key_id: "k".to_string(),
@@ -1025,8 +987,6 @@ pub(crate) mod tests {
             send_metadata_event(
                 &tx,
                 vec![refund],
-                build_privacy_metadata(&auth, true, "p"),
-                build_verification_metadata(None),
                 String::new(),
                 true,
                 started + MAX_REQUEST_DURATION + DEADLINE_DELIVERY_GRACE,
@@ -1114,10 +1074,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             let meta = BackendMeta {
-                provider: "eidola".to_string(),
                 chat_id: Some("c".to_string()),
-                backend_model: "m".to_string(),
-                tee_type: None,
                 usage: None,
             };
             up_tx

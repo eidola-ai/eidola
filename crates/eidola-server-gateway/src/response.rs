@@ -7,14 +7,14 @@
 use serde::Serialize;
 use utoipa::ToSchema;
 
-use crate::auth::AuthMethod;
-
 // ---------------------------------------------------------------------------
 // Privacy metadata
 // ---------------------------------------------------------------------------
 
 /// Privacy metadata describing how the request was authorized, what data is
-/// visible to which parties, and transport security properties.
+/// visible to which parties, and transport security properties. Every
+/// response states the same: the gateway takes only anonymous credentials and
+/// has no upstream but Eidola's own engines.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct PrivacyMetadata {
     /// Authorization details.
@@ -27,6 +27,37 @@ pub struct PrivacyMetadata {
     pub transport: TransportInfo,
 }
 
+impl PrivacyMetadata {
+    /// The metadata of a request an anonymous credential paid for and an
+    /// Eidola engine, attested against this build's pins, served.
+    pub fn engine_served() -> Self {
+        Self {
+            authorization: AuthorizationInfo {
+                method: AuthMethod::AnonymousCredential,
+                linkable: false,
+            },
+            data_exposure: vec![
+                DataExposure {
+                    party: "eidola-proxy",
+                    sees: vec!["prompt", "response", "token_count"],
+                    confidentiality: "process",
+                    logged: "none",
+                },
+                DataExposure {
+                    party: "eidola-engine-tee",
+                    sees: vec!["prompt", "response"],
+                    confidentiality: "tee",
+                    logged: "none",
+                },
+            ],
+            transport: TransportInfo {
+                client_to_proxy: "tls-1.3",
+                proxy_to_backend: "tls-1.3",
+            },
+        }
+    }
+}
+
 /// Authorization information.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct AuthorizationInfo {
@@ -37,86 +68,46 @@ pub struct AuthorizationInfo {
     pub linkable: bool,
 }
 
+/// Supported authorization methods.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMethod {
+    /// Anonymous credential for privacy-preserving usage.
+    AnonymousCredential,
+}
+
 /// Describes a party's visibility into request/response data.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct DataExposure {
-    /// The party (e.g., "eidola-proxy", "phala-gpu-tee", "anthropic").
-    pub party: String,
+    /// The party: "eidola-proxy" (this gateway) or "eidola-engine-tee" (the
+    /// engine that answered).
+    pub party: &'static str,
 
     /// What data this party can see (e.g., ["prompt", "response", "token_count"]).
-    pub sees: Vec<String>,
+    pub sees: Vec<&'static str>,
 
-    /// How confidentiality is enforced: "tee" or "provider-policy".
-    pub confidentiality: String,
+    /// How confidentiality is enforced: "process" or "tee".
+    pub confidentiality: &'static str,
 
-    /// Whether this party logs requests: "none", "unknown", "yes".
-    pub logged: String,
+    /// Whether this party logs requests: "none".
+    pub logged: &'static str,
 }
 
 /// Transport security information.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct TransportInfo {
     /// Transport from client to this proxy.
-    pub client_to_proxy: String,
+    pub client_to_proxy: &'static str,
 
     /// Transport from this proxy to the backend.
-    pub proxy_to_backend: String,
+    pub proxy_to_backend: &'static str,
 }
 
-// ---------------------------------------------------------------------------
-// Verification metadata
-// ---------------------------------------------------------------------------
-
-/// Verification metadata with cryptographic attestations for the proxy and backend.
+/// Verification metadata: an empty object. Nothing is attested in a response:
+/// the client verifies the gateway's enclave on every TLS handshake, and the
+/// gateway each engine's on its own connection to it.
 #[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct VerificationMetadata {
-    /// Proxy attestation. Always absent: the gateway's enclave is attested
-    /// to the client on every TLS handshake, not in the response.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub proxy: Option<ProxyAttestation>,
-
-    /// Backend attestation. Always absent: the gateway attests each engine
-    /// on its own connection to it and relays no per-response evidence.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub backend: Option<BackendAttestation>,
-}
-
-/// Proxy attestation. No response carries one.
-#[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct ProxyAttestation {
-    /// Current attestation status.
-    pub status: AttestationStatus,
-}
-
-/// Attestation status.
-#[derive(Debug, Clone, Serialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum AttestationStatus {
-    /// No attestation is carried.
-    Unavailable,
-    /// Attestation is present and verified.
-    Verified,
-}
-
-/// A per-response attestation from the inference backend. No response
-/// carries one: Eidola's engines are attested at the connection.
-#[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct BackendAttestation {
-    /// The provider that issued the attestation.
-    pub provider: String,
-
-    /// The signing address.
-    pub signing_address: String,
-
-    /// The ECDSA signature over the signed content.
-    pub signature: String,
-
-    /// What was signed: "sha256(request_body):sha256(response_body)".
-    pub signed_content: String,
-
-    /// The signing algorithm (e.g., "ecdsa").
-    pub signing_algorithm: String,
-}
+pub struct VerificationMetadata {}
 
 // ---------------------------------------------------------------------------
 // Refund info
@@ -159,86 +150,14 @@ pub struct EidolaStreamMetadata {
 }
 
 impl EidolaStreamMetadata {
-    pub fn new(
-        id: String,
-        privacy: PrivacyMetadata,
-        verification: VerificationMetadata,
-        refunds: Vec<RefundInfo>,
-    ) -> Self {
+    pub fn new(id: String, refunds: Vec<RefundInfo>) -> Self {
         Self {
             object: "eidola.chat.completion.metadata".to_string(),
             id,
-            privacy,
-            verification,
+            privacy: PrivacyMetadata::engine_served(),
+            verification: VerificationMetadata {},
             refunds,
         }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Builders
-// ---------------------------------------------------------------------------
-
-/// Build privacy metadata for a request.
-pub fn build_privacy_metadata(
-    auth: &crate::auth::AuthContext,
-    tee_model: bool,
-    backend_provider: &str,
-) -> PrivacyMetadata {
-    let mut exposure = vec![DataExposure {
-        party: "eidola-proxy".to_string(),
-        sees: vec![
-            "prompt".to_string(),
-            "response".to_string(),
-            "token_count".to_string(),
-        ],
-        confidentiality: "process".to_string(),
-        logged: "none".to_string(),
-    }];
-
-    if tee_model {
-        exposure.push(DataExposure {
-            party: format!("{}-tee", backend_provider),
-            sees: vec!["prompt".to_string(), "response".to_string()],
-            confidentiality: "tee".to_string(),
-            logged: "none".to_string(),
-        });
-    } else {
-        exposure.push(DataExposure {
-            party: backend_provider.to_string(),
-            sees: vec![
-                "prompt".to_string(),
-                "response".to_string(),
-                "metadata".to_string(),
-            ],
-            confidentiality: "provider-policy".to_string(),
-            logged: "unknown".to_string(),
-        });
-    }
-
-    PrivacyMetadata {
-        authorization: AuthorizationInfo {
-            method: auth.method.clone(),
-            linkable: auth.method.linkable(),
-        },
-        data_exposure: exposure,
-        transport: TransportInfo {
-            client_to_proxy: "tls-1.3".to_string(),
-            proxy_to_backend: "tls-1.3".to_string(),
-        },
-    }
-}
-
-/// Build verification metadata.
-pub fn build_verification_metadata(
-    backend_attestation: Option<BackendAttestation>,
-) -> VerificationMetadata {
-    VerificationMetadata {
-        // Neither is carried in a response: clients verify the gateway's
-        // enclave on every TLS handshake, and the gateway verifies each
-        // engine's on its own.
-        proxy: None,
-        backend: backend_attestation,
     }
 }
 
@@ -246,50 +165,42 @@ pub fn build_verification_metadata(
 mod tests {
     use super::*;
 
+    /// The event's wire form, member for member.
     #[test]
-    fn test_stream_metadata_serialization() {
-        let meta = EidolaStreamMetadata::new(
+    fn the_metadata_event_is_exactly_this() {
+        let event = EidolaStreamMetadata::new(
             "eid-123".to_string(),
-            PrivacyMetadata {
-                authorization: AuthorizationInfo {
-                    method: AuthMethod::None,
-                    linkable: false,
-                },
-                data_exposure: vec![],
-                transport: TransportInfo {
-                    client_to_proxy: "tls-1.3".to_string(),
-                    proxy_to_backend: "tls-1.3".to_string(),
-                },
-            },
-            VerificationMetadata {
-                proxy: None,
-                backend: None,
-            },
-            Vec::new(),
+            vec![RefundInfo {
+                refund: "r".to_string(),
+                issuer_key_id: "k".to_string(),
+            }],
         );
-
-        let json = serde_json::to_string(&meta).unwrap();
-        assert!(json.contains("\"object\":\"eidola.chat.completion.metadata\""));
-    }
-
-    #[test]
-    fn test_build_privacy_metadata_tee() {
-        let auth = crate::auth::AuthContext {
-            method: AuthMethod::AnonymousCredential,
-        };
-        let privacy = build_privacy_metadata(&auth, true, "tinfoil");
-        assert_eq!(privacy.data_exposure.len(), 2);
-        assert_eq!(privacy.data_exposure[1].confidentiality, "tee");
-    }
-
-    #[test]
-    fn test_build_privacy_metadata_non_tee() {
-        let auth = crate::auth::AuthContext {
-            method: AuthMethod::None,
-        };
-        let privacy = build_privacy_metadata(&auth, false, "tinfoil");
-        assert_eq!(privacy.data_exposure.len(), 2);
-        assert_eq!(privacy.data_exposure[1].confidentiality, "provider-policy");
-        assert_eq!(privacy.data_exposure[1].logged, "unknown");
+        assert_eq!(
+            serde_json::to_value(&event).unwrap(),
+            serde_json::json!({
+                "object": "eidola.chat.completion.metadata",
+                "id": "eid-123",
+                "privacy": {
+                    "authorization": {"method": "anonymous_credential", "linkable": false},
+                    "data_exposure": [
+                        {
+                            "party": "eidola-proxy",
+                            "sees": ["prompt", "response", "token_count"],
+                            "confidentiality": "process",
+                            "logged": "none",
+                        },
+                        {
+                            "party": "eidola-engine-tee",
+                            "sees": ["prompt", "response"],
+                            "confidentiality": "tee",
+                            "logged": "none",
+                        },
+                    ],
+                    "transport": {"client_to_proxy": "tls-1.3", "proxy_to_backend": "tls-1.3"},
+                },
+                "verification": {},
+                "refunds": [{"refund": "r", "issuer_key_id": "k"}],
+            })
+        );
     }
 }

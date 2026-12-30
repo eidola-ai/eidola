@@ -9,8 +9,7 @@
 use std::collections::HashMap;
 
 use eidola_common::architecture::Architecture;
-use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
+use serde::Deserialize;
 
 use crate::engine_trust::{self, PinnedModel};
 use crate::models::{self, CatalogRow, Lifecycle, MODEL_CATALOG, ModelRefError, RowPrice};
@@ -25,29 +24,11 @@ use crate::types::{
 // Supporting types
 // ---------------------------------------------------------------------------
 
-/// The type of Trusted Execution Environment backing a model.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum TeeType {
-    /// An Eidola inference node in a confidential VM (Intel TDX with NVIDIA
-    /// confidential-computing GPUs), attested against this gateway's pins.
-    EidolaEngine,
-}
-
 /// Metadata about a backend's execution of a request.
 #[derive(Debug, Clone)]
 pub struct BackendMeta {
-    /// The backend provider name (`engine_router::PROVIDER`).
-    pub provider: String,
-
     /// The chat completion ID returned by the backend.
     pub chat_id: Option<String>,
-
-    /// The actual model name used by the backend.
-    pub backend_model: String,
-
-    /// Whether this model runs inside a TEE.
-    pub tee_type: Option<TeeType>,
 
     /// Token usage statistics (from the response or final streaming chunk).
     pub usage: Option<crate::types::Usage>,
