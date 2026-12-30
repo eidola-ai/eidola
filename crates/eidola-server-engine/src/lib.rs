@@ -518,6 +518,62 @@ pub fn qwen4_cpu_config(
     })
 }
 
+/// The MiMo-V2.6-Flash CPU executor's configuration: one captured shape, within which the
+/// executor runs any batch unpadded; every KV group `kv_blocks` blocks; the host tier's from
+/// `kv_host_bytes` ([`cpu_host_blocks`]). Refuses more drafts than the model has MTP layers.
+fn mimo_cpu_config(
+    reference: &Arc<eidola_engine_model::mimo::ReferenceModel>,
+    sizing: &config::Sizing,
+    kv_blocks: u32,
+    kv_host_bytes: u64,
+    sampleable_vocab_size: u32,
+) -> Result<CpuExecutorConfig, BootError> {
+    let mtp_layers = reference.weights.mtp.len() as u32;
+    if sizing.draft_tokens > mtp_layers {
+        return Err(BootError(format!(
+            "{} ({}) exceeds the model's {mtp_layers} MTP layers",
+            config::env::DRAFT_TOKENS,
+            sizing.draft_tokens
+        )));
+    }
+    let mut exec_config = CpuExecutorConfig {
+        block_size: sizing.kv_block_size,
+        num_blocks: kv_blocks,
+        host_blocks: 0,
+        num_state_slots: sizing.max_seqs,
+        max_model_len: sizing.max_model_len,
+        buckets: vec![Bucket {
+            max_seqs: sizing.max_seqs,
+            max_tokens: sizing.max_batched_tokens,
+        }],
+        mtp_depths: (0..sizing.draft_tokens as usize).collect(),
+        mtp_hidden: MtpHidden::Normed,
+        sampleable_vocab_size,
+        pad_batches: false,
+        record: false,
+    };
+    exec_config.host_blocks = cpu_host_blocks(reference, &exec_config, kv_host_bytes)?;
+    Ok(exec_config)
+}
+
+/// Prepares `B`'s executor ([`cuda::boot::prepare`]) and starts the engine thread, which
+/// builds it.
+#[cfg(feature = "cuda")]
+fn start_cuda<B: cuda::boot::CudaBoot>(
+    model: &LoadedModel,
+    sizing: &config::Sizing,
+    cache: &config::CacheConfig,
+    settings: &cuda::boot::CudaSettings,
+    scheduler: SchedulerConfig,
+    stopped: oneshot::Sender<()>,
+) -> Result<(Result<EngineHandle, String>, Option<http::DeviceReport>), BootError> {
+    let prepared = cuda::boot::prepare::<B>(model, sizing, cache, settings)?;
+    prepared.log();
+    let report = prepared.report().clone();
+    let engine = worker::spawn(move || prepared.build(), scheduler, SWEEP_INTERVAL, stopped);
+    Ok((engine, Some(report)))
+}
+
 /// Starts the node over an already verified model. Refuses unless the model's verified
 /// weights hash is the one `config` expects.
 pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError> {
@@ -578,47 +634,6 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
             );
             (engine, None)
         }
-        // DeepSeek-V4.1 on two GPUs, device `d` on GPU `d`. Never a fallback: a refusal
-        // here ends the boot.
-        #[cfg(feature = "cuda")]
-        (
-            ExecutorConfig::Cuda {
-                kernels_dir,
-                kv_device_bytes,
-                graphs,
-                gpu_cc,
-            },
-            Served::DeepSeek { .. },
-        ) => {
-            let budgets: [u64; 2] = device_budgets(model.architecture(), kv_device_bytes)?;
-            let prepared = cuda::prepare_deepseek(
-                &model,
-                &sizing,
-                &config.cache,
-                kernels_dir,
-                budgets,
-                config.kv_host_bytes,
-                *graphs,
-                *gpu_cc,
-            )?;
-            let report = prepared.report();
-            let c = prepared.config();
-            tracing::info!(
-                devices = ?c.devices,
-                bank_kv_blocks = c.num_blocks,
-                window_kv_blocks = c.window_blocks,
-                host_kv_blocks = c.host_blocks,
-                draft_tokens = c.draft_width,
-                "loading the model onto the devices"
-            );
-            let engine = worker::spawn(
-                move || prepared.build(),
-                scheduler,
-                SWEEP_INTERVAL,
-                stopped_tx,
-            );
-            (engine, Some(report))
-        }
         (
             ExecutorConfig::Cpu { kv_blocks },
             Served::Qwen {
@@ -649,50 +664,6 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
             );
             (engine, None)
         }
-        // Qwen3.8 on one GPU (Qwen3.5 is refused before the device). Never a fallback: a
-        // refusal here ends the boot.
-        #[cfg(feature = "cuda")]
-        (
-            ExecutorConfig::Cuda {
-                kernels_dir,
-                kv_device_bytes,
-                graphs,
-                gpu_cc,
-            },
-            Served::Qwen { .. },
-        ) => {
-            let [budget] = device_budgets(model.architecture(), kv_device_bytes)?;
-            let prepared = cuda::prepare_qwen(
-                &model,
-                &sizing,
-                &config.cache,
-                kernels_dir,
-                budget,
-                config.kv_host_bytes,
-                *graphs,
-                *gpu_cc,
-            )?;
-            let report = prepared.report();
-            let c = prepared.config();
-            tracing::info!(
-                device = %report.name,
-                compute_capability = %report.compute_capability,
-                kv_blocks = c.num_blocks,
-                state_buffers = c.state_buffers,
-                host_kv_blocks = c.host_blocks,
-                host_state_buffers = c.host_state_buffers,
-                draft_tokens = c.draft_tokens,
-                profile = prepared.profile().name(),
-                "loading the model onto the device"
-            );
-            let engine = worker::spawn(
-                move || prepared.build(),
-                scheduler,
-                SWEEP_INTERVAL,
-                stopped_tx,
-            );
-            (engine, Some(report))
-        }
         (
             ExecutorConfig::Cpu { kv_blocks },
             Served::Qwen4 {
@@ -722,80 +693,17 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
             );
             (engine, None)
         }
-        // Qwen4 on one GPU. Never a fallback: a refusal here ends the boot.
-        #[cfg(feature = "cuda")]
-        (
-            ExecutorConfig::Cuda {
-                kernels_dir,
-                kv_device_bytes,
-                graphs,
-                gpu_cc,
-            },
-            Served::Qwen4 { .. },
-        ) => {
-            let [budget] = device_budgets(model.architecture(), kv_device_bytes)?;
-            let prepared = cuda::prepare_qwen4(
-                &model,
-                &sizing,
-                kernels_dir,
-                budget,
-                config.kv_host_bytes,
-                *graphs,
-                *gpu_cc,
-            )?;
-            let report = prepared.report();
-            let c = prepared.config();
-            tracing::info!(
-                device = %report.name,
-                compute_capability = %report.compute_capability,
-                kv_blocks = c.num_blocks,
-                state_buffers = c.state_buffers,
-                host_kv_blocks = c.host_blocks,
-                host_state_buffers = c.host_state_buffers,
-                draft_tokens = c.draft_tokens,
-                cuda_graphs = c.graphs.as_str(),
-                profile = prepared.profile().name(),
-                "loading the model onto the device"
-            );
-            let engine = worker::spawn(
-                move || prepared.build(),
-                scheduler,
-                SWEEP_INTERVAL,
-                stopped_tx,
-            );
-            (engine, Some(report))
-        }
         (ExecutorConfig::Cpu { kv_blocks }, Served::Mimo { .. }) => {
             let reference = model.reference().cloned().ok_or_else(|| {
                 BootError("the loaded model has no reference weights for the cpu executor".into())
             })?;
-            let mtp_layers = reference.weights.mtp.len() as u32;
-            if sizing.draft_tokens > mtp_layers {
-                return Err(BootError(format!(
-                    "{} ({}) exceeds the model's {mtp_layers} MTP layers",
-                    config::env::DRAFT_TOKENS,
-                    sizing.draft_tokens
-                )));
-            }
-            // One captured shape: the CPU executor runs any batch within it unpadded.
-            let mut exec_config = CpuExecutorConfig {
-                block_size: sizing.kv_block_size,
-                num_blocks: *kv_blocks,
-                host_blocks: 0,
-                num_state_slots: sizing.max_seqs,
-                max_model_len: sizing.max_model_len,
-                buckets: vec![Bucket {
-                    max_seqs: sizing.max_seqs,
-                    max_tokens: sizing.max_batched_tokens,
-                }],
-                mtp_depths: (0..sizing.draft_tokens as usize).collect(),
-                mtp_hidden: MtpHidden::Normed,
+            let exec_config = mimo_cpu_config(
+                &reference,
+                &sizing,
+                *kv_blocks,
+                config.kv_host_bytes,
                 sampleable_vocab_size,
-                pad_batches: false,
-                record: false,
-            };
-            exec_config.host_blocks =
-                cpu_host_blocks(&reference, &exec_config, config.kv_host_bytes)?;
+            )?;
             let engine = worker::spawn(
                 move || Ok(CpuExecutor::new(reference, exec_config)),
                 scheduler,
@@ -813,42 +721,29 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
                 graphs,
                 gpu_cc,
             },
-            Served::Mimo { .. },
+            served,
         ) => {
-            let [budget] = device_budgets(model.architecture(), kv_device_bytes)?;
-            let prepared = cuda::prepare(
+            let settings = cuda::boot::CudaSettings {
+                kernels_dir,
+                kv_device_bytes,
+                kv_host_bytes: config.kv_host_bytes,
+                graphs: *graphs,
+                gpu_cc: *gpu_cc,
+            };
+            let start = match served {
+                Served::Mimo { .. } => start_cuda::<cuda::boot::Mimo>,
+                Served::DeepSeek { .. } => start_cuda::<cuda::boot::DeepSeek>,
+                Served::Qwen { .. } => start_cuda::<cuda::boot::Qwen>,
+                Served::Qwen4 { .. } => start_cuda::<cuda::boot::Qwen4>,
+            };
+            start(
                 &model,
                 &sizing,
                 &config.cache,
-                kernels_dir,
-                budget,
-                config.kv_host_bytes,
-                *graphs,
-                *gpu_cc,
-            )?;
-            let report = prepared.report();
-            let blocks = prepared.config().num_blocks;
-            tracing::info!(
-                device = %report.name,
-                compute_capability = %report.compute_capability,
-                image = report.image.unwrap_or("none"),
-                global_kv_blocks = blocks.global,
-                sliding_kv_blocks = blocks.sliding,
-                drafter_kv_blocks = blocks.drafter,
-                global_host_kv_blocks = prepared.config().host_blocks.global,
-                sliding_host_kv_blocks = prepared.config().host_blocks.sliding,
-                drafter_host_kv_blocks = prepared.config().host_blocks.drafter,
-                draft_tokens = prepared.config().draft_tokens,
-                cuda_graphs = prepared.config().graphs.as_str(),
-                "loading the model onto the device"
-            );
-            let engine = worker::spawn(
-                move || prepared.build(),
+                &settings,
                 scheduler,
-                SWEEP_INTERVAL,
                 stopped_tx,
-            );
-            (engine, Some(report))
+            )?
         }
     };
     let engine =
