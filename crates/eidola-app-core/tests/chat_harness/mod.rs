@@ -3418,13 +3418,7 @@ async fn handle_chat(
             write_sse_stream(stream, true, &pieces).await
         }
         ChatBehavior::OkBlockingPaddedPastCeiling => {
-            let body = serde_json::json!({
-                "choices": [{ "message": {
-                    "role": "assistant",
-                    "content": "Hello from the mock.",
-                } }],
-                "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) },
-            });
+            let body = completion_body(BLOCKING_CONTENT);
             // Past `proxy::route::MAX_RESPONSE_BYTES` (8 MiB) — spelled here
             // rather than imported, because the mock is the *peer* and must not
             // learn this app's ceilings.
@@ -3440,23 +3434,17 @@ async fn handle_chat(
             write_json(stream, status, &padded).await
         }
         ChatBehavior::OkBlockingNotACompletion => {
-            let mut body: serde_json::Value =
+            let body: serde_json::Value =
                 serde_json::from_str(&error_body("upstream model error")).expect("error body");
-            if let Some(refunds) = full_refunds() {
-                body["refunds"] = refunds;
-            }
-            write_json(stream, 200, &body.to_string()).await
+            write_with_refunds(stream, 200, body, full_refunds()).await
         }
         ChatBehavior::Non2xx(status) => {
             write_json(stream, status, &error_body("upstream model error")).await
         }
         ChatBehavior::Non2xxWithRefund(status) => {
-            let mut body: serde_json::Value =
+            let body: serde_json::Value =
                 serde_json::from_str(&error_body("stream start failed")).expect("error body");
-            if let Some(refunds) = full_refunds() {
-                body["refunds"] = refunds;
-            }
-            write_json(stream, status, &body.to_string()).await
+            write_with_refunds(stream, status, body, full_refunds()).await
         }
         ChatBehavior::Non2xxWithRefundCutShort(status) => {
             let mut body: serde_json::Value =
@@ -3504,16 +3492,9 @@ async fn handle_chat(
                 })
                 .to_string(),
             );
-            let mut metadata = serde_json::json!({
-                "object": "eidola.chat.completion.metadata",
-                "id": "chatcmpl-mock",
-            });
-            if let Some(refunds) = completed_refunds() {
-                metadata["refunds"] = refunds;
-            }
-            events.push(metadata.to_string());
+            events.push(metadata_event(completed_refunds()).to_string());
             events.push("[DONE]".to_string());
-            write_sse_events(stream, &events).await
+            Sse::new().events(events).end().play(stream).await
         }
         ChatBehavior::OkStreamingOversized => {
             // Three large content deltas — together far past what a Record row
@@ -3580,16 +3561,37 @@ async fn handle_chat(
             Ok(())
         }
         ChatBehavior::StreamingHeld => {
-            let refund = completed_refunds();
-            write_sse_stream_held(stream, &config.stream_hold, refund).await
+            Sse::new()
+                .content(STREAM_CONTENT)
+                .hold(&config.stream_hold)
+                .stop(5)
+                .metadata(completed_refunds())
+                .done()
+                .play(stream)
+                .await
         }
         ChatBehavior::StreamingDoneThenHeld => {
-            let refund = completed_refunds();
-            write_sse_stream_done_then_held(stream, &config.stream_hold, refund).await
+            Sse::new()
+                .content(STREAM_CONTENT)
+                .stop(5)
+                .metadata(completed_refunds())
+                .event("[DONE]")
+                .hold(&config.stream_hold)
+                .end()
+                .play(stream)
+                .await
         }
         ChatBehavior::StreamingRefundThenHeld => {
-            let refund = completed_refunds();
-            write_sse_stream_refund_then_held(stream, &config.stream_hold, refund).await
+            // The metadata event lacks its blank line until the release.
+            Sse::new()
+                .content(STREAM_CONTENT)
+                .stop(5)
+                .chunk(format!("data: {}", metadata_event(completed_refunds())))
+                .hold(&config.stream_hold)
+                .chunk("\n\n")
+                .done()
+                .play(stream)
+                .await
         }
         ChatBehavior::StreamingPadded | ChatBehavior::StreamingPaddedPastReadCeiling => {
             let refund = completed_refunds();
@@ -3658,68 +3660,52 @@ async fn handle_chat(
             write_sse_cut_short(stream, &[STREAM_CONTENT], refund).await
         }
         ChatBehavior::StreamingMetadataThen(end) => {
-            write_sse_metadata_then(stream, completed_refunds(), end).await
+            let mut usage = usage_event(5);
+            usage["usage"]["completion_tokens_details"] =
+                serde_json::json!({ "reasoning_tokens": 3 });
+            let mut metadata = metadata_event(completed_refunds());
+            metadata["privacy"] =
+                serde_json::json!({ "authorization": { "method": "anonymous_credential" } });
+            metadata["verification"] = serde_json::json!({});
+            let sse = Sse::new()
+                .content(STREAM_CONTENT)
+                .event(usage)
+                .event(metadata);
+            match end {
+                StreamEnd::Done => sse.done(),
+                StreamEnd::Eof => sse.end(),
+                // Half of a chunk, and the connection closes under it.
+                StreamEnd::Abort => sse.raw(b"40\r\ndata: {\"cho"),
+            }
+            .play(stream)
+            .await
         }
         ChatBehavior::OkThenStreamEndsWithoutDone if hit == 1 => {
-            if request.get("stream").and_then(|s| s.as_bool()) == Some(true) {
-                return write_sse_stream(stream, true, &[STREAM_CONTENT]).await;
-            }
-            let mut body = serde_json::json!({
-                "choices": [{ "message": {
-                    "role": "assistant",
-                    "content": "Hello from the mock.",
-                } }],
-                "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) },
-            });
-            if let Some(refund) = inline_refund {
-                body["refunds"] = refund;
-            }
-            write_json(stream, 200, &body.to_string()).await
+            write_plain_answer(stream, request, inline_refund).await
         }
         ChatBehavior::OkThenStreamEndsWithoutDone => {
             write_sse_unterminated_stream(stream, &[STREAM_CONTENT]).await
         }
         ChatBehavior::ToolRoundsBlocking(rounds) => {
             if hit <= rounds {
-                let mut body = tool_call_body(&tool_call_object(hit, &tool_arguments(hit)));
-                if let Some(refund) = inline_refund {
-                    body["refunds"] = refund;
-                }
-                write_json(stream, 200, &body.to_string()).await
+                let body = tool_call_body(&tool_call_object(hit, &tool_arguments(hit)));
+                write_completion(stream, body, inline_refund).await
             } else {
-                let mut body = serde_json::json!({
-                    "choices": [{ "message": {
-                        "role": "assistant",
-                        "content": TOOL_FINAL_CONTENT,
-                    } }],
-                    "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) },
-                });
-                if let Some(refund) = inline_refund {
-                    body["refunds"] = refund;
-                }
-                write_json(stream, 200, &body.to_string()).await
+                let body = completion_body(TOOL_FINAL_CONTENT);
+                write_completion(stream, body, inline_refund).await
             }
         }
         ChatBehavior::NarratedToolRound => {
-            let mut body = if hit == 1 {
+            let body = if hit == 1 {
                 let mut body = tool_call_body(&tool_call_object(1, &tool_arguments(1)));
                 body["choices"][0]["message"]["reasoning_content"] = NARRATION_REASONING.into();
                 body["choices"][0]["message"]["content"] =
                     format!("{MIMICKED_HEADER}\n\n{NARRATION}").into();
                 body
             } else {
-                serde_json::json!({
-                    "choices": [{ "message": {
-                        "role": "assistant",
-                        "content": TOOL_FINAL_CONTENT,
-                    } }],
-                    "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) },
-                })
+                completion_body(TOOL_FINAL_CONTENT)
             };
-            if let Some(refund) = inline_refund {
-                body["refunds"] = refund;
-            }
-            write_json(stream, 200, &body.to_string()).await
+            write_completion(stream, body, inline_refund).await
         }
         ChatBehavior::ToolCallMalformed => {
             // No `id` on the call — nothing to execute, nothing to persist.
@@ -3727,28 +3713,16 @@ async fn handle_chat(
                 "type": "function",
                 "function": { "name": TOOL_NAME, "arguments": "{}" },
             });
-            let mut body = tool_call_body(&call);
-            if let Some(refund) = inline_refund {
-                body["refunds"] = refund;
-            }
-            write_json(stream, 200, &body.to_string()).await
+            let body = tool_call_body(&call);
+            write_completion(stream, body, inline_refund).await
         }
         ChatBehavior::ToolCallBadArguments => {
-            let mut body = if hit == 1 {
+            let body = if hit == 1 {
                 tool_call_body(&tool_call_object(1, "{not json"))
             } else {
-                serde_json::json!({
-                    "choices": [{ "message": {
-                        "role": "assistant",
-                        "content": TOOL_FINAL_CONTENT,
-                    } }],
-                    "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) },
-                })
+                completion_body(TOOL_FINAL_CONTENT)
             };
-            if let Some(refund) = inline_refund {
-                body["refunds"] = refund;
-            }
-            write_json(stream, 200, &body.to_string()).await
+            write_completion(stream, body, inline_refund).await
         }
         ChatBehavior::ToolRoundsStreaming(rounds) => {
             if hit <= rounds {
@@ -3765,7 +3739,7 @@ async fn handle_chat(
             }
         }
         ChatBehavior::ToolCallsNotAnArray => {
-            let mut body = serde_json::json!({
+            let body = serde_json::json!({
                 "choices": [{ "message": {
                     "role": "assistant",
                     "content": serde_json::Value::Null,
@@ -3775,13 +3749,10 @@ async fn handle_chat(
                 } }],
                 "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) },
             });
-            if let Some(refund) = inline_refund {
-                body["refunds"] = refund;
-            }
-            write_json(stream, 200, &body.to_string()).await
+            write_completion(stream, body, inline_refund).await
         }
         ChatBehavior::ToolCallsNull => {
-            let mut body = serde_json::json!({
+            let body = serde_json::json!({
                 "choices": [{ "message": {
                     "role": "assistant",
                     "content": TOOL_FINAL_CONTENT,
@@ -3789,14 +3760,11 @@ async fn handle_chat(
                 } }],
                 "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) },
             });
-            if let Some(refund) = inline_refund {
-                body["refunds"] = refund;
-            }
-            write_json(stream, 200, &body.to_string()).await
+            write_completion(stream, body, inline_refund).await
         }
         ChatBehavior::ToolCallsNotAnArrayStreaming => write_sse_bad_tool_calls_stream(stream).await,
         ChatBehavior::ToolCallArguments(form) => {
-            let mut body = if hit == 1 {
+            let body = if hit == 1 {
                 let mut call = tool_call_object(1, &tool_arguments(1));
                 let function = call["function"].as_object_mut().expect("function");
                 match form {
@@ -3821,18 +3789,9 @@ async fn handle_chat(
                 }
                 tool_call_body(&call)
             } else {
-                serde_json::json!({
-                    "choices": [{ "message": {
-                        "role": "assistant",
-                        "content": TOOL_FINAL_CONTENT,
-                    } }],
-                    "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) },
-                })
+                completion_body(TOOL_FINAL_CONTENT)
             };
-            if let Some(refund) = inline_refund {
-                body["refunds"] = refund;
-            }
-            write_json(stream, 200, &body.to_string()).await
+            write_completion(stream, body, inline_refund).await
         }
         ChatBehavior::ToolCallStreamed(script) => {
             if hit == 1 {
@@ -3840,25 +3799,13 @@ async fn handle_chat(
             } else if request.get("stream").and_then(|s| s.as_bool()) == Some(true) {
                 write_sse_stream(stream, true, &[TOOL_FINAL_CONTENT]).await
             } else {
-                let mut body = serde_json::json!({
-                    "choices": [{ "message": {
-                        "role": "assistant",
-                        "content": TOOL_FINAL_CONTENT,
-                    } }],
-                    "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) },
-                });
-                if let Some(refund) = inline_refund {
-                    body["refunds"] = refund;
-                }
-                write_json(stream, 200, &body.to_string()).await
+                let body = completion_body(TOOL_FINAL_CONTENT);
+                write_completion(stream, body, inline_refund).await
             }
         }
         ChatBehavior::DeclineBlocking => {
-            let mut body = tool_call_body(&decline_call_object());
-            if let Some(refund) = inline_refund {
-                body["refunds"] = refund;
-            }
-            write_json(stream, 200, &body.to_string()).await
+            let body = tool_call_body(&decline_call_object());
+            write_completion(stream, body, inline_refund).await
         }
         ChatBehavior::DeclineStreaming => write_sse_decline_stream(stream).await,
         ChatBehavior::RejectTools | ChatBehavior::RejectToolsForModel(_) => {
@@ -3887,42 +3834,16 @@ async fn handle_chat(
             // streams — and answering a stream with a completion body sends no
             // `data:` frames at all, so the turn read as an empty answer that
             // nothing complained about.
-            if request.get("stream").and_then(|s| s.as_bool()) == Some(true) {
-                return write_sse_stream(stream, true, &[STREAM_CONTENT]).await;
-            }
-            let mut body = serde_json::json!({
-                "choices": [{ "message": {
-                    "role": "assistant",
-                    "content": "Hello from the mock.",
-                } }],
-                "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) },
-            });
-            if let Some(refund) = inline_refund {
-                body["refunds"] = refund;
-            }
-            write_json(stream, 200, &body.to_string()).await
+            write_plain_answer(stream, request, inline_refund).await
         }
         ChatBehavior::OkThenReasoningOnlyLength if hit == 1 => {
-            if request.get("stream").and_then(|s| s.as_bool()) == Some(true) {
-                return write_sse_stream(stream, true, &[STREAM_CONTENT]).await;
-            }
-            let mut body = serde_json::json!({
-                "choices": [{ "message": {
-                    "role": "assistant",
-                    "content": "Hello from the mock.",
-                } }],
-                "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) },
-            });
-            if let Some(refund) = inline_refund {
-                body["refunds"] = refund;
-            }
-            write_json(stream, 200, &body.to_string()).await
+            write_plain_answer(stream, request, inline_refund).await
         }
         ChatBehavior::ReasoningOnlyLength | ChatBehavior::OkThenReasoningOnlyLength => {
             if request.get("stream").and_then(|s| s.as_bool()) == Some(true) {
                 return write_sse_length_stream(stream, &[]).await;
             }
-            let mut body = serde_json::json!({
+            let body = serde_json::json!({
                 "choices": [{
                     "message": {
                         "role": "assistant",
@@ -3934,16 +3855,13 @@ async fn handle_chat(
                 }],
                 "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(CEILING_TOKENS) },
             });
-            if let Some(refund) = inline_refund {
-                body["refunds"] = refund;
-            }
-            write_json(stream, 200, &body.to_string()).await
+            write_completion(stream, body, inline_refund).await
         }
         ChatBehavior::PartialAnswerLength => {
             if request.get("stream").and_then(|s| s.as_bool()) == Some(true) {
                 return write_sse_length_stream(stream, &[STREAM_CONTENT]).await;
             }
-            let mut body = serde_json::json!({
+            let body = serde_json::json!({
                 "choices": [{
                     "message": {
                         "role": "assistant",
@@ -3955,10 +3873,7 @@ async fn handle_chat(
                 }],
                 "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(CEILING_TOKENS) },
             });
-            if let Some(refund) = inline_refund {
-                body["refunds"] = refund;
-            }
-            write_json(stream, 200, &body.to_string()).await
+            write_completion(stream, body, inline_refund).await
         }
         ChatBehavior::ContinueAfterLength { cut, again } => {
             let (reasoning, content, finish) = match request.get("continue_final_message") {
@@ -3993,12 +3908,9 @@ async fn handle_chat(
         }
         ChatBehavior::LongAnswer { requests, fail_at } => {
             if fail_at == Some(hit) {
-                let mut body: serde_json::Value =
+                let body: serde_json::Value =
                     serde_json::from_str(&error_body("upstream model error")).expect("error body");
-                if let Some(refunds) = full_refunds() {
-                    body["refunds"] = refunds;
-                }
-                return write_json(stream, 500, &body.to_string()).await;
+                return write_with_refunds(stream, 500, body, full_refunds()).await;
             }
             let continues = request.get("continue_final_message").is_some();
             // Which part this request answers is read off the answer so far
@@ -4080,22 +3992,7 @@ async fn handle_chat(
                 .await
             }
         }
-        ChatBehavior::OkEitherTransport => {
-            if request.get("stream").and_then(|s| s.as_bool()) == Some(true) {
-                return write_sse_stream(stream, true, &[STREAM_CONTENT]).await;
-            }
-            let mut body = serde_json::json!({
-                "choices": [{ "message": {
-                    "role": "assistant",
-                    "content": "Hello from the mock.",
-                } }],
-                "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) },
-            });
-            if let Some(refund) = inline_refund {
-                body["refunds"] = refund;
-            }
-            write_json(stream, 200, &body.to_string()).await
-        }
+        ChatBehavior::OkEitherTransport => write_plain_answer(stream, request, inline_refund).await,
         ChatBehavior::RejectToolsUnparseable => {
             if request.get("tools").is_some() {
                 // The handler body never runs, so: no `refund` in the
@@ -4105,20 +4002,7 @@ async fn handle_chat(
             }
             // Answer in whichever transport asked, so one behaviour covers the
             // blocking twin and the streaming one.
-            if request.get("stream").and_then(|s| s.as_bool()) == Some(true) {
-                return write_sse_stream(stream, true, &[STREAM_CONTENT]).await;
-            }
-            let mut body = serde_json::json!({
-                "choices": [{ "message": {
-                    "role": "assistant",
-                    "content": "Hello from the mock.",
-                } }],
-                "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) },
-            });
-            if let Some(refund) = inline_refund {
-                body["refunds"] = refund;
-            }
-            write_json(stream, 200, &body.to_string()).await
+            write_plain_answer(stream, request, inline_refund).await
         }
         ChatBehavior::RejectAutoToolsThenToolRounds => {
             let advertises_auto_tools = request
@@ -4137,11 +4021,8 @@ async fn handle_chat(
                 )
                 .await;
             }
-            let mut body = tool_call_body(&tool_call_object(hit, &tool_arguments(hit)));
-            if let Some(refund) = inline_refund {
-                body["refunds"] = refund;
-            }
-            write_json(stream, 200, &body.to_string()).await
+            let body = tool_call_body(&tool_call_object(hit, &tool_arguments(hit)));
+            write_completion(stream, body, inline_refund).await
         }
         ChatBehavior::ToolScript => {
             // Consume the script: the round that serves it asks for every
@@ -4157,14 +4038,8 @@ async fn handle_chat(
             if request.get("stream").and_then(|s| s.as_bool()) == Some(true) {
                 return write_sse_script_stream(stream, &script).await;
             }
-            let mut body = if script.is_empty() {
-                serde_json::json!({
-                    "choices": [{ "message": {
-                        "role": "assistant",
-                        "content": TOOL_FINAL_CONTENT,
-                    } }],
-                    "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) },
-                })
+            let body = if script.is_empty() {
+                completion_body(TOOL_FINAL_CONTENT)
             } else {
                 let calls: Vec<serde_json::Value> = script
                     .iter()
@@ -4186,32 +4061,19 @@ async fn handle_chat(
                     "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) },
                 })
             };
-            if let Some(refund) = inline_refund {
-                body["refunds"] = refund;
-            }
-            write_json(stream, 200, &body.to_string()).await
+            write_completion(stream, body, inline_refund).await
         }
     }
 }
 
 /// SSE stream whose single delta carries a non-null, non-array `tool_calls`.
 async fn write_sse_bad_tool_calls_stream(stream: &mut TcpStream) -> std::io::Result<()> {
-    stream.write_all(sse_head().as_bytes()).await?;
-    stream.flush().await?;
-    let delta = serde_json::json!({
-        "choices": [{ "delta": { "tool_calls": "definitely not an array" } }]
-    });
-    stream.write_all(&sse_event(&delta.to_string())).await?;
-    stream
-        .write_all(&sse_event(
-            &serde_json::json!({"choices":[],"usage":{"prompt_tokens":reported_prompt_tokens(),"completion_tokens":reported_completion_tokens(5)}})
-                .to_string(),
-        ))
-        .await?;
-    stream.write_all(&sse_event("[DONE]")).await?;
-    stream.write_all(b"0\r\n\r\n").await?;
-    stream.flush().await?;
-    Ok(())
+    Sse::new()
+        .delta(serde_json::json!({ "tool_calls": "definitely not an array" }))
+        .usage(5)
+        .done()
+        .play(stream)
+        .await
 }
 
 /// The answer text the tool-calling behaviours give once they stop calling.
@@ -4261,21 +4123,14 @@ fn decline_call_object() -> serde_json::Value {
 /// SSE stream carrying one whole `decline` call (the assembly path itself is
 /// pinned by the four-delta echo stream; this arm is about the checkpoint).
 async fn write_sse_decline_stream(stream: &mut TcpStream) -> std::io::Result<()> {
-    stream.write_all(sse_head().as_bytes()).await?;
-    stream.flush().await?;
     let mut call = decline_call_object();
     call["index"] = serde_json::json!(0);
-    let deltas = vec![
-        serde_json::json!({"choices":[{"delta":{"tool_calls":[call]}}]}),
-        serde_json::json!({"choices":[],"usage":{"prompt_tokens":reported_prompt_tokens(),"completion_tokens":reported_completion_tokens(5)}}),
-    ];
-    for d in deltas {
-        stream.write_all(&sse_event(&d.to_string())).await?;
-    }
-    stream.write_all(&sse_event("[DONE]")).await?;
-    stream.write_all(b"0\r\n\r\n").await?;
-    stream.flush().await?;
-    Ok(())
+    Sse::new()
+        .delta(serde_json::json!({ "tool_calls": [call] }))
+        .usage(5)
+        .done()
+        .play(stream)
+        .await
 }
 
 /// The SSE twin of the [`ChatBehavior::ToolScript`] body: every scripted call
@@ -4288,15 +4143,8 @@ async fn write_sse_script_stream(
     stream: &mut TcpStream,
     script: &[(String, String)],
 ) -> std::io::Result<()> {
-    stream.write_all(sse_head().as_bytes()).await?;
-    stream.flush().await?;
-    if script.is_empty() {
-        stream
-            .write_all(&sse_event(
-                &serde_json::json!({"choices":[{"delta":{"content":TOOL_FINAL_CONTENT}}]})
-                    .to_string(),
-            ))
-            .await?;
+    let sse = if script.is_empty() {
+        Sse::new().content(TOOL_FINAL_CONTENT)
     } else {
         let calls: Vec<serde_json::Value> = script
             .iter()
@@ -4310,22 +4158,9 @@ async fn write_sse_script_stream(
                 })
             })
             .collect();
-        stream
-            .write_all(&sse_event(
-                &serde_json::json!({"choices":[{"delta":{"tool_calls":calls}}]}).to_string(),
-            ))
-            .await?;
-    }
-    stream
-        .write_all(&sse_event(
-            &serde_json::json!({"choices":[],"usage":{"prompt_tokens":reported_prompt_tokens(),"completion_tokens":reported_completion_tokens(5)}})
-                .to_string(),
-        ))
-        .await?;
-    stream.write_all(&sse_event("[DONE]")).await?;
-    stream.write_all(b"0\r\n\r\n").await?;
-    stream.flush().await?;
-    Ok(())
+        Sse::new().delta(serde_json::json!({ "tool_calls": calls }))
+    };
+    sse.usage(5).done().play(stream).await
 }
 
 fn tool_call_body(call: &serde_json::Value) -> serde_json::Value {
@@ -4339,6 +4174,51 @@ fn tool_call_body(call: &serde_json::Value) -> serde_json::Value {
     })
 }
 
+/// What a blocking answer says.
+pub const BLOCKING_CONTENT: &str = "Hello from the mock.";
+
+/// A finished completion that says `content`.
+fn completion_body(content: &str) -> serde_json::Value {
+    let mut body = usage_event(5);
+    body["choices"] =
+        serde_json::json!([{ "message": { "role": "assistant", "content": content } }]);
+    body
+}
+
+/// A `200` completion, with the refunds it settled.
+async fn write_completion(
+    stream: &mut TcpStream,
+    body: serde_json::Value,
+    refunds: Option<serde_json::Value>,
+) -> std::io::Result<()> {
+    write_with_refunds(stream, 200, body, refunds).await
+}
+
+async fn write_with_refunds(
+    stream: &mut TcpStream,
+    status: u16,
+    mut body: serde_json::Value,
+    refunds: Option<serde_json::Value>,
+) -> std::io::Result<()> {
+    if let Some(refunds) = refunds {
+        body["refunds"] = refunds;
+    }
+    write_json(stream, status, &body.to_string()).await
+}
+
+/// The ordinary answer, in whichever transport asked: a stream says
+/// [`STREAM_CONTENT`], a blocking body [`BLOCKING_CONTENT`].
+async fn write_plain_answer(
+    stream: &mut TcpStream,
+    request: &serde_json::Value,
+    refunds: Option<serde_json::Value>,
+) -> std::io::Result<()> {
+    if request.get("stream").and_then(|s| s.as_bool()) == Some(true) {
+        return write_sse_stream(stream, true, &[STREAM_CONTENT]).await;
+    }
+    write_completion(stream, completion_body(BLOCKING_CONTENT), refunds).await
+}
+
 /// SSE stream whose single tool call arrives in **four** deltas: the id plus
 /// the first half of the function name, the second half of the name, then the
 /// arguments string in two pieces. Nothing is a complete JSON value on its own,
@@ -4348,9 +4228,6 @@ async fn write_sse_tool_stream(
     round: u64,
     extras: bool,
 ) -> std::io::Result<()> {
-    stream.write_all(sse_head().as_bytes()).await?;
-    stream.flush().await?;
-
     let args = tool_arguments(round);
     let (args_a, args_b) = args.split_at(args.len() / 2);
     let (name_a, name_b) = TOOL_NAME.split_at(2);
@@ -4388,22 +4265,15 @@ async fn write_sse_tool_stream(
     merge_into(&mut fn_3, &fn_extra_3);
     call_3["function"] = fn_3;
 
-    let deltas = vec![
-        serde_json::json!({"choices":[{"delta":{"tool_calls":[call_1]}}]}),
-        serde_json::json!({"choices":[{"delta":{"tool_calls":[
-            {"index":0,"function":{"name":name_b}}]}}]}),
-        serde_json::json!({"choices":[{"delta":{"tool_calls":[call_3]}}]}),
-        serde_json::json!({"choices":[{"delta":{"tool_calls":[
-            {"index":0,"function":{"arguments":args_b}}]}}]}),
-        serde_json::json!({"choices":[],"usage":{"prompt_tokens":reported_prompt_tokens(),"completion_tokens":reported_completion_tokens(5)}}),
-    ];
-    for d in deltas {
-        stream.write_all(&sse_event(&d.to_string())).await?;
-    }
-    stream.write_all(&sse_event("[DONE]")).await?;
-    stream.write_all(b"0\r\n\r\n").await?;
-    stream.flush().await?;
-    Ok(())
+    Sse::new()
+        .delta(serde_json::json!({ "tool_calls": [call_1] }))
+        .delta(serde_json::json!({ "tool_calls": [{ "index": 0, "function": { "name": name_b } }] }))
+        .delta(serde_json::json!({ "tool_calls": [call_3] }))
+        .delta(serde_json::json!({ "tool_calls": [{ "index": 0, "function": { "arguments": args_b } }] }))
+        .usage(5)
+        .done()
+        .play(stream)
+        .await
 }
 
 /// The SSE stream a [`StreamScript`] names: its `delta.tool_calls` arrays, one
@@ -4414,8 +4284,6 @@ async fn write_sse_tool_script(
     stream: &mut TcpStream,
     script: StreamScript,
 ) -> std::io::Result<()> {
-    stream.write_all(sse_head().as_bytes()).await?;
-    stream.flush().await?;
     let args = tool_arguments(1);
     let (args_a, args_b) = args.split_at(args.len() / 2);
     let id = tool_call_id(1);
@@ -4455,16 +4323,15 @@ async fn write_sse_tool_script(
             ]),
         ],
     };
-    for calls in chunks {
-        let event = serde_json::json!({"choices":[{"delta":{"tool_calls": calls}}]});
-        stream.write_all(&sse_event(&event.to_string())).await?;
-    }
-    let usage = serde_json::json!({"choices":[],"usage":{"prompt_tokens":reported_prompt_tokens(),"completion_tokens":reported_completion_tokens(5)}});
-    stream.write_all(&sse_event(&usage.to_string())).await?;
-    stream.write_all(&sse_event("[DONE]")).await?;
-    stream.write_all(b"0\r\n\r\n").await?;
-    stream.flush().await?;
-    Ok(())
+    chunks
+        .into_iter()
+        .fold(Sse::new(), |sse, calls| {
+            sse.delta(serde_json::json!({ "tool_calls": calls }))
+        })
+        .usage(5)
+        .done()
+        .play(stream)
+        .await
 }
 
 fn merge_into(target: &mut serde_json::Value, extra: &serde_json::Value) {
@@ -4476,20 +4343,150 @@ fn merge_into(target: &mut serde_json::Value, extra: &serde_json::Value) {
     }
 }
 
-fn sse_head() -> &'static str {
-    "HTTP/1.1 200 OK\r\n\
-     Content-Type: text/event-stream\r\n\
-     Transfer-Encoding: chunked\r\n\
-     Connection: close\r\n\r\n"
+/// A chunked `200 text/event-stream` answer, written out as the steps the
+/// upstream takes. Nothing ends the body unless a step does ([`Self::done`],
+/// [`Self::end`]): a script without one closes the connection under it.
+struct Sse {
+    steps: Vec<Step>,
 }
 
-/// One chunked SSE `data:` event.
-fn sse_event(payload: &str) -> Vec<u8> {
-    let event = format!("data: {payload}\n\n");
-    let mut out = format!("{:x}\r\n", event.len()).into_bytes();
-    out.extend_from_slice(event.as_bytes());
-    out.extend_from_slice(b"\r\n");
-    out
+enum Step {
+    /// One HTTP chunk of the body.
+    Chunk(Vec<u8>),
+    /// Bytes past the chunked framing.
+    Raw(Vec<u8>),
+    /// Everything so far reaches the client, and nothing more until the test
+    /// releases the hold.
+    Hold(StreamHold),
+    Wait(std::time::Duration),
+}
+
+impl Sse {
+    fn new() -> Self {
+        Self { steps: Vec::new() }
+    }
+
+    /// `bytes` of the body as one HTTP chunk, however the events fall in them.
+    fn chunk(mut self, bytes: impl Into<Vec<u8>>) -> Self {
+        self.steps.push(Step::Chunk(bytes.into()));
+        self
+    }
+
+    fn raw(mut self, bytes: &[u8]) -> Self {
+        self.steps.push(Step::Raw(bytes.to_vec()));
+        self
+    }
+
+    fn hold(mut self, hold: &StreamHold) -> Self {
+        self.steps.push(Step::Hold(hold.clone()));
+        self
+    }
+
+    /// Nothing for `ms` milliseconds.
+    fn wait(mut self, ms: u64) -> Self {
+        self.steps
+            .push(Step::Wait(std::time::Duration::from_millis(ms)));
+        self
+    }
+
+    /// One `data:` event.
+    fn event(self, payload: impl std::fmt::Display) -> Self {
+        self.chunk(format!("data: {payload}\n\n"))
+    }
+
+    fn events(self, payloads: impl IntoIterator<Item = impl std::fmt::Display>) -> Self {
+        payloads.into_iter().fold(self, Self::event)
+    }
+
+    /// An event whose one choice carries `delta`.
+    fn delta(self, delta: serde_json::Value) -> Self {
+        self.event(serde_json::json!({ "choices": [{ "delta": delta }] }))
+    }
+
+    fn content(self, text: &str) -> Self {
+        self.delta(serde_json::json!({ "content": text }))
+    }
+
+    /// The event that reports what the completion used.
+    fn usage(self, completion_tokens: i64) -> Self {
+        self.event(usage_event(completion_tokens))
+    }
+
+    /// The event that says the model stopped, with what it used.
+    fn stop(self, completion_tokens: i64) -> Self {
+        let mut event = usage_event(completion_tokens);
+        event["choices"] = serde_json::json!([{ "delta": {}, "finish_reason": "stop" }]);
+        self.event(event)
+    }
+
+    /// The gateway's closing metadata, with the refunds it settled.
+    fn metadata(self, refunds: Option<serde_json::Value>) -> Self {
+        self.event(metadata_event(refunds))
+    }
+
+    /// `[DONE]`, and the end of the body.
+    fn done(self) -> Self {
+        self.event("[DONE]").end()
+    }
+
+    /// The end of the body.
+    fn end(self) -> Self {
+        self.raw(b"0\r\n\r\n")
+    }
+
+    async fn play(self, stream: &mut TcpStream) -> std::io::Result<()> {
+        let head = "HTTP/1.1 200 OK\r\n\
+                    Content-Type: text/event-stream\r\n\
+                    Transfer-Encoding: chunked\r\n\
+                    Connection: close\r\n\r\n";
+        stream.write_all(head.as_bytes()).await?;
+        stream.flush().await?;
+        for step in self.steps {
+            match step {
+                Step::Chunk(bytes) => {
+                    let mut out = format!("{:x}\r\n", bytes.len()).into_bytes();
+                    out.extend_from_slice(&bytes);
+                    out.extend_from_slice(b"\r\n");
+                    stream.write_all(&out).await?;
+                    stream.flush().await?;
+                }
+                Step::Raw(bytes) => stream.write_all(&bytes).await?,
+                Step::Wait(time) => tokio::time::sleep(time).await,
+                Step::Hold(hold) => {
+                    stream.flush().await?;
+                    hold.hold().await;
+                }
+            }
+        }
+        stream.flush().await
+    }
+}
+
+/// `event`, naming the model in the upstream's spelling.
+fn named(mut event: serde_json::Value) -> serde_json::Value {
+    event["model"] = STREAM_WIRE_MODEL.into();
+    event
+}
+
+fn usage_event(completion_tokens: i64) -> serde_json::Value {
+    serde_json::json!({
+        "choices": [],
+        "usage": {
+            "prompt_tokens": reported_prompt_tokens(),
+            "completion_tokens": reported_completion_tokens(completion_tokens),
+        },
+    })
+}
+
+fn metadata_event(refunds: Option<serde_json::Value>) -> serde_json::Value {
+    let mut metadata = serde_json::json!({
+        "object": "eidola.chat.completion.metadata",
+        "id": "chatcmpl-mock",
+    });
+    if let Some(refunds) = refunds {
+        metadata["refunds"] = refunds;
+    }
+    metadata
 }
 
 /// The streaming mock's answer text.
@@ -4520,36 +4517,23 @@ async fn write_sse_length_stream(
     stream: &mut TcpStream,
     content_chunks: &[&str],
 ) -> std::io::Result<()> {
-    let head = "HTTP/1.1 200 OK\r\n\
-                Content-Type: text/event-stream\r\n\
-                Transfer-Encoding: chunked\r\n\
-                Connection: close\r\n\r\n";
-    stream.write_all(head.as_bytes()).await?;
-    stream.flush().await?;
-
-    let reasoning = serde_json::json!({
-        "choices": [{ "delta": { "reasoning": TRUNCATED_REASONING }, "finish_reason": null }]
-    });
-    stream.write_all(&sse_event(&reasoning.to_string())).await?;
-    stream.flush().await?;
-
-    for chunk in content_chunks {
-        let content = serde_json::json!({
-            "choices": [{ "delta": { "content": chunk }, "finish_reason": null }]
-        });
-        stream.write_all(&sse_event(&content.to_string())).await?;
-        stream.flush().await?;
-    }
-
-    let terminal = serde_json::json!({
-        "choices": [{ "delta": {}, "finish_reason": "length", "continuable": true }],
-        "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(CEILING_TOKENS) }
-    });
-    stream.write_all(&sse_event(&terminal.to_string())).await?;
-    stream.write_all(&sse_event("[DONE]")).await?;
-    stream.write_all(b"0\r\n\r\n").await?;
-    stream.flush().await?;
-    Ok(())
+    let delta = |delta: serde_json::Value| serde_json::json!({ "choices": [{ "delta": delta, "finish_reason": null }] });
+    let mut terminal = usage_event(CEILING_TOKENS);
+    terminal["choices"] =
+        serde_json::json!([{ "delta": {}, "finish_reason": "length", "continuable": true }]);
+    Sse::new()
+        .event(delta(
+            serde_json::json!({ "reasoning": TRUNCATED_REASONING }),
+        ))
+        .events(
+            content_chunks
+                .iter()
+                .map(|chunk| delta(serde_json::json!({ "content": chunk }))),
+        )
+        .event(terminal)
+        .done()
+        .play(stream)
+        .await
 }
 
 /// Answer in whichever transport asked: `reasoning`, then `content`, ending
@@ -4604,7 +4588,6 @@ async fn write_ending(
         }
         return write_json(stream, 200, &body.to_string()).await;
     }
-    stream.write_all(sse_head().as_bytes()).await?;
     let mut deltas = Vec::new();
     if !reasoning.is_empty() {
         deltas.push(serde_json::json!({"reasoning_content": reasoning}));
@@ -4616,10 +4599,9 @@ async fn write_ending(
             deltas.push(serde_json::json!({"content": piece}));
         }
     }
-    for delta in deltas {
-        let chunk = serde_json::json!({"choices": [{"delta": delta, "finish_reason": null}]});
-        stream.write_all(&sse_event(&chunk.to_string())).await?;
-    }
+    let chunks = deltas
+        .into_iter()
+        .map(|delta| serde_json::json!({"choices": [{"delta": delta, "finish_reason": null}]}));
     let mut terminal = serde_json::json!({
         "choices": [{ "delta": {}, "finish_reason": finish }],
         "usage": usage,
@@ -4627,11 +4609,12 @@ async fn write_ending(
     if finish == "length" {
         terminal["choices"][0]["continuable"] = serde_json::json!(exact);
     }
-    stream.write_all(&sse_event(&terminal.to_string())).await?;
-    stream.write_all(&sse_event("[DONE]")).await?;
-    stream.write_all(b"0\r\n\r\n").await?;
-    stream.flush().await?;
-    Ok(())
+    Sse::new()
+        .events(chunks)
+        .event(terminal)
+        .done()
+        .play(stream)
+        .await
 }
 
 /// A header-shaped first line a model might mimic (see
@@ -4639,10 +4622,6 @@ async fn write_ending(
 /// anything — strip-on-receipt is shape-based, not identity-based.
 pub const MIMICKED_HEADER: &str = "#a2c3d4e · Gemma4 31b";
 
-/// Write a chunked SSE stream. When `complete`, emits reasoning + one content
-/// delta per entry of `content_chunks`, a usage chunk, and `[DONE]`. When not
-/// complete, emits one partial event and then drops the connection mid-stream
-/// (simulating an abort).
 /// An SSE stream that **ends without ever saying it is over**: reasoning, then
 /// `content_chunks`, then a proper end to the chunked body — and no `[DONE]`,
 /// no `finish_reason`, on any chunk.
@@ -4655,45 +4634,15 @@ async fn write_sse_unterminated_stream(
     stream: &mut TcpStream,
     content_chunks: &[&str],
 ) -> std::io::Result<()> {
-    let head = "HTTP/1.1 200 OK\r\n\
-                Content-Type: text/event-stream\r\n\
-                Transfer-Encoding: chunked\r\n\
-                Connection: close\r\n\r\n";
-    stream.write_all(head.as_bytes()).await?;
-    stream.flush().await?;
-
-    let frame = |payload: String| -> Vec<u8> {
-        let event = format!("data: {payload}\n\n");
-        let mut out = format!("{:x}\r\n", event.len()).into_bytes();
-        out.extend_from_slice(event.as_bytes());
-        out.extend_from_slice(b"\r\n");
-        out
-    };
-
-    let reasoning = serde_json::json!({
-        "choices": [{ "delta": { "reasoning": "thinking…" } }]
-    });
-    stream.write_all(&frame(reasoning.to_string())).await?;
-    stream.flush().await?;
-
-    for chunk in content_chunks {
-        let content = serde_json::json!({
-            "choices": [{ "delta": { "content": chunk } }]
-        });
-        stream.write_all(&frame(content.to_string())).await?;
-        stream.flush().await?;
-    }
-
-    // The body ends properly. No `[DONE]`, and nothing ever named a
-    // `finish_reason` — the connection simply stopped having more to say.
-    stream.write_all(b"0\r\n\r\n").await?;
-    stream.flush().await?;
-    Ok(())
+    let sse = Sse::new().delta(serde_json::json!({ "reasoning": "thinking…" }));
+    content_chunks
+        .iter()
+        .fold(sse, |sse, chunk| sse.content(chunk))
+        .end()
+        .play(stream)
+        .await
 }
 
-/// The server's real streaming close: the ordinary chunks, then one metadata
-/// event carrying the refund, then `[DONE]`. See
-/// [`ChatBehavior::StreamingWithMetadataRefund`].
 /// A response with an arbitrary content type and body — for the shapes that
 /// are not JSON at all.
 async fn write_raw(
@@ -4712,207 +4661,22 @@ async fn write_raw(
     stream.flush().await
 }
 
-/// Each of `events` as one `data:` event, in a chunked `200` stream.
-async fn write_sse_events(stream: &mut TcpStream, events: &[String]) -> std::io::Result<()> {
-    let head = "HTTP/1.1 200 OK\r\n\
-                Content-Type: text/event-stream\r\n\
-                Transfer-Encoding: chunked\r\n\
-                Connection: close\r\n\r\n";
-    stream.write_all(head.as_bytes()).await?;
-    for payload in events {
-        let event = format!("data: {payload}\n\n");
-        stream
-            .write_all(format!("{:x}\r\n", event.len()).as_bytes())
-            .await?;
-        stream.write_all(event.as_bytes()).await?;
-        stream.write_all(b"\r\n").await?;
-    }
-    stream.write_all(b"0\r\n\r\n").await?;
-    stream.flush().await
-}
-
+/// The server's real streaming close: the ordinary chunks, then one metadata
+/// event carrying the refund, then `[DONE]`. See
+/// [`ChatBehavior::StreamingWithMetadataRefund`].
 async fn write_sse_stream_with_metadata(
     stream: &mut TcpStream,
     content_chunks: &[&str],
     refund: Option<serde_json::Value>,
 ) -> std::io::Result<()> {
-    let head = "HTTP/1.1 200 OK\r\n\
-                Content-Type: text/event-stream\r\n\
-                Transfer-Encoding: chunked\r\n\
-                Connection: close\r\n\r\n";
-    stream.write_all(head.as_bytes()).await?;
-    stream.flush().await?;
-
-    let send_event = |payload: String| -> Vec<u8> {
-        let event = format!("data: {payload}\n\n");
-        let mut out = format!("{:x}\r\n", event.len()).into_bytes();
-        out.extend_from_slice(event.as_bytes());
-        out.extend_from_slice(b"\r\n");
-        out
-    };
-
-    for chunk in content_chunks {
-        let content = serde_json::json!({
-            "choices": [{ "delta": { "content": chunk } }]
-        });
-        stream.write_all(&send_event(content.to_string())).await?;
-        stream.flush().await?;
-    }
-    let usage = serde_json::json!({
-        "choices": [],
-        "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) }
-    });
-    stream.write_all(&send_event(usage.to_string())).await?;
-
-    let mut metadata = serde_json::json!({
-        "object": "eidola.chat.completion.metadata",
-        "id": "chatcmpl-mock",
-    });
-    if let Some(refund) = refund {
-        metadata["refunds"] = refund;
-    }
-    stream.write_all(&send_event(metadata.to_string())).await?;
-    stream.write_all(&send_event("[DONE]".to_string())).await?;
-    stream.write_all(b"0\r\n\r\n").await?;
-    stream.flush().await?;
-    Ok(())
-}
-
-/// [`ChatBehavior::StreamingHeld`]: the head and one delta, then the rest of
-/// [`write_sse_stream_with_metadata`]'s answer once `hold` is released.
-async fn write_sse_stream_held(
-    stream: &mut TcpStream,
-    hold: &StreamHold,
-    refund: Option<serde_json::Value>,
-) -> std::io::Result<()> {
-    let head = "HTTP/1.1 200 OK\r\n\
-                Content-Type: text/event-stream\r\n\
-                Transfer-Encoding: chunked\r\n\
-                Connection: close\r\n\r\n";
-    stream.write_all(head.as_bytes()).await?;
-    let send_event = |payload: String| -> Vec<u8> {
-        let event = format!("data: {payload}\n\n");
-        let mut out = format!("{:x}\r\n", event.len()).into_bytes();
-        out.extend_from_slice(event.as_bytes());
-        out.extend_from_slice(b"\r\n");
-        out
-    };
-    let content = serde_json::json!({ "choices": [{ "delta": { "content": STREAM_CONTENT } }] });
-    stream.write_all(&send_event(content.to_string())).await?;
-    stream.flush().await?;
-
-    hold.hold().await;
-
-    let usage = serde_json::json!({
-        "choices": [{ "delta": {}, "finish_reason": "stop" }],
-        "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) }
-    });
-    stream.write_all(&send_event(usage.to_string())).await?;
-    let mut metadata = serde_json::json!({
-        "object": "eidola.chat.completion.metadata",
-        "id": "chatcmpl-mock",
-    });
-    if let Some(refund) = refund {
-        metadata["refunds"] = refund;
-    }
-    stream.write_all(&send_event(metadata.to_string())).await?;
-    stream.write_all(&send_event("[DONE]".to_string())).await?;
-    stream.write_all(b"0\r\n\r\n").await?;
-    stream.flush().await
-}
-
-/// [`ChatBehavior::StreamingRefundThenHeld`]: the answer, then the metadata
-/// event without its terminating blank line, held.
-async fn write_sse_stream_refund_then_held(
-    stream: &mut TcpStream,
-    hold: &StreamHold,
-    refund: Option<serde_json::Value>,
-) -> std::io::Result<()> {
-    let head = "HTTP/1.1 200 OK\r\n\
-                Content-Type: text/event-stream\r\n\
-                Transfer-Encoding: chunked\r\n\
-                Connection: close\r\n\r\n";
-    stream.write_all(head.as_bytes()).await?;
-    let chunk = |bytes: String| -> Vec<u8> {
-        let mut out = format!("{:x}\r\n", bytes.len()).into_bytes();
-        out.extend_from_slice(bytes.as_bytes());
-        out.extend_from_slice(b"\r\n");
-        out
-    };
-    let content = serde_json::json!({ "choices": [{ "delta": { "content": STREAM_CONTENT } }] });
-    stream
-        .write_all(&chunk(format!("data: {content}\n\n")))
-        .await?;
-    let usage = serde_json::json!({
-        "choices": [{ "delta": {}, "finish_reason": "stop" }],
-        "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) }
-    });
-    stream
-        .write_all(&chunk(format!("data: {usage}\n\n")))
-        .await?;
-    let mut metadata = serde_json::json!({
-        "object": "eidola.chat.completion.metadata",
-        "id": "chatcmpl-mock",
-    });
-    if let Some(refund) = refund {
-        metadata["refunds"] = refund;
-    }
-    stream
-        .write_all(&chunk(format!("data: {metadata}")))
-        .await?;
-    stream.flush().await?;
-
-    hold.hold().await;
-
-    stream.write_all(&chunk("\n\n".to_string())).await?;
-    stream
-        .write_all(&chunk("data: [DONE]\n\n".to_string()))
-        .await?;
-    stream.write_all(b"0\r\n\r\n").await?;
-    stream.flush().await
-}
-
-/// [`ChatBehavior::StreamingDoneThenHeld`]: a whole answer, `[DONE]` and
-/// all, and the body's end only once the hold is released.
-async fn write_sse_stream_done_then_held(
-    stream: &mut TcpStream,
-    hold: &StreamHold,
-    refund: Option<serde_json::Value>,
-) -> std::io::Result<()> {
-    let head = "HTTP/1.1 200 OK\r\n\
-                Content-Type: text/event-stream\r\n\
-                Transfer-Encoding: chunked\r\n\
-                Connection: close\r\n\r\n";
-    stream.write_all(head.as_bytes()).await?;
-    let send_event = |payload: String| -> Vec<u8> {
-        let event = format!("data: {payload}\n\n");
-        let mut out = format!("{:x}\r\n", event.len()).into_bytes();
-        out.extend_from_slice(event.as_bytes());
-        out.extend_from_slice(b"\r\n");
-        out
-    };
-    let content = serde_json::json!({ "choices": [{ "delta": { "content": STREAM_CONTENT } }] });
-    stream.write_all(&send_event(content.to_string())).await?;
-    let usage = serde_json::json!({
-        "choices": [{ "delta": {}, "finish_reason": "stop" }],
-        "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) }
-    });
-    stream.write_all(&send_event(usage.to_string())).await?;
-    let mut metadata = serde_json::json!({
-        "object": "eidola.chat.completion.metadata",
-        "id": "chatcmpl-mock",
-    });
-    if let Some(refund) = refund {
-        metadata["refunds"] = refund;
-    }
-    stream.write_all(&send_event(metadata.to_string())).await?;
-    stream.write_all(&send_event("[DONE]".to_string())).await?;
-    stream.flush().await?;
-
-    hold.hold().await;
-
-    stream.write_all(b"0\r\n\r\n").await?;
-    stream.flush().await
+    content_chunks
+        .iter()
+        .fold(Sse::new(), |sse, chunk| sse.content(chunk))
+        .usage(5)
+        .metadata(refund)
+        .done()
+        .play(stream)
+        .await
 }
 
 /// [`ChatBehavior::StreamingCutShortWithRefund`]: deltas, the metadata event
@@ -4922,83 +4686,15 @@ async fn write_sse_cut_short(
     content_chunks: &[&str],
     refund: Option<serde_json::Value>,
 ) -> std::io::Result<()> {
-    let head = "HTTP/1.1 200 OK\r\n\
-                Content-Type: text/event-stream\r\n\
-                Transfer-Encoding: chunked\r\n\
-                Connection: close\r\n\r\n";
-    stream.write_all(head.as_bytes()).await?;
-    let send_event = |payload: String| -> Vec<u8> {
-        let event = format!("data: {payload}\n\n");
-        let mut out = format!("{:x}\r\n", event.len()).into_bytes();
-        out.extend_from_slice(event.as_bytes());
-        out.extend_from_slice(b"\r\n");
-        out
-    };
-    for chunk in content_chunks {
-        let content = serde_json::json!({ "choices": [{ "delta": { "content": chunk } }] });
-        stream.write_all(&send_event(content.to_string())).await?;
-    }
-    let mut metadata = serde_json::json!({
-        "object": "eidola.chat.completion.metadata",
-        "id": "",
-    });
-    if let Some(refund) = refund {
-        metadata["refunds"] = refund;
-    }
-    stream.write_all(&send_event(metadata.to_string())).await?;
-    stream.write_all(b"0\r\n\r\n").await?;
-    stream.flush().await
-}
-
-/// [`ChatBehavior::StreamingMetadataThen`].
-async fn write_sse_metadata_then(
-    stream: &mut TcpStream,
-    refund: Option<serde_json::Value>,
-    end: StreamEnd,
-) -> std::io::Result<()> {
-    let head = "HTTP/1.1 200 OK\r\n\
-                Content-Type: text/event-stream\r\n\
-                Transfer-Encoding: chunked\r\n\
-                Connection: close\r\n\r\n";
-    stream.write_all(head.as_bytes()).await?;
-    let send_event = |payload: String| -> Vec<u8> {
-        let event = format!("data: {payload}\n\n");
-        let mut out = format!("{:x}\r\n", event.len()).into_bytes();
-        out.extend_from_slice(event.as_bytes());
-        out.extend_from_slice(b"\r\n");
-        out
-    };
-    let content = serde_json::json!({ "choices": [{ "delta": { "content": STREAM_CONTENT } }] });
-    stream.write_all(&send_event(content.to_string())).await?;
-    let usage = serde_json::json!({
-        "choices": [],
-        "usage": {
-            "prompt_tokens": reported_prompt_tokens(),
-            "completion_tokens": reported_completion_tokens(5),
-            "completion_tokens_details": { "reasoning_tokens": 3 },
-        }
-    });
-    stream.write_all(&send_event(usage.to_string())).await?;
-    let mut metadata = serde_json::json!({
-        "object": "eidola.chat.completion.metadata",
-        "id": "chatcmpl-mock",
-        "privacy": { "authorization": { "method": "anonymous_credential" } },
-        "verification": {},
-    });
-    if let Some(refund) = refund {
-        metadata["refunds"] = refund;
-    }
-    stream.write_all(&send_event(metadata.to_string())).await?;
-    match end {
-        StreamEnd::Done => {
-            stream.write_all(&send_event("[DONE]".to_string())).await?;
-            stream.write_all(b"0\r\n\r\n").await?;
-        }
-        StreamEnd::Eof => stream.write_all(b"0\r\n\r\n").await?,
-        // Half of a chunk, and the connection closes under it.
-        StreamEnd::Abort => stream.write_all(b"40\r\ndata: {\"cho").await?,
-    }
-    stream.flush().await
+    let mut metadata = metadata_event(refund);
+    metadata["id"] = "".into();
+    content_chunks
+        .iter()
+        .fold(Sse::new(), |sse, chunk| sse.content(chunk))
+        .event(metadata)
+        .end()
+        .play(stream)
+        .await
 }
 
 /// The content [`ChatBehavior::StreamingPadded`] streams, one delta each;
@@ -5015,25 +4711,10 @@ async fn write_padded_sse_stream(
     idle_frames: usize,
 ) -> std::io::Result<()> {
     use eidola_server_gateway::padding::{Framer, StreamEvent};
-    let head = "HTTP/1.1 200 OK\r\n\
-                Content-Type: text/event-stream\r\n\
-                Transfer-Encoding: chunked\r\n\
-                Connection: close\r\n\r\n";
-    stream.write_all(head.as_bytes()).await?;
-    stream.flush().await?;
-
+    // One chunk per frame, as the server's ticks write them.
+    let mut sse = Sse::new();
     let mut framer = Framer::new(eidola_server_gateway::padding::Cadence::CLIENT_FACING.frames);
-    // One write per frame, as the server's ticks write them.
-    async fn tick(stream: &mut TcpStream, framer: &mut Framer) -> std::io::Result<()> {
-        let frame = framer.frame();
-        let mut out = format!("{:x}\r\n", frame.len()).into_bytes();
-        out.extend_from_slice(&frame);
-        out.extend_from_slice(b"\r\n");
-        stream.write_all(&out).await?;
-        stream.flush().await
-    }
-
-    tick(stream, &mut framer).await?;
+    sse = sse.chunk(framer.frame());
     for chunk in content_chunks {
         let content = serde_json::json!({
             "id": "chatcmpl-mock",
@@ -5042,9 +4723,9 @@ async fn write_padded_sse_stream(
             "choices": [{ "index": 0, "delta": { "content": chunk }, "finish_reason": null }]
         });
         framer.push(&StreamEvent::Json(content.to_string()));
-        tick(stream, &mut framer).await?;
+        sse = sse.chunk(framer.frame());
         for _ in 0..idle_frames {
-            tick(stream, &mut framer).await?;
+            sse = sse.chunk(framer.frame());
         }
     }
     let finish = serde_json::json!({
@@ -5062,24 +4743,18 @@ async fn write_padded_sse_stream(
         "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5), "total_tokens": 16 }
     });
     framer.push(&StreamEvent::Json(usage.to_string()));
-    let mut metadata = serde_json::json!({
-        "object": "eidola.chat.completion.metadata",
-        "id": "chatcmpl-mock",
-        // Larger than a frame, as the server's privacy and verification
-        // metadata is, so the event crosses frames.
-        "privacy": { "note": "m".repeat(eidola_server_gateway::padding::FRAME_BYTES) },
+    let mut metadata = metadata_event(refund);
+    // Larger than a frame, as the server's privacy and verification metadata
+    // is, so the event crosses frames.
+    metadata["privacy"] = serde_json::json!({
+        "note": "m".repeat(eidola_server_gateway::padding::FRAME_BYTES),
     });
-    if let Some(refund) = refund {
-        metadata["refunds"] = refund;
-    }
     framer.push(&StreamEvent::Json(metadata.to_string()));
     framer.push(&StreamEvent::Done);
     while framer.backlog() > 0 {
-        tick(stream, &mut framer).await?;
+        sse = sse.chunk(framer.frame());
     }
-    stream.write_all(b"0\r\n\r\n").await?;
-    stream.flush().await?;
-    Ok(())
+    sse.end().play(stream).await
 }
 
 /// A completion as a stream: each choice's reasoning, content and tool calls
@@ -5092,15 +4767,7 @@ async fn write_completion_stream(
     completion: &serde_json::Value,
 ) -> std::io::Result<()> {
     use eidola_server_gateway::padding::{Framer, StreamEvent};
-    let head = "HTTP/1.1 200 OK\r\n\
-                Content-Type: text/event-stream\r\n\
-                Transfer-Encoding: chunked\r\n\
-                Connection: close\r\n\r\n";
-    stream.write_all(head.as_bytes()).await?;
-    if asked.answer_ms > 0 {
-        stream.flush().await?;
-        tokio::time::sleep(std::time::Duration::from_millis(asked.answer_ms)).await;
-    }
+    let sse = Sse::new().wait(asked.answer_ms);
     let chunk = |choices: serde_json::Value| {
         let mut chunk = serde_json::json!({
             "id": "chatcmpl-mock",
@@ -5161,36 +4828,20 @@ async fn write_completion_stream(
         events.push(tail);
     }
     if !asked.gateway {
-        for event in events {
-            stream.write_all(&sse_event(&event.to_string())).await?;
-        }
-        stream.write_all(&sse_event("[DONE]")).await?;
-        stream.write_all(b"0\r\n\r\n").await?;
-        return stream.flush().await;
+        return sse.events(events).done().play(stream).await;
     }
-    let mut metadata = serde_json::json!({
-        "object": "eidola.chat.completion.metadata",
-        "id": "chatcmpl-mock",
-    });
-    if let Some(refunds) = completion.get("refunds") {
-        metadata["refunds"] = refunds.clone();
-    }
-    events.push(metadata);
+    events.push(metadata_event(completion.get("refunds").cloned()));
 
     let mut framer = Framer::new(eidola_server_gateway::padding::Cadence::CLIENT_FACING.frames);
     for event in events {
         framer.push(&StreamEvent::Json(event.to_string()));
     }
     framer.push(&StreamEvent::Done);
+    let mut sse = sse;
     while framer.backlog() > 0 {
-        let frame = framer.frame();
-        let mut out = format!("{:x}\r\n", frame.len()).into_bytes();
-        out.extend_from_slice(&frame);
-        out.extend_from_slice(b"\r\n");
-        stream.write_all(&out).await?;
+        sse = sse.chunk(framer.frame());
     }
-    stream.write_all(b"0\r\n\r\n").await?;
-    stream.flush().await
+    sse.end().play(stream).await
 }
 
 /// See [`ChatBehavior::StreamingPaddedNearReadCeiling`]. The sizes are the
@@ -5199,12 +4850,6 @@ async fn write_padded_near_ceiling(stream: &mut TcpStream) -> std::io::Result<()
     use eidola_server_gateway::padding::{Framer, StreamEvent};
     // Spelled here rather than imported: the mock is the peer.
     const TARGET: usize = 8 * 1024 * 1024 - 4096;
-    let head = "HTTP/1.1 200 OK\r\n\
-                Content-Type: text/event-stream\r\n\
-                Transfer-Encoding: chunked\r\n\
-                Connection: close\r\n\r\n";
-    stream.write_all(head.as_bytes()).await?;
-
     let chunk = |content: &str| {
         serde_json::json!({
             "choices": [{ "index": 0, "delta": { "content": content }, "finish_reason": null }]
@@ -5236,16 +4881,11 @@ async fn write_padded_near_ceiling(stream: &mut TcpStream) -> std::io::Result<()
     contents.push("y".repeat(TARGET - total - overhead));
 
     let mut framer = Framer::new(eidola_server_gateway::padding::Cadence::CLIENT_FACING.frames);
-    let chunked = |frames: &[u8]| {
-        let mut out = format!("{:x}\r\n", frames.len()).into_bytes();
-        out.extend_from_slice(frames);
-        out.extend_from_slice(b"\r\n");
-        out
-    };
+    let mut sse = Sse::new();
     for content in &contents {
         framer.push(&StreamEvent::Json(chunk(content)));
         while framer.backlog() > 0 {
-            stream.write_all(&chunked(&framer.frame())).await?;
+            sse = sse.chunk(framer.frame());
         }
     }
     // The last frames, coalesced: padding, then the tail.
@@ -5260,9 +4900,7 @@ async fn write_padded_near_ceiling(stream: &mut TcpStream) -> std::io::Result<()
     while framer.backlog() > 0 {
         last.extend_from_slice(&framer.frame());
     }
-    stream.write_all(&chunked(&last)).await?;
-    stream.write_all(b"0\r\n\r\n").await?;
-    stream.flush().await
+    sse.chunk(last).end().play(stream).await
 }
 
 /// The metadata stream with each JSON payload split across one `data:` field
@@ -5273,57 +4911,22 @@ async fn write_sse_stream_split_data(
     content_chunks: &[&str],
     refund: Option<serde_json::Value>,
 ) -> std::io::Result<()> {
-    let head = "HTTP/1.1 200 OK\r\n\
-                Content-Type: text/event-stream\r\n\
-                Transfer-Encoding: chunked\r\n\
-                Connection: close\r\n\r\n";
-    stream.write_all(head.as_bytes()).await?;
-    stream.flush().await?;
-
-    let send_event = |payload: &serde_json::Value| -> Vec<u8> {
+    let event = |payload: &serde_json::Value| -> String {
         let pretty = serde_json::to_string_pretty(payload).expect("serialize");
-        let mut event = String::new();
-        for line in pretty.lines() {
-            event.push_str("data: ");
-            event.push_str(line);
-            event.push('\n');
-        }
-        event.push('\n');
-        let mut out = format!("{:x}\r\n", event.len()).into_bytes();
-        out.extend_from_slice(event.as_bytes());
-        out.extend_from_slice(b"\r\n");
-        out
+        let lines: String = pretty.lines().map(|l| format!("data: {l}\n")).collect();
+        lines + "\n"
     };
-
+    let mut sse = Sse::new();
     for chunk in content_chunks {
-        let content = serde_json::json!({
-            "model": STREAM_WIRE_MODEL,
+        sse = sse.chunk(event(&named(serde_json::json!({
             "choices": [{ "delta": { "content": chunk } }]
-        });
-        stream.write_all(&send_event(&content)).await?;
-        stream.flush().await?;
+        }))));
     }
-    let usage = serde_json::json!({
-        "model": STREAM_WIRE_MODEL,
-        "choices": [],
-        "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) }
-    });
-    stream.write_all(&send_event(&usage)).await?;
-    let mut metadata = serde_json::json!({
-        "object": "eidola.chat.completion.metadata",
-        "id": "chatcmpl-mock",
-    });
-    if let Some(refund) = refund {
-        metadata["refunds"] = refund;
-    }
-    stream.write_all(&send_event(&metadata)).await?;
-    let done = "data: [DONE]\n\n";
-    stream
-        .write_all(format!("{:x}\r\n{done}\r\n", done.len()).as_bytes())
-        .await?;
-    stream.write_all(b"0\r\n\r\n").await?;
-    stream.flush().await?;
-    Ok(())
+    sse.chunk(event(&named(usage_event(5))))
+        .chunk(event(&metadata_event(refund)))
+        .done()
+        .play(stream)
+        .await
 }
 
 /// A stream that opens as server-sent events and then never ends an event.
@@ -5333,24 +4936,19 @@ async fn write_sse_stream_split_data(
 /// reader's frame accumulator. Deliberately more than the proxy's per-event
 /// ceiling, which is the whole point: the ceiling is what has to end this.
 async fn write_sse_flood(stream: &mut TcpStream) -> std::io::Result<()> {
-    let head = "HTTP/1.1 200 OK\r\n\
-                Content-Type: text/event-stream\r\n\
-                Transfer-Encoding: chunked\r\n\
-                Connection: close\r\n\r\n";
-    stream.write_all(head.as_bytes()).await?;
-    stream.flush().await?;
-
     let filler = "x".repeat(64 * 1024);
-    stream.write_all(b"6\r\ndata: \r\n").await?;
-    for _ in 0..24 {
-        let framed = format!("{:x}\r\n{filler}\r\n", filler.len());
-        stream.write_all(framed.as_bytes()).await?;
-        stream.flush().await?;
-    }
-    stream.write_all(b"0\r\n\r\n").await?;
-    stream.flush().await
+    (0..24)
+        .fold(Sse::new().chunk("data: "), |sse, _| {
+            sse.chunk(filler.as_str())
+        })
+        .end()
+        .play(stream)
+        .await
 }
 
+/// The ordinary answer: reasoning, one content delta per entry of
+/// `content_chunks`, usage and `[DONE]`. Not `complete`, it is one event and
+/// then a dropped connection.
 async fn write_sse_stream(
     stream: &mut TcpStream,
     complete: bool,
@@ -5368,53 +4966,17 @@ async fn write_sse_stream_reasoning(
     reasoning_delta: serde_json::Value,
     content_chunks: &[&str],
 ) -> std::io::Result<()> {
-    let head = "HTTP/1.1 200 OK\r\n\
-                Content-Type: text/event-stream\r\n\
-                Transfer-Encoding: chunked\r\n\
-                Connection: close\r\n\r\n";
-    stream.write_all(head.as_bytes()).await?;
-    stream.flush().await?;
-
-    let send_event = |payload: String| -> Vec<u8> {
-        let event = format!("data: {payload}\n\n");
-        let mut out = format!("{:x}\r\n", event.len()).into_bytes();
-        out.extend_from_slice(event.as_bytes());
-        out.extend_from_slice(b"\r\n");
-        out
-    };
-
-    // First a reasoning delta, then content.
-    let reasoning = serde_json::json!({
-        "choices": [{ "delta": reasoning_delta }]
-    });
-    stream.write_all(&send_event(reasoning.to_string())).await?;
-    stream.flush().await?;
-
+    let sse = Sse::new().delta(reasoning_delta);
     if !complete {
-        // Abort: drop the connection mid-stream without a terminating chunk.
-        return Ok(());
+        return sse.play(stream).await;
     }
-
-    for chunk in content_chunks {
-        let content = serde_json::json!({
-            "choices": [{ "delta": { "content": chunk } }]
-        });
-        stream.write_all(&send_event(content.to_string())).await?;
-        stream.flush().await?;
-    }
-
-    let usage = serde_json::json!({
-        "choices": [],
-        "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) }
-    });
-    stream.write_all(&send_event(usage.to_string())).await?;
-
-    stream.write_all(&send_event("[DONE]".to_string())).await?;
-
-    // Terminating zero-length chunk.
-    stream.write_all(b"0\r\n\r\n").await?;
-    stream.flush().await?;
-    Ok(())
+    content_chunks
+        .iter()
+        .fold(sse, |sse, chunk| sse.content(chunk))
+        .usage(5)
+        .done()
+        .play(stream)
+        .await
 }
 
 /// [`write_sse_stream`]'s happy path with a line ending the caller names.
@@ -5434,59 +4996,29 @@ async fn write_sse_stream_with_terminator(
     content_chunks: &[&str],
     eol: &str,
 ) -> std::io::Result<()> {
-    let head = "HTTP/1.1 200 OK\r\n\
-                Content-Type: text/event-stream\r\n\
-                Transfer-Encoding: chunked\r\n\
-                Connection: close\r\n\r\n";
-    stream.write_all(head.as_bytes()).await?;
-    stream.flush().await?;
-
-    let send_event = |id: usize, payload: String| -> Vec<u8> {
-        let event = format!("id: {id}{eol}data: {payload}{eol}{eol}");
-        let mut out = format!("{:x}\r\n", event.len()).into_bytes();
-        out.extend_from_slice(event.as_bytes());
-        out.extend_from_slice(b"\r\n");
-        out
-    };
-
     // Each payload names the model the *upstream* calls it, which is what makes
     // a per-event assertion possible downstream: the proxy rewrites that field
     // to the canonical id, and it can only do so on a payload it found.
-    let reasoning = serde_json::json!({
-        "model": STREAM_WIRE_MODEL,
+    let mut payloads = vec![named(serde_json::json!({
         "choices": [{ "delta": { "reasoning": "thinking…" } }]
-    });
-    stream
-        .write_all(&send_event(0, reasoning.to_string()))
-        .await?;
-    stream.flush().await?;
-
-    for (index, chunk) in content_chunks.iter().enumerate() {
-        let content = serde_json::json!({
-            "model": STREAM_WIRE_MODEL,
-            "choices": [{ "delta": { "content": chunk } }]
-        });
-        stream
-            .write_all(&send_event(index + 1, content.to_string()))
-            .await?;
-        stream.flush().await?;
-    }
-
-    let next = content_chunks.len() + 1;
-    let usage = serde_json::json!({
-        "model": STREAM_WIRE_MODEL,
-        "choices": [],
-        "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) }
-    });
-    stream
-        .write_all(&send_event(next, usage.to_string()))
-        .await?;
-    stream
-        .write_all(&send_event(next + 1, "[DONE]".to_string()))
-        .await?;
-    stream.write_all(b"0\r\n\r\n").await?;
-    stream.flush().await?;
-    Ok(())
+    }))];
+    payloads.extend(
+        content_chunks.iter().map(|chunk| {
+            named(serde_json::json!({ "choices": [{ "delta": { "content": chunk } }] }))
+        }),
+    );
+    payloads.push(named(usage_event(5)));
+    payloads
+        .iter()
+        .map(|payload| payload.to_string())
+        .chain(["[DONE]".to_string()])
+        .enumerate()
+        .fold(Sse::new(), |sse, (id, payload)| {
+            sse.chunk(format!("id: {id}{eol}data: {payload}{eol}{eol}"))
+        })
+        .end()
+        .play(stream)
+        .await
 }
 
 /// [`ChatBehavior::OkStreamingOneBytePerChunk`]: a comment event of
@@ -5501,26 +5033,13 @@ async fn write_sse_stream_one_byte_per_chunk(
     stream: &mut TcpStream,
     comment_bytes: usize,
 ) -> std::io::Result<()> {
-    let head = "HTTP/1.1 200 OK\r\n\
-                Content-Type: text/event-stream\r\n\
-                Transfer-Encoding: chunked\r\n\
-                Connection: close\r\n\r\n";
-    stream.write_all(head.as_bytes()).await?;
-    stream.flush().await?;
-
-    let reasoning = serde_json::json!({
-        "model": STREAM_WIRE_MODEL,
+    let reasoning = named(serde_json::json!({
         "choices": [{ "delta": { "reasoning": "thinking…" } }]
-    });
-    let content = serde_json::json!({
-        "model": STREAM_WIRE_MODEL,
+    }));
+    let content = named(serde_json::json!({
         "choices": [{ "delta": { "content": STREAM_CONTENT } }]
-    });
-    let usage = serde_json::json!({
-        "model": STREAM_WIRE_MODEL,
-        "choices": [],
-        "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) }
-    });
+    }));
+    let usage = named(usage_event(5));
     let mut body = Vec::new();
     body.extend_from_slice(b": ");
     body.resize(comment_bytes.max(2), b'x');
@@ -5540,15 +5059,13 @@ async fn write_sse_stream_one_byte_per_chunk(
         body.extend_from_slice(format!("id: {id}\r\ndata: {payload}{end}").as_bytes());
     }
 
-    let mut framed = Vec::with_capacity(body.len() * 6 + 5);
+    let mut framed = Vec::with_capacity(body.len() * 6);
     for byte in body {
         framed.extend_from_slice(b"1\r\n");
         framed.push(byte);
         framed.extend_from_slice(b"\r\n");
     }
-    framed.extend_from_slice(b"0\r\n\r\n");
-    stream.write_all(&framed).await?;
-    stream.flush().await
+    Sse::new().raw(&framed).end().play(stream).await
 }
 
 /// The worst-case cost of `request` under the catalog row it names, as the
