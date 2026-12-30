@@ -4776,10 +4776,8 @@ mod tests {
 
     // --- Client mode, driven through `run` --------------------------------
 
-    use eidola_app_core::ipc::{
-        AccountCheckoutResult, FrameReader, HelloResult, PROTOCOL_VERSION, Request, Response,
-        decode_request, encode_line, socket_path,
-    };
+    use crate::fake_app::FakeApp;
+    use eidola_app_core::ipc::{AccountCheckoutResult, Request, Response};
     use std::sync::{Arc, Mutex};
 
     fn profile(dir: &std::path::Path) -> Profile {
@@ -5016,7 +5014,7 @@ mod tests {
     #[test]
     fn backend_list_shows_tors_status_when_anything_resolves_to_it() {
         use eidola_app_core::{BackendTransport as T, TransportSetting as S};
-        for (setting, profile, resolved, asks) in [
+        for (setting, default, resolved, asks) in [
             (S::Default, T::Direct, T::Direct, false),
             (S::Default, T::Tor, T::Tor, true),
             (S::DIRECT, T::Tor, T::Direct, true),
@@ -5036,7 +5034,7 @@ mod tests {
                 resolved_transport: resolved.clone(),
                 created_at: 0,
             };
-            let answered = profile.clone();
+            let answered = default.clone();
             let app = FakeApp::start(dir.path(), move |request| match request.verb.as_str() {
                 "backend.list" => vec![Response::end(
                     request.id,
@@ -5063,7 +5061,7 @@ mod tests {
             if asks {
                 expected.push("tor.status");
             }
-            assert_eq!(app.verbs(), expected, "{setting} under {profile}");
+            assert_eq!(app.verbs(), expected, "{setting} under {default}");
         }
     }
 
