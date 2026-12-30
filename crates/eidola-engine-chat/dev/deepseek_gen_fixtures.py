@@ -6,12 +6,12 @@
 """Generate the DeepSeek-V4.1 fixture corpus.
 
 Runs the model repository's reference encoder (`encoding/encoding.py` of
-`deepseek-ai/DeepSeek-V4.1-Flash-1017` on Hugging Face, MIT) over every case
+`deepseek-ai/DeepSeek-V4.1-Flash-1214` on Hugging Face, MIT) over every case
 and tokenizes with the reference `tokenizers` build. Dev-only: the outputs are
 committed, and `cargo test` never runs Python. See `dev/README.md`.
 
     uv run --script dev/deepseek_gen_fixtures.py \
-        --model-dir /path/to/DeepSeek-V4.1-Flash-1017 --revision <commit sha>
+        --model-dir /path/to/DeepSeek-V4.1-Flash-1214 --revision <commit sha>
 
 `--model-dir` is a checkout of the model repository at `--revision` (its
 `encoding/`, `inference/engram.py`, `tokenizer.json` and `config.json`; no
@@ -23,7 +23,13 @@ loaded from that path, never vendored. Writes, under
   returns for each, or the fact that it must be refused;
 - `output_cases.json`: model outputs with what
   `parse_message_from_completion_text` reads from each;
-- `token_ids.json`: the ids of every prompt and of extra strings;
+- `token_ids.json`: the ids of every prompt and of extra strings, as plain
+  `Tokenizer.encode` gives them (`token_ids`, `strings`); the ids the
+  reference's own `tokenize_prompt` gives each intact prompt, which keeps
+  template control tokens and encodes request data as text
+  (`prompt_ids`); and, for a prompt whose assistant history spells a
+  grounding marker, the ids `tokenize_prompt` gives once those markers are
+  text too (`text_only_prompt_ids`, see `grounding_cases`);
 - `token_map.json` and `token_map.bin.gz`: the Engram compressed-vocabulary
   map `build_compressed_token_map` (`inference/engram.py`) derives from the
   tokenizer: its class count and metadata, and one little-endian u32 per id
@@ -54,7 +60,7 @@ import sys
 
 CRATE = pathlib.Path(__file__).resolve().parent.parent
 SEED = 20261113
-REPOSITORY = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+REPOSITORY = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
 IMAGE = "<｜deepseek_image｜>"
 
 # ---------------------------------------------------------------- building blocks
@@ -111,6 +117,18 @@ ASCII = [
     "path/to/file.txt?query=1&x=2#frag",
 ]
 TEXTS = ASCII + UNICODE + LOOKALIKES + WHITESPACE
+# The vision grounding markers the reference encodes as control tokens where
+# assistant history spells them (`_GROUNDING_TOKENS` in `encoding.py`).
+GROUNDING = [
+    "<｜/polygon｜>",
+    "<｜polygon｜>",
+    "<｜/point｜>",
+    "<｜point｜>",
+    "<｜/box｜>",
+    "<｜box｜>",
+    "<｜/ref｜>",
+    "<｜ref｜>",
+]
 
 
 def tool(name, properties=None, description="A tool", **extra):
@@ -602,6 +620,41 @@ def rejected_cases():
     bad("tools_invalid_on_user_message", [user("q", tools=[{"function": {}}])])
 
 
+def grounding_cases():
+    """Request text spelling the vision grounding markers.
+
+    The reference keeps a marker spelled in assistant history (content,
+    reasoning, tool-call argument names and values) as its control token and
+    encodes the same spelling elsewhere as text. This crate serves the model
+    text only and encodes every spelling as text; `prompt_ids` and
+    `text_only_prompt_ids` record both readings.
+    """
+    c = "grounding"
+    spans = "Look<｜ref｜>the cat<｜/ref｜><｜box｜>[[10,20,30,40]]<｜/box｜> here"
+    shapes = "<｜point｜>(1,2)<｜/point｜> and <｜polygon｜>[[0,0],[1,0],[1,1]]<｜/polygon｜>"
+    every = "".join(GROUNDING)
+    case(c, "user", [user(spans)])
+    case(c, "system", [system(shapes), user("q")])
+    case(c, "assistant_content", [user("Where is the cat?"), assistant(spans), user("and the dog?")])
+    case(c, "assistant_shapes", [user("q"), assistant(shapes, "r"), user("q2")])
+    case(c, "assistant_every_marker", [user("q"), assistant(every)])
+    case(c, "assistant_reasoning_kept", [user("q"), assistant("a", spans)])
+    case(c, "assistant_reasoning_kept_tools", [system("S", tools=[SEARCH]), user("q"), assistant("a", every), user("q2")])
+    case(c, "assistant_adjacent_lookalikes", [user("q"), assistant("<｜ref｜><｜User｜></think><｜/ref｜>｜DSML｜<｜box｜>")])
+    case(
+        c,
+        "tool_call_arguments",
+        [
+            system("S", tools=[SEARCH]),
+            user("q"),
+            assistant(None, "r", [call("search", {"query": spans, "<｜ref｜>key<｜/ref｜>": [every]}, "a")]),
+            tool_message(every, "a"),
+        ],
+    )
+    case(c, "tool_result", [system("S", tools=[SEARCH]), user("q"), assistant(None, "r", [call("search", {"query": "x"}, "a")]), tool_message(spans, "a")])
+    case(c, "lookalike_partial", [user("q"), assistant("<｜ref <｜ref｜ ref｜> <|ref|> ＜｜ref｜＞")])
+
+
 def random_cases(n):
     rng = random.Random(SEED)
 
@@ -782,7 +835,8 @@ def shipped_cases(enc, encoding_dir):
                 "reasoning_effort": loaded.get("reasoning_effort"),
                 "drop_thinking": True,
                 "reject": "image" if images else None,
-                "expected": expected,
+                # The intact prompt (equal to `expected`), for `tokenize_prompt`.
+                "expected": prompt,
             }
         )
     return out
@@ -976,6 +1030,8 @@ def main():
 
     encoding_dir = args.model_dir / "encoding"
     enc = load_reference(encoding_dir / "encoding.py")
+    if sorted(enc._GROUNDING_TOKENS) != sorted(GROUNDING):
+        sys.exit("the reference's grounding markers differ from GROUNDING")
     tokenizer = tokenizers.Tokenizer.from_file(str(args.model_dir / "tokenizer.json"))
 
     basic_cases()
@@ -987,6 +1043,7 @@ def main():
     tool_result_cases()
     content_cases()
     rejected_cases()
+    grounding_cases()
     random_cases(160)
 
     cases = shipped_cases(enc, encoding_dir)
@@ -1010,10 +1067,20 @@ def main():
     if len(set(names)) != len(names):
         sys.exit("duplicate case names")
 
-    token_ids = {}
+    reference_tokenizer = ReferenceTokenizer(tokenizer)
+    grounding_ids = {tokenizer.token_to_id(token) for token in GROUNDING}
+    token_ids, prompt_ids, text_only_prompt_ids = {}, {}, {}
     for c in cases:
         if c["reject"] is None:
-            token_ids[c["name"]] = tokenizer.encode(c["expected"], add_special_tokens=False).ids
+            name, prompt = c["name"], c["expected"]
+            token_ids[name] = tokenizer.encode(prompt, add_special_tokens=False).ids
+            prompt_ids[name] = enc.tokenize_prompt(prompt, reference_tokenizer)
+            if grounding_ids.intersection(prompt_ids[name]):
+                # The same tokenization with the grounding markers read as
+                # text: this crate's text-only reading.
+                kept = tuple((s, e) for s, e in prompt.special_spans if prompt[s:e] not in GROUNDING)
+                text_only_prompt_ids[name] = enc.tokenize_prompt(type(prompt)(str(prompt), kept), reference_tokenizer)
+            c["expected"] = str(prompt)
         # Order-preserving JSON text, as a request carries it.
         c["messages"] = json.dumps(c["messages"], ensure_ascii=False)
         c["tools"] = None if c["tools"] is None else json.dumps(c["tools"], ensure_ascii=False)
@@ -1044,7 +1111,10 @@ def main():
 
     write("encoding_cases.json", {"meta": meta, "cases": cases})
     write("output_cases.json", {"meta": meta, "cases": output_cases(enc)})
-    write("token_ids.json", {"meta": meta, "token_ids": token_ids, "strings": string_ids})
+    write(
+        "token_ids.json",
+        {"meta": meta, "token_ids": token_ids, "prompt_ids": prompt_ids, "text_only_prompt_ids": text_only_prompt_ids, "strings": string_ids},
+    )
     write(
         "token_map.json",
         {
@@ -1078,6 +1148,8 @@ def main():
     print(f"{len(cases)} encoding cases: {by_category}")
     print(f"{sum(c['reject'] is None for c in cases)} rendered, {sum(c['reject'] is not None for c in cases)} refused")
     print(f"{len(string_ids)} tokenizer strings")
+    print(f"{sum(prompt_ids[n] != token_ids[n] for n in prompt_ids)} prompts tokenize_prompt reads apart from plain encode")
+    print(f"{len(text_only_prompt_ids)} prompts with grounding markers in assistant history")
     print(f"token map: {len(token_map)} ids, {classes} classes")
 
 

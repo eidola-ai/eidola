@@ -31,6 +31,12 @@ def main() -> None:
     parser.add_argument("--reuse", type=Path, help="another fetched truncation whose tensors are copied, not fetched again")
     opts = parser.parse_args()
     t = truncated.TRUNCATIONS[opts.truncation]
+    if not upstream.LIST["truncations"][opts.truncation]:
+        # Refuse before fetching: nothing fetched could be checked.
+        sys.exit(
+            f"REFUSED no re-pack of the {opts.truncation} truncation is recorded for {truncated.REPO}@{truncated.REVISION} "
+            "(README.md, Recorded hashes)"
+        )
     opts.dir.mkdir(parents=True, exist_ok=True)
     for name in ("config.json", "tokenizer.json"):
         (opts.dir / name).write_bytes(upstream.check_bytes(name, truncated.get(name)))

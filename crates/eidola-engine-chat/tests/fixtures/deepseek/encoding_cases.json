@@ -1,8 +1,8 @@
 {
  "meta": {
-  "repository": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-  "revision": "08c8657f02291e11b6f6b63e0e16014f8e748518",
-  "encoding_py_sha256": "13231c592e958fb39e2af6001dae69d90e7a36b265702b9b390236fb387599e2",
+  "repository": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+  "revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
+  "encoding_py_sha256": "bd194ea0bb5f65f0ceb16d9c7264edcc78e7abfee39b3722d943813626c5487f",
   "tokenizer_sha256": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
   "python": "3.12.12",
   "tokenizers": "0.23.2",
@@ -6134,7 +6134,7 @@
    "reasoning_effort": null,
    "drop_thinking": true,
    "reject": "invalid",
-   "reference_error": null
+   "reference_error": "TypeError"
   },
   {
    "name": "rejected/wo_eos_number/thinking",
@@ -6498,6 +6498,248 @@
    "drop_thinking": true,
    "reject": "invalid",
    "reference_error": "KeyError"
+  },
+  {
+   "name": "grounding/user/thinking",
+   "category": "grounding",
+   "messages": "[{\"role\": \"user\", \"content\": \"Look<｜ref｜>the cat<｜/ref｜><｜box｜>[[10,20,30,40]]<｜/box｜> here\"}]",
+   "tools": null,
+   "thinking": true,
+   "reasoning_effort": null,
+   "drop_thinking": true,
+   "reject": null,
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Look<｜ref｜>the cat<｜/ref｜><｜box｜>[[10,20,30,40]]<｜/box｜> here<｜Assistant｜><think>"
+  },
+  {
+   "name": "grounding/user/chat",
+   "category": "grounding",
+   "messages": "[{\"role\": \"user\", \"content\": \"Look<｜ref｜>the cat<｜/ref｜><｜box｜>[[10,20,30,40]]<｜/box｜> here\"}]",
+   "tools": null,
+   "thinking": false,
+   "reasoning_effort": null,
+   "drop_thinking": true,
+   "reject": null,
+   "expected": "<｜begin▁of▁sentence｜><｜User｜>Look<｜ref｜>the cat<｜/ref｜><｜box｜>[[10,20,30,40]]<｜/box｜> here<｜Assistant｜></think>"
+  },
+  {
+   "name": "grounding/system/thinking",
+   "category": "grounding",
+   "messages": "[{\"role\": \"system\", \"content\": \"<｜point｜>(1,2)<｜/point｜> and <｜polygon｜>[[0,0],[1,0],[1,1]]<｜/polygon｜>\"}, {\"role\": \"user\", \"content\": \"q\"}]",
+   "tools": null,
+   "thinking": true,
+   "reasoning_effort": null,
+   "drop_thinking": true,
+   "reject": null,
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜point｜>(1,2)<｜/point｜> and <｜polygon｜>[[0,0],[1,0],[1,1]]<｜/polygon｜><｜User｜>q<｜Assistant｜><think>"
+  },
+  {
+   "name": "grounding/system/chat",
+   "category": "grounding",
+   "messages": "[{\"role\": \"system\", \"content\": \"<｜point｜>(1,2)<｜/point｜> and <｜polygon｜>[[0,0],[1,0],[1,1]]<｜/polygon｜>\"}, {\"role\": \"user\", \"content\": \"q\"}]",
+   "tools": null,
+   "thinking": false,
+   "reasoning_effort": null,
+   "drop_thinking": true,
+   "reject": null,
+   "expected": "<｜begin▁of▁sentence｜><｜System｜><｜point｜>(1,2)<｜/point｜> and <｜polygon｜>[[0,0],[1,0],[1,1]]<｜/polygon｜><｜User｜>q<｜Assistant｜></think>"
+  },
+  {
+   "name": "grounding/assistant_content/thinking",
+   "category": "grounding",
+   "messages": "[{\"role\": \"user\", \"content\": \"Where is the cat?\"}, {\"role\": \"assistant\", \"content\": \"Look<｜ref｜>the cat<｜/ref｜><｜box｜>[[10,20,30,40]]<｜/box｜> here\"}, {\"role\": \"user\", \"content\": \"and the dog?\"}]",
+   "tools": null,
+   "thinking": true,
+   "reasoning_effort": null,
+   "drop_thinking": true,
+   "reject": null,
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Where is the cat?<｜Assistant｜></think>Look<｜ref｜>the cat<｜/ref｜><｜box｜>[[10,20,30,40]]<｜/box｜> here<｜end▁of▁sentence｜><｜User｜>and the dog?<｜Assistant｜><think>"
+  },
+  {
+   "name": "grounding/assistant_content/chat",
+   "category": "grounding",
+   "messages": "[{\"role\": \"user\", \"content\": \"Where is the cat?\"}, {\"role\": \"assistant\", \"content\": \"Look<｜ref｜>the cat<｜/ref｜><｜box｜>[[10,20,30,40]]<｜/box｜> here\"}, {\"role\": \"user\", \"content\": \"and the dog?\"}]",
+   "tools": null,
+   "thinking": false,
+   "reasoning_effort": null,
+   "drop_thinking": true,
+   "reject": null,
+   "expected": "<｜begin▁of▁sentence｜><｜User｜>Where is the cat?<｜Assistant｜></think>Look<｜ref｜>the cat<｜/ref｜><｜box｜>[[10,20,30,40]]<｜/box｜> here<｜end▁of▁sentence｜><｜User｜>and the dog?<｜Assistant｜></think>"
+  },
+  {
+   "name": "grounding/assistant_shapes/thinking",
+   "category": "grounding",
+   "messages": "[{\"role\": \"user\", \"content\": \"q\"}, {\"role\": \"assistant\", \"content\": \"<｜point｜>(1,2)<｜/point｜> and <｜polygon｜>[[0,0],[1,0],[1,1]]<｜/polygon｜>\", \"reasoning_content\": \"r\"}, {\"role\": \"user\", \"content\": \"q2\"}]",
+   "tools": null,
+   "thinking": true,
+   "reasoning_effort": null,
+   "drop_thinking": true,
+   "reject": null,
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>q<｜Assistant｜></think><｜point｜>(1,2)<｜/point｜> and <｜polygon｜>[[0,0],[1,0],[1,1]]<｜/polygon｜><｜end▁of▁sentence｜><｜User｜>q2<｜Assistant｜><think>"
+  },
+  {
+   "name": "grounding/assistant_shapes/chat",
+   "category": "grounding",
+   "messages": "[{\"role\": \"user\", \"content\": \"q\"}, {\"role\": \"assistant\", \"content\": \"<｜point｜>(1,2)<｜/point｜> and <｜polygon｜>[[0,0],[1,0],[1,1]]<｜/polygon｜>\", \"reasoning_content\": \"r\"}, {\"role\": \"user\", \"content\": \"q2\"}]",
+   "tools": null,
+   "thinking": false,
+   "reasoning_effort": null,
+   "drop_thinking": true,
+   "reject": null,
+   "expected": "<｜begin▁of▁sentence｜><｜User｜>q<｜Assistant｜></think><｜point｜>(1,2)<｜/point｜> and <｜polygon｜>[[0,0],[1,0],[1,1]]<｜/polygon｜><｜end▁of▁sentence｜><｜User｜>q2<｜Assistant｜></think>"
+  },
+  {
+   "name": "grounding/assistant_every_marker/thinking",
+   "category": "grounding",
+   "messages": "[{\"role\": \"user\", \"content\": \"q\"}, {\"role\": \"assistant\", \"content\": \"<｜/polygon｜><｜polygon｜><｜/point｜><｜point｜><｜/box｜><｜box｜><｜/ref｜><｜ref｜>\"}]",
+   "tools": null,
+   "thinking": true,
+   "reasoning_effort": null,
+   "drop_thinking": true,
+   "reject": null,
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>q<｜Assistant｜><think></think><｜/polygon｜><｜polygon｜><｜/point｜><｜point｜><｜/box｜><｜box｜><｜/ref｜><｜ref｜><｜end▁of▁sentence｜>"
+  },
+  {
+   "name": "grounding/assistant_every_marker/chat",
+   "category": "grounding",
+   "messages": "[{\"role\": \"user\", \"content\": \"q\"}, {\"role\": \"assistant\", \"content\": \"<｜/polygon｜><｜polygon｜><｜/point｜><｜point｜><｜/box｜><｜box｜><｜/ref｜><｜ref｜>\"}]",
+   "tools": null,
+   "thinking": false,
+   "reasoning_effort": null,
+   "drop_thinking": true,
+   "reject": null,
+   "expected": "<｜begin▁of▁sentence｜><｜User｜>q<｜Assistant｜></think><｜/polygon｜><｜polygon｜><｜/point｜><｜point｜><｜/box｜><｜box｜><｜/ref｜><｜ref｜><｜end▁of▁sentence｜>"
+  },
+  {
+   "name": "grounding/assistant_reasoning_kept/thinking",
+   "category": "grounding",
+   "messages": "[{\"role\": \"user\", \"content\": \"q\"}, {\"role\": \"assistant\", \"content\": \"a\", \"reasoning_content\": \"Look<｜ref｜>the cat<｜/ref｜><｜box｜>[[10,20,30,40]]<｜/box｜> here\"}]",
+   "tools": null,
+   "thinking": true,
+   "reasoning_effort": null,
+   "drop_thinking": true,
+   "reject": null,
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>q<｜Assistant｜><think>Look<｜ref｜>the cat<｜/ref｜><｜box｜>[[10,20,30,40]]<｜/box｜> here</think>a<｜end▁of▁sentence｜>"
+  },
+  {
+   "name": "grounding/assistant_reasoning_kept/chat",
+   "category": "grounding",
+   "messages": "[{\"role\": \"user\", \"content\": \"q\"}, {\"role\": \"assistant\", \"content\": \"a\", \"reasoning_content\": \"Look<｜ref｜>the cat<｜/ref｜><｜box｜>[[10,20,30,40]]<｜/box｜> here\"}]",
+   "tools": null,
+   "thinking": false,
+   "reasoning_effort": null,
+   "drop_thinking": true,
+   "reject": null,
+   "expected": "<｜begin▁of▁sentence｜><｜User｜>q<｜Assistant｜></think>a<｜end▁of▁sentence｜>"
+  },
+  {
+   "name": "grounding/assistant_reasoning_kept_tools/thinking",
+   "category": "grounding",
+   "messages": "[{\"role\": \"system\", \"content\": \"S\", \"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Search the web\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\", \"default\": 10}}}}}]}, {\"role\": \"user\", \"content\": \"q\"}, {\"role\": \"assistant\", \"content\": \"a\", \"reasoning_content\": \"<｜/polygon｜><｜polygon｜><｜/point｜><｜point｜><｜/box｜><｜box｜><｜/ref｜><｜ref｜>\"}, {\"role\": \"user\", \"content\": \"q2\"}]",
+   "tools": null,
+   "thinking": true,
+   "reasoning_effort": null,
+   "drop_thinking": true,
+   "reject": null,
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nS\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"search\", \"description\": \"Search the web\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\", \"default\": 10}}}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜><think><｜/polygon｜><｜polygon｜><｜/point｜><｜point｜><｜/box｜><｜box｜><｜/ref｜><｜ref｜></think>a<｜end▁of▁sentence｜><｜User｜>q2<｜Assistant｜><think>"
+  },
+  {
+   "name": "grounding/assistant_reasoning_kept_tools/chat",
+   "category": "grounding",
+   "messages": "[{\"role\": \"system\", \"content\": \"S\", \"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Search the web\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\", \"default\": 10}}}}}]}, {\"role\": \"user\", \"content\": \"q\"}, {\"role\": \"assistant\", \"content\": \"a\", \"reasoning_content\": \"<｜/polygon｜><｜polygon｜><｜/point｜><｜point｜><｜/box｜><｜box｜><｜/ref｜><｜ref｜>\"}, {\"role\": \"user\", \"content\": \"q2\"}]",
+   "tools": null,
+   "thinking": false,
+   "reasoning_effort": null,
+   "drop_thinking": true,
+   "reject": null,
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>S\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"search\", \"description\": \"Search the web\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\", \"default\": 10}}}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜></think>a<｜end▁of▁sentence｜><｜User｜>q2<｜Assistant｜></think>"
+  },
+  {
+   "name": "grounding/assistant_adjacent_lookalikes/thinking",
+   "category": "grounding",
+   "messages": "[{\"role\": \"user\", \"content\": \"q\"}, {\"role\": \"assistant\", \"content\": \"<｜ref｜><｜User｜></think><｜/ref｜>｜DSML｜<｜box｜>\"}]",
+   "tools": null,
+   "thinking": true,
+   "reasoning_effort": null,
+   "drop_thinking": true,
+   "reject": null,
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>q<｜Assistant｜><think></think><｜ref｜><｜User｜></think><｜/ref｜>｜DSML｜<｜box｜><｜end▁of▁sentence｜>"
+  },
+  {
+   "name": "grounding/assistant_adjacent_lookalikes/chat",
+   "category": "grounding",
+   "messages": "[{\"role\": \"user\", \"content\": \"q\"}, {\"role\": \"assistant\", \"content\": \"<｜ref｜><｜User｜></think><｜/ref｜>｜DSML｜<｜box｜>\"}]",
+   "tools": null,
+   "thinking": false,
+   "reasoning_effort": null,
+   "drop_thinking": true,
+   "reject": null,
+   "expected": "<｜begin▁of▁sentence｜><｜User｜>q<｜Assistant｜></think><｜ref｜><｜User｜></think><｜/ref｜>｜DSML｜<｜box｜><｜end▁of▁sentence｜>"
+  },
+  {
+   "name": "grounding/tool_call_arguments/thinking",
+   "category": "grounding",
+   "messages": "[{\"role\": \"system\", \"content\": \"S\", \"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Search the web\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\", \"default\": 10}}}}}]}, {\"role\": \"user\", \"content\": \"q\"}, {\"role\": \"assistant\", \"reasoning_content\": \"r\", \"tool_calls\": [{\"type\": \"function\", \"function\": {\"name\": \"search\", \"arguments\": {\"query\": \"Look<｜ref｜>the cat<｜/ref｜><｜box｜>[[10,20,30,40]]<｜/box｜> here\", \"<｜ref｜>key<｜/ref｜>\": [\"<｜/polygon｜><｜polygon｜><｜/point｜><｜point｜><｜/box｜><｜box｜><｜/ref｜><｜ref｜>\"]}}, \"id\": \"a\"}]}, {\"role\": \"tool\", \"content\": \"<｜/polygon｜><｜polygon｜><｜/point｜><｜point｜><｜/box｜><｜box｜><｜/ref｜><｜ref｜>\", \"tool_call_id\": \"a\"}]",
+   "tools": null,
+   "thinking": true,
+   "reasoning_effort": null,
+   "drop_thinking": true,
+   "reject": null,
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nS\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"search\", \"description\": \"Search the web\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\", \"default\": 10}}}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜><think>r</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"search\">\n<｜DSML｜ parameter name=\"query\" string=\"true\">Look<｜ref｜>the cat<｜/ref｜><｜box｜>[[10,20,30,40]]<｜/box｜> here</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"<｜ref｜>key<｜/ref｜>\" string=\"false\">[\"<｜/polygon｜><｜polygon｜><｜/point｜><｜point｜><｜/box｜><｜box｜><｜/ref｜><｜ref｜>\"]</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result><｜/polygon｜><｜polygon｜><｜/point｜><｜point｜><｜/box｜><｜box｜><｜/ref｜><｜ref｜></tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "grounding/tool_call_arguments/chat",
+   "category": "grounding",
+   "messages": "[{\"role\": \"system\", \"content\": \"S\", \"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Search the web\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\", \"default\": 10}}}}}]}, {\"role\": \"user\", \"content\": \"q\"}, {\"role\": \"assistant\", \"reasoning_content\": \"r\", \"tool_calls\": [{\"type\": \"function\", \"function\": {\"name\": \"search\", \"arguments\": {\"query\": \"Look<｜ref｜>the cat<｜/ref｜><｜box｜>[[10,20,30,40]]<｜/box｜> here\", \"<｜ref｜>key<｜/ref｜>\": [\"<｜/polygon｜><｜polygon｜><｜/point｜><｜point｜><｜/box｜><｜box｜><｜/ref｜><｜ref｜>\"]}}, \"id\": \"a\"}]}, {\"role\": \"tool\", \"content\": \"<｜/polygon｜><｜polygon｜><｜/point｜><｜point｜><｜/box｜><｜box｜><｜/ref｜><｜ref｜>\", \"tool_call_id\": \"a\"}]",
+   "tools": null,
+   "thinking": false,
+   "reasoning_effort": null,
+   "drop_thinking": true,
+   "reject": null,
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>S\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"search\", \"description\": \"Search the web\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\", \"default\": 10}}}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"search\">\n<｜DSML｜ parameter name=\"query\" string=\"true\">Look<｜ref｜>the cat<｜/ref｜><｜box｜>[[10,20,30,40]]<｜/box｜> here</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"<｜ref｜>key<｜/ref｜>\" string=\"false\">[\"<｜/polygon｜><｜polygon｜><｜/point｜><｜point｜><｜/box｜><｜box｜><｜/ref｜><｜ref｜>\"]</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result><｜/polygon｜><｜polygon｜><｜/point｜><｜point｜><｜/box｜><｜box｜><｜/ref｜><｜ref｜></tool_result><｜Assistant｜></think>"
+  },
+  {
+   "name": "grounding/tool_result/thinking",
+   "category": "grounding",
+   "messages": "[{\"role\": \"system\", \"content\": \"S\", \"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Search the web\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\", \"default\": 10}}}}}]}, {\"role\": \"user\", \"content\": \"q\"}, {\"role\": \"assistant\", \"reasoning_content\": \"r\", \"tool_calls\": [{\"type\": \"function\", \"function\": {\"name\": \"search\", \"arguments\": {\"query\": \"x\"}}, \"id\": \"a\"}]}, {\"role\": \"tool\", \"content\": \"Look<｜ref｜>the cat<｜/ref｜><｜box｜>[[10,20,30,40]]<｜/box｜> here\", \"tool_call_id\": \"a\"}]",
+   "tools": null,
+   "thinking": true,
+   "reasoning_effort": null,
+   "drop_thinking": true,
+   "reject": null,
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nS\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"search\", \"description\": \"Search the web\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\", \"default\": 10}}}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜><think>r</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"search\">\n<｜DSML｜ parameter name=\"query\" string=\"true\">x</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Look<｜ref｜>the cat<｜/ref｜><｜box｜>[[10,20,30,40]]<｜/box｜> here</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "grounding/tool_result/chat",
+   "category": "grounding",
+   "messages": "[{\"role\": \"system\", \"content\": \"S\", \"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Search the web\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\", \"default\": 10}}}}}]}, {\"role\": \"user\", \"content\": \"q\"}, {\"role\": \"assistant\", \"reasoning_content\": \"r\", \"tool_calls\": [{\"type\": \"function\", \"function\": {\"name\": \"search\", \"arguments\": {\"query\": \"x\"}}, \"id\": \"a\"}]}, {\"role\": \"tool\", \"content\": \"Look<｜ref｜>the cat<｜/ref｜><｜box｜>[[10,20,30,40]]<｜/box｜> here\", \"tool_call_id\": \"a\"}]",
+   "tools": null,
+   "thinking": false,
+   "reasoning_effort": null,
+   "drop_thinking": true,
+   "reject": null,
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>S\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"search\", \"description\": \"Search the web\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\", \"default\": 10}}}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"search\">\n<｜DSML｜ parameter name=\"query\" string=\"true\">x</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Look<｜ref｜>the cat<｜/ref｜><｜box｜>[[10,20,30,40]]<｜/box｜> here</tool_result><｜Assistant｜></think>"
+  },
+  {
+   "name": "grounding/lookalike_partial/thinking",
+   "category": "grounding",
+   "messages": "[{\"role\": \"user\", \"content\": \"q\"}, {\"role\": \"assistant\", \"content\": \"<｜ref <｜ref｜ ref｜> <|ref|> ＜｜ref｜＞\"}]",
+   "tools": null,
+   "thinking": true,
+   "reasoning_effort": null,
+   "drop_thinking": true,
+   "reject": null,
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>q<｜Assistant｜><think></think><｜ref <｜ref｜ ref｜> <|ref|> ＜｜ref｜＞<｜end▁of▁sentence｜>"
+  },
+  {
+   "name": "grounding/lookalike_partial/chat",
+   "category": "grounding",
+   "messages": "[{\"role\": \"user\", \"content\": \"q\"}, {\"role\": \"assistant\", \"content\": \"<｜ref <｜ref｜ ref｜> <|ref|> ＜｜ref｜＞\"}]",
+   "tools": null,
+   "thinking": false,
+   "reasoning_effort": null,
+   "drop_thinking": true,
+   "reject": null,
+   "expected": "<｜begin▁of▁sentence｜><｜User｜>q<｜Assistant｜></think><｜ref <｜ref｜ ref｜> <|ref|> ＜｜ref｜＞<｜end▁of▁sentence｜>"
   },
   {
    "name": "random/000/thinking",

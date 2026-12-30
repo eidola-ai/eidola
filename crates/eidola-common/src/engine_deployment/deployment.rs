@@ -1491,7 +1491,7 @@ shim:
             )
             .replace(
                 "XiaomiMiMo/MiMo-V2.6-Flash-MOPD@2479e2d0029eca9a34cc7e7f55a121925f81908e",
-                "deepseek-ai/DeepSeek-V4.1-Flash-1017@08c8657f02291e11b6f6b63e0e16014f8e748518",
+                "deepseek-ai/DeepSeek-V4.1-Flash-1214@1589ebaad349c28fa53ee02584ff0b48c1728522",
             )
             .replace("_177765052416_", "_510300000000_");
         let sidecar = std::str::from_utf8(MIMO_SIDECAR)
@@ -1499,11 +1499,11 @@ shim:
             .replace("MimoV26Flash", "DeepSeekV41Flash")
             .replace(
                 "XiaomiMiMo/MiMo-V2.6-Flash-MOPD",
-                "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                "deepseek-ai/DeepSeek-V4.1-Flash-1214",
             )
             .replace(
                 "2479e2d0029eca9a34cc7e7f55a121925f81908e",
-                "08c8657f02291e11b6f6b63e0e16014f8e748518",
+                "1589ebaad349c28fa53ee02584ff0b48c1728522",
             )
             .replace(
                 "\"expected_gpus\": 1",

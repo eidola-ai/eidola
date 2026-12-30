@@ -6,7 +6,9 @@ Python tooling that produces the reference outputs the DeepSeek-V4.1 forward (`s
 
 **The committed goldens come from the released reference model code run over an emulated kernel layer, with its library arithmetic pinned. They do not come from the reference's own kernels**, which do not compile at the fixture's dimensions.
 
-The reference is the inference code published with the checkpoint: `inference/model.py` and `inference/engram.py` of `deepseek-ai/DeepSeek-V4.1-Flash-1017` at revision `08c8657f02291e11b6f6b63e0e16014f8e748518`. Those two files run unmodified. Nothing from that repository is vendored here: every script takes the directory holding them as `--reference-dir`.
+The reference is the inference code published with the checkpoint: `inference/model.py` and `inference/engram.py` of `deepseek-ai/DeepSeek-V4.1-Flash-1214` at revision `1589ebaad349c28fa53ee02584ff0b48c1728522`. Those two files run unmodified. Nothing from that repository is vendored here: every script takes the directory holding them as `--reference-dir`.
+
+The tooling was built and its measurements below were made on the previous checkpoint, `deepseek-ai/DeepSeek-V4.1-Flash-1017` at revision `08c8657f02291e11b6f6b63e0e16014f8e748518`. The two revisions publish byte-identical `inference/model.py`, `inference/engram.py`, `inference/kernel.py`, `inference/config.json`, `config.json` and `tokenizer.json`; every weight shard, the shard index and `chat_template.jinja` differ. So the committed synthetic goldens, which depend only on the code, are unchanged, while every measurement on real weights (the truncations, the whole model, the health figures) is of 1017 and has not been repeated on 1214.
 
 Three things stand between that code and a CPU, and each is supplied by `deepseek_golden/`:
 
@@ -51,6 +53,8 @@ Output is deterministic down to the file bytes. After regenerating, run `cargo t
 
 ## Truncated real checkpoint (local, not CI)
 
+For 1214 the steps of this section and the next refuse until the truncations' re-pack hashes are recorded (Recorded hashes, below).
+
 ```sh
 uv run python fetch_truncated.py --dir <checkpoint dir>                       # about 14 GB of HTTP range reads
 uv run python real_golden.py --dir <checkpoint dir> --reference-dir <dir> --tokens 256     # pinned; about 15 minutes
@@ -88,7 +92,8 @@ cd ../../../.. && EIDOLA_DEEPSEEK_PREFIX_DIR=<prefix dir> \
 `upstream-sha256.json` records, for the pinned revision of the repository, the size and SHA-256 of every published file used here and the SHA-256 of every re-packed file of each truncation. Nothing is loaded that has not been checked against it:
 
 - a weight shard's hash is its Git LFS object id in the repository's tree listing (`https://huggingface.co/api/models/<repository>/tree/<revision>`); `config.json`, `tokenizer.json` and the index are small Git blobs, and their SHA-256 was computed from bytes whose Git blob id equals the listing's;
-- a truncation's re-pack is a function of the upstream shard and the truncation alone. Its hashes were recorded from fetched re-packs after every tensor in them (9,347 tensors for `prefix`, 3,071 for `spread`) had been compared, by SHA-256, with the same tensor of whole shards matching the upstream hashes;
+- a truncation's re-pack is a function of the upstream shard and the truncation alone. Its hashes are recorded from fetched re-packs after every tensor in them (on 1017: 9,347 tensors for `prefix`, 3,071 for `spread`) has been compared, by SHA-256, with the same tensor of whole shards matching the upstream hashes;
+- **for 1214 no re-pack is recorded yet**: both `truncations` tables are empty, because recording them needs the whole shards (about 510 GB) and has not been done. Until they are, `fetch_truncated.py` refuses before fetching, and `verify_checkpoint.py --truncation`, `deepseek_real.rs` and `deepseek_real_prefix.rs` refuse every re-packed shard. The whole checkpoint (`verify_checkpoint.py --dir`, `health_check.py`, `deepseek_real_full.rs`) is checked against `files` as before. To record them: `full-fetch` the checkpoint, fetch each truncation, compare every tensor of each re-pack with the same tensor of the verified shards, and only then write the re-packs' SHA-256 into the tables;
 - `fetch_truncated.py` and `gpu_session.sh full-fetch` write a download under a name nothing loads and rename it only when it matches; `verify_checkpoint.py --dir <dir> [--truncation spread|prefix]` checks a directory at any time; `health_check.py` and the three real-weights tests check before they load.
 
 This exists because a size check is not enough. A whole-checkpoint download made without it left the shard holding `embed.weight` at the right length with the wrong bytes (a multi-connection download interrupted mid-file and then resumed). The reference and every forward that read that file agreed with each other, and the model they agreed about predicted the next token of plain prose 23 % of the time, where the real one does 67 %.
@@ -97,10 +102,12 @@ This exists because a size check is not enough. A whole-checkpoint download made
 
 Agreement with the reference shows that a forward computes what `model.py` computes on the files both were given. `health_check.py` is the check that the files, and everything else both share, are the released model, against things outside this tooling (`deepseek_golden/health.py`):
 
-- **A publicly reported reply.** For the system prompt "You are a helpful assistant." and the user message "hello", without thinking, at temperature 0, discussion #33 of the upstream model repository reports the reply `Hello! How can\n can I help you today?` (repeated word and all), byte for byte the same from the vendor's hosted API and from a self-hosted SGLang deployment of this checkpoint, and reports the three most likely tokens after "How can" as a newline, `#` and `<` at about -2.4 each. This is a third party's public report of two production-lineage systems, not a measurement made here. The request is rendered by the repository's own `encoding/encoding.py`, unmodified. The check: at every position of the reply the most likely token is the reply's, except at that reported near-tie, where it must be one of the three.
 - **Next-token accuracy floors.** Over an original story as the reply to a chat request, at least 0.55; over the passage the whole-model goldens are made on, at least 0.55 (asserted by `tests/deepseek_real_full.rs` for our forward and for every golden).
+- **A publicly reported reply (1017 only; measured, not asserted).** For the system prompt "You are a helpful assistant." and the user message "hello", without thinking, at temperature 0, discussion #33 of the 1017 model repository reports the reply `Hello! How can\n can I help you today?` (repeated word and all), byte for byte the same from the vendor's hosted API and from a self-hosted SGLang deployment of that checkpoint, and reports the three most likely tokens after "How can" as a newline, `#` and `<` at about -2.4 each. It was the check of the 1017 checkpoint: at every position of the reply the most likely token is the reply's, except at that reported near-tie, where it must be one of the three. The reply shows a defect of that checkpoint, which 1214 need not share, so it is not part of the default check (`--sequences story`). `--sequences hello,story` still measures it and the Rust test reports it, but neither asserts it until a reply is publicly reported for 1214.
 
-Measured with the reference on the hash-verified checkpoint (real kernels, CUDA's own arithmetic, one prefill chunk per sequence):
+Requests are rendered by the repository's own `encoding/encoding.py`, unmodified, and tokenized by its `tokenize_prompt`.
+
+Measured with the reference on the hash-verified 1017 checkpoint (real kernels, CUDA's own arithmetic, one prefill chunk per sequence); not yet repeated on 1214:
 
 | | Reference | GPT-2 small / large, same text unprompted |
 |---|---|---|
@@ -113,7 +120,7 @@ Measured with the reference on the hash-verified checkpoint (real kernels, CUDA'
 
 On the damaged copy the same four accuracies were 0.171, 0.179, 0.211 and 0.229, and 6 of the 11 `hello` tokens were right. The GPT-2 figures are the public `openai-community/gpt2` and `gpt2-large` checkpoints on the same text with their own tokenizer: a calibration of what the text allows a small model, nothing more.
 
-`health_check.py` writes `<dir>/golden/health.safetensors` (each sequence's tokens and the reference's most likely token at every position); with it present `tests/deepseek_real_full.rs` holds our forward to the same reply and the same floor. `--first-layers 4 --split 2` runs the script over the fetched first four layers, asserting nothing about the model.
+`health_check.py` writes `<dir>/golden/health.safetensors` (each sequence's tokens and the reference's most likely token at every position); with it present `tests/deepseek_real_full.rs` holds our forward to the same floor. `--first-layers 4 --split 2` runs the script over the fetched first four layers, asserting nothing about the model.
 
 ## The GPU session
 
@@ -183,9 +190,9 @@ FULL_DIR=<volume>/checkpoint ./gpu_session.sh full     # setup, full-fetch, full
 | Step | What it does | Wall-clock (estimate) | Needs |
 |---|---|---|---|
 | `full-fetch` | The checkpoint as published into `FULL_DIR`, shard by shard, resumable. Each download is checked against its recorded SHA-256 before it gets its name (a refused one is set aside as `<name>.refused`), and every file present is checked at the end | 1–3 h for 510 GB, plus the time to read it once more | 510 GB of disk |
-| `full-health` | `health_check.py --kernels real --native-arithmetic`: the recorded hashes, the reported reply and the accuracy floor, both halves loaded once; `health.safetensors` | measured: 6 minutes with a cold volume for eight sequences, before the hash check | 150 GB of GPU memory at a time |
+| `full-health` | `health_check.py --kernels real --native-arithmetic`: the recorded hashes and the accuracy floor, both halves loaded once; `health.safetensors` | measured: 6 minutes with a cold volume for eight sequences, before the hash check | 150 GB of GPU memory at a time |
 | `full-real` | `full_halves.py --kernels real --native-arithmetic`: both halves on the GPU, three patterns, `reference-gpu-native.safetensors` | 30–45 min: each half is 150 GB to read from the volume (5–10 min), then about a minute for the prefill patterns and up to 8 for the 555 single-token calls, by the measured cost of the truncations | 150 GB of GPU memory at a time; a 3 GB golden |
 | `full-pinned` | The same on the CPU with emulated kernels and pinned arithmetic, one prefill chunk only: the golden our forward must equal exactly at full depth | 45–90 min on 24 vCPUs, scaled from 90 s for four layers here | about 170 GB of host memory at a time |
 | `full-rust` | Our forward over the whole model, twice, against every golden | 30–60 min on 24 vCPUs after a 5–10 min build: here one layer over 555 tokens costs about 9 s, so 40 layers twice are about 12 minutes plus the head, and each run reads every expert of every layer from the volume (about 290 GB) | about 35 GB of memory plus page cache |
 
-`full-real` has been run on the hash-verified checkpoint: 323 s for the three patterns over 555 tokens with a warm volume. The other estimates are scaled from the measured truncation runs and are guesses for the parts that depend on the volume's speed. `tests/deepseek_real_full.rs` compares every `golden/reference-*.safetensors` it finds and holds each to the passage floor, so a golden made from files that were not the checkpoint's does not belong in that directory.
+`full-real` has been run on the hash-verified 1017 checkpoint: 323 s for the three patterns over 555 tokens with a warm volume. The other estimates are scaled from the measured truncation runs and are guesses for the parts that depend on the volume's speed. `tests/deepseek_real_full.rs` compares every `golden/reference-*.safetensors` it finds and holds each to the passage floor, so a golden made from files that were not the checkpoint's does not belong in that directory.

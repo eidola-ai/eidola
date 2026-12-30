@@ -1,8 +1,8 @@
 {
  "meta": {
-  "repository": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-  "revision": "08c8657f02291e11b6f6b63e0e16014f8e748518",
-  "encoding_py_sha256": "13231c592e958fb39e2af6001dae69d90e7a36b265702b9b390236fb387599e2",
+  "repository": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+  "revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
+  "encoding_py_sha256": "bd194ea0bb5f65f0ceb16d9c7264edcc78e7abfee39b3722d943813626c5487f",
   "tokenizer_sha256": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
   "python": "3.12.12",
   "tokenizers": "0.23.2",
