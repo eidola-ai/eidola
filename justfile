@@ -426,9 +426,9 @@ test-webhook-smoke:
 
 # --- Codegen ---
 
-# Regenerate OpenAPI spec
+# Regenerate every server's OpenAPI spec
 update-openapi:
-    ./scripts/update-gateway-openapi.sh
+    cargo run -q -p generate-openapi -- crates
 
 # Regenerate every identity asset from the brand geometry (macOS only —
 # the .icns needs iconutil; Assets.car needs actool + ictool). See

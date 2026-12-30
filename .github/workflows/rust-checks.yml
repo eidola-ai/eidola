@@ -484,12 +484,13 @@ jobs:
           mkdir -p "$RUNNER_TEMP/cargo-units"
           cargo build -q -p generate-openapi --message-format=json-render-diagnostics \
             > "$RUNNER_TEMP/cargo-units/generate-openapi.json"
+          cargo run -q -p generate-openapi -- "$RUNNER_TEMP/openapi"
           stale=0
-          for server in gateway accounts; do
-            cargo run -q -p generate-openapi -- "$server" > "/tmp/openapi-$server.json"
-            if ! diff "/tmp/openapi-$server.json" "crates/eidola-server-$server/openapi.json"; then
+          for generated in "$RUNNER_TEMP"/openapi/*/openapi.json; do
+            committed="crates/${generated#"$RUNNER_TEMP/openapi/"}"
+            if ! diff "$generated" "$committed"; then
               echo ""
-              echo "ERROR: Committed $server OpenAPI spec doesn't match generated one!"
+              echo "ERROR: $committed doesn't match the generated spec!"
               stale=1
             fi
           done
