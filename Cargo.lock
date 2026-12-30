@@ -3105,6 +3105,7 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "deadpool-postgres",
+ "eidola-postgres",
  "eidola-schema",
  "eidola-telemetry",
  "eidola-tls",
@@ -3113,14 +3114,12 @@ dependencies = [
  "opentelemetry",
  "reqwest 0.13.5",
  "rustls",
- "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "subtle",
  "tokio",
  "tokio-postgres",
- "tokio-postgres-rustls",
  "tracing",
  "uuid",
  "webpki-roots",
@@ -3134,6 +3133,7 @@ dependencies = [
  "deadpool-postgres",
  "eidola-billing",
  "eidola-common",
+ "eidola-postgres",
  "eidola-schema",
  "eidola-telemetry",
  "eidola-tls",
@@ -3361,6 +3361,7 @@ dependencies = [
  "clap",
  "eidola-billing",
  "eidola-common",
+ "eidola-postgres",
  "eidola-schema",
  "eidola-server-accounts",
  "eidola-server-gateway",
@@ -3436,11 +3437,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "eidola-postgres"
+version = "0.0.0"
+dependencies = [
+ "deadpool-postgres",
+ "eidola-tls",
+ "opentelemetry",
+ "rustls",
+ "rustls-pki-types",
+ "tokio",
+ "tokio-postgres",
+ "tokio-postgres-rustls",
+ "tracing",
+ "webpki-roots",
+]
+
+[[package]]
 name = "eidola-schema"
 version = "0.0.0"
 dependencies = [
  "deadpool-postgres",
  "eidola-billing",
+ "eidola-postgres",
  "eidola-server-accounts",
  "eidola-tls",
  "enum-iterator",
@@ -3467,6 +3485,7 @@ dependencies = [
  "deadpool-postgres",
  "eidola-billing",
  "eidola-common",
+ "eidola-postgres",
  "eidola-schema",
  "eidola-telemetry",
  "eidola-tls",
@@ -3547,6 +3566,7 @@ dependencies = [
  "bytes",
  "deadpool-postgres",
  "eidola-common",
+ "eidola-postgres",
  "eidola-schema",
  "eidola-telemetry",
  "eidola-tls",
@@ -3561,7 +3581,6 @@ dependencies = [
  "regex",
  "reqwest 0.13.5",
  "rustls",
- "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -3569,7 +3588,6 @@ dependencies = [
  "tinfoil-verifier",
  "tokio",
  "tokio-postgres",
- "tokio-postgres-rustls",
  "tower",
  "tracing",
  "tracing-opentelemetry",

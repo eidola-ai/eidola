@@ -81,6 +81,7 @@ jobs:
             pkg:cargo/eidola-server-gateway,
             pkg:cargo/eidola-billing,
             pkg:cargo/eidola-billing-worker,
+            pkg:cargo/eidola-postgres,
             pkg:cargo/eidola-server-accounts,
             pkg:cargo/eidola-app-core,
             pkg:cargo/eidola-cli,

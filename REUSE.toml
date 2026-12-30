@@ -24,6 +24,7 @@ path = [
     "crates/eidola-billing/**",
     "crates/eidola-server-accounts/**",
     "crates/eidola-billing-worker/**",
+    "crates/eidola-postgres/**",
     "crates/eidola-schema/**",
     "crates/eidola-loadtest/**",
     "crates/eidola-server-engine/**",

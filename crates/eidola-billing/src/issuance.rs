@@ -405,7 +405,7 @@ pub async fn prune_retired_issuances(
     let mut total = 0;
     let mut from_block = 0;
     loop {
-        let client = crate::connection::checkout(pool).await?;
+        let client = eidola_postgres::checkout(pool).await?;
         let batch = prune_issuance_batch(&client, retain_past_accept, from_block, blocks).await?;
         drop(client);
         match batch {

@@ -78,7 +78,7 @@ pub async fn ready(State(state): State<AppState>) -> impl IntoResponse {
     // policy checks when it hands out a pooled connection.
     let check = tokio::time::timeout(Duration::from_secs(2), async {
         let client = crate::db::checkout(&state.db_pool).await.ok()?;
-        crate::db::has_migration(&client, crate::db::SCHEMA_MIGRATION)
+        eidola_postgres::has_migration(&client, crate::db::SCHEMA_MIGRATION)
             .await
             .ok()
     })
@@ -2148,10 +2148,10 @@ pub(crate) mod tests {
     #[tokio::test]
     #[ignore = "requires DATABASE_URL"]
     async fn readiness_recovers_when_a_database_connection_is_free() {
-        let pool = crate::db::create_pool(
+        let pool = eidola_postgres::create_pool(
             &std::env::var("DATABASE_URL").unwrap(),
             None,
-            crate::db::test_ssl_cert().as_deref(),
+            eidola_postgres::test_support::ssl_cert().as_deref(),
             eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
@@ -2184,12 +2184,14 @@ pub(crate) mod tests {
     #[tokio::test]
     #[ignore = "requires DATABASE_URL"]
     async fn readiness_needs_the_schema_migration() {
-        use crate::db::{SCHEMA_MIGRATION, has_migration};
+        use eidola_postgres::has_migration;
 
-        let pool = crate::db::create_pool(
+        use crate::db::SCHEMA_MIGRATION;
+
+        let pool = eidola_postgres::create_pool(
             &std::env::var("DATABASE_URL").unwrap(),
             None,
-            crate::db::test_ssl_cert().as_deref(),
+            eidola_postgres::test_support::ssl_cert().as_deref(),
             eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
@@ -2236,17 +2238,23 @@ pub(crate) mod tests {
     #[tokio::test]
     #[ignore = "requires DATABASE_URL"]
     async fn readiness_queries_the_connection_it_checks_out() {
-        use deadpool_postgres::RecyclingMethod;
+        use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
 
         for recycling in [RecyclingMethod::Verified, RecyclingMethod::Fast] {
-            let pool = crate::db::build_pool(
-                &std::env::var("DATABASE_URL").unwrap(),
-                None,
-                crate::db::test_ssl_cert().as_deref(),
-                std::num::NonZeroUsize::MIN,
-                recycling,
+            let config =
+                eidola_postgres::parse_database_url(&std::env::var("DATABASE_URL").unwrap())
+                    .unwrap();
+            let tls = eidola_postgres::tls_connector(
+                eidola_postgres::test_support::ssl_cert().as_deref(),
             )
             .unwrap();
+            let manager = ManagerConfig {
+                recycling_method: recycling,
+            };
+            let pool = Pool::builder(Manager::from_config(config, tls, manager))
+                .max_size(1)
+                .build()
+                .unwrap();
             let state = AppState::new(
                 crate::backend::Catalog::new(None).unwrap(),
                 None,
@@ -2712,7 +2720,7 @@ pub(crate) mod tests {
         let state = crate::AppState::new(
             crate::backend::Catalog::new(None).unwrap(),
             None,
-            crate::db::create_pool(
+            eidola_postgres::create_pool(
                 "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
                 None,
                 None,
@@ -2769,7 +2777,7 @@ pub(crate) mod tests {
         let state = crate::AppState::new(
             crate::backend::Catalog::new(None).unwrap(),
             None,
-            crate::db::create_pool(
+            eidola_postgres::create_pool(
                 "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
                 None,
                 None,
@@ -2829,7 +2837,7 @@ pub(crate) mod tests {
         let state = crate::AppState::new(
             crate::backend::Catalog::new(None).unwrap(),
             None,
-            crate::db::create_pool(
+            eidola_postgres::create_pool(
                 "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
                 None,
                 None,

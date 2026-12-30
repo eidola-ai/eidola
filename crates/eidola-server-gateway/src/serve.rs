@@ -194,14 +194,14 @@ async fn start(
     info!(target: "eidola_server_gateway", "Starting Eidola server on {}", config.bind_addr);
 
     // Create database connection pool
-    let db_pool = eidola_server_gateway::db::create_pool(
+    let db_pool = eidola_postgres::create_pool(
         &config.database_url,
         config.database_password.as_deref(),
         config.database_ssl_cert.as_deref(),
         config.database_pool_size,
     )
     .map_err(|e| format!("Database pool error: {e}"))?;
-    telemetry::metrics::register_db_pool(db_pool.clone());
+    eidola_postgres::metrics::register_pool(db_pool.clone());
 
     if config.accounts_base_url.is_none() {
         warn!(target: "eidola_server_gateway",
@@ -352,10 +352,7 @@ async fn start(
 
     // Keep the database connection pool warm and prevent serverless Postgres
     // (e.g. Neon) from autosuspending the compute during quiet periods.
-    eidola_server_gateway::db::spawn_keepalive(
-        state.db_pool.clone(),
-        std::time::Duration::from_secs(60),
-    );
+    eidola_postgres::spawn_keepalive(state.db_pool.clone(), std::time::Duration::from_secs(60));
 
     // Build the router with OpenAPI integration
     let live_spends = state.live_spends.clone();

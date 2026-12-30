@@ -5,7 +5,6 @@
 //! Database transactions own credit effects; Stripe observations reconcile them.
 
 pub mod balance;
-pub mod connection;
 mod debt;
 #[cfg(test)]
 mod equivalence;

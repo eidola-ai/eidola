@@ -24,11 +24,10 @@ impl TestDb {
         let _ = eidola_tls::provider().install_default();
         let url = std::env::var("BILLING_TEST_DATABASE_URL")
             .expect("set BILLING_TEST_DATABASE_URL to a dedicated test database");
-        let tls = eidola_billing::connection::tls_connector(
-            std::env::var("DATABASE_SSL_CERT").ok().as_deref(),
-        )
-        .unwrap();
-        let (admin, connection) = eidola_billing::connection::parse_database_url(&url)
+        let tls =
+            eidola_postgres::tls_connector(std::env::var("DATABASE_SSL_CERT").ok().as_deref())
+                .unwrap();
+        let (admin, connection) = eidola_postgres::parse_database_url(&url)
             .unwrap()
             .connect(tls.clone())
             .await
@@ -41,9 +40,9 @@ impl TestDb {
             .batch_execute(&format!("CREATE SCHEMA {schema}"))
             .await
             .unwrap();
-        let mut config = eidola_billing::connection::parse_database_url(&url).unwrap();
+        let mut config = eidola_postgres::parse_database_url(&url).unwrap();
         config.options(format!("-c search_path={schema},public"));
-        let pool = eidola_billing::connection::pool_builder(config, tls)
+        let pool = eidola_postgres::pool_builder(config, tls)
             .max_size(8)
             .build()
             .unwrap();

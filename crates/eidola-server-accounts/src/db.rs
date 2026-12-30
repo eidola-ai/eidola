@@ -7,33 +7,24 @@
 use std::time::SystemTime;
 
 use deadpool_postgres::{Object, Pool};
+use eidola_postgres::error_summary;
 use eidola_telemetry::trace::in_span;
 use uuid::Uuid;
 
 use crate::error::ServerError;
 
-/// Log-safe rendering of a `tokio_postgres` error: its `Display` (a fixed
-/// string per error kind) plus the SQLSTATE when one exists. Never its
-/// `Debug`, which quotes row values from the server's message and DETAIL.
-pub(crate) fn db_error_summary(e: &tokio_postgres::Error) -> String {
-    match e.code() {
-        Some(code) => format!("{e} (sqlstate {})", code.code()),
-        None => e.to_string(),
-    }
-}
-
 fn failed(what: &str) -> impl FnOnce(tokio_postgres::Error) -> ServerError + '_ {
-    move |e| ServerError::Internal(format!("{what} failed: {}", db_error_summary(&e)))
+    move |e| ServerError::Internal(format!("{what} failed: {}", error_summary(&e)))
 }
 
-/// Check a connection out of `pool` (timed, `eidola_billing::connection::checkout`).
+/// Check a connection out of `pool` (timed, `eidola_postgres::checkout`).
 /// A request that runs several statements in turn checks out once and passes
 /// the connection along.
 pub async fn checkout(pool: &Pool) -> Result<Object, ServerError> {
     in_span(
         tracing::info_span!("db.checkout", otel.status_code = tracing::field::Empty),
         async {
-            eidola_billing::connection::checkout(pool)
+            eidola_postgres::checkout(pool)
                 .await
                 .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))
         },
@@ -658,25 +649,4 @@ pub async fn get_ledger_page(
         },
     )
     .await
-}
-
-/// Keep the pool warm and a serverless Postgres from suspending in quiet
-/// periods: `SELECT 1` every `interval`.
-pub fn spawn_keepalive(pool: Pool, interval: std::time::Duration) {
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await;
-        loop {
-            ticker.tick().await;
-            match checkout(&pool).await {
-                Ok(client) => {
-                    if let Err(e) = client.execute("SELECT 1", &[]).await {
-                        tracing::warn!("db keepalive query failed: {}", db_error_summary(&e));
-                    }
-                }
-                Err(e) => tracing::warn!("db keepalive pool checkout failed: {e}"),
-            }
-        }
-    });
 }

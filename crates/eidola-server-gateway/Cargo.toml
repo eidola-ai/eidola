@@ -71,8 +71,7 @@ rand_core = "0.10"
 # Database, over verified TLS only
 tokio-postgres = { version = "0.7", features = ["with-uuid-1"] }
 deadpool-postgres = "0.15"
-tokio-postgres-rustls = "0.14.0"
-rustls-pki-types = "1"
+eidola-postgres = { path = "../eidola-postgres" }
 
 # Identifiers
 uuid = { version = "1", features = ["v4", "serde"] }
@@ -122,6 +121,7 @@ eidola-common = { path = "../eidola-common", features = ["deployment", "catalog"
 tinfoil-verifier = { path = "../tinfoil-verifier", features = ["platform-endorsements"] }
 
 [dev-dependencies]
+eidola-postgres = { path = "../eidola-postgres", features = ["test-support"] }
 eidola-schema = { path = "../eidola-schema" }
 # The same module, compiled into the crate's tests.
 eidola-common = { path = "../eidola-common", features = ["deployment", "catalog"] }

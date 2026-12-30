@@ -149,6 +149,9 @@ pub struct Backlog {
     pub jobs_needing_review: u64,
 }
 
+/// Billing's reads and transactions over one connection pool. Session locks
+/// ([`Store::claim_event`], [`Store::lock_reconciliation`]) detach up to eight
+/// connections from it, beyond its configured size.
 #[derive(Clone)]
 pub struct Store {
     pool: Pool,
@@ -776,29 +779,14 @@ impl Store {
     /// that has no record of migrations, or whose record this role may not
     /// read, is taken not to have ([`BillingError::SchemaBehind`]).
     pub async fn check_schema(&self) -> Result<(), BillingError> {
-        use tokio_postgres::error::SqlState;
-
         eidola_telemetry::trace::in_span(
             tracing::info_span!("db.check_schema", otel.status_code = tracing::field::Empty),
             async {
-                let newest = self
-                    .client()
-                    .await?
-                    .query_one("SELECT max(number) FROM schema_migration", &[])
-                    .await;
-                let newest: Option<i64> = match newest {
-                    Ok(row) => row.get(0),
-                    Err(e)
-                        if matches!(
-                            e.code(),
-                            Some(&SqlState::UNDEFINED_TABLE | &SqlState::INSUFFICIENT_PRIVILEGE)
-                        ) =>
-                    {
-                        None
-                    }
-                    Err(e) => return Err(db(e)),
-                };
-                if newest >= Some(SCHEMA_MIGRATION) {
+                let client = self.client().await?;
+                if eidola_postgres::has_migration(&client, SCHEMA_MIGRATION)
+                    .await
+                    .map_err(db)?
+                {
                     return Ok(());
                 }
                 Err(BillingError::SchemaBehind)
@@ -818,7 +806,7 @@ impl Store {
             .get(0))
     }
     async fn client(&self) -> Result<Client, BillingError> {
-        crate::connection::checkout(&self.pool)
+        eidola_postgres::checkout(&self.pool)
             .await
             .map_err(|_| BillingError::Database("database pool unavailable".into()))
     }

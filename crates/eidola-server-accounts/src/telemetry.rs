@@ -151,6 +151,7 @@ fn log_filter(rust_log: &str) -> EnvFilter {
         rust_log,
         &[
             "eidola_billing=info",
+            "eidola_postgres=info",
             "eidola_server_accounts=info",
             "hyper=warn",
         ],

@@ -50,9 +50,9 @@ impl Db {
         let url = std::env::var("BILLING_TEST_DATABASE_URL")
             .expect("BILLING_TEST_DATABASE_URL must name a disposable PostgreSQL database");
         let tls =
-            crate::connection::tls_connector(std::env::var("DATABASE_SSL_CERT").ok().as_deref())
+            eidola_postgres::tls_connector(std::env::var("DATABASE_SSL_CERT").ok().as_deref())
                 .unwrap();
-        let (root, connection) = crate::connection::parse_database_url(&url)
+        let (root, connection) = eidola_postgres::parse_database_url(&url)
             .unwrap()
             .connect(tls.clone())
             .await
@@ -75,7 +75,7 @@ impl Db {
         root.batch_execute(&format!("SET search_path TO {schema}"))
             .await
             .unwrap();
-        let mut config = crate::connection::parse_database_url(&url).unwrap();
+        let mut config = eidola_postgres::parse_database_url(&url).unwrap();
         config.options(format!("-c search_path={schema}"));
         let pool = Pool::builder(Manager::new(config, tls))
             .max_size(4)

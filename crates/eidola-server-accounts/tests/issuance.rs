@@ -49,11 +49,10 @@ impl TestDb {
         let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let url = std::env::var("BILLING_TEST_DATABASE_URL")
             .expect("set BILLING_TEST_DATABASE_URL to a dedicated test database");
-        let tls = eidola_billing::connection::tls_connector(
-            std::env::var("DATABASE_SSL_CERT").ok().as_deref(),
-        )
-        .unwrap();
-        let (admin, connection) = eidola_billing::connection::parse_database_url(&url)
+        let tls =
+            eidola_postgres::tls_connector(std::env::var("DATABASE_SSL_CERT").ok().as_deref())
+                .unwrap();
+        let (admin, connection) = eidola_postgres::parse_database_url(&url)
             .unwrap()
             .connect(tls.clone())
             .await
@@ -68,7 +67,7 @@ impl TestDb {
             .batch_execute(&format!("CREATE SCHEMA {schema}"))
             .await
             .unwrap();
-        let mut config = eidola_billing::connection::parse_database_url(&url).unwrap();
+        let mut config = eidola_postgres::parse_database_url(&url).unwrap();
         config.options(format!("-c search_path={schema},public"));
         let checkouts = Arc::new(AtomicUsize::new(0));
         let count = |checkouts: &Arc<AtomicUsize>| {
@@ -78,7 +77,7 @@ impl TestDb {
                 Ok(())
             })
         };
-        let pool = eidola_billing::connection::pool_builder(config, tls)
+        let pool = eidola_postgres::pool_builder(config, tls)
             .max_size(8)
             .post_create(count(&checkouts))
             .post_recycle(count(&checkouts))
@@ -802,7 +801,7 @@ async fn an_issuance_racing_its_own_retry_is_debited_once() {
 #[tokio::test]
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn an_issuance_held_past_the_statement_limit_debits_nothing() {
-    use eidola_billing::connection::STATEMENT_TIMEOUT;
+    use eidola_postgres::STATEMENT_TIMEOUT;
 
     let db = TestDb::new().await;
     let key_id = db.key(ISSUING.0, ISSUING.1, ISSUING.2).await;
@@ -851,7 +850,7 @@ async fn an_issuance_held_past_the_statement_limit_debits_nothing() {
 #[tokio::test]
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn a_pruning_batch_held_past_the_statement_limit_leaves_the_rest_to_the_next_pass() {
-    use eidola_billing::connection::STATEMENT_TIMEOUT;
+    use eidola_postgres::STATEMENT_TIMEOUT;
 
     let db = TestDb::new().await;
     let retired = db.key(ISSUING.0, ISSUING.1, ISSUING.2).await;

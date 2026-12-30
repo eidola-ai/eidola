@@ -24,6 +24,7 @@ eidola-tls = { path = "../eidola-tls" }
 # The binaries' own queries, asked the same questions before and after the
 # migrations (tests/migrations.rs).
 eidola-billing = { path = "../eidola-billing" }
+eidola-postgres = { path = "../eidola-postgres" }
 eidola-server-accounts = { path = "../eidola-server-accounts" }
 deadpool-postgres = "0.15"
 uuid = "1"

@@ -2664,7 +2664,7 @@ pub(crate) mod tests {
     async fn load_key_refuses_a_cached_key_past_its_deadline_without_the_database() {
         // An unreachable database: reaching the slow path would answer with a
         // pool error, never the refusal asserted here.
-        let pool = db::create_pool(
+        let pool = eidola_postgres::create_pool(
             "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
             None,
             None,
@@ -2815,10 +2815,10 @@ pub(crate) mod tests {
     #[ignore]
     async fn pruning_and_lookup_honour_the_retention_margin() {
         let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-        let pool = db::create_pool(
+        let pool = eidola_postgres::create_pool(
             &url,
             None,
-            db::test_ssl_cert().as_deref(),
+            eidola_postgres::test_support::ssl_cert().as_deref(),
             eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
@@ -2921,8 +2921,8 @@ pub(crate) mod tests {
     #[ignore]
     async fn pruning_runs_in_bounded_batches_one_gateway_at_a_time() {
         let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-        let cert = db::test_ssl_cert();
-        let admin = db::create_pool(
+        let cert = eidola_postgres::test_support::ssl_cert();
+        let admin = eidola_postgres::create_pool(
             &url,
             None,
             cert.as_deref(),
@@ -2939,7 +2939,7 @@ pub(crate) mod tests {
             .unwrap();
         let separator = if url.contains('?') { '&' } else { '?' };
         let scoped = format!("{url}{separator}options=-c%20search_path%3D{schema},public");
-        let pool = db::create_pool(
+        let pool = eidola_postgres::create_pool(
             &scoped,
             None,
             cert.as_deref(),
@@ -2964,7 +2964,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let as_gateway = format!("{scoped}%20-c%20role%3D{role}");
-        let gateway = db::create_pool(
+        let gateway = eidola_postgres::create_pool(
             &as_gateway,
             None,
             cert.as_deref(),
@@ -3891,10 +3891,10 @@ pub(crate) mod tests {
         use crate::backend::Catalog;
 
         let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
-        let pool = db::create_pool(
+        let pool = eidola_postgres::create_pool(
             &std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"),
             None,
-            db::test_ssl_cert().as_deref(),
+            eidola_postgres::test_support::ssl_cert().as_deref(),
             eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
@@ -4101,7 +4101,7 @@ pub(crate) mod tests {
 
     /// An `AppState` holding `keys`, whose database is unreachable.
     pub(crate) fn unreachable_state(keys: Cache) -> AppState {
-        let pool = db::create_pool(
+        let pool = eidola_postgres::create_pool(
             "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
             None,
             None,
@@ -4324,10 +4324,10 @@ pub(crate) mod tests {
         use crate::backend::Catalog;
 
         let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
-        let pool = db::create_pool(
+        let pool = eidola_postgres::create_pool(
             &std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"),
             None,
-            db::test_ssl_cert().as_deref(),
+            eidola_postgres::test_support::ssl_cert().as_deref(),
             eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
@@ -4681,10 +4681,10 @@ pub(crate) mod tests {
         use crate::handlers::{record_inputs, settle_inputs};
 
         let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
-        let pool = db::create_pool(
+        let pool = eidola_postgres::create_pool(
             &std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"),
             None,
-            db::test_ssl_cert().as_deref(),
+            eidola_postgres::test_support::ssl_cert().as_deref(),
             eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
@@ -4874,24 +4874,24 @@ pub(crate) mod tests {
         use crate::backend::Catalog;
         use crate::handlers::{record_inputs, settle_inputs};
         use anonymous_credits::p384::PreRefund;
-        use db::{CHECKOUT_TIMEOUT, STATEMENT_TIMEOUT};
         use eidola_common::pricing::REQUEST_FEE_CREDITS;
+        use eidola_postgres::{CHECKOUT_TIMEOUT, STATEMENT_TIMEOUT};
 
         let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-        let proxy = db::HoldingProxy::start(&url).await;
-        let pool = db::create_pool(
+        let proxy = eidola_postgres::test_support::HoldingProxy::start(&url).await;
+        let pool = eidola_postgres::create_pool(
             &proxy.url(),
             None,
-            db::test_ssl_cert().as_deref(),
+            eidola_postgres::test_support::ssl_cert().as_deref(),
             eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
         // Direct, past the proxy, for the locks that stall the gateway.
-        let direct = db::create_pool(
+        let direct = eidola_postgres::create_pool(
             &url,
             None,
-            db::test_ssl_cert().as_deref(),
+            eidola_postgres::test_support::ssl_cert().as_deref(),
             eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
@@ -5115,7 +5115,7 @@ pub(crate) mod tests {
     }
 
     async fn recovery_refuses_an_unverified_proof() {
-        let pool = db::create_pool(
+        let pool = eidola_postgres::create_pool(
             "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
             None,
             None,
@@ -5359,7 +5359,7 @@ pub(crate) mod tests {
     }
 
     async fn a_chat_spend_is_verified_twice() {
-        let pool = db::create_pool(
+        let pool = eidola_postgres::create_pool(
             "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
             None,
             None,
@@ -5438,10 +5438,10 @@ pub(crate) mod tests {
     #[ignore]
     async fn keys_stay_on_the_calendar_across_restarts_and_an_edited_row_is_refused() {
         let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-        let pool = db::create_pool(
+        let pool = eidola_postgres::create_pool(
             &url,
             None,
-            db::test_ssl_cert().as_deref(),
+            eidola_postgres::test_support::ssl_cert().as_deref(),
             eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
@@ -5533,7 +5533,7 @@ pub(crate) mod tests {
     /// `accepted`, whose database is unreachable: issuance under a cached
     /// key must not need it.
     fn issuing_state(keys: Cache, accepted: Option<&AuthorizationKey>) -> AppState {
-        let pool = db::create_pool(
+        let pool = eidola_postgres::create_pool(
             "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
             None,
             None,
@@ -5906,10 +5906,10 @@ pub(crate) mod tests {
     fn a_key_the_database_does_not_hold_is_retired() {
         run_on_large_stack(|| async {
             let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-            let pool = db::create_pool(
+            let pool = eidola_postgres::create_pool(
                 &url,
                 None,
-                db::test_ssl_cert().as_deref(),
+                eidola_postgres::test_support::ssl_cert().as_deref(),
                 eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
             )
             .unwrap();

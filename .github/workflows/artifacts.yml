@@ -1567,9 +1567,10 @@ jobs:
 
       - name: Test billing (the billing images' crates)
         # The images build `eidola-server-accounts` and `eidola-billing-worker`,
-        # and their billing logic lives in `eidola-billing`, so the three are
-        # tested, together and with nothing else.
-        run: cargo test --locked -p eidola-server-accounts -p eidola-billing-worker -p eidola-billing
+        # their billing logic lives in `eidola-billing` and their database
+        # connections in `eidola-postgres`, so the four are tested, together
+        # and with nothing else.
+        run: cargo test --locked -p eidola-server-accounts -p eidola-billing-worker -p eidola-billing -p eidola-postgres
 
   # ── Apple (expensive macOS runner) ───────────────────────────────────────────
   apple:

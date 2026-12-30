@@ -182,7 +182,7 @@ async fn run(cli: Cli, env: &Env) -> Result<Value, BillingError> {
     let database_url = required_env(env, "DATABASE_URL")?;
     let password = env.var("DATABASE_PASSWORD");
     let cert = env.var("DATABASE_SSL_CERT");
-    let pool = eidola_billing::connection::create_pool(
+    let pool = eidola_postgres::create_pool(
         &database_url,
         password.as_deref(),
         cert.as_deref(),
@@ -190,7 +190,7 @@ async fn run(cli: Cli, env: &Env) -> Result<Value, BillingError> {
     )
     .map_err(BillingError::Database)?;
     if matches!(cli.command, Command::Work { .. }) {
-        eidola_billing::metrics::register_db_pool(pool.clone());
+        eidola_postgres::metrics::register_pool(pool.clone());
     }
     let store = Store::new(pool.clone());
     match &cli.command {

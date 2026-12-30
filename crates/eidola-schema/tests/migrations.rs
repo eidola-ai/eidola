@@ -1339,10 +1339,9 @@ impl Scratch {
     fn pool(&self) -> deadpool_postgres::Pool {
         let mut config = self.config.clone();
         config.dbname(&self.name);
-        let tls = eidola_billing::connection::tls_connector(
-            std::env::var("DATABASE_SSL_CERT").ok().as_deref(),
-        )
-        .unwrap();
+        let tls =
+            eidola_postgres::tls_connector(std::env::var("DATABASE_SSL_CERT").ok().as_deref())
+                .unwrap();
         deadpool_postgres::Pool::builder(deadpool_postgres::Manager::new(config, tls))
             .max_size(4)
             .build()

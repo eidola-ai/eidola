@@ -43,6 +43,7 @@ http-body-util = "0.1"
 
 tokio-postgres = { version = "0.7", features = ["with-uuid-1"] }
 deadpool-postgres = "0.15"
+eidola-postgres = { path = "../eidola-postgres" }
 
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
@@ -59,6 +60,7 @@ tracing-opentelemetry = "0.34"
 opentelemetry-appender-tracing = "0.33"
 
 [dev-dependencies]
+eidola-postgres = { path = "../eidola-postgres", features = ["test-support"] }
 eidola-schema = { path = "../eidola-schema" }
 tower = { version = "0.5", features = ["util"] }
 futures-util = "0.3"

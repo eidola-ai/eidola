@@ -252,12 +252,12 @@ impl Database {
                 )
             }
         };
-        let admin = eidola_billing::connection::parse_database_url(&admin_url)?;
+        let admin = eidola_postgres::parse_database_url(&admin_url)?;
         if admin.get_hosts().is_empty() || !admin.get_hosts().iter().all(is_loopback) {
             return Err("the load harness only creates databases on a loopback server".into());
         }
         let upstream = loopback_upstream(&admin, SERVER_START).await?;
-        let tls = eidola_billing::connection::tls_connector(ca_pem.as_deref())?;
+        let tls = eidola_postgres::tls_connector(ca_pem.as_deref())?;
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
@@ -681,11 +681,10 @@ mod tests {
             ("postgres://u@localhost:5432/eidola", "localhost"),
             ("postgres://u@[::1]:5432/eidola", "::1"),
         ] {
-            let admin = eidola_billing::connection::parse_database_url(url).unwrap();
+            let admin = eidola_postgres::parse_database_url(url).unwrap();
             // As the servers read it.
             let proxied =
-                eidola_billing::connection::parse_database_url(&proxied_url(&admin, "load", via))
-                    .unwrap();
+                eidola_postgres::parse_database_url(&proxied_url(&admin, "load", via)).unwrap();
             assert_eq!(
                 proxied.get_hosts(),
                 [tokio_postgres::config::Host::Tcp(host.into())],
@@ -696,13 +695,10 @@ mod tests {
             assert_eq!(proxied.get_dbname(), Some("load"));
         }
         // A user name with URL delimiters in it survives the round trip.
-        let admin = eidola_billing::connection::parse_database_url(
-            "postgres://load%3Auser%40x@localhost/e",
-        )
-        .unwrap();
+        let admin =
+            eidola_postgres::parse_database_url("postgres://load%3Auser%40x@localhost/e").unwrap();
         let proxied =
-            eidola_billing::connection::parse_database_url(&proxied_url(&admin, "load", via))
-                .unwrap();
+            eidola_postgres::parse_database_url(&proxied_url(&admin, "load", via)).unwrap();
         assert_eq!(proxied.get_user(), Some("load:user@x"));
         assert_eq!(proxied.get_password(), None);
     }
@@ -730,7 +726,7 @@ mod tests {
                 format!("127.0.0.1:{v4_port}"),
             ),
         ] {
-            let config = eidola_billing::connection::parse_database_url(&url).unwrap();
+            let config = eidola_postgres::parse_database_url(&url).unwrap();
             assert_eq!(
                 loopback_upstream(&config, Duration::ZERO).await.unwrap(),
                 expected.parse::<SocketAddr>().unwrap(),
@@ -755,10 +751,9 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(10)).await;
             drop(listener);
         });
-        let config = eidola_billing::connection::parse_database_url(&format!(
-            "postgres://u@127.0.0.1:{port}/db"
-        ))
-        .unwrap();
+        let config =
+            eidola_postgres::parse_database_url(&format!("postgres://u@127.0.0.1:{port}/db"))
+                .unwrap();
         assert_eq!(
             loopback_upstream(&config, Duration::from_secs(5))
                 .await

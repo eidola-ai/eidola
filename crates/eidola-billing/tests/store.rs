@@ -34,11 +34,9 @@ fn now() -> SystemTime {
 async fn fixture() -> Fixture {
     let url = std::env::var("BILLING_TEST_DATABASE_URL")
         .expect("BILLING_TEST_DATABASE_URL must name a disposable PostgreSQL database");
-    let tls = eidola_billing::connection::tls_connector(
-        std::env::var("DATABASE_SSL_CERT").ok().as_deref(),
-    )
-    .unwrap();
-    let (root, connection) = eidola_billing::connection::parse_database_url(&url)
+    let tls =
+        eidola_postgres::tls_connector(std::env::var("DATABASE_SSL_CERT").ok().as_deref()).unwrap();
+    let (root, connection) = eidola_postgres::parse_database_url(&url)
         .unwrap()
         .connect(tls.clone())
         .await
@@ -51,9 +49,9 @@ async fn fixture() -> Fixture {
     .await
     .unwrap();
     root.batch_execute(eidola_schema::SCHEMA).await.unwrap();
-    let mut config = eidola_billing::connection::parse_database_url(&url).unwrap();
+    let mut config = eidola_postgres::parse_database_url(&url).unwrap();
     config.options(format!("-c search_path={schema}"));
-    let pool = eidola_billing::connection::pool_builder(config, tls)
+    let pool = eidola_postgres::pool_builder(config, tls)
         .max_size(8)
         .build()
         .unwrap();
@@ -1283,13 +1281,11 @@ async fn issuance_pruning_runs_in_bounded_batches_one_session_at_a_time() {
         .await
         .unwrap();
     let url = std::env::var("BILLING_TEST_DATABASE_URL").unwrap();
-    let tls = eidola_billing::connection::tls_connector(
-        std::env::var("DATABASE_SSL_CERT").ok().as_deref(),
-    )
-    .unwrap();
-    let mut config = eidola_billing::connection::parse_database_url(&url).unwrap();
+    let tls =
+        eidola_postgres::tls_connector(std::env::var("DATABASE_SSL_CERT").ok().as_deref()).unwrap();
+    let mut config = eidola_postgres::parse_database_url(&url).unwrap();
     config.options(format!("-c search_path={schema} -c role={role}"));
-    let accounts = eidola_billing::connection::pool_builder(config, tls)
+    let accounts = eidola_postgres::pool_builder(config, tls)
         .max_size(2)
         .build()
         .unwrap();
