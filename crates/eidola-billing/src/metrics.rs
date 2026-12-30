@@ -19,7 +19,6 @@ use std::time::Duration;
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Gauge, Histogram};
 
-use crate::service::{BILLING_EVENT_TYPES, LOCAL_JOB_KINDS};
 use crate::store::{Applied, Backlog};
 
 fn meter() -> opentelemetry::metrics::Meter {
@@ -46,10 +45,7 @@ pub fn currency_label(currency: &str) -> &'static str {
 /// An inbox kind as a label: a supported Stripe event type or local job
 /// kind, else `unsupported`.
 pub fn job_type_label(kind: &str) -> &'static str {
-    BILLING_EVENT_TYPES
-        .iter()
-        .chain(LOCAL_JOB_KINDS)
-        .copied()
+    crate::inbox::kinds()
         .find(|known| *known == kind)
         .unwrap_or("unsupported")
 }
@@ -296,11 +292,9 @@ static REVIEW_OPEN: LazyLock<Gauge<u64>> = LazyLock::new(|| {
 /// Record the backlog gauges, every label value included, zeros for what is
 /// absent, so a cleared backlog reads zero rather than its last value.
 pub fn backlog(backlog: &Backlog) {
-    let mut work: Vec<(&'static str, u64, u64, f64)> = BILLING_EVENT_TYPES
-        .iter()
-        .chain(LOCAL_JOB_KINDS)
-        .chain(&["unsupported"])
-        .map(|kind| (*kind, 0, 0, 0.0))
+    let mut work: Vec<(&'static str, u64, u64, f64)> = crate::inbox::kinds()
+        .chain(["unsupported"])
+        .map(|kind| (kind, 0, 0, 0.0))
         .collect();
     for (kind, pending, failing, age) in &backlog.work {
         let label = job_type_label(kind);

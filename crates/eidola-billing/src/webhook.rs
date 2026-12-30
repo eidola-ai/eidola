@@ -118,16 +118,6 @@ struct RelatedObject {
     id: String,
 }
 
-use crate::service::BILLING_EVENT_TYPES;
-
-fn event_type_label(kind: &str) -> &'static str {
-    BILLING_EVENT_TYPES
-        .iter()
-        .copied()
-        .find(|item| *item == kind)
-        .unwrap_or("other")
-}
-
 /// The only fields persisted from a verified Stripe event: its ID, its type
 /// exactly as Stripe names it, and its related object's ID.
 #[derive(Debug, PartialEq, Eq)]
@@ -166,7 +156,7 @@ pub fn parse_event(body: &[u8]) -> Result<Option<WebhookEvent>, EventError> {
     }
     // Unsupported types need not name a related object: some thin event
     // types, such as v1.billing.meter.no_meter_found, have none.
-    if event_type_label(&envelope.kind) == "other" {
+    if crate::inbox::stripe_event(&envelope.kind).is_none() {
         return Ok(None);
     }
     let event: ThinEvent =
@@ -497,23 +487,6 @@ mod tests {
                 object_id: "in_test".into(),
             }))
         );
-    }
-
-    #[test]
-    fn every_financial_event_is_an_observation() {
-        for kind in [
-            "v1.refund.created",
-            "v1.refund.updated",
-            "v1.refund.failed",
-            "v1.checkout.session.async_payment_succeeded",
-            "v1.charge.dispute.updated",
-            "v1.charge.dispute.funds_reinstated",
-        ] {
-            assert_ne!(event_type_label(kind), "other");
-        }
-        // A snapshot type's name is not a thin type's.
-        assert_eq!(event_type_label("refund.created"), "other");
-        assert_eq!(event_type_label("unexpected_customer_input"), "other");
     }
 
     #[test]

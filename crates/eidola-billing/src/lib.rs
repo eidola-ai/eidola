@@ -9,6 +9,7 @@ mod debt;
 #[cfg(test)]
 mod equivalence;
 pub mod error;
+pub mod inbox;
 pub mod issuance;
 pub mod metrics;
 pub mod runtime;

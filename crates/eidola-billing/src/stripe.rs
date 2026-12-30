@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use tracing::Instrument as _;
 use uuid::Uuid;
 
+use crate::inbox::ObjectKind;
 use crate::{BillingError, error::parse_error_summary};
 
 /// The Stripe API version every request pins, via the `Stripe-Version`
@@ -1128,39 +1129,29 @@ impl StripeClient {
     /// account from the stored customer binding, never from webhook metadata.
     pub async fn event_customer(
         &self,
-        object_kind: &str,
+        object: ObjectKind,
         id: &str,
     ) -> Result<Option<String>, BillingError> {
         validate_id(id)?;
-        let customer = match object_kind {
-            "charge" => self.get_charge_customer(id).await?,
-            "checkout.session" => self
+        let customer = match object {
+            ObjectKind::Charge => self.get_charge_customer(id).await?,
+            ObjectKind::CheckoutSession => self
                 .get_checkout(id)
                 .await?
                 .customer
                 .map(|v| v.as_str().to_owned()),
-            "invoice" => Some(self.get_invoice(id).await?.customer.as_str().to_owned()),
-            "payment_intent" => self
-                .get_payment_intent(id)
-                .await?
-                .customer
-                .map(|v| v.as_str().to_owned()),
-            "refund" => {
+            ObjectKind::Invoice => Some(self.get_invoice(id).await?.customer.as_str().to_owned()),
+            ObjectKind::Refund => {
                 let refund: StripeRefund = self
                     .get(Operation::RefundsRetrieve, &format!("/refunds/{id}"))
                     .await?;
                 self.get_charge_customer(refund.charge.as_str()).await?
             }
-            "dispute" => {
+            ObjectKind::Dispute => {
                 let dispute: StripeDispute = self
                     .get(Operation::DisputesRetrieve, &format!("/disputes/{id}"))
                     .await?;
                 self.get_charge_customer(dispute.charge.as_str()).await?
-            }
-            _ => {
-                return Err(BillingError::Invalid(
-                    "unsupported billing event object".into(),
-                ));
             }
         };
         Ok(customer)

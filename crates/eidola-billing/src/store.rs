@@ -11,9 +11,11 @@ use tokio_postgres::Row;
 use uuid::Uuid;
 
 use crate::BillingError;
+use crate::inbox;
 use crate::service::ReconcileReport;
 
-/// Stable command envelope understood by gateway and webhook producers.
+/// The command envelope every producer writes: the webhook receiver, the
+/// account service and this crate.
 pub const INGRESS_PROTOCOL_VERSION: i32 = 1;
 /// Billing semantics admitted by this worker / private CLI implementation.
 pub const EXECUTION_PROTOCOL_VERSION: i32 = 1;
@@ -265,6 +267,32 @@ async fn lock_account(c: &impl GenericClient, account: Uuid) -> Result<(), Billi
     Ok(())
 }
 
+/// Nothing is left to do for a refund operation: its job is complete, in the
+/// transaction that settled it.
+async fn complete_refund_job(c: &impl GenericClient, id: Uuid) -> Result<(), BillingError> {
+    c.execute(
+        "UPDATE billing_event SET completed_at=clock_timestamp(),completed_generation=generation \
+         WHERE id=$1",
+        &[&inbox::Row::refund(id).id],
+    )
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
+/// Queue the job that drives a refund operation, in the transaction that
+/// reserves it.
+async fn queue_refund_job(c: &impl GenericClient, id: Uuid) -> Result<(), BillingError> {
+    let job = inbox::Row::refund(id);
+    c.execute(
+        "INSERT INTO billing_event(id,kind,object_id) VALUES($1,$2,$3)",
+        &[&job.id, &job.kind, &job.object_id],
+    )
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
 /// Called under the account row lock, in the same transaction as an operator
 /// settlement. A new generation survives completion of an older claimed job.
 async fn wake_closure(c: &impl GenericClient, account: Uuid) -> Result<(), BillingError> {
@@ -276,14 +304,15 @@ async fn wake_closure(c: &impl GenericClient, account: Uuid) -> Result<(), Billi
     if state == "open" {
         return Ok(());
     }
+    let job = inbox::Row::close(account);
     let changed = c
         .execute(
-            "INSERT INTO billing_event(id,kind,object_id) VALUES($1,'billing.close.resume',$2) \
+            "INSERT INTO billing_event(id,kind,object_id) VALUES($1,$2,$3) \
          ON CONFLICT(id) DO UPDATE SET generation=billing_event.generation+1,completed_at=NULL, \
          next_attempt_at=clock_timestamp(),attempts=0,last_error=NULL \
-         WHERE billing_event.kind='billing.close.resume' AND billing_event.object_id=$2 \
+         WHERE billing_event.kind=$2 AND billing_event.object_id=$3 \
          AND billing_event.protocol_version=1",
-            &[&format!("local:close:{account}"), &account.to_string()],
+            &[&job.id, &job.kind, &job.object_id],
         )
         .await
         .map_err(db)?;
@@ -559,12 +588,7 @@ async fn observe_refund(
                     )
                     .await?;
                 }
-                c.execute(
-                    "UPDATE billing_event SET completed_at=clock_timestamp(),completed_generation=generation WHERE id=$1",
-                    &[&format!("local:refund:{id}")],
-                )
-                .await
-                .map_err(db)?;
+                complete_refund_job(c, id).await?;
             }
         } else {
             unmatched(
@@ -761,7 +785,7 @@ impl Store {
         let client = self.client().await?;
         check_protocol(&client, false).await
     }
-    /// Receiver / gateway producers only depend on the stable command envelope.
+    /// Producers depend only on the stable command envelope.
     pub async fn check_ingress_protocol(&self) -> Result<(), BillingError> {
         eidola_telemetry::trace::in_span(
             tracing::info_span!(
@@ -932,7 +956,7 @@ impl Store {
         tx.execute("INSERT INTO billing_refund_operation(id,purchase_id,credits,amount_minor,state) VALUES($1,$2,$3,$4,$5)",
             &[&r.id,&r.purchase_id,&r.credits,&op.amount_minor,&state]).await.map_err(db)?;
         if op.amount_minor > 0 {
-            tx.execute("INSERT INTO billing_event(id,kind,object_id) VALUES($1,'billing.refund.resume',$2)", &[&format!("local:refund:{}",r.id),&r.id.to_string()]).await.map_err(db)?;
+            queue_refund_job(&tx, r.id).await?;
         }
         if r.credits > 0 {
             tx.execute("INSERT INTO credit_ledger(account_id,delta,reason,purchase_id,billing_operation_id,expires_at) \
@@ -968,12 +992,7 @@ impl Store {
         if tx.execute("UPDATE billing_refund_operation SET state='failed' WHERE id=$1 AND state='submitting' AND refund_id IS NULL", &[&id]).await.map_err(db)? != 1 {
             return Err(BillingError::Conflict("refund rejection does not match submission".into()));
         }
-        tx.execute(
-            "UPDATE billing_event SET completed_at=clock_timestamp(),completed_generation=generation WHERE id=$1",
-            &[&format!("local:refund:{id}")],
-        )
-        .await
-        .map_err(db)?;
+        complete_refund_job(&tx, id).await?;
         tx.commit().await.map_err(db)
     }
     pub async fn release_refund(&self, id: Uuid) -> Result<(), BillingError> {
@@ -1014,12 +1033,7 @@ impl Store {
         )
         .await
         .map_err(db)?;
-        tx.execute(
-            "UPDATE billing_event SET completed_at=clock_timestamp(),completed_generation=generation WHERE id=$1",
-            &[&format!("local:refund:{id}")],
-        )
-        .await
-        .map_err(db)?;
+        complete_refund_job(&tx, id).await?;
         let debts=tx.query("SELECT d.id FROM billing_dispute d JOIN billing_purchase p ON p.id=d.purchase_id WHERE p.account_id=$1 AND d.debt_minor>0", &[&op.account_id]).await.map_err(db)?;
         for d in debts {
             crate::debt::collect_debt(&tx, &d.get::<_, String>(0)).await?;
@@ -1082,12 +1096,7 @@ impl Store {
         )
         .await
         .map_err(db)?;
-        tx.execute(
-            "INSERT INTO billing_event(id,kind,object_id) VALUES($1,'billing.refund.resume',$2)",
-            &[&format!("local:refund:{new_id}"), &new_id.to_string()],
-        )
-        .await
-        .map_err(db)?;
+        queue_refund_job(&tx, new_id).await?;
         let op = get_refund(&tx, new_id).await?;
         tx.commit().await.map_err(db)?;
         Ok(op)
@@ -1143,12 +1152,7 @@ impl Store {
         )
         .await
         .map_err(db)?;
-        tx.execute(
-            "UPDATE billing_event SET completed_at=clock_timestamp(),completed_generation=generation WHERE id=$1",
-            &[&format!("local:refund:{id}")],
-        )
-        .await
-        .map_err(db)?;
+        complete_refund_job(&tx, id).await?;
         crate::debt::refresh_charge(&tx, &op.purchase_id).await?;
         wake_closure(&tx, op.account_id).await?;
         tx.commit().await.map_err(db)
@@ -1227,7 +1231,13 @@ impl Store {
             .await
             .map_err(db)?;
         }
-        tx.execute("INSERT INTO billing_event(id,kind,object_id) VALUES($1,'billing.close.resume',$2) ON CONFLICT(id) DO NOTHING", &[&format!("local:close:{account}"),&account.to_string()]).await.map_err(db)?;
+        let job = inbox::Row::close(account);
+        tx.execute(
+            "INSERT INTO billing_event(id,kind,object_id) VALUES($1,$2,$3) ON CONFLICT(id) DO NOTHING",
+            &[&job.id, &job.kind, &job.object_id],
+        )
+        .await
+        .map_err(db)?;
         tx.commit().await.map_err(db)?;
         Ok(count > 0)
     }
@@ -1324,18 +1334,18 @@ impl Store {
             async {
                 let c = self.client().await?;
                 check_protocol(&c, true).await?;
-                let id = format!("billing.reconcile:{account}");
+                let job = inbox::Row::reconcile(account);
                 let row = c.query_opt(
                     "INSERT INTO billing_event(id,kind,object_id) \
-                     SELECT $1,'billing.account.reconcile',$2 FROM account WHERE id=$3 \
+                     SELECT $1,$2,$3 FROM account WHERE id=$4 \
                      ON CONFLICT(id) DO UPDATE SET generation=billing_event.generation+1,completed_at=NULL, \
                      next_attempt_at=CASE WHEN billing_event.completed_at IS NOT NULL THEN clock_timestamp() ELSE billing_event.next_attempt_at END, \
                      attempts=CASE WHEN billing_event.completed_at IS NOT NULL THEN 0 ELSE billing_event.attempts END, \
                      last_error=CASE WHEN billing_event.completed_at IS NOT NULL THEN NULL ELSE billing_event.last_error END \
-                     WHERE billing_event.kind='billing.account.reconcile' AND billing_event.object_id=$2 \
+                     WHERE billing_event.kind=$2 AND billing_event.object_id=$3 \
                      AND billing_event.protocol_version=1 \
                      RETURNING generation,completed_generation,report,last_error",
-                    &[&id, &account.to_string(), &account],
+                    &[&job.id, &job.kind, &job.object_id, &account],
                 ).await.map_err(db)?.ok_or_else(|| BillingError::Conflict("account repair cannot be requested".into()))?;
                 row_repair_status(row)
             },
@@ -1349,12 +1359,13 @@ impl Store {
             async {
                 let c = self.client().await?;
                 check_protocol(&c, true).await?;
+                let job = inbox::Row::reconcile(account);
                 let Some(row) = c.query_opt(
                     "SELECT kind,object_id,protocol_version,generation,completed_generation,report,last_error \
-                     FROM billing_event WHERE id=$1", &[&format!("billing.reconcile:{account}")],
+                     FROM billing_event WHERE id=$1", &[&job.id],
                 ).await.map_err(db)? else { return Ok(RepairStatus::default()); };
-                if row.get::<_, String>("kind") != "billing.account.reconcile"
-                    || row.get::<_, String>("object_id") != account.to_string()
+                if row.get::<_, String>("kind") != job.kind
+                    || row.get::<_, String>("object_id") != job.object_id
                     || row.get::<_, i32>("protocol_version") != INGRESS_PROTOCOL_VERSION
                 {
                     return Err(BillingError::ProtocolIncompatible);
@@ -1569,6 +1580,8 @@ impl EventGuard {
         &self.event
     }
 
+    /// Record that the work is done, as of the generation claimed. A request
+    /// made since keeps the row pending.
     pub async fn complete(self, report: Option<&ReconcileReport>) -> Result<(), BillingError> {
         let report = report
             .map(serde_json::to_value)
@@ -1639,12 +1652,7 @@ impl ReconciliationGuard {
         if tx.execute("UPDATE billing_refund_operation SET state='failed' WHERE id=$1 AND state='submitting' AND refund_id IS NULL", &[&id]).await.map_err(db)?!=1 {
             return Err(BillingError::Conflict("refund rejection does not match submission".into()));
         }
-        tx.execute(
-            "UPDATE billing_event SET completed_at=clock_timestamp(),completed_generation=generation WHERE id=$1",
-            &[&format!("local:refund:{id}")],
-        )
-        .await
-        .map_err(db)?;
+        complete_refund_job(&tx, id).await?;
         tx.commit().await.map_err(db)
     }
     pub async fn observe_refund(&mut self, refund: &RefundObservation) -> Result<(), BillingError> {

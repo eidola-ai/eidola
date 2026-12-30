@@ -10,44 +10,16 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::BillingError;
+use crate::inbox::{self, Job};
 use crate::store::{
-    DisputeObservation, INGRESS_PROTOCOL_VERSION, PendingEvent, Purchase, ReconciliationGuard,
-    RefundObservation, RefundOperation, RefundRequest, Store,
+    DisputeObservation, INGRESS_PROTOCOL_VERSION, Purchase, ReconciliationGuard, RefundObservation,
+    RefundOperation, RefundRequest, Store,
 };
 use crate::stripe::{RefundSnapshot, ReviewItem, StripeClient};
 
 /// A margin inside Stripe's minimum 24-hour idempotency retention. Once this
 /// expires, absence from a list is not permission to create another refund.
 const SAFE_RESUBMIT_WINDOW: Duration = Duration::from_secs(23 * 60 * 60);
-
-/// Stripe thin event types that trigger the same authoritative reconciliation,
-/// spelled exactly as Stripe sends them and as the inbox stores them. Stripe's
-/// `v1.` namespace never meets the inbox's own `billing.` job kinds, which
-/// deliberately do not appear in this public allowlist.
-pub const BILLING_EVENT_TYPES: &[&str] = &[
-    "v1.checkout.session.completed",
-    "v1.checkout.session.async_payment_succeeded",
-    "v1.checkout.session.async_payment_failed",
-    "v1.invoice.paid",
-    "v1.invoice.payment_succeeded",
-    "v1.charge.refunded",
-    "v1.charge.succeeded",
-    "v1.refund.created",
-    "v1.refund.updated",
-    "v1.refund.failed",
-    "v1.charge.dispute.created",
-    "v1.charge.dispute.updated",
-    "v1.charge.dispute.closed",
-    "v1.charge.dispute.funds_withdrawn",
-    "v1.charge.dispute.funds_reinstated",
-];
-
-/// The inbox's own job kinds, which no Stripe event type can name.
-pub const LOCAL_JOB_KINDS: &[&str] = &[
-    "billing.refund.resume",
-    "billing.close.resume",
-    "billing.account.reconcile",
-];
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ReconcileReport {
@@ -540,41 +512,44 @@ impl BillingService {
             if report.processed >= limit as usize {
                 break;
             }
-            let Some(job) = self.store.claim_event(&candidate.id).await? else {
+            let Some(guard) = self.store.claim_event(&candidate.id).await? else {
                 continue;
             };
-            let event = job.event().clone();
+            let event = guard.event().clone();
             report.processed += 1;
             if event.protocol_version != INGRESS_PROTOCOL_VERSION {
                 warn_unsupported_once(&UNSUPPORTED_PROTOCOL, "unsupported_protocol");
-                job.fail("unsupported_protocol").await?;
+                guard.fail("unsupported_protocol").await?;
                 crate::metrics::job(&event.kind, event.attempts, "unsupported_protocol");
                 report.failed += 1;
                 report.review += 1;
                 continue;
             }
-            if !LOCAL_JOB_KINDS.contains(&event.kind.as_str())
-                && event_object_kind(&event.kind).is_none()
-            {
-                // Older executors may encounter a newer producer's kind. It
-                // must remain visible and pending until a capable executor runs.
-                warn_unsupported_once(&UNSUPPORTED_KIND, "unsupported_kind");
-                job.fail("unsupported_kind").await?;
-                crate::metrics::job(&event.kind, event.attempts, "unsupported_kind");
-                report.failed += 1;
-                report.review += 1;
-                continue;
-            }
-            match self.process_event(&event).await {
+            let result = match Job::parse(&event.kind, &event.object_id) {
+                Ok(Some(job)) => self.run(job).await,
+                Ok(None) => {
+                    // Older executors may encounter a newer producer's kind. It
+                    // must remain visible and pending until a capable executor runs.
+                    warn_unsupported_once(&UNSUPPORTED_KIND, "unsupported_kind");
+                    guard.fail("unsupported_kind").await?;
+                    crate::metrics::job(&event.kind, event.attempts, "unsupported_kind");
+                    report.failed += 1;
+                    report.review += 1;
+                    continue;
+                }
+                Err(error) => Err(error),
+            };
+            match result {
                 Ok(result) => {
                     report.review += result.review.len();
-                    job.complete((event.kind == "billing.account.reconcile").then_some(&result))
+                    guard
+                        .complete(inbox::keeps_report(&event.kind).then_some(&result))
                         .await?;
                     crate::metrics::job(&event.kind, event.attempts, "completed");
                     report.completed += 1;
                 }
                 Err(error) => {
-                    job.fail(error.class()).await?;
+                    guard.fail(error.class()).await?;
                     crate::metrics::job(&event.kind, event.attempts, error.class());
                     report.failed += 1;
                     if matches!(error, BillingError::RequiresReview(_)) {
@@ -586,47 +561,37 @@ impl BillingService {
         Ok(report)
     }
 
-    async fn process_event(&self, event: &PendingEvent) -> Result<ReconcileReport, BillingError> {
-        match event.kind.as_str() {
-            "billing.refund.resume" | "billing.close.resume" | "billing.account.reconcile" => {
-                let id = Uuid::parse_str(&event.object_id).map_err(|_| {
-                    BillingError::RequiresReview("invalid internal billing job".into())
-                })?;
-                match event.kind.as_str() {
-                    "billing.refund.resume" => {
-                        self.resume_refund(id).await?;
-                        Ok(ReconcileReport::default())
-                    }
-                    "billing.close.resume" => {
-                        if !matches!(
-                            self.store.account_state(id).await?.as_str(),
-                            "closing" | "closed"
-                        ) {
-                            return Err(BillingError::RequiresReview(
-                                "closure was not requested".into(),
-                            ));
-                        }
-                        self.close_account(id, "resume recorded account closure")
-                            .await
-                    }
-                    _ => self.reconcile_account(id).await,
-                }
+    async fn run(&self, job: Job) -> Result<ReconcileReport, BillingError> {
+        match job {
+            Job::Refund(id) => {
+                self.resume_refund(id).await?;
+                Ok(ReconcileReport::default())
             }
-            _ => {
-                let kind = event_object_kind(&event.kind).ok_or_else(|| {
-                    BillingError::RequiresReview("unsupported billing event kind".into())
-                })?;
+            Job::Close(account) => {
+                if !matches!(
+                    self.store.account_state(account).await?.as_str(),
+                    "closing" | "closed"
+                ) {
+                    return Err(BillingError::RequiresReview(
+                        "closure was not requested".into(),
+                    ));
+                }
+                self.close_account(account, "resume recorded account closure")
+                    .await
+            }
+            Job::Reconcile(account) => self.reconcile_account(account).await,
+            Job::Stripe { object, id } => {
                 let customer = self
                     .stripe
-                    .event_customer(kind, &event.object_id)
+                    .event_customer(object, &id)
                     .await?
                     .ok_or_else(|| BillingError::RequiresReview("event has no customer".into()))?;
-                let account_id = self
+                let account = self
                     .store
                     .account_for_customer(&customer)
                     .await?
                     .ok_or_else(|| BillingError::RequiresReview("customer is not linked".into()))?;
-                self.reconcile_account(account_id).await
+                self.reconcile_account(account).await
             }
         }
     }
@@ -669,28 +634,6 @@ fn terminal_refund(state: &str) -> bool {
         state,
         "succeeded" | "failed" | "canceled" | "released" | "superseded"
     )
-}
-
-/// The kind of provider object a thin event's related object is, which is the
-/// object the worker reads. The webhook entry point uses the same allowlist.
-pub fn event_object_kind(kind: &str) -> Option<&'static str> {
-    if !BILLING_EVENT_TYPES.contains(&kind) {
-        return None;
-    }
-    match kind {
-        "v1.checkout.session.completed"
-        | "v1.checkout.session.async_payment_succeeded"
-        | "v1.checkout.session.async_payment_failed" => Some("checkout.session"),
-        "v1.invoice.paid" | "v1.invoice.payment_succeeded" => Some("invoice"),
-        "v1.charge.refunded" | "v1.charge.succeeded" => Some("charge"),
-        "v1.refund.created" | "v1.refund.updated" | "v1.refund.failed" => Some("refund"),
-        "v1.charge.dispute.created"
-        | "v1.charge.dispute.updated"
-        | "v1.charge.dispute.closed"
-        | "v1.charge.dispute.funds_withdrawn"
-        | "v1.charge.dispute.funds_reinstated" => Some("dispute"),
-        _ => None,
-    }
 }
 
 static UNSUPPORTED_PROTOCOL: std::sync::atomic::AtomicBool =
@@ -736,36 +679,5 @@ mod tests {
         }
         assert!(!terminal_refund("submitting"));
         assert!(!terminal_refund("pending"));
-    }
-
-    #[test]
-    fn every_cash_event_reaches_reconciliation_without_an_inferred_effect() {
-        assert_eq!(event_object_kind("v1.refund.failed"), Some("refund"));
-        assert_eq!(event_object_kind("v1.charge.refunded"), Some("charge"));
-        assert_eq!(
-            event_object_kind("v1.charge.dispute.closed"),
-            Some("dispute")
-        );
-        assert_eq!(event_object_kind("v1.charge.succeeded"), Some("charge"));
-        assert_eq!(event_object_kind("v1.customer.updated"), None);
-        // Snapshot spellings are not accepted kinds.
-        assert_eq!(event_object_kind("refund.failed"), None);
-        assert_eq!(event_object_kind("charge.refunded"), None);
-    }
-
-    #[test]
-    fn stripe_event_kinds_never_collide_with_local_job_kinds() {
-        for kind in BILLING_EVENT_TYPES {
-            assert!(kind.starts_with("v1."), "{kind}");
-            assert!(event_object_kind(kind).is_some(), "{kind}");
-        }
-        for local in [
-            "billing.refund.resume",
-            "billing.close.resume",
-            "billing.account.reconcile",
-        ] {
-            assert!(!BILLING_EVENT_TYPES.contains(&local));
-            assert_eq!(event_object_kind(local), None);
-        }
     }
 }

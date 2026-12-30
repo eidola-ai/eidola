@@ -165,7 +165,7 @@ services:
     environment:
       STRIPE_API_KEY: ${STRIPE_API_KEY:-}
     # The account service accepts thin events only, and these are the types it
-    # supports (`BILLING_EVENT_TYPES` in crates/eidola-billing/src/service.rs).
+    # supports (`STRIPE_EVENTS` in crates/eidola-billing/src/inbox.rs).
     command:
       [
         "listen",
