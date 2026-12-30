@@ -2,7 +2,8 @@
 
 use crate::tokenizer::{
     CONFIG_FILE, GENERATION_CONFIG_FILE, PINNED_DEEPSEEK_V4_1_TOKENIZER_SHA256,
-    PINNED_QWEN3_5_TOKENIZER_SHA256, PINNED_QWEN3_8_TOKENIZER_SHA256, PINNED_TOKENIZER_SHA256,
+    PINNED_MIMO_V2_6_TOKENIZER_SHA256, PINNED_QWEN3_5_TOKENIZER_SHA256,
+    PINNED_QWEN3_8_TOKENIZER_SHA256,
 };
 
 /// A model architecture's prompt and output format. The caller picks it from
@@ -41,7 +42,7 @@ impl ChatFormat {
     /// The `tokenizer.json` hashes accepted for this format.
     pub fn pinned_tokenizer_sha256(self) -> &'static [&'static str] {
         match self {
-            ChatFormat::MimoV2_6 => PINNED_TOKENIZER_SHA256,
+            ChatFormat::MimoV2_6 => PINNED_MIMO_V2_6_TOKENIZER_SHA256,
             ChatFormat::DeepSeekV4_1 => PINNED_DEEPSEEK_V4_1_TOKENIZER_SHA256,
             ChatFormat::Qwen3_8 => PINNED_QWEN3_8_TOKENIZER_SHA256,
             ChatFormat::Qwen3_5 => PINNED_QWEN3_5_TOKENIZER_SHA256,

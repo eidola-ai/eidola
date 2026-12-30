@@ -13,7 +13,7 @@ use crate::json::{self, Json};
 /// Everything the template writes from the request (a role, message content,
 /// reasoning, a tool call's name, argument names and values, tool definitions)
 /// is data; the rest is the template's own text, which alone may spell the
-/// model's added tokens ([`crate::mimo::MimoTokenizer::encode_prompt`]).
+/// model's added tokens ([`crate::Tokenizer::encode_prompt`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prompt {
     text: String,

@@ -3,8 +3,8 @@
 //! Qwen3.8) and its compact `<tool_call>` markup ([`tool_call`], the shared
 //! parser in its [`Markup::Compact`](crate::tool_call::xml::Markup) form).
 //!
-//! The tokenizer is the crate's [`Tokenizer`](crate::Tokenizer) loaded through
-//! its MiMo constructors ([`MimoTokenizer`]), and an
+//! The tokenizer is the crate's [`Tokenizer`](crate::Tokenizer) loaded for
+//! [`ChatFormat::MimoV2_6`](crate::ChatFormat), and an
 //! [`OutputParser`](crate::OutputParser) configured with
 //! [`OutputConfig::new`](crate::OutputConfig::new) runs this module's parsers.
 
@@ -13,5 +13,4 @@ pub mod template;
 pub use crate::reasoning;
 pub use crate::tool_call::xml as tool_call;
 
-pub use crate::tokenizer::MimoTokenizer;
 pub use template::{ChatTemplate, RenderOptions};

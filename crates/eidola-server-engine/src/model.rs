@@ -77,8 +77,8 @@ use eidola_common::architecture::{
 };
 use eidola_common::weights_manifest::{self, TIKTOKEN_CONFIG_FILE, TIKTOKEN_FILE};
 use eidola_engine::sampling::SamplingParams;
+use eidola_engine_chat::mimo::ChatTemplate;
 use eidola_engine_chat::mimo::template::CHAT_TEMPLATE_FILE;
-use eidola_engine_chat::mimo::{ChatTemplate, MimoTokenizer};
 use eidola_engine_chat::qwen;
 use eidola_engine_chat::qwen4::Qwen4Tokenizer;
 use eidola_engine_chat::tokenizer::{CONFIG_FILE, GENERATION_CONFIG_FILE, TOKENIZER_FILE};
@@ -504,9 +504,12 @@ impl LoadedModel {
                     ExecutorKind::Cuda => None,
                 };
 
-                let tokenizer =
-                    MimoTokenizer::from_bytes(&chat[TOKENIZER_FILE], &chat[GENERATION_CONFIG_FILE])
-                        .map_err(|e| ModelError(e.to_string()))?;
+                let tokenizer = Tokenizer::for_format(
+                    ChatFormat::MimoV2_6,
+                    &chat[TOKENIZER_FILE],
+                    &chat[GENERATION_CONFIG_FILE],
+                )
+                .map_err(|e| ModelError(e.to_string()))?;
                 let template_source =
                     String::from_utf8(chat.remove(CHAT_TEMPLATE_FILE).expect("required"))
                         .map_err(|_| ModelError(format!("{CHAT_TEMPLATE_FILE} is not UTF-8")))?;
@@ -635,7 +638,7 @@ impl LoadedModel {
     ///
     /// For Qwen4, whose tokenizer is [`Served::Qwen4`]'s; [`LoadedModel::eos_token_ids`]
     /// and [`LoadedModel::vocab_size`] answer for every architecture.
-    pub fn tokenizer(&self) -> &MimoTokenizer {
+    pub fn tokenizer(&self) -> &Tokenizer {
         self.tokenizer
             .as_ref()
             .expect("a Qwen4 model's tokenizer is Served::Qwen4's")

@@ -12,7 +12,7 @@
 //! 2. [`mimo::ChatTemplate::render_prompt`] produces the prompt, its text
 //!    byte-identical to Python `transformers.apply_chat_template` with the
 //!    model's own template, and says which parts of it are request data.
-//! 3. [`mimo::MimoTokenizer::encode_prompt`] turns it into token ids. Only the
+//! 3. [`Tokenizer::encode_prompt`] turns it into token ids. Only the
 //!    template's own text becomes an added token (`<|im_end|>`, `<think>`, …);
 //!    request data that spells one is encoded as text.
 //! 4. As the engine samples ids (stopping at [`Tokenizer::is_eos`] or a

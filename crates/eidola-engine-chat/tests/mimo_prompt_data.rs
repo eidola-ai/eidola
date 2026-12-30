@@ -3,7 +3,7 @@
 //! The template writes roles, message content, reasoning, tool-call names,
 //! argument names and values, and tool definitions into the prompt as they
 //! came. `ChatTemplate::render_prompt` says which bytes of the prompt those
-//! are, and `MimoTokenizer::encode_prompt` matches the model's added tokens
+//! are, and `Tokenizer::encode_prompt` matches the model's added tokens
 //! (`<|im_start|>`, `<|im_end|>`, `<think>`, `<tool_call>`, …) only in the
 //! rest. This holds both halves: no string of a request becomes an added
 //! token, and a prompt whose data spells none keeps exactly the ids
@@ -12,8 +12,8 @@
 use std::io::Read;
 use std::path::PathBuf;
 
-use eidola_engine_chat::mimo::{ChatTemplate, MimoTokenizer, RenderOptions};
-use eidola_engine_chat::{ChatInput, Prompt};
+use eidola_engine_chat::mimo::{ChatTemplate, RenderOptions};
+use eidola_engine_chat::{ChatFormat, ChatInput, Prompt, Tokenizer};
 use serde_json::{Value, json};
 
 fn fixtures() -> PathBuf {
@@ -24,14 +24,15 @@ fn template() -> ChatTemplate {
     ChatTemplate::from_model_dir(&fixtures()).expect("pinned template")
 }
 
-fn tokenizer() -> MimoTokenizer {
+fn tokenizer() -> Tokenizer {
     let compressed = std::fs::read(fixtures().join("tokenizer.json.gz")).unwrap();
     let mut tokenizer_json = Vec::new();
     flate2::read::GzDecoder::new(compressed.as_slice())
         .read_to_end(&mut tokenizer_json)
         .unwrap();
     let generation_config = std::fs::read(fixtures().join("generation_config.json")).unwrap();
-    MimoTokenizer::from_bytes(&tokenizer_json, &generation_config).expect("pinned tokenizer")
+    Tokenizer::for_format(ChatFormat::MimoV2_6, &tokenizer_json, &generation_config)
+        .expect("pinned tokenizer")
 }
 
 fn load(name: &str) -> Value {
@@ -39,7 +40,7 @@ fn load(name: &str) -> Value {
 }
 
 /// Every added token's text and id.
-fn added_tokens(tokenizer: &MimoTokenizer) -> Vec<(String, u32)> {
+fn added_tokens(tokenizer: &Tokenizer) -> Vec<(String, u32)> {
     let added: Vec<(String, u32)> = (0..tokenizer.vocab_size() as u32)
         .filter(|&id| tokenizer.is_added(id))
         .map(|id| {
@@ -52,7 +53,7 @@ fn added_tokens(tokenizer: &MimoTokenizer) -> Vec<(String, u32)> {
 }
 
 /// The added tokens among `ids`, in order.
-fn added_in(tokenizer: &MimoTokenizer, ids: &[u32]) -> Vec<u32> {
+fn added_in(tokenizer: &Tokenizer, ids: &[u32]) -> Vec<u32> {
     ids.iter()
         .copied()
         .filter(|&id| tokenizer.is_added(id))

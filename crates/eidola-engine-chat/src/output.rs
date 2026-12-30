@@ -406,7 +406,7 @@ impl OutputParser {
     /// where the template or encoder writes one, the `<think>` (MiMo only) and
     /// `</think>` around the reasoning, and everything given out as reasoning or
     /// content is request data there, which spells none
-    /// ([`crate::mimo::MimoTokenizer::encode_prompt`], [`Tokenizer::encode_prompt`]).
+    /// ([`Tokenizer::encode_prompt`]).
     /// So the verdict is true only when the model sampled exactly those tags as
     /// tokens and no other: a sampled added token that reached the text, or a tag
     /// the model wrote out of ordinary tokens, would come back as a different
