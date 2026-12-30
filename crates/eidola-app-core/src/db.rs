@@ -4,6 +4,7 @@ use eidola_common::prompt_rules::ReasoningEffort;
 use turso::{Builder, Connection, Database, Value};
 
 use crate::error::AppError;
+use crate::subspace_driver::DelegationEnd;
 use crate::subspaces::{
     MAX_LIVE_SUBSPACES_PER_OWNER, MAX_SPAWN_DEPTH, MAX_SUBAGENTS_PER_SPAWN, SpawnRefusal,
 };
@@ -31,6 +32,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../schema/migrations/0005_open_windows.sql"),
     include_str!("../schema/migrations/0006_post_edits.sql"),
     include_str!("../schema/migrations/0007_participant_seed.sql"),
+    include_str!("../schema/migrations/0008_delegation_end.sql"),
 ];
 
 /// Current schema version: the anchor's with every migration applied, which a
@@ -7813,6 +7815,7 @@ async fn post_tx_body(conn: &Connection, plan: &PostPlan<'_>) -> Result<PostOutc
             spec.range_start,
             spec.range_end,
             spec.annotation.as_deref(),
+            None,
         )
         .await?;
     }
@@ -7921,6 +7924,7 @@ async fn edit_post_tx_body(conn: &Connection, plan: &EditPostPlan<'_>) -> Result
             r.range_start,
             r.range_end,
             r.annotation.as_deref(),
+            r.delegation_end,
         )
         .await?;
     }
@@ -8181,6 +8185,7 @@ pub async fn insert_reference_antecedent(
     range_start: Option<i64>,
     range_end: Option<i64>,
     annotation: Option<&str>,
+    delegation_end: Option<DelegationEnd>,
 ) -> Result<(), AppError> {
     fn opt_text(v: Option<&str>) -> Value {
         match v {
@@ -8197,8 +8202,8 @@ pub async fn insert_reference_antecedent(
     conn.execute(
         "INSERT INTO action_antecedent \
          (action_id, antecedent_action_id, ordinal, relation, \
-          content_block_id, range_start, range_end, annotation) \
-         VALUES (?1, ?2, ?3, 'reference', ?4, ?5, ?6, ?7)",
+          content_block_id, range_start, range_end, annotation, delegation_end) \
+         VALUES (?1, ?2, ?3, 'reference', ?4, ?5, ?6, ?7, ?8)",
         (
             Value::Text(action_id.to_string()),
             Value::Text(antecedent_action_id.to_string()),
@@ -8207,6 +8212,7 @@ pub async fn insert_reference_antecedent(
             opt_int(range_start),
             opt_int(range_end),
             opt_text(annotation),
+            opt_text(delegation_end.map(|end| end.token()).as_deref()),
         ),
     )
     .await
@@ -8226,6 +8232,7 @@ pub struct ReferenceEdgeRow {
     pub range_start: Option<i64>,
     pub range_end: Option<i64>,
     pub annotation: Option<String>,
+    pub delegation_end: Option<DelegationEnd>,
     /// `text_content` of the referenced content block, when the edge carries
     /// a `content_block_id` and that block has text.
     pub block_text: Option<String>,
@@ -8303,6 +8310,14 @@ pub async fn post_author_label(
     }
 }
 
+/// An edge's `delegation_end`. A value this build does not know reads as no
+/// ending: the quote still shows, and no reader is told an ending that was
+/// guessed at.
+fn delegation_end_of(row: &turso::Row, column: usize) -> Result<Option<DelegationEnd>, AppError> {
+    let stored = row.get::<Option<String>>(column).map_err(AppError::db)?;
+    Ok(stored.as_deref().and_then(DelegationEnd::parse))
+}
+
 /// The `reference`-relation antecedents of an action, ordinal order. Used by
 /// `edit_post` to replicate references onto a new generation and by the
 /// upstream-context embed expansion — which also renders each passage's
@@ -8316,7 +8331,7 @@ pub async fn reference_antecedents(
             "SELECT aa.ordinal, aa.antecedent_action_id, aa.content_block_id, \
                     aa.range_start, aa.range_end, aa.annotation, cb.text_content, \
                     ant.action_type, cb.block_type, \
-                    {POST_AUTHOR_LABEL_SQL} \
+                    {POST_AUTHOR_LABEL_SQL}, aa.delegation_end \
              FROM action_antecedent aa \
              JOIN action ant ON ant.id = aa.antecedent_action_id \
              {POST_AUTHOR_JOIN_SQL} \
@@ -8343,6 +8358,7 @@ pub async fn reference_antecedents(
             antecedent_action_type: row.get::<String>(7).map_err(AppError::db)?,
             block_type: row.get::<Option<String>>(8).map_err(AppError::db)?,
             antecedent_author_label: row.get::<String>(9).map_err(AppError::db)?,
+            delegation_end: delegation_end_of(&row, 10)?,
         });
     }
     Ok(out)
@@ -8417,7 +8433,7 @@ async fn reference_antecedents_batch_chunked(
                 "SELECT aa.action_id, aa.ordinal, aa.antecedent_action_id, aa.content_block_id, \
                         aa.range_start, aa.range_end, aa.annotation, cb.text_content, \
                         ant.action_type, cb.block_type, \
-                        {POST_AUTHOR_LABEL_SQL} \
+                        {POST_AUTHOR_LABEL_SQL}, aa.delegation_end \
                  FROM action_antecedent aa \
                  JOIN action ant ON ant.id = aa.antecedent_action_id \
                  {POST_AUTHOR_JOIN_SQL} \
@@ -8446,6 +8462,7 @@ async fn reference_antecedents_batch_chunked(
                 antecedent_action_type: row.get::<String>(8).map_err(AppError::db)?,
                 block_type: row.get::<Option<String>>(9).map_err(AppError::db)?,
                 antecedent_author_label: row.get::<String>(10).map_err(AppError::db)?,
+                delegation_end: delegation_end_of(&row, 11)?,
             });
         }
     }
@@ -10426,6 +10443,7 @@ pub struct AntecedentEdgeRow {
     pub range_start: Option<i64>,
     pub range_end: Option<i64>,
     pub annotation: Option<String>,
+    pub delegation_end: Option<DelegationEnd>,
     /// `text_content` of the referenced content block (reference edges with a
     /// `content_block_id` only) — the raw material for snippet resolution.
     pub block_text: Option<String>,
@@ -10547,7 +10565,8 @@ pub async fn get_space_tree_data(
                 aa.range_start, aa.range_end, aa.annotation, \
                 ic.current_action_id, aa.content_block_id, qcb.text_content, \
                 ant.action_type, qcb.block_type, \
-                COALESCE(asp.override_label, ap.label), ap.kind \
+                COALESCE(asp.override_label, ap.label), ap.kind, \
+                aa.delegation_end \
          FROM action_antecedent aa \
          JOIN action_resolved ar ON ar.action_id = aa.action_id \
          JOIN action ant ON ant.id = aa.antecedent_action_id \
@@ -10585,6 +10604,7 @@ pub async fn get_space_tree_data(
             block_type: row.get::<Option<String>>(11).map_err(AppError::db)?,
             antecedent_author_label: row.get::<String>(12).map_err(AppError::db)?,
             antecedent_author_kind: row.get::<String>(13).map_err(AppError::db)?,
+            delegation_end: delegation_end_of(&row, 14)?,
         });
     }
 
@@ -12192,6 +12212,7 @@ mod tests {
             range_start: Some(0),
             range_end: Some(4),
             annotation: None,
+            delegation_end: None,
             block_text: Some("text".into()),
             antecedent_action_type: "user_input".into(),
             block_type: Some("text".into()),
@@ -13099,7 +13120,7 @@ mod tests {
         // quoting it — the room is settled on that word.
         let driven = add_user_action(&conn, "room", &owner, "the helper's answer", 9_000).await;
         let report = add_user_action(&conn, "parent", &owner, "reporting back", 9_500).await;
-        insert_reference_antecedent(&conn, &report, &driven, 1, None, None, None, None)
+        insert_reference_antecedent(&conn, &report, &driven, 1, None, None, None, None, None)
             .await
             .unwrap();
         assert!(
@@ -13198,9 +13219,11 @@ mod tests {
         // regeneration of the owner's report.
         let elsewhere = add_user_action(&conn, "room", &owner, "another finding", 9_100).await;
         let stranger = add_user_action(&conn, "parent", &other, "quoting too", 10_500).await;
-        insert_reference_antecedent(&conn, &stranger, &elsewhere, 1, None, None, None, None)
-            .await
-            .unwrap();
+        insert_reference_antecedent(
+            &conn, &stranger, &elsewhere, 1, None, None, None, None, None,
+        )
+        .await
+        .unwrap();
         assert!(
             !has_reference_from(&conn, "parent", &owner, &elsewhere)
                 .await
@@ -13387,7 +13410,7 @@ mod tests {
         )
         .await
         .unwrap();
-        insert_reference_antecedent(conn, &action_id, quoted, 1, None, None, None, None)
+        insert_reference_antecedent(conn, &action_id, quoted, 1, None, None, None, None, None)
             .await
             .unwrap();
         action_id
@@ -13541,6 +13564,7 @@ mod tests {
                     range_start: None,
                     range_end: None,
                     annotation: None,
+                    delegation_end: None,
                     block_text: None,
                     antecedent_action_type: "user_input".into(),
                     antecedent_author_label: "User".into(),
@@ -13575,7 +13599,19 @@ mod tests {
                 supersedes_action_id: &first,
                 text: "about that",
                 reply_to: None,
-                references: &[],
+                references: &[ReferenceEdgeRow {
+                    ordinal: 2,
+                    antecedent_action_id: first.clone(),
+                    content_block_id: None,
+                    range_start: None,
+                    range_end: None,
+                    annotation: Some("a note".into()),
+                    delegation_end: Some(DelegationEnd::Concluded { truncated: true }),
+                    block_text: None,
+                    antecedent_action_type: "user_input".into(),
+                    antecedent_author_label: "User".into(),
+                    block_type: None,
+                }],
                 created_at: 3_000,
             },
         )
@@ -13583,8 +13619,16 @@ mod tests {
         .expect("a valid edit lands");
         assert_eq!(
             current_tip_of_item(&conn, "room", &item_id).await.unwrap(),
-            Some(good),
+            Some(good.clone()),
             "the edit is the current generation, words and all"
+        );
+        let carried = reference_antecedents(&conn, &good).await.unwrap();
+        assert_eq!(carried.len(), 1);
+        assert_eq!(carried[0].ordinal, 2);
+        assert_eq!(carried[0].annotation.as_deref(), Some("a note"));
+        assert_eq!(
+            carried[0].delegation_end,
+            Some(DelegationEnd::Concluded { truncated: true })
         );
     }
 
@@ -16968,6 +17012,7 @@ mod tests {
             Some(0),
             Some(11),
             Some("first note"),
+            None,
         )
         .await
         .unwrap();
@@ -16979,6 +17024,7 @@ mod tests {
             Some("cb-src-b"),
             Some(7),
             Some(13),
+            None,
             None,
         )
         .await
@@ -16992,6 +17038,7 @@ mod tests {
             None,
             None,
             Some("plain backlink"),
+            None,
         )
         .await
         .unwrap();
@@ -17004,6 +17051,7 @@ mod tests {
             Some(0),
             Some(9),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -17015,6 +17063,7 @@ mod tests {
             Some("cb-trace"),
             Some(0),
             Some(2),
+            None,
             None,
         )
         .await

@@ -3764,15 +3764,11 @@ fn a_replicated_attachment_cannot_carry_a_hidden_block_into_the_regeneration() {
     });
 }
 
-/// **A caller cannot forge a delegation ending.** `annotation` holds either a
-/// person's note about their quote or this crate's own record of how a
-/// delegated conversation ended, and every reader tells them apart by the
-/// reserved prefix alone — so a supplied note claiming it would vanish from
-/// every surface that shows a note and appear on every surface that shows an
-/// ending. The refusal is on the prefix, so a note that merely mentions it is
-/// an ordinary note.
+/// **A note is only ever a note.** An ending has a column of its own that no
+/// caller can write, so a note worded like one is shown as it was written and
+/// nothing reads an ending from it.
 #[test]
-fn a_supplied_annotation_cannot_claim_the_ending_namespace() {
+fn a_note_worded_like_an_ending_is_a_note() {
     run(|| {
         let (_mock, core, _dir) = setup();
         let space = space(&core);
@@ -3796,33 +3792,15 @@ fn a_supplied_annotation_cannot_claim_the_ending_namespace() {
             ))
         };
 
-        let err = quote("eidola:delegation/concluded")
-            .expect_err("the reserved namespace is not a caller's to write");
-        assert!(
-            matches!(err, AppError::NotConfigured { .. }),
-            "a typed refusal, not a silent rewrite: {err:?}"
-        );
-        assert_eq!(
-            tree(&core, &space).len(),
-            1,
-            "and it leaves no trace — the post is refused whole"
-        );
-
-        // A note that mentions the prefix without claiming it stays a note, and
-        // reads back as one.
-        quote("not an eidola:delegation/concluded marker, just prose").expect("an ordinary note");
-        let quoting = tree(&core, &space)
-            .into_iter()
-            .find(|n| !n.references.is_empty())
-            .expect("the quoting post");
-        assert_eq!(
-            quoting.references[0].annotation.as_deref(),
-            Some("not an eidola:delegation/concluded marker, just prose")
-        );
-        assert_eq!(
-            quoting.references[0].delegation_end, None,
-            "and nothing reads it as an ending"
-        );
+        for note in ["eidola:delegation/concluded", "concluded"] {
+            let quoting = quote(note).expect("an ordinary note").action_id;
+            let quoting = tree(&core, &space)
+                .into_iter()
+                .find(|n| n.action_id == quoting)
+                .expect("the quoting post");
+            assert_eq!(quoting.references[0].annotation.as_deref(), Some(note));
+            assert_eq!(quoting.references[0].delegation_end, None);
+        }
     });
 }
 

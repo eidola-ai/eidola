@@ -47,8 +47,8 @@
 //! writes a post in the **parent**, quoting the delegated room's last word. The
 //! quote is attached mechanically by this driver at the authoring seam
 //! (`AttachedReference`) — the model is shown the passage and writes
-//! about it, but never chooses what the edge names — and the annotation on that
-//! edge says *how* the room ended. Concluding, pausing at the cascade guard,
+//! about it, but never chooses what the edge names — and that edge's
+//! `delegation_end` says *how* the room ended. Concluding, pausing at the cascade guard,
 //! spending the budget and failing a turn all take that same channel, because a
 //! delegation that stopped without saying why is worse than one that failed
 //! loudly.
@@ -482,39 +482,15 @@ impl DelegationFailure {
     }
 }
 
-/// The reserved prefix of a delegation ending written into a reference edge's
-/// `annotation`.
-///
-/// The column holds either a person's note about the passage they quoted or one
-/// of these, and nothing else — which is why the prefix has to be something
-/// nobody types. [`crate::PostReference`] splits the two apart so no reader can
-/// print one where the other belongs.
-pub(crate) const DELEGATION_END_PREFIX: &str = "eidola:delegation/";
-
-/// Whether an annotation claims the reserved namespace — the question every
-/// door that accepts an annotation **from a caller** asks before writing it.
-///
-/// The column can say two things and a reader tells them apart by this prefix
-/// alone, so a caller allowed to write one would be writing lifecycle state: a
-/// note reading `eidola:delegation/concluded` hides itself from every surface
-/// that shows a person's note *and* makes a quote report an ending nothing
-/// ended. Reserving it at the write is what keeps the parse total — a stored
-/// token is one this crate wrote — and it is the whole rule: only a value
-/// *starting* here is refused, so a note that mentions the prefix in passing is
-/// an ordinary note.
-pub(crate) fn is_reserved_annotation(annotation: &str) -> bool {
-    annotation.starts_with(DELEGATION_END_PREFIX)
-}
-
 /// How a delegated room stopped.
 ///
 /// Every variant is reported, on the same channel, in the same shape — the
 /// failure arm is not a quieter version of the success one.
 ///
-/// **It is persisted as a token, never as a sentence.** The ending rides the
-/// report's reference edge, and `annotation` is a column a person's own note
-/// lives in, so whatever this crate writes there is read as-is in every
-/// language — the same rule that keeps a spawned room's *title* a bare name.
+/// **It is persisted as a token, never as a sentence**, in the report's
+/// reference edge (`action_antecedent.delegation_end`): a persisted sentence is
+/// read as-is in every language — the same rule that keeps a spawned room's
+/// *title* a bare name.
 /// So the durable form is [`Self::token`] and the prose is built at read time:
 /// English for models (which is what every model-facing string here is), and
 /// the presentation layer's own words for people, from
@@ -573,8 +549,7 @@ impl DelegationEnd {
         }
     }
 
-    /// The durable form: locale-neutral, stable, and unmistakable for a
-    /// person's note.
+    /// The durable form: locale-neutral and stable.
     pub fn token(&self) -> String {
         let body = match self {
             Self::Concluded { .. } => "concluded".to_string(),
@@ -585,7 +560,7 @@ impl DelegationEnd {
         // One tail for every arm that has one, appended after the arm's own
         // fields, so the marker never has to be threaded through their shapes.
         let tail = if self.truncated() { "/truncated" } else { "" };
-        format!("{DELEGATION_END_PREFIX}{body}{tail}")
+        format!("{body}{tail}")
     }
 
     /// Whether this ending rests on an answer cut off at its completion
@@ -599,19 +574,13 @@ impl DelegationEnd {
         }
     }
 
-    /// Read an annotation back as an ending, or `None` when it is not one —
-    /// which is every annotation a person wrote, and also any token a future
-    /// version writes that this one does not understand. Both degrade to "a
-    /// note", which is the safe direction: a reader shows prose it cannot
-    /// interpret rather than claiming an ending it guessed at.
-    pub fn parse(annotation: &str) -> Option<Self> {
-        let rest = annotation.strip_prefix(DELEGATION_END_PREFIX)?;
+    /// Read a stored token back, or `None` for one this version does not know.
+    pub fn parse(token: &str) -> Option<Self> {
         // **The marker comes off first, so every arm parses the shape it always
         // did.** It is an optional tail, so a token written before it existed
         // still reads as itself; anything else trailing falls through to the
-        // exhaustive match below and degrades to "a note", which is the safe
-        // direction.
-        let mut parts: Vec<&str> = rest.split('/').collect();
+        // exhaustive match below and is not an ending.
+        let mut parts: Vec<&str> = token.split('/').collect();
         let truncated = parts.len() > 1 && parts.last() == Some(&"truncated");
         if truncated {
             parts.pop();
@@ -666,17 +635,19 @@ impl DelegationEnd {
     }
 }
 
-/// What a reference edge's `annotation` says to a **model**: a delegation
-/// ending in this crate's own English, or the person's note as they wrote it.
+/// What a reference says to a **model** beside its passage: a delegation's
+/// ending in this crate's own English, or the author's note as they wrote it.
 ///
-/// One function, called wherever a [`crate::ReferenceEntry`] is built, so the
-/// two cannot drift into showing a reader a raw token.
-pub(crate) fn annotation_for_model(annotation: Option<&str>) -> Option<String> {
-    let annotation = annotation?;
-    Some(match DelegationEnd::parse(annotation) {
-        Some(end) => end.describe(),
-        None => annotation.to_string(),
-    })
+/// One function, called wherever a [`crate::ReferenceEntry`] is built, so every
+/// reader is told the same thing.
+pub(crate) fn note_for_model(
+    delegation_end: Option<DelegationEnd>,
+    annotation: Option<&str>,
+) -> Option<String> {
+    match delegation_end {
+        Some(end) => Some(end.describe()),
+        None => annotation.map(str::to_string),
+    }
 }
 
 impl Inner {
@@ -1932,10 +1903,9 @@ impl Inner {
                         content_block_id,
                         range_start,
                         range_end,
-                        // Typed, not a sentence: this is persisted, and a persisted
-                        // sentence is read as-is in every language.
-                        annotation: Some(end.token()),
+                        annotation: None,
                     },
+                    delegation_end: Some(end),
                     author_label,
                 });
             }
@@ -2443,27 +2413,20 @@ mod tests {
         }
     }
 
-    /// **A person's note is never mistaken for one** — which is what lets the
-    /// two share a column. Neither is anything a future version writes that
-    /// this one does not understand: both read back as a note, which shows the
-    /// reader prose rather than an ending somebody guessed at.
+    /// A token this version did not write is not an ending somebody guessed at.
     #[test]
-    fn a_note_is_not_an_ending() {
-        for note in [
-            "the delegated conversation ran to a stop",
-            "eidola:delegation",
-            "eidola:delegation/",
-            "eidola:delegation/concluded/extra",
-            "eidola:delegation/paused/4",
-            "eidola:delegation/budget/lots",
-            "eidola:delegation/failed/moonshot",
-            "eidola:delegation/adjourned",
+    fn an_unknown_token_is_not_an_ending() {
+        for token in [
             "",
+            "concluded/extra",
+            "paused/4",
+            "budget/lots",
+            "failed/moonshot",
+            "failed/upstream/truncated",
+            "adjourned",
         ] {
-            assert_eq!(DelegationEnd::parse(note), None, "{note:?}");
-            assert_eq!(annotation_for_model(Some(note)), Some(note.to_string()));
+            assert_eq!(DelegationEnd::parse(token), None, "{token:?}");
         }
-        assert_eq!(annotation_for_model(None), None);
     }
 
     /// The failure a report carries is a category, and the category is decided

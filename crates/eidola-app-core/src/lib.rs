@@ -1422,14 +1422,7 @@ pub struct PostReference {
     /// Quoted byte range within that block's `text_content`, if a quote.
     pub range_start: Option<i64>,
     pub range_end: Option<i64>,
-    /// The **person's note** about this quote, and only that.
-    ///
-    /// The stored column holds either a note somebody wrote or a machine token
-    /// the turn machinery wrote (a delegation's ending — see
-    /// [`Self::delegation_end`]), and the two are split here rather than left
-    /// for each reader to tell apart: a surface that rendered this field
-    /// straight would print `eidola:delegation/…` at a person. `None` when
-    /// there is no note, which includes every edge whose annotation is a token.
+    /// The note its author wrote about this quote.
     pub annotation: Option<String>,
     /// How the delegated conversation this passage came from stopped, when this
     /// edge is a delegation's report.
@@ -1438,7 +1431,8 @@ pub struct PostReference {
     /// presentation layer's to write: what app-core persists is read as-is in
     /// every language, so the ending is stored as a token and handed over as a
     /// value (the same layering `AppError` variants cross on). `None` for every
-    /// ordinary quote.
+    /// ordinary quote. No caller can supply one: a [`ReferenceSpec`] has no
+    /// field for it.
     pub delegation_end: Option<subspace_driver::DelegationEnd>,
     /// The quoted markdown, resolved from the referenced block's text by
     /// [`quote_snippet`]. `None` for range-less backlinks or when the stored
@@ -1557,6 +1551,8 @@ pub(crate) struct AttachedReference {
     pub(crate) ordinal: i64,
     pub(crate) origin: AttachmentOrigin,
     pub(crate) spec: ReferenceSpec,
+    /// How the delegated conversation stopped, on a delegation's report.
+    pub(crate) delegation_end: Option<DelegationEnd>,
     /// How the **source** space names the quoted post's author.
     ///
     /// Carried rather than looked up because a cross-space passage cannot be
@@ -7222,28 +7218,6 @@ impl Inner {
                 action_id: spec.antecedent_action_id.clone(),
             });
         }
-        // **The ending namespace is not a caller's to write.** `annotation`
-        // holds either a person's note about their quote or this crate's own
-        // record of how a delegated conversation ended, and a reader tells them
-        // apart by the prefix alone — so a supplied note that claimed it would
-        // vanish from every surface that shows a note and appear on every
-        // surface that shows an ending, forging lifecycle state on somebody
-        // else's quote. Refused here, at the one door that takes an annotation
-        // from outside, rather than defended in each of the readers: what the
-        // driver writes is not a caller's value and needs no exemption.
-        if spec
-            .annotation
-            .as_deref()
-            .is_some_and(subspace_driver::is_reserved_annotation)
-        {
-            return Err(AppError::NotConfigured {
-                message: format!(
-                    "a reference annotation may not begin with `{}` — that prefix is reserved for \
-                     the app's own record of how a delegated conversation ended",
-                    subspace_driver::DELEGATION_END_PREFIX
-                ),
-            });
-        }
         Self::validate_reference_shape(conn, spec).await
     }
 
@@ -7485,7 +7459,10 @@ impl Inner {
             let entry = ReferenceEntry {
                 ordinal,
                 target,
-                annotation: subspace_driver::annotation_for_model(a.spec.annotation.as_deref()),
+                annotation: subspace_driver::note_for_model(
+                    a.delegation_end,
+                    a.spec.annotation.as_deref(),
+                ),
                 body,
             };
             // **The block has a ceiling as well as its passages.** Clipping
@@ -10331,6 +10308,7 @@ impl Inner {
                         range_end: r.range_end,
                         annotation: r.annotation,
                     },
+                    delegation_end: r.delegation_end,
                 });
             }
         }
@@ -17016,6 +16994,7 @@ impl AppCore {
                     range.map(|r| r.0),
                     range.map(|r| r.1),
                     None,
+                    None,
                 )
                 .await
             })
@@ -21255,6 +21234,7 @@ impl TurnPrep {
                 attached.spec.range_start,
                 attached.spec.range_end,
                 attached.spec.annotation.as_deref(),
+                attached.delegation_end,
             )
             .await?;
         }
@@ -22919,7 +22899,10 @@ impl ReferenceEntry {
         Self {
             ordinal: row.ordinal,
             target,
-            annotation: subspace_driver::annotation_for_model(row.annotation.as_deref()),
+            annotation: subspace_driver::note_for_model(
+                row.delegation_end,
+                row.annotation.as_deref(),
+            ),
             body,
         }
     }
@@ -22949,13 +22932,10 @@ impl ReferenceEntry {
         Self {
             ordinal: reference.ordinal,
             target,
-            // A `PostReference` has already split the two apart, so the note is
-            // the note and the ending is typed — and both render the same way
-            // they would off the raw column.
-            annotation: match reference.delegation_end {
-                Some(end) => Some(end.describe()),
-                None => reference.annotation.clone(),
-            },
+            annotation: subspace_driver::note_for_model(
+                reference.delegation_end,
+                reference.annotation.as_deref(),
+            ),
             body,
         }
     }
@@ -24812,16 +24792,8 @@ fn build_post_tree(data: db::SpaceTreeData) -> Vec<PostNode> {
                     content_block_id: e.content_block_id,
                     range_start: e.range_start,
                     range_end: e.range_end,
-                    // The one place the stored column is split into the two
-                    // things it can be, so no reader downstream has to know
-                    // that it can be either.
-                    delegation_end: e
-                        .annotation
-                        .as_deref()
-                        .and_then(subspace_driver::DelegationEnd::parse),
-                    annotation: e
-                        .annotation
-                        .filter(|a| subspace_driver::DelegationEnd::parse(a).is_none()),
+                    annotation: e.annotation,
+                    delegation_end: e.delegation_end,
                     snippet,
                     antecedent_author_label: e.antecedent_author_label,
                     antecedent_author_kind: e.antecedent_author_kind,
@@ -28893,6 +28865,7 @@ mod tests {
             range_start: None,
             range_end: None,
             annotation: None,
+            delegation_end: None,
             block_text: None,
             antecedent_action_type: "user_input".into(),
             block_type: None,
@@ -29097,6 +29070,7 @@ mod tests {
                     range_start: Some(0),
                     range_end: Some(5),
                     annotation: Some("see here".into()),
+                    delegation_end: None,
                     block_text: Some("hello world".into()),
                     antecedent_action_type: "user_input".into(),
                     block_type: Some("text".into()),
@@ -29246,6 +29220,7 @@ mod tests {
             range_start: Some(0),
             range_end: Some(7),
             annotation: None,
+            delegation_end: None,
             block_text: Some("passage".into()),
             antecedent_action_type: "user_input".into(),
             block_type: Some("text".into()),
@@ -31317,6 +31292,7 @@ mod tests {
             Some(0),
             Some(5),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -31329,12 +31305,15 @@ mod tests {
             Some(6),
             Some(10),
             Some("second word"),
+            None,
         )
         .await
         .unwrap();
-        db::insert_reference_antecedent(&conn, "ctx-0003", "src-1", 3, None, None, None, None)
-            .await
-            .unwrap();
+        db::insert_reference_antecedent(
+            &conn, "ctx-0003", "src-1", 3, None, None, None, None, None,
+        )
+        .await
+        .unwrap();
         // Post absent from snapshot quotes src-1 and an unvalidated non-post.
         db::insert_reference_antecedent(
             &conn,
@@ -31344,6 +31323,7 @@ mod tests {
             Some("cb-src-1"),
             Some(11),
             Some(16),
+            None,
             None,
         )
         .await
@@ -31356,6 +31336,7 @@ mod tests {
             Some("cb-trace-1"),
             Some(0),
             Some(2),
+            None,
             None,
         )
         .await
