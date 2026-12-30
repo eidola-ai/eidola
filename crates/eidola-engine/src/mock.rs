@@ -72,73 +72,123 @@ impl Default for MockConfig {
     }
 }
 
-/// A small MiMo-shaped spec: one full-attention group, one sliding-window target group,
-/// and one sliding-window drafter-context group.
-pub fn mimo_like_spec(
-    vocab: u32,
-    block_size: u32,
-    window: u32,
-    drafter_window: u32,
-    num_blocks: u32,
-    slots: u32,
-    k: u32,
-) -> ModelSpec {
-    let group = |name: &str, role, attention, heads| KvGroupSpec {
-        name: name.into(),
-        role,
-        attention,
-        num_layers: 1,
-        num_kv_heads: heads,
-        head_dim_qk: 192,
-        head_dim_v: 128,
-        num_blocks,
-        host_blocks: 0,
-        ratio: 1,
-        device: 0,
-        coverage: Coverage::All,
-    };
+/// The sizes a mock spec is built to; everything else is the model's own shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Geometry {
+    pub vocab: u32,
+    pub block_size: u32,
+    /// Blocks of every KV group, the null block included.
+    pub num_blocks: u32,
+    pub slots: u32,
+    /// Drafts per step.
+    pub drafts: u32,
+}
+
+impl Default for Geometry {
+    fn default() -> Self {
+        Self {
+            vocab: 32,
+            block_size: 4,
+            num_blocks: 64,
+            slots: 4,
+            drafts: 0,
+        }
+    }
+}
+
+impl Geometry {
+    pub fn vocab(self, vocab: u32) -> Self {
+        Self { vocab, ..self }
+    }
+
+    pub fn block_size(self, block_size: u32) -> Self {
+        Self { block_size, ..self }
+    }
+
+    pub fn num_blocks(self, num_blocks: u32) -> Self {
+        Self { num_blocks, ..self }
+    }
+
+    pub fn slots(self, slots: u32) -> Self {
+        Self { slots, ..self }
+    }
+
+    pub fn drafts(self, drafts: u32) -> Self {
+        Self { drafts, ..self }
+    }
+
+    /// A spec of these sizes with no KV group and no feature of any model.
+    fn spec(&self) -> ModelSpec {
+        let bucket = |max_seqs, max_tokens| Bucket {
+            max_seqs,
+            max_tokens,
+        };
+        ModelSpec {
+            vocab_size: self.vocab,
+            sampleable_vocab_size: self.vocab,
+            block_size: self.block_size,
+            max_model_len: 4096,
+            kv_groups: Vec::new(),
+            max_draft_tokens: self.drafts,
+            num_state_slots: self.slots,
+            buckets: vec![bucket(1, 16), bucket(8, 64), bucket(32, 256)],
+            window_chain: None,
+            token_history: 0,
+            state: None,
+        }
+    }
+
+    /// A one-layer KV group of `heads` heads whose keys and values are `qk` and `v` wide,
+    /// holding an entry per position on device 0.
+    fn group(
+        &self,
+        name: &str,
+        role: KvRole,
+        attention: AttentionKind,
+        heads: u32,
+        (qk, v): (u32, u32),
+    ) -> KvGroupSpec {
+        KvGroupSpec {
+            name: name.into(),
+            role,
+            attention,
+            num_layers: 1,
+            num_kv_heads: heads,
+            head_dim_qk: qk,
+            head_dim_v: v,
+            num_blocks: self.num_blocks,
+            host_blocks: 0,
+            ratio: 1,
+            device: 0,
+            coverage: Coverage::All,
+        }
+    }
+}
+
+/// A small MiMo-shaped spec: one full-attention group, one target group sliding over
+/// `window` positions, and one drafter-context group sliding over `drafter_window`.
+pub fn mimo_like_spec(geometry: Geometry, window: u32, drafter_window: u32) -> ModelSpec {
+    let group =
+        |name, role, attention, heads| geometry.group(name, role, attention, heads, (192, 128));
+    let sliding = |window| AttentionKind::Sliding { window };
     ModelSpec {
-        vocab_size: vocab,
-        sampleable_vocab_size: vocab,
-        block_size,
-        max_model_len: 4096,
         kv_groups: vec![
             group("global", KvRole::Target, AttentionKind::Full, 4),
-            group(
-                "sliding",
-                KvRole::Target,
-                AttentionKind::Sliding { window },
-                8,
-            ),
-            group(
-                "drafter",
-                KvRole::Drafter,
-                AttentionKind::Sliding {
-                    window: drafter_window,
-                },
-                8,
-            ),
+            group("sliding", KvRole::Target, sliding(window), 8),
+            group("drafter", KvRole::Drafter, sliding(drafter_window), 8),
         ],
-        max_draft_tokens: k,
-        num_state_slots: slots,
-        buckets: vec![
-            Bucket {
-                max_seqs: 1,
-                max_tokens: 16,
-            },
-            Bucket {
-                max_seqs: 8,
-                max_tokens: 64,
-            },
-            Bucket {
-                max_seqs: 32,
-                max_tokens: 256,
-            },
-        ],
-        window_chain: None,
-        token_history: 0,
-        state: None,
+        ..geometry.spec()
     }
+}
+
+/// The attention shape of a [`deepseek_like_spec`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecoderChain {
+    /// Positions per entry of the encoder's bank.
+    pub ratio: u32,
+    pub window: u32,
+    /// Layers of the decoder's window chain.
+    pub depth: u32,
 }
 
 /// A small DeepSeek-V4.1-shaped spec, on two logical devices: the encoder's pooled
@@ -146,99 +196,50 @@ pub fn mimo_like_spec(
 /// device 1 the decoder's per-position bank, its window chain of `depth` layers of
 /// `window`, and a drafter whose context window is `window + 1` (the `window` positions
 /// before a drafting row's own). Three token ids of history.
-#[allow(clippy::too_many_arguments)]
-pub fn deepseek_like_spec(
-    vocab: u32,
-    block_size: u32,
-    ratio: u32,
-    window: u32,
-    depth: u32,
-    num_blocks: u32,
-    slots: u32,
-    k: u32,
-) -> ModelSpec {
-    let group = |name: &str, role, attention, layers, ratio, device, coverage| KvGroupSpec {
-        name: name.into(),
-        role,
-        attention,
-        num_layers: layers,
-        num_kv_heads: 1,
-        head_dim_qk: 512,
-        head_dim_v: 512,
-        num_blocks,
-        host_blocks: 0,
+pub fn deepseek_like_spec(geometry: Geometry, chain: DecoderChain) -> ModelSpec {
+    let DecoderChain {
         ratio,
-        device,
-        coverage,
-    };
-    let (target, all) = (KvRole::Target, Coverage::All);
+        window,
+        depth,
+    } = chain;
+    let group = |name, role, attention| geometry.group(name, role, attention, 1, (512, 512));
+    let (target, drafter) = (KvRole::Target, KvRole::Drafter);
     let sliding = |window| AttentionKind::Sliding { window };
     ModelSpec {
         kv_groups: vec![
-            group(
-                "encoder-bank",
-                target,
-                AttentionKind::Full,
-                1,
+            KvGroupSpec {
                 ratio,
-                0,
-                all,
-            ),
-            group("encoder-window", target, sliding(window), 1, 1, 0, all),
-            group("decoder-bank", target, AttentionKind::Full, 1, 1, 1, all),
-            group(
-                "decoder-window",
-                target,
-                sliding(window),
-                depth,
-                1,
-                1,
-                Coverage::Chain,
-            ),
-            group(
-                "drafter",
-                KvRole::Drafter,
-                sliding(window + 1),
-                1,
-                1,
-                1,
-                Coverage::Chain,
-            ),
+                ..group("encoder-bank", target, AttentionKind::Full)
+            },
+            group("encoder-window", target, sliding(window)),
+            KvGroupSpec {
+                device: 1,
+                ..group("decoder-bank", target, AttentionKind::Full)
+            },
+            KvGroupSpec {
+                num_layers: depth,
+                device: 1,
+                coverage: Coverage::Chain,
+                ..group("decoder-window", target, sliding(window))
+            },
+            KvGroupSpec {
+                device: 1,
+                coverage: Coverage::Chain,
+                ..group("drafter", drafter, sliding(window + 1))
+            },
         ],
-        max_draft_tokens: k,
         window_chain: Some(WindowChain { depth, window }),
         token_history: 3,
-        state: None,
         max_model_len: 16384,
-        ..mimo_like_spec(vocab, block_size, window, window, num_blocks, slots, k)
+        ..geometry.spec()
     }
 }
 
 /// A small Qwen3.8-shaped spec: one full-attention target group and a full-attention
 /// drafter group (an MTP layer), beside a recurrent state of `state_buffers` buffers (the
 /// null buffer included) whose slots keep the tail the seam requires.
-pub fn qwen_like_spec(
-    vocab: u32,
-    block_size: u32,
-    num_blocks: u32,
-    state_buffers: u32,
-    slots: u32,
-    k: u32,
-) -> ModelSpec {
-    let group = |name: &str, role| KvGroupSpec {
-        name: name.into(),
-        role,
-        attention: AttentionKind::Full,
-        num_layers: 1,
-        num_kv_heads: 4,
-        head_dim_qk: 256,
-        head_dim_v: 256,
-        num_blocks,
-        host_blocks: 0,
-        ratio: 1,
-        device: 0,
-        coverage: Coverage::All,
-    };
+pub fn qwen_like_spec(geometry: Geometry, state_buffers: u32) -> ModelSpec {
+    let group = |name, role| geometry.group(name, role, AttentionKind::Full, 4, (256, 256));
     ModelSpec {
         kv_groups: vec![
             group("attention", KvRole::Target),
@@ -253,24 +254,17 @@ pub fn qwen_like_spec(
             }],
             num_buffers: state_buffers,
             host_buffers: 0,
-            tail_positions: block_size - 1 + k,
+            tail_positions: geometry.block_size - 1 + geometry.drafts,
         }),
-        ..mimo_like_spec(vocab, block_size, 1, 1, num_blocks, slots, k)
+        ..geometry.spec()
     }
 }
 
 /// A small Qwen4-shaped spec: Qwen3.8's ([`qwen_like_spec`]) with a state of two parts
 /// (the recurrence, and an injection's convolution history beside it) and the two token
 /// ids before each row (the n-gram hash's context). The mock's logits read the history.
-pub fn qwen4_like_spec(
-    vocab: u32,
-    block_size: u32,
-    num_blocks: u32,
-    state_buffers: u32,
-    slots: u32,
-    k: u32,
-) -> ModelSpec {
-    let mut spec = qwen_like_spec(vocab, block_size, num_blocks, state_buffers, slots, k);
+pub fn qwen4_like_spec(geometry: Geometry, state_buffers: u32) -> ModelSpec {
+    let mut spec = qwen_like_spec(geometry, state_buffers);
     let state = spec.state.as_mut().expect("a state");
     state.groups.push(StateGroupSpec {
         name: "ngram".into(),

@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use common::*;
 use eidola_common::engine_protocol::{CACHED_PREFIX_QUANTUM, declarable_cached_tokens};
 use eidola_engine::engine::{CacheScope, FinishReason, Request, SchedulerConfig};
-use eidola_engine::mock::{MockConfig, deepseek_like_spec, with_host_tier};
+use eidola_engine::mock::{DecoderChain, Geometry, MockConfig, deepseek_like_spec, with_host_tier};
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::secret::{BootKey, CacheKey, SaltDeriver};
 use eidola_engine::spec::{AttentionKind, Coverage, ModelSpec, WindowChain};
@@ -20,7 +20,14 @@ use eidola_engine::spec::{AttentionKind, Coverage, ModelSpec, WindowChain};
 /// vocab 32, block 4, pooling ratio 2, window 3, depth 3, 32 slots, k = 5: the top layer
 /// starts 3 positions before a target and the bottom one 7.
 fn chain_spec(blocks: u32) -> ModelSpec {
-    deepseek_like_spec(32, 4, 2, 3, 3, blocks, 32, 5)
+    deepseek_like_spec(
+        Geometry::default().num_blocks(blocks).slots(32).drafts(5),
+        DecoderChain {
+            ratio: 2,
+            window: 3,
+            depth: 3,
+        },
+    )
 }
 
 fn params(i: u64) -> SamplingParams {
@@ -145,7 +152,18 @@ fn a_long_prompt_costs_one_triangle() {
 /// one 2,541.
 #[test]
 fn real_proportions_run_one_exact_triangle() {
-    let spec = deepseek_like_spec(32, 32, 2, 128, 20, 160, 2, 5);
+    let spec = deepseek_like_spec(
+        Geometry::default()
+            .block_size(32)
+            .num_blocks(160)
+            .slots(2)
+            .drafts(5),
+        DecoderChain {
+            ratio: 2,
+            window: 128,
+            depth: 20,
+        },
+    );
     assert_eq!(spec.chain_top(), 128);
     assert_eq!(spec.chain_reach(), 2541);
     let mut h = Harness::new(spec.clone(), chunked(512, true), MockConfig::default());
@@ -286,7 +304,14 @@ fn a_point_without_full_depth_windows_is_not_retained() {
 fn a_deeper_block_replaces_a_shallower_one() {
     let g = SamplingParams::greedy();
     // Window 9 over blocks of 4: a point's windows span two (the drafter's, three) blocks.
-    let spec = deepseek_like_spec(32, 4, 2, 9, 3, 512, 8, 5);
+    let spec = deepseek_like_spec(
+        Geometry::default().num_blocks(512).slots(8).drafts(5),
+        DecoderChain {
+            ratio: 2,
+            window: 9,
+            depth: 3,
+        },
+    );
     let mut h = Harness::new(spec, sched(true), MockConfig::default());
     let mut rng = TestRng(7);
     let prompt = rng.tokens(30, 32);
@@ -345,7 +370,14 @@ fn preemption_and_resume_reproduce_uninterrupted_outputs() {
 /// Block size 2, windows 3 and 4, three allocatable blocks in the sliding groups: enough
 /// for any one window plus the block being written, if blocks behind it are recycled.
 fn tight_chain_spec() -> ModelSpec {
-    let mut spec = deepseek_like_spec(32, 2, 2, 3, 3, 64, 4, 5);
+    let mut spec = deepseek_like_spec(
+        Geometry::default().block_size(2).drafts(5),
+        DecoderChain {
+            ratio: 2,
+            window: 3,
+            depth: 3,
+        },
+    );
     for g in &mut spec.kv_groups {
         if g.attention != AttentionKind::Full {
             g.num_blocks = 4;
@@ -393,7 +425,17 @@ fn kv_pressure_drops_drafts_before_finishing() {
         (4, vec![7u32, 9], 2, 2, FinishReason::Length),
         (3, vec![7u32], 5, 2, FinishReason::KvExhausted),
     ] {
-        let spec = deepseek_like_spec(32, 1, 1, 3, 3, blocks, 4, 5);
+        let spec = deepseek_like_spec(
+            Geometry::default()
+                .block_size(1)
+                .num_blocks(blocks)
+                .drafts(5),
+            DecoderChain {
+                ratio: 1,
+                window: 3,
+                depth: 3,
+            },
+        );
         let mut h = Harness::new(spec, sched(true), MockConfig::default());
         h.submit(request(1, prompt.clone(), greedy, max, CacheScope::Private));
         h.run();
@@ -427,7 +469,11 @@ fn window_pools_smaller_than_a_conversations_points_serve_it() {
     let g = SamplingParams::greedy();
     let shapes = [
         chain_spec(1024),
-        eidola_engine::mock::mimo_like_spec(32, 4, 6, 10, 1024, 32, 3),
+        eidola_engine::mock::mimo_like_spec(
+            Geometry::default().num_blocks(1024).slots(32).drafts(3),
+            6,
+            10,
+        ),
     ];
     for (spec, host, spec_on) in shapes
         .iter()
@@ -574,7 +620,18 @@ fn greedy_speculation_is_exact_at_every_agreement_rate() {
 /// p = 0.001 (critical value 103.4, df 63).
 #[test]
 fn speculative_sampling_preserves_the_distribution() {
-    let spec = deepseek_like_spec(4, 4, 2, 3, 3, 256, 32, 5);
+    let spec = deepseek_like_spec(
+        Geometry::default()
+            .vocab(4)
+            .num_blocks(256)
+            .slots(32)
+            .drafts(5),
+        DecoderChain {
+            ratio: 2,
+            window: 3,
+            depth: 3,
+        },
+    );
     let n = 20_000u64;
     let prompt = vec![1, 2, 3, 0, 1];
     for (agreement, temperature) in [(0.5, 1.0f32), (0.0, 0.8), (0.9, 1.3)] {
@@ -894,7 +951,19 @@ fn case_scope(case: u64) -> CacheScope {
 #[test]
 fn the_declaration_rule_holds_for_the_chain() {
     const VOCAB: u32 = 4096;
-    let spec = deepseek_like_spec(VOCAB, 16, 2, 40, 3, 256, 8, 5);
+    let spec = deepseek_like_spec(
+        Geometry::default()
+            .vocab(VOCAB)
+            .block_size(16)
+            .num_blocks(256)
+            .slots(8)
+            .drafts(5),
+        DecoderChain {
+            ratio: 2,
+            window: 40,
+            depth: 3,
+        },
+    );
     assert_eq!(spec.chain_reach(), 118);
     let g = SamplingParams::greedy();
     let mut failures = Vec::new();

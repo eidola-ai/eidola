@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use eidola_common::engine_protocol::{CachedPrefix, PreAdmission, refused_before_admission};
 use eidola_engine::engine::{FinishReason as EngineFinish, SchedulerConfig};
 use eidola_engine::executor::{Executor, ExecutorError, StepInput, StepOutput};
-use eidola_engine::mock::{MockConfig, MockExecutor, mimo_like_spec};
+use eidola_engine::mock::{Geometry, MockConfig, MockExecutor, mimo_like_spec};
 use eidola_engine::secret::SaltDeriver;
 use eidola_engine::spec::ModelSpec;
 use eidola_server_engine::BootError;
@@ -57,7 +57,14 @@ fn parts(config: DrainConfig, max_seqs: u32, step: Duration) -> Parts {
     let (stopped_tx, engine_stopped) = tokio::sync::oneshot::channel();
     let model = common::loaded();
     let vocab = model.tokenizer().vocab_size() as u32;
-    let spec = mimo_like_spec(vocab, 16, 128, 128, 256, 4, 0);
+    let spec = mimo_like_spec(
+        Geometry::default()
+            .vocab(vocab)
+            .block_size(16)
+            .num_blocks(256),
+        128,
+        128,
+    );
     let engine = worker::spawn(
         move || Ok(Slow(MockExecutor::new(spec, MockConfig::default()), step)),
         SchedulerConfig {

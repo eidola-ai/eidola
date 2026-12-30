@@ -3112,7 +3112,7 @@ impl KvManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mock::mimo_like_spec;
+    use crate::mock::{DecoderChain, Geometry, mimo_like_spec};
 
     fn salt() -> Lineage {
         lineage(9)
@@ -3128,7 +3128,7 @@ mod tests {
     fn sliding_blocks_leave_the_window_and_are_zeroed() {
         // Block 4, window 6: at a sealed boundary of 16 the window starts at position 11,
         // so blocks 0 and 1 (positions 0..8) are released.
-        let spec = mimo_like_spec(32, 4, 6, 6, 64, 4, 0);
+        let spec = mimo_like_spec(Geometry::default(), 6, 6);
         let mut kv = KvManager::new(&spec, CachePolicy::default());
         let tokens: Vec<u32> = (0..40).collect();
         kv.admit(1, salt(), true, &tokens, 40, 0);
@@ -3163,7 +3163,14 @@ mod tests {
     #[test]
     fn a_gap_shorter_than_a_triangle_is_run_whole() {
         use crate::mock::deepseek_like_spec;
-        let spec = deepseek_like_spec(32, 4, 2, 3, 3, 64, 4, 0);
+        let spec = deepseek_like_spec(
+            Geometry::default(),
+            DecoderChain {
+                ratio: 2,
+                window: 3,
+                depth: 3,
+            },
+        );
         let tokens: Vec<u32> = (0..8).collect();
         let mut kv = KvManager::new(&spec, CachePolicy::default());
         kv.admit(1, salt(), false, &tokens[..7], 7, 0);
@@ -3196,7 +3203,11 @@ mod tests {
     #[test]
     fn evicting_a_long_chain_cascades_to_the_root() {
         const BLOCKS: u32 = 8192;
-        let mut spec = mimo_like_spec(32, 16, 1024, 1024, BLOCKS + 2, 4, 0);
+        let mut spec = mimo_like_spec(
+            Geometry::default().block_size(16).num_blocks(BLOCKS + 2),
+            1024,
+            1024,
+        );
         spec.max_model_len = BLOCKS * 16 + 64;
         let mut kv = KvManager::new(&spec, CachePolicy::default());
         let tokens: Vec<u32> = (0..BLOCKS * 16 + 1).map(|i| i % 31).collect();
@@ -3240,7 +3251,7 @@ mod tests {
     fn a_stripped_window_is_zeroed_and_leaves_its_entry() {
         // Block 4, windows 3: a point's window is one block. Three allocatable blocks in
         // each sliding group.
-        let base = small_windows(mimo_like_spec(32, 4, 3, 3, 64, 4, 0), 4);
+        let base = small_windows(mimo_like_spec(Geometry::default(), 3, 3), 4);
         for spec in [base.clone(), crate::mock::with_host_tier(base, 16)] {
             let mut kv = KvManager::new(&spec, CachePolicy::default());
             let first: Vec<u32> = (0..9).collect();
@@ -3320,7 +3331,7 @@ mod tests {
     fn a_promoting_admission_never_strips_its_own_chain() {
         // Block 4, windows 6: boundary 8's window is blocks 0 and 1, two entries.
         let spec = crate::mock::with_host_tier(
-            small_windows(mimo_like_spec(32, 4, 6, 6, 64, 4, 0), 4),
+            small_windows(mimo_like_spec(Geometry::default(), 6, 6), 4),
             16,
         );
         let mut kv = KvManager::new(&spec, CachePolicy::default());
@@ -3361,7 +3372,7 @@ mod tests {
 
     #[test]
     fn allocation_failure_leaves_no_trace() {
-        let spec = mimo_like_spec(32, 4, 6, 6, 5, 4, 0);
+        let spec = mimo_like_spec(Geometry::default().num_blocks(5), 6, 6);
         let mut kv = KvManager::new(&spec, CachePolicy::default());
         let tokens: Vec<u32> = (0..40).collect();
         kv.admit(1, salt(), true, &tokens, 40, 0);
@@ -3379,7 +3390,7 @@ mod tests {
     /// and its point stops being a hit.
     #[test]
     fn unpin_gives_back_the_snapshots_a_sequence_attached() {
-        let spec = crate::mock::qwen_like_spec(32, 4, 64, 8, 4, 0);
+        let spec = crate::mock::qwen_like_spec(Geometry::default(), 8);
         let p = spec.state_pool().unwrap();
         let mut kv = KvManager::new(&spec, CachePolicy::default());
         let tokens: Vec<u32> = (0..13).collect();
@@ -3413,7 +3424,7 @@ mod tests {
     #[test]
     fn unpin_reports_a_base_it_made_exclusive() {
         // Two allocatable state buffers, one base for each of two sequences.
-        let spec = crate::mock::qwen_like_spec(32, 4, 64, 3, 4, 0);
+        let spec = crate::mock::qwen_like_spec(Geometry::default(), 3);
         let mut kv = KvManager::new(&spec, CachePolicy::default());
         let first: Vec<u32> = (0..9).collect();
         let other: Vec<u32> = (20..25).collect();
@@ -3457,7 +3468,8 @@ mod tests {
     /// longer).
     #[test]
     fn a_release_stamps_a_snapshot_demoted_while_its_sequence_ran() {
-        let spec = crate::mock::with_host_tier(crate::mock::qwen_like_spec(32, 4, 64, 3, 4, 0), 8);
+        let spec =
+            crate::mock::with_host_tier(crate::mock::qwen_like_spec(Geometry::default(), 3), 8);
         let p = spec.state_pool().unwrap() as usize;
         let mut kv = KvManager::new(&spec, CachePolicy::default());
         let tokens: Vec<u32> = (0..13).collect();
@@ -3491,7 +3503,8 @@ mod tests {
     /// the host tier while the later one stays on the device.
     #[test]
     fn the_least_recently_used_snapshot_is_demoted() {
-        let spec = crate::mock::with_host_tier(crate::mock::qwen_like_spec(32, 4, 64, 3, 4, 0), 8);
+        let spec =
+            crate::mock::with_host_tier(crate::mock::qwen_like_spec(Geometry::default(), 3), 8);
         let p = spec.state_pool().unwrap() as usize;
         let mut kv = KvManager::new(&spec, CachePolicy::default());
         let a: Vec<u32> = (0..13).collect();
@@ -3525,7 +3538,7 @@ mod tests {
     #[test]
     fn an_awaited_snapshot_is_reclaimed_last() {
         for awaited in [false, true] {
-            let spec = crate::mock::qwen_like_spec(32, 4, 64, 3, 4, 0);
+            let spec = crate::mock::qwen_like_spec(Geometry::default(), 3);
             let mut kv = KvManager::new(&spec, CachePolicy::default());
             let a: Vec<u32> = (0..13).collect();
             let b: Vec<u32> = (100..113).collect();
@@ -3645,9 +3658,21 @@ mod tests {
         const NOW: Millis = 1000;
         const PROBE: SeqId = 1000;
         let specs = [
-            with_host_tier(mimo_like_spec(32, 4, 6, 10, 14, 8, 0), 24),
-            with_host_tier(small_windows(mimo_like_spec(32, 4, 6, 10, 20, 8, 0), 6), 24),
-            with_host_tier(qwen_like_spec(32, 4, 14, 4, 8, 0), 24),
+            with_host_tier(
+                mimo_like_spec(Geometry::default().num_blocks(14).slots(8), 6, 10),
+                24,
+            ),
+            with_host_tier(
+                small_windows(
+                    mimo_like_spec(Geometry::default().num_blocks(20).slots(8), 6, 10),
+                    6,
+                ),
+                24,
+            ),
+            with_host_tier(
+                qwen_like_spec(Geometry::default().num_blocks(14).slots(8), 4),
+                24,
+            ),
         ];
         for spec in &specs {
             assert_eq!(spec.validate(), Ok(()));
@@ -3699,7 +3724,7 @@ mod tests {
     /// A state model rejects shapes the state cannot sit beside.
     #[test]
     fn a_state_needs_full_attention_groups_and_room() {
-        let spec = crate::mock::qwen_like_spec(32, 4, 64, 8, 4, 3);
+        let spec = crate::mock::qwen_like_spec(Geometry::default().drafts(3), 8);
         assert_eq!(spec.validate(), Ok(()));
         let mut sliding = spec.clone();
         sliding.kv_groups[0].attention = AttentionKind::Sliding { window: 6 };

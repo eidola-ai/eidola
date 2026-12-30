@@ -16,7 +16,7 @@ use std::collections::{BTreeSet, HashSet};
 use common::*;
 use eidola_engine::engine::{CacheScope, FinishReason, SchedulerConfig};
 use eidola_engine::kv::CachePolicy;
-use eidola_engine::mock::{MockConfig, qwen_like_spec, recurrent_state, with_host_tier};
+use eidola_engine::mock::{Geometry, MockConfig, qwen_like_spec, recurrent_state, with_host_tier};
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::spec::{ModelSpec, NULL_STATE};
 
@@ -25,7 +25,15 @@ const BS: u32 = 4;
 
 /// vocab 32, block 4, `blocks` per KV group, `buffers` state buffers, 32 slots, k = 3.
 fn qspec(blocks: u32, buffers: u32) -> ModelSpec {
-    qwen_like_spec(VOCAB, BS, blocks, buffers, 32, 3)
+    qwen_like_spec(
+        Geometry::default()
+            .vocab(VOCAB)
+            .block_size(BS)
+            .num_blocks(blocks)
+            .slots(32)
+            .drafts(3),
+        buffers,
+    )
 }
 
 fn params(i: u64) -> SamplingParams {

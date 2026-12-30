@@ -1580,10 +1580,13 @@ mod tests {
 
     #[test]
     fn observed_executor_forwards_chunk_grid_and_counts_exercise() {
-        use eidola_engine::mock::{MockConfig, MockExecutor, qwen4_like_spec};
+        use eidola_engine::mock::{Geometry, MockConfig, MockExecutor, qwen4_like_spec};
 
         let run = |grid: Option<u32>| -> ExerciseStats {
-            let mut spec = qwen4_like_spec(64, 16, 128, 16, 4, 0);
+            let mut spec = qwen4_like_spec(
+                Geometry::default().vocab(64).block_size(16).num_blocks(128),
+                16,
+            );
             spec.max_model_len = 512;
             spec.buckets = vec![Bucket {
                 max_seqs: 4,

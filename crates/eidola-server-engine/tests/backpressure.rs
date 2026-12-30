@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use eidola_engine::engine::{CacheScope, Request, SchedulerConfig};
-use eidola_engine::mock::{MockConfig, MockExecutor, mimo_like_spec};
+use eidola_engine::mock::{Geometry, MockConfig, MockExecutor, mimo_like_spec};
 use eidola_engine::sampling::SamplingParams;
 use eidola_server_engine::worker::{self, Admission, EVENT_BUFFER, Output, Stats};
 
@@ -27,7 +27,11 @@ fn wait_for(handle: &worker::EngineHandle, pred: impl Fn(&Stats) -> bool) -> Sta
 #[test]
 fn a_stalled_reader_is_cut_off_and_its_buffer_stays_admitted() {
     let (stopped_tx, _stopped_rx) = tokio::sync::oneshot::channel();
-    let spec = mimo_like_spec(32, 4, 6, 10, 2048, 8, 3);
+    let spec = mimo_like_spec(
+        Geometry::default().num_blocks(2048).slots(8).drafts(3),
+        6,
+        10,
+    );
     let handle = worker::spawn(
         move || Ok(MockExecutor::new(spec, MockConfig::default())),
         SchedulerConfig {

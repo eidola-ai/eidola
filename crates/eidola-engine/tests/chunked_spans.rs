@@ -18,7 +18,8 @@ use eidola_engine::engine::{
     CacheScope, ConfigError, Engine, FinishReason, Request, SchedulerConfig, SubmitError,
 };
 use eidola_engine::mock::{
-    MockConfig, MockExecutor, qwen4_like_spec, reference_generate, reference_generate_with,
+    Geometry, MockConfig, MockExecutor, qwen4_like_spec, reference_generate,
+    reference_generate_with,
 };
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::span::MethodMap;
@@ -28,7 +29,15 @@ const VOCAB: u32 = 32;
 
 /// vocab 32, block `bs`, `blocks` per KV group, `buffers` state buffers, 32 slots, k = 3.
 fn qspec(bs: u32, blocks: u32, buffers: u32) -> ModelSpec {
-    qwen4_like_spec(VOCAB, bs, blocks, buffers, 32, 3)
+    qwen4_like_spec(
+        Geometry::default()
+            .vocab(VOCAB)
+            .block_size(bs)
+            .num_blocks(blocks)
+            .slots(32)
+            .drafts(3),
+        buffers,
+    )
 }
 
 fn sched_with(budget: u32, chunk: u32, speculative: bool) -> SchedulerConfig {

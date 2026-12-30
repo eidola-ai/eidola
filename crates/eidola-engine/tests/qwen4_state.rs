@@ -12,7 +12,9 @@ mod common;
 
 use common::*;
 use eidola_engine::engine::{CacheScope, SchedulerConfig};
-use eidola_engine::mock::{MockConfig, qwen4_like_spec, reference_logits, with_host_tier};
+use eidola_engine::mock::{
+    Geometry, MockConfig, qwen4_like_spec, reference_logits, with_host_tier,
+};
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::spec::ModelSpec;
 
@@ -21,7 +23,15 @@ const BS: u32 = 4;
 
 /// vocab 32, block 4, `blocks` per KV group, `buffers` state buffers, 32 slots, k = 3.
 fn qspec(blocks: u32, buffers: u32) -> ModelSpec {
-    qwen4_like_spec(VOCAB, BS, blocks, buffers, 32, 3)
+    qwen4_like_spec(
+        Geometry::default()
+            .vocab(VOCAB)
+            .block_size(BS)
+            .num_blocks(blocks)
+            .slots(32)
+            .drafts(3),
+        buffers,
+    )
 }
 
 fn params(i: u64) -> SamplingParams {
@@ -294,7 +304,15 @@ fn a_queued_turn_keeps_the_snapshot_it_awaits() {
     cfg.max_seqs = 2;
     cfg.max_batched_tokens = 16;
     for host in [false, true] {
-        let spec = qwen4_like_spec(VOCAB, BS, 512, 8, 2, 3);
+        let spec = qwen4_like_spec(
+            Geometry::default()
+                .vocab(VOCAB)
+                .block_size(BS)
+                .num_blocks(512)
+                .slots(2)
+                .drafts(3),
+            8,
+        );
         let spec = if host { with_host_tier(spec, 3) } else { spec };
         let mut h = Harness::new(spec, cfg.clone(), MockConfig::default());
         let g = SamplingParams::greedy();

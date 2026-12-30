@@ -43,7 +43,7 @@ use eidola_common::engine_protocol::{
 use eidola_common::stream_shape::Framer;
 use eidola_engine::engine::FinishReason as EngineFinish;
 use eidola_engine::engine::{CacheScope, Request, SchedulerConfig};
-use eidola_engine::mock::{MockConfig, MockExecutor, mimo_like_spec};
+use eidola_engine::mock::{Geometry, MockConfig, MockExecutor, mimo_like_spec};
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::secret::SaltDeriver;
 use eidola_server_engine::api::parse_request;
@@ -446,7 +446,15 @@ fn the_engine_record_is_reserved() {
     let block = 1024;
     // Drafts the mock always accepts make four tokens a step, so its own per-step
     // records stay small too; what is measured bounds the engine's record from above.
-    let mut spec = mimo_like_spec(32, block, 6, 10, window / block + 8, 8, 3);
+    let mut spec = mimo_like_spec(
+        Geometry::default()
+            .block_size(block)
+            .num_blocks(window / block + 8)
+            .slots(8)
+            .drafts(3),
+        6,
+        10,
+    );
     spec.max_model_len = window;
     let (stopped_tx, _stopped_rx) = tokio::sync::oneshot::channel();
     let handle = worker::spawn(

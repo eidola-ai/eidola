@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use common::*;
 use eidola_engine::engine::{CacheScope, FinishReason};
-use eidola_engine::mock::{MockConfig, mimo_like_spec};
+use eidola_engine::mock::{Geometry, MockConfig, mimo_like_spec};
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::spec::AttentionKind;
 
@@ -160,7 +160,15 @@ fn sampled_drafting_equals_plain_decoding_under_every_schedule() {
     for agreement in [0.0, 0.5, 1.0] {
         for width in 0..=3 {
             for (chunk, batch) in [(1, 1), (3, 7), (64, 32)] {
-                let spec = mimo_like_spec(4, 4, 6, 10, 256, 32, width);
+                let spec = mimo_like_spec(
+                    Geometry::default()
+                        .vocab(4)
+                        .num_blocks(256)
+                        .slots(32)
+                        .drafts(width),
+                    6,
+                    10,
+                );
                 let cfg = MockConfig {
                     draft_agreement: agreement,
                     ..MockConfig::default()
@@ -1146,7 +1154,11 @@ fn no_drafts_are_reserved_at_position_zero() {
     use eidola_engine::mock::mimo_like_spec;
 
     // Block size 1, 3 blocks per group (2 allocatable), k = 3.
-    let spec = mimo_like_spec(32, 1, 6, 10, 3, 4, 3);
+    let spec = mimo_like_spec(
+        Geometry::default().block_size(1).num_blocks(3).drafts(3),
+        6,
+        10,
+    );
     let mut h = Harness::new(spec, sched(true), MockConfig::default());
     let greedy = SamplingParams::greedy();
     h.submit(request(1, vec![7], greedy, 1, CacheScope::Private));
@@ -1188,7 +1200,14 @@ fn kv_pressure_drops_drafts_before_finishing() {
     let greedy = SamplingParams::greedy();
     // (allocatable blocks + 1, prompt): plain decoding needs prompt + 1 positions.
     for (blocks, prompt) in [(3, vec![7u32]), (4, vec![7, 9])] {
-        let spec = mimo_like_spec(32, 1, 6, 10, blocks, 4, 3);
+        let spec = mimo_like_spec(
+            Geometry::default()
+                .block_size(1)
+                .num_blocks(blocks)
+                .drafts(3),
+            6,
+            10,
+        );
         let mut h = Harness::new(spec, sched(true), MockConfig::default());
         h.submit(request(1, prompt.clone(), greedy, 2, CacheScope::Private));
         h.run();
@@ -1203,7 +1222,11 @@ fn kv_pressure_drops_drafts_before_finishing() {
         assert_eq!(h.eng.stats().preemptions, 0);
     }
     // Where even plain decoding cannot grow, the sequence ends for lack of memory.
-    let spec = mimo_like_spec(32, 1, 6, 10, 3, 4, 3);
+    let spec = mimo_like_spec(
+        Geometry::default().block_size(1).num_blocks(3).drafts(3),
+        6,
+        10,
+    );
     let mut h = Harness::new(spec, sched(true), MockConfig::default());
     h.submit(request(1, vec![7], greedy, 5, CacheScope::Private));
     h.run();
@@ -1239,7 +1262,11 @@ fn an_ending_names_its_cause() {
         assert_eq!(h.finished[&1], FinishReason::Length);
 
         // KV memory: block size 1 and two allocatable blocks hold two positions.
-        let spec = mimo_like_spec(32, 1, 6, 10, 3, 4, 3);
+        let spec = mimo_like_spec(
+            Geometry::default().block_size(1).num_blocks(3).drafts(3),
+            6,
+            10,
+        );
         let mut h = Harness::new(spec, sched(spec_on), MockConfig::default());
         h.submit(request(1, vec![7], greedy, 5, CacheScope::Private));
         h.run();
@@ -1259,7 +1286,11 @@ fn draft_reservations_yield_before_any_row_is_preempted() {
     use eidola_engine::mock::mimo_like_spec;
 
     let greedy = SamplingParams::greedy();
-    let spec = mimo_like_spec(32, 1, 6, 10, 9, 4, 3);
+    let spec = mimo_like_spec(
+        Geometry::default().block_size(1).num_blocks(9).drafts(3),
+        6,
+        10,
+    );
     let mut h = Harness::new(spec, sched(true), MockConfig::default());
     let prompts = [vec![7u32, 9], vec![3u32, 5]];
     for (id, p) in prompts.iter().enumerate() {
@@ -1286,7 +1317,8 @@ fn draft_reservations_yield_before_any_row_is_preempted() {
 /// full-attention pool is ample): enough for any one window plus the block being
 /// written, provided blocks behind the window are recycled.
 fn tight_sliding_spec() -> eidola_engine::spec::ModelSpec {
-    let mut spec = eidola_engine::mock::mimo_like_spec(32, 2, 4, 4, 64, 4, 3);
+    let mut spec =
+        eidola_engine::mock::mimo_like_spec(Geometry::default().block_size(2).drafts(3), 4, 4);
     for g in &mut spec.kv_groups {
         if g.attention != AttentionKind::Full {
             g.num_blocks = 4;
@@ -1609,7 +1641,7 @@ fn drafts_shed_for_a_request_that_stays_waiting_are_restored() {
     let seeded = SamplingParams::random(1.0, 77).unwrap();
     let greedy = SamplingParams::greedy();
     let spec = || {
-        let mut spec = mimo_like_spec(32, 4, 6, 6, 64, 4, 3);
+        let mut spec = mimo_like_spec(Geometry::default().drafts(3), 6, 6);
         for g in &mut spec.kv_groups {
             if g.attention != AttentionKind::Full {
                 g.num_blocks = 4;

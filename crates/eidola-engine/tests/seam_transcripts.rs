@@ -30,7 +30,8 @@ use eidola_engine::engine::{CacheScope, Engine, Event, Request, SchedulerConfig}
 use eidola_engine::executor::{Executor, ExecutorError, Maintenance, StepInput, StepOutput};
 use eidola_engine::kv::CachePolicy;
 use eidola_engine::mock::{
-    MockConfig, MockExecutor, deepseek_like_spec, qwen_like_spec, qwen4_like_spec, with_host_tier,
+    DecoderChain, Geometry, MockConfig, MockExecutor, deepseek_like_spec, qwen_like_spec,
+    qwen4_like_spec, with_host_tier,
 };
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::spec::{Bucket, ModelSpec};
@@ -372,7 +373,14 @@ fn mimo(blocks: u32) -> ModelSpec {
 }
 
 fn deepseek(blocks: u32) -> ModelSpec {
-    deepseek_like_spec(32, 4, 2, 3, 3, blocks, 32, 5)
+    deepseek_like_spec(
+        Geometry::default().num_blocks(blocks).slots(32).drafts(5),
+        DecoderChain {
+            ratio: 2,
+            window: 3,
+            depth: 3,
+        },
+    )
 }
 
 /// Runs a workload twice (it must agree with itself) and returns its digest.
@@ -453,7 +461,10 @@ fn deepseek_step_streams_are_pinned() {
 
 /// vocab 32, block 4, `blocks` per KV group, `buffers` state buffers, 32 slots, k = 3.
 fn qwen38(blocks: u32, buffers: u32) -> ModelSpec {
-    qwen_like_spec(32, 4, blocks, buffers, 32, 3)
+    qwen_like_spec(
+        Geometry::default().num_blocks(blocks).slots(32).drafts(3),
+        buffers,
+    )
 }
 
 /// Qwen3.8's shape served as the CPU executor serves Qwen3.5: one bucket of every seat.
@@ -534,7 +545,12 @@ fn qwen35_step_streams_are_pinned() {
 
 #[test]
 fn qwen4_step_streams_are_pinned() {
-    let spec = |blocks, buffers| qwen4_like_spec(32, 4, blocks, buffers, 32, 3);
+    let spec = |blocks, buffers| {
+        qwen4_like_spec(
+            Geometry::default().num_blocks(blocks).slots(32).drafts(3),
+            buffers,
+        )
+    };
     let cases: [(&str, ModelSpec, SchedulerConfig, &str); 3] = [
         (
             "chunked drafted",

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use eidola_engine::engine::{CacheScope, Request, SchedulerConfig};
 use eidola_engine::executor::{Executor, ExecutorError, StepInput, StepOutput};
-use eidola_engine::mock::{MockConfig, MockExecutor, mimo_like_spec};
+use eidola_engine::mock::{Geometry, MockConfig, MockExecutor, mimo_like_spec};
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::spec::ModelSpec;
 use eidola_server_engine::drain::{Drain, DrainConfig};
@@ -27,7 +27,7 @@ impl Executor for Panicking {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_engine_thread_panic_stops_the_node() {
     let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel();
-    let spec = mimo_like_spec(32, 4, 6, 10, 64, 8, 3);
+    let spec = mimo_like_spec(Geometry::default().slots(8).drafts(3), 6, 10);
     let handle = worker::spawn(
         move || Ok(Panicking(MockExecutor::new(spec, MockConfig::default()))),
         SchedulerConfig::default(),
@@ -112,7 +112,7 @@ fn child_node_with_a_panicking_engine() {
         return;
     }
     let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel();
-    let spec = mimo_like_spec(32, 4, 6, 10, 64, 8, 3);
+    let spec = mimo_like_spec(Geometry::default().slots(8).drafts(3), 6, 10);
     let handle = worker::spawn(
         move || Ok(Panicking(MockExecutor::new(spec, MockConfig::default()))),
         SchedulerConfig::default(),
@@ -257,7 +257,11 @@ struct SlowNode {
 fn slow_node() -> SlowNode {
     let seen = std::sync::Arc::new(Seen::default());
     let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel();
-    let spec = mimo_like_spec(32, 4, 6, 10, 2048, 8, 3);
+    let spec = mimo_like_spec(
+        Geometry::default().num_blocks(2048).slots(8).drafts(3),
+        6,
+        10,
+    );
     let executor_seen = seen.clone();
     let handle = worker::spawn(
         move || {
