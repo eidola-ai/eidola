@@ -910,7 +910,7 @@ pub fn open_qwen4(
     ordinal: usize,
     dir: &KernelDir,
     profile: QwenProfile,
-) -> Result<eidola_engine_cuda::qwen::cuda::CudaDevice, String> {
+) -> Result<eidola_engine_cuda::qwen4::cuda::CudaDevice, String> {
     eidola_engine_cuda::qwen4::cuda::open_profile(ordinal, dir, profile).map_err(|e| e.to_string())
 }
 

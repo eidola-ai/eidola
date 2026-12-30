@@ -17,7 +17,7 @@ mod qwen4_common;
 
 use eidola_engine_cuda::KernelDir;
 use eidola_engine_cuda::qwen::QwenProfile;
-use eidola_engine_cuda::qwen::cuda::CudaDevice;
+use eidola_engine_cuda::qwen4::cuda::CudaDevice;
 use eidola_engine_cuda::qwen4::executor::DecodePath;
 use qwen4_common::{fast, hybrid, scenarios};
 
