@@ -34,7 +34,7 @@
 //! deterministic archive of them. Nothing here depends on a key.
 //!
 //! [`BundleRow::from_value`] is the one reader of this shape. The update
-//! notification's claims check (`crate::updates::describe_artifact`) and the
+//! notification's claims check (`crate::updater::claims`) and the
 //! installer both go through it, so a row the notification calls well
 //! formed is a row the installer can act on.
 

@@ -47,8 +47,8 @@ fn evidence(release: &ReleaseIndex) -> ReleaseEvidence {
         ci_rekor_log_index: 0,
     }
 }
-fn expected() -> Vec<crate::updates::ExpectedClaim> {
-    crate::updates::attested_claims(&json!({}))
+fn expected() -> Vec<claims::ExpectedClaim> {
+    claims::attested_claims(&json!({}))
         .into_iter()
         .map(Into::into)
         .collect()
@@ -57,7 +57,7 @@ fn expected() -> Vec<crate::updates::ExpectedClaim> {
 #[tokio::test]
 async fn verifies_every_hop_and_lists_all_skipped_versions() {
     let calls = RefCell::new(vec![]);
-    let (_, result) = verify_chain(bytes(history(6)), "1.0.0", POLICY, &expected(), |release| {
+    let (_, result, _) = verify_chain(bytes(history(6)), "1.0.0", POLICY, &expected(), |release| {
         let calls = &calls;
         async move {
             calls.borrow_mut().push(release.version.clone());
@@ -75,7 +75,7 @@ async fn verifies_every_hop_and_lists_all_skipped_versions() {
 
 #[tokio::test]
 async fn never_skip_a_quorate_release_with_an_incomplete_attestation() {
-    let (_, result) = verify_chain(
+    let (_, result, _) = verify_chain(
         bytes(history(4)),
         "1.0.0",
         POLICY,
@@ -119,7 +119,7 @@ async fn stops_at_first_checkpoint_before_parsing_future_schema() {
         index["future_field"] = true.into();
     }
     let calls = RefCell::new(vec![]);
-    let (_, result) = verify_chain(bytes(chain), "1.0.0", POLICY, &expected(), |release| {
+    let (_, result, _) = verify_chain(bytes(chain), "1.0.0", POLICY, &expected(), |release| {
         let calls = &calls;
         async move {
             calls.borrow_mut().push(release.version.clone());
@@ -186,7 +186,7 @@ async fn missing_checkpoint_wrong_predecessor_and_legacy_links_fail_closed() {
 
 #[tokio::test]
 async fn a_claims_change_is_never_hidden_inside_a_skip() {
-    let (_, result) = verify_chain(
+    let (_, result, _) = verify_chain(
         bytes(history(4)),
         "1.0.0",
         POLICY,

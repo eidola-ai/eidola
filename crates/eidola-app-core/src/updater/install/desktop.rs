@@ -226,7 +226,7 @@ pub async fn prepare(
         releases_url,
         installed_version,
         pins,
-        &crate::updates::expected_claims(),
+        &crate::updater::claims::expected_claims(),
     )
     .await
     {

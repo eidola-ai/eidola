@@ -432,7 +432,7 @@ fn evidence(manifest_bytes: Vec<u8>) -> ReleaseEvidence {
 }
 
 fn pending(release: &ReleaseIndex, manifest_bytes: Vec<u8>) -> PendingBundleUpdate {
-    match PendingBundleUpdate::from_evidence(release, evidence(manifest_bytes)).unwrap() {
+    match from_evidence(release, evidence(manifest_bytes)).unwrap() {
         BundleUpdate::Available(pending) => *pending,
         other => panic!("expected a bundle, got {other:?}"),
     }
@@ -796,7 +796,8 @@ fn from_evidence(
     release: &ReleaseIndex,
     evidence: ReleaseEvidence,
 ) -> Result<BundleUpdate, String> {
-    PendingBundleUpdate::from_evidence(release, evidence).map_err(|e| match e {
+    let claims = evidence.compare_claims(&eidola_app_core::updates::expected_claims())?;
+    PendingBundleUpdate::from_evidence(release, evidence, claims).map_err(|e| match e {
         ReleaseCheckError::Rejected(m) => m,
         other => panic!("expected a rejection, got {other:?}"),
     })

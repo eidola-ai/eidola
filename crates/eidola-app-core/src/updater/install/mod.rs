@@ -1,7 +1,7 @@
 //! Turning a verified release into a bundle that is ready to become the
 //! installed one.
 //!
-//! [`verify_release`](super::check_for_update_with) proves a release is
+//! [`verify_release`](super::verify_release) proves a release is
 //! authentic. This module is what happens next: it downloads the bytes,
 //! proves *they* are the bytes that release names, reconstructs the signed
 //! macOS app from them, reads back what the reconstruction claims, and

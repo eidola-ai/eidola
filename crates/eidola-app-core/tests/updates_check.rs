@@ -36,10 +36,11 @@
 #[path = "support/release_chain.rs"]
 mod release_chain;
 
+use eidola_app_core::updater::claims::attested_claims;
 use eidola_app_core::updates::{
     AcceptedClaims, CheckContext, CheckFailure, Claim, ExpectedClaim, ReleaseAttestant,
-    UpdateCheckResult, UpdateCheckSnapshot, UpdateState, attested_claims, check_for_update,
-    check_outcome, classify, expected_claims,
+    UpdateCheckResult, UpdateCheckSnapshot, UpdateState, check_for_update, check_outcome, classify,
+    expected_claims,
 };
 use release_chain::{fixture_attestation, fixture_manifest};
 use wiremock::matchers::{method, path};
@@ -357,7 +358,12 @@ async fn signed_inventory_with_omissions(
     let summary = eidola_app_core::updater::verify_for_publication(&fetcher, &draft, &ctx.pins)
         .await
         .unwrap();
-    assert!(summary.has_omissions());
+    assert!(
+        summary
+            .attestations
+            .iter()
+            .any(|a| !a.unaffirmed.is_empty())
+    );
     let mut higher_threshold = ctx.pins.clone();
     higher_threshold.min_human_attestations = 2;
     assert!(

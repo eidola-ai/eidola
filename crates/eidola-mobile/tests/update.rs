@@ -162,7 +162,10 @@ async fn release(
         ci_identity: String::new(),
         ci_rekor_log_index: 0,
     };
-    match PendingBundleUpdate::from_evidence(&index, evidence).unwrap() {
+    let claims = evidence
+        .compare_claims(&eidola_app_core::updates::expected_claims())
+        .unwrap();
+    match PendingBundleUpdate::from_evidence(&index, evidence, claims).unwrap() {
         BundleUpdate::Available(pending) => *pending,
         other => panic!("expected a bundle, got {other:?}"),
     }

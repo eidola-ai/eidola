@@ -49,10 +49,12 @@
 use crate::rt::Instant;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
 use crate::error::AppError;
 use crate::trust_root;
+use claims::ClaimsComparison;
 
 pub use eidola_attestation::attestant_keys::AttestantKeys;
 pub use eidola_attestation::{
@@ -60,6 +62,7 @@ pub use eidola_attestation::{
 };
 
 pub mod ci_sigstore;
+pub mod claims;
 pub mod human_attestation;
 #[cfg(feature = "desktop")]
 pub mod install;
@@ -206,6 +209,56 @@ pub fn release_page_url(releases_url: &str, tag: &str) -> String {
     format!("{}/tag/{tag}", releases_url.trim_end_matches('/'))
 }
 
+/// Why a check reached no verdict, for a surface that speaks the reader's
+/// language to word. Every `reason` is the system's own, to be quoted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CheckFailure {
+    /// The request got no answer, or its answer broke off.
+    Unreachable { reason: String },
+    /// The server was silent for this long.
+    Silent { seconds: u64 },
+    /// The server answered with an error status.
+    Status { status: u16 },
+    /// What answered is not a release feed this build can read.
+    Unreadable,
+    /// Tor carries this app's requests and could not be set up.
+    TorSetup { reason: String },
+    /// The SOCKS pool carries this app's requests and holds no proxy.
+    NoProxies,
+    /// The client that asks could not be made ready.
+    Setup { reason: String },
+    /// Anything else, in the words of the result's `message`.
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+impl CheckFailure {
+    /// What kept the updater's client from being made ready
+    /// (`Inner::update_client`).
+    pub(crate) fn of_client(error: &crate::error::AppError) -> Self {
+        use crate::error::AppError;
+        match error {
+            AppError::Tor { failure } => Self::TorSetup {
+                reason: match failure {
+                    crate::tor::TorFailure::Setup { message } => message.clone(),
+                    other => other.to_string(),
+                },
+            },
+            AppError::Socks {
+                failure: crate::socks::SocksFailure::EmptyPool,
+            } => Self::NoProxies,
+            AppError::Database { message } | AppError::Update { message } => Self::Setup {
+                reason: message.clone(),
+            },
+            other => Self::Setup {
+                reason: other.to_string(),
+            },
+        }
+    }
+}
+
 /// Why a release could not be read or could not be believed.
 ///
 /// The two are different facts and a caller has to be able to tell them
@@ -224,7 +277,7 @@ pub enum ReleaseCheckError {
     /// The bytes could not be fetched, and `cause` says why as data. Not a
     /// security signal.
     Unanswered {
-        cause: crate::updates::CheckFailure,
+        cause: CheckFailure,
         message: String,
     },
     /// The bytes were fetched, or were missing where the release said they
@@ -235,7 +288,7 @@ pub enum ReleaseCheckError {
     Insufficient {
         version: String,
         reason: String,
-        review: Box<crate::updates::ReleaseReview>,
+        review: Box<ReleaseReview>,
     },
 }
 
@@ -250,8 +303,7 @@ impl ReleaseCheckError {
     }
 
     /// Why a check this error ended reached no verdict.
-    pub fn check_failure(&self) -> crate::updates::CheckFailure {
-        use crate::updates::CheckFailure;
+    pub fn check_failure(&self) -> CheckFailure {
         match self {
             Self::Unanswered { cause, .. } => cause.clone(),
             Self::Unreachable(_) => CheckFailure::Other,
@@ -300,7 +352,7 @@ pub(crate) enum FetchFailure {
     /// Transport failure, a timeout, or a status that says the server could
     /// not answer (a 5xx, a rate limit, an authorization wall).
     Unanswered {
-        cause: crate::updates::CheckFailure,
+        cause: CheckFailure,
         message: String,
     },
     /// The server answered that there is no such file (404 or 410).
@@ -465,7 +517,7 @@ impl Tracer {
 /// before invoking install.
 #[derive(Debug, Clone)]
 pub struct ReleaseSummary {
-    pub review: Option<Box<crate::updates::ReleaseReview>>,
+    pub review: Option<Box<ReleaseReview>>,
     pub version: String,
     pub git_commit: String,
     pub git_tag: String,
@@ -479,24 +531,70 @@ pub struct ReleaseSummary {
 }
 
 impl ReleaseSummary {
-    pub fn has_omissions(&self) -> bool {
-        self.attestations.iter().any(|a| !a.unaffirmed.is_empty())
-    }
-
     pub fn approval_digest<'a>(&'a self, manifest: &'a str) -> &'a str {
         self.review.as_ref().map_or(manifest, |r| &r.digest)
     }
+}
 
-    pub fn omission_deltas(&self) -> impl Iterator<Item = crate::updates::ClaimDelta> + '_ {
-        self.attestations.iter().flat_map(|att| {
-            att.unaffirmed
-                .iter()
-                .map(move |claim| crate::updates::ClaimDelta {
-                    key: format!("unaffirmed/{}/{}", att.fingerprint_hex, claim.claim_id),
-                    expected: Some(claim.statement.clone()),
-                    attested: claim.note.clone(),
-                })
-        })
+/// Display data for a fully authenticated release inventory. The verifier
+/// also returns this on insufficient complete claims, without an install path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseReview {
+    pub ci: ManifestSignature,
+    pub attestations: Vec<VerifiedAttestation>,
+    pub required: u32,
+    pub eligible: Vec<String>,
+    pub release_signers: Vec<String>,
+    pub notes: String,
+    pub privacy_sha256: String,
+    pub previous_commit: Option<String>,
+    /// SHA-256 of the exact signed release statement including the inventory.
+    pub digest: String,
+}
+
+/// Verified signing context. A manifest signature says nothing about
+/// which machine built the artifacts or whether CI reproduced them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestSignature {
+    pub identity: String,
+    pub issuer: String,
+    pub source_commit: String,
+    pub environment: String,
+    pub invocation: Option<String>,
+    pub rekor_log_index: u64,
+    pub manifest_sha256: String,
+}
+
+impl ReleaseReview {
+    pub fn complete(&self) -> usize {
+        self.attestations
+            .iter()
+            .filter(|a| a.unaffirmed.is_empty())
+            .count()
+    }
+
+    pub(crate) fn blocked_reason(&self) -> String {
+        let mut message = format!(
+            "Self-update blocked. Only {} of {} required complete attestations.\n{}",
+            self.complete(),
+            self.required,
+            self.notes
+        );
+        for att in &self.attestations {
+            for claim in &att.unaffirmed {
+                message.push_str(&format!(
+                    "\nKey {} did not affirm {}. ",
+                    att.fingerprint_hex, claim.claim_id,
+                ));
+                if let Some(note) = &claim.note {
+                    message.push_str("Signed note\n");
+                    message.push_str(note);
+                } else {
+                    message.push_str("No note provided.");
+                }
+            }
+        }
+        message
     }
 }
 
@@ -554,29 +652,8 @@ pub struct VerifiedClaim {
 // Entry points
 // ---------------------------------------------------------------------------
 
-/// Fetch the latest release index, run the verification pipeline, and
-/// return a [`ReleaseSummary`] ready for the UI to display.
-///
-/// Returns `Ok(None)` if no update is available (nothing is marked latest,
-/// or the latest release matches or is older than the installed version).
-/// Returns `Err` if the latest release fails any pipeline stage — the UI
-/// surfaces the error and the installed version stays put.
-///
-/// Production callers should use this entry point — it constructs the
-/// default network `Fetcher` and emits no diagnostics. The dev loop uses
-/// [`check_for_update_with`] with a `Fetcher::Fixtures` and/or
-/// `VerifyOptions { verbose: true }`.
-pub async fn check_for_update(installed_version: &str) -> Result<Option<ReleaseSummary>, AppError> {
-    check_for_update_with(
-        &Fetcher::network()?,
-        VerifyOptions::default(),
-        installed_version,
-    )
-    .await
-}
-
 /// Check the authenticated release chain with an explicit byte source.
-pub async fn check_for_update_with(
+pub async fn check_for_update(
     fetcher: &Fetcher,
     opts: VerifyOptions,
     installed_version: &str,
@@ -588,7 +665,7 @@ pub async fn check_for_update_with(
         trust_root::UPDATE_RELEASES_URL,
         installed_version,
         &ReleasePins::embedded(),
-        &crate::updates::expected_claims(),
+        &claims::expected_claims(),
         &tracer,
     )
     .await
@@ -726,6 +803,9 @@ pub enum Discovery {
     Next {
         release: Box<ReleaseIndex>,
         evidence: Box<ReleaseEvidence>,
+        /// Its claims against this build's. Any delta needs the user's
+        /// explicit acceptance.
+        claims: ClaimsComparison,
         latest_version: String,
     },
 }
@@ -750,7 +830,7 @@ pub async fn discover_next_release(
     releases_url: &str,
     installed_version: &str,
     pins: &ReleasePins,
-    expected_claims: &[crate::updates::ExpectedClaim],
+    expected_claims: &[claims::ExpectedClaim],
 ) -> Result<Discovery, DiscoveryError> {
     discover_next_release_traced(
         fetcher,
@@ -768,7 +848,7 @@ async fn discover_next_release_traced(
     releases_url: &str,
     installed_version: &str,
     pins: &ReleasePins,
-    expected_claims: &[crate::updates::ExpectedClaim],
+    expected_claims: &[claims::ExpectedClaim],
     tracer: &Tracer,
 ) -> Result<Discovery, DiscoveryError> {
     let latest_bytes = match fetcher.fetch_latest_release_json(releases_url).await {
@@ -854,7 +934,7 @@ async fn discover_next_release_traced(
         }
     }
 
-    let (release, evidence) = verify_chain(
+    let (release, evidence, claims) = verify_chain(
         chain,
         installed_version,
         &pins.update_policy_sha256,
@@ -866,6 +946,7 @@ async fn discover_next_release_traced(
     Ok(Discovery::Next {
         release,
         evidence: Box::new(evidence),
+        claims,
         latest_version,
     })
 }
@@ -879,9 +960,9 @@ async fn verify_chain<
     chain: Vec<Vec<u8>>,
     installed_version: &str,
     policy_sha256: &str,
-    expected_claims: &[crate::updates::ExpectedClaim],
+    expected_claims: &[claims::ExpectedClaim],
     verify: impl Fn(ReleaseIndex) -> Fut,
-) -> Result<(Box<ReleaseIndex>, ReleaseEvidence), ReleaseCheckError> {
+) -> Result<(Box<ReleaseIndex>, ReleaseEvidence, ClaimsComparison), ReleaseCheckError> {
     let refuse = ReleaseCheckError::Rejected;
     let mut previous_version = installed_version.to_string();
     let mut previous_commit: Option<String> = None;
@@ -921,29 +1002,20 @@ async fn verify_chain<
         let checkpoint = transition.installed_policy_sha256 != policy_sha256;
         // A structural manifest change must also be presented, never hidden
         // inside a skipped release. Existing explicit-acceptance UI handles it.
-        let manifest: serde_json::Value = serde_json::from_slice(&evidence.manifest_bytes)
-            .map_err(|e| refuse(format!("artifact manifest failed to parse: {e}")))?;
-        let changes = crate::updates::compare_claims(
-            expected_claims,
-            &crate::updates::attested_claims(&manifest),
-        );
+        let claims = evidence.compare_claims(expected_claims).map_err(refuse)?;
         if installed_commit.is_none() {
             installed_commit = release
                 .previous_release
                 .as_ref()
                 .map(|p| p.git_commit.clone());
         }
-        if checkpoint
-            || !changes.is_empty()
-            || evidence.summary.has_omissions()
-            || remaining.peek().is_none()
-        {
+        if checkpoint || !claims.deltas.is_empty() || remaining.peek().is_none() {
             if let Some(review) = &mut evidence.summary.review {
                 review.previous_commit = installed_commit;
             }
             evidence.summary.skipped_versions = skipped_versions;
             evidence.summary.checkpoint = checkpoint;
-            return Ok((release, evidence));
+            return Ok((release, evidence, claims));
         }
         previous_version = release.version.clone();
         previous_commit = Some(release.git_commit.clone());
@@ -997,6 +1069,22 @@ pub struct ReleaseEvidence {
     pub ci_identity: String,
     /// Rekor log index of CI's manifest signature.
     pub ci_rekor_log_index: u64,
+}
+
+impl ReleaseEvidence {
+    /// What the release states against what this build expects of one.
+    pub fn compare_claims(
+        &self,
+        expected: &[claims::ExpectedClaim],
+    ) -> Result<ClaimsComparison, String> {
+        let manifest = serde_json::from_slice(&self.manifest_bytes)
+            .map_err(|e| format!("artifact manifest failed to parse: {e}"))?;
+        Ok(ClaimsComparison::new(
+            expected,
+            &manifest,
+            &self.summary.attestations,
+        ))
+    }
 }
 
 /// Verify a gated release: CI's signature over the manifest, bound to the
@@ -1352,8 +1440,8 @@ async fn authenticate_release(
     }
     let mut release_signers: Vec<_> = signers.into_iter().collect();
     release_signers.sort();
-    let review = Box::new(crate::updates::ReleaseReview {
-        ci: crate::updates::ManifestSignature {
+    let review = Box::new(ReleaseReview {
+        ci: ManifestSignature {
             identity: verified_ci.ci_identity.clone(),
             issuer: verified_ci.ci_issuer,
             source_commit: verified_ci.source_repository_digest,
@@ -1622,7 +1710,6 @@ async fn fetch_url_network_with(
     max_bytes: u64,
     stall: std::time::Duration,
 ) -> Result<Vec<u8>, FetchFailure> {
-    use crate::updates::CheckFailure;
     use futures_util::StreamExt;
 
     // Connecting is bounded on the client and each body read is bounded

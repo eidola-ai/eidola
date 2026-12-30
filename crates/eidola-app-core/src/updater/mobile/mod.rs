@@ -56,12 +56,12 @@ use self::row::{BUNDLE_KEY, BundleFile, BundleRow};
 pub use self::store::{
     BundleState, BundleStore, BundleStoreError, EMBEDDED, SealedBundle, ServingBundle, StoredBundle,
 };
+use super::claims::{self, ClaimsComparison};
 use super::human_attestation::hex_encode;
 use super::{
     Discovery, DiscoveryError, Fetcher, ReleaseCheckError, ReleaseEvidence, ReleaseIndex,
     ReleasePins, ReleaseSummary,
 };
-use crate::updates::{self, ClaimsComparison};
 
 /// What [`prepare`] found.
 #[derive(Debug)]
@@ -85,12 +85,12 @@ pub async fn prepare(
     installed_version: &str,
     pins: &ReleasePins,
 ) -> Result<BundleUpdate, ReleaseCheckError> {
-    let (release, evidence) = match super::discover_next_release(
+    let (release, evidence, claims) = match super::discover_next_release(
         fetcher,
         releases_url,
         installed_version,
         pins,
-        &crate::updates::expected_claims(),
+        &claims::expected_claims(),
     )
     .await
     {
@@ -105,11 +105,14 @@ pub async fn prepare(
             });
         }
         Ok(Discovery::Next {
-            release, evidence, ..
-        }) => (release, evidence),
+            release,
+            evidence,
+            claims,
+            ..
+        }) => (release, evidence, claims),
         Err(DiscoveryError { error, .. }) => return Err(error),
     };
-    PendingBundleUpdate::from_evidence(&release, *evidence)
+    PendingBundleUpdate::from_evidence(&release, *evidence, claims)
 }
 
 /// A verified release's bundle, waiting for the user.
@@ -129,11 +132,12 @@ impl PendingBundleUpdate {
     ///
     /// `evidence` is [`super::verify_release`]'s, for `release`; nothing is
     /// read from anywhere else. The manifest must declare a schema this build
-    /// accepts (`updates::SUPPORTED_MANIFEST_SCHEMA_VERSIONS`) and record a
+    /// accepts (`claims::SUPPORTED_MANIFEST_SCHEMA_VERSIONS`) and record a
     /// bundle, well formed, with a download for it in `release.json`.
     pub fn from_evidence(
         release: &ReleaseIndex,
         evidence: ReleaseEvidence,
+        claims: ClaimsComparison,
     ) -> Result<BundleUpdate, ReleaseCheckError> {
         let refuse = |reason: String| ReleaseCheckError::Rejected(reason);
 
@@ -167,7 +171,7 @@ impl PendingBundleUpdate {
         // that the row it looks for kept its meaning. This is the installer,
         // so there is no "treat as update" here; a newer client takes it.
         if !declared.is_some_and(|v| {
-            updates::SUPPORTED_MANIFEST_SCHEMA_VERSIONS
+            claims::SUPPORTED_MANIFEST_SCHEMA_VERSIONS
                 .iter()
                 .any(|s| u64::from(*s) == v)
         }) {
@@ -177,7 +181,7 @@ impl PendingBundleUpdate {
                 manifest
                     .get("schema_version")
                     .map_or_else(|| "«missing»".to_string(), |v| v.to_string()),
-                updates::SUPPORTED_MANIFEST_SCHEMA_VERSIONS
+                claims::SUPPORTED_MANIFEST_SCHEMA_VERSIONS
             )));
         }
         let entry = manifest
@@ -213,19 +217,10 @@ impl PendingBundleUpdate {
             )));
         }
 
-        let attested = updates::attested_claims(&manifest);
-        let expected = updates::expected_claims();
-        let mut deltas = updates::compare_claims(&expected, &attested);
-        deltas.extend(evidence.summary.omission_deltas());
-
         Ok(BundleUpdate::Available(Box::new(Self {
             summary: evidence.summary,
             manifest_sha256: evidence.manifest_sha256,
-            claims: ClaimsComparison {
-                expected: expected.iter().map(updates::Claim::from).collect(),
-                attested,
-                deltas,
-            },
+            claims,
             version,
             container_url,
             row,

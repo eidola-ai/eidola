@@ -179,7 +179,7 @@ A client must install the template-changing release before verifying attestation
 
 #### The enclave block's TEE — accepted ahead of its emitter, and no manifest schema of its own
 
-The gateway may move between SEV-SNP and TDX, so clients read the manifest's `enclave` block (and `server-enclave.json`) with exactly one platform block, `sev_snp` or `tdx`, each whole, at every manifest schema they accept: a release that moves the gateway is not a claims change (`updates.rs`, `enclave.platform`; `a_server_on_tdx_is_the_same_claims`). Moving it is not tied to a manifest schema, since the artifact set does not change with it. The emit side stays SEV-SNP until a release measures the gateway's TDX launch (`crates/measure-enclave/AGENTS.md`); that release can land no earlier than the one after these clients ship, by the accept-before-emit rule.
+The gateway may move between SEV-SNP and TDX, so clients read the manifest's `enclave` block (and `server-enclave.json`) with exactly one platform block, `sev_snp` or `tdx`, each whole, at every manifest schema they accept: a release that moves the gateway is not a claims change (`updater/claims.rs`, `enclave.platform`; `a_server_on_tdx_is_the_same_claims`). Moving it is not tied to a manifest schema, since the artifact set does not change with it. The emit side stays SEV-SNP until a release measures the gateway's TDX launch (`crates/measure-enclave/AGENTS.md`); that release can land no earlier than the one after these clients ship, by the accept-before-emit rule.
 
 #### `artifact-manifest.json` — the same rotation, with no human in it
 
@@ -187,7 +187,7 @@ The manifest carries a `schema_version` too, and rotates under the same accept-b
 
 | Side | Where | Effect |
 | --- | --- | --- |
-| Accept | `SUPPORTED_MANIFEST_SCHEMA_VERSIONS` in `crates/eidola-app-core/src/updates.rs` | which manifest shapes a shipped client will read as authentic |
+| Accept | `SUPPORTED_MANIFEST_SCHEMA_VERSIONS` in `crates/eidola-app-core/src/updater/claims.rs` | which manifest shapes a shipped client will read as authentic |
 | Emit | `MANIFEST_SCHEMA_VERSION` in `scripts/artifact-manifest.sh`, plus whatever new rows the version adds | what every subsequent CI run produces |
 
 One schema is emitted at a time, and while a rotation is under way there is one pending schema, never a queue of them:

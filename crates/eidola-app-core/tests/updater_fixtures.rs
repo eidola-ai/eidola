@@ -74,7 +74,7 @@ async fn fixtures_fetcher_reaches_verify_ci_with_local_bytes() {
     let opts = VerifyOptions { verbose: false };
 
     // The index names the installed version as its predecessor.
-    let result = updater::check_for_update_with(&fetcher, opts, "0.0.1").await;
+    let result = updater::check_for_update(&fetcher, opts, "0.0.1").await;
 
     let err = result.expect_err("expected verifier to fail at verify-ci with garbage bundle");
     let msg = format!("{err}");
@@ -96,7 +96,7 @@ async fn fixtures_fetcher_no_update_when_version_not_newer() {
 
     // Same version as the fixture ⇒ no update; verifier returns Ok(None)
     // *before* touching any of the bogus manifest/bundle bytes.
-    let summary = updater::check_for_update_with(&fetcher, opts, "9.9.9")
+    let summary = updater::check_for_update(&fetcher, opts, "9.9.9")
         .await
         .expect("same-version path should be Ok(None)");
     assert!(summary.is_none());
@@ -111,7 +111,7 @@ async fn fixtures_fetcher_finds_no_update_when_release_json_missing() {
     let fetcher = Fetcher::fixtures(dir.path());
     let opts = VerifyOptions::default();
 
-    let summary = updater::check_for_update_with(&fetcher, opts, "0.0.1")
+    let summary = updater::check_for_update(&fetcher, opts, "0.0.1")
         .await
         .expect("a missing release.json is no release, not a failure");
     assert!(summary.is_none());
