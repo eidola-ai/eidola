@@ -117,6 +117,15 @@ pub struct RepairStatus {
     pub last_error: Option<String>,
 }
 
+/// Unexpired credits of one purchase that expire together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BalancePool {
+    pub credits: i64,
+    pub expires_at: Option<SystemTime>,
+    /// How the purchase was sold; `None` for credits no purchase brought.
+    pub source: Option<PurchaseKind>,
+}
+
 /// What one committed set of observations changed, for the worker's
 /// counters ([`crate::metrics`]).
 #[derive(Debug, Default)]
@@ -257,13 +266,10 @@ const REFUND_SELECT: &str = "SELECT r.*, o.account_id, o.created_at, p.charge_id
     JOIN billing_purchase p ON p.id = r.purchase_id";
 
 async fn lock_account(c: &impl GenericClient, account: Uuid) -> Result<(), BillingError> {
-    if c.query_opt(
-        "SELECT id FROM account WHERE id = $1 FOR UPDATE",
-        &[&account],
-    )
-    .await
-    .map_err(db)?
-    .is_none()
+    if c.query_opt(crate::balance::LOCK_ACCOUNT, &[&account])
+        .await
+        .map_err(db)?
+        .is_none()
     {
         return Err(BillingError::NotFound("account not found".into()));
     }
@@ -795,6 +801,85 @@ impl Store {
             .map(|row| row_refund(&row))
             .collect()
     }
+    /// The account's available balance ([`crate::balance::AVAILABLE_BALANCE`]).
+    pub async fn available_balance(&self, account: Uuid) -> Result<i64, BillingError> {
+        eidola_telemetry::trace::in_span(
+            tracing::info_span!(
+                "db.get_available_balance",
+                otel.status_code = tracing::field::Empty
+            ),
+            async { crate::balance::available_balance(&self.client().await?, account).await },
+        )
+        .await
+    }
+
+    /// The account's unexpired credits, by the purchase and expiry they came
+    /// with, the soonest to expire first. Read as two index ranges
+    /// (`idx_ledger_account_lots`), never the expired history.
+    pub async fn balance_pools(&self, account: Uuid) -> Result<Vec<BalancePool>, BillingError> {
+        eidola_telemetry::trace::in_span(
+            tracing::info_span!(
+                "db.get_balance_pools",
+                otel.status_code = tracing::field::Empty
+            ),
+            async {
+                self.client()
+                    .await?
+                    .query(
+                        "SELECT cl.expires_at, cl.pool_amount, p.kind AS source_reason \
+                         FROM (SELECT purchase_id, expires_at, SUM(delta)::bigint AS pool_amount \
+                               FROM (SELECT purchase_id, expires_at, delta FROM credit_ledger \
+                                     WHERE account_id = $1 AND expires_at > now() \
+                                     UNION ALL \
+                                     SELECT purchase_id, expires_at, delta FROM credit_ledger \
+                                     WHERE account_id = $1 AND expires_at IS NULL) live \
+                               GROUP BY purchase_id, expires_at HAVING SUM(delta) != 0) cl \
+                         LEFT JOIN billing_purchase p ON p.id = cl.purchase_id \
+                         ORDER BY cl.expires_at NULLS LAST, cl.purchase_id",
+                        &[&account],
+                    )
+                    .await
+                    .map_err(db)?
+                    .iter()
+                    .map(|row| {
+                        Ok(BalancePool {
+                            credits: row.get("pool_amount"),
+                            expires_at: row.get("expires_at"),
+                            source: row
+                                .get::<_, Option<&str>>("source_reason")
+                                .map(|kind| known(PurchaseKind::from_stored, kind))
+                                .transpose()?,
+                        })
+                    })
+                    .collect()
+            },
+        )
+        .await
+    }
+
+    /// Whether a verified payment has ever funded the account.
+    pub async fn has_purchase(&self, account: Uuid) -> Result<bool, BillingError> {
+        eidola_telemetry::trace::in_span(
+            tracing::info_span!(
+                "db.has_stripe_ledger_history",
+                otel.status_code = tracing::field::Empty
+            ),
+            async {
+                Ok(self
+                    .client()
+                    .await?
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM billing_purchase WHERE account_id = $1)",
+                        &[&account],
+                    )
+                    .await
+                    .map_err(db)?
+                    .get(0))
+            },
+        )
+        .await
+    }
+
     pub async fn debts(&self, account: Uuid) -> Result<Vec<Debt>, BillingError> {
         eidola_telemetry::trace::in_span(
             tracing::info_span!("db.debts", otel.status_code = tracing::field::Empty),

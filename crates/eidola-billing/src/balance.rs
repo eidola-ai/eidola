@@ -25,6 +25,10 @@ WITH balance AS (
               ELSE balance.credits - debt.credits END AS balance
 FROM balance, debt";
 
+/// Locks the account row, which every balance mutation takes first and holds
+/// until it commits.
+pub(crate) const LOCK_ACCOUNT: &str = "SELECT 1 FROM account WHERE id = $1 FOR UPDATE";
+
 /// The available balance of `account_id` ([`AVAILABLE_BALANCE`]).
 pub async fn available_balance(
     client: &impl GenericClient,

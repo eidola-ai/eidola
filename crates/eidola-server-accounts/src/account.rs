@@ -13,6 +13,7 @@ use crate::AppState;
 use crate::auth::BasicAuth;
 use crate::db;
 use crate::error::ServerError;
+use eidola_billing::observation::PurchaseKind;
 use eidola_billing::stripe::{CheckoutParams, StripeClient};
 use eidola_common::time::rfc3339_system_time;
 
@@ -580,7 +581,7 @@ pub async fn get_subscription(
     // by itself, whatever it has been billed yet.
     let has_payment_history = match in_force {
         Some(_) => true,
-        None => db::has_stripe_ledger_history(&state.db_pool, account_id).await?,
+        None => state.billing.has_purchase(account_id).await?,
     };
 
     Ok(Json(subscription_standing(in_force, has_payment_history)))
@@ -632,7 +633,7 @@ pub async fn create_portal_session(
     // their billing portal while the portal itself was perfectly healthy.
     // Stripe is consulted only for the customer the ledger cannot vouch for
     // — an unbilled trial.
-    let entitled = db::has_stripe_ledger_history(&state.db_pool, account_id).await?
+    let entitled = state.billing.has_purchase(account_id).await?
         || stripe.in_force_subscription(&customer_id).await?.is_some();
     if !entitled {
         return Err(no_portal());
@@ -753,17 +754,20 @@ pub async fn create_checkout(
     // Checkout, reconciliation and closure use the same per-account lock.
     // The external session can outlive this call; a later payment on a closed
     // account is reconciled into its closure refund workflow.
-    let store = eidola_billing::store::Store::new(state.db_pool.clone());
-    let _guard = store.lock_checkout(account_id).await.map_err(|error| {
-        match error {
-            // Account work is transient admission contention. A checkout 409
-            // means a persistent account state, such as an active subscription.
-            eidola_billing::BillingError::Conflict(_) => {
-                ServerError::ServiceUnavailable("account billing is busy; retry checkout".into())
+    let _guard = state
+        .billing
+        .lock_checkout(account_id)
+        .await
+        .map_err(|error| {
+            match error {
+                // Account work is transient admission contention. A checkout 409
+                // means a persistent account state, such as an active subscription.
+                eidola_billing::BillingError::Conflict(_) => ServerError::ServiceUnavailable(
+                    "account billing is busy; retry checkout".into(),
+                ),
+                error => error.into(),
             }
-            error => error.into(),
-        }
-    })?;
+        })?;
     if db::get_account_by_id(&state.db_pool, account_id)
         .await?
         .billing_state
@@ -888,9 +892,7 @@ pub async fn reconcile_billing(
             message: "billing repair does not accept a request body".into(),
         });
     }
-    let status = eidola_billing::store::Store::new(state.db_pool.clone())
-        .request_reconciliation(account_id)
-        .await?;
+    let status = state.billing.request_reconciliation(account_id).await?;
     Ok((StatusCode::ACCEPTED, Json(status.into())))
 }
 
@@ -910,9 +912,7 @@ pub async fn get_reconciliation(
     BasicAuth(account_id): BasicAuth,
     State(state): State<AppState>,
 ) -> Result<Json<ReconcileResponse>, ServerError> {
-    let status = eidola_billing::store::Store::new(state.db_pool.clone())
-        .reconciliation_status(account_id)
-        .await?;
+    let status = state.billing.reconciliation_status(account_id).await?;
     Ok(Json(status.into()))
 }
 
@@ -947,7 +947,8 @@ pub async fn get_balances(
     BasicAuth(account_id): BasicAuth,
     State(state): State<AppState>,
 ) -> Result<Json<BalancesResponse>, ServerError> {
-    let (total, pools) = db::get_balance_pools(&state.db_pool, account_id).await?;
+    let total = state.billing.available_balance(account_id).await?;
+    let pools = state.billing.balance_pools(account_id).await?;
     let mut terms_outstanding = Vec::new();
     let mut terms_upcoming = Vec::new();
     for d in db::get_unaccepted_documents(&db::checkout(&state.db_pool).await?, account_id).await? {
@@ -965,13 +966,15 @@ pub async fn get_balances(
     let pools = pools
         .into_iter()
         .map(|p| {
-            let source = match p.source_reason.as_deref() {
-                Some("subscription_renewal") => "subscription",
-                Some("purchase") => "purchase",
-                _ => "other",
+            let source = match p.source {
+                Some(PurchaseKind::OneTime) => "purchase",
+                Some(PurchaseKind::SubscriptionStart | PurchaseKind::SubscriptionRenewal) => {
+                    "subscription"
+                }
+                None => "other",
             };
             BalancePool {
-                amount: p.pool_amount,
+                amount: p.credits,
                 source: source.to_string(),
                 expires_at: p.expires_at.and_then(rfc3339_system_time),
             }
@@ -981,7 +984,8 @@ pub async fn get_balances(
     Ok(Json(BalancesResponse {
         available: total,
         pools,
-        debts: eidola_billing::store::Store::new(state.db_pool.clone())
+        debts: state
+            .billing
             .debts(account_id)
             .await?
             .into_iter()

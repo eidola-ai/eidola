@@ -20,6 +20,7 @@ use std::time::Duration;
 use anonymous_credits::p384::{IssuanceRequest, Params, Scalar, credit_to_scalar};
 use axum::Json;
 use axum::extract::State;
+use eidola_billing::issuance::{self, IssuanceKeyState, IssuanceRecord, StoredIssuance};
 use eidola_common::issuance_authorization::{
     AuthorizationKey, decode_hex_32, decode_issuance_request, issuance_request_digest,
 };
@@ -31,7 +32,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::BasicAuth;
-use crate::db::{self, IssuanceKeyState, IssuanceRecord, StoredIssuance};
+use crate::db;
 use crate::error::{ErrorResponse, ServerError};
 use crate::telemetry::metrics::{self, IssuanceOutcome};
 
@@ -356,7 +357,7 @@ async fn issue(
     // was stored, whatever has changed since: the terms in force, the current
     // key.
     if let Some(stored) =
-        db::find_credential_issuance(&client, account_id, &idempotency_key).await?
+        issuance::find_credential_issuance(&client, account_id, &idempotency_key).await?
     {
         return replay(authorization_key, stored, &digest, outcome);
     }
@@ -368,7 +369,7 @@ async fn issue(
     // stopped issuing there can never again be debited for, which makes the
     // `409` final for the client and a retry arriving after its stored
     // authorization was pruned safe.
-    match db::resolve_issuance_key(
+    match issuance::resolve_issuance_key(
         &client,
         account_id,
         &idempotency_key,
@@ -431,7 +432,7 @@ async fn issue(
     // The decision that debits, under the account lock: an attempt under the
     // same idempotency key that committed meanwhile is found here, and
     // authorized again instead of debited a second time.
-    let issuance_id = match db::record_credential_issuance(
+    let issuance_id = match issuance::record_credential_issuance(
         &client,
         account_id,
         &idempotency_key,
@@ -504,7 +505,7 @@ pub fn spawn_issuance_pruning(pool: deadpool_postgres::Pool) {
         loop {
             let jitter = anonymous_credits::OsRng.next_u64() % PRUNE_JITTER_SECS;
             tokio::time::sleep(PRUNE_INTERVAL + std::time::Duration::from_secs(jitter)).await;
-            match db::prune_expired_issuances(
+            match issuance::prune_retired_issuances(
                 &pool,
                 RETENTION_PAST_ACCEPT,
                 PRUNE_BATCH_BLOCKS,

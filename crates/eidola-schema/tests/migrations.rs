@@ -15,6 +15,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use eidola_billing::issuance;
+use eidola_billing::store::Store;
 use eidola_postgres::test_support::ssl_cert;
 use eidola_postgres::{parse_database_url, tls_connector};
 use sha2::{Digest, Sha256};
@@ -1316,7 +1318,7 @@ impl Scratch {
 /// key stands. Only reads, and the issuance check's lock.
 async fn answers(pool: &deadpool_postgres::Pool) -> Vec<String> {
     use eidola_server_accounts::db;
-    let store = eidola_billing::store::Store::new(pool.clone());
+    let store = Store::new(pool.clone());
     let client = db::checkout(pool).await.unwrap();
     let mut out = Vec::new();
     let keys: Vec<String> = client
@@ -1342,14 +1344,14 @@ async fn answers(pool: &deadpool_postgres::Pool) -> Vec<String> {
             "{account}: {} {:?} {} {:?}",
             a.secret_hash, a.stripe_customer_id, a.billing_state, a.created_at
         ));
-        let balance = db::get_available_balance(pool, account).await.unwrap();
+        let balance = store.available_balance(account).await.unwrap();
         out.push(format!("{account} balance: {balance}"));
-        let (total, lots) = db::get_balance_pools(pool, account).await.unwrap();
+        let lots = store.balance_pools(account).await.unwrap();
         let lots: Vec<_> = lots
             .iter()
-            .map(|l| (l.expires_at, l.pool_amount, &l.source_reason))
+            .map(|l| (l.expires_at, l.credits, l.source))
             .collect();
-        out.push(format!("{account} lots: {total} {lots:?}"));
+        out.push(format!("{account} lots: {lots:?}"));
         let mut after = None;
         loop {
             let page = db::get_ledger_page(pool, account, after, 3)
@@ -1375,7 +1377,7 @@ async fn answers(pool: &deadpool_postgres::Pool) -> Vec<String> {
                 .collect();
             out.push(format!("{account} ledger: {page:?}"));
         }
-        let history = db::has_stripe_ledger_history(pool, account).await.unwrap();
+        let history = store.has_purchase(account).await.unwrap();
         out.push(format!("{account} paid: {history}"));
         let terms = db::get_unaccepted_documents(&client, account)
             .await
@@ -1417,12 +1419,12 @@ async fn answers(pool: &deadpool_postgres::Pool) -> Vec<String> {
             .map(|r| r.get(0))
             .collect();
         for idem in stored.iter().chain([&vec![0x5a; 32]]) {
-            let found = db::find_credential_issuance(&client, account, idem)
+            let found = issuance::find_credential_issuance(&client, account, idem)
                 .await
                 .unwrap();
             out.push(format!("{account} issuance {idem:02x?}: {found:?}"));
             for key in &keys {
-                let state = db::resolve_issuance_key(&client, account, idem, key)
+                let state = issuance::resolve_issuance_key(&client, account, idem, key)
                     .await
                     .unwrap();
                 out.push(format!(
@@ -1483,22 +1485,24 @@ async fn the_binaries_answer_the_same_through_the_migrations() {
     let (retired, issuing, next) = (key(0x1a), key(0x1b), key(0x1c));
     let fresh = [0x42; 32];
     assert_eq!(
-        db::resolve_issuance_key(&client, a, &fresh, &retired)
+        issuance::resolve_issuance_key(&client, a, &fresh, &retired)
             .await
             .unwrap(),
-        db::IssuanceKeyState::Retired
+        issuance::IssuanceKeyState::Retired
     );
     assert_eq!(
-        db::resolve_issuance_key(&client, a, &fresh, &next)
+        issuance::resolve_issuance_key(&client, a, &fresh, &next)
             .await
             .unwrap(),
-        db::IssuanceKeyState::Pending
+        issuance::IssuanceKeyState::Pending
     );
-    let issued = db::record_credential_issuance(&client, a, &fresh, &[0x43; 32], &issuing, 100)
-        .await
-        .unwrap();
-    assert!(matches!(issued, db::IssuanceRecord::Issued { .. }));
-    assert_eq!(db::get_available_balance(&pool, a).await.unwrap(), 1_950);
+    let store = Store::new(pool.clone());
+    let issued =
+        issuance::record_credential_issuance(&client, a, &fresh, &[0x43; 32], &issuing, 100)
+            .await
+            .unwrap();
+    assert!(matches!(issued, issuance::IssuanceRecord::Issued { .. }));
+    assert_eq!(store.available_balance(a).await.unwrap(), 1_950);
 
     let prunable: i64 = client
         .query_one(
@@ -1510,7 +1514,7 @@ async fn the_binaries_answer_the_same_through_the_migrations() {
         .unwrap()
         .get(0);
     assert!(prunable >= 1);
-    let pruned = db::prune_expired_issuances(
+    let pruned = issuance::prune_retired_issuances(
         &pool,
         std::time::Duration::from_secs(3_600),
         std::num::NonZeroU32::MIN,
@@ -1532,8 +1536,7 @@ async fn the_binaries_answer_the_same_through_the_migrations() {
         .collect();
     assert_eq!(left, [(0, 0)]);
 
-    let store = eidola_billing::store::Store::new(pool.clone());
-    assert_eq!(db::get_available_balance(&pool, b).await.unwrap(), -900);
+    assert_eq!(store.available_balance(b).await.unwrap(), -900);
     let won = eidola_billing::observation::DisputeObservation {
         id: "dp_b1".into(),
         charge_id: "ch_b1".into(),
@@ -1545,7 +1548,7 @@ async fn the_binaries_answer_the_same_through_the_migrations() {
     guard.apply_observations(&[], &[], &[won]).await.unwrap();
     guard.release().await.unwrap();
     assert!(store.debts(b).await.unwrap().is_empty());
-    assert_eq!(db::get_available_balance(&pool, b).await.unwrap(), 100);
+    assert_eq!(store.available_balance(b).await.unwrap(), 100);
     drop(client);
     pool.close();
 }

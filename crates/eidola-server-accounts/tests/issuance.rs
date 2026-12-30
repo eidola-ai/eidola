@@ -14,6 +14,7 @@ use axum::http::{Request, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use deadpool_postgres::Hook;
+use eidola_billing::issuance::{self, IssuanceKeyState, IssuanceRecord};
 use eidola_billing::observation::{Purchase, PurchaseKind};
 use eidola_billing::store::Store;
 use eidola_common::issuance_authorization::{
@@ -23,7 +24,7 @@ use eidola_common::spend_credentials::DOMAIN_SEPARATOR;
 use eidola_postgres::test_support::TestDatabase;
 use eidola_server_accounts::AppState;
 use eidola_server_accounts::credentials::RETENTION_PAST_ACCEPT;
-use eidola_server_accounts::db::{self, IssuanceKeyState, IssuanceRecord};
+use eidola_server_accounts::db;
 use rand_core::Rng;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -135,7 +136,8 @@ impl TestDb {
     }
 
     async fn balance(&self, account: Uuid) -> i64 {
-        db::get_available_balance(&self.pool, account)
+        Store::new(self.pool.clone())
+            .available_balance(account)
             .await
             .unwrap()
     }
@@ -559,7 +561,7 @@ async fn concurrent_issuances_cannot_spend_one_balance_twice() {
         let pool = db.pool.clone();
         let key_id = key_id.clone();
         tokio::spawn(async move {
-            db::record_credential_issuance(
+            issuance::record_credential_issuance(
                 &db::checkout(&pool).await.unwrap(),
                 account,
                 &[3u8; 32],
@@ -624,7 +626,7 @@ async fn a_debit_takes_unexpired_lots_in_expiry_order_against_their_total() {
         let pool = db.pool.clone();
         let key_id = key_id.clone();
         async move {
-            db::record_credential_issuance(
+            issuance::record_credential_issuance(
                 &db::checkout(&pool).await.unwrap(),
                 account,
                 &[n; 32],
@@ -714,7 +716,7 @@ async fn an_issuance_racing_its_own_retry_is_debited_once() {
         let pool = db.pool.clone();
         let key_id = key_id.clone();
         tokio::spawn(async move {
-            db::record_credential_issuance(
+            issuance::record_credential_issuance(
                 &db::checkout(&pool).await.unwrap(),
                 account,
                 &[9u8; 32],
@@ -768,7 +770,7 @@ async fn an_issuance_held_past_the_statement_limit_debits_nothing() {
     let key_id = db.key(ISSUING.0, ISSUING.1, ISSUING.2).await;
     let account = db.funded_account(5_000).await;
     let record = async || {
-        db::record_credential_issuance(
+        issuance::record_credential_issuance(
             &db::checkout(&db.pool).await.unwrap(),
             account,
             &[9u8; 32],
@@ -815,7 +817,7 @@ async fn a_pruning_batch_held_past_the_statement_limit_leaves_the_rest_to_the_ne
     let db = TestDb::new().await;
     let retired = db.key(ISSUING.0, ISSUING.1, ISSUING.2).await;
     let account = db.funded_account(5_000).await;
-    db::record_credential_issuance(
+    issuance::record_credential_issuance(
         &db::checkout(&db.pool).await.unwrap(),
         account,
         &[1u8; 32],
@@ -838,7 +840,7 @@ async fn a_pruning_batch_held_past_the_statement_limit_leaves_the_rest_to_the_ne
         .await
         .unwrap();
     let prune = || {
-        db::prune_expired_issuances(
+        issuance::prune_retired_issuances(
             &db.pool,
             RETENTION_PAST_ACCEPT,
             std::num::NonZeroU32::MIN,
@@ -875,7 +877,7 @@ async fn stored_issuances_are_pruned_on_their_keys_deadline() {
     let live = db.key(-7_200.0, 86_400.0, 172_800.0).await;
     let account = db.funded_account(5_000).await;
     for (idem, key) in [([1u8; 32], &retired), ([2u8; 32], &live)] {
-        let outcome = db::record_credential_issuance(
+        let outcome = issuance::record_credential_issuance(
             &db::checkout(&db.pool).await.unwrap(),
             account,
             &idem,
@@ -900,7 +902,7 @@ async fn stored_issuances_are_pruned_on_their_keys_deadline() {
         .await
         .unwrap();
     assert!(
-        db::prune_expired_issuances(
+        issuance::prune_retired_issuances(
             &db.pool,
             RETENTION_PAST_ACCEPT,
             std::num::NonZeroU32::MIN,
@@ -911,17 +913,25 @@ async fn stored_issuances_are_pruned_on_their_keys_deadline() {
             >= 1
     );
     assert!(
-        db::find_credential_issuance(&db::checkout(&db.pool).await.unwrap(), account, &[1u8; 32])
-            .await
-            .unwrap()
-            .is_none(),
+        issuance::find_credential_issuance(
+            &db::checkout(&db.pool).await.unwrap(),
+            account,
+            &[1u8; 32]
+        )
+        .await
+        .unwrap()
+        .is_none(),
         "a retired key's stored issuance survived pruning"
     );
     assert!(
-        db::find_credential_issuance(&db::checkout(&db.pool).await.unwrap(), account, &[2u8; 32])
-            .await
-            .unwrap()
-            .is_some(),
+        issuance::find_credential_issuance(
+            &db::checkout(&db.pool).await.unwrap(),
+            account,
+            &[2u8; 32]
+        )
+        .await
+        .unwrap()
+        .is_some(),
         "a live key's stored issuance was pruned"
     );
 }
@@ -941,7 +951,7 @@ async fn an_attempt_stalled_past_its_keys_window_never_debits_after_a_retry_is_r
 
     // While the window is open, nothing is final: the original may land.
     assert_eq!(
-        db::resolve_issuance_key(
+        issuance::resolve_issuance_key(
             &db::checkout(&db.pool).await.unwrap(),
             account,
             &idem,
@@ -957,7 +967,7 @@ async fn an_attempt_stalled_past_its_keys_window_never_debits_after_a_retry_is_r
     // The retry, refused for the retired key: the verdict the client abandons
     // the issuance on.
     assert_eq!(
-        db::resolve_issuance_key(
+        issuance::resolve_issuance_key(
             &db::checkout(&db.pool).await.unwrap(),
             account,
             &idem,
@@ -969,7 +979,7 @@ async fn an_attempt_stalled_past_its_keys_window_never_debits_after_a_retry_is_r
     );
     // The original, arriving at the debit only now, debits nothing.
     assert_eq!(
-        db::record_credential_issuance(
+        issuance::record_credential_issuance(
             &db::checkout(&db.pool).await.unwrap(),
             account,
             &idem,
@@ -983,7 +993,7 @@ async fn an_attempt_stalled_past_its_keys_window_never_debits_after_a_retry_is_r
     );
     assert_eq!(db.balance(account).await, 5_000);
     assert!(
-        db::find_credential_issuance(&db::checkout(&db.pool).await.unwrap(), account, &idem)
+        issuance::find_credential_issuance(&db::checkout(&db.pool).await.unwrap(), account, &idem)
             .await
             .unwrap()
             .is_none()

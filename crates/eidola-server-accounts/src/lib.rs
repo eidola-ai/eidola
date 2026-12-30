@@ -49,6 +49,8 @@ pub struct AppState {
 
 pub struct AppStateInner {
     pub db_pool: deadpool_postgres::Pool,
+    /// Billing over the same pool.
+    pub billing: Store,
     /// Absent: the Stripe-backed endpoints answer `503`.
     pub stripe: Option<StripeClient>,
     /// Absent: issuance answers `503` (stored authorizations are still
@@ -73,14 +75,14 @@ impl AppState {
         // Built here, so no issuance check waits for the one build.
         credentials::params();
         let database = Arc::new(DatabaseHealth::new());
+        let billing = Store::new(db_pool.clone());
         let webhooks = webhook_secret
-            .map(|secret| {
-                webhooks::Receiver::new(Store::new(db_pool.clone()), secret, database.clone())
-            })
+            .map(|secret| webhooks::Receiver::new(billing.clone(), secret, database.clone()))
             .transpose()?;
         Ok(Self {
             inner: Arc::new(AppStateInner {
                 db_pool,
+                billing,
                 stripe,
                 issuance_key,
                 webhooks,
@@ -198,10 +200,9 @@ async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn readiness(state: &AppState) -> StatusCode {
     // Bound the complete check, including waiting for a connection.
-    let store = Store::new(state.db_pool.clone());
     let check = async {
-        store.check_ingress_protocol().await?;
-        store.check_schema().await
+        state.billing.check_ingress_protocol().await?;
+        state.billing.check_schema().await
     };
     let result = tokio::time::timeout(Duration::from_secs(2), check)
         .await
@@ -225,11 +226,10 @@ pub async fn serve(
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), BillingError> {
     tokio::pin!(shutdown);
-    let store = Store::new(state.db_pool.clone());
     tokio::select! {
         biased;
         () = &mut shutdown => return Ok(()),
-        result = store.check_ingress_protocol() => result?,
+        result = state.billing.check_ingress_protocol() => result?,
     }
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let server = axum::serve(listener, app(state))
