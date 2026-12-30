@@ -125,24 +125,8 @@ impl IssuerCalendar {
 /// fraction of a second, an offset, a normalized day) can carry a key off
 /// the calendar.
 pub fn rfc3339_utc(unix_secs: u64) -> String {
-    let days = unix_secs / 86_400;
-    let time_of_day = unix_secs % 86_400;
-    let (hour, min, sec) = (
-        time_of_day / 3600,
-        (time_of_day % 3600) / 60,
-        time_of_day % 60,
-    );
-    // Civil-from-days (Howard Hinnant), for days since 1970-01-01.
-    let z = days + 719_468;
-    let era = z / 146_097;
-    let doe = z % 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + u64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+    // A day count fits an `i64` for every `u64` of seconds.
+    crate::time::spell((unix_secs / 86_400) as i64, unix_secs % 86_400)
 }
 
 #[cfg(test)]

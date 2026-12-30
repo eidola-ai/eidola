@@ -47,7 +47,7 @@ eidola-postgres = { path = "../eidola-postgres" }
 
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
-eidola-tls = { path = "../eidola-tls" }
+eidola-tls = { path = "../eidola-tls", features = ["client"] }
 
 tracing = "0.1"
 # The log subscriber, the OTLP exporters and the request middleware.

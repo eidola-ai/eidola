@@ -106,7 +106,7 @@ const SERVER: Server = Server {
 
 /// Start telemetry ([`Server::start`]).
 pub fn init(env: &Env) -> Option<OtelGuard> {
-    SERVER.start(|name| env.var(name), crate::tls_config())
+    SERVER.start(|name| env.var(name), eidola_tls::client_config())
 }
 
 // ---------------------------------------------------------------------------

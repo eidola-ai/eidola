@@ -70,8 +70,7 @@ async fn run(env: &Env) -> Result<(), String> {
     let terms_seed = terms::seed_from_env(env)?;
     let terms_feed_base_url =
         optional(env, "TERMS_FEED_BASE_URL").map(|s| s.trim_end_matches('/').to_string());
-    let terms_refresh =
-        eidola_server_accounts::helpers::refresh_secs_from_env(env, "TERMS_REFRESH_SECS", 600)?;
+    let terms_refresh = env.refresh_secs("TERMS_REFRESH_SECS", 600)?;
 
     let pool = eidola_postgres::create_pool(
         &database_url,

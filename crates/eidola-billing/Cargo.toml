@@ -17,7 +17,6 @@ deadpool-postgres = "0.15"
 eidola-postgres = { path = "../eidola-postgres" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form", "query"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
-webpki-roots = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
@@ -28,7 +27,7 @@ hmac = "0.13"
 sha2 = { version = "0.11", features = ["zeroize"] }
 hex = "0.4"
 subtle = "2"
-eidola-tls = { path = "../eidola-tls" }
+eidola-tls = { path = "../eidola-tls", features = ["client"] }
 # `trace::in_span`, for the store's spans.
 eidola-telemetry = { path = "../eidola-telemetry" }
 

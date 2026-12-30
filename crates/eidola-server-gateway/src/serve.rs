@@ -107,11 +107,7 @@ impl Config {
 
         // A refresh period drives a detached loop where zero is a
         // live-process failure (a panicked ticker), so it is refused here.
-        let engine_placement_refresh = eidola_server_gateway::helpers::refresh_secs_from_env(
-            env,
-            "ENGINE_PLACEMENT_REFRESH_SECS",
-            30,
-        )?;
+        let engine_placement_refresh = env.refresh_secs("ENGINE_PLACEMENT_REFRESH_SECS", 30)?;
 
         let proof_verification_threads = match env
             .var("PROOF_VERIFICATION_THREADS")
@@ -252,13 +248,11 @@ async fn start(
                 Some(setup) => setup,
                 None => {
                     let models = engine_router::EngineModel::compiled()?;
-                    let mut tls_roots = rustls::RootCertStore::empty();
-                    tls_roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
                     EngineSetup {
                         models,
                         clients: engine_router::attesting_client_factory(
                             engine_router::AttestationRoots {
-                                tls_roots,
+                                tls_roots: eidola_tls::webpki_roots(),
                                 trusted_ark_der: None,
                                 trusted_ask_der: None,
                             },

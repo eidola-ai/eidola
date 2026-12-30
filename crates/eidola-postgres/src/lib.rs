@@ -14,7 +14,6 @@
 //! A service that links this crate names `eidola_postgres` in its log filter.
 
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use deadpool_postgres::{
@@ -228,8 +227,7 @@ pub fn parse_database_url(database_url: &str) -> Result<tokio_postgres::Config, 
 /// roots, plus the roots in `database_ssl_cert` (PEM) when given. The extra
 /// roots are trusted alongside the WebPKI's, not instead of them.
 pub fn tls_connector(database_ssl_cert: Option<&str>) -> Result<MakeRustlsConnect, String> {
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut root_store = eidola_tls::webpki_roots();
 
     if let Some(database_ssl_cert) = database_ssl_cert.filter(|value| !value.is_empty()) {
         let certificates = CertificateDer::pem_slice_iter(database_ssl_cert.as_bytes())
@@ -251,12 +249,9 @@ pub fn tls_connector(database_ssl_cert: Option<&str>) -> Result<MakeRustlsConnec
         }
     }
 
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(eidola_tls::provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("database TLS configuration: {e}"))?
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
-    Ok(MakeRustlsConnect::new(config))
+    Ok(MakeRustlsConnect::new(eidola_tls::client_config_with(
+        root_store,
+    )))
 }
 
 /// Whether the database has had schema migration `number`, or a later one. A

@@ -34,7 +34,6 @@ mod body;
 pub mod credentials;
 pub mod db;
 pub mod error;
-pub mod helpers;
 pub mod telemetry;
 pub mod terms;
 pub mod webhooks;

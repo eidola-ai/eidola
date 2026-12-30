@@ -41,7 +41,7 @@ const SERVER: Server = Server {
 
 /// Start telemetry ([`Server::start`]).
 pub fn init(env: &Env) -> Option<OtelGuard> {
-    SERVER.start(|name| env.var(name), eidola_billing::tls_config())
+    SERVER.start(|name| env.var(name), eidola_tls::client_config())
 }
 
 /// The server's own instruments. The billing workflow's live in

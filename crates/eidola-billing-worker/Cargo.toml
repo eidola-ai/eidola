@@ -24,7 +24,7 @@ clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 serde_json = "1"
-eidola-tls = { path = "../eidola-tls" }
+eidola-tls = { path = "../eidola-tls", features = ["client"] }
 tracing = "0.1"
 # The log subscriber and the OTLP exporters.
 eidola-telemetry = { path = "../eidola-telemetry", features = ["server"] }

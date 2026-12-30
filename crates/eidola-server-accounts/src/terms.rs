@@ -40,7 +40,6 @@ use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use crate::db::{self, RequiredDocumentRow};
-use crate::helpers::unix_to_iso;
 
 /// The hour of the `required_from` day from which existing accounts are held
 /// to a version: late enough that every US time zone's calendar shows the day.
@@ -111,7 +110,7 @@ fn required_from_instant(date: &str) -> Option<SystemTime> {
     };
     let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 1 - 719_468;
     let secs = days * 86_400 + REQUIRED_FROM_HOUR_UTC * 3600;
-    (unix_to_iso(secs) == format!("{date}T{REQUIRED_FROM_HOUR_UTC:02}:00:00Z"))
+    (eidola_common::time::rfc3339(secs) == format!("{date}T{REQUIRED_FROM_HOUR_UTC:02}:00:00Z"))
         .then(|| UNIX_EPOCH + Duration::from_secs(secs.unsigned_abs()))
 }
 
@@ -205,7 +204,7 @@ pub async fn poll_once(pool: &Pool, client: &reqwest::Client, base_url: &str) {
 /// Spawn the polling loop: one pass immediately, then every `refresh`.
 pub fn spawn_terms_feed_task(pool: Pool, base_url: String, refresh: Duration) {
     let client = reqwest::Client::builder()
-        .tls_backend_preconfigured(eidola_billing::tls_config())
+        .tls_backend_preconfigured(eidola_tls::client_config())
         .build()
         .expect("failed to build terms feed HTTP client");
 

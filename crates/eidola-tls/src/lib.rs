@@ -33,6 +33,29 @@ pub fn attested_kx_groups() -> Vec<&'static dyn SupportedKxGroup> {
     vec![&SecP384r1MlKem1024, &X25519MlKem768]
 }
 
+/// The roots WebPKI servers are verified against, compiled in.
+#[cfg(feature = "client")]
+pub fn webpki_roots() -> rustls::RootCertStore {
+    webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect()
+}
+
+/// A client's configuration with this crate's [`provider`], trusting the
+/// WebPKI roots.
+#[cfg(feature = "client")]
+pub fn client_config() -> rustls::ClientConfig {
+    client_config_with(webpki_roots())
+}
+
+/// [`client_config`] trusting `roots` alone.
+#[cfg(feature = "client")]
+pub fn client_config_with(roots: rustls::RootCertStore) -> rustls::ClientConfig {
+    rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(provider()))
+        .with_safe_default_protocol_versions()
+        .expect("the provider has a cipher suite for a default protocol version")
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+}
+
 /// The process-default provider: `rustls-rustcrypto` with the hybrid groups
 /// preferred.
 pub fn provider() -> CryptoProvider {

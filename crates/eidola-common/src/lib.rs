@@ -172,6 +172,7 @@ pub mod refund_key;
 #[cfg(feature = "spend-credentials")]
 pub mod spend_credentials;
 pub mod stream_shape;
+pub mod time;
 pub mod weights_manifest;
 
 use serde_json::Value;

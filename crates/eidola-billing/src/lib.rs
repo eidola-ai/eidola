@@ -17,11 +17,3 @@ pub mod store;
 pub mod stripe;
 pub mod webhook;
 pub use error::BillingError;
-
-pub fn tls_config() -> rustls::ClientConfig {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth()
-}

@@ -13,8 +13,14 @@ use crate::AppState;
 use crate::auth::BasicAuth;
 use crate::db;
 use crate::error::ServerError;
-use crate::helpers::{system_time_to_iso, unix_to_iso};
 use eidola_billing::stripe::{CheckoutParams, StripeClient};
+use eidola_common::time::rfc3339_system_time;
+
+/// A stored instant, as a response spells it.
+fn instant(time: std::time::SystemTime) -> Result<String, ServerError> {
+    rfc3339_system_time(time)
+        .ok_or_else(|| ServerError::Internal("stored timestamp out of range".into()))
+}
 
 // ---------------------------------------------------------------------------
 // Request / response types
@@ -422,7 +428,7 @@ pub async fn create_account(
     let resp = CreateAccountResponse {
         account_id,
         secret,
-        created_at: system_time_to_iso(created_at)?,
+        created_at: instant(created_at)?,
     };
 
     Ok((StatusCode::CREATED, Json(resp)))
@@ -523,7 +529,7 @@ pub async fn get_account(
     Ok(Json(GetAccountResponse {
         id: account.id,
         stripe_customer_id: account.stripe_customer_id,
-        created_at: system_time_to_iso(account.created_at)?,
+        created_at: instant(account.created_at)?,
         billing_state: account.billing_state,
     }))
 }
@@ -668,7 +674,7 @@ fn subscription_standing(
         };
     };
 
-    let current_period_end = sub.current_period_end().map(unix_to_iso);
+    let current_period_end = sub.current_period_end().map(eidola_common::time::rfc3339);
     SubscriptionResponse {
         state: "active".to_string(),
         id: Some(sub.id),
@@ -951,7 +957,7 @@ pub async fn get_balances(
             terms_upcoming.push(UpcomingDocument {
                 document: d.document,
                 version: d.version,
-                required_at: system_time_to_iso(d.required_at)?,
+                required_at: instant(d.required_at)?,
             });
         }
     }
@@ -967,7 +973,7 @@ pub async fn get_balances(
             BalancePool {
                 amount: p.pool_amount,
                 source: source.to_string(),
-                expires_at: p.expires_at.and_then(|t| system_time_to_iso(t).ok()),
+                expires_at: p.expires_at.and_then(rfc3339_system_time),
             }
         })
         .collect();
@@ -1039,8 +1045,8 @@ pub async fn get_ledger(
                 id: e.id,
                 delta: e.delta,
                 reason: e.reason,
-                expires_at: e.expires_at.and_then(|t| system_time_to_iso(t).ok()),
-                created_at: system_time_to_iso(e.created_at).unwrap_or_default(),
+                expires_at: e.expires_at.and_then(rfc3339_system_time),
+                created_at: rfc3339_system_time(e.created_at).unwrap_or_default(),
                 credential_key_id: if is_credential {
                     e.credential_key_id.map(|id| id.to_string())
                 } else {

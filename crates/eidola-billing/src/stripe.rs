@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tracing::Instrument as _;
 use uuid::Uuid;
 
-use crate::{BillingError as ServerError, error::parse_error_summary, tls_config};
+use crate::{BillingError as ServerError, error::parse_error_summary};
 
 /// The Stripe API version every request pins, via the `Stripe-Version`
 /// header set once as a default on the client.
@@ -562,7 +562,7 @@ impl StripeClient {
         );
 
         let client = reqwest::Client::builder()
-            .tls_backend_preconfigured(tls_config())
+            .tls_backend_preconfigured(eidola_tls::client_config())
             .default_headers(headers)
             .connect_timeout(Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(30))

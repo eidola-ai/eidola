@@ -29,7 +29,6 @@ use crate::AppState;
 use crate::auth::RefundKey;
 use crate::db;
 use crate::error::ServerError;
-use crate::helpers::system_time_to_iso_lossy;
 use crate::response::RefundInfo;
 use eidola_common::issuance_authorization::{
     AuthorizationError, IssuanceAuthorization, decode_issuance_request,
@@ -1164,7 +1163,7 @@ pub async fn ensure_keys(
                 info!(
                     "provisioned issuer key {} (issue_from={})",
                     inserted.id,
-                    system_time_to_iso_lossy(inserted.issue_from)
+                    wire_instant(inserted.issue_from)
                 );
                 // Cache it and loop to check if we need another key.
                 let mut cache = key_cache.write().await;

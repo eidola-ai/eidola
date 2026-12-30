@@ -3122,7 +3122,6 @@ dependencies = [
  "tokio-postgres",
  "tracing",
  "uuid",
- "webpki-roots",
 ]
 
 [[package]]
@@ -3445,7 +3444,6 @@ dependencies = [
  "tokio-postgres",
  "tokio-postgres-rustls",
  "tracing",
- "webpki-roots",
 ]
 
 [[package]]
@@ -3635,6 +3633,7 @@ dependencies = [
  "rustls-pki-types",
  "rustls-rustcrypto",
  "sha2 0.11.3",
+ "webpki-roots",
  "x25519-dalek",
  "zeroize",
 ]
@@ -12121,7 +12120,6 @@ dependencies = [
  "tower-service",
  "tracing",
  "tracing-subscriber",
- "webpki-roots",
  "x509-cert 0.3.2",
 ]
 

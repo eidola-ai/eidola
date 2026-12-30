@@ -22,8 +22,7 @@ deadpool-postgres = "0.15"
 tokio-postgres-rustls = "0.14.0"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 rustls-pki-types = "1"
-webpki-roots = "1"
-eidola-tls = { path = "../eidola-tls" }
+eidola-tls = { path = "../eidola-tls", features = ["client"] }
 tracing = "0.1"
 # Instruments (`metrics`); no-ops unless the process installed a meter provider.
 opentelemetry = "0.33"

@@ -26,18 +26,6 @@ pub mod telemetry;
 pub mod types;
 pub mod verification;
 
-/// Build a `rustls::ClientConfig` with Mozilla root CA certificates.
-///
-/// Used to configure reqwest clients when using `rustls-no-provider` (which
-/// does not bundle any root certificates).
-pub fn tls_config() -> rustls::ClientConfig {
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth()
-}
-
 /// Largest request body a JSON route reads, in bytes; a longer one is
 /// refused with 413. Shared with the node's limit
 /// (`eidola_common::engine_protocol`), so a body accepted here is never one a
