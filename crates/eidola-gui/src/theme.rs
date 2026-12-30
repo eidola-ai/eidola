@@ -188,16 +188,6 @@ fn current_phases(now: &LocalNow, cx: &mut App) -> DayPhases {
 pub fn install(cx: &mut App) {
     load_fonts(cx);
 
-    // Every post body — a model's reply included, while it streams — is a
-    // `MarkdownEditor`, so `![alt](url)` in text the reader did not write
-    // would otherwise choose a fetch: a request to any host (the app has no
-    // HTTP client today, so that one fails, but only by accident) or an
-    // unbounded read of any local path. Only the app's own assets resolve;
-    // everything else shows its markdown. Set here because every context —
-    // the app, the tests, the driver — runs `install`. A host that renders
-    // files the reader opened (the notepad) sets `Any` after this call.
-    cx.set_global(gpui_markdown_editor::image::ImageSources::EmbeddedOnly);
-
     if !cx.has_global::<ThemeState>() {
         cx.set_global(ThemeState {
             // Neutral defaults until `wire_config` reads the real config:
@@ -456,22 +446,4 @@ pub fn observe_window_appearance(window: &mut Window) {
             }
         })
         .detach();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Every post body is a `MarkdownEditor` rendering text the reader did
-    /// not write, so the theme every context installs must leave only the
-    /// app's own assets resolvable as images.
-    #[gpui::test]
-    fn install_admits_only_the_apps_own_images(cx: &mut gpui::TestAppContext) {
-        use gpui_markdown_editor::image::ImageSources;
-        cx.update(|cx| {
-            gpui_component::init(cx);
-            install(cx);
-            assert_eq!(*cx.global::<ImageSources>(), ImageSources::EmbeddedOnly);
-        });
-    }
 }

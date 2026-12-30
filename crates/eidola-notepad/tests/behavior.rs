@@ -9,6 +9,7 @@ use eidola_notepad::file;
 use gpui::{Entity, TestAppContext, VisualTestContext};
 // The editor's own actions rather than keystrokes, whose bindings differ
 // between macOS and Linux.
+use gpui_markdown_editor::image::ImagePolicy;
 use gpui_markdown_editor::{DocumentEnd, Undo};
 
 fn init(cx: &mut TestAppContext) {
@@ -413,12 +414,9 @@ fn an_image_beside_the_document_resolves_against_its_folder(cx: &mut TestAppCont
     let dir = tempfile::tempdir().unwrap();
     let path = note(dir.path(), "a.md", b"![](fig.png)\n");
     let (view, cx) = open_file(&path, cx);
-    let base = cx.update(|_, cx| {
-        view.read(cx)
-            .editor()
-            .read(cx)
-            .image_base_dir()
-            .map(Path::to_path_buf)
-    });
-    assert_eq!(base, Some(dir.path().to_path_buf()));
+    let policy = cx.update(|_, cx| view.read(cx).editor().read(cx).image_policy().clone());
+    let ImagePolicy::Open { base_dir, .. } = policy else {
+        panic!("a note's images are refused");
+    };
+    assert_eq!(base_dir, Some(dir.path().to_path_buf()));
 }

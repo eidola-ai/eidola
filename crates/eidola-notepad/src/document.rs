@@ -23,6 +23,7 @@ use gpui_markdown_editor::{
 
 use crate::actions::{CloseWindow, RevertToSaved, Save, SaveAs, ShowInFinder};
 use crate::file::{self, Format};
+use crate::image_file;
 
 /// Space kept between the caret and the edge of the visible page when an
 /// edit or a caret move scrolls it into view.
@@ -79,7 +80,7 @@ impl DocumentView {
         };
         let editor = cx.new(|cx| {
             let mut state = MarkdownEditorState::new(window, cx).default_value(text.clone());
-            state.set_image_base_dir(path.as_deref().and_then(parent_dir), cx);
+            state.set_image_policy(image_file::policy(path.as_deref()), cx);
             state
         });
 
@@ -164,7 +165,7 @@ impl DocumentView {
     ) {
         self.disk_stamp = file::modified(&path);
         self.editor.update(cx, |editor, cx| {
-            editor.set_image_base_dir(parent_dir(&path), cx);
+            editor.set_image_policy(image_file::policy(Some(&path)), cx);
             editor.set_value(text.clone(), cx);
         });
         self.path = Some(path);
@@ -336,7 +337,7 @@ impl DocumentView {
         self.disk_stamp = file::modified(&path);
         if self.path.as_deref() != Some(path.as_path()) {
             self.editor.update(cx, |editor, cx| {
-                editor.set_image_base_dir(parent_dir(&path), cx);
+                editor.set_image_policy(image_file::policy(Some(&path)), cx);
             });
         }
         crate::note_recent(&path, cx);
@@ -783,7 +784,7 @@ pub(crate) fn alert(
     drop(window.prompt(level, message, detail, &["OK"], cx));
 }
 
-fn parent_dir(path: &Path) -> Option<PathBuf> {
+pub(crate) fn parent_dir(path: &Path) -> Option<PathBuf> {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)

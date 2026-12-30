@@ -50,8 +50,7 @@ struct ThemeState {
 
 impl Global for ThemeState {}
 
-/// Load the faces, refuse remote images in post bodies, and apply the
-/// neutral palettes under the webview's appearance. After
+/// Load the faces and apply the neutral palettes under the webview's appearance. After
 /// `gpui_component::init`.
 pub fn install(cx: &mut App) {
     eidola_gui_common::theme::set_prose_monospace(MONO_FAMILY.into(), cx);
@@ -61,9 +60,6 @@ pub fn install(cx: &mut App) {
     if let Err(e) = gpui_markdown_editor::math::register_katex_fonts(cx.text_system()) {
         log::error!("failed to register the KaTeX fonts: {e}");
     }
-    // Every post body renders text the reader did not write: only the app's
-    // own assets resolve as images, never a URL in a model's answer.
-    cx.set_global(gpui_markdown_editor::image::ImageSources::EmbeddedOnly);
     if !cx.has_global::<ThemeState>() {
         cx.set_global(ThemeState {
             settings: ThemeSettings {
