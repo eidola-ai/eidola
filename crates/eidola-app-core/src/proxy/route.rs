@@ -243,17 +243,6 @@ fn caller_left() -> AppError {
     }
 }
 
-/// [`caller_left`], as a body read that stopped there.
-fn read_for_nobody() -> crate::peer_read::ReadFailure {
-    crate::peer_read::ReadFailure {
-        error: caller_left(),
-        partial: crate::peer_read::BoundedBody {
-            bytes: Vec::new(),
-            over_ceiling: false,
-        },
-    }
-}
-
 /// One blocking upstream answer, read under [`MAX_RESPONSE_BYTES`].
 type CappedBody = crate::peer_read::BoundedBody;
 
@@ -2054,128 +2043,22 @@ impl Inner {
         &self,
         request: ProxyChatRequest,
         caller: tokio::sync::mpsc::Sender<()>,
-        mut ticket: super::work::Ticket,
+        ticket: super::work::Ticket,
     ) -> Result<ProxyChatResponse, AppError> {
-        let ProxyPreflight {
-            mut route,
-            mut body,
-            db_conn,
-            mut spend,
-            auth_value,
-            whole,
-            mut declared,
-        } = self.preflighted(&request, false, &caller).await?;
+        let mut exchange = Exchange::open(self, &request, false, &caller, ticket).await?;
         // **At most two attempts**: a request whose declared cached prefix the
-        // engine refused is sent once more undeclared ([`Self::resend_proxy_undeclared`]).
+        // engine refused is sent once more undeclared
+        // ([`Exchange::resent_undeclared`]).
         loop {
-            // Materialised **once** for this attempt: the wire and the Record row
-            // then carry the same `traceparent`, which is the whole point of the
-            // set being a value rather than a recipe.
-            let headers = UpstreamHeaders {
-                authorization: auth_value.clone(),
-                weights: route.engine.as_ref().map(|e| e.sha256.clone()),
-                streaming: whole.streams(),
-                trace: self.upstream_tracing(),
-            }
-            .materialize();
-
-            let request_at = now_ms();
-            // **A failure here is past the hold, so it settles like every other
-            // one** — released, since nothing was sent. The build can refuse — an
-            // external backend's key is user-typed and may not be a header value —
-            // and a `?` would have returned with a credential left `spending` and
-            // nothing in the Record to say why. So can giving a keyed route a
-            // fresh client when its pooled one may not carry the request.
-            let built = match self.ready_keyed_client(&mut route, &db_conn).await {
-                Ok(()) => build_upstream_request(&route, &body, spend.as_ref(), &headers),
-                Err(error) => Err(error),
-            };
-            let outbound = match built {
-                Ok(outbound) => outbound,
-                Err(error) => {
-                    // Nothing of it reached any connection, so its spend proof
-                    // was never revealed: the hold is released at no cost, and
-                    // only a release that fails to commit is recovered.
-                    spend = Box::pin(self.release_unsent_spend(&db_conn, spend)).await;
-                    self.settle_proxy_refund(&db_conn, &mut spend, &route, None)
-                        .await;
-                    self.record_proxy_refusal(
-                        &request,
-                        false,
-                        unsent_error(&route, &error),
-                        request_at,
-                    )
-                    .await;
-                    return Err(error);
-                }
-            };
-            if let Some(cache) = &route.cache {
-                cache.clock.at_send();
-            }
-
-            // **Nothing owed, nothing waited on for nobody**: with no hold to
-            // settle, a caller who goes before the head drops the request.
-            // With one, the head is waited for on the request's own bound
-            // (a gateway that stops before it, [`GATEWAY_REQUEST_LIMIT`]),
-            // outside the cap once the caller has gone.
-            let owed = spend.is_some().then_some(&mut ticket);
-            let sent_as = outbound.record_id();
-            let sent = unless_caller_leaves(&caller, owed, proxy_send(&route, outbound)).await;
-            let sent = match sent {
-                Some(sent) => sent,
-                None => {
-                    // The transport's row says the request was abandoned;
-                    // this says why.
-                    let error = caller_left();
-                    self.note_proxy_exchange(sent_as.as_deref(), Some(error.to_string()))
-                        .await;
-                    Err((false, error))
-                }
-            };
-            let response = match sent {
-                Ok(response) => response,
-                Err((never_left, error)) => {
-                    // A request that never left releases its hold at no cost.
-                    if never_left {
-                        spend = Box::pin(self.release_unsent_spend(&db_conn, spend)).await;
-                    }
-                    self.settle_proxy_refund(&db_conn, &mut spend, &route, None)
-                        .await;
-                    return Err(error);
-                }
-            };
-            let record_id = response.record_id();
+            let response = Box::pin(exchange.send()).await?;
             let status = response.status();
-            route.forget_kept_catalog(status);
             // **An answer that did not arrive whole is the failure it is**: a
             // read that failed, or an assembled stream cut short. The exchange
             // happened, so the hold settles on the refunds it delivered (recovery
             // for their absence), the Record keeps what arrived with the failure
             // as its error, and the caller is answered the failure, as for every
             // upstream failure on this route.
-            let reading = route
-                .whole(whole)
-                .read(response, MAX_RESPONSE_BYTES, &route.backend_id);
-            let read =
-                unless_caller_leaves(&caller, spend.is_some().then_some(&mut ticket), reading)
-                    .await;
-            let read = read.unwrap_or_else(|| {
-                Err(Box::new(crate::whole_answer::AnswerFailure {
-                    error: caller_left(),
-                    refund: None,
-                }))
-            });
-            let answer = match read {
-                Ok(crate::whole_answer::Answer { body }) => body,
-                Err(failure) => {
-                    let error = failure.error;
-                    self.settle_proxy_refund(&db_conn, &mut spend, &route, failure.refund.as_ref())
-                        .await;
-                    self.note_proxy_exchange(record_id.as_deref(), Some(error.to_string()))
-                        .await;
-                    return Err(error);
-                }
-            };
+            let answer = exchange.read_answer(response).await?;
             let text = answer.text();
             // **A body that does not parse is not an answer.** Coercing it to JSON
             // `null` and keeping the upstream's `2xx` would hand a downstream tool
@@ -2201,23 +2084,7 @@ impl Inner {
             // **A refused declaration is no answer**: the round settles on the
             // refunds its error carried (the request fee charged), is recorded as
             // the exchange it was, and is sent once more undeclared.
-            if declared.is_some()
-                && let Some(refused) = declared_prefix_refusal(status.as_u16(), parsed.as_ref())
-            {
-                self.settle_proxy_refund(
-                    &db_conn,
-                    &mut spend,
-                    &route,
-                    parsed.as_ref().and_then(crate::inline_refund),
-                )
-                .await;
-                self.note_proxy_exchange(record_id.as_deref(), Some(refused))
-                    .await;
-                spend = Some(
-                    Box::pin(self.resend_proxy_undeclared(&route, &db_conn, &mut body, spend))
-                        .await?,
-                );
-                declared = None;
+            if exchange.resent_undeclared(status, parsed.as_ref()).await? {
                 continue;
             }
             // **And syntax is not shape.** `{}`, `null`, and an upstream's error
@@ -2240,31 +2107,32 @@ impl Inner {
             // fragment of one is this app's refusal like any other
             // (`answer_past_ceiling`).
             let refusal = if answer.over_ceiling {
-                Some(crate::peer_read::answer_past_ceiling(&route.backend_id))
+                Some(crate::peer_read::answer_past_ceiling(
+                    &exchange.route.backend_id,
+                ))
             } else {
                 status
                     .is_success()
                     .then(|| match parsed.as_ref() {
-                        None => Some(malformed_json_answer(&route.backend_id, status.as_u16())),
-                        Some(body) if !is_completion(body) => {
-                            Some(shapeless_answer(&route.backend_id, status.as_u16()))
-                        }
+                        None => Some(malformed_json_answer(
+                            &exchange.route.backend_id,
+                            status.as_u16(),
+                        )),
+                        Some(body) if !is_completion(body) => Some(shapeless_answer(
+                            &exchange.route.backend_id,
+                            status.as_u16(),
+                        )),
                         Some(_) => None,
                     })
                     .flatten()
             };
-            self.settle_proxy_refund(
-                &db_conn,
-                &mut spend,
-                &route,
-                parsed.as_ref().and_then(crate::inline_refund),
-            )
-            .await;
-            self.note_proxy_exchange(
-                record_id.as_deref(),
-                refusal.as_ref().map(ToString::to_string),
-            )
-            .await;
+            exchange
+                .close(
+                    parsed.as_ref().and_then(crate::inline_refund),
+                    refusal.as_ref().map(ToString::to_string),
+                )
+                .await;
+            let route = &exchange.route;
 
             if answer.over_ceiling
                 && let Some(refusal) = refusal
@@ -2272,7 +2140,7 @@ impl Inner {
                 return Err(refusal);
             }
             if !status.is_success() {
-                return Err(upstream_failure(&route, status.as_u16(), &text));
+                return Err(upstream_failure(route, status.as_u16(), &text));
             }
 
             // This is the arm `refusal` was built for — the status is a success and
@@ -2292,9 +2160,9 @@ impl Inner {
             // An answered keyed request that asked for a new turn is an anchor its
             // lineage's later requests may declare.
             note_proxy_answer(
-                &route,
+                route,
                 &request,
-                &body,
+                &exchange.body,
                 parsed
                     .get("usage")
                     .and_then(|u| u.get("prompt_tokens"))
@@ -2326,121 +2194,15 @@ impl Inner {
         &self,
         request: ProxyChatRequest,
         sender: tokio::sync::mpsc::Sender<ProxyStreamEvent>,
-        mut ticket: super::work::Ticket,
+        ticket: super::work::Ticket,
     ) -> Result<(), AppError> {
-        let ProxyPreflight {
-            mut route,
-            mut body,
-            db_conn,
-            mut spend,
-            auth_value,
-            whole: _,
-            mut declared,
-        } = self.preflighted(&request, true, &sender).await?;
+        let mut exchange = Exchange::open(self, &request, true, &sender, ticket).await?;
         // At most two attempts, as the blocking transport's.
         loop {
-            // Materialised **once** for this attempt: the wire and the Record row
-            // then carry the same `traceparent`, which is the whole point of the
-            // set being a value rather than a recipe.
-            let headers = UpstreamHeaders {
-                authorization: auth_value.clone(),
-                weights: route.engine.as_ref().map(|e| e.sha256.clone()),
-                streaming: true,
-                trace: self.upstream_tracing(),
-            }
-            .materialize();
-
-            let request_at = now_ms();
-            // Past the hold, so a refusal settles it — the blocking transport's
-            // arm, for the same reason.
-            let built = match self.ready_keyed_client(&mut route, &db_conn).await {
-                Ok(()) => build_upstream_request(&route, &body, spend.as_ref(), &headers),
-                Err(error) => Err(error),
-            };
-            let outbound = match built {
-                Ok(outbound) => outbound,
-                Err(error) => {
-                    // Nothing of it reached any connection, so its spend proof
-                    // was never revealed: the hold is released at no cost, and
-                    // only a release that fails to commit is recovered.
-                    spend = Box::pin(self.release_unsent_spend(&db_conn, spend)).await;
-                    self.settle_proxy_refund(&db_conn, &mut spend, &route, None)
-                        .await;
-                    self.record_proxy_refusal(
-                        &request,
-                        true,
-                        unsent_error(&route, &error),
-                        request_at,
-                    )
-                    .await;
-                    return Err(error);
-                }
-            };
-            if let Some(cache) = &route.cache {
-                cache.clock.at_send();
-            }
-
-            // As the blocking transport's: a caller who goes before the head
-            // drops a request nothing is owed for, and leaves one with a hold
-            // waiting for it outside the cap.
-            let owed = spend.is_some().then_some(&mut ticket);
-            let sent_as = outbound.record_id();
-            let sent = unless_caller_leaves(&sender, owed, proxy_send(&route, outbound)).await;
-            let sent = match sent {
-                Some(sent) => sent,
-                None => {
-                    // The transport's row says the request was abandoned;
-                    // this says why.
-                    let error = caller_left();
-                    self.note_proxy_exchange(sent_as.as_deref(), Some(error.to_string()))
-                        .await;
-                    Err((false, error))
-                }
-            };
-            let response = match sent {
-                Ok(response) => response,
-                Err((never_left, error)) => {
-                    // A request that never left releases its hold at no cost.
-                    if never_left {
-                        spend = Box::pin(self.release_unsent_spend(&db_conn, spend)).await;
-                    }
-                    self.settle_proxy_refund(&db_conn, &mut spend, &route, None)
-                        .await;
-                    return Err(error);
-                }
-            };
-            let record_id = response.record_id();
+            let response = Box::pin(exchange.send()).await?;
             let status = response.status();
-            route.forget_kept_catalog(status);
             if !status.is_success() {
-                // Bounded like every other blocking read on this path: an error
-                // body is a body, and an intermediary's is the one most likely to
-                // be enormous.
-                // **A body that could not be read is a read failure, not an empty
-                // answer.** Defaulting it turned an upstream that reset mid-body
-                // into a clean read of nothing: the caller got the upstream's status
-                // (or a shape refusal) instead of the transport failure that really
-                // happened, and the Record row carried no error at all. The blocking
-                // transport's arm, for the same reason: settle, record the failure,
-                // return it.
-                let read = unless_caller_leaves(
-                    &sender,
-                    spend.is_some().then_some(&mut ticket),
-                    read_capped_body(response, route.body_silence_bound()),
-                )
-                .await;
-                let answer = match read.unwrap_or_else(|| Err(read_for_nobody())) {
-                    Ok(answer) => answer,
-                    Err(failure) => {
-                        let error = failure.error;
-                        let refund = crate::peer_read::refund_in(&failure.partial);
-                        self.settle_proxy_refund(&db_conn, &mut spend, &route, refund.as_ref())
-                            .await;
-                        self.note_proxy_exchange(record_id.as_deref(), Some(error.to_string()))
-                            .await;
-                        return Err(error);
-                    }
-                };
+                let answer = exchange.read_body(response).await?;
                 let text = answer.text();
                 // **A stream that never opened can still carry its refund.** The
                 // server spends the credential before it dispatches, so every
@@ -2466,33 +2228,17 @@ impl Inner {
                 // A refused declaration, answered before any stream opened: the
                 // blocking transport's arm, so a streaming caller sees nothing of
                 // it.
-                if declared.is_some()
-                    && let Some(refused) = declared_prefix_refusal(status.as_u16(), parsed.as_ref())
-                {
-                    self.settle_proxy_refund(&db_conn, &mut spend, &route, inline.as_ref())
-                        .await;
-                    self.note_proxy_exchange(record_id.as_deref(), Some(refused))
-                        .await;
-                    spend = Some(
-                        Box::pin(self.resend_proxy_undeclared(&route, &db_conn, &mut body, spend))
-                            .await?,
-                    );
-                    declared = None;
+                if exchange.resent_undeclared(status, parsed.as_ref()).await? {
                     continue;
                 }
                 let refusal = answer
                     .over_ceiling
-                    .then(|| crate::peer_read::answer_past_ceiling(&route.backend_id));
-                self.settle_proxy_refund(&db_conn, &mut spend, &route, inline.as_ref())
+                    .then(|| crate::peer_read::answer_past_ceiling(&exchange.route.backend_id));
+                exchange
+                    .close(inline.as_ref(), refusal.as_ref().map(ToString::to_string))
                     .await;
-                self.note_proxy_exchange(
-                    record_id.as_deref(),
-                    refusal.as_ref().map(ToString::to_string),
-                )
-                .await;
-                return Err(
-                    refusal.unwrap_or_else(|| upstream_failure(&route, status.as_u16(), &text))
-                );
+                return Err(refusal
+                    .unwrap_or_else(|| upstream_failure(&exchange.route, status.as_u16(), &text)));
             }
 
             // **A `200` is not an answer until it is the *shape* that was asked
@@ -2516,31 +2262,7 @@ impl Inner {
             // completion, refund and all — the credential is spent either way, so
             // the body is read for its token before this fails.
             if !is_event_stream(response.headers()) {
-                // **A body that could not be read is a read failure, not an empty
-                // answer.** Defaulting it turned an upstream that reset mid-body
-                // into a clean read of nothing: the caller got the upstream's status
-                // (or a shape refusal) instead of the transport failure that really
-                // happened, and the Record row carried no error at all. The blocking
-                // transport's arm, for the same reason: settle, record the failure,
-                // return it.
-                let read = unless_caller_leaves(
-                    &sender,
-                    spend.is_some().then_some(&mut ticket),
-                    read_capped_body(response, route.body_silence_bound()),
-                )
-                .await;
-                let answer = match read.unwrap_or_else(|| Err(read_for_nobody())) {
-                    Ok(answer) => answer,
-                    Err(failure) => {
-                        let error = failure.error;
-                        let refund = crate::peer_read::refund_in(&failure.partial);
-                        self.settle_proxy_refund(&db_conn, &mut spend, &route, refund.as_ref())
-                            .await;
-                        self.note_proxy_exchange(record_id.as_deref(), Some(error.to_string()))
-                            .await;
-                        return Err(error);
-                    }
-                };
+                let answer = exchange.read_body(response).await?;
                 let text = answer.text();
                 let inline = (!answer.over_ceiling)
                     .then(|| serde_json::from_str::<Value>(&text).ok())
@@ -2551,13 +2273,12 @@ impl Inner {
                 // that status would present as an answered request. The ceiling,
                 // where it stopped the read, is the refusal that names it.
                 let refusal = if answer.over_ceiling {
-                    crate::peer_read::answer_past_ceiling(&route.backend_id)
+                    crate::peer_read::answer_past_ceiling(&exchange.route.backend_id)
                 } else {
-                    malformed_stream_answer(&route.backend_id, status.as_u16())
+                    malformed_stream_answer(&exchange.route.backend_id, status.as_u16())
                 };
-                self.settle_proxy_refund(&db_conn, &mut spend, &route, inline.as_ref())
-                    .await;
-                self.note_proxy_exchange(record_id.as_deref(), Some(refusal.to_string()))
+                exchange
+                    .close(inline.as_ref(), Some(refusal.to_string()))
                     .await;
                 return Err(refusal);
             }
@@ -2593,7 +2314,7 @@ impl Inner {
             // How this route's events are read and filtered ([`Relay`]), and
             // what the stream said of its own end: `[DONE]`, and a finish
             // reason on any choice.
-            let relay = Relay::of(&route);
+            let relay = Relay::of(&exchange.route);
             let mut done = false;
             let mut names_finish = false;
             // **The caller has gone, and what that ends depends on what is owed.**
@@ -2604,7 +2325,7 @@ impl Inner {
             // Whether the loop above stopped because the caller had gone rather
             // than because the upstream had. The Record says which.
             let mut read_ended_early = false;
-            let settling = spend.is_some();
+            let settling = exchange.spend.is_some();
             // An event this route's reader could not read (a direct engine's
             // `event: error`, or a block a node does not write): the stream
             // failed there, and nothing after it is forwarded.
@@ -2618,21 +2339,23 @@ impl Inner {
                 // bound has stopped.
                 // The gateway pads on the same clock, so its silence is
                 // bounded too ([`GATEWAY_STREAM_IDLE`]), caller or none.
-                let owed = settling.then_some(&mut ticket);
+                let owed = settling.then_some(&mut exchange.ticket);
                 let next = next_chunk(&mut byte_stream, &sender, owed, downstream_gone);
-                let next = match route.silence_bound() {
+                let next = match exchange.route.silence_bound() {
                     Some(idle) => match crate::rt::timeout(idle, next).await {
                         Ok(next) => next,
                         // The answer ended at `[DONE]`; only the end of its
                         // body is late, and the caller has its whole answer.
                         Err(_) if done => break,
                         Err(_) => {
-                            read_error = Some(match route.engine {
+                            read_error = Some(match exchange.route.engine {
                                 Some(_) => crate::direct_engine::refused(
-                                    &route.backend_id,
+                                    &exchange.route.backend_id,
                                     crate::direct_engine::EngineRefusal::Unresponsive,
                                 ),
-                                None => crate::whole_answer::stream_went_silent(&route.backend_id),
+                                None => crate::whole_answer::stream_went_silent(
+                                    &exchange.route.backend_id,
+                                ),
                             });
                             break;
                         }
@@ -2655,11 +2378,11 @@ impl Inner {
                     // caller has its whole answer.
                     Err(_) if done => break,
                     Err(e) => {
-                        read_error = Some(if route.engine.is_some() && e.is_timeout() {
+                        read_error = Some(if exchange.route.engine.is_some() && e.is_timeout() {
                             // A node's request ran out its whole-exchange
                             // bound.
                             crate::direct_engine::refused(
-                                &route.backend_id,
+                                &exchange.route.backend_id,
                                 crate::direct_engine::EngineRefusal::Unresponsive,
                             )
                         } else {
@@ -2692,8 +2415,8 @@ impl Inner {
                         &event,
                         &terminator,
                         request.include_usage,
-                        &route.canonical,
-                        &route.backend_id,
+                        &exchange.route.canonical,
+                        &exchange.route.backend_id,
                     ) {
                         Ok(relayed) => relayed,
                         Err(e) => {
@@ -2763,7 +2486,9 @@ impl Inner {
                     break;
                 }
                 if oversized || crate::peer_read::event_past_ceiling(None, buf.len()) {
-                    read_error = Some(crate::peer_read::oversized_event(&route.backend_id));
+                    read_error = Some(crate::peer_read::oversized_event(
+                        &exchange.route.backend_id,
+                    ));
                     // Refused, so not forwarded: the tail below exists to hand a
                     // downstream parser the bytes the upstream really sent, and
                     // these are the bytes this app has just declined to accept.
@@ -2780,7 +2505,7 @@ impl Inner {
             // only below, where the stream turns out to be whole.
             let mut tail = None;
             if !buf.is_empty() && !unreadable_event {
-                let (out, refund) = forward_sse_event(&buf, &route.canonical);
+                let (out, refund) = forward_sse_event(&buf, &exchange.route.canonical);
                 if refund.is_some() {
                     inline_refund = refund;
                 }
@@ -2839,37 +2564,224 @@ impl Inner {
             // refund, and sends it even when its own persistence of that token
             // failed — the one case where recovery can never answer. See
             // [`forward_sse_event`].
-            self.settle_proxy_refund(&db_conn, &mut spend, &route, inline_refund.as_ref())
-                .await;
+            exchange.settle(inline_refund.as_ref()).await;
             // **Only a whole answer is bookkept as one**: a stream that said it
             // finished is an answer whatever the caller saw of it (the engine
             // computed and holds the prompt either way), and one that did not
             // leaves its lineage where it was.
             if read_error.is_none() && !read_ended_early {
-                note_proxy_answer(&route, &request, &body, prompt_tokens);
+                note_proxy_answer(&exchange.route, &request, &exchange.body, prompt_tokens);
             }
-            self.note_proxy_exchange(
-                record_id.as_deref(),
-                verdict_of(
+            exchange
+                .note(verdict_of(
                     read_error.as_ref(),
                     stream_delivery(downstream_gone, !read_to_end),
-                ),
-            )
-            .await;
+                ))
+                .await;
             return match read_error {
                 Some(error) => Err(error),
                 None => Ok(()),
             };
         }
     }
+}
 
-    /// Take a fresh hold for a request whose declared cached prefix the
-    /// engine refused (`409 cached_prefix_missing` or
-    /// `prompt_budget_exceeded`), and take the declaration out of its body:
-    /// the lineage's anchors are forgotten (none of them is known to be held
-    /// any more), the refused request's hold must already be settled (it was
-    /// charged the request fee), and the undeclared request is priced by the
-    /// byte contract.
+/// One proxied completion under way, on either transport: its route and body,
+/// the hold it took, and the Record row of the attempt last sent.
+///
+/// **Every way an attempt can end before its answer is read is here**, so the
+/// transports settle and record alike: [`Self::send`], [`Self::read_answer`],
+/// [`Self::read_body`] and [`Self::resent_undeclared`] have each settled and
+/// recorded whatever they return as an error. What a transport concludes from
+/// an answer it read, it ends itself, with [`Self::close`].
+struct Exchange<'a, T> {
+    inner: &'a Inner,
+    request: &'a ProxyChatRequest,
+    /// Whether the caller is answered with a stream.
+    streaming: bool,
+    /// The channel the caller is answered on, watched for its close.
+    caller: &'a tokio::sync::mpsc::Sender<T>,
+    ticket: super::work::Ticket,
+    route: ProxyRoute,
+    body: Value,
+    db_conn: turso::Connection,
+    /// The hold, `None` on a route that does not bill.
+    spend: Option<crate::SpendPrep>,
+    auth_value: Option<String>,
+    /// How a non-streamed completion gets its whole answer from this route's
+    /// backend.
+    whole: WholeAnswer,
+    /// The cached prefix `body` declares, if it declares one.
+    declared: Option<CachedPrefix>,
+    /// The transport's Record row for the attempt last sent.
+    record_id: Option<String>,
+}
+
+impl<'a, T> Exchange<'a, T> {
+    /// Pass the request's preflight ([`Inner::preflighted`]).
+    async fn open(
+        inner: &'a Inner,
+        request: &'a ProxyChatRequest,
+        streaming: bool,
+        caller: &'a tokio::sync::mpsc::Sender<T>,
+        ticket: super::work::Ticket,
+    ) -> Result<Self, AppError> {
+        let ProxyPreflight {
+            route,
+            body,
+            db_conn,
+            spend,
+            auth_value,
+            whole,
+            declared,
+        } = inner.preflighted(request, streaming, caller).await?;
+        Ok(Self {
+            inner,
+            request,
+            streaming,
+            caller,
+            ticket,
+            route,
+            body,
+            db_conn,
+            spend,
+            auth_value,
+            whole,
+            declared,
+            record_id: None,
+        })
+    }
+
+    /// Send the request, once, to the head of its answer.
+    async fn send(&mut self) -> Result<crate::transport::Response, AppError> {
+        // Materialised **once** for this attempt: the wire and the Record row
+        // then carry the same `traceparent`, which is the whole point of the
+        // set being a value rather than a recipe.
+        let headers = UpstreamHeaders {
+            authorization: self.auth_value.clone(),
+            weights: self.route.engine.as_ref().map(|e| e.sha256.clone()),
+            streaming: self.streaming || self.whole.streams(),
+            trace: self.inner.upstream_tracing(),
+        }
+        .materialize();
+
+        let request_at = now_ms();
+        // **A failure here is past the hold, so it settles like every other
+        // one** — released, since nothing was sent. The build can refuse — an
+        // external backend's key is user-typed and may not be a header value —
+        // and a `?` would have returned with a credential left `spending` and
+        // nothing in the Record to say why. So can giving a keyed route a
+        // fresh client when its pooled one may not carry the request.
+        let built = match self
+            .inner
+            .ready_keyed_client(&mut self.route, &self.db_conn)
+            .await
+        {
+            Ok(()) => {
+                build_upstream_request(&self.route, &self.body, self.spend.as_ref(), &headers)
+            }
+            Err(error) => Err(error),
+        };
+        let outbound = match built {
+            Ok(outbound) => outbound,
+            Err(error) => {
+                self.release().await;
+                self.inner
+                    .record_proxy_refusal(
+                        self.request,
+                        self.streaming,
+                        unsent_error(&self.route, &error),
+                        request_at,
+                    )
+                    .await;
+                return Err(error);
+            }
+        };
+        if let Some(cache) = &self.route.cache {
+            cache.clock.at_send();
+        }
+
+        // **Nothing owed, nothing waited on for nobody**: with no hold to
+        // settle, a caller who goes before the head drops the request.
+        // With one, the head is waited for on the request's own bound
+        // (a gateway that stops before it, [`GATEWAY_REQUEST_LIMIT`]),
+        // outside the cap once the caller has gone.
+        self.record_id = outbound.record_id();
+        let owed = self.spend.is_some().then_some(&mut self.ticket);
+        let sent = unless_caller_leaves(self.caller, owed, proxy_send(&self.route, outbound)).await;
+        let response = match sent {
+            Some(Ok(response)) => response,
+            Some(Err((never_left, error))) => {
+                if never_left {
+                    self.release().await;
+                } else {
+                    self.settle(None).await;
+                }
+                return Err(error);
+            }
+            None => {
+                // The transport's row says the request was abandoned; this
+                // says why.
+                let error = caller_left();
+                self.close(None, Some(error.to_string())).await;
+                return Err(error);
+            }
+        };
+        self.record_id = response.record_id();
+        self.route.forget_kept_catalog(response.status());
+        Ok(response)
+    }
+
+    /// Read a non-streamed completion's whole answer, however this route's
+    /// backend gives one.
+    async fn read_answer(
+        &mut self,
+        response: crate::transport::Response,
+    ) -> Result<CappedBody, AppError> {
+        let reading =
+            self.route
+                .whole(self.whole)
+                .read(response, MAX_RESPONSE_BYTES, &self.route.backend_id);
+        let owed = self.spend.is_some().then_some(&mut self.ticket);
+        let (error, refund) = match unless_caller_leaves(self.caller, owed, reading).await {
+            Some(Ok(crate::whole_answer::Answer { body })) => return Ok(body),
+            Some(Err(failure)) => (failure.error, failure.refund),
+            None => (caller_left(), None),
+        };
+        self.close(refund.as_ref(), Some(error.to_string())).await;
+        Err(error)
+    }
+
+    /// Read a body that is not the stream asked for: an error's, or some other
+    /// answer's.
+    ///
+    /// **A body that could not be read is a read failure, not an empty
+    /// answer.** The caller is told of the transport failure that happened,
+    /// not the upstream's status, and the Record row carries it.
+    async fn read_body(
+        &mut self,
+        response: crate::transport::Response,
+    ) -> Result<CappedBody, AppError> {
+        let reading = read_capped_body(response, self.route.body_silence_bound());
+        let owed = self.spend.is_some().then_some(&mut self.ticket);
+        let (error, refund) = match unless_caller_leaves(self.caller, owed, reading).await {
+            Some(Ok(body)) => return Ok(body),
+            Some(Err(failure)) => {
+                let refund = crate::peer_read::refund_in(&failure.partial);
+                (failure.error, refund)
+            }
+            None => (caller_left(), None),
+        };
+        self.close(refund.as_ref(), Some(error.to_string())).await;
+        Err(error)
+    }
+
+    /// Whether the answer refused the cached prefix the request declared, and
+    /// the request is ready to be sent again: the refused attempt settled on
+    /// the refunds its error carried and recorded, the declaration taken out of
+    /// the body, and a fresh hold taken, priced by the byte contract. The
+    /// lineage's anchors are forgotten with it: none of them is known to be
+    /// held any more.
     ///
     /// **That hold never converts account credit** ([`crate::Funding::
     /// HeldOnly`]): it is paid from what the wallet holds, or what a
@@ -2877,62 +2789,84 @@ impl Inner {
     /// [`AppError::UncachedRetryUnfunded`]. Whoever can empty an engine's
     /// cache can cause this resend, and must not choose when this client
     /// converts.
-    async fn resend_proxy_undeclared(
-        &self,
-        route: &ProxyRoute,
-        db_conn: &turso::Connection,
-        body: &mut Value,
-        refused: Option<crate::SpendPrep>,
-    ) -> Result<crate::SpendPrep, AppError> {
-        if let Some(cache) = &route.cache {
+    async fn resent_undeclared(
+        &mut self,
+        status: http::StatusCode,
+        answer: Option<&Value>,
+    ) -> Result<bool, AppError> {
+        if self.declared.is_none() {
+            return Ok(false);
+        }
+        let Some(refused) = declared_prefix_refusal(status.as_u16(), answer) else {
+            return Ok(false);
+        };
+        self.close(answer.and_then(crate::inline_refund), Some(refused))
+            .await;
+        if let Some(cache) = &self.route.cache {
             cache.store.forget_anchors(&cache.lineage);
         }
-        if refused.as_ref().is_some_and(|s| !s.all_settled()) {
+        if self.spend.as_ref().is_some_and(|s| !s.all_settled()) {
             return Err(AppError::Credential {
                 message: "the refused request's credential could not be settled — its hold is \
                           recoverable with `eidola wallet credentials recover`"
                     .into(),
             });
         }
-        let pricing = route.pricing.ok_or_else(|| AppError::Internal {
+        let pricing = self.route.pricing.ok_or_else(|| AppError::Internal {
             message: "a declared request on a route that does not bill".into(),
         })?;
-        self.fund_proxy_request(
-            &route.backend_id,
-            db_conn,
-            body,
-            pricing,
-            None,
-            crate::Funding::HeldOnly,
-        )
-        .await
+        let hold = self
+            .inner
+            .fund_proxy_request(
+                &self.route.backend_id,
+                &self.db_conn,
+                &mut self.body,
+                pricing,
+                None,
+                crate::Funding::HeldOnly,
+            )
+            .await?;
+        self.spend = Some(hold);
+        self.declared = None;
+        Ok(true)
     }
 
-    /// Settle a proxied call's inputs: the inline refunds when the response
-    /// carried them, otherwise the recovery endpoint, input by input. A no-op
-    /// for the zero-spend backends, and best-effort throughout — a wallet
-    /// hiccup must not turn a delivered answer into a failure.
-    async fn settle_proxy_refund(
-        &self,
-        db_conn: &turso::Connection,
-        spend: &mut Option<crate::SpendPrep>,
-        route: &ProxyRoute,
-        inline: Option<&Value>,
-    ) {
-        let Some(spend) = spend else { return };
-        let (_, error) = spend
-            .settle(
-                &route.client,
-                &route.base_url,
-                db_conn,
-                &self.bus,
+    /// Give back the hold of a request nothing of which reached any
+    /// connection: its spend proof was never revealed, so it is released at
+    /// no cost, and only a release that fails to commit is recovered.
+    async fn release(&mut self) {
+        let spend = self.spend.take();
+        self.spend = Box::pin(self.inner.release_unsent_spend(&self.db_conn, spend)).await;
+        self.settle(None).await;
+    }
+
+    /// Settle the hold: from the refunds the answer carried, or by recovery
+    /// for their absence. A no-op on a route that does not bill.
+    async fn settle(&mut self, inline: Option<&Value>) {
+        self.inner
+            .settle_call(
+                &self.db_conn,
+                &mut self.spend,
+                &self.route.client,
+                &self.route.base_url,
                 inline,
-                now_ms(),
+                "proxied",
             )
             .await;
-        if let Some(e) = error {
-            eprintln!("warning: a proxied call's credential refund was not applied: {e}");
-        }
+    }
+
+    /// State this app's verdict on the attempt in its Record row
+    /// ([`Inner::note_proxy_exchange`]).
+    async fn note(&self, verdict: Option<String>) {
+        self.inner
+            .note_proxy_exchange(self.record_id.as_deref(), verdict)
+            .await;
+    }
+
+    /// End the attempt: settle, then record what this app made of it.
+    async fn close(&mut self, inline: Option<&Value>, verdict: Option<String>) {
+        self.settle(inline).await;
+        self.note(verdict).await;
     }
 }
 
