@@ -25,6 +25,7 @@ mod prefix_cache;
 pub mod proxy;
 mod proxy_cache;
 mod recorded;
+mod route;
 pub mod router;
 mod rt;
 pub mod search;
@@ -6627,16 +6628,11 @@ impl Inner {
         // A direct engine serves one model: the weights it says it serves,
         // once they are found to be a catalog row this build serves under a
         // pin bound to them, listed as its gateway would list them.
-        let models = match eidola.role {
-            backends::EidolaRole::Gateway => fetch_models(&client, &eidola.base_url).await?,
-            backends::EidolaRole::Engine => {
-                let (route, _) = self.open_engine_route(eidola, &client).await?;
-                self.engine_listing(&route)
-            }
-        };
-        Ok(models
+        let catalog = self.read_catalog(eidola, &client).await?;
+        Ok(catalog
+            .models
             .data
-            .into_iter()
+            .iter()
             .map(|m| ModelInfo {
                 sha256: m
                     .sha256
@@ -6670,7 +6666,7 @@ impl Inner {
                     .collect(),
                 availability: m.availability(),
                 architecture: m.architecture().map(|a| a.name().to_string()),
-                id: m.id,
+                id: m.id.clone(),
             })
             .collect())
     }
@@ -9811,20 +9807,8 @@ impl Inner {
                     None => self.fresh_turn_client(&eidola).await?,
                 };
 
-                // A gateway lists what it serves; a direct engine says which
-                // weights it serves, and they are listed from this build's
-                // catalog as its gateway would list them.
-                let models = match eidola.role {
-                    backends::EidolaRole::Gateway => {
-                        fetch_models(client.client(), &base_url).await?
-                    }
-                    backends::EidolaRole::Engine => {
-                        let (route, _) = self.open_engine_route(&eidola, client.client()).await?;
-                        let models = self.engine_listing(&route);
-                        engine_route = Some(Arc::new(route));
-                        models
-                    }
-                };
+                let catalog = self.read_catalog(&eidola, client.client()).await?;
+                engine_route = catalog.engine.clone();
                 turn_eidola = Some(eidola.clone());
 
                 // The catalog is allowed to shrink, and removing a row does not
@@ -9835,35 +9819,17 @@ impl Inner {
                 // the only thing worse than this failure is quietly answering
                 // with a different model. See [`AppError::ModelUnavailable`]
                 // and [`AppError::ModelNotServing`].
-                let model_entry = self.catalog_entry_for_new_work(
-                    &eidola.backend_id,
-                    &models.data,
-                    &wire_model,
-                    model,
-                )?;
+                let selected =
+                    self.select_model(&catalog, &eidola.backend_id, &wire_model, model)?;
+                let model_entry = selected.entry;
                 route_architecture = model_entry.architecture();
                 // **Every request of the turn names the weights the turn
                 // resolved to.** A followed tag is pinned here to the hash the
                 // catalog gives it now, so a tool round or continuation later
                 // in the turn cannot land on other weights if a release moves
                 // the tag mid-turn; a pin stays the pin it was.
-                // A node is named by its weights: every request names the
-                // hash it serves, bare.
-                if let Some(route) = &engine_route {
-                    wire_model = route.sha256.clone();
-                    resolved_sha256 = Some(route.sha256.clone());
-                } else if let Some(sha256) = model_entry.sha256.as_deref()
-                    && eidola_common::model_reference::is_digest_hex(sha256)
-                    && let Ok(reference) =
-                        eidola_common::model_reference::ModelReference::parse(&wire_model)
-                {
-                    wire_model = eidola_common::model_reference::pinned(reference.tag(), sha256);
-                    resolved_sha256 = Some(sha256.to_string());
-                }
-                // A direct engine bills nothing.
-                let pricing = engine_route.is_none().then(|| {
-                    ChargePricing::from_catalog(&model_entry.pricing, model_entry.context_length)
-                });
+                wire_model = selected.wire_model;
+                resolved_sha256 = selected.sha256;
                 // Whose catalog is this? Declarations are acted on only when
                 // the client is talking to the trust root it was built with:
                 // an overridden base URL or measurement set means some other
@@ -9880,7 +9846,7 @@ impl Inner {
                     client,
                     base_url,
                     model_entry.context_length,
-                    pricing,
+                    selected.pricing,
                     None,
                     tool_policy,
                     // Whether this model's engine reuses a prompt prefix, and

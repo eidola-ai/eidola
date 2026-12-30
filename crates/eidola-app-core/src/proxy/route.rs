@@ -51,10 +51,11 @@ use crate::error::AppError;
 use crate::peer_read::MAX_RESPONSE_BYTES;
 use crate::prefix_cache::{CacheScope, KeyIdentity, ResumePoint};
 use crate::proxy_cache::{ProxyCacheStore, ProxyClaim, ProxyLineage};
+use crate::route::Catalog;
 use crate::whole_answer::WholeAnswer;
 use crate::{
     ChargePricing, EidolaResolved, EventScan, Inner, ModelInfo, backends, client_pool, db,
-    fetch_models, is_event_stream, local_models, now_ms, parse_server_error_message,
+    is_event_stream, local_models, now_ms, parse_server_error_message,
 };
 use eidola_common::engine_protocol::{CACHED_PREFIX_MEMBER, CachedPrefix};
 
@@ -1293,7 +1294,6 @@ impl Inner {
                     Some(backend),
                     &crate::backends::network(&db_conn).await?,
                 )?;
-                let engine = eidola.role == crate::backends::EidolaRole::Engine;
                 // **A request that may be sent under a prefix-cache key goes
                 // out on its lineage's client**, as a turn's does, to a
                 // gateway or a direct engine alike.
@@ -1329,21 +1329,13 @@ impl Inner {
                 // completion, and the proxy connection behind it, pending for
                 // ever without the chat request ever being made. One deadline
                 // per catalog read, wherever the read happens.
-                let listed = async {
-                    if engine {
-                        let (route, _) = self.open_engine_route(&eidola, &client).await?;
-                        Ok((self.engine_listing(&route), Some(Arc::new(route))))
-                    } else {
-                        Ok::<_, AppError>((fetch_models(&client, &eidola.base_url).await?, None))
-                    }
-                };
-                let (models, engine_route) = match tokio::time::timeout(
+                let catalog = match tokio::time::timeout(
                     model_list_timeout() + eidola.connection_allowance(),
-                    listed,
+                    self.read_catalog(&eidola, &client),
                 )
                 .await
                 {
-                    Ok(models) => models?,
+                    Ok(catalog) => catalog?,
                     Err(_) => {
                         return Err(AppError::Network {
                             message: format!(
@@ -1353,26 +1345,18 @@ impl Inner {
                         });
                     }
                 };
-                // Matched as the gateway resolves the reference: a digest
-                // by hash, a tag by the row it names.
-                let entry = self.catalog_entry_for_new_work(
-                    &backend.id,
-                    &models.data,
-                    &target.model,
-                    &target.canonical,
-                )?;
+                let selected =
+                    self.select_model(&catalog, &backend.id, &target.model, &target.canonical)?;
+                let entry = selected.entry;
+                let engine_route = catalog.engine.clone();
                 Ok(ProxyRoute {
                     client,
                     base_url: eidola.base_url.clone(),
-                    // Pinned to the row this request is judged and priced
-                    // by ([`pinned_wire_model`]).
-                    wire_model: pinned_wire_model(&target.model, entry, engine_route.as_deref()),
+                    wire_model: selected.wire_model,
                     canonical: target.canonical.clone(),
                     backend_id: backend.id.clone(),
                     padding: crate::Padding::of_route(true, engine_route.is_some()),
-                    pricing: engine_route
-                        .is_none()
-                        .then(|| ChargePricing::from_catalog(&entry.pricing, entry.context_length)),
+                    pricing: selected.pricing,
                     external_auth: engine_route.as_ref().map(|route| route.bearer()),
                     declared_max_output: entry.max_output_tokens,
                     architecture: entry.architecture(),
@@ -1452,21 +1436,18 @@ impl Inner {
         // engine says which weights it serves instead, over the same client.
         let listed = async {
             if let Some(models) = kept {
-                return Ok::<_, AppError>((models, None));
+                return Ok(Catalog {
+                    models,
+                    engine: None,
+                });
             }
-            match eidola.role {
-                crate::backends::EidolaRole::Gateway => {
-                    let models = Arc::new(fetch_models(client.client(), &eidola.base_url).await?);
-                    client.keep_catalog(Arc::clone(&models), self.cache_clock.now_ms());
-                    Ok((models, None))
-                }
-                crate::backends::EidolaRole::Engine => {
-                    let (route, _) = self.open_engine_route(&eidola, client.client()).await?;
-                    Ok((Arc::new(self.engine_listing(&route)), Some(Arc::new(route))))
-                }
+            let catalog = self.read_catalog(&eidola, client.client()).await?;
+            if catalog.engine.is_none() {
+                client.keep_catalog(Arc::clone(&catalog.models), self.cache_clock.now_ms());
             }
+            Ok::<_, AppError>(catalog)
         };
-        let (models, engine_route) = match tokio::time::timeout(
+        let catalog = match tokio::time::timeout(
             model_list_timeout() + eidola.connection_allowance(),
             listed,
         )
@@ -1479,24 +1460,10 @@ impl Inner {
                 });
             }
         };
-        let entry = self.catalog_entry_for_new_work(
-            &backend.id,
-            &models.data,
-            &target.model,
-            &target.canonical,
-        )?;
-        // Bound to the weights the catalog names now, as a turn's key is: a
-        // followed tag that moves is another model to its key.
-        let weights = entry
-            .sha256
-            .as_deref()
-            .filter(|hex| eidola_common::model_reference::is_digest_hex(hex));
-        // **And the request names those weights**, as a turn's does: a tag
-        // left unpinned is resolved again at the gateway, so a release that
-        // moved it between this read and the completion would send the key
-        // bound to these weights, and a declaration of what they cached, to
-        // others.
-        let wire_model = pinned_wire_model(&target.model, entry, engine_route.as_deref());
+        let selected =
+            self.select_model(&catalog, &backend.id, &target.model, &target.canonical)?;
+        let entry = selected.entry;
+        let engine_route = catalog.engine.clone();
         let cache = entry.declared_prompt_cache().map(|policy| RouteCache {
             lineage,
             scope: CacheScope {
@@ -1504,7 +1471,12 @@ impl Inner {
                 trust_domain: eidola.cache_trust_domain(),
                 backend_id: eidola.backend_id.clone(),
             },
-            key_model: crate::prefix_cache::key_model(&target.canonical, weights),
+            // Bound to the weights the request names, as a turn's key is: a
+            // followed tag that moves is another model to its key.
+            key_model: crate::prefix_cache::key_model(
+                &target.canonical,
+                selected.sha256.as_deref(),
+            ),
             // The epoch the caller was authenticated at, not now: a
             // withdrawal while the body uploaded or the catalog was read has
             // already forgotten this lineage, and must not see it claimed
@@ -1524,14 +1496,12 @@ impl Inner {
         Ok(ProxyRoute {
             client: client.client().clone(),
             base_url: eidola.base_url.clone(),
-            wire_model,
+            wire_model: selected.wire_model,
             canonical: target.canonical.clone(),
             backend_id: backend.id.clone(),
             padding: crate::Padding::of_route(true, engine_route.is_some()),
             // A direct engine bills nothing; its token is its authorization.
-            pricing: engine_route
-                .is_none()
-                .then(|| ChargePricing::from_catalog(&entry.pricing, entry.context_length)),
+            pricing: selected.pricing,
             external_auth: engine_route.as_ref().map(|route| route.bearer()),
             declared_max_output: entry.max_output_tokens,
             architecture: entry.architecture(),
@@ -3179,35 +3149,6 @@ fn gateway_event_for_caller(json: &Value, include_usage: bool) -> bool {
         .and_then(Value::as_array)
         .is_some_and(Vec::is_empty);
     include_usage || !usage_only
-}
-
-/// The model an Eidola route's request names: a node by its weights, bare;
-/// a gateway by the reference pinned to the weights the catalog row it read
-/// names (`tag@sha256:<hex>`), when the row publishes them. The row is what
-/// the request is judged and priced by, and an unpinned tag is resolved again
-/// at the gateway: a release moving it between the read and the completion
-/// would have the request answered by other weights than the ones it was
-/// judged for.
-fn pinned_wire_model(
-    model: &str,
-    entry: &crate::ModelListEntry,
-    engine: Option<&crate::direct_engine::EngineRoute>,
-) -> String {
-    let weights = entry
-        .sha256
-        .as_deref()
-        .filter(|hex| eidola_common::model_reference::is_digest_hex(hex));
-    match (
-        engine,
-        weights,
-        eidola_common::model_reference::ModelReference::parse(model),
-    ) {
-        (Some(route), _, _) => route.sha256.clone(),
-        (None, Some(sha256), Ok(reference)) => {
-            eidola_common::model_reference::pinned(reference.tag(), sha256)
-        }
-        _ => model.to_string(),
-    }
 }
 
 /// A request body's `tools`, `messages` and completion ceiling, as the pricing
