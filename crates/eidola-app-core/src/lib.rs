@@ -8632,27 +8632,7 @@ impl Inner {
         let conn = self.db_conn().await?;
         let now = now_ms();
         let id = Uuid::now_v7().to_string();
-        db::insert_space_template(&conn, &id, title, cascade_limit, None, now).await?;
-        for (label, model_ref, system_prompt, policy, reasoning_effort) in &validated {
-            // Template agents are TEMPLATE-OWNED participant rows.
-            db::insert_participant(
-                &conn,
-                &Uuid::now_v7().to_string(),
-                "template",
-                None,
-                Some(&id),
-                "agent",
-                label,
-                model_ref.as_deref(),
-                system_prompt.as_deref(),
-                *reasoning_effort,
-                policy,
-                "member",
-                None,
-                now,
-            )
-            .await?;
-        }
+        db::create_template_tx(&conn, &id, title, cascade_limit, &validated, now).await?;
         self.bus.emit(Change::Templates);
         self.build_template_info(&conn, &id).await
     }
@@ -8671,7 +8651,7 @@ impl Inner {
         let conn = self.db_conn().await?;
         let now = now_ms();
         let id = Uuid::now_v7().to_string();
-        db::template_from_space(&conn, space_id, title, &id, now).await?;
+        db::template_from_space_tx(&conn, space_id, title, &id, now).await?;
         self.bus.emit(Change::Templates);
         self.build_template_info(&conn, &id).await
     }

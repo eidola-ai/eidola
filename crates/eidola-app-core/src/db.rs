@@ -7326,6 +7326,70 @@ pub type TemplateParticipantInput = (
     Option<ReasoningEffort>,
 );
 
+/// Create a template with its agents in one transaction, so none is ever
+/// listed, or instantiated from, without the agents it was made with.
+pub(crate) async fn create_template_tx(
+    conn: &Connection,
+    id: &str,
+    title: &str,
+    cascade_limit: i64,
+    participants: &[TemplateParticipantInput],
+    now: i64,
+) -> Result<(), AppError> {
+    begin_write(conn).await?;
+    match create_template_tx_body(conn, id, title, cascade_limit, participants, now).await {
+        Ok(()) => {
+            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute("ROLLBACK", ()).await;
+            Err(e)
+        }
+    }
+}
+
+async fn create_template_tx_body(
+    conn: &Connection,
+    id: &str,
+    title: &str,
+    cascade_limit: i64,
+    participants: &[TemplateParticipantInput],
+    now: i64,
+) -> Result<(), AppError> {
+    insert_space_template(conn, id, title, cascade_limit, None, now).await?;
+    insert_template_agents(conn, id, participants, now).await
+}
+
+/// Write `participants` as agents the template owns.
+async fn insert_template_agents(
+    conn: &Connection,
+    id: &str,
+    participants: &[TemplateParticipantInput],
+    now: i64,
+) -> Result<(), AppError> {
+    for (label, model_ref, system_prompt, notify_policy, reasoning_effort) in participants {
+        insert_participant(
+            conn,
+            &uuid::Uuid::now_v7().to_string(),
+            "template",
+            None,
+            Some(id),
+            "agent",
+            label,
+            model_ref.as_deref(),
+            system_prompt.as_deref(),
+            *reasoning_effort,
+            notify_policy,
+            "member",
+            None,
+            now,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Update a template's settings **and/or** replace its OWNED participant set,
 /// **atomically** in one transaction. turso autocommits each statement, so a
 /// plain "DELETE owned; then re-INSERT" (the previous shape) exposed a window:
@@ -7373,25 +7437,7 @@ async fn update_template_tx_body(
     }
     if let Some(participants) = participants {
         delete_template_owned_participants(conn, id).await?;
-        for (label, model_ref, system_prompt, notify_policy, reasoning_effort) in participants {
-            insert_participant(
-                conn,
-                &uuid::Uuid::now_v7().to_string(),
-                "template",
-                None,
-                Some(id),
-                "agent",
-                label,
-                model_ref.as_deref(),
-                system_prompt.as_deref(),
-                *reasoning_effort,
-                notify_policy,
-                "member",
-                None,
-                now,
-            )
-            .await?;
-        }
+        insert_template_agents(conn, id, participants, now).await?;
     }
     Ok(())
 }
@@ -7561,8 +7607,28 @@ async fn instantiate_template_body(
 /// Project a space's current participants + settings into a **new template**:
 /// copy `cascade_limit` and `router_model`; copy the space's OWNED participants
 /// into TEMPLATE-owned rows; copy its reference rows (with overrides) into
-/// template references.
-pub async fn template_from_space(
+/// template references. One transaction, as [`create_template_tx`] is.
+pub(crate) async fn template_from_space_tx(
+    conn: &Connection,
+    space_id: &str,
+    title: &str,
+    new_template_id: &str,
+    now: i64,
+) -> Result<(), AppError> {
+    begin_write(conn).await?;
+    match template_from_space_tx_body(conn, space_id, title, new_template_id, now).await {
+        Ok(()) => {
+            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute("ROLLBACK", ()).await;
+            Err(e)
+        }
+    }
+}
+
+async fn template_from_space_tx_body(
     conn: &Connection,
     space_id: &str,
     title: &str,
@@ -16054,7 +16120,7 @@ mod tests {
 
         // Project back into a template: owned agent → template-owned; the You
         // reference (with its override) → a template reference.
-        template_from_space(&conn, "space-x", "My Template", "tmpl-x", 2_000)
+        template_from_space_tx(&conn, "space-x", "My Template", "tmpl-x", 2_000)
             .await
             .unwrap();
         let projected = get_space_template(&conn, "tmpl-x").await.unwrap().unwrap();
@@ -16479,6 +16545,57 @@ mod tests {
             .unwrap();
         assert_eq!(tmpl.title, "Orig");
         assert_eq!(tmpl.cascade_limit, 4);
+    }
+
+    /// REGRESSION: a template whose creation failed partway stayed, listed and
+    /// instantiable, with the agents written before the failure.
+    #[tokio::test]
+    async fn a_template_that_could_not_be_created_whole_is_not_created() {
+        let db = open_memory_fresh().await;
+        let conn = fk_conn(&db).await;
+        // The second agent's notify_policy violates the CHECK.
+        let bad: Vec<TemplateParticipantInput> = ["explicit", "bogus"]
+            .map(|policy| ("Agent".into(), Some("m".into()), None, policy.into(), None))
+            .into();
+        create_template_tx(&conn, "t-new", "New", 4, &bad, 1_000)
+            .await
+            .expect_err("the second agent cannot be written");
+        assert!(get_space_template(&conn, "t-new").await.unwrap().is_none());
+        assert!(
+            list_template_owned_participants(&conn, "t-new")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // From a space: its owned agents are copied, then its references fail.
+        instantiate_template(
+            &conn,
+            crate::config::DEFAULT_TEMPLATE_ID,
+            "space-t",
+            None,
+            "unlinked",
+            1_000,
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "CREATE TRIGGER refuse_references BEFORE INSERT ON space_template_participant \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+            (),
+        )
+        .await
+        .unwrap();
+        template_from_space_tx(&conn, "space-t", "Copy", "t-copy", 2_000)
+            .await
+            .expect_err("the references cannot be written");
+        assert!(get_space_template(&conn, "t-copy").await.unwrap().is_none());
+        assert!(
+            list_template_owned_participants(&conn, "t-copy")
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
