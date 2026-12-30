@@ -10,17 +10,10 @@ import subprocess
 import sys
 import tempfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+here = Path(__file__).resolve().parent
+sys.path[:0] = [str(here), str(here.parent)]
 import cvm
-
-
-def gh(*args, payload=None):
-    cmd = ["gh", "api", *args]
-    if payload is not None:
-        cmd += ["--method", "POST", "--input", "-"]
-    return subprocess.check_output(
-        cmd, text=True, input=json.dumps(payload) if payload is not None else None
-    ).strip()
+import github_update as github
 
 
 def newest(tags, current):
@@ -32,24 +25,22 @@ def newest(tags, current):
 
 
 def already_reported(repo, tag):
-    branches = gh(f"repos/{repo}/pulls?state=open&base=next&per_page=100",
-                  "--paginate", "--jq", '.[] | select(.user.login == "github-actions[bot]") | .head.ref')
-    if any(b.startswith(f"automation/cvm-{tag}-") for b in branches.splitlines()):
+    if github.has_open_pr(repo, f"cvm-{tag}"):
         return True
-    titles = gh(f"repos/{repo}/issues?state=open&per_page=100", "--paginate", "--jq",
-                '.[] | select(.pull_request == null and .user.login == "github-actions[bot]") | .title')
+    titles = github.api(f"repos/{repo}/issues?state=open&per_page=100", "--paginate", "--jq",
+                        '.[] | select(.pull_request == null and .user.login == "github-actions[bot]") | .title')
     return issue_title(tag) in titles.splitlines()
 
 
 def discover(repo):
-    tags = gh(f"repos/{cvm.UPSTREAM}/releases?per_page=100", "--paginate", "--jq",
-              ".[] | select(.draft == false and .prerelease == false) | .tag_name")
+    tags = github.api(f"repos/{cvm.UPSTREAM}/releases?per_page=100", "--paginate", "--jq",
+                      ".[] | select(.draft == false and .prerelease == false) | .tag_name")
     current, _ = cvm.PIN.read_text().split()
     tag = newest(tags.splitlines(), current)
     if not tag or already_reported(repo, tag):
         print(f"No pending CVM update (pinned {current})")
         return
-    commit = gh(f"repos/{cvm.UPSTREAM}/commits/{tag}", "--jq", ".sha")
+    commit = github.api(f"repos/{cvm.UPSTREAM}/commits/{tag}", "--jq", ".sha")
     if not re.fullmatch("[0-9a-f]{40}", commit):
         raise ValueError("unexpected upstream commit")
     with tempfile.TemporaryDirectory() as tmp:
@@ -88,11 +79,11 @@ def report(repo, tag, body):
     # check distinguishes a digest mismatch from an ordinary build failure.
     run = os.environ["GITHUB_RUN_ID"]
     attempt = os.environ["GITHUB_RUN_ATTEMPT"]
-    jobs = json.loads(gh(f"repos/{repo}/actions/runs/{run}/attempts/{attempt}/jobs"))
+    jobs = json.loads(github.api(f"repos/{repo}/actions/runs/{run}/attempts/{attempt}/jobs"))
     job, = (j for j in jobs["jobs"] if j["name"] == "Reproduce CVM")
     check = int(job["check_run_url"].rsplit("/", 1)[1])
-    annotations = gh(f"repos/{repo}/check-runs/{check}/annotations?per_page=100",
-                     "--paginate", "--slurp")
+    annotations = github.api(f"repos/{repo}/check-runs/{check}/annotations?per_page=100",
+                             "--paginate", "--slurp")
     rows = mismatch(tag, (a for page in json.loads(annotations) for a in page))
     if not rows:
         print("No completed comparison reported a mismatch. See the failed build.")
@@ -101,16 +92,9 @@ def report(repo, tag, body):
         return
     message = (f"The source build completed but produced different bytes.\n\n{body}\n\n"
                f"| File | Published SHA-256 | Rebuilt SHA-256 |\n| --- | --- | --- |\n{rows}")
-    print(json.loads(gh(f"repos/{repo}/issues", payload={
+    print(json.loads(github.api(f"repos/{repo}/issues", payload={
         "title": issue_title(tag), "body": message,
     }))["html_url"])
-
-
-# Use GitHub's signed bot commits. No maintainer signing key or PAT in Actions.
-COMMIT = """
-mutation($input: CreateCommitOnBranchInput!) {
-  createCommitOnBranch(input: $input) { commit { oid signature { isValid } } }
-}"""
 
 
 def changes():
@@ -143,26 +127,15 @@ def propose(repo, tag, body):
         return
     base = os.environ["BASE"]
     # An unrelated merge during the long rebuild need not lose the result.
-    current = gh(f"repos/{repo}/contents/{cvm.PIN}?ref=next", "--jq", ".content")
+    current = github.api(f"repos/{repo}/contents/{cvm.PIN}?ref=next", "--jq", ".content")
     if cvm.version(base64.b64decode(current).decode().split()[0]) >= cvm.version(tag):
         print("The base has already adopted this or a newer release")
         return
-    branch = f"automation/cvm-{tag}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
     title = f"Update Tinfoil CVM to {tag}"
-    files = changes()
-    gh(f"repos/{repo}/git/refs", payload={"ref": f"refs/heads/{branch}", "sha": base})
-    response = json.loads(gh("graphql", payload={"query": COMMIT, "variables": {"input": {
-        "branch": {"repositoryNameWithOwner": repo, "branchName": branch},
-        "expectedHeadOid": base, "message": {"headline": title}, "fileChanges": files,
-    }}}))
-    if not response["data"]["createCommitOnBranch"]["commit"]["signature"]["isValid"]:
-        raise ValueError("GitHub did not sign the bot commit")
     message = (f"All CPU and GPU artifacts and the checksum file reproduced byte for byte.\n\n"
                f"{body}\n\nReview the platform changes and run the normal release process "
                "before deployment. The gateway measurement and client URL will change.")
-    print(json.loads(gh(f"repos/{repo}/pulls", payload={
-        "title": title, "body": message, "base": "next", "head": branch,
-    }))["html_url"])
+    github.open_pr(repo, base, f"cvm-{tag}", title, message, changes())
 
 
 def main():

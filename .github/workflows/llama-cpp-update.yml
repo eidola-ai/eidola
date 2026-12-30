@@ -1,0 +1,69 @@
+name: Update llama.cpp
+
+on:
+  schedule:
+    - cron: "37 9 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: llama-cpp-update
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      rev: ${{ steps.update.outputs.rev }}
+      hash: ${{ steps.update.outputs.hash }}
+    steps:
+      # The schedule runs on main, but all dependency PRs target next.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: next
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          install_url: https://releases.nixos.org/nix/nix-2.32.4/install
+          extra_nix_config: |
+            sandbox = true
+            sandbox-fallback = false
+
+      - name: Check the latest stable release and prefetch its source
+        id: update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/update-llama-cpp.py check
+
+      - name: Build the static Linux sidecar
+        if: steps.update.outputs.rev != ''
+        run: nix build --no-link --no-update-lock-file .#llama-server
+
+  propose:
+    needs: check
+    if: needs.check.outputs.rev != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      # Re-check the pin and open PRs on a fresh checkout after the build.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: next
+          persist-credentials: false
+
+      - name: Open a signed bot PR into next
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REV: ${{ needs.check.outputs.rev }}
+          HASH: ${{ needs.check.outputs.hash }}
+        run: python3 -I scripts/update-llama-cpp.py propose

@@ -719,28 +719,26 @@
         # that is the follow-up; CPU-only ships a working engine on every
         # Linux host today.
         #
-        # The pinned nixpkgs ships llama.cpp build 6981, which predates the
-        # `gemma4` GGUF architecture the curated catalog uses ("unknown model
-        # architecture: 'gemma4'"), so the source is bumped to release b9960
-        # (verified against the catalog models) while keeping the nixpkgs
-        # build recipe. The base recipe derives its src tag from `version` and
-        # only uses `leaveDotGit` to extract the short commit into a COMMIT
-        # file for `LLAMA_BUILD_COMMIT`; a plain pinned fetch plus injecting
-        # the known commit directly is equivalent and more reproducible.
-        llamaServerVersion = "9960";
-        llamaServerCommit = "a935fbff"; # short rev of tag b9960
+        # scripts/update-llama-cpp.py keeps the release and its numeric build
+        # together. The nixpkgs recipe uses version for LLAMA_BUILD_NUMBER.
+        # Fetch by full commit and derive the short ID without keeping .git.
+        llamaServerPin = {
+          tag = "b9960";
+          build = "9960";
+          rev = "a935fbffe1a3d31509c325c116454ab5d56b2eb8";
+          hash = "sha256-FheVvdqpF3pqxmovFXBh65iNAH+lSM+jqGrM8CpLHF8=";
+        };
         llamaServerBase =
           if pkgs.stdenv.hostPlatform.isDarwin then
             pkgs.llama-cpp
           else
             pkgs.pkgsStatic.llama-cpp.override { blasSupport = false; };
         llamaServer = llamaServerBase.overrideAttrs (o: {
-          version = llamaServerVersion;
+          version = llamaServerPin.build;
           src = pkgs.fetchFromGitHub {
             owner = "ggml-org";
             repo = "llama.cpp";
-            tag = "b${llamaServerVersion}";
-            hash = "sha256-FheVvdqpF3pqxmovFXBh65iNAH+lSM+jqGrM8CpLHF8=";
+            inherit (llamaServerPin) rev hash;
           };
           # The base recipe builds the tools/ui web app with npm, from
           # dependencies hashed against its own llama.cpp source, so they
@@ -758,7 +756,7 @@
             ];
           npmDeps = null;
           preConfigure = ''
-            prependToVar cmakeFlags "-DLLAMA_BUILD_COMMIT:STRING=${llamaServerCommit}"
+            prependToVar cmakeFlags "-DLLAMA_BUILD_COMMIT:STRING=${builtins.substring 0 8 llamaServerPin.rev}"
             # $NIX_BUILD_TOP is only knowable at sandbox runtime
             # (`nix-NNNN-NNNNNNNN`). llama.cpp bakes those paths into the
             # binary via `__FILE__` (~209 assertion / log strings). The
@@ -787,6 +785,12 @@
             # The pre-b9960 spelling of the same switch, inert at this
             # llama.cpp revision.
             "-DLLAMA_SERVER_SSL=OFF"
+          ]
+          ++ pkgs.lib.optionals (pkgs.lib.hasPrefix "v" llamaServerPin.tag) [
+            # Versioned releases default to a development build and attempt
+            # to download the web UI separately from the pinned source.
+            "-DLLAMA_BUILD_IS_DEV=OFF"
+            "-DLLAMA_USE_PREBUILT_UI=OFF"
           ]
           ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             # Left on deliberately: the static toolchain has libgomp.a, so
