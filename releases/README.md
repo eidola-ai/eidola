@@ -193,12 +193,14 @@ The manifest carries a `schema_version` too, and rotates under the same accept-b
 One schema is emitted at a time, and while a rotation is under way there is one pending schema, never a queue of them:
 
 1. Land the accept side alone: add the new version to the supported set, and give each row that arrives or retires its bound in `ARTIFACTS` (same file). A row is held to the schema the manifest declares, so releases still emitting the old version stay clean. Ship it.
-2. Once in-the-wild clients carry that build, land the emit side: change `MANIFEST_SCHEMA_VERSION`, the keys in `required_artifact_keys`, and the producers of the rows that moved, and regenerate the composition fixture (`scripts/test-manifest-composition.sh --update`). A producer that needs trying on real builds first can land earlier, behind one gate for the pending schema. The committed `artifact-manifest.json` moves with the next `just update-manifest`.
+2. Once in-the-wild clients carry that build, land the emit side: change `MANIFEST_SCHEMA_VERSION`, the rows in `releases/artifacts.json`, and the producers of the rows that moved, and regenerate the composition fixture (`scripts/test-manifest-composition.sh --update`). A producer that needs trying on real builds first can land earlier, behind one gate for the pending schema. The committed `artifact-manifest.json` moves with the next `just update-manifest`.
 3. Once no release a client can still be offered carries the old version, delete the old schema's gates: drop it from the supported set, with its retired rows, the bounds on the rows that arrived, its fixtures, and any build that existed only for it, in the generator and the client alike. The rotation is finished when both sides describe one schema.
 
 Landing the first two together is the failure this ordering exists to prevent: every installed client would meet a manifest shape it does not know and report `ClaimsChanged`, an authentic release that looks like a threat-model change, for everyone at once. A rename is a retiring row and an arriving one.
 
 The generator refuses to write a manifest missing a row its schema requires (`scripts/artifact-manifest.sh check-complete`, run by `just check` and `rust-checks`), since every installed client would read it as `ClaimsChanged`. `scripts/test-manifest-composition.sh`, run by the same two, composes one from fixtures with the script's own producers and requires `scripts/fixtures/manifest-determinism/good-schema-7-emitted.json`, which app-core's claims check reads too.
+
+`releases/artifacts.json` is the generator's table of rows: each one's type and platform, the bake target of an image, and the name a release publishes a file under (`null` for a row that is recorded and not published). The client keeps its own (`ARTIFACTS`), and a test holds the two to each other.
 
 **Current state:** clients accept `7` alone, and CI emits `7`:
 

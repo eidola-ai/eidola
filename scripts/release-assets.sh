@@ -17,39 +17,24 @@
 # attested identity, and an unattested asset beside attested ones is worse
 # than a missing one.
 #
-# Which rows are publishable is a table, not a guess:
+# Which rows are publishable is a table, not a guess: `published_as` in
+# `releases/artifacts.json`, or null for a row that is recorded and not
+# published. Those are the images, which are pulled from a registry by digest,
+# and `eidola-mobile-android-apk`, the *unsigned* APK, recorded so a verifier
+# can reproduce it: the APK a user installs is signed, and its hash and signing
+# identity belong in the human attestation. A signed APK reduces to this file
+# once its signature is stripped (`mobile/android/tools/strip_apk_signature.py`).
 #
-#   * `nix` rows carry `archiveSha256`, the hash of the flake-built
-#     `.tar.gz`. Published as `<key>.tar.gz`.
-#   * `file` rows naming a Debian package carry the `.deb`'s own `sha256` —
-#     the deb *is* the byte stream, with no archive/envelope indirection.
-#     Published as `<key>.deb`.
-#   * `file` rows naming a static binary (`eidola-cli-linux-static-<arch>`)
-#     carry the executable's own `sha256`. Published as `<key>`, with no
-#     extension, because the download is the program.
-#   * `bundle` rows (the mobile app bundle) carry
-#     the `sha256` of the container its files are published in, an
-#     uncompressed `ustar` archive. Published as `<key>.tar`: the one asset
-#     `release.json` indexes for the key, which the mobile updater
-#     downloads, checks against this hash, and then checks file by file
-#     against the row's own listing.
-#   * `eidola-gui-macos-universal-zip` carries the `sha256` of the
-#     *unsigned* macOS container. Published as
-#     `eidola-gui-macos-universal-unsigned.zip`: the input the desktop
-#     updater reconstructs the signed app from, with the detached signature
-#     material `release-tool attest` publishes. The Developer ID-signed zip
-#     a user downloads is published by `attest` too, and its hash lives in
-#     the human attestation (docs/verification.md).
-#   * `eidola-mobile-android-apk` is deliberately **not** published: it is
-#     the *unsigned* APK, recorded so a verifier can reproduce it; the APK a
-#     user installs is signed, and its hash and signing identity belong in
-#     the human attestation. A signed APK reduces to this file once its
-#     signature is stripped (`mobile/android/tools/strip_apk_signature.py`).
-#   * `oci` rows are pulled from a registry by digest, not downloaded.
+# A `nix` row is checked by `archiveSha256`, the hash of the flake-built
+# `.tar.gz`; every other row by its `sha256`. The mobile app bundle's is that of
+# the container its files are published in, which the mobile updater downloads,
+# checks, and then checks file by file against the row's own listing. The macOS
+# zip is the *unsigned* container the desktop updater reconstructs the signed
+# app from (docs/verification.md).
 #
-# Any other row shape is a hard failure. A new artifact class must be a
-# decision about publication, made by whoever adds it, rather than an
-# asset that quietly never appears.
+# A row the table lacks, or has with another type, is a hard failure: a new
+# artifact class must be a decision about publication, made by whoever adds it,
+# rather than an asset that quietly never appears.
 #
 # Published names are derived from the manifest key so a downloaded file
 # and the row a user checks it against cannot be mismatched by eye. The
@@ -65,12 +50,13 @@
 
 set -euo pipefail
 
+TABLE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/releases/artifacts.json"
 MANIFEST=""
 DIR=""
 LIST=""
 
 usage() {
-  sed -n '2,65p' "${BASH_SOURCE[0]}"
+  sed -n '2,/^set /{/^#/p;}' "${BASH_SOURCE[0]}"
 }
 
 COMMAND="${1:-}"
@@ -136,7 +122,7 @@ import json
 import os
 import sys
 
-manifest_path, directory = sys.argv[1], sys.argv[2]
+manifest_path, directory, table_path = sys.argv[1:4]
 
 with open(manifest_path, "rb") as handle:
     manifest = json.load(handle)
@@ -144,35 +130,22 @@ with open(manifest_path, "rb") as handle:
 problems = []
 published = []
 
-NOT_PUBLISHED = {
-    "eidola-mobile-android-apk": (
-        "the unsigned Android APK; the installable is the signed APK, whose "
-        "hash and signing identity live in the human attestation"
-    ),
-}
+with open(table_path, "rb") as handle:
+    TABLE = {row["key"]: row for row in json.load(handle)}
 
 
 def expected(name, entry):
     """(filename, `sha256:`-prefixed hash) for a publishable row, or None."""
     kind = entry.get("type")
-    if kind == "oci":
-        return None
-    if name in NOT_PUBLISHED:
-        return None
-    if kind == "nix":
-        return name + ".tar.gz", entry.get("archiveSha256")
-    if kind == "file" and name == "eidola-gui-macos-universal-zip":
-        return "eidola-gui-macos-universal-unsigned.zip", entry.get("sha256")
-    if kind == "file" and "-deb-" in name:
-        return name + ".deb", entry.get("sha256")
-    if kind == "file" and name.startswith("eidola-cli-linux-static-"):
-        return name, entry.get("sha256")
-    if kind == "bundle":
-        return name + ".tar", entry.get("sha256")
+    row = TABLE.get(name)
+    if row is not None and row["type"] == kind:
+        if row["published_as"] is None:
+            return None
+        return row["published_as"], entry.get("archiveSha256" if kind == "nix" else "sha256")
     problems.append(
         "artifacts.{}: type {} is not in the publication table — a new "
         "artifact class needs a deliberate decision about whether a "
-        "release publishes it (scripts/release-assets.sh)".format(
+        "release publishes it (releases/artifacts.json)".format(
             name, json.dumps(kind)
         )
     )
@@ -227,7 +200,7 @@ for line in problems:
 for path in published:
     print("PUBLISH " + path)
 print("@graded")
-' "$MANIFEST" "$DIR"
+' "$MANIFEST" "$DIR" "$TABLE"
 )"
 
 if [[ "$out" != *"@graded"* ]]; then

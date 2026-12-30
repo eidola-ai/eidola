@@ -139,47 +139,24 @@ MOBILE_APK_KEY="eidola-mobile-android-apk"
 ENGINE_CONTAINERFILE="$REPO_ROOT/oci/eidola-server-engine/Containerfile"
 KERNELS_PIN_PATTERN='^FROM ghcr\.io/eidola-ai/eidola-engine-kernels@sha256:[0-9a-f]{64} AS kernels$'
 
-# Every artifact key the emitted schema requires — the emitter's half of the
-# contract `crates/eidola-app-core/src/updates.rs` states for clients. A
-# manifest that omits one of these is not merely incomplete: an installed
-# client reads the absence as `ClaimsChanged`, so composing one and writing
-# it out is worse than refusing to.
-#
-# This exists because the composition can go short without anything failing.
-# `just update-manifest` fills rows the current host cannot build by copying
-# them from the committed manifest, which works only while the committed
-# manifest already has them. The release that first emits a new row is
-# exactly the release where it does not.
-required_artifact_keys() {
-  local keys=(
-    eidola-billing-worker
-    eidola-cli
-    "$(static_cli_key amd64)"
-    "$(static_cli_key arm64)"
-    "$(linux_deb_key amd64)"
-    "$(linux_deb_key arm64)"
-    "$(linux_nix_key amd64)"
-    eidola-gui-macos-universal
-    eidola-gui-macos-universal-zip
-    "$MOBILE_APK_KEY"
-    "$MOBILE_BUNDLE_KEY"
-    eidola-postgres
-    eidola-server
-    eidola-server-accounts
-    eidola-server-engine
-  )
-  printf '%s\n' "${keys[@]}" | sort
-}
+# Every row the emitted schema requires: its key, type and platform, the bake
+# target of an image, and the name a release publishes a file under. An
+# installed client reads a missing row as `ClaimsChanged`, and `just
+# update-manifest` fills the rows this host cannot build from the committed
+# manifest, which does not have a row its release is the first to emit.
+ARTIFACTS_TABLE="$REPO_ROOT/releases/artifacts.json"
 
 # Hold a composed manifest to that set — exactly, in both directions, since
 # an unreviewed extra row is as much a claims change as a missing one.
 # Returns 1 and explains rather than exiting, so callers that already
 # accumulate a status can report everything they found.
 assert_manifest_complete() {
-  local manifest="$1" actual missing extra
-  actual="$(printf '%s\n' "$manifest" | jq -r '.artifacts | keys[]' | sort)"
-  missing="$(comm -23 <(required_artifact_keys) <(printf '%s\n' "$actual"))"
-  extra="$(comm -13 <(required_artifact_keys) <(printf '%s\n' "$actual"))"
+  local manifest="$1" actual required missing extra
+  required="$(jq -r '.[] | "\(.key) \(.type) \(.platform)"' "$ARTIFACTS_TABLE" | sort)" || return 1
+  actual="$(printf '%s\n' "$manifest" |
+    jq -r '.artifacts | to_entries[] | "\(.key) \(.value.type) \(.value.platform)"' | sort)" || return 1
+  missing="$(comm -23 <(printf '%s\n' "$required") <(printf '%s\n' "$actual"))"
+  extra="$(comm -13 <(printf '%s\n' "$required") <(printf '%s\n' "$actual"))"
 
   if [[ -z "$missing" && -z "$extra" ]]; then
     return 0
@@ -664,63 +641,44 @@ build_metadata() {
 
   # Pick the exact bake targets for this phase: `$TARGETS` is one selector
   # or several, space-separated, and every target they name builds in one
-  # bake, so BuildKit runs independent images side by side. Push mode uses the
-  # registry-push variants (`ci-*`) defined in docker-bake.hcl; non-push mode
-  # uses the dev variants. Both modes accept the same selectors, so CI's
-  # per-job builds and the local `update_manifest` phases name images alike.
+  # bake, so BuildKit runs independent images side by side. Push mode builds
+  # the registry-push variants (`ci-*`) of docker-bake.hcl.
   bake_targets=()
   local selector
   local -a selectors
   read -r -a selectors <<<"$TARGETS"
   for selector in ${selectors[@]+"${selectors[@]}"}; do
-    if [[ "$PUSH_MODE" -eq 1 ]]; then
-      case "$selector" in
-        all)
-          bake_targets+=(ci-server ci-cli ci-postgres ci-engine-kernels ci-server-engine
-            ci-server-accounts ci-billing-worker)
-          ;;
-        server) bake_targets+=(ci-server ci-postgres) ;;
-        cli)    bake_targets+=(ci-cli) ;;
-        billing) bake_targets+=(ci-server-accounts ci-billing-worker) ;;
-        # Never pushed: the dev target, built as the non-push mode builds it.
-        cli-arm64)
-          bake_targets+=(cli-arm64)
-          buildx_set_args+=(--set "cli-arm64.output=type=image,push=false,${REPRODUCIBLE_IMAGE_OPTS}")
-          ;;
-        server-engine) bake_targets+=(ci-engine-kernels ci-server-engine) ;;
-        engine-kernels) bake_targets+=(ci-engine-kernels) ;;
-        *)
-          echo "error: unknown --targets value: $selector (expected: all, server, cli, cli-arm64, billing, server-engine, engine-kernels)" >&2
-          exit 1
-          ;;
-      esac
-    else
-      case "$selector" in
-        all)
-          bake_targets+=(server cli postgres engine-kernels server-engine
-            server-accounts billing-worker)
-          ;;
-        server) bake_targets+=(server postgres) ;;
-        cli)    bake_targets+=(cli) ;;
-        billing) bake_targets+=(server-accounts billing-worker) ;;
-        cli-arm64) bake_targets+=(cli-arm64) ;;
-        server-engine) bake_targets+=(engine-kernels server-engine) ;;
-        engine-kernels) bake_targets+=(engine-kernels) ;;
-        *)
-          echo "error: unknown --targets value: $selector (expected: all, server, cli, cli-arm64, billing, server-engine, engine-kernels)" >&2
-          exit 1
-          ;;
-      esac
-    fi
+    case "$selector" in
+      all) bake_targets+=(server cli postgres engine-kernels server-engine server-accounts billing-worker) ;;
+      server) bake_targets+=(server postgres) ;;
+      billing) bake_targets+=(server-accounts billing-worker) ;;
+      server-engine) bake_targets+=(engine-kernels server-engine) ;;
+      cli | engine-kernels | cli-arm64) bake_targets+=("$selector") ;;
+      *)
+        echo "error: unknown --targets value: $selector (expected: all, server, cli, cli-arm64, billing, server-engine, engine-kernels)" >&2
+        exit 1
+        ;;
+    esac
   done
   if [[ "${#bake_targets[@]}" -eq 0 ]]; then
     echo "error: --targets named no selector" >&2
     exit 1
   fi
+  # Build OCI images for their digests: no daemon load, and no push outside
+  # push mode. Requires a docker-container driver (--ensure-builder or
+  # setup-buildx-action). `cli-arm64` has no push variant: its image is never
+  # published.
+  local i unpushed="type=image,push=false,${REPRODUCIBLE_IMAGE_OPTS}"
   if [[ "$PUSH_MODE" -ne 1 ]]; then
-    # Build OCI images locally for digest computation. No push, no daemon load.
-    # Requires a docker-container driver (--ensure-builder or setup-buildx-action).
-    buildx_set_args+=(--set '*.output=type=image,push=false,rewrite-timestamp=true,force-compression=true,compression=gzip,oci-mediatypes=true')
+    buildx_set_args+=(--set "*.output=$unpushed")
+  else
+    for i in "${!bake_targets[@]}"; do
+      if [[ "${bake_targets[i]}" == cli-arm64 ]]; then
+        buildx_set_args+=(--set "cli-arm64.output=$unpushed")
+      else
+        bake_targets[i]="ci-${bake_targets[i]}"
+      fi
+    done
   fi
 
   docker buildx bake "${bake_targets[@]}" \
@@ -772,27 +730,28 @@ metadata_digest() {
   jq -er '."'"$tgt"'"."containerimage.digest" | select(type == "string" and startswith("sha256:"))' "$metadata_file"
 }
 
+# The manifest key a bake target's image is recorded under. A key is part of
+# the manifest schema (releases/README.md); a bake target's name is not.
+oci_key() {
+  jq -er --arg target "$1" '.[] | select(.bake_target == $target) | .key' "$ARTIFACTS_TABLE" || {
+    echo "error: $ARTIFACTS_TABLE records no image built by bake target '$1'" >&2
+    return 1
+  }
+}
+
 # Build a partial artifact-manifest from a list of target names.
 # Each target is read from $METADATA_FILE using its push-aware key.
-#
-# The manifest key is `eidola-<bake target>`, so a bake target's name is a
-# manifest key in disguise: renaming one is a manifest artifact-set rotation
-# (`releases/README.md`), not a build tweak. That is why the gateway image is
-# built by the `server` target and recorded as `eidola-server` although the
-# image it pushes is `eidola-server-gateway` — the OCI digest the row records
-# does not depend on the repository name, and installed clients expect the
-# key they were built against.
 print_oci_partial_for_targets() {
-  local -a targets=("$@")
-  local target digest jq_filter
-
-  jq_filter="{ schema_version: ${MANIFEST_SCHEMA_VERSION}, artifacts: {} }"
-  for target in "${targets[@]}"; do
-    digest="$(metadata_digest "$METADATA_FILE" "$(target_key "$target")")"
-    jq_filter+=" | .artifacts[\"eidola-${target}\"] = { type: \"oci\", platform: \"linux/amd64\", digest: \"${digest}\" }"
+  local target key digest partial
+  partial="$(jq -n --argjson schema "$MANIFEST_SCHEMA_VERSION" '{schema_version: $schema, artifacts: {}}')"
+  for target in "$@"; do
+    key="$(oci_key "$target")" || return 1
+    digest="$(metadata_digest "$METADATA_FILE" "$(target_key "$target")")" || return 1
+    partial="$(printf '%s\n' "$partial" | jq --arg key "$key" --arg digest "$digest" \
+      --slurpfile table "$ARTIFACTS_TABLE" \
+      '.artifacts[$key] = ($table[0][] | select(.key == $key) | {type, platform, digest: $digest})')" || return 1
   done
-
-  jq -n "$jq_filter"
+  printf '%s\n' "$partial"
 }
 
 print_oci_manifest() {
@@ -838,7 +797,7 @@ print_oci_manifest() {
 }
 
 # The output options every recorded image is built with (docker-bake.hcl's
-# `_ci` target, and the `--set` non-push builds add). An export with these
+# `ci-*` targets, and the `--set` non-push builds add). An export with these
 # options is the same image as the build's, digest for digest.
 REPRODUCIBLE_IMAGE_OPTS="rewrite-timestamp=true,force-compression=true,compression=gzip,oci-mediatypes=true"
 
@@ -1726,7 +1685,11 @@ verify_full_manifest() {
 
 # The manifest keys the given OCI targets are recorded under, as a JSON array.
 oci_target_keys() {
-  printf 'eidola-%s\n' "$@" | jq -R . | jq -cs .
+  local target keys=()
+  for target in "$@"; do
+    keys+=("$(oci_key "$target")") || return 1
+  done
+  printf '%s\n' "${keys[@]}" | jq -R . | jq -cs .
 }
 
 verify_oci_manifest() {

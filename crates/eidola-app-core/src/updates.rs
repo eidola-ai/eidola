@@ -1565,6 +1565,27 @@ mod tests {
         compare_claims(&expected_claims(), &attested_claims(manifest))
     }
 
+    /// The client's table is written on its own, so a row dropped from the
+    /// generator's is a disagreement here and not a row nobody expects.
+    #[test]
+    fn the_generator_s_table_of_artifacts_is_this_one() {
+        let table: Vec<serde_json::Value> =
+            serde_json::from_slice(include_bytes!("../../../releases/artifacts.json")).unwrap();
+        let mut generated: Vec<_> = table
+            .iter()
+            .map(|row| ["key", "type", "platform"].map(|field| row[field].as_str().unwrap()))
+            .collect();
+        let schema = current_manifest()["schema_version"].as_u64().unwrap();
+        let mut expected: Vec<_> = ARTIFACTS
+            .iter()
+            .filter(|row| row.recorded_in(schema))
+            .map(|row| [row.name, row.ty, row.platform])
+            .collect();
+        generated.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(generated, expected);
+    }
+
     #[test]
     fn expected_claims_documented_set() {
         let claims: Vec<(String, String)> = expected_claims()
