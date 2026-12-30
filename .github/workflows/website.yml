@@ -23,6 +23,8 @@ on:
       - "www/**"
       - "docs/**"
       - "crates/eidola-www/**"
+      # Compiled into the generator (src/lib.rs).
+      - "crates/gpui-markdown-editor/src/cjk.rs"
       - ".github/workflows/website.yml"
 
 # One deploy at a time; don't cancel an in-flight production deploy.

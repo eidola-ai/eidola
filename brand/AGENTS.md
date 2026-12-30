@@ -17,7 +17,7 @@ Single geometry source (`brand/generate.py`) for every square brand asset (macOS
 
 ## Circadian palette
 
-Mirrors `crates/eidola-gui/src/theme.rs`:
+Follows `crates/eidola-theme/src/lib.rs` (by hand; nothing checks it):
 
 - Light (default, desktop tiles, Android): paper `#ffffff`→`#f1f1f1`, ink `#15191e`.
 - Dark (dark `.icon`, touch icon): night `#232a33`→`#11151a`, warm `#c39669`.
