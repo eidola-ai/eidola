@@ -20,7 +20,7 @@ use tinfoil_verifier::AllowedMeasurement;
 use super::*;
 use crate::engine_trust::protocol::engine_request_body;
 use crate::engine_trust::{PinnedWeights, PromptCachePolicy};
-use crate::handlers::MAX_REQUEST_DURATION;
+use crate::stream::MAX_REQUEST_DURATION;
 use crate::types::{
     CacheKey, Capability, Model, ModelCapabilities, ModelPricing, OutputBudgetClass,
     PinnedWeightsCapability, PromptCacheCapability, ScaledPrice,
@@ -1044,7 +1044,7 @@ async fn a_stream_dropped_before_it_opens_is_settled() {
 
     let validated = request(MODEL_A, None, true);
     let model = catalog_model();
-    let hold = crate::handlers::tests::worst_case_cost(validated.request(), &model).unwrap();
+    let hold = crate::charge::tests::worst_case_cost(validated.request(), &model).unwrap();
     let mut keys = Cache::new();
     let hash = add_key(&mut keys, std::time::SystemTime::now() + DAY);
     let (act, _) = spend(&keys[&hash], 1_000_000, hold);
@@ -1064,12 +1064,12 @@ async fn a_stream_dropped_before_it_opens_is_settled() {
         None,
         None,
     );
-    crate::handlers::check_presented_spends(&state, vec![act.clone()])
+    crate::settlement::check_presented_spends(&state, vec![act.clone()])
         .await
         .unwrap();
     assert_eq!(verification_count::of(&proof), 1);
 
-    let inputs = crate::handlers::tests::paid_inputs(&state, vec![act], vec![hold]);
+    let inputs = crate::settlement::tests::paid_inputs(&state, vec![act], vec![hold]);
     let recording = async move { Ok(inputs) };
     let mut handler = Box::pin(crate::handlers::run_paid_request(
         state.clone(),
@@ -1560,9 +1560,9 @@ async fn the_engines_usage_settles_the_charge() {
     let model = catalog_model();
     let sent = request(MODEL_A, None, true);
     let charge = 1_000_000u128;
-    let price = crate::handlers::RequestPrice::of(sent.request(), &model);
+    let price = crate::charge::RequestPrice::of(sent.request(), &model);
     let settle =
-        |usage: Option<&crate::types::Usage>| crate::handlers::settled_cost(usage, &price, charge);
+        |usage: Option<&crate::types::Usage>| crate::charge::settled_cost(usage, &price, charge);
     // The fee, 1 credit per prompt token, 2 per completion token.
     let expected = eidola_common::pricing::REQUEST_FEE_CREDITS as u128
         + PROMPT_TOKENS as u128
@@ -2238,7 +2238,7 @@ fn a_request_ended_early_is_settled_on_what_was_generated() {
 async fn a_request_ended_early_is_settled() {
     let model = catalog_model();
     let hold =
-        crate::handlers::tests::worst_case_cost(request(MODEL_A, None, true).request(), &model)
+        crate::charge::tests::worst_case_cost(request(MODEL_A, None, true).request(), &model)
             .unwrap();
     // The fee, 1 credit a prompt token, 2 a completion token.
     let fee = eidola_common::pricing::REQUEST_FEE_CREDITS as u128;
@@ -2367,10 +2367,10 @@ async fn paid_handler_on(
     within: Duration,
 ) -> (Handler, Vec<u8>) {
     let nullifier = act.spend_proof.nullifier().to_bytes().to_vec();
-    crate::handlers::check_presented_spends(state, vec![act.clone()])
+    crate::settlement::check_presented_spends(state, vec![act.clone()])
         .await
         .unwrap();
-    let inputs = crate::handlers::tests::paid_inputs(state, vec![act], vec![hold]);
+    let inputs = crate::settlement::tests::paid_inputs(state, vec![act], vec![hold]);
     let recording = async move { Ok(inputs) };
     let handler = Box::pin(crate::handlers::run_paid_request_within(
         state.clone(),
@@ -2479,7 +2479,7 @@ async fn a_credential_is_issued_spent_refunded_and_spent_again_async() {
         .encode();
     let axum::Json(issued) = crate::credentials::issue_credentials(
         State(state.clone()),
-        crate::handlers::LoggedJson(crate::credentials::IssueCredentialsRequest {
+        crate::body::LoggedJson(crate::credentials::IssueCredentialsRequest {
             issuance_request: URL_SAFE_NO_PAD.encode(&cbor),
             authorization,
         }),
@@ -2507,7 +2507,7 @@ async fn a_credential_is_issued_spent_refunded_and_spent_again_async() {
     for _ in 0..2 {
         let validated = request(MODEL_A, None, true);
         let hold =
-            crate::handlers::tests::worst_case_cost(validated.request(), &catalog_model()).unwrap();
+            crate::charge::tests::worst_case_cost(validated.request(), &catalog_model()).unwrap();
         let (spend_proof, pre_refund) = token
             .prove_spend::<ACT_L>(&params, credit_to_scalar::<ACT_L>(hold).unwrap(), OsRng)
             .unwrap();
@@ -2832,7 +2832,7 @@ async fn a_declared_request_not_admitted() {
     home.set_mode(Mode::Stall);
     let validated = declared_request(&key);
     let hold =
-        crate::handlers::tests::worst_case_cost(validated.request(), &catalog_model()).unwrap();
+        crate::charge::tests::worst_case_cost(validated.request(), &catalog_model()).unwrap();
     let (answered, finished, credits, body) =
         paid_request_for(&router, validated, hold, Duration::from_secs(2)).await;
     assert_eq!(answered, 504);
@@ -2878,7 +2878,7 @@ async fn a_refused_paid_request() {
     let keyless = request_text(MODEL_A, None, true, declaration);
     let plain = request_text(MODEL_A, None, true, "");
     let hold_of = |text: &str| {
-        crate::handlers::tests::worst_case_cost(
+        crate::charge::tests::worst_case_cost(
             ValidatedRequest::from_bytes(bytes::Bytes::from(text.to_string()))
                 .unwrap()
                 .request(),
@@ -2978,7 +2978,7 @@ async fn a_client_leaves() {
         .await;
     router.probe_due().await;
     a.set_mode(Mode::Hold);
-    let hold = crate::handlers::tests::worst_case_cost(
+    let hold = crate::charge::tests::worst_case_cost(
         request(MODEL_A, None, true).request(),
         &catalog_model(),
     )
@@ -3438,7 +3438,7 @@ async fn a_shutdown_ends_and_settles() {
     };
     let plain = || request(MODEL_A, None, true);
     let plain_hold =
-        crate::handlers::tests::worst_case_cost(plain().request(), &catalog_model()).unwrap();
+        crate::charge::tests::worst_case_cost(plain().request(), &catalog_model()).unwrap();
 
     // A stream its engine holds open.
     let (a, router) = routed(Mode::Hold).await;
@@ -3459,8 +3459,7 @@ async fn a_shutdown_ends_and_settles() {
     // A declared prefix its engine has not admitted.
     let (b, router) = routed(Mode::Stall).await;
     let declared = declared_request(&key_text(3));
-    let hold =
-        crate::handlers::tests::worst_case_cost(declared.request(), &catalog_model()).unwrap();
+    let hold = crate::charge::tests::worst_case_cost(declared.request(), &catalog_model()).unwrap();
     let (status, finished, credits, body, unsettled) =
         drained(&router, declared, hold, Duration::from_millis(500)).await;
     assert_eq!(status, 503);

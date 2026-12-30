@@ -889,7 +889,7 @@ mod tests {
         assert_eq!(forwarded["messages"][1]["reasoning_content"], "weighing é");
 
         // The reasoning is priced on both sides of the hop, by the one walk.
-        let priced = crate::handlers::chargeable_prompt_tokens_for(request.request());
+        let priced = crate::charge::chargeable_prompt_tokens_for(request.request());
         let received =
             eidola_common::prompt_charge(forwarded["messages"].as_array().unwrap(), None);
         assert_eq!(received.chargeable_prompt_tokens(), priced);
@@ -914,7 +914,7 @@ mod tests {
         let body = engine_request_body(&request);
 
         // What the gateway priced, through its own pricing function.
-        let priced = crate::handlers::chargeable_prompt_tokens_for(request.request());
+        let priced = crate::charge::chargeable_prompt_tokens_for(request.request());
         // What the node receives, priced by the same contract.
         let forwarded: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let received = eidola_common::prompt_charge(

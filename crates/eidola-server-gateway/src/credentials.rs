@@ -484,7 +484,7 @@ impl LiveSpends {
     /// Stop serving, for a process that is shutting down: take no spend from
     /// now on, let the requests being served end on their own until `end_at`,
     /// end every one still running then, as early as it can be
-    /// (`handlers::RequestLimit`), and wait for the last to leave, after its
+    /// (`stream::RequestLimit`), and wait for the last to leave, after its
     /// final refund's write, until `give_up_at`. Returns how many spends were
     /// still served then: each is left with the provisional refund recorded
     /// with it, which recovery in the next process declares final, as after
@@ -555,7 +555,7 @@ impl Drop for LiveSpend {
 }
 
 /// A spend whose proof verified and which nothing has recorded yet
-/// (`handlers::check_presented_spends`).
+/// (`settlement::check_presented_spends`).
 pub(crate) struct VerifiedSpend {
     pub(crate) act: crate::auth::ActSpend,
     /// What it pays, in credits.
@@ -1273,7 +1273,7 @@ pub async fn load_key(
 /// one for another. A caller that does not yet know its final `t` therefore
 /// verifies here and discards the refund, and verifies again when it signs:
 /// the chat spend does, since its `t` is known only once the response is
-/// settled (`handlers::check_presented_spends`, then [`sign_refund`]). Recovery
+/// settled (`settlement::check_presented_spends`, then [`sign_refund`]). Recovery
 /// knows its `t` (the share less the request fee) before it reads the
 /// database, so it verifies once ([`verify_and_sign_refused_refund`]).
 ///
@@ -1731,7 +1731,7 @@ pub async fn list_keys(
 )]
 pub async fn issue_credentials(
     State(state): State<AppState>,
-    crate::handlers::LoggedJson(request): crate::handlers::LoggedJson<IssueCredentialsRequest>,
+    crate::body::LoggedJson(request): crate::body::LoggedJson<IssueCredentialsRequest>,
 ) -> Result<Json<IssueCredentialsResponse>, ServerError> {
     // Counted, never logged: a timestamped line per issuance could be matched
     // by time against the anonymous spends that follow.
@@ -2009,11 +2009,21 @@ impl RefundRecoveryResponse {
 pub async fn recover_refund(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
-    crate::handlers::LoggedJson(body): crate::handlers::LoggedJson<RefundRecoveryRequest>,
+    crate::body::LoggedJson(body): crate::body::LoggedJson<RefundRecoveryRequest>,
 ) -> Result<Json<RefundRecoveryResponse>, ServerError> {
     crate::auth::refuse_header_credentials(&headers)?;
     let act = crate::auth::presented_spend(&body.credentials.0)?;
     recover_presented_refund(&state, &act).await
+}
+
+/// Refuse a spend made for another challenge than this gateway's.
+pub(crate) fn check_challenge(act: &crate::auth::ActSpend) -> Result<(), ServerError> {
+    if act.challenge_digest != compute_challenge_digest() {
+        return Err(ServerError::Unauthorized {
+            message: "invalid challenge_digest in token".to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// [`recover_refund`] for one parsed spend.
@@ -2023,13 +2033,7 @@ pub(crate) async fn recover_presented_refund(
 ) -> Result<Json<RefundRecoveryResponse>, ServerError> {
     let master_key = &state.credential_master_key;
 
-    // Verify the challenge_digest matches our expected TokenChallenge.
-    let expected_digest = compute_challenge_digest();
-    if act.challenge_digest != expected_digest {
-        return Err(ServerError::Unauthorized {
-            message: "invalid challenge_digest in token".to_string(),
-        });
-    }
+    check_challenge(act)?;
 
     // A share of at least one credit, before anything is verified or read:
     // no request could have recorded a spend with less, and recording one
@@ -3654,7 +3658,7 @@ pub(crate) mod tests {
         let (fill, _) = spend(&keys[&new], 1_000, 500);
         let state = unreachable_state(keys);
 
-        let err = crate::handlers::check_presented_spends(&state, twice.clone())
+        let err = crate::settlement::check_presented_spends(&state, twice.clone())
             .await
             .err()
             .expect("one credential twice is refused");
@@ -3666,7 +3670,7 @@ pub(crate) mod tests {
         );
 
         let with_zero = vec![drain.clone(), zero.clone()];
-        let err = crate::handlers::check_presented_spends(&state, with_zero)
+        let err = crate::settlement::check_presented_spends(&state, with_zero)
             .await
             .err()
             .expect("a zero share is refused");
@@ -3674,7 +3678,7 @@ pub(crate) mod tests {
         assert_eq!(verification_count::of(&drain.spend_proof), 0);
 
         let verified =
-            crate::handlers::check_presented_spends(&state, vec![drain.clone(), fill.clone()])
+            crate::settlement::check_presented_spends(&state, vec![drain.clone(), fill.clone()])
                 .await
                 .unwrap();
         assert_eq!(verified[0].share, 1_000);
@@ -3718,7 +3722,7 @@ pub(crate) mod tests {
             keys[&new].secret_key.public().clone(),
         ];
         let state = unreachable_state(keys);
-        let inputs = crate::handlers::tests::paid_inputs(
+        let inputs = crate::settlement::tests::paid_inputs(
             &state,
             vec![drain.clone(), fill.clone()],
             vec![3_000, 3_200],
@@ -3730,7 +3734,7 @@ pub(crate) mod tests {
             (6_200, [0, 6_800]),
             (0, [3_000, 10_000]),
         ] {
-            let refunds = crate::handlers::settle_inputs(&state, &inputs, charge).await;
+            let refunds = crate::settlement::settle_inputs(&state, &inputs, charge).await;
             assert_eq!(refunds.len(), 2, "one refund per input, in input order");
             assert_eq!(refunds[0].issuer_key_id, hex::encode(old));
             assert_eq!(refunds[1].issuer_key_id, hex::encode(new));
@@ -3779,7 +3783,7 @@ pub(crate) mod tests {
         let (act, _) = spend(&keys[&hash], 100, 10);
         let proof = act.spend_proof.clone();
         let state = unreachable_state(keys);
-        crate::handlers::check_presented_spends(&state, vec![act.clone()])
+        crate::settlement::check_presented_spends(&state, vec![act.clone()])
             .await
             .unwrap();
         assert_eq!(verification_count::of(&proof), 1);
@@ -3789,7 +3793,7 @@ pub(crate) mod tests {
                 br#"{"model":"unknown","messages":[{"role":"user","content":"hi"}],"stream":true}"#,
             ))
             .unwrap();
-        let inputs = crate::handlers::tests::paid_inputs(&state, vec![act], vec![10]);
+        let inputs = crate::settlement::tests::paid_inputs(&state, vec![act], vec![10]);
         let recording = async move { Ok(inputs) };
 
         let settling = state.credential_key_cache.clone().write_owned().await;
@@ -4062,7 +4066,7 @@ pub(crate) mod tests {
         let (drain, drain_pre) = input(current, 1_000, 1_000, 90).await;
         let (fill, fill_pre) = input(next, 5_000, 2_000, 91).await;
         let (p_drain, p_fill) = (provisional_of(&drain).await, provisional_of(&fill).await);
-        let inputs = crate::handlers::record_inputs(
+        let inputs = crate::settlement::record_inputs(
             state.clone(),
             vec![
                 VerifiedSpend {
@@ -4083,7 +4087,7 @@ pub(crate) mod tests {
             let Json(answer) = recover_presented_refund(&state, act).await.unwrap();
             assert!(answer.provisional, "each input is provisional while served");
         }
-        let refunds = crate::handlers::settle_inputs(&state, &inputs, 1_500).await;
+        let refunds = crate::settlement::settle_inputs(&state, &inputs, 1_500).await;
         assert_eq!(refunds.len(), 2);
         // The request is over: neither input is served any more.
         drop(inputs);
@@ -4711,7 +4715,7 @@ pub(crate) mod tests {
     async fn a_shutdown_settles_what_it_can() {
         use crate::auth::ActSpend;
         use crate::backend::Catalog;
-        use crate::handlers::{record_inputs, settle_inputs};
+        use crate::settlement::{record_inputs, settle_inputs};
 
         let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let pool = eidola_postgres::create_pool(
@@ -4905,7 +4909,7 @@ pub(crate) mod tests {
     async fn a_stalled_spend_ends_within_the_limits() {
         use crate::auth::ActSpend;
         use crate::backend::Catalog;
-        use crate::handlers::{record_inputs, settle_inputs};
+        use crate::settlement::{record_inputs, settle_inputs};
         use anonymous_credits::p384::PreRefund;
         use eidola_common::pricing::REQUEST_FEE_CREDITS;
         use eidola_postgres::{CHECKOUT_TIMEOUT, STATEMENT_TIMEOUT};
@@ -5292,7 +5296,7 @@ pub(crate) mod tests {
                     if i % 2 == 0 {
                         recover_presented_refund(&state, &act).await.map(|_| ())
                     } else {
-                        crate::handlers::check_presented_spends(&state, vec![act.clone()])
+                        crate::settlement::check_presented_spends(&state, vec![act.clone()])
                             .await
                             .map(|_| ())
                     }
@@ -5416,20 +5420,20 @@ pub(crate) mod tests {
         let recorded = |act: &crate::auth::ActSpend| {
             RecordedSpend::unrecorded(&state.live_spends, act.clone(), 10)
         };
-        crate::handlers::check_presented_spends(&state, vec![own.clone()])
+        crate::settlement::check_presented_spends(&state, vec![own.clone()])
             .await
             .unwrap();
         assert_eq!(verification_count::of(&own.spend_proof), 1);
-        crate::handlers::issue_refund_async(&state, &recorded(&own), 4)
+        crate::settlement::issue_refund_async(&state, &recorded(&own), 4)
             .await
             .unwrap();
         assert_eq!(verification_count::of(&own.spend_proof), 2);
 
-        crate::handlers::check_presented_spends(&state, vec![streaming.clone()])
+        crate::settlement::check_presented_spends(&state, vec![streaming.clone()])
             .await
             .unwrap();
         let spent = recorded(&streaming).clone();
-        crate::handlers::issue_refund_async(&state, &spent, 4)
+        crate::settlement::issue_refund_async(&state, &spent, 4)
             .await
             .unwrap();
         assert_eq!(verification_count::of(&streaming.spend_proof), 2);
