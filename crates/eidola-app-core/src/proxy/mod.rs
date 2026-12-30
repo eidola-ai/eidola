@@ -293,10 +293,10 @@ pub struct MintedProxyKey {
 /// a config file and an HTTP header all carry unchanged).
 pub fn generate_key() -> String {
     use base64::Engine;
-    use rand_core::RngCore;
+    use rand_core::Rng;
 
     let mut bytes = [0u8; KEY_ENTROPY_BYTES];
-    rand_core::OsRng.fill_bytes(&mut bytes);
+    anonymous_credits::OsRng.fill_bytes(&mut bytes);
     format!(
         "{KEY_PREFIX}{}",
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)

@@ -53,6 +53,7 @@ pub mod engine;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use anonymous_credits::OsRng;
 use anonymous_credits::p384::{
     IssuanceRequest, Params, PrivateKey, Scalar, SpendProof, credit_to_scalar, scalar_to_credit,
 };
@@ -61,7 +62,6 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use eidola_app_core::AppCore;
 use eidola_common::issuer_calendar::{ISSUER_CALENDAR, IssuerCalendar};
 use eidola_common::spend_credentials::{ACT_L, DOMAIN_SEPARATOR};
-use rand_core::OsRng;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -5985,7 +5985,7 @@ fn error_body(message: &str) -> String {
 
 fn uuid_like() -> String {
     // Deterministic-enough opaque id; the client only stores it.
-    format!("{:016x}", rand_core::RngCore::next_u64(&mut OsRng))
+    format!("{:016x}", rand_core::Rng::next_u64(&mut OsRng))
 }
 
 tokio::task_local! {

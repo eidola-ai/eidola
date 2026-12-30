@@ -416,7 +416,7 @@ fn yubico_device_info(cert: &x509_cert::Certificate) -> DeviceInfo {
     const OID_FORMFACTOR: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.41482.3.9");
 
     let mut info = DeviceInfo::default();
-    let Some(exts) = cert.tbs_certificate.extensions.as_ref() else {
+    let Some(exts) = cert.tbs_certificate().extensions() else {
         return info;
     };
     for ext in exts {
@@ -497,8 +497,8 @@ fn read_cert(cert_pem: &Path) -> Result<x509_cert::Certificate> {
 fn fingerprint_and_algorithm(cert: &x509_cert::Certificate) -> Result<(String, Option<String>)> {
     use der::Encode;
     let spki_der = cert
-        .tbs_certificate
-        .subject_public_key_info
+        .tbs_certificate()
+        .subject_public_key_info()
         .to_der()
         .context("re-encoding certificate SubjectPublicKeyInfo")?;
     let fingerprint = hex_lower(Sha256::digest(&spki_der).as_slice());

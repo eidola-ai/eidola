@@ -30,16 +30,16 @@ desktop = ["dep:eidola-apple", "hyper/server", "dep:http-body-util", "dep:zip", 
 anonymous-credits = { path = "../anonymous-credits" }
 base64 = "0.23"
 blake3 = "1"
-const-oid = { version = "0.9", features = ["db"] }
-der = { version = "0.7", features = ["pem", "alloc"] }
+const-oid = { version = "0.10", features = ["db"] }
+der = { version = "0.8", features = ["pem", "alloc"] }
 dirs = "7"
-ecdsa = { version = "0.16", features = ["der", "verifying"] }
-ed25519-dalek = { version = "2", features = ["pkcs8"] }
+ecdsa = { version = "0.17", features = ["der"] }
+ed25519-dalek = { version = "3", features = ["pkcs8"] }
 eidola-attestation = { path = "../eidola-attestation" }
 eidola-common = { path = "../eidola-common", features = ["spend-credentials", "chat-request"] }
-p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
-p384 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
-rand_core = { version = "0.6", features = ["getrandom"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+rand_core = "0.10"
 regex = "1"
 # HTTP over a host-dialed stream (`transport::pipe`, hyper's client
 # connection), and the local inference proxy's HTTP surface
@@ -58,6 +58,8 @@ url = "2"
 # Decodes a URL's userinfo into credentials, as reqwest does (`transport`).
 percent-encoding = "2"
 futures-util = { version = "0.3", default-features = false }
+# The prefix-cache key's bytes, from a call that can fail (`prefix_cache`).
+getrandom = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 eidola-tls = { path = "../eidola-tls" }
 semver = "1"
@@ -66,8 +68,8 @@ serde_json = "1"
 # The installer's detached-signature reconstruction (`updater::install`).
 eidola-apple = { path = "../eidola-apple", optional = true }
 sha2 = "0.11"
-signature = "2"
-spki = { version = "0.7", features = ["pem"] }
+signature = "3"
+spki = { version = "0.8", features = ["pem"] }
 thiserror = "2"
 tinfoil-verifier = { path = "../tinfoil-verifier" }
 tokio = { version = "1", features = ["sync", "rt", "io-util", "time", "macros"] }
@@ -76,7 +78,7 @@ toml = "1"
 # `std::time` panics (`strftime('now')` in the wallet's lifecycle view).
 turso = { git = "https://github.com/eidola-ai/turso", branch = "eidola-0.8.4", default-features = false, features = ["pure-rust-crypto"] }
 uuid = { version = "1", features = ["serde", "v4", "v7"] }
-x509-cert = "0.2"
+x509-cert = "0.3"
 # Scrubs the prefix-cache key (`prefix_cache`) wherever this crate holds it.
 # Already in this crate's graph through the credential and TLS crates.
 zeroize = "1"
@@ -112,7 +114,7 @@ core-foundation-sys = { version = "0.8", optional = true }
 [target.'cfg(target_family = "wasm")'.dependencies]
 getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
 getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
-getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
 js-sys = "0.3"
 rustls-pki-types = { version = "1", features = ["web"] }
 uuid = { version = "1", features = ["js"] }
@@ -171,7 +173,8 @@ anonymous-credits = { path = "../anonymous-credits" }
 hex = "0.4"
 # The release tests' local attestant (`tests/support/release_chain.rs`).
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "pkcs8"] }
-p384 = { version = "0.13", default-features = false, features = ["ecdsa", "pem"] }
+der = { version = "0.8", features = ["derive"] }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 eidola-tls = { path = "../eidola-tls" }
 

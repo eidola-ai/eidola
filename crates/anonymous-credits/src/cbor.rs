@@ -984,8 +984,8 @@ impl ErrorMsg {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::OsRng;
     use group::Group;
-    use rand_core::OsRng;
 
     macro_rules! cbor_tests {
         ($suite:ident, $G:ty) => {

@@ -385,11 +385,11 @@ pub enum TraceUpstream {
 /// whole surface exists to avoid — and a retry is precisely the moment a
 /// client is most likely to be identifiable by the pair.
 fn mint_traceparent() -> String {
-    use rand_core::RngCore;
+    use rand_core::Rng;
     let mut trace_id = [0u8; 16];
     let mut span_id = [0u8; 8];
-    rand_core::OsRng.fill_bytes(&mut trace_id);
-    rand_core::OsRng.fill_bytes(&mut span_id);
+    anonymous_credits::OsRng.fill_bytes(&mut trace_id);
+    anonymous_credits::OsRng.fill_bytes(&mut span_id);
     let hex = |bytes: &[u8]| {
         use std::fmt::Write;
         let mut out = String::with_capacity(bytes.len() * 2);

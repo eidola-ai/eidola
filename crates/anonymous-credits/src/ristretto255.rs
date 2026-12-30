@@ -22,7 +22,7 @@ use curve25519_dalek::{
     RistrettoPoint, Scalar, constants::RISTRETTO_BASEPOINT_TABLE,
     ristretto::RistrettoBasepointTable, traits::VartimeMultiscalarMul,
 };
-use rand_core::CryptoRngCore;
+use rand_core::CryptoRng;
 
 use crate::Ciphersuite;
 
@@ -42,7 +42,7 @@ impl Ciphersuite for Ristretto255 {
     const SCALAR_LEN: usize = 32;
     const POINT_LEN: usize = 32;
 
-    fn random_scalar(rng: &mut impl CryptoRngCore) -> Scalar {
+    fn random_scalar(rng: &mut impl CryptoRng) -> Scalar {
         Scalar::random(rng)
     }
 

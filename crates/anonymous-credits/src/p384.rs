@@ -33,13 +33,15 @@
 
 use std::sync::{Arc, OnceLock};
 
+use hash2curve::GroupDigest;
 use p384::elliptic_curve::{
     Field, Group, PrimeField,
+    array::{Array, sizes::U72},
     group::GroupEncoding,
-    hash2curve::{ExpandMsgXmd, FromOkm, GroupDigest},
+    ops::Reduce,
 };
 use p384::{CompressedPoint, FieldBytes, NistP384, ProjectivePoint};
-use rand_core::CryptoRngCore;
+use rand_core::CryptoRng;
 use subtle::{ConditionallySelectable, ConstantTimeEq};
 
 use crate::Ciphersuite;
@@ -210,7 +212,7 @@ impl Ciphersuite for P384 {
     const SCALAR_LEN: usize = 48;
     const POINT_LEN: usize = 49;
 
-    fn random_scalar(rng: &mut impl CryptoRngCore) -> Scalar {
+    fn random_scalar(rng: &mut impl CryptoRng) -> Scalar {
         Scalar::random(rng)
     }
 
@@ -219,7 +221,7 @@ impl Ciphersuite for P384 {
         let ds_len = (domain_separator.len() as u64).to_be_bytes();
         let counter_len = 4u64.to_be_bytes();
         let counter = counter.to_le_bytes();
-        NistP384::hash_from_bytes::<ExpandMsgXmd<sha2::Sha384>>(
+        NistP384::hash_from_bytes(
             &[&ds_len, domain_separator, &counter_len, &counter],
             &[GENERATOR_DST],
         )
@@ -227,9 +229,9 @@ impl Ciphersuite for P384 {
     }
 
     fn challenge(output: &mut blake3::OutputReader) -> Scalar {
-        let mut okm = p384::elliptic_curve::generic_array::GenericArray::default();
+        let mut okm = Array::<u8, U72>::default();
         output.fill(&mut okm);
-        Scalar::from_okm(&okm)
+        Scalar::reduce(&okm)
     }
 
     fn table(point: &ProjectivePoint) -> Table {
@@ -269,10 +271,8 @@ impl Ciphersuite for P384 {
     }
 
     fn decode_scalar(bytes: &[u8]) -> Option<Scalar> {
-        if bytes.len() != 48 {
-            return None;
-        }
-        Scalar::from_repr(*FieldBytes::from_slice(bytes)).into()
+        let repr = FieldBytes::try_from(bytes).ok()?;
+        Scalar::from_repr(repr).into()
     }
 
     fn encode_point(point: &ProjectivePoint) -> CompressedPoint {
@@ -280,10 +280,7 @@ impl Ciphersuite for P384 {
     }
 
     fn decode_point(bytes: &[u8]) -> Option<ProjectivePoint> {
-        if bytes.len() != 49 {
-            return None;
-        }
-        let repr = CompressedPoint::clone_from_slice(bytes);
+        let repr = CompressedPoint::try_from(bytes).ok()?;
         let point: Option<ProjectivePoint> = ProjectivePoint::from_bytes(&repr).into();
         point.filter(|p| p.to_affine().to_bytes() == repr)
     }

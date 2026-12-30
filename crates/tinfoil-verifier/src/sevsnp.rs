@@ -394,7 +394,11 @@ fn check_vcek_binding(
 ) -> Result<(), Error> {
     let cert = x509_cert::Certificate::from_der(vcek_der)
         .map_err(|e| Error::CertParse(format!("failed to parse VCEK DER: {e}")))?;
-    let extensions = cert.tbs_certificate.extensions.as_deref().unwrap_or(&[]);
+    let extensions = cert
+        .tbs_certificate()
+        .extensions()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let find_optional =
         |oid: der::asn1::ObjectIdentifier, name: &str| -> Result<Option<&[u8]>, Error> {
             let mut found = extensions.iter().filter(|ext| ext.extn_id == oid);
@@ -450,7 +454,7 @@ fn check_vcek_binding(
     let hwid = if hwid_ext.len() == hwid_len {
         hwid_ext
     } else {
-        der::asn1::OctetStringRef::from_der(hwid_ext)
+        <&der::asn1::OctetStringRef>::from_der(hwid_ext)
             .map(|octets| octets.as_bytes())
             .ok()
             .filter(|bytes| bytes.len() == hwid_len)
@@ -509,7 +513,7 @@ pub fn resolve_chain_certs_der(
 pub fn cert_serial_from_der(cert_der: &[u8]) -> Result<Vec<u8>, Error> {
     let cert = x509_cert::Certificate::from_der(cert_der)
         .map_err(|e| Error::CertParse(format!("failed to parse cert DER: {e}")))?;
-    Ok(cert.tbs_certificate.serial_number.as_bytes().to_vec())
+    Ok(cert.tbs_certificate().serial_number().as_bytes().to_vec())
 }
 
 /// Per-component TCB SVNs extracted from a SEV-SNP attestation report.
@@ -824,8 +828,8 @@ pub fn sha256_spki_from_der(cert_der: &[u8]) -> Result<[u8; 32], Error> {
     let cert = x509_cert::Certificate::from_der(cert_der)
         .map_err(|e| Error::CertParse(format!("failed to parse cert DER: {e}")))?;
     let spki_der = cert
-        .tbs_certificate
-        .subject_public_key_info
+        .tbs_certificate()
+        .subject_public_key_info()
         .to_der()
         .map_err(|e| Error::CertParse(format!("failed to encode SPKI to DER: {e}")))?;
     Ok(Sha256::digest(&spki_der).into())
@@ -881,8 +885,8 @@ pub(crate) mod tests {
             let subject = |der: &[u8]| {
                 x509_cert::Certificate::from_der(der)
                     .unwrap()
-                    .tbs_certificate
-                    .subject
+                    .tbs_certificate()
+                    .subject()
                     .to_string()
             };
             assert!(subject(&ark).contains(ark_cn), "{}", subject(&ark));
@@ -1216,9 +1220,19 @@ pub(crate) mod tests {
     }
 
     fn vcek_with(extensions: Vec<x509_cert::ext::Extension>) -> Vec<u8> {
+        // `x509_cert` certificates are read-only, so this replaces the last
+        // field of the TBSCertificate, `[3] EXPLICIT` extensions, as DER.
         let der = genoa::ask().unwrap().to_der().unwrap();
-        let mut cert = x509_cert::Certificate::from_der(&der).unwrap();
-        cert.tbs_certificate.extensions = Some(extensions);
+        let mut cert = Vec::<der::Any>::from_der(&der).unwrap();
+        let mut tbs = cert[0].decode_as::<Vec<der::Any>>().unwrap();
+        let extensions_tag = der::Tag::ContextSpecific {
+            constructed: true,
+            number: der::TagNumber(3),
+        };
+        let last = tbs.last_mut().unwrap();
+        assert_eq!(der::Tagged::tag(last), extensions_tag);
+        *last = der::Any::new(extensions_tag, extensions.to_der().unwrap()).unwrap();
+        cert[0] = der::Any::encode_from(&tbs).unwrap();
         cert.to_der().unwrap()
     }
 

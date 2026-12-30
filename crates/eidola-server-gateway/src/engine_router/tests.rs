@@ -2457,6 +2457,7 @@ fn a_credential_is_issued_spent_refunded_and_spent_again() {
 
 async fn a_credential_is_issued_spent_refunded_and_spent_again_async() {
     use crate::credentials::tests::{Cache, DAY, add_key};
+    use anonymous_credits::OsRng;
     use anonymous_credits::p384::{
         IssuanceResponse, PreIssuance, credit_to_scalar, scalar_to_credit,
     };
@@ -2464,7 +2465,6 @@ async fn a_credential_is_issued_spent_refunded_and_spent_again_async() {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use eidola_common::issuance_authorization::{AuthorizationKey, issuance_request_digest};
     use eidola_common::spend_credentials::ACT_L;
-    use rand_core::OsRng;
 
     let a = engine(Identity::of(MODEL_A)).await;
     let router = router_for(&[&a], models());

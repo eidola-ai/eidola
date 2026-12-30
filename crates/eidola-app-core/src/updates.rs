@@ -410,7 +410,7 @@ pub const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60
 /// requests up into a launch time and a run length per address. Drawn
 /// waits don't, and the jitter keeps clients that start together from
 /// staying in step.
-pub fn next_poll_delay(rng: &mut impl rand_core::RngCore) -> std::time::Duration {
+pub fn next_poll_delay(rng: &mut impl rand_core::Rng) -> std::time::Duration {
     let base = POLL_INTERVAL.as_millis() as u64;
     let spread = base / 2;
     std::time::Duration::from_millis(base - spread / 2 + rng.next_u64() % (spread + 1))
@@ -1850,17 +1850,16 @@ mod tests {
     /// be read at its ends.
     struct Fixed(u64);
 
-    impl rand_core::RngCore for Fixed {
-        fn next_u32(&mut self) -> u32 {
-            self.0 as u32
+    impl rand_core::TryRng for Fixed {
+        type Error = std::convert::Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            Ok(self.0 as u32)
         }
-        fn next_u64(&mut self) -> u64 {
-            self.0
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            Ok(self.0)
         }
-        fn fill_bytes(&mut self, dest: &mut [u8]) {
-            dest.fill(0);
-        }
-        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
             dest.fill(0);
             Ok(())
         }

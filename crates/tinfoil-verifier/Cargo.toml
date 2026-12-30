@@ -24,14 +24,13 @@ sev = { version = "9", default-features = false, features = ["snp", "crypto_noss
 # is no PCS fetcher and no `ring`.
 dcap-qvl = { version = "=0.7.1", default-features = false, features = ["rustcrypto", "default-x509"] }
 
-# DER encoding (for SPKI fingerprint extraction; transitive dep of sev, pinned for direct use)
-x509-cert = "0.2"
-der = { version = "0.7", features = ["alloc"] }
-# RSA-PSS verification for AMD CRLs (the `sev` crate uses this same crate
-# internally for ARK→ASK signature verification when built with the
-# `crypto_nossl` feature; we pin it directly so we can verify CRLs the
-# `sev` crate doesn't handle).
-rsa = "0.9"
+# X.509 and DER (SPKI fingerprints, VCEK extensions, CRLs)
+x509-cert = "0.3"
+der = { version = "0.8", features = ["alloc"] }
+# RSA verification for AMD CRLs, which the `sev` crate doesn't handle.
+# Certificates cross to and from `sev` as DER, never as shared types, so the
+# two need not resolve the same versions of these crates.
+rsa = { version = "0.10", default-features = false, features = ["encoding", "pkcs1v15"] }
 
 # CSPRNG for the per-handshake attestation nonce.
 getrandom = "0.4"
@@ -46,10 +45,9 @@ rustls = { version = "0.23", default-features = false, features = ["std"] }
 # process default.
 eidola-tls = { path = "../eidola-tls" }
 
-# Hashing. Pinned to 0.10 because the rsa crate's `VerifyingKey<D>`
-# bounds require `D: rsa::sha2::Digest`, which only resolves when our
-# `Sha384` comes from the same `sha2` version rsa was compiled against.
-sha2 = { version = "0.10", features = ["oid"] }
+# Hashing. The same `sha2` generation as `rsa`, whose `VerifyingKey<D>` takes
+# our `Sha384`.
+sha2 = { version = "0.11", features = ["oid"] }
 
 # Encoding
 base64 = "0.23"
@@ -70,11 +68,11 @@ thiserror = "2"
 # inclusion proof — for the pin-authoring tools (`measure-enclave`, the
 # gateway's build). The same crates and versions the updater verifies our own
 # releases with; none is linked into a build without the feature.
-const-oid = { version = "0.9", features = ["db"], optional = true }
-spki = { version = "0.7", optional = true }
-p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "std"], optional = true }
-p384 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "std"], optional = true }
-signature = { version = "2", optional = true }
+const-oid = { version = "0.10", features = ["db"], optional = true }
+spki = { version = "0.8", optional = true }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"], optional = true }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"], optional = true }
+signature = { version = "3", optional = true }
 # The platform release tag grammar (`eidola_common::platform_release`), the
 # one parser a sidecar's tag, a vendored release's directory and the tag an
 # attestation must be signed at are all read with. Only with
@@ -118,8 +116,8 @@ http = "1"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "io-util", "net", "time"] }
 
 # wasm32-unknown-unknown has no OS randomness or clock: the nonce (getrandom
-# 0.4) and the RSA crates (getrandom 0.2) draw from the browser's, and rustls
-# reads the browser's clock (`rustls-pki-types/web`).
+# 0.4) and `sev`'s RSA crates (getrandom 0.2) draw from the browser's, and
+# rustls reads the browser's clock (`rustls-pki-types/web`).
 [target.'cfg(target_family = "wasm")'.dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }
 getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }

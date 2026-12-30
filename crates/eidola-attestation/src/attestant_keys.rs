@@ -41,7 +41,6 @@ impl AttestantKeys {
     /// Parse both keys from SubjectPublicKeyInfo DER. Either key being of
     /// another algorithm or curve is an error.
     pub fn from_spki_der(ecdsa_p384_spki: &[u8], ml_dsa_87_spki: &[u8]) -> Result<Self> {
-        use ml_dsa::pkcs8::DecodePublicKey as _;
         use p384::pkcs8::DecodePublicKey as _;
         let ecdsa_p384 = p384::ecdsa::VerifyingKey::from_public_key_der(ecdsa_p384_spki)
             .map_err(|e| anyhow::anyhow!("not an ECDSA P-384 public key: {e}"))?;

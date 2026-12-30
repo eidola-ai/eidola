@@ -69,9 +69,9 @@
 //! ## Quick start
 //!
 //! ```
+//! use anonymous_credits::OsRng;
 //! use anonymous_credits::p384::{Params, PreIssuance, PrivateKey, Scalar, credit_to_scalar};
 //! use group::ff::Field;
-//! use rand_core::OsRng;
 //!
 //! let params = Params::new("example-org", "payment-api", "production", "2024-01-15");
 //! let private_key = PrivateKey::random(OsRng);
@@ -102,6 +102,7 @@ use group::ff::{Field, PrimeField};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
+mod os_rng;
 mod suite;
 mod transcript;
 use transcript::Transcript;
@@ -111,7 +112,8 @@ pub mod p384;
 #[cfg(feature = "ristretto255")]
 pub mod ristretto255;
 
-pub use rand_core::{self, CryptoRngCore};
+pub use os_rng::OsRng;
+pub use rand_core::{self, CryptoRng};
 pub use suite::Ciphersuite;
 
 /// `scalar`'s value, if it is below 2^128.
@@ -134,7 +136,7 @@ pub struct PrivateKey<G: Ciphersuite> {
 
 impl<G: Ciphersuite> PrivateKey<G> {
     /// A new random private key.
-    pub fn random(mut rng: impl CryptoRngCore) -> Self {
+    pub fn random(mut rng: impl CryptoRng) -> Self {
         let x = G::random_scalar(&mut rng);
         let public = PublicKey {
             w: G::mul_generator(&x),
@@ -180,7 +182,7 @@ impl<G: Ciphersuite> std::fmt::Debug for Params<G> {
 
 impl<G: Ciphersuite> Params<G> {
     /// Random parameters, for tests. Use [`Params::new`] in a deployment.
-    pub fn random(mut rng: impl CryptoRngCore) -> Self {
+    pub fn random(mut rng: impl CryptoRng) -> Self {
         Self::from_points(
             G::Point::random(&mut rng),
             G::Point::random(&mut rng),
@@ -307,7 +309,7 @@ pub struct CreditToken<G: Ciphersuite> {
 impl<G: Ciphersuite> PreIssuance<G> {
     /// Fresh issuance state. The nullifier `k` is random: a collision with a
     /// spent one makes the token unspendable.
-    pub fn random(mut rng: impl CryptoRngCore) -> Self {
+    pub fn random(mut rng: impl CryptoRng) -> Self {
         PreIssuance {
             r: G::random_scalar(&mut rng),
             k: G::random_scalar(&mut rng),
@@ -316,7 +318,7 @@ impl<G: Ciphersuite> PreIssuance<G> {
 
     /// The issuance request: a commitment to `k` and `r` and a proof of
     /// knowledge of its opening.
-    pub fn request(&self, params: &Params<G>, mut rng: impl CryptoRngCore) -> IssuanceRequest<G> {
+    pub fn request(&self, params: &Params<G>, mut rng: impl CryptoRng) -> IssuanceRequest<G> {
         let big_k = params.h2(&self.k) + params.h3(&self.r);
 
         let k_prime = G::random_scalar(&mut rng);
@@ -463,7 +465,7 @@ impl<G: Ciphersuite> PrivateKey<G> {
         request: &IssuanceRequest<G>,
         c: G::Scalar,
         ctx: G::Scalar,
-        mut rng: impl CryptoRngCore,
+        mut rng: impl CryptoRng,
     ) -> Result<IssuanceResponse<G>, ErrorCode> {
         request.verify::<L>(params, c)?;
 
@@ -578,7 +580,7 @@ impl<G: Ciphersuite> PrivateKey<G> {
         params: &Params<G>,
         spend_proof: &SpendProof<G, L>,
         t: G::Scalar,
-        mut rng: impl CryptoRngCore,
+        mut rng: impl CryptoRng,
     ) -> Result<Refund<G>, ErrorCode> {
         const { assert!(L > 0 && L <= 128, "L must be in 1..=128") };
 
@@ -822,7 +824,7 @@ impl<G: Ciphersuite> CreditToken<G> {
         &self,
         params: &Params<G>,
         s: G::Scalar,
-        mut rng: impl CryptoRngCore,
+        mut rng: impl CryptoRng,
     ) -> Result<(SpendProof<G, L>, PreRefund<G>), ErrorCode> {
         const { assert!(L > 0 && L <= 128, "L must be in 1..=128") };
 

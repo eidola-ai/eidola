@@ -2597,9 +2597,9 @@ struct EngineKeyFile {
 
 impl EngineKeyFile {
     fn write(dir: &Path, secret: &EngineSecret) -> std::io::Result<Self> {
-        use rand_core::RngCore as _;
+        use rand_core::Rng as _;
         use std::io::Write as _;
-        let name = format!("engine-{:016x}.key", rand_core::OsRng.next_u64());
+        let name = format!("engine-{:016x}.key", anonymous_credits::OsRng.next_u64());
         let path = dir.join(name);
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);

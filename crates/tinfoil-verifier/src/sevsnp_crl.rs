@@ -14,8 +14,8 @@
 
 use der::oid::AssociatedOid;
 use der::{Decode, Encode};
-use rsa::RsaPublicKey;
-use rsa::pkcs1::RsaPssParams;
+use rsa::PublicKey;
+use rsa::pkcs1::{RsaPssParamsOwned, TrailerField};
 use rsa::pkcs1v15::VerifyingKey as Pkcs1v15VerifyingKey;
 use rsa::pss::VerifyingKey as PssVerifyingKey;
 use rsa::signature::Verifier;
@@ -23,7 +23,7 @@ use sha2::Sha384;
 use x509_cert::crl::CertificateList;
 use x509_cert::der::referenced::OwnedToRef;
 use x509_cert::ext::pkix::{AuthorityKeyIdentifier, CrlNumber, SubjectKeyIdentifier};
-use x509_cert::spki::ObjectIdentifier;
+use x509_cert::spki::{AlgorithmIdentifier, AlgorithmIdentifierOwned, ObjectIdentifier};
 use x509_cert::time::Time;
 use x509_cert::{Certificate, Version};
 
@@ -32,6 +32,7 @@ use crate::Error;
 const RSA_PSS_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
 const RSA_PKCS1_SHA384_OID: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.12");
+const MGF1_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.8");
 const DELTA_CRL_INDICATOR_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.27");
 const ISSUING_DISTRIBUTION_POINT_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.28");
 const CERTIFICATE_ISSUER_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.29");
@@ -52,7 +53,7 @@ pub(crate) fn check_revocation_at(
             "AMD CRL outer and TBS signature algorithms differ".to_string(),
         ));
     }
-    if crl.tbs_cert_list.issuer != ark.tbs_certificate.subject {
+    if crl.tbs_cert_list.issuer != *ark.tbs_certificate().subject() {
         return Err(Error::CertChain(
             "AMD CRL issuer does not match the trusted ARK subject".to_string(),
         ));
@@ -123,8 +124,11 @@ fn verify_crl_signature(ark: &Certificate, crl: &CertificateList) -> Result<(), 
         .tbs_cert_list
         .to_der()
         .map_err(|e| Error::CertChain(format!("failed to encode CRL tbs_cert_list: {e}")))?;
-    let ark_spki = ark.tbs_certificate.subject_public_key_info.owned_to_ref();
-    let ark_key = RsaPublicKey::try_from(ark_spki)
+    let ark_spki = ark
+        .tbs_certificate()
+        .subject_public_key_info()
+        .owned_to_ref();
+    let ark_key = PublicKey::try_from(ark_spki)
         .map_err(|e| Error::CertChain(format!("ARK does not contain an RSA public key: {e}")))?;
     let signature = crl.signature.raw_bytes();
 
@@ -164,17 +168,27 @@ fn verify_crl_signature(ark: &Certificate, crl: &CertificateList) -> Result<(), 
     }
 }
 
-fn require_pss_sha384_parameters(
-    algorithm: &x509_cert::spki::AlgorithmIdentifierOwned,
-) -> Result<(), Error> {
+fn require_pss_sha384_parameters(algorithm: &AlgorithmIdentifierOwned) -> Result<(), Error> {
     let parameters = algorithm
         .parameters
         .as_ref()
         .ok_or_else(|| Error::CertChain("AMD CRL RSA-PSS parameters are missing".to_string()))?;
     let parameters = parameters
-        .decode_as::<RsaPssParams<'_>>()
+        .decode_as::<RsaPssParamsOwned>()
         .map_err(|e| Error::CertChain(format!("invalid AMD CRL RSA-PSS parameters: {e}")))?;
-    let expected = RsaPssParams::new::<Sha384>(48);
+    let sha384 = AlgorithmIdentifierOwned {
+        oid: Sha384::OID,
+        parameters: Some(der::Any::null()),
+    };
+    let expected = RsaPssParamsOwned {
+        hash: sha384.clone(),
+        mask_gen: AlgorithmIdentifier {
+            oid: MGF1_OID,
+            parameters: Some(sha384),
+        },
+        salt_len: 48,
+        trailer_field: TrailerField::BC,
+    };
     if parameters != expected {
         return Err(Error::CertChain(
             "AMD CRL RSA-PSS parameters must use SHA-384, MGF1-SHA-384, a 48-byte salt, and trailerField 1"
@@ -253,8 +267,8 @@ fn verify_crl_profile(ark: &Certificate, crl: &CertificateList) -> Result<(), Er
         Error::CertChain("AMD CRL authorityKeyIdentifier has no keyIdentifier".to_string())
     })?;
     let (_, ark_key_identifier) = ark
-        .tbs_certificate
-        .get::<SubjectKeyIdentifier>()
+        .tbs_certificate()
+        .get_extension::<SubjectKeyIdentifier>()
         .map_err(|e| Error::CertChain(format!("failed to parse ARK subjectKeyIdentifier: {e}")))?
         .ok_or_else(|| Error::CertChain("trusted ARK has no subjectKeyIdentifier".to_string()))?;
     if crl_key_identifier.as_bytes() != ark_key_identifier.0.as_bytes() {
@@ -297,6 +311,7 @@ fn verify_crl_profile(ark: &Certificate, crl: &CertificateList) -> Result<(), Er
 mod tests {
     use super::*;
     use base64::Engine as _;
+    use rsa::pkcs1::RsaPssParamsRef;
     use x509_cert::ext::Extension;
 
     // AMD production CRL #9, fetched 2026-08-14. Keeping the vendor-signed
@@ -375,9 +390,39 @@ mod tests {
     #[test]
     fn rejects_nonstandard_pss_parameters() {
         let (crl, _) = fixture();
-        let mut crl = CertificateList::from_der(&crl).unwrap();
-        let parameters = RsaPssParams::new::<Sha384>(32);
-        crl.signature_algorithm.parameters = Some(der::Any::encode_from(&parameters).unwrap());
+        let mut crl: CertificateList = CertificateList::from_der(&crl).unwrap();
+        require_pss_sha384_parameters(&crl.signature_algorithm).unwrap();
+
+        let good = RsaPssParamsRef::new::<Sha384>(48);
+        let sha256 = RsaPssParamsRef::new::<sha2::Sha256>(48);
+        let mut no_null = good.clone();
+        no_null.hash.parameters = None;
+        let mut other_mask = good.clone();
+        other_mask.mask_gen.oid = RSA_PSS_OID;
+        let mut no_mask_hash = good.clone();
+        no_mask_hash.mask_gen.parameters = None;
+        for parameters in [
+            RsaPssParamsRef::new::<Sha384>(32),
+            RsaPssParamsRef {
+                hash: sha256.hash,
+                ..good.clone()
+            },
+            RsaPssParamsRef {
+                mask_gen: sha256.mask_gen,
+                ..good
+            },
+            no_null,
+            other_mask,
+            no_mask_hash,
+        ] {
+            crl.signature_algorithm.parameters = Some(der::Any::encode_from(&parameters).unwrap());
+            let err = require_pss_sha384_parameters(&crl.signature_algorithm).unwrap_err();
+            assert!(err.to_string().contains("48-byte salt"), "{parameters:?}");
+        }
+
+        // An empty SEQUENCE states the SHA-1 defaults.
+        crl.signature_algorithm.parameters =
+            Some(der::Any::new(der::Tag::Sequence, vec![]).unwrap());
         let err = require_pss_sha384_parameters(&crl.signature_algorithm).unwrap_err();
         assert!(err.to_string().contains("48-byte salt"));
     }

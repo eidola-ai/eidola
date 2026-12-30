@@ -498,10 +498,10 @@ pub const RETENTION_PAST_ACCEPT: std::time::Duration =
 /// credential signed from one could no longer be spent, and a retry arriving
 /// after pruning is refused by the key check before anything is debited.
 pub fn spawn_issuance_pruning(pool: deadpool_postgres::Pool) {
-    use rand_core::RngCore;
+    use rand_core::Rng;
     tokio::spawn(async move {
         loop {
-            let jitter = rand_core::OsRng.next_u64() % PRUNE_JITTER_SECS;
+            let jitter = anonymous_credits::OsRng.next_u64() % PRUNE_JITTER_SECS;
             tokio::time::sleep(PRUNE_INTERVAL + std::time::Duration::from_secs(jitter)).await;
             match db::prune_expired_issuances(
                 &pool,
@@ -616,8 +616,10 @@ mod tests {
     async fn a_proof_is_checked_off_the_async_workers() {
         use anonymous_credits::p384::PreIssuance;
         let other = Params::new("eidola", "test", "dev", "2");
-        let request = PreIssuance::random(rand_core::OsRng).request(params(), rand_core::OsRng);
-        let foreign = PreIssuance::random(rand_core::OsRng).request(&other, rand_core::OsRng);
+        let request = PreIssuance::random(anonymous_credits::OsRng)
+            .request(params(), anonymous_credits::OsRng);
+        let foreign =
+            PreIssuance::random(anonymous_credits::OsRng).request(&other, anonymous_credits::OsRng);
         let credits = credit_to_scalar::<ACT_L>(100).unwrap();
         let checks = ProofChecks::default();
         for (request, expected) in [(request, true), (foreign, false)] {
@@ -635,16 +637,24 @@ mod tests {
     #[test]
     fn the_check_is_exactly_whether_a_key_would_sign() {
         use anonymous_credits::p384::{PreIssuance, PrivateKey};
-        let issuer = PrivateKey::random(rand_core::OsRng);
-        let honest = PreIssuance::random(rand_core::OsRng).request(params(), rand_core::OsRng);
+        let issuer = PrivateKey::random(anonymous_credits::OsRng);
+        let honest = PreIssuance::random(anonymous_credits::OsRng)
+            .request(params(), anonymous_credits::OsRng);
         let other = Params::new("eidola", "test", "dev", "2");
-        let foreign = PreIssuance::random(rand_core::OsRng).request(&other, rand_core::OsRng);
+        let foreign =
+            PreIssuance::random(anonymous_credits::OsRng).request(&other, anonymous_credits::OsRng);
         let max = (1u128 << ACT_L) - 1;
         for request in [honest, foreign] {
             for credits in [0, 1, 100, max, max + 1] {
                 let credits = credit_to_scalar::<128>(credits).unwrap();
                 let signs = issuer
-                    .issue::<ACT_L>(params(), &request, credits, Scalar::ONE, rand_core::OsRng)
+                    .issue::<ACT_L>(
+                        params(),
+                        &request,
+                        credits,
+                        Scalar::ONE,
+                        anonymous_credits::OsRng,
+                    )
                     .is_ok();
                 assert_eq!(gateway_would_sign(&request, credits), signs);
             }

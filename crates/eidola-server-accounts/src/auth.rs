@@ -12,7 +12,7 @@ use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use rand_core::RngCore;
+use rand_core::Rng;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
@@ -25,7 +25,7 @@ pub const SECRET_BYTES: usize = 32;
 /// A fresh account secret, as returned to the client (unpadded base64url).
 pub fn new_secret() -> String {
     let mut bytes = [0u8; SECRET_BYTES];
-    rand_core::OsRng.fill_bytes(&mut bytes);
+    anonymous_credits::OsRng.fill_bytes(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
 }
 

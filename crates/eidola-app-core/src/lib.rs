@@ -48,6 +48,7 @@ use rt::{SystemTime, UNIX_EPOCH};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use anonymous_credits::OsRng;
 use anonymous_credits::p384::{
     CreditToken, IssuanceResponse, Params, PreIssuance, PreRefund, PublicKey, Refund, SpendProof,
     credit_to_scalar, scalar_to_credit,
@@ -57,7 +58,6 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use eidola_common::engine_protocol::ContinueField;
 use eidola_common::issuer_calendar::{ISSUER_CALENDAR, IssuerCalendar, rfc3339_utc};
 use eidola_common::spend_credentials::ACT_L;
-use rand_core::OsRng;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -6004,7 +6004,7 @@ impl Inner {
                 message: format!("failed to encode issuance request: {e}"),
             })?;
         let mut idempotency_key = [0u8; 32];
-        rand_core::RngCore::fill_bytes(&mut OsRng, &mut idempotency_key);
+        rand_core::Rng::fill_bytes(&mut OsRng, &mut idempotency_key);
         let pre_credential_id = Uuid::now_v7().to_string();
         db::insert_pre_credential_issuance(
             &db_conn,
@@ -26126,7 +26126,7 @@ fn provision_delay(min: std::time::Duration, max: std::time::Duration) -> std::t
         return min;
     }
     let span = hi - lo + 1;
-    std::time::Duration::from_millis(lo + rand_core::RngCore::next_u64(&mut OsRng) % span)
+    std::time::Duration::from_millis(lo + rand_core::Rng::next_u64(&mut OsRng) % span)
 }
 
 /// The request context every credential under the key `key_id` must carry:
