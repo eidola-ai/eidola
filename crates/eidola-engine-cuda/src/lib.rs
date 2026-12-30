@@ -10,8 +10,7 @@
 //! expert placement ([`permute`]) and the decode rungs ([`rungs`]); and, for the
 //! Qwen-family executors, the profiles ([`profile`]), a device's memory, cipher
 //! and graphs ([`memory`]), the pools and their maintenance (`pools`), the
-//! recurrent state's strategy ([`live_state`]), the step table ([`rungs`]), the gated
-//! DeltaNet's kernels ([`deltanet`]) and the sampler ([`qwen_sampler`]).
+//! recurrent state's strategy ([`live_state`]), the gated DeltaNet's kernels ([`deltanet`]) and the sampler ([`qwen_sampler`]).
 //!
 //! Host code is Rust over the CUDA driver API (`cudarc`, loaded at run time);
 //! there is no CUDA runtime library and no runtime compilation. Every kernel

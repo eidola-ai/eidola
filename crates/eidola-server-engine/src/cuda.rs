@@ -47,32 +47,6 @@ fn refused(e: eidola_engine_cuda::CudaError) -> BootError {
 /// enabled (branch, regeneration, continuation: `eidola-engine`'s KV design).
 const RETENTION_POINTS: u64 = 3;
 
-/// Derives the executor's per-group KV block counts from `kv_device_bytes`.
-///
-/// `spec` is the executor's own [`ModelSpec`] (from [`CudaExecutor::preflight`]); only its
-/// group shapes are read, and `hidden` (the model's hidden size, the width of a drafter
-/// block's boundary tap). With `B` the block size and, for a sliding group of window `W`,
-/// `R = ceil((W - 1) / B) + 1` (the core's bound on one window's blocks):
-///
-/// * each **sliding** group gets `1 + max_seqs × ((1 + P) × R + 1) + ceil(max_batched_tokens / B)`
-///   blocks: the null block; per seated sequence its live window, the partly filled block
-///   after it, and `P` retained windows (`P` = 3 with the prefix cache, else 0); and the
-///   positions one step adds. So sliding blocks never run out while the global pool still
-///   has room, and the global pool is the one that bounds concurrency and context. The
-///   **drafter** group (MTP depths' KV, when drafting) is a sliding window too, and gets the
-///   same count by the same rule;
-/// * each **global** group gets what is left, `floor((kv_device_bytes − sliding bytes) /
-///   global block bytes) − 1`, and must hold at least one `MAX_MODEL_LEN` sequence plus the
-///   null block.
-///
-/// Every pool also holds one pad block past the counts given here (the executor's
-/// `GroupGeometry::pad_block`, where padding rows of a replayed decode graph write), so
-/// the bytes charged to the budget are one block more per group than the count. Block
-/// bytes are the executor's own (`GroupGeometry::block_bytes`). The rule reads only
-/// measured values, never the device, so the same configuration derives the same counts
-/// on every node. Its least accepted budget is
-/// `eidola_common::engine_deployment::cuda_kv_min_bytes`, the sizing aid's; the two are
-/// kept equal by a test here.
 /// The executor's bytes per block of group `g` (`GroupGeometry::block_bytes`: BF16 K and
 /// V of every layer, and a drafter block's boundary tap of `hidden` f32 per depth).
 fn group_block_bytes(g: &KvGroupSpec, sizing: &Sizing, hidden: u32) -> Result<u64, BootError> {
@@ -149,6 +123,32 @@ pub fn derive_host_blocks(
     Ok(host)
 }
 
+/// Derives the executor's per-group KV block counts from `kv_device_bytes`.
+///
+/// `spec` is the executor's own [`ModelSpec`] (from [`CudaExecutor::preflight`]); only its
+/// group shapes are read, and `hidden` (the model's hidden size, the width of a drafter
+/// block's boundary tap). With `B` the block size and, for a sliding group of window `W`,
+/// `R = ceil((W - 1) / B) + 1` (the core's bound on one window's blocks):
+///
+/// * each **sliding** group gets `1 + max_seqs × ((1 + P) × R + 1) + ceil(max_batched_tokens / B)`
+///   blocks: the null block; per seated sequence its live window, the partly filled block
+///   after it, and `P` retained windows (`P` = 3 with the prefix cache, else 0); and the
+///   positions one step adds. So sliding blocks never run out while the global pool still
+///   has room, and the global pool is the one that bounds concurrency and context. The
+///   **drafter** group (MTP depths' KV, when drafting) is a sliding window too, and gets the
+///   same count by the same rule;
+/// * each **global** group gets what is left, `floor((kv_device_bytes − sliding bytes) /
+///   global block bytes) − 1`, and must hold at least one `MAX_MODEL_LEN` sequence plus the
+///   null block.
+///
+/// Every pool also holds one pad block past the counts given here (the executor's
+/// `GroupGeometry::pad_block`, where padding rows of a replayed decode graph write), so
+/// the bytes charged to the budget are one block more per group than the count. Block
+/// bytes are the executor's own (`GroupGeometry::block_bytes`). The rule reads only
+/// measured values, never the device, so the same configuration derives the same counts
+/// on every node. Its least accepted budget is
+/// `eidola_common::engine_deployment::cuda_kv_min_bytes`, the sizing aid's; the two are
+/// kept equal by a test here.
 pub fn derive_kv_blocks(
     spec: &ModelSpec,
     hidden: u32,

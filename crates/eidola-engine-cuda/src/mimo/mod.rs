@@ -18,7 +18,7 @@ pub mod moe_gemm;
 pub mod support;
 pub mod weights;
 
-pub use crate::rungs::{CudaGraphs, DecodePath};
+pub use crate::rungs::{CudaGraphs, DecodePath, DecodeStats};
 pub use draft::MtpHidden;
-pub use executor::{CudaExecutor, CudaExecutorConfig, DecodeStats, DraftRecord, KvBlocks};
+pub use executor::{CudaExecutor, CudaExecutorConfig, DraftRecord, KvBlocks};
 pub use support::{check_device, check_supported};

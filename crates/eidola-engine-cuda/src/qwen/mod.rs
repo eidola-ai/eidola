@@ -3,7 +3,7 @@
 //! executor runs on ([`device`], [`cuda`], [`host`]), its weights ([`weights`]) and the
 //! executor ([`executor`]). What the Qwen-family executors share is at the crate root:
 //! the DeltaNet's kernels, the sampler, FA2 at head dimension 256, a device's memory, the
-//! pools, the state strategy and the decode rungs.
+//! pools, the state strategy and the ladders of decode rungs.
 
 pub mod abi;
 pub mod cuda;
@@ -12,6 +12,7 @@ pub mod executor;
 pub mod host;
 pub mod kernels;
 pub mod plan;
+mod rungs;
 pub mod weights;
 
 pub use crate::profile::QwenProfile;

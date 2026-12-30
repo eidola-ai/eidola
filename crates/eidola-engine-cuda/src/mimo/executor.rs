@@ -49,7 +49,7 @@ use crate::mimo::support::{
     check_context, check_device, check_drafting, check_sampleable, check_supported,
 };
 use crate::mimo::weights::ModelWeights;
-use crate::rungs::{CudaGraphs, DecodePath, draft_ladder, rung_for};
+use crate::rungs::{CudaGraphs, DecodePath, DecodeStats, draft_ladder, rung_for};
 use crate::sampler::{STATUS_BAD_TOKEN, STATUS_NON_FINITE, SampleRow};
 use crate::{CudaError, Gpu, Result, narrow};
 
@@ -196,17 +196,6 @@ pub struct CudaExecutor {
     residue: bool,
     /// Idle scrubs so far.
     scrubs: u64,
-}
-
-/// Steps by how they ran (see [`CudaExecutor::decode_stats`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DecodeStats {
-    /// Steps launched eagerly (prefill, mixed, or any step with graphs off).
-    pub eager: u64,
-    /// Decode steps run as the padded launch sequence without its graph.
-    pub direct: u64,
-    /// Decode steps that replayed a captured graph.
-    pub replayed: u64,
 }
 
 impl std::fmt::Debug for CudaExecutor {
@@ -1082,7 +1071,7 @@ impl CudaExecutor {
         if direct {
             self.stats.direct += 1;
         } else {
-            self.stats.replayed += 1;
+            self.stats.replay += 1;
         }
         let readback = decode.readback(&self.gpu, rung)?;
         let rows = decode.layout(rung).rows as usize;
@@ -1379,7 +1368,7 @@ impl CudaExecutor {
         match (rung, path) {
             (Some(r), DecodePath::Replay) => {
                 d.graphs.as_ref().expect("a rung").replay(r)?;
-                self.stats.replayed += 1;
+                self.stats.replay += 1;
             }
             _ => {
                 // SAFETY: the table holds the step packed for `layout`, from
