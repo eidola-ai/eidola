@@ -1,3 +1,4 @@
+use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 
 use eidola_common::prompt_rules::ReasoningEffort;
@@ -415,20 +416,14 @@ fn backups(data_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
 /// Overwrite and delete every prefix-cache key, in one transaction: a row left
 /// holding the overwritten key would be sent as one.
 async fn forget_every_cache_key(conn: &Connection) -> Result<(), AppError> {
-    begin_write(conn).await?;
-    let forgotten = async {
+    write_tx(conn, async {
         scrub_cache_keys_where(conn, "1", ()).await?;
         conn.execute("DELETE FROM prefix_cache_key", ())
             .await
             .map_err(AppError::db)?;
-        conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
         Ok(())
-    }
-    .await;
-    if forgotten.is_err() {
-        let _ = conn.execute("ROLLBACK", ()).await;
-    }
-    forgotten
+    })
+    .await
 }
 
 /// Copy the database, at schema `version`, to
@@ -586,6 +581,44 @@ pub(crate) async fn begin_write(conn: &Connection) -> Result<(), AppError> {
         .await
         .map_err(AppError::db)?;
     Ok(())
+}
+
+/// Run `body` in a write transaction: committed if it succeeds, rolled back if
+/// it or the commit fails. `body` works on `conn`, and starts only once the
+/// writer is held.
+///
+/// `body` must not itself take a transaction on `conn`: they do not nest, and
+/// the inner one fails.
+pub(crate) async fn write_tx<T>(
+    conn: &Connection,
+    body: impl Future<Output = Result<T, AppError>>,
+) -> Result<T, AppError> {
+    match write_tx_unless_refused(conn, async { Ok(Ok::<T, Infallible>(body.await?)) }).await? {
+        Ok(done) => Ok(done),
+        Err(never) => match never {},
+    }
+}
+
+/// [`write_tx`] for a body that can also **refuse**: an answer to give, not a
+/// failure, and one that leaves nothing of the body's writes.
+pub(crate) async fn write_tx_unless_refused<T, R>(
+    conn: &Connection,
+    body: impl Future<Output = Result<Result<T, R>, AppError>>,
+) -> Result<Result<T, R>, AppError> {
+    begin_write(conn).await?;
+    let done = match body.await {
+        Ok(Ok(done)) => conn
+            .execute("COMMIT", ())
+            .await
+            .map(|_| Ok(done))
+            .map_err(AppError::db),
+        refused_or_failed => refused_or_failed,
+    };
+    if !matches!(done, Ok(Ok(_))) {
+        // Best effort: the refusal or failure is what the caller is told.
+        let _ = conn.execute("ROLLBACK", ()).await;
+    }
+    done
 }
 
 /// Open a connection with FK enforcement enabled. turso defaults
@@ -811,18 +844,7 @@ async fn ensure_default_participants(conn: &Connection) -> Result<(), AppError> 
 /// unrepresentable instead: there is nothing to detect, so nothing to
 /// misinterpret, and the seed simply stays retryable on the next open.
 async fn ensure_default_template_tx(conn: &Connection, now: i64) -> Result<(), AppError> {
-    begin_write(conn).await?;
-    match ensure_default_template_tx_body(conn, now).await {
-        Ok(()) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(())
-        }
-        Err(e) => {
-            // Best-effort rollback; propagate the original error regardless.
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    write_tx(conn, ensure_default_template_tx_body(conn, now)).await
 }
 
 async fn ensure_default_template_tx_body(conn: &Connection, now: i64) -> Result<(), AppError> {
@@ -1000,20 +1022,11 @@ pub async fn pin_issuer_key_epoch(
         message: "issuer epoch out of range".into(),
     })?;
     let oldest = i64::try_from(oldest_kept).unwrap_or(i64::MAX);
-    begin_write(conn).await?;
-    match pin_issuer_key_epoch_body(conn, backend_id, scope, epoch, issuer_key_id, oldest, now)
-        .await
-    {
-        Ok(pinned) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(pinned)
-        }
-        Err(e) => {
-            // Best-effort rollback; propagate the original error regardless.
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    write_tx(
+        conn,
+        pin_issuer_key_epoch_body(conn, backend_id, scope, epoch, issuer_key_id, oldest, now),
+    )
+    .await
 }
 
 async fn pin_issuer_key_epoch_body(
@@ -1207,8 +1220,7 @@ pub async fn list_pending_issuances(
 /// the spend began. All inputs in one transaction. Returns how many were
 /// released.
 pub async fn release_unsent_spend(conn: &Connection, ids: &[String]) -> Result<usize, AppError> {
-    begin_write(conn).await?;
-    let released = async {
+    write_tx(conn, async {
         let mut n = 0;
         for id in ids {
             n += conn
@@ -1222,18 +1234,8 @@ pub async fn release_unsent_spend(conn: &Connection, ids: &[String]) -> Result<u
                 .map_err(AppError::db)? as usize;
         }
         Ok::<usize, AppError>(n)
-    }
-    .await;
-    match released {
-        Ok(n) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(n)
-        }
-        Err(e) => {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    })
+    .await
 }
 
 /// Mark an issuance the server answered as debiting nothing, so recovery
@@ -1407,9 +1409,8 @@ pub async fn insert_spend_inputs(
     inputs: &[SpendInputRecord<'_>],
     created_at: i64,
 ) -> Result<(), AppError> {
-    begin_write(conn).await?;
-    let group = conn
-        .execute(
+    write_tx(conn, async {
+        conn.execute(
             "INSERT INTO spend_group (id, backend_id, created_at) VALUES (?1, ?2, ?3)",
             (
                 Value::Text(spend_group.to_string()),
@@ -1417,16 +1418,12 @@ pub async fn insert_spend_inputs(
                 Value::Integer(created_at),
             ),
         )
-        .await;
-    if let Err(e) = group {
-        let _ = conn.execute("ROLLBACK", ()).await;
-        return Err(AppError::Database {
+        .await
+        .map_err(|e| AppError::Database {
             message: format!("failed to insert spend group: {e}"),
-        });
-    }
-    for input in inputs {
-        let inserted = conn
-            .execute(
+        })?;
+        for input in inputs {
+            conn.execute(
                 "INSERT INTO pre_credential (id, backend_id, type, credential_nonce, \
                      issuer_key_id, data, credits, spend_amount, spend_proof_data, spend_group, \
                      created_at) \
@@ -1443,16 +1440,14 @@ pub async fn insert_spend_inputs(
                     Value::Text(backend_id.to_string()),
                 ),
             )
-            .await;
-        if let Err(e) = inserted {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            return Err(AppError::Database {
+            .await
+            .map_err(|e| AppError::Database {
                 message: format!("failed to insert refund pre_credential: {e}"),
-            });
+            })?;
         }
-    }
-    conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 /// One spend of one credential, its own request's only input.
@@ -1894,8 +1889,7 @@ pub async fn link_account(
     secret: &str,
     now: i64,
 ) -> Result<bool, AppError> {
-    begin_write(conn).await?;
-    let linked = async {
+    write_tx(conn, async {
         conn.execute(
             "INSERT OR IGNORE INTO backend_account (backend_id, updated_at) VALUES (?1, ?2)",
             (Value::Text(backend_id.to_string()), Value::Integer(now)),
@@ -1916,18 +1910,8 @@ pub async fn link_account(
             .await
             .map_err(AppError::db)?;
         Ok::<bool, AppError>(changed == 1)
-    }
-    .await;
-    match linked {
-        Ok(linked) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(linked)
-        }
-        Err(e) => {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    })
+    .await
 }
 
 /// Unlink `backend_id`'s account. Returns whether one was linked.
@@ -2032,17 +2016,7 @@ pub async fn backend_holdings(
 /// left with only a domain-separator override goes with the old
 /// configuration. Decided in one `BEGIN IMMEDIATE`.
 pub async fn insert_backend(conn: &Connection, row: &BackendRow) -> Result<(), AppError> {
-    begin_write(conn).await?;
-    match insert_backend_body(conn, row).await {
-        Ok(()) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(())
-        }
-        Err(e) => {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    write_tx(conn, insert_backend_body(conn, row)).await
 }
 
 async fn insert_backend_body(conn: &Connection, row: &BackendRow) -> Result<(), AppError> {
@@ -2351,22 +2325,14 @@ pub async fn remove_backend(
     held: crate::backends::Removal,
     now: i64,
 ) -> Result<RemovalOutcome, AppError> {
-    begin_write(conn).await?;
-    match remove_backend_tx_body(conn, id, held, now).await {
-        Ok(outcome) => {
-            if matches!(outcome, RemovalOutcome::Removed { .. }) {
-                conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            } else {
-                let _ = conn.execute("ROLLBACK", ()).await;
-            }
-            Ok(outcome)
-        }
-        Err(e) => {
-            // Best-effort rollback; propagate the original error regardless.
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    let removal = write_tx_unless_refused(conn, async {
+        Ok(match remove_backend_tx_body(conn, id, held, now).await? {
+            removed @ RemovalOutcome::Removed { .. } => Ok(removed),
+            refused => Err(refused),
+        })
+    })
+    .await?;
+    Ok(removal.unwrap_or_else(|refused| refused))
 }
 
 /// What [`remove_backend`] did.
@@ -2778,32 +2744,24 @@ pub(crate) async fn claim_prefix_cache_key(
     carrying: Option<crate::prefix_cache::KeyIdentity>,
     now: i64,
 ) -> Result<ClaimOutcome, AppError> {
-    begin_write(conn).await?;
-    let claimed = claim_prefix_cache_key_body(
+    let (claimed, replaced) = write_tx(
         conn,
-        space_id,
-        participant_id,
-        selection,
-        weights,
-        scope,
-        carrying,
-        now,
+        claim_prefix_cache_key_body(
+            conn,
+            space_id,
+            participant_id,
+            selection,
+            weights,
+            scope,
+            carrying,
+            now,
+        ),
     )
-    .await;
-    match claimed {
-        Ok((claimed, replaced)) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            if replaced {
-                truncate_log_after_forgetting_keys(conn).await;
-            }
-            Ok(claimed)
-        }
-        Err(e) => {
-            // Best-effort rollback; propagate the original error regardless.
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
+    .await?;
+    if replaced {
+        truncate_log_after_forgetting_keys(conn).await;
     }
+    Ok(claimed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3615,18 +3573,7 @@ pub(crate) async fn discard_space_if_pristine(
     conn: &Connection,
     space_id: &str,
 ) -> Result<bool, AppError> {
-    begin_write(conn).await?;
-    match discard_space_if_pristine_body(conn, space_id).await {
-        Ok(discarded) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(discarded)
-        }
-        Err(e) => {
-            // Best-effort rollback; propagate the original error regardless.
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    write_tx(conn, discard_space_if_pristine_body(conn, space_id)).await
 }
 
 async fn discard_space_if_pristine_body(
@@ -4446,21 +4393,7 @@ pub(crate) async fn spawn_subspace_tx(
     conn: &Connection,
     plan: &SubspacePlan<'_>,
 ) -> Result<Result<String, SpawnRefusal>, AppError> {
-    begin_write(conn).await?;
-    match spawn_subspace_tx_body(conn, plan).await {
-        Ok(Ok(title)) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(Ok(title))
-        }
-        Ok(Err(refusal)) => {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Ok(Err(refusal))
-        }
-        Err(e) => {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    write_tx_unless_refused(conn, spawn_subspace_tx_body(conn, plan)).await
 }
 
 async fn spawn_subspace_tx_body(
@@ -5347,18 +5280,7 @@ pub(crate) async fn promote_participant_tx(
     conn: &Connection,
     promotion: &Promotion<'_>,
 ) -> Result<(), AppError> {
-    begin_write(conn).await?;
-    match promote_participant_tx_body(conn, promotion).await {
-        Ok(()) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(())
-        }
-        Err(e) => {
-            // Best-effort rollback; propagate the original error regardless.
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    write_tx(conn, promote_participant_tx_body(conn, promotion)).await
 }
 
 async fn promote_participant_tx_body(
@@ -5594,26 +5516,18 @@ pub(crate) async fn grant_space_membership_tx(
     notebook_space_id: &str,
     now: i64,
 ) -> Result<GrantOutcome, AppError> {
-    begin_write(conn).await?;
-    let body = grant_space_membership_tx_body(
+    write_tx(
         conn,
-        space_id,
-        participant_id,
-        role,
-        notebook_space_id,
-        now,
+        grant_space_membership_tx_body(
+            conn,
+            space_id,
+            participant_id,
+            role,
+            notebook_space_id,
+            now,
+        ),
     )
-    .await;
-    match body {
-        Ok(outcome) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(outcome)
-        }
-        Err(e) => {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    .await
 }
 
 /// Join a global into a space and answer with the membership **as of the
@@ -5633,8 +5547,7 @@ pub(crate) async fn join_space_participant_tx(
     role: &str,
     now: i64,
 ) -> Result<Option<(bool, EffectiveParticipantRow)>, AppError> {
-    begin_write(conn).await?;
-    let body = async {
+    write_tx(conn, async {
         // A sub-space has exactly one owner and it is minted with the room.
         refuse_second_subspace_owner(conn, space_id, role, participant_id).await?;
         let joined = ensure_space_participant(conn, space_id, participant_id, role, now).await?;
@@ -5643,18 +5556,8 @@ pub(crate) async fn join_space_participant_tx(
             .into_iter()
             .find(|m| m.participant_id == participant_id);
         Ok::<_, AppError>(member.map(|m| (joined, m)))
-    }
-    .await;
-    match body {
-        Ok(found) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(found)
-        }
-        Err(e) => {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    })
+    .await
 }
 
 /// What the grant did **and what it left behind** — the membership as of the
@@ -5933,27 +5836,16 @@ pub(crate) async fn retire_participant_tx(
     participant_id: &str,
     now: i64,
 ) -> Result<Retirement, AppError> {
-    begin_write(conn).await?;
-    match async {
+    let (retirement, forgotten) = write_tx(conn, async {
         let done = retire_participant_tx_body(conn, participant_id, now).await?;
         let forgotten = forget_unsendable_cache_keys(conn).await?;
         Ok((done, forgotten))
+    })
+    .await?;
+    if forgotten > 0 {
+        truncate_log_after_forgetting_keys(conn).await;
     }
-    .await
-    {
-        Ok((retirement, forgotten)) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            if forgotten > 0 {
-                truncate_log_after_forgetting_keys(conn).await;
-            }
-            Ok(retirement)
-        }
-        Err(e) => {
-            // Best-effort rollback; propagate the original error regardless.
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    Ok(retirement)
 }
 
 async fn retire_participant_tx_body(
@@ -6708,26 +6600,16 @@ pub(crate) async fn remove_space_participant_tx(
     participant_id: &str,
     now: i64,
 ) -> Result<SpaceDeparture, AppError> {
-    begin_write(conn).await?;
-    match async {
+    let (outcome, forgotten) = write_tx(conn, async {
         let done = remove_space_participant_tx_body(conn, space_id, participant_id, now).await?;
         let forgotten = forget_unsendable_cache_keys(conn).await?;
         Ok((done, forgotten))
+    })
+    .await?;
+    if forgotten > 0 {
+        truncate_log_after_forgetting_keys(conn).await;
     }
-    .await
-    {
-        Ok((outcome, forgotten)) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            if forgotten > 0 {
-                truncate_log_after_forgetting_keys(conn).await;
-            }
-            Ok(outcome)
-        }
-        Err(e) => {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    Ok(outcome)
 }
 
 async fn remove_space_participant_tx_body(
@@ -7307,17 +7189,11 @@ pub(crate) async fn create_template_tx(
     participants: &[Persona],
     now: i64,
 ) -> Result<(), AppError> {
-    begin_write(conn).await?;
-    match create_template_tx_body(conn, id, title, cascade_limit, participants, now).await {
-        Ok(()) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(())
-        }
-        Err(e) => {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    write_tx(
+        conn,
+        create_template_tx_body(conn, id, title, cascade_limit, participants, now),
+    )
+    .await
 }
 
 async fn create_template_tx_body(
@@ -7377,18 +7253,11 @@ pub(crate) async fn update_template_tx(
     participants: Option<&[Persona]>,
     now: i64,
 ) -> Result<(), AppError> {
-    begin_write(conn).await?;
-    match update_template_tx_body(conn, id, title, cascade_limit, participants, now).await {
-        Ok(()) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(())
-        }
-        Err(e) => {
-            // Best-effort rollback; propagate the original error regardless.
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    write_tx(
+        conn,
+        update_template_tx_body(conn, id, title, cascade_limit, participants, now),
+    )
+    .await
 }
 
 async fn update_template_tx_body(
@@ -7454,19 +7323,11 @@ pub(crate) async fn instantiate_template(
     linkability: &str,
     now: i64,
 ) -> Result<(), AppError> {
-    begin_write(conn).await?;
-    match instantiate_template_body(conn, template_id, new_space_id, title, linkability, now).await
-    {
-        Ok(()) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(())
-        }
-        Err(e) => {
-            // Best-effort rollback; propagate the original error regardless.
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    write_tx(
+        conn,
+        instantiate_template_body(conn, template_id, new_space_id, title, linkability, now),
+    )
+    .await
 }
 
 async fn instantiate_template_body(
@@ -7577,17 +7438,11 @@ pub(crate) async fn template_from_space_tx(
     new_template_id: &str,
     now: i64,
 ) -> Result<(), AppError> {
-    begin_write(conn).await?;
-    match template_from_space_tx_body(conn, space_id, title, new_template_id, now).await {
-        Ok(()) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(())
-        }
-        Err(e) => {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    write_tx(
+        conn,
+        template_from_space_tx_body(conn, space_id, title, new_template_id, now),
+    )
+    .await
 }
 
 async fn template_from_space_tx_body(
@@ -7739,18 +7594,7 @@ pub(crate) async fn post_tx(
     conn: &Connection,
     plan: &PostPlan<'_>,
 ) -> Result<PostOutcome, AppError> {
-    begin_write(conn).await?;
-    match post_tx_body(conn, plan).await {
-        Ok(outcome) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(outcome)
-        }
-        Err(e) => {
-            // Best-effort rollback; propagate the original error regardless.
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    write_tx(conn, post_tx_body(conn, plan)).await
 }
 
 async fn post_tx_body(conn: &Connection, plan: &PostPlan<'_>) -> Result<PostOutcome, AppError> {
@@ -7869,18 +7713,7 @@ pub(crate) async fn edit_post_tx(
     conn: &Connection,
     plan: &EditPostPlan<'_>,
 ) -> Result<bool, AppError> {
-    begin_write(conn).await?;
-    match edit_post_tx_body(conn, plan).await {
-        Ok(drafts) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(drafts)
-        }
-        Err(e) => {
-            // Best-effort rollback; propagate the original error regardless.
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    write_tx(conn, edit_post_tx_body(conn, plan)).await
 }
 
 async fn edit_post_tx_body(conn: &Connection, plan: &EditPostPlan<'_>) -> Result<bool, AppError> {
@@ -10953,27 +10786,16 @@ pub(crate) async fn archive_space_tx(
     space_id: &str,
     archived_at: i64,
 ) -> Result<Vec<String>, AppError> {
-    begin_write(conn).await?;
-    match async {
+    let (archived, forgotten) = write_tx(conn, async {
         let done = archive_space_tx_body(conn, space_id, archived_at).await?;
         let forgotten = forget_unsendable_cache_keys(conn).await?;
         Ok((done, forgotten))
+    })
+    .await?;
+    if forgotten > 0 {
+        truncate_log_after_forgetting_keys(conn).await;
     }
-    .await
-    {
-        Ok((archived, forgotten)) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            if forgotten > 0 {
-                truncate_log_after_forgetting_keys(conn).await;
-            }
-            Ok(archived)
-        }
-        Err(e) => {
-            // Best-effort rollback; propagate the original error regardless.
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    Ok(archived)
 }
 
 async fn archive_space_tx_body(
@@ -11876,18 +11698,7 @@ pub async fn set_proxy_backend(
         .map_err(AppError::db)?;
         return Ok(ExposureWrite::Applied);
     }
-    begin_write(conn).await?;
-    match expose_proxy_backend_tx_body(conn, backend_id, now).await {
-        Ok(wrote) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(wrote)
-        }
-        Err(e) => {
-            // Best-effort rollback; propagate the original error regardless.
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    write_tx(conn, expose_proxy_backend_tx_body(conn, backend_id, now)).await
 }
 
 async fn expose_proxy_backend_tx_body(
@@ -16491,6 +16302,94 @@ mod tests {
             .unwrap();
         assert_eq!(tmpl.title, "Orig");
         assert_eq!(tmpl.cascade_limit, 4);
+    }
+
+    #[tokio::test]
+    async fn a_write_transaction_keeps_only_what_succeeded() {
+        let db = open_memory_fresh().await;
+        let conn = fk_conn(&db).await;
+        let template = |id: &'static str| insert_space_template(&conn, id, "T", 4, None, 1);
+
+        write_tx(&conn, template("kept")).await.unwrap();
+        let failed: Result<(), AppError> = write_tx(&conn, async {
+            template("failed").await?;
+            Err(AppError::Config {
+                message: "no".into(),
+            })
+        })
+        .await;
+        assert!(matches!(failed, Err(AppError::Config { .. })));
+        let refused = write_tx_unless_refused(&conn, async {
+            template("refused").await?;
+            Ok(Err::<(), _>("refused"))
+        })
+        .await
+        .unwrap();
+        assert_eq!(refused, Err("refused"));
+        // They do not nest: the inner one fails, and takes the outer with it.
+        write_tx(&conn, async {
+            template("outer").await?;
+            write_tx(&conn, template("inner")).await
+        })
+        .await
+        .expect_err("a transaction inside a transaction");
+        // The connection is out of every one of them, and writes again.
+        write_tx(&conn, template("last")).await.unwrap();
+
+        for (id, stands) in [
+            ("kept", true),
+            ("failed", false),
+            ("refused", false),
+            ("outer", false),
+            ("inner", false),
+            ("last", true),
+        ] {
+            let found = get_space_template(&conn, id).await.unwrap().is_some();
+            assert_eq!(found, stands, "{id}");
+        }
+    }
+
+    /// REGRESSION: a commit that failed left the connection inside its
+    /// transaction, so every later write on it failed too. A deferred foreign
+    /// key is checked by the commit itself.
+    #[tokio::test]
+    async fn a_commit_that_fails_is_rolled_back() {
+        let db = open_memory_fresh().await;
+        let conn = fk_conn(&db).await;
+        for sql in [
+            "CREATE TABLE owner (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE owned (owner_id INTEGER \
+             REFERENCES owner(id) DEFERRABLE INITIALLY DEFERRED)",
+        ] {
+            conn.execute(sql, ()).await.unwrap();
+        }
+        let own = |id: i64| {
+            let conn = conn.clone();
+            async move {
+                conn.execute("INSERT INTO owned VALUES (?1)", (id,))
+                    .await
+                    .map_err(AppError::db)
+            }
+        };
+        write_tx(&conn, async {
+            own(1).await.expect("the insert itself is allowed");
+            Ok(())
+        })
+        .await
+        .expect_err("the commit finds no such owner");
+
+        write_tx(&conn, async {
+            conn.execute("INSERT INTO owner VALUES (2)", ())
+                .await
+                .map_err(AppError::db)?;
+            own(2).await
+        })
+        .await
+        .expect("the connection writes again");
+        let mut rows = conn.query("SELECT owner_id FROM owned", ()).await.unwrap();
+        let row = rows.next().await.unwrap().expect("the second row");
+        assert_eq!(row.get::<i64>(0).unwrap(), 2);
+        assert!(rows.next().await.unwrap().is_none(), "the first is gone");
     }
 
     /// REGRESSION: a template whose creation failed partway stayed, listed and

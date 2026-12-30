@@ -348,17 +348,7 @@ impl Inner {
             _ => {}
         }
         let conn = self.db_conn().await?;
-        db::begin_write(&conn).await?;
-        let saved = match save_body(&conn, draft, now_ms()).await {
-            Ok(saved) => {
-                conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-                saved
-            }
-            Err(e) => {
-                let _ = conn.execute("ROLLBACK", ()).await;
-                return Err(e);
-            }
-        };
+        let saved = db::write_tx(&conn, save_body(&conn, draft, now_ms())).await?;
         if saved {
             marks.insert(draft.id.clone(), DraftMark::Saved(draft.revision));
             drop(marks);

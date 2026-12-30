@@ -477,19 +477,11 @@ impl Inner {
         prior: Option<&db::BranchSummaryRow>,
         summary: &str,
     ) -> Result<bool, AppError> {
-        db::begin_write(conn).await?;
-        let written = Self::write_branch_summary(conn, space_id, model, key, prior, summary).await;
-        match written {
-            Ok(written) => {
-                conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-                Ok(written)
-            }
-            Err(e) => {
-                // Best-effort rollback; the original error is the one to report.
-                let _ = conn.execute("ROLLBACK", ()).await;
-                Err(e)
-            }
-        }
+        db::write_tx(
+            conn,
+            Self::write_branch_summary(conn, space_id, model, key, prior, summary),
+        )
+        .await
     }
 
     /// The writes [`Self::commit_branch_summary`] makes inside its transaction.

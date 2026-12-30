@@ -1274,8 +1274,7 @@ impl Inner {
         // cleanup, and a failure in either leaves both as they were and is
         // reported with nothing to announce. A write that changed nothing
         // keeps every key.
-        db::begin_write(&conn).await?;
-        let written = async {
+        let (updated, forgotten) = db::write_tx(&conn, async {
             let updated = db::update_backend_config(
                 &conn,
                 id,
@@ -1320,18 +1319,8 @@ impl Inner {
                 true,
                 db::forget_cache_keys_outside(&conn, id, &domain).await?,
             ))
-        }
-        .await;
-        let (updated, forgotten) = match written {
-            Ok(done) => {
-                conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-                done
-            }
-            Err(e) => {
-                let _ = conn.execute("ROLLBACK", ()).await;
-                return Err(e);
-            }
-        };
+        })
+        .await?;
         if !updated {
             return Err(AppError::NotConfigured {
                 message: format!("no backend named `{id}` is configured"),
@@ -1390,8 +1379,7 @@ impl Inner {
         // of this setting as much as of its row.
         let _config = self.lock_eidola_configs().await?;
         let conn = self.db_conn().await?;
-        db::begin_write(&conn).await?;
-        let written = async {
+        let written = db::write_tx(&conn, async {
             if transport_default(&conn).await? == transport {
                 return Ok(None);
             }
@@ -1400,21 +1388,10 @@ impl Inner {
             Ok(Some(
                 forget_keys_outside_current_domains(&conn, &before).await?,
             ))
-        }
-        .await;
-        let (forgotten, moved) = match written {
-            Ok(Some(done)) => {
-                conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-                done
-            }
-            Ok(None) => {
-                let _ = conn.execute("ROLLBACK", ()).await;
-                return Ok(());
-            }
-            Err(e) => {
-                let _ = conn.execute("ROLLBACK", ()).await;
-                return Err(e);
-            }
+        })
+        .await?;
+        let Some((forgotten, moved)) = written else {
+            return Ok(());
         };
         for backend in &moved {
             self.client_pool.retire_backend(backend);

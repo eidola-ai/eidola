@@ -3884,24 +3884,14 @@ impl Inner {
                     EidolaResolved::from_row(&row.id, Some(&row), &network)?.cache_trust_domain();
                 domains.push((row.id, domain));
             }
-            db::begin_write(&conn).await?;
-            let forget = async {
+            let forgotten = db::write_tx(&conn, async {
                 let mut n = db::forget_cache_keys_of_gone_backends(&conn).await?;
                 for (backend, domain) in &domains {
                     n += db::forget_cache_keys_outside(&conn, backend, domain).await?;
                 }
-                Ok::<u64, AppError>(n)
-            };
-            let forgotten = match forget.await {
-                Ok(n) => {
-                    conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-                    n
-                }
-                Err(e) => {
-                    let _ = conn.execute("ROLLBACK", ()).await;
-                    return Err(e);
-                }
-            };
+                Ok(n)
+            })
+            .await?;
             if forgotten > 0 {
                 db::truncate_log_after_forgetting_keys(&conn).await;
             }

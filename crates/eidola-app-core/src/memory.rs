@@ -637,11 +637,10 @@ impl Inner {
         // read-then-write window; asked in there, no retirement can commit
         // between the question and the answer, and a refusal leaves nothing at
         // all (Codex review, PR #279). And the transaction reserves the
-        // writer before that read (`db::begin_write`): a deferred one would
+        // writer before that read (`db::write_tx`): a deferred one would
         // read, lose the race to a retirement committing meanwhile, and fail
         // its first write on a stale snapshot rather than wait its turn.
-        db::begin_write(&conn).await?;
-        let written: Result<Option<usize>, AppError> = async {
+        let written = db::write_tx(&conn, async {
             if !db::participant_is_live(&conn, owner_participant_id).await? {
                 return Ok(None);
             }
@@ -722,21 +721,10 @@ impl Inner {
                 }
             };
             Ok(Some(blocks))
-        }
-        .await;
-        let blocks = match written {
-            Ok(Some(blocks)) => {
-                conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-                blocks
-            }
-            Ok(None) => {
-                let _ = conn.execute("ROLLBACK", ()).await;
-                return Ok(MemoryOutcome::Refused(MemoryRefusal::OwnerRetired));
-            }
-            Err(e) => {
-                let _ = conn.execute("ROLLBACK", ()).await;
-                return Err(e);
-            }
+        })
+        .await?;
+        let Some(blocks) = written else {
+            return Ok(MemoryOutcome::Refused(MemoryRefusal::OwnerRetired));
         };
 
         // A durable commit — the residence space's trail gained an action.
