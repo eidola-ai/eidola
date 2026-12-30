@@ -16,6 +16,23 @@ fn parse(text: &str) -> Result<Row, String> {
     file::parse(FIXTURE_PATH, text.as_bytes())
 }
 
+/// The cached-input rate a row sells, if it sells one.
+fn cached_rate(row: &Row) -> Option<f64> {
+    match row.price {
+        file::Price::PerToken {
+            cached_input_per_m, ..
+        } => cached_input_per_m,
+        file::Price::PerRequest { .. } => None,
+    }
+}
+
+fn prompt_tiers(row: &Row) -> &[file::PromptTier] {
+    match &row.price {
+        file::Price::PerToken { prompt_tiers, .. } => prompt_tiers,
+        file::Price::PerRequest { .. } => &[],
+    }
+}
+
 fn fixture() -> Row {
     parse(FIXTURE).unwrap()
 }
@@ -49,10 +66,11 @@ fn the_fixture_parses_whole() {
         row.price,
         file::Price::PerToken {
             input_per_m: 1.80,
-            output_per_m: 5.75
+            output_per_m: 5.75,
+            cached_input_per_m: Some(0.45),
+            prompt_tiers: vec![],
         }
     );
-    assert_eq!(row.cached_input_per_m, Some(0.45));
     assert_eq!(row.lifecycle, Lifecycle::Current);
 }
 
@@ -267,7 +285,7 @@ fn display_capabilities_and_price_are_complete() {
     );
     // A cached rate sits beside a per-token price, at most its input price.
     let uncached = edit(FIXTURE, "cached_input_per_m = 0.45\n", "");
-    assert_eq!(parse(&uncached).unwrap().cached_input_per_m, None);
+    assert_eq!(cached_rate(&parse(&uncached).unwrap()), None);
     let above = edit(
         FIXTURE,
         "cached_input_per_m = 0.45",
@@ -279,7 +297,7 @@ fn display_capabilities_and_price_are_complete() {
         "cached_input_per_m = 0.45",
         "cached_input_per_m = 1.80",
     );
-    assert_eq!(parse(&at_input).unwrap().cached_input_per_m, Some(1.80));
+    assert_eq!(cached_rate(&parse(&at_input).unwrap()), Some(1.80));
     let negative_cached = edit(
         FIXTURE,
         "cached_input_per_m = 0.45",
@@ -396,7 +414,7 @@ fn rows_and_pins_bind_one_to_one() {
     let row = fixture();
     let pin = PinView {
         sha256: FIXTURE_SHA,
-        architecture: Architecture::MimoV26Flash,
+        architecture: Some(Architecture::MimoV26Flash),
         repo: "example/fixture-flash",
         revision: "4444444444444444444444444444444444444444",
         prompt_cache: true,
@@ -426,7 +444,7 @@ fn rows_and_pins_bind_one_to_one() {
     );
     // The pin's sidecar and the row agree on architecture and source.
     let other_arch = PinView {
-        architecture: Architecture::MimoV26Pro,
+        architecture: Some(Architecture::MimoV26Pro),
         ..pin
     };
     assert!(
@@ -434,6 +452,12 @@ fn rows_and_pins_bind_one_to_one() {
             .unwrap_err()
             .contains("deployment.json")
     );
+    // A reader whose pins state no architecture binds the hash and source.
+    let unstated = PinView {
+        architecture: None,
+        ..pin
+    };
+    assert!(file::check_binding(std::slice::from_ref(&row), &[unstated]).is_ok());
     let other_source = PinView {
         revision: "5555555555555555555555555555555555555555",
         ..pin
@@ -449,14 +473,20 @@ fn rows_and_pins_bind_one_to_one() {
         prompt_cache: false,
         ..pin
     };
-    assert!(row.cached_input_per_m.is_some());
+    assert!(cached_rate(&row).is_some());
     assert!(
         file::check_binding(std::slice::from_ref(&row), &[uncached])
             .unwrap_err()
             .contains("no prompt cache")
     );
     let mut unpriced = row.clone();
-    unpriced.cached_input_per_m = None;
+    let file::Price::PerToken {
+        cached_input_per_m, ..
+    } = &mut unpriced.price
+    else {
+        panic!("the fixture is priced per token")
+    };
+    *cached_input_per_m = None;
     assert!(file::check_binding(std::slice::from_ref(&unpriced), &[uncached]).is_ok());
 }
 
@@ -627,17 +657,17 @@ fn with_tiers(thresholds: &[u64]) -> String {
 
 #[test]
 fn prompt_tiers_are_complete_bounded_and_strictly_ordered() {
-    assert!(fixture().prompt_tiers.is_empty());
+    assert!(prompt_tiers(&fixture()).is_empty());
     for thresholds in [vec![1], vec![200_001, 1_048_576]] {
         let row = parse(&with_tiers(&thresholds)).unwrap();
         assert_eq!(
-            row.prompt_tiers
+            prompt_tiers(&row)
                 .iter()
                 .map(|t| t.prompt_tokens_gte)
                 .collect::<Vec<_>>(),
             thresholds
         );
-        assert_eq!(row.prompt_tiers[0].cached_input_per_m, Some(0.9));
+        assert_eq!(prompt_tiers(&row)[0].cached_input_per_m, Some(0.9));
     }
     for thresholds in [&[0][..], &[1_048_577], &[100, 100], &[200, 100], &[1, 2, 3]] {
         assert!(

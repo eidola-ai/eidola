@@ -395,16 +395,12 @@ fn engine_pins(workspace_root: &Path, rows: &[eidola_common::model_catalog::Row]
         .models
         .iter()
         .map(|(sha256, deployments)| {
-            let row = rows.iter().find(|r| r.sha256 == *sha256);
             catalog::PinView {
                 sha256,
                 // The architecture a deployment states is its sidecar's, which
                 // the gateway's build compares with the row; this side binds
                 // the hash and the source.
-                architecture: row.map_or(
-                    eidola_common::architecture::Architecture::MimoV26Flash,
-                    |r| r.architecture,
-                ),
+                architecture: None,
                 repo: &deployments[0].weights.repo,
                 revision: &deployments[0].weights.revision,
                 prompt_cache: deployments[0].prompt_cache.enabled,
@@ -424,6 +420,9 @@ fn engine_pins(workspace_root: &Path, rows: &[eidola_common::model_catalog::Row]
         path
     )
     .unwrap();
+    let modalities = |list: &[catalog::Modality]| -> Vec<&'static str> {
+        list.iter().map(|m| m.as_str()).collect()
+    };
     out.push_str("pub const ENGINE_MODELS: &[EngineModel] = &[\n");
     for row in rows.iter().filter(|r| !r.lifecycle.is_retired()) {
         let cache = &file.models[&row.sha256][0].prompt_cache;
@@ -444,11 +443,11 @@ fn engine_pins(workspace_root: &Path, rows: &[eidola_common::model_catalog::Row]
             row.architecture.name(),
             row.context_length,
             row.max_output_tokens,
-            row.output_budget_class,
+            row.output_budget_class.as_str(),
             row.tool_calling,
             row.reasoning,
-            row.input_modalities,
-            row.output_modalities,
+            modalities(&row.input_modalities),
+            modalities(&row.output_modalities),
             prompt_cache,
         )
         .unwrap();

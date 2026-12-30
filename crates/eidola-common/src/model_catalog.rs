@@ -76,21 +76,48 @@ pub struct Row {
     pub context_length: u64,
     pub tool_calling: bool,
     pub reasoning: bool,
-    /// `text`, `image` or `audio`.
-    pub input_modalities: Vec<String>,
-    pub output_modalities: Vec<String>,
+    pub input_modalities: Vec<Modality>,
+    pub output_modalities: Vec<Modality>,
     pub max_output_tokens: Option<u64>,
-    /// `standard` or `reasoning`.
-    pub output_budget_class: String,
+    pub output_budget_class: OutputBudgetClass,
     pub price: Price,
-    /// What a prompt token declared cached costs, USD per million, where the
-    /// row sells one: only beside a per-token price, and no
-    /// higher than its input price. `None` means a request to this model
-    /// cannot declare a cached prefix.
-    pub cached_input_per_m: Option<f64>,
-    /// Whole-request rates at inclusive real prompt lengths, in increasing order.
-    pub prompt_tiers: Vec<PromptTier>,
     pub lifecycle: Lifecycle,
+}
+
+/// A kind of content a model reads or writes, as the file spells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Modality {
+    Text,
+    Image,
+    Audio,
+}
+
+impl Modality {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Modality::Text => "text",
+            Modality::Image => "image",
+            Modality::Audio => "audio",
+        }
+    }
+}
+
+/// Which public output-budget ladder a model draws from, as the file spells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputBudgetClass {
+    Standard,
+    Reasoning,
+}
+
+impl OutputBudgetClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            OutputBudgetClass::Standard => "standard",
+            OutputBudgetClass::Reasoning => "reasoning",
+        }
+    }
 }
 
 /// Rates in USD per million tokens at an inclusive real-prompt-token threshold.
@@ -114,10 +141,22 @@ pub struct WeightsFile {
 }
 
 /// A row's price, in USD.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Price {
-    PerToken { input_per_m: f64, output_per_m: f64 },
-    PerRequest { usd: f64 },
+    PerToken {
+        input_per_m: f64,
+        output_per_m: f64,
+        /// What a prompt token declared cached costs, where the row sells one:
+        /// no higher than `input_per_m`. `None` means a request to this model
+        /// cannot declare a cached prefix.
+        cached_input_per_m: Option<f64>,
+        /// Whole-request rates at inclusive real prompt lengths, in increasing
+        /// order.
+        prompt_tiers: Vec<PromptTier>,
+    },
+    PerRequest {
+        usd: f64,
+    },
 }
 
 /// Whether a row is served.
@@ -168,10 +207,10 @@ struct RawCapabilities {
     context_length: u64,
     tool_calling: bool,
     reasoning: bool,
-    input_modalities: Vec<String>,
-    output_modalities: Vec<String>,
+    input_modalities: Vec<Modality>,
+    output_modalities: Vec<Modality>,
     max_output_tokens: Option<u64>,
-    output_budget_class: String,
+    output_budget_class: OutputBudgetClass,
 }
 
 #[derive(Deserialize)]
@@ -191,9 +230,6 @@ struct RawLifecycle {
     status: String,
     retire_after: Option<String>,
 }
-
-const MODALITIES: [&str; 3] = ["text", "image", "audio"];
-const BUDGET_CLASSES: [&str; 2] = ["standard", "reasoning"];
 
 /// Whether `path` is a catalog file's path: `models/<family>/<label>.toml`,
 /// each component `[a-z0-9][a-z0-9._-]*`.
@@ -321,93 +357,26 @@ pub fn parse(path: &str, bytes: &[u8]) -> Result<Row, String> {
         ("output_modalities", &caps.output_modalities),
     ] {
         for (i, m) in list.iter().enumerate() {
-            if !MODALITIES.contains(&m.as_str()) {
+            if list[..i].contains(m) {
                 return Err(at(&format!(
-                    "capabilities.{field}: {m:?} is not one of {MODALITIES:?}"
+                    "capabilities.{field}: {:?} is listed twice",
+                    m.as_str()
                 )));
             }
-            if list[..i].contains(m) {
-                return Err(at(&format!("capabilities.{field}: {m:?} is listed twice")));
-            }
         }
-        if !list.iter().any(|m| m == "text") {
+        if !list.contains(&Modality::Text) {
             return Err(at(&format!(
                 "capabilities.{field} must include text: every row is a chat model"
             )));
         }
     }
-    if !BUDGET_CLASSES.contains(&caps.output_budget_class.as_str()) {
-        return Err(at(&format!(
-            "capabilities.output_budget_class must be one of {BUDGET_CLASSES:?}"
-        )));
-    }
 
-    let usable = |v: f64| v.is_finite() && v >= 0.0;
-    let price = match (
-        raw.price.input_per_m,
-        raw.price.output_per_m,
-        raw.price.per_request,
-    ) {
-        (Some(input), Some(output), None) if usable(input) && usable(output) => Price::PerToken {
-            input_per_m: input,
-            output_per_m: output,
-        },
-        (None, None, Some(usd)) if usable(usd) => Price::PerRequest { usd },
-        _ => {
-            return Err(at(
-                "price is input_per_m and output_per_m, or per_request alone, each finite and \
-                 non-negative (USD)",
-            ));
-        }
-    };
-    let cached_input_per_m = match (raw.price.cached_input_per_m, price) {
-        (None, _) => None,
-        (Some(cached), Price::PerToken { input_per_m, .. })
-            if usable(cached) && cached <= input_per_m =>
-        {
-            Some(cached)
-        }
-        _ => {
-            return Err(at(
-                "price.cached_input_per_m belongs to a per-token price, finite, non-negative \
-                 and no higher than input_per_m",
-            ));
-        }
-    };
+    let price = check_price(raw.price, caps.context_length).map_err(|e| at(&e))?;
     if matches!(price, Price::PerToken { .. }) && caps.max_output_tokens.is_none() {
         return Err(at(
             "a token-priced row declares capabilities.max_output_tokens: it bounds the \
              completion a request is held and served for",
         ));
-    }
-
-    let prompt_tiers = raw.price.prompt_tiers;
-    if prompt_tiers.len() > 2
-        || (!prompt_tiers.is_empty() && !matches!(price, Price::PerToken { .. }))
-    {
-        return Err(at(
-            "price.prompt_tiers takes at most two tiers, only beside a per-token price",
-        ));
-    }
-    let mut previous = 0;
-    for tier in &prompt_tiers {
-        if tier.prompt_tokens_gte <= previous || tier.prompt_tokens_gte > caps.context_length {
-            return Err(at(
-                "price.prompt_tiers thresholds must be positive, strictly increasing and within context_length",
-            ));
-        }
-        if !usable(tier.input_per_m)
-            || !usable(tier.output_per_m)
-            || tier.cached_input_per_m.is_some() != cached_input_per_m.is_some()
-            || tier
-                .cached_input_per_m
-                .is_some_and(|cached| !usable(cached) || cached > tier.input_per_m)
-        {
-            return Err(at(
-                "price.prompt_tiers rates must be finite and non-negative; cached_input_per_m must match the base price's availability and be no higher than input_per_m",
-            ));
-        }
-        previous = tier.prompt_tokens_gte;
     }
 
     let lifecycle = match (raw.lifecycle.status.as_str(), raw.lifecycle.retire_after) {
@@ -455,11 +424,76 @@ pub fn parse(path: &str, bytes: &[u8]) -> Result<Row, String> {
         max_output_tokens: caps.max_output_tokens,
         output_budget_class: caps.output_budget_class,
         price,
-        cached_input_per_m,
-        prompt_tiers,
         lifecycle,
     })
 }
+
+/// A row's price, its rates and tiers checked against each other and the
+/// row's context window.
+fn check_price(raw: RawPrice, context_length: u64) -> Result<Price, String> {
+    let usable = |v: f64| v.is_finite() && v >= 0.0;
+    let (input_per_m, output_per_m) = match (raw.input_per_m, raw.output_per_m, raw.per_request) {
+        (Some(input), Some(output), None) if usable(input) && usable(output) => (input, output),
+        (None, None, Some(usd)) if usable(usd) => {
+            if raw.cached_input_per_m.is_some() {
+                return Err(CACHED_RATE.into());
+            }
+            if !raw.prompt_tiers.is_empty() {
+                return Err(TIERS.into());
+            }
+            return Ok(Price::PerRequest { usd });
+        }
+        _ => {
+            return Err(
+                "price is input_per_m and output_per_m, or per_request alone, each finite and \
+                 non-negative (USD)"
+                    .into(),
+            );
+        }
+    };
+    let cached_input_per_m = raw.cached_input_per_m;
+    if cached_input_per_m.is_some_and(|cached| !usable(cached) || cached > input_per_m) {
+        return Err(CACHED_RATE.into());
+    }
+    let prompt_tiers = raw.prompt_tiers;
+    if prompt_tiers.len() > 2 {
+        return Err(TIERS.into());
+    }
+    let mut previous = 0;
+    for tier in &prompt_tiers {
+        if tier.prompt_tokens_gte <= previous || tier.prompt_tokens_gte > context_length {
+            return Err(
+                "price.prompt_tiers thresholds must be positive, strictly increasing and within \
+                 context_length"
+                    .into(),
+            );
+        }
+        if !usable(tier.input_per_m)
+            || !usable(tier.output_per_m)
+            || tier.cached_input_per_m.is_some() != cached_input_per_m.is_some()
+            || tier
+                .cached_input_per_m
+                .is_some_and(|cached| !usable(cached) || cached > tier.input_per_m)
+        {
+            return Err(
+                "price.prompt_tiers rates must be finite and non-negative; cached_input_per_m \
+                 must match the base price's availability and be no higher than input_per_m"
+                    .into(),
+            );
+        }
+        previous = tier.prompt_tokens_gte;
+    }
+    Ok(Price::PerToken {
+        input_per_m,
+        output_per_m,
+        cached_input_per_m,
+        prompt_tiers,
+    })
+}
+
+const CACHED_RATE: &str = "price.cached_input_per_m belongs to a per-token price, finite, \
+                           non-negative and no higher than input_per_m";
+const TIERS: &str = "price.prompt_tiers takes at most two tiers, only beside a per-token price";
 
 /// The rules across files: no hash is listed twice, and each tag names
 /// exactly one hash.
@@ -487,7 +521,9 @@ pub fn check_catalog(rows: &[Row]) -> Result<(), String> {
 #[derive(Debug, Clone, Copy)]
 pub struct PinView<'a> {
     pub sha256: &'a str,
-    pub architecture: Architecture,
+    /// The architecture its deployments' `deployment.json` states; `None` where
+    /// the reader's pins do not say.
+    pub architecture: Option<Architecture>,
     pub repo: &'a str,
     pub revision: &'a str,
     /// Whether its deployments keep a prompt cache, which a declared cached
@@ -497,7 +533,7 @@ pub struct PinView<'a> {
 
 /// The rows and the engine pins bind one to one: every row that is served
 /// (current or deprecated) has the pin for its hash, agreeing on the
-/// architecture and the source; every pin has a served row; no retired row
+/// source and, where the pins state it, the architecture; every pin has a served row; no retired row
 /// is pinned.
 ///
 /// **A cached-input price needs a prompt cache.** It prices a declared
@@ -524,10 +560,12 @@ pub fn check_binding(rows: &[Row], pins: &[PinView<'_>]) -> Result<(), String> {
                 ));
             }
             (false, Some(pin)) => {
-                if pin.architecture != row.architecture {
+                if let Some(pinned) = pin.architecture
+                    && pinned != row.architecture
+                {
                     return Err(format!(
-                        "{} is {}, but its deployments' deployment.json says {}",
-                        row.path, row.architecture, pin.architecture
+                        "{} is {}, but its deployments' deployment.json says {pinned}",
+                        row.path, row.architecture
                     ));
                 }
                 if pin.repo != row.repo || pin.revision != row.revision {
@@ -536,7 +574,14 @@ pub fn check_binding(rows: &[Row], pins: &[PinView<'_>]) -> Result<(), String> {
                         row.path, row.repo, row.revision, pin.repo, pin.revision
                     ));
                 }
-                if row.cached_input_per_m.is_some() && !pin.prompt_cache {
+                let sells_cached = matches!(
+                    row.price,
+                    Price::PerToken {
+                        cached_input_per_m: Some(_),
+                        ..
+                    }
+                );
+                if sells_cached && !pin.prompt_cache {
                     return Err(format!(
                         "{} sells a cached-input price, but its deployments keep no prompt cache",
                         row.path
