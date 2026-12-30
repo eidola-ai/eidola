@@ -18,7 +18,6 @@ pub mod engine_trust;
 pub mod error;
 pub mod handlers;
 pub mod helpers;
-pub mod middleware;
 pub mod models;
 pub mod padding;
 pub mod response;

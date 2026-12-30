@@ -1,7 +1,7 @@
-//! The labels of the gateway's HTTP metrics. In its own process: the
+//! The labels of the HTTP metrics. In its own process: the
 //! instruments bind to the meter provider in place at their first use.
 
-use eidola_server_gateway::middleware::observe;
+use eidola_telemetry::http::{RequestMetrics, observe};
 use opentelemetry::KeyValue;
 use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
 use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
@@ -17,7 +17,10 @@ fn an_unrouted_method_is_not_a_label_of_its_own() {
     opentelemetry::global::set_meter_provider(provider.clone());
     let app = axum::Router::new()
         .route("/x", axum::routing::any(|| async {}))
-        .layer(axum::middleware::from_fn(observe));
+        .layer(axum::middleware::from_fn_with_state(
+            RequestMetrics::new(&[1.0]),
+            observe,
+        ));
     tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap()

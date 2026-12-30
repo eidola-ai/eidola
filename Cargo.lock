@@ -3137,14 +3137,10 @@ dependencies = [
  "eidola-schema",
  "eidola-telemetry",
  "eidola-tls",
- "opentelemetry",
- "opentelemetry-appender-tracing",
- "opentelemetry_sdk",
  "serde_json",
  "tokio",
  "tokio-postgres",
  "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 
@@ -3491,7 +3487,6 @@ dependencies = [
  "http-body",
  "http-body-util",
  "opentelemetry",
- "opentelemetry-appender-tracing",
  "opentelemetry_sdk",
  "rand_core 0.10.1",
  "reqwest 0.13.5",
@@ -3504,7 +3499,6 @@ dependencies = [
  "tokio-postgres",
  "tower",
  "tracing",
- "tracing-opentelemetry",
  "tracing-subscriber",
  "utoipa",
  "utoipa-axum",
@@ -3570,7 +3564,6 @@ dependencies = [
  "hex",
  "hkdf 0.13.0",
  "opentelemetry",
- "opentelemetry-appender-tracing",
  "opentelemetry_sdk",
  "proptest",
  "rand_core 0.10.1",
@@ -3586,7 +3579,6 @@ dependencies = [
  "tokio-postgres",
  "tower",
  "tracing",
- "tracing-opentelemetry",
  "tracing-subscriber",
  "utoipa",
  "utoipa-axum",
@@ -3599,8 +3591,10 @@ dependencies = [
 name = "eidola-telemetry"
 version = "0.0.0"
 dependencies = [
+ "axum",
  "hex",
  "opentelemetry",
+ "opentelemetry-appender-tracing",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "reqwest 0.13.5",
@@ -3609,8 +3603,12 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
+ "tokio",
+ "tower",
  "tracing",
+ "tracing-opentelemetry",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

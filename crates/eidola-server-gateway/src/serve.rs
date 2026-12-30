@@ -17,6 +17,7 @@ use eidola_server_gateway::AppState;
 use eidola_server_gateway::backend::Catalog;
 use eidola_server_gateway::credentials;
 use eidola_server_gateway::telemetry;
+use eidola_telemetry::http::{RequestMetrics, observe};
 
 /// Server configuration.
 struct Config {
@@ -371,9 +372,11 @@ async fn start(
     );
     // Every response shaped, refusals and 404s included (`padding::shape`);
     // observed outside that, so the metrics see what the client got.
-    let app = eidola_server_gateway::padding::shape(router).layer(axum::middleware::from_fn(
-        eidola_server_gateway::middleware::observe,
-    ));
+    let app =
+        eidola_server_gateway::padding::shape(router).layer(axum::middleware::from_fn_with_state(
+            RequestMetrics::new(telemetry::metrics::LATENCY_BUCKETS),
+            observe,
+        ));
 
     let listener = TcpListener::bind(config.bind_addr).await?;
     info!(target: "eidola_server_gateway", "Listening on http://{}", config.bind_addr);

@@ -50,14 +50,9 @@ rustls = { version = "0.23", default-features = false, features = ["std", "tls12
 eidola-tls = { path = "../eidola-tls" }
 
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-# OTLP metrics, logs and client-directed traces (`telemetry`); the exporters
-# and providers are built by `eidola-telemetry`.
-eidola-telemetry = { path = "../eidola-telemetry" }
+# The log subscriber, the OTLP exporters and the request middleware.
+eidola-telemetry = { path = "../eidola-telemetry", features = ["http"] }
 opentelemetry = "0.33"
-opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
-tracing-opentelemetry = "0.34"
-opentelemetry-appender-tracing = "0.33"
 
 [dev-dependencies]
 eidola-postgres = { path = "../eidola-postgres", features = ["test-support"] }
@@ -69,3 +64,4 @@ hmac = "0.13"
 # `InMemorySpanExporter` and `InMemoryLogExporter` for the tests pinning which
 # spans and log records reach the exporters.
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }
+tracing-subscriber = "0.3"
