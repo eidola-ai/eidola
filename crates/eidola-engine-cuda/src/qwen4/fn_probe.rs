@@ -297,15 +297,7 @@ mod tests {
     /// The device and the probe image of its own architecture and of the family, or
     /// `None` after saying why the test does not run.
     fn device(test: &str) -> Option<(Gpu, Vec<(ImageArch, KernelModule)>)> {
-        if !Gpu::available() {
-            eprintln!("SKIPPED {test}: no CUDA device on this machine (a GPU session runs it)");
-            return None;
-        }
-        let Some(dir) = std::env::var_os("EIDOLA_ENGINE_KERNELS_DIR") else {
-            eprintln!("SKIPPED {test}: EIDOLA_ENGINE_KERNELS_DIR is not set");
-            return None;
-        };
-        let dir = KernelDir::new(dir);
+        let dir = KernelDir::new(crate::device_test::kernels(test, Gpu::available())?);
         let gpu = Gpu::open(0).expect("open device 0");
         let exact = gpu.image_arch().expect("a device the images target");
         let mut archs = vec![exact];

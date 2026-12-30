@@ -19,8 +19,7 @@
 #   against the unsplit GEMM over its range, and each routed row of the grouped FP8
 #   GEMM against the dense swapped GEMM of that row alone (`tests/qwen4_cutlass.rs`);
 # - `cutlass_params`: the Rust-built CUTLASS Params against CUTLASS's host path,
-#   descriptors encoded by this machine's driver (`tests/mimo_cutlass_params.rs`;
-#   a skip fails the step);
+#   descriptors encoded by this machine's driver (`tests/mimo_cutlass_params.rs`);
 # - `qwen4_tiny`: the executor's exact profile on the device against the CPU
 #   reference executor step for step (`tests/qwen4_tiny.rs`);
 # - `qwen_regressions`: Qwen3.8's device suites (kernels, the tiny scenarios, the
@@ -48,16 +47,7 @@ UNMARKED="$UNMARKED collect "
 
 qwen4_kernels() { device_tests qwen4_ops; }
 qwen4_cutlass() { device_tests qwen4_cutlass; }
-cutlass_params() {
-    if [ -n "$DRY_RUN" ]; then
-        device_tests mimo_cutlass_params
-        return 0
-    fi
-    device_tests mimo_cutlass_params 2>&1 | tee "$OUT/cutlass_params.txt"
-    if grep -qi 'skipping' "$OUT/cutlass_params.txt"; then
-        die "the Params were not checked against this machine's driver"
-    fi
-}
+cutlass_params() { device_tests mimo_cutlass_params; }
 qwen4_tiny() { device_tests qwen4_tiny; }
 qwen_regressions() { device_tests qwen_ops qwen_tiny qwen_fast; }
 regressions() {

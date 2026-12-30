@@ -29,7 +29,7 @@ CUDA executors for Eidola's inference engine on NVIDIA Blackwell GPUs: `src/mimo
 
 ### Host-mode (no GPU required)
 
-GPU tests print `SKIPPED` and pass without a device or `EIDOLA_ENGINE_KERNELS_DIR`; keep test setup callable without a GPU.
+GPU tests print `SKIPPED` and pass without a device or `EIDOLA_ENGINE_KERNELS_DIR` (`tests/support/device.rs`); with `EIDOLA_REQUIRE_DEVICE=1`, as the session scripts set, they fail instead.
 
 ```sh
 cargo test -p eidola-engine-cuda
@@ -52,7 +52,7 @@ cargo run --release -p eidola-engine-cuda --example smoke -- <kernels>
 EIDOLA_ENGINE_KERNELS_DIR=<kernels> EIDOLA_DS_SUMMARY_DIR=<dir> \
   cargo test --release -p eidola-engine-cuda --test deepseek_ops --test deepseek_gemm_ref --test deepseek_gemm -- --nocapture --test-threads 1
 
-# Qwen3.8 (scripts fail on SKIPPED; outputs -> EIDOLA_QWEN_SUMMARY_DIR)
+# Qwen3.8 (outputs -> EIDOLA_QWEN_SUMMARY_DIR)
 scripts/qwen_probe_session.sh
 scripts/qwen_gpu_session.sh
 scripts/qwen_real_session.sh

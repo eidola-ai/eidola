@@ -123,6 +123,10 @@ where
 }
 
 #[cfg(test)]
+#[path = "../tests/support/device.rs"]
+mod device_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

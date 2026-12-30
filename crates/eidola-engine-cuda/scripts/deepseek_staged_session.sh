@@ -33,8 +33,8 @@
 # with the kernel images of the reproducible build (KERNELS, as for
 # `deepseek_gpu_session.sh`). Steps are idempotent and resumable (markers under
 # $OUT/done/), logged to $OUT/logs/<step>.log; results are JSON under $OUT and
-# $OUT/staged_session.json lists the steps. A device test that skipped fails its
-# step.
+# $OUT/staged_session.json lists the steps. A device test without
+# a device or a kernel directory fails.
 #
 # Environment (all optional):
 #   WORK, OUT, KERNELS   as `deepseek_gpu_session.sh`
@@ -74,6 +74,8 @@ export RECORDED="${RECORDED:-$OUT/ds_halves}"
 export HOST_MODE="${HOST_MODE:-read}" MAX_NEW="${MAX_NEW:-64}" WIDTHS="${WIDTHS:-0,5}"
 export HERE REPO WORK OUT KERNELS="${KERNELS:-}"
 export EIDOLA_ENGINE_KERNELS_DIR="$KERNELS"
+# A device test that cannot run fails instead of passing as skipped.
+export EIDOLA_REQUIRE_DEVICE=1
 export EIDOLA_DS_SUMMARY_DIR="$OUT"
 export FEATURE=dev-staged-experts
 
@@ -94,9 +96,6 @@ run_step() {
     local seconds=$((SECONDS - began))
     printf '%s %s %s\n' "$name" "$status" "$seconds" >> "$OUT/staged_steps.txt"
     [ "$status" -eq 0 ] || die "$name exited with $status (see $OUT/logs/$name.log)"
-    if grep -q 'skipping:' "$OUT/logs/$name.log"; then
-        die "$name skipped a device test (see $OUT/logs/$name.log)"
-    fi
     touch "$OUT/done/$name"
     say "$name: done in $seconds s"
 }

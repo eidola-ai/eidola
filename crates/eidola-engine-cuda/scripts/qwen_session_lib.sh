@@ -9,10 +9,9 @@
 # `setup`, `build` and `kernels_build` are never marked (nor is a step a
 # session adds to UNMARKED): they rebuild what a fresh machine lacks and cost
 # little where it is already there. A step that
-# fails exits non-zero, leaves no marker and stops the session; a device test
-# that printed `SKIPPED`, or skipped for want of a device or kernels
-# (`skipping: no CUDA device`, `skipping: EIDOLA_ENGINE_KERNELS_DIR is not
-# set`), fails its step; a test that skips for want of a checkpoint does not.
+# fails exits non-zero, leaves no marker and stops the session. Sessions set
+# EIDOLA_REQUIRE_DEVICE, so a device test without a device, its images or a
+# kernel directory fails; a test that skips for want of a checkpoint does not.
 # Everything a step prints is in $OUT/logs/<step>.log, and `summary` writes
 # $OUT/session.json.
 #
@@ -41,6 +40,8 @@ export RUSTUP_TOOLCHAIN
 # (`build`) and reused by the steps after it.
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$WORK/target}"
 export EIDOLA_ENGINE_KERNELS_DIR="$KERNELS"
+# A device test that cannot run fails instead of passing as skipped.
+export EIDOLA_REQUIRE_DEVICE=1
 export EIDOLA_QWEN_SUMMARY_DIR="$OUT"
 export HERE REPO WORK OUT KERNELS DRY_RUN
 
@@ -80,16 +81,7 @@ run_step() {
     set -e
     local seconds=$((SECONDS - began))
     [ -n "$DRY_RUN" ] && { say "$name: dry run ($status)"; [ "$status" -eq 0 ] || die "$name: dry run exited with $status"; return 0; }
-    local skipped=0
-    if [ "$status" -eq 0 ] && grep -qE 'SKIPPED|skipping: (no CUDA device|EIDOLA_ENGINE_KERNELS_DIR is not set)' \
-        "$OUT/logs/$name.log"; then
-        skipped=1
-        status=1
-    fi
     printf '%s %s %s\n' "$name" "$status" "$seconds" >> "$OUT/steps.txt"
-    if [ "$skipped" -eq 1 ]; then
-        die "$name skipped a device test (see $OUT/logs/$name.log)"
-    fi
     [ "$status" -eq 0 ] || die "$name exited with $status (see $OUT/logs/$name.log)"
     case "$UNMARKED" in *" $name "*) ;; *) touch "$OUT/done/$name" ;; esac
     say "$name: done in $seconds s"

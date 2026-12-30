@@ -18,6 +18,8 @@
 //! is written then, nor when the test is skipped.
 
 mod deepseek_common;
+#[path = "support/device.rs"]
+mod device;
 
 use std::path::PathBuf;
 
@@ -47,14 +49,9 @@ fn devices() -> [usize; 2] {
 /// Runs `scenarios` over the fixture and its wide-window configuration on the devices
 /// of [`devices`] and writes their summary to `file`.
 fn on_device(file: &str, drafting: bool, scenarios: impl Fn(&mut Run<'_>, bool)) {
-    let Some(dir) = std::env::var_os("EIDOLA_ENGINE_KERNELS_DIR") else {
-        eprintln!("skipping: EIDOLA_ENGINE_KERNELS_DIR is not set");
+    let Some(dir) = device::kernels(&device::this_test(), Gpu::available()) else {
         return;
     };
-    if !Gpu::available() {
-        eprintln!("skipping: no CUDA device");
-        return;
-    }
     let ordinals = devices();
     let info = Gpu::open(ordinals[0])
         .expect("open the encoder's device")

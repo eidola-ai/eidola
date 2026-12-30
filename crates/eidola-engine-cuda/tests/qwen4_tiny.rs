@@ -14,23 +14,13 @@ use eidola_engine_cuda::qwen::cuda::CudaDevice;
 use eidola_engine_cuda::qwen4::executor::DecodePath;
 use qwen4_common::scenarios;
 
-fn device(dir: &str) -> CudaDevice {
+fn device(dir: &std::path::Path) -> CudaDevice {
     eidola_engine_cuda::qwen4::cuda::open(0, &KernelDir::new(dir)).expect("the device")
 }
 
 #[test]
 fn qwen4_tiny_scenarios_on_the_device() {
-    if !eidola_engine_cuda::Gpu::available() {
-        eprintln!(
-            "SKIPPED qwen4_tiny_scenarios_on_the_device: no CUDA device on this machine (a GPU \
-             session runs it)"
-        );
-        return;
-    }
-    let Ok(dir) = std::env::var("EIDOLA_ENGINE_KERNELS_DIR") else {
-        eprintln!(
-            "SKIPPED qwen4_tiny_scenarios_on_the_device: EIDOLA_ENGINE_KERNELS_DIR is not set"
-        );
+    let Some(dir) = qwen4_common::device_kernels("qwen4_tiny_scenarios_on_the_device") else {
         return;
     };
     let make = || device(&dir);
@@ -108,18 +98,9 @@ fn parts<'a>(make: &'a dyn Fn() -> CudaDevice) -> Vec<Part<'a>> {
 
 #[test]
 fn qwen4_tiny_scenarios_without_the_overlap_on_the_device() {
-    if !eidola_engine_cuda::Gpu::available() {
-        eprintln!(
-            "SKIPPED qwen4_tiny_scenarios_without_the_overlap_on_the_device: no CUDA device on \
-             this machine (a GPU session runs it)"
-        );
-        return;
-    }
-    let Ok(dir) = std::env::var("EIDOLA_ENGINE_KERNELS_DIR") else {
-        eprintln!(
-            "SKIPPED qwen4_tiny_scenarios_without_the_overlap_on_the_device: \
-             EIDOLA_ENGINE_KERNELS_DIR is not set"
-        );
+    let Some(dir) =
+        qwen4_common::device_kernels("qwen4_tiny_scenarios_without_the_overlap_on_the_device")
+    else {
         return;
     };
     let make = || device(&dir);

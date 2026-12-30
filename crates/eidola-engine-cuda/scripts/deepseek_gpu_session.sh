@@ -77,8 +77,8 @@
 # Every step is idempotent and resumable: a finished step leaves a marker
 # under $OUT/done/ and is skipped on a rerun (delete the marker to repeat it).
 # Everything a step prints is also in $OUT/logs/<step>.log; every result is
-# JSON under $OUT, and $OUT/session.json lists the steps. A device step that
-# skipped (no device, no kernel directory) fails. Copy $OUT back.
+# JSON under $OUT, and $OUT/session.json lists the steps. A device test
+# without a device or a kernel directory fails. Copy $OUT back.
 #
 # Environment (all optional):
 #   WORK     scratch                                   (default ~/eidola-gpu)
@@ -125,6 +125,8 @@ fi
 export CHECKPOINT="${CHECKPOINT:-}"
 export HERE REPO WORK OUT KERNELS="${KERNELS:-}"
 export EIDOLA_ENGINE_KERNELS_DIR="$KERNELS"
+# A device test that cannot run fails instead of passing as skipped.
+export EIDOLA_REQUIRE_DEVICE=1
 export EIDOLA_DS_SUMMARY_DIR="$OUT" EIDOLA_DS_BENCH_DIR="$OUT" EIDOLA_DS_TINY_SUMMARY="$OUT/ds_tiny.json"
 
 mkdir -p "$WORK" "$OUT/done" "$OUT/logs"
@@ -147,10 +149,6 @@ run_step() {
     local seconds=$((SECONDS - began))
     printf '%s %s %s\n' "$name" "$status" "$seconds" >> "$OUT/steps.txt"
     [ "$status" -eq 0 ] || die "$name exited with $status (see $OUT/logs/$name.log)"
-    # A device test without a device passes after saying it skipped.
-    if grep -q 'skipping:' "$OUT/logs/$name.log"; then
-        die "$name skipped a device test (see $OUT/logs/$name.log)"
-    fi
     touch "$OUT/done/$name"
     say "$name: done in $seconds s"
 }

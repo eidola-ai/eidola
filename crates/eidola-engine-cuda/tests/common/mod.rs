@@ -1,6 +1,9 @@
 //! GPU test setup: a device, a kernel build output, and the images to test.
 #![allow(dead_code)]
 
+#[path = "../support/device.rs"]
+pub mod device;
+
 use eidola_engine_cuda::KernelDir;
 use eidola_engine_cuda::{Gpu, ImageArch, ImageSource, KernelModule};
 
@@ -20,19 +23,16 @@ impl Setup {
     }
 }
 
-/// `None` (after saying why) without a device or without
+/// `None` (after saying why) without a device it has images for or without
 /// `EIDOLA_ENGINE_KERNELS_DIR`.
 pub fn setup() -> Option<Setup> {
-    let Some(dir) = std::env::var_os("EIDOLA_ENGINE_KERNELS_DIR") else {
-        eprintln!("skipping: EIDOLA_ENGINE_KERNELS_DIR is not set");
+    let test = device::this_test();
+    let dir = device::kernels(&test, Gpu::available())?;
+    let gpu = Gpu::open(0).expect("open device 0");
+    let Some(exact) = gpu.image_arch() else {
+        device::skip(&test, "no kernel image for this device's architecture");
         return None;
     };
-    if !Gpu::available() {
-        eprintln!("skipping: no CUDA device");
-        return None;
-    }
-    let gpu = Gpu::open(0).expect("open device 0");
-    let exact = gpu.image_arch()?;
     let mut archs = vec![exact];
     if exact != ImageArch::Sm100f {
         archs.push(ImageArch::Sm100f);

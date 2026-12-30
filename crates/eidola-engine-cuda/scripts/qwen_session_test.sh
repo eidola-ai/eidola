@@ -19,11 +19,11 @@ source "$HERE/qwen_session_lib.sh"
 good() { echo fine; }
 bad() { echo about to fail; false; }
 late() { echo late; }
-skipper() { echo "SKIPPED some_test: no CUDA device"; }
+device() { [ "\${EIDOLA_REQUIRE_DEVICE:-}" = 1 ]; }
 pipefail() { false | cat; }
 printer() { x touch "\$WORK/printed-effect"; }
 build() { echo building; }
-main "good bad late skipper pipefail printer build summary" "" "\$@"
+main "good bad late device pipefail printer build summary" "" "\$@"
 STUB
 
 run() { WORK="$T/work-$1" bash "$T/session.sh" "${@:2}" > "$T/log-$1" 2>&1; }
@@ -39,9 +39,8 @@ check "the failure is named" grep -q "FAILED: bad exited" "$T/log-a"
 run a good late
 check "a rerun skips a finished step" grep -q "good: already done" "$T/log-a"
 
-! run b skipper
-check "a skipped device test fails its step" grep -q "skipped a device test" "$T/log-b"
-check "and leaves no marker" [ ! -e "$T/work-b/out/done/skipper" ]
+run b device
+check "steps require the device their tests need" [ -e "$T/work-b/out/done/device" ]
 
 ! run c pipefail
 check "a failure inside a pipe fails the step" [ ! -e "$T/work-c/out/done/pipefail" ]

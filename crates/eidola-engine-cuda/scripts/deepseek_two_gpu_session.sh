@@ -115,6 +115,8 @@ if [ -z "${KERNELS:-}" ]; then
 fi
 export HERE REPO WORK OUT CHECKPOINT KERNELS="${KERNELS:-}"
 export EIDOLA_ENGINE_KERNELS_DIR="$KERNELS"
+# A device test that cannot run fails instead of passing as skipped.
+export EIDOLA_REQUIRE_DEVICE=1
 export RECORDED="${RECORDED:-}" CPU_RECORDED="${CPU_RECORDED:-}"
 export FETCH_WORKERS="${FETCH_WORKERS:-8}" NODE_WIDTHS="${NODE_WIDTHS:-0 3}"
 export PY="${PY:-python3}" VLLM_PY="${VLLM_PY:-python3}" VLLM_VERSION="${VLLM_VERSION:-0.33.0}"
@@ -152,9 +154,6 @@ run_step() {
     local seconds=$((SECONDS - began))
     [ -n "$DRY_RUN" ] || printf '%s %s %s\n' "$name" "$status" "$seconds" >> "$OUT/steps.txt"
     [ "$status" -eq 0 ] || die "$name exited with $status (see $OUT/logs/$name.log)"
-    if grep -q 'skipping:' "$OUT/logs/$name.log"; then
-        die "$name skipped a device test (see $OUT/logs/$name.log)"
-    fi
     [ -n "$DRY_RUN" ] || touch "$OUT/done/$name"
     say "$name: done in $seconds s"
 }
