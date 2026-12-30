@@ -46,8 +46,11 @@ fn evidence(release: &ReleaseIndex) -> ReleaseEvidence {
         ci_rekor_log_index: 0,
     }
 }
-fn expected() -> Vec<crate::updates::Claim> {
+fn expected() -> Vec<crate::updates::ExpectedClaim> {
     crate::updates::attested_claims(&json!({}))
+        .into_iter()
+        .map(Into::into)
+        .collect()
 }
 
 #[tokio::test]

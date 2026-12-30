@@ -68,9 +68,6 @@ use crate::updates::{self, ClaimsComparison};
 pub enum BundleUpdate {
     /// No release newer than this bundle is marked latest.
     UpToDate { latest_version: Option<String> },
-    /// A newer release verified, but its manifest predates the mobile
-    /// bundle and records none: a real release this app cannot take.
-    Unbundled { summary: Box<ReleaseSummary> },
     /// A newer release verified and records a bundle, ready for the user's
     /// decision.
     Available(Box<PendingBundleUpdate>),
@@ -132,11 +129,8 @@ impl PendingBundleUpdate {
     ///
     /// `evidence` is [`super::verify_release`]'s, for `release`; nothing is
     /// read from anywhere else. The manifest must declare a schema this build
-    /// accepts (`updates::SUPPORTED_MANIFEST_SCHEMA_VERSIONS`), and is held
-    /// to the one it declares: a manifest from before the bundle's schema
-    /// records none
-    /// ([`BundleUpdate::Unbundled`]), and one from it on records one, well
-    /// formed, with a download for it in `release.json`.
+    /// accepts (`updates::SUPPORTED_MANIFEST_SCHEMA_VERSIONS`) and record a
+    /// bundle, well formed, with a download for it in `release.json`.
     pub fn from_evidence(
         release: &ReleaseIndex,
         evidence: ReleaseEvidence,
@@ -186,32 +180,14 @@ impl PendingBundleUpdate {
                 updates::SUPPORTED_MANIFEST_SCHEMA_VERSIONS
             )));
         }
-        let records_bundle = declared.is_some_and(|v| v >= updates::MOBILE_ARTIFACT_SET_SCHEMA);
-        let entry = manifest.get("artifacts").and_then(|a| a.get(BUNDLE_KEY));
-        let entry = match (entry, records_bundle) {
-            (None, false) => {
-                return Ok(BundleUpdate::Unbundled {
-                    summary: Box::new(evidence.summary),
-                });
-            }
-            (Some(entry), true) => entry,
-            (None, true) => {
-                return Err(refuse(format!(
-                    "artifact-manifest.json declares schema {} but records no `{BUNDLE_KEY}`, \
-                     which every manifest from schema {} on records",
-                    declared.unwrap_or_default(),
-                    updates::MOBILE_ARTIFACT_SET_SCHEMA
-                )));
-            }
-            (Some(_), false) => {
-                return Err(refuse(format!(
-                    "artifact-manifest.json records `{BUNDLE_KEY}` under schema {}, which does \
-                     not have it; it is recorded from schema {} on",
-                    declared.map_or_else(|| "«missing»".into(), |v| v.to_string()),
-                    updates::MOBILE_ARTIFACT_SET_SCHEMA
-                )));
-            }
-        };
+        let entry = manifest
+            .get("artifacts")
+            .and_then(|a| a.get(BUNDLE_KEY))
+            .ok_or_else(|| {
+                refuse(format!(
+                    "artifact-manifest.json records no `{BUNDLE_KEY}`, which its schema requires"
+                ))
+            })?;
         let row = BundleRow::from_value(entry)
             .map_err(|e| refuse(format!("artifact-manifest.json's `{BUNDLE_KEY}`: {e}")))?;
 
@@ -246,7 +222,7 @@ impl PendingBundleUpdate {
             summary: evidence.summary,
             manifest_sha256: evidence.manifest_sha256,
             claims: ClaimsComparison {
-                expected,
+                expected: expected.iter().map(updates::Claim::from).collect(),
                 attested,
                 deltas,
             },

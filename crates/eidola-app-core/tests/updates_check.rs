@@ -37,9 +37,9 @@
 mod release_chain;
 
 use eidola_app_core::updates::{
-    AcceptedClaims, CheckContext, CheckFailure, Claim, ReleaseAttestant, UpdateCheckResult,
-    UpdateCheckSnapshot, UpdateState, attested_claims, check_for_update, check_outcome, classify,
-    compare_claims, expected_claims,
+    AcceptedClaims, CheckContext, CheckFailure, Claim, ExpectedClaim, ReleaseAttestant,
+    UpdateCheckResult, UpdateCheckSnapshot, UpdateState, attested_claims, check_for_update,
+    check_outcome, classify, expected_claims,
 };
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -214,46 +214,16 @@ async fn mount_index_status(server: &MockServer, status: u16) {
         .await;
 }
 
-/// Expected claims as of the captured v0.0.8 fixture release, which predates
-/// the Linux GUI artifact (`eidola-gui-linux-amd64`, added with the Nix Linux
-/// release pipeline) and still carries `artifact-manifest.json` schema 1
-/// (no `archiveSha256`). The matrix tests exercise the check *mechanics*
-/// against the real captured release, so the context pins the fixture-era
-/// expected set — otherwise every row would collapse into `ClaimsChanged`.
-/// (A real pre-linux-gui / schema-1 client checking a post-linux-gui /
-/// schema-2 release seeing `ClaimsChanged` is by design: a new artifact
-/// class or manifest shape is a threat-model change the user reviews once.)
-///
-/// The fixture's enclave block is likewise of the kernel-cmdline launch
-/// model, which this build does not pin: it reads that block's three
-/// members as unrecognized fields and expects the IGVM-model members in
-/// their place. The fixture-era set states that reading of the block, so
-/// the matrix rows stay about their own deltas
-/// (`a_kernel_cmdline_enclave_block_is_a_changed_threat_model` in
-/// `updates.rs` is the test of the enclave change itself).
-fn fixture_expected_claims() -> Vec<Claim> {
-    let mut claims: Vec<Claim> = expected_claims()
+/// The captured v0.0.8 fixture release's own claims. Its manifest is schema 1,
+/// with an enclave block of the kernel-cmdline launch model, so against this
+/// build's expected set every check would end in `ClaimsChanged`; the matrix
+/// tests exercise the check's mechanics on a real release, so their context
+/// expects exactly what that release states.
+fn fixture_expected_claims() -> Vec<ExpectedClaim> {
+    attested_claims(&serde_json::from_slice(FIXTURE_MANIFEST).unwrap())
         .into_iter()
-        .filter(|c| !c.key.starts_with("artifacts.eidola-gui-linux"))
-        .filter(|c| !c.key.starts_with("enclave."))
-        .map(|mut c| {
-            if c.key == "manifest.schema_version" {
-                c.value = "1".into();
-            }
-            c
-        })
-        .collect();
-    for key in [
-        "enclave.cmdline",
-        "enclave.snp_measurement",
-        "enclave.tdx_measurement",
-    ] {
-        claims.push(Claim {
-            key: key.into(),
-            value: "unrecognized field".into(),
-        });
-    }
-    claims
+        .map(Into::into)
+        .collect()
 }
 
 fn ctx(server: &MockServer, installed: &str) -> CheckContext {
@@ -302,7 +272,10 @@ async fn signed_inventory_with_omissions(
     let mut manifest: Value = serde_json::from_slice(FIXTURE_MANIFEST).unwrap();
     let original: Value = serde_json::from_slice(FIXTURE_ATTESTATION).unwrap();
     manifest["privacy_guarantees_sha256"] = original["privacy_guarantees_doc_sha256"].clone();
-    ctx.expected_claims = attested_claims(&manifest);
+    ctx.expected_claims = attested_claims(&manifest)
+        .into_iter()
+        .map(Into::into)
+        .collect();
     let manifest = serde_json::to_vec(&manifest).unwrap();
     let hash = hex::encode(Sha256::digest(&manifest));
     let mut index = release_json(&server.uri(), FIXTURE_TAG);
@@ -1372,20 +1345,20 @@ async fn a_newer_release_this_build_cannot_read_is_unverifiable() {
 /// (authentic, schema-1, snp+tdx) fixture against it produces exactly the
 /// "missing expected claim types" situation of the matrix — while every
 /// cryptographic stage still runs and passes for real.
-fn divergent_expected_claims() -> Vec<Claim> {
-    // Built on the fixture-era baseline (not the full expected_claims()) so
-    // the fixture-vs-divergent comparison yields exactly the two synthetic
-    // deltas below, not an extra "missing Linux GUI artifact" row.
+fn divergent_expected_claims() -> Vec<ExpectedClaim> {
     let mut claims = fixture_expected_claims();
     for c in claims.iter_mut() {
         if c.key == "manifest.schema_version" {
-            c.value = "2".into();
+            c.accepted = vec!["2".into()];
         }
     }
-    claims.push(Claim {
-        key: "enclave.sgx_measurement".into(),
-        value: "SGX enclave measurement".into(),
-    });
+    claims.push(
+        Claim {
+            key: "enclave.sgx_measurement".into(),
+            value: "SGX enclave measurement".into(),
+        }
+        .into(),
+    );
     claims
 }
 
@@ -1414,7 +1387,13 @@ async fn changed_claims_surface_side_by_side() {
     assert!(!release.claims_accepted);
 
     // Side-by-side material: both full lists plus exactly the two deltas.
-    assert_eq!(comparison.expected, divergent_expected_claims());
+    assert_eq!(
+        comparison.expected,
+        divergent_expected_claims()
+            .iter()
+            .map(Claim::from)
+            .collect::<Vec<_>>()
+    );
     assert!(!comparison.attested.is_empty());
     assert_eq!(comparison.deltas.len(), 2, "got: {:#?}", comparison.deltas);
 
@@ -1856,39 +1835,12 @@ async fn request_arrived(server: &MockServer) {
 }
 
 // ---------------------------------------------------------------------------
-// The command-line client's artifact rows across the schema-5 rotation
+// This build's own expected set, against an authentic release of a schema it
+// does not accept
 // ---------------------------------------------------------------------------
 
-/// The manifest this tree emits today, at whatever schema it declares.
-const WORKSPACE_MANIFEST: &[u8] = include_bytes!("../../../artifact-manifest.json");
-
-fn workspace_manifest() -> serde_json::Value {
-    serde_json::from_slice(WORKSPACE_MANIFEST).expect("the committed manifest is JSON")
-}
-
-/// The static Linux CLI rows schema 5 adds, one per architecture, as
-/// `(key, platform)`.
-const STATIC_CLI_ROWS: [(&str, &str); 2] = [
-    ("eidola-cli-linux-static-amd64", "linux/amd64"),
-    ("eidola-cli-linux-static-arm64", "linux/arm64"),
-];
-
-fn cli_deltas(manifest: &serde_json::Value) -> Vec<(String, Option<String>)> {
-    compare_claims(&expected_claims(), &attested_claims(manifest))
-        .into_iter()
-        .filter(|d| d.key.starts_with("artifacts.eidola-cli"))
-        .map(|d| (d.key, d.attested))
-        .collect()
-}
-
 #[tokio::test(flavor = "multi_thread")]
-async fn an_authentic_release_recording_the_macos_cli_reads_cleanly_on_its_cli_rows() {
-    // The real signed release, checked against this build's *own* expected
-    // set rather than the fixture-era one: it records the standalone macOS
-    // CLI archive, which schema 5 retires, so this is the verified path's
-    // proof that accepting schema 5 did not stop this build reading a
-    // release that still records the row. Other rows differ (the fixture
-    // predates the current enclave and schema); the CLI rows must not.
+async fn a_release_of_another_manifest_schema_is_a_claims_change() {
     let server = MockServer::start().await;
     mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, &fixture_bundle()).await;
 
@@ -1896,124 +1848,15 @@ async fn an_authentic_release_recording_the_macos_cli_reads_cleanly_on_its_cli_r
     ctx.expected_claims = expected_claims();
     let result = check_for_update(&http_client(), &ctx, None).await;
     let UpdateCheckResult::ClaimsChanged { comparison, .. } = result else {
-        panic!("expected the fixture to verify and differ elsewhere, got: {result:#?}");
+        panic!("expected the fixture to verify and differ, got: {result:#?}");
     };
-    assert!(
-        comparison
-            .attested
-            .iter()
-            .any(|c| c.key == "artifacts.eidola-cli-macos-universal"),
-        "the fixture has to record the retiring row to prove anything"
-    );
-    let cli: Vec<_> = comparison
+    let schema = comparison
         .deltas
         .iter()
-        .filter(|d| d.key.starts_with("artifacts.eidola-cli"))
-        .collect();
-    assert!(cli.is_empty(), "CLI rows read as changed: {cli:#?}");
-}
-
-#[test]
-fn this_build_tolerates_both_sides_of_the_cli_rotation() {
-    // What a shipped client shows for these rows: each is expected, and
-    // each may be absent, because this build reads a manifest from either
-    // side of schema 5.
-    let expected = expected_claims();
-    let value = |key: &str| {
-        expected
-            .iter()
-            .find(|c| c.key == key)
-            .map(|c| c.value.as_str())
-    };
-    assert_eq!(
-        value("artifacts.eidola-cli-macos-universal"),
-        Some("nix (darwin/universal) or absent")
-    );
-    assert_eq!(
-        value("artifacts.eidola-cli-linux-static-amd64"),
-        Some("file (linux/amd64) or absent")
-    );
-    assert_eq!(
-        value("artifacts.eidola-cli-linux-static-arm64"),
-        Some("file (linux/arm64) or absent")
-    );
-    // The image row keeps its meaning: one linux/amd64 image, whatever
-    // other architectures the static binary is published for.
-    assert_eq!(value("artifacts.eidola-cli"), Some("oci (linux/amd64)"));
-}
-
-#[test]
-fn the_committed_manifest_is_held_to_its_own_cli_rows() {
-    // The manifest releases emit now, through the public surface: clean as
-    // committed, and refusing either half of the CLI rotation applied
-    // without the schema that records it.
-    let manifest = workspace_manifest();
-    let declared = manifest["schema_version"]
-        .as_u64()
-        .expect("an integer schema");
-    assert!(cli_deltas(&manifest).is_empty());
-
-    if declared < 5 {
-        let mut dropped = manifest.clone();
-        dropped["artifacts"]
-            .as_object_mut()
-            .unwrap()
-            .remove("eidola-cli-macos-universal");
-        assert_eq!(
-            cli_deltas(&dropped),
-            [(
-                "artifacts.eidola-cli-macos-universal".to_string(),
-                Some("missing (recorded through schema 4)".to_string())
-            )]
-        );
-
-        for (key, platform) in STATIC_CLI_ROWS {
-            let mut early = manifest.clone();
-            early["artifacts"][key] = serde_json::json!({
-                "platform": platform,
-                "sha256": format!("sha256:{}", "9".repeat(64)),
-                "type": "file"
-            });
-            assert_eq!(
-                cli_deltas(&early),
-                [(
-                    format!("artifacts.{key}"),
-                    Some(format!(
-                        "present, but schema {declared} records it only from schema 5 on"
-                    ))
-                )]
-            );
-        }
-    } else {
-        let mut kept = manifest.clone();
-        kept["artifacts"]["eidola-cli-macos-universal"] = serde_json::json!({
-            "archiveSha256": format!("sha256:{}", "a".repeat(64)),
-            "narHash": "sha256-aa",
-            "platform": "darwin/universal",
-            "type": "nix"
-        });
-        assert_eq!(
-            cli_deltas(&kept),
-            [(
-                "artifacts.eidola-cli-macos-universal".to_string(),
-                Some(format!(
-                    "present, but schema {declared} records it only through schema 4"
-                ))
-            )]
-        );
-
-        for (key, _) in STATIC_CLI_ROWS {
-            let mut dropped = manifest.clone();
-            dropped["artifacts"].as_object_mut().unwrap().remove(key);
-            assert_eq!(
-                cli_deltas(&dropped),
-                [(
-                    format!("artifacts.{key}"),
-                    Some("missing (recorded from schema 5 on)".to_string())
-                )]
-            );
-        }
-    }
+        .find(|d| d.key == "manifest.schema_version")
+        .expect("the schema is a delta");
+    assert_eq!(schema.expected.as_deref(), Some("7"));
+    assert_eq!(schema.attested.as_deref(), Some("1"));
 }
 
 // ---------------------------------------------------------------------------

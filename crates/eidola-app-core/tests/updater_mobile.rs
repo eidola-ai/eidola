@@ -15,7 +15,7 @@
 //!   furthest a genuine release gets is that refusal, which the bundle
 //!   reader makes only after `verify_release` has passed.
 //! - **Staging** starts from `PendingBundleUpdate::from_evidence` given a
-//!   synthetic schema-6 manifest as verified evidence, the way the desktop
+//!   synthetic schema-7 manifest as verified evidence, the way the desktop
 //!   install tests start from an `InstallPlan`: a manifest carrying a bundle
 //!   row cannot be CI-signed outside a release.
 
@@ -464,7 +464,7 @@ async fn release_serving(
 ) -> (MockServer, PendingBundleUpdate) {
     let server = MockServer::start().await;
     let container = write_ustar(&borrowed(packed)).unwrap();
-    let manifest = manifest(6, Some(bundle_row(listed, &container)));
+    let manifest = manifest(7, Some(bundle_row(listed, &container)));
     serve_container(&server, container).await;
     let pending = pending(&release(&server, true), manifest);
     (server, pending)
@@ -609,7 +609,7 @@ async fn a_tampered_container_is_refused_before_anything_is_staged() {
     let files = bundle_files();
     let server = MockServer::start().await;
     let container = write_ustar(&borrowed(&files)).unwrap();
-    let manifest = manifest(6, Some(bundle_row(&files, &container)));
+    let manifest = manifest(7, Some(bundle_row(&files, &container)));
     let mut tampered = container.clone();
     // A byte of the wasm, well inside the container.
     tampered[6 * 512] ^= 1;
@@ -629,7 +629,7 @@ async fn a_container_with_the_right_files_but_other_bytes_is_refused() {
     let files = bundle_files();
     let server = MockServer::start().await;
     let container = write_ustar(&borrowed(&files)).unwrap();
-    let manifest = manifest(6, Some(bundle_row(&files, &container)));
+    let manifest = manifest(7, Some(bundle_row(&files, &container)));
     let mut reordered = files.clone();
     reordered.reverse();
     serve_container(&server, write_ustar(&borrowed(&reordered)).unwrap()).await;
@@ -704,7 +704,7 @@ async fn a_container_that_is_not_ustar_is_refused_before_anything_is_staged() {
     let files = bundle_files();
     let server = MockServer::start().await;
     let junk = vec![0x42u8; 4096];
-    let manifest = manifest(6, Some(bundle_row(&files, &junk)));
+    let manifest = manifest(7, Some(bundle_row(&files, &junk)));
     serve_container(&server, junk).await;
     let err = refused_before_staging(pending(&release(&server, true), manifest)).await;
     assert!(matches!(err, BundleInstallError::Container(_)), "{err}");
@@ -715,7 +715,7 @@ async fn a_container_that_cannot_be_downloaded_stages_nothing() {
     let files = bundle_files();
     let server = MockServer::start().await;
     let container = write_ustar(&borrowed(&files)).unwrap();
-    let manifest = manifest(6, Some(bundle_row(&files, &container)));
+    let manifest = manifest(7, Some(bundle_row(&files, &container)));
     // Nothing served: a 404.
     let err = refused_before_staging(pending(&release(&server, true), manifest)).await;
     assert!(matches!(err, BundleInstallError::Download { .. }), "{err}");
@@ -807,7 +807,7 @@ async fn a_manifest_the_attestations_do_not_name_is_refused() {
     let server = MockServer::start().await;
     let files = bundle_files();
     let container = write_ustar(&borrowed(&files)).unwrap();
-    let mut evidence = evidence(manifest(6, Some(bundle_row(&files, &container))));
+    let mut evidence = evidence(manifest(7, Some(bundle_row(&files, &container))));
     // The bytes read are not the bytes the attestations swore to.
     evidence.manifest_sha256 = hex(b"another manifest");
     let err = from_evidence(&release(&server, true), evidence).unwrap_err();
@@ -819,7 +819,7 @@ async fn evidence_for_another_release_is_refused() {
     let server = MockServer::start().await;
     let files = bundle_files();
     let container = write_ustar(&borrowed(&files)).unwrap();
-    let mut evidence = evidence(manifest(6, Some(bundle_row(&files, &container))));
+    let mut evidence = evidence(manifest(7, Some(bundle_row(&files, &container))));
     evidence.summary.git_tag = "v0.0.8".into();
     let err = from_evidence(&release(&server, true), evidence).unwrap_err();
     assert!(err.contains("not for the release"), "{err}");
@@ -832,25 +832,12 @@ async fn the_manifest_is_held_to_the_schema_it_declares() {
     let container = write_ustar(&borrowed(&files)).unwrap();
     let row = bundle_row(&files, &container);
 
-    // Older than the bundle: a real release this app has nothing to take
-    // from.
-    assert!(matches!(
-        from_evidence(&release(&server, true), evidence(manifest(5, None))),
-        Ok(BundleUpdate::Unbundled { .. })
-    ));
     // The schema promises a bundle and the manifest has none.
-    let err = from_evidence(&release(&server, true), evidence(manifest(6, None))).unwrap_err();
+    let err = from_evidence(&release(&server, true), evidence(manifest(7, None))).unwrap_err();
     assert!(err.contains("records no"), "{err}");
-    // A bundle under a schema that does not record one.
-    let err = from_evidence(
-        &release(&server, true),
-        evidence(manifest(5, Some(row.clone()))),
-    )
-    .unwrap_err();
-    assert!(err.contains("does not have it"), "{err}");
     // A schema this build does not accept: refused, never read, whether or
     // not a row that looks right is there; and one with no schema at all.
-    for schema in [1, 8, 99] {
+    for schema in [1, 6, 8, 99] {
         let err = from_evidence(
             &release(&server, true),
             evidence(manifest(schema, Some(row.clone()))),
@@ -859,7 +846,7 @@ async fn the_manifest_is_held_to_the_schema_it_declares() {
         assert!(err.contains("does not accept"), "schema {schema}: {err}");
     }
     let mut unversioned: serde_json::Value =
-        serde_json::from_slice(&manifest(6, Some(row.clone()))).unwrap();
+        serde_json::from_slice(&manifest(7, Some(row.clone()))).unwrap();
     unversioned
         .as_object_mut()
         .unwrap()
@@ -873,11 +860,11 @@ async fn the_manifest_is_held_to_the_schema_it_declares() {
     // A bundle row that is not well formed.
     let mut bad = row.clone();
     bad["digest"] = format!("sha256:{}", "0".repeat(64)).into();
-    let err = from_evidence(&release(&server, true), evidence(manifest(6, Some(bad)))).unwrap_err();
+    let err = from_evidence(&release(&server, true), evidence(manifest(7, Some(bad)))).unwrap_err();
     assert!(err.contains("digest"), "{err}");
     // A bundle the release offers no download for.
     let err =
-        from_evidence(&release(&server, false), evidence(manifest(6, Some(row)))).unwrap_err();
+        from_evidence(&release(&server, false), evidence(manifest(7, Some(row)))).unwrap_err();
     assert!(err.contains("indexes no download"), "{err}");
 }
 

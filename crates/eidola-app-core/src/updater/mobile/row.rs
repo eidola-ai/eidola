@@ -421,7 +421,7 @@ mod tests {
         // Python and accepts this file; the client must read the same row
         // the same way, or the gate and the client disagree on the shape.
         let bytes = include_bytes!(
-            "../../../../../scripts/fixtures/manifest-determinism/good-schema-6.json"
+            "../../../../../scripts/fixtures/manifest-determinism/good-schema-7-emitted.json"
         );
         let manifest: serde_json::Value = serde_json::from_slice(bytes).unwrap();
         let row = BundleRow::from_value(&manifest["artifacts"][BUNDLE_KEY]).unwrap();

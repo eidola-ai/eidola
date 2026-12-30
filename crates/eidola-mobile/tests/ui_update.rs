@@ -44,7 +44,7 @@ fn pending() -> PendingBundleUpdate {
         "files": [{"path": "index.html", "size": file.len(), "sha256": format!("sha256:{}", hex(&file))}],
     });
     let manifest = serde_json::to_vec(&serde_json::json!({
-        "schema_version": 6,
+        "schema_version": 7,
         "artifacts": {"eidola-mobile-bundle": row},
     }))
     .unwrap();

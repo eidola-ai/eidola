@@ -750,7 +750,7 @@ pub async fn discover_next_release(
     releases_url: &str,
     installed_version: &str,
     pins: &ReleasePins,
-    expected_claims: &[crate::updates::Claim],
+    expected_claims: &[crate::updates::ExpectedClaim],
 ) -> Result<Discovery, DiscoveryError> {
     discover_next_release_traced(
         fetcher,
@@ -768,7 +768,7 @@ async fn discover_next_release_traced(
     releases_url: &str,
     installed_version: &str,
     pins: &ReleasePins,
-    expected_claims: &[crate::updates::Claim],
+    expected_claims: &[crate::updates::ExpectedClaim],
     tracer: &Tracer,
 ) -> Result<Discovery, DiscoveryError> {
     let latest_bytes = match fetcher.fetch_latest_release_json(releases_url).await {
@@ -879,7 +879,7 @@ async fn verify_chain<
     chain: Vec<Vec<u8>>,
     installed_version: &str,
     policy_sha256: &str,
-    expected_claims: &[crate::updates::Claim],
+    expected_claims: &[crate::updates::ExpectedClaim],
     verify: impl Fn(ReleaseIndex) -> Fut,
 ) -> Result<(Box<ReleaseIndex>, ReleaseEvidence), ReleaseCheckError> {
     let refuse = ReleaseCheckError::Rejected;

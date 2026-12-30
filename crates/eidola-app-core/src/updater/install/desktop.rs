@@ -815,7 +815,7 @@ mod tests {
         release_arch().unwrap()
     }
 
-    /// An index and a schema-6 manifest for one release, and the evidence
+    /// An index and a schema-7 manifest for one release, and the evidence
     /// verification would hand back for them. `signed` publishes the macOS
     /// signature material.
     fn release(signed: bool) -> (ReleaseIndex, ReleaseEvidence) {
@@ -840,7 +840,7 @@ mod tests {
         }
         let index: ReleaseIndex = serde_json::from_value(index).unwrap();
         let manifest = serde_json::to_vec(&serde_json::json!({
-            "schema_version": 6,
+            "schema_version": 7,
             "artifacts": {
                 MAC_UNSIGNED_ZIP_KEY: {"type": "file", "platform": "darwin/universal", "sha256": format!("sha256:{ZIP}")},
                 format!("eidola-gui-linux-deb-{}", arch()): {"type": "file", "sha256": format!("sha256:{DEB}")},

@@ -109,7 +109,7 @@ fn manifest(files: &[(&str, Vec<u8>)], container: &[u8]) -> Vec<u8> {
         })).collect::<Vec<_>>(),
     });
     serde_json::to_vec(&serde_json::json!({
-        "schema_version": 6,
+        "schema_version": 7,
         "artifacts": {"eidola-mobile-bundle": row},
     }))
     .unwrap()
