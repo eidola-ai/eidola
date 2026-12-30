@@ -357,24 +357,7 @@ check:
     rumdl check .
     cargo-deny check licenses bans sources
     cargo-deny --manifest-path crates/devtools/Cargo.toml check licenses sources
-    ./scripts/check-manifest-determinism.sh
-    python3 -I scripts/check-server-crate-versions.py
-    ./scripts/test-workspace-version.sh
-    ./scripts/check-rust-toolchain.sh
-    ./scripts/test-check-rust-toolchain.sh
-    python3 -I scripts/check-containerfile-fetch.py
-    python3 -I scripts/check-containerfile-fetch.py --self-test
-    ./scripts/test-require-needs-success.sh
-    ./scripts/artifact-manifest.sh check-complete
-    ./scripts/test-release-assets.sh
-    python3 -I scripts/test-release-notes.py
-    python3 -I .github/scripts/test-promotion-review.py
-    ./scripts/test-manifest-schema-flip.sh
-    python3 -I scripts/test-manifest-client-jobs.py
-    ./scripts/test-check-signing-identity.sh
-    ./scripts/test-weights-hash.sh
-    python3 -I scripts/test-monitor-rekor.py
-    ./scripts/test-platform-endorsements-drift.sh
+    ./scripts/check-scripts.sh
 
 # Apply auto-fixable markdown formatting via rumdl
 format:

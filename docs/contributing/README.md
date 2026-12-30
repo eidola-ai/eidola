@@ -19,7 +19,7 @@ Before opening a pull request:
 
 - **Branch flow:** Target `next` for all feature, bugfix, and dependency PRs — never commit directly to `main`. `main` is promotion-only (fast-forwarded from `next` via `/promote` after the full artifact-verification chain passes). See [`.github/AGENTS.md`](../../.github/AGENTS.md).
 - **Licensing and CLA:** Every Git author and committer email in a PR must have a matching entry in [`CLA-SIGNERS.txt`](../../CLA-SIGNERS.txt). See [`CONTRIBUTING.md`](../../CONTRIBUTING.md) and [`LICENSE.md`](../../LICENSE.md).
-- **Local checks:** Run `just check` (clippy, rustfmt, markdown linting, `cargo-deny`, and manifest-determinism checks) and `just test` before requesting review.
+- **Local checks:** Run `just check` (clippy, rustfmt, markdown linting, `cargo-deny`, and the script checks CI runs) and `just test` before requesting review.
 - **Privacy review:** Read [`docs/privacy-guarantees.md`](../privacy-guarantees.md) before changing anything on the client, gateway, or engine paths, and call out any change that touches an invariant in your PR description.
 
 ## Promotion review and release notes
