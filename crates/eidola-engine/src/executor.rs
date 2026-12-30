@@ -566,6 +566,62 @@ impl StepInput {
     pub fn query_tokens(&self) -> u32 {
         self.seqs.iter().map(|s| s.num_tokens + s.num_drafts).sum()
     }
+
+    /// Checks what the seam promises of every step and an executor computes from without
+    /// looking again. Refuses a batch past its bucket; panics on the rest, which only a host
+    /// bug breaks: every row has a host token, its positions follow its context, it asks
+    /// for no more drafts than `spec` allows and none at position 0, and the per-row inputs
+    /// `spec` calls for are there.
+    pub fn check(&self, spec: &ModelSpec) -> Result<(), ExecutorError> {
+        let rows = self.seqs.len();
+        if rows as u32 > self.bucket.max_seqs || self.query_tokens() > self.bucket.max_tokens {
+            return Err(ExecutorError("batch exceeds its bucket".into()));
+        }
+        for e in &self.seqs {
+            assert!(e.num_tokens >= 1, "a row needs at least one host token");
+            let start = e.token_start as usize;
+            let positions = &self.positions[start..start + e.num_tokens as usize];
+            assert!(
+                positions
+                    .iter()
+                    .copied()
+                    .eq(e.context_len..e.context_len + e.num_tokens),
+                "slot {}: positions disagree with context_len",
+                e.slot
+            );
+            let k = if e.sample { e.num_drafts } else { 0 };
+            assert!(
+                k <= spec.max_draft_tokens,
+                "{k} drafts requested; the executor drafts {}",
+                spec.max_draft_tokens
+            );
+            assert!(
+                k == 0 || e.context_len + e.num_tokens > 1,
+                "slot {}: {k} drafts requested at position 0",
+                e.slot
+            );
+        }
+        assert_eq!(
+            self.aux.history_ids.len(),
+            rows * spec.token_history as usize,
+            "every row carries its token history"
+        );
+        if spec.state.is_some() {
+            assert_eq!(
+                self.aux.state_rows.len(),
+                rows,
+                "every row names its state base"
+            );
+        }
+        if spec.window_chain.is_some() {
+            assert_eq!(
+                self.aux.chain_start.len(),
+                rows,
+                "every row carries its chain_start"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// A step's results, row-aligned with [`StepInput::seqs`].
@@ -616,4 +672,88 @@ pub trait Executor {
 
     /// Executes one step.
     fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock::{DecoderChain, Geometry, deepseek_like_spec, qwen_like_spec};
+
+    /// One row of three host tokens after five, drafting one, for a model with a window
+    /// chain and a token history.
+    fn step() -> (ModelSpec, StepInput) {
+        let spec = deepseek_like_spec(
+            Geometry::default().drafts(1),
+            DecoderChain {
+                ratio: 2,
+                window: 3,
+                depth: 3,
+            },
+        );
+        let step = StepInput {
+            bucket: Bucket {
+                max_seqs: 1,
+                max_tokens: 4,
+            },
+            maintenance: Vec::new(),
+            kv_keys: Vec::new(),
+            table_updates: Vec::new(),
+            seqs: vec![SeqEntry {
+                slot: 0,
+                token_start: 0,
+                num_tokens: 3,
+                context_len: 5,
+                num_drafts: 1,
+                sample: true,
+                sampling: SamplingParams::greedy(),
+            }],
+            token_ids: vec![1, 2, 3],
+            positions: vec![5, 6, 7],
+            return_logits: false,
+            aux: StepAux {
+                chain_start: vec![5],
+                history_ids: vec![7, 8, 9],
+                ..Default::default()
+            },
+        };
+        (spec, step)
+    }
+
+    fn panics(spec: &ModelSpec, break_it: impl FnOnce(&mut StepInput)) -> String {
+        let (_, mut s) = step();
+        break_it(&mut s);
+        let check = std::panic::AssertUnwindSafe(|| s.check(spec));
+        let err = std::panic::catch_unwind(check).expect_err("a step no host builds");
+        err.downcast_ref::<String>().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_step_is_checked_against_its_bucket_and_the_spec() {
+        let (spec, mut s) = step();
+        s.check(&spec).unwrap();
+        s.bucket.max_tokens = 3;
+        assert!(s.check(&spec).is_err(), "drafts count against the bucket");
+        s.bucket.max_tokens = 4;
+        s.bucket.max_seqs = 0;
+        assert!(s.check(&spec).is_err());
+
+        let msg = panics(&spec, |s| s.positions[1] = 9);
+        assert!(msg.contains("positions disagree"), "{msg}");
+        let msg = panics(&spec, |s| {
+            (s.seqs[0].num_drafts, s.bucket.max_tokens) = (2, 5)
+        });
+        assert!(msg.contains("2 drafts requested"), "{msg}");
+        let msg = panics(&spec, |s| {
+            (s.seqs[0].context_len, s.seqs[0].num_tokens) = (0, 1);
+            s.positions[0] = 0;
+        });
+        assert!(msg.contains("drafts requested at position 0"), "{msg}");
+        let msg = panics(&spec, |s| s.aux.history_ids.truncate(2));
+        assert!(msg.contains("token history"), "{msg}");
+        let msg = panics(&spec, |s| s.aux.chain_start.clear());
+        assert!(msg.contains("chain_start"), "{msg}");
+        let recurrent = qwen_like_spec(Geometry::default().drafts(1), 8);
+        let msg = panics(&recurrent, |s| s.aux.history_ids.clear());
+        assert!(msg.contains("state base"), "{msg}");
+    }
 }

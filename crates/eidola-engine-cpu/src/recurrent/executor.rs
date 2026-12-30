@@ -6,10 +6,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use eidola_engine::executor::{
-    Executor, ExecutorError, Maintenance, SeqEntry, Slot, StateRow, StateWrite, StepInput,
-    StepOutput,
+    Executor, ExecutorError, SeqEntry, Slot, StateRow, StateWrite, StepInput, StepOutput,
 };
-use eidola_engine::sampling::{self, Logits, SamplingParams};
+use eidola_engine::sampling::{Logits, SamplingParams};
 use eidola_engine::spec::{
     AttentionKind, Coverage, KvGroupSpec, KvRole, ModelSpec, NULL_STATE, StateGroupSpec, StateSpec,
 };
@@ -20,8 +19,10 @@ use super::state::{Inputs, Layout, State};
 use super::{
     DRAFTER, Kv, Pass, RecurrentExecutorConfig, RecurrentModel, RowRecord, Shape, StoredState,
 };
+use crate::maintenance::{Blocks, Group, Log, Maintained, Tiered, memory_inspection};
 use crate::page::PageBuf;
 use crate::pool::{GroupLayout, Pool};
+use crate::rows::{PositionLogits, output, produce};
 use crate::state::{SlotTail, StatePool};
 
 /// Per-slot model state: the target's rows at the positions the slot's last row
@@ -75,18 +76,14 @@ pub struct RecurrentExecutor<M: RecurrentModel> {
     layout: Layout,
     shape: Shape,
     kv: Kv,
-    host_pools: Vec<Pool>,
-    states: StatePool,
-    host_states: Option<StatePool>,
+    /// The state buffers, which no table maps.
+    states: Group<StatePool>,
     tails: Vec<SlotTail>,
     /// Per slot (buffer `slot`), the state where its last row's host tokens ended.
     live: StatePool,
     hiddens: Vec<Hiddens>,
     steps: u64,
-    zero_log: Vec<(u64, u32, u32)>,
-    crypt_log: Vec<(u64, u32, u32, bool)>,
-    transfer_log: Vec<(u64, u32, u32, u32, bool)>,
-    host_zero_log: Vec<(u64, u32, u32)>,
+    log: Log,
     records: Mutex<Vec<RowRecord>>,
     stored: Mutex<Vec<StoredState>>,
 }
@@ -125,7 +122,7 @@ struct Row {
     writes: Vec<StateWrite>,
     drafts: Vec<u32>,
     produced: Vec<u32>,
-    target_logits: BTreeMap<u32, Vec<f32>>,
+    target_logits: PositionLogits,
     drafter_logits: Vec<(u32, Vec<f32>)>,
     chain_logits: Vec<Vec<f32>>,
 }
@@ -173,37 +170,13 @@ impl<M: RecurrentModel> RecurrentExecutor<M> {
         if k > 0 {
             layouts.push(layout(1, shape.hidden_width));
         }
-        let bs = cfg.block_size as usize;
-        let pools: Vec<Pool> = layouts
-            .iter()
-            .map(|l| Pool::new(l.clone(), bs, cfg.num_blocks as usize))
-            .collect();
-        let tiered = cfg.host_blocks > 0;
         assert_eq!(
-            tiered,
+            cfg.host_blocks > 0,
             cfg.host_state_buffers > 0,
             "a host tier for the KV and the state alike, or for neither"
         );
-        let host_pools: Vec<Pool> = if tiered {
-            layouts
-                .iter()
-                .map(|l| {
-                    let mut p = Pool::new(l.clone(), bs, cfg.host_blocks as usize);
-                    p.lock().unwrap_or_else(|e| refuse_lock(e));
-                    p
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
         let state_layout = Layout::new(&shape);
         let floats = state_layout.buffer_floats();
-        let states = StatePool::new(floats, cfg.state_buffers as usize);
-        let host_states = tiered.then(|| {
-            let mut p = StatePool::new(floats, cfg.host_state_buffers as usize);
-            p.lock().unwrap_or_else(|e| refuse_lock(e));
-            p
-        });
         let kv_group = |name: &str, role, layers: usize| KvGroupSpec {
             name: name.into(),
             role,
@@ -263,8 +236,19 @@ impl<M: RecurrentModel> RecurrentExecutor<M> {
         let slots = cfg.num_state_slots as usize;
         let width = spec.max_blocks_per_seq() as usize;
         let tail_floats = state_layout.tail_floats();
+        let bs = cfg.block_size as usize;
+        let groups: Vec<Group<Pool>> = (0..)
+            .zip(layouts)
+            .map(|(g, layout)| {
+                let pool = Pool::new(layout, bs, cfg.num_blocks as usize);
+                Group::new(g, pool, cfg.host_blocks, slots, width)
+            })
+            .collect();
+        let state_group = groups.len() as u32;
+        let states = StatePool::new(floats, cfg.state_buffers as usize);
         Self {
-            kv: Kv::new(cfg.block_size, pools, slots, width),
+            kv: Kv::new(cfg.block_size, groups),
+            states: Group::new(state_group, states, cfg.host_state_buffers, 0, 0),
             tails: (0..slots)
                 .map(|_| SlotTail::new(tail_floats, tail_positions as usize))
                 .collect(),
@@ -277,14 +261,8 @@ impl<M: RecurrentModel> RecurrentExecutor<M> {
             cfg,
             spec,
             shape,
-            host_pools,
-            states,
-            host_states,
             steps: 0,
-            zero_log: Vec::new(),
-            crypt_log: Vec::new(),
-            transfer_log: Vec::new(),
-            host_zero_log: Vec::new(),
+            log: Log::default(),
             records: Mutex::new(Vec::new()),
             stored: Mutex::new(Vec::new()),
         }
@@ -298,88 +276,13 @@ impl<M: RecurrentModel> RecurrentExecutor<M> {
         &self.cfg
     }
 
-    pub fn steps(&self) -> u64 {
-        self.steps
-    }
-
-    /// The pool index maintenance names the state pool by.
-    fn state_pool(&self) -> u32 {
-        self.kv.pools.len() as u32
-    }
-
-    /// Every zero executed while recording, as `(step, group, block)`.
-    pub fn zero_log(&self) -> &[(u64, u32, u32)] {
-        &self.zero_log
-    }
-
-    /// Every encrypt (`true`) or decrypt executed while recording.
-    pub fn crypt_log(&self) -> &[(u64, u32, u32, bool)] {
-        &self.crypt_log
-    }
-
-    /// Every demote (`true`) or promote executed while recording, as
-    /// `(step, group, block, host, demote)`.
-    pub fn transfer_log(&self) -> &[(u64, u32, u32, u32, bool)] {
-        &self.transfer_log
-    }
-
-    /// Every host zero executed while recording, as `(step, group, host)`.
-    pub fn host_zero_log(&self) -> &[(u64, u32, u32)] {
-        &self.host_zero_log
-    }
-
-    pub fn block_is_zero(&self, group: u32, block: u32) -> bool {
-        if group == self.state_pool() {
-            return self.states.is_zero(block);
-        }
-        self.kv.pools[group as usize].block_is_zero(block)
-    }
-
-    pub fn block_is_encrypted(&self, group: u32, block: u32) -> bool {
-        if group == self.state_pool() {
-            return self.states.is_encrypted(block);
-        }
-        self.kv.pools[group as usize].is_encrypted(block)
-    }
-
-    /// A block's (or state buffer's) image as words, in its cipher's order.
-    pub fn block_image(&self, group: u32, block: u32) -> Vec<u32> {
-        if group == self.state_pool() {
-            return self.states.image(block);
-        }
-        self.kv.pools[group as usize].image(block)
-    }
-
-    fn host_states(&self) -> &StatePool {
-        self.host_states.as_ref().expect("a host tier")
-    }
-
-    pub fn host_block_image(&self, group: u32, host: u32) -> Vec<u32> {
-        if group == self.state_pool() {
-            return self.host_states().image(host);
-        }
-        self.host_pools[group as usize].image(host)
-    }
-
-    pub fn host_block_is_zero(&self, group: u32, host: u32) -> bool {
-        if group == self.state_pool() {
-            return self.host_states().is_zero(host);
-        }
-        self.host_pools[group as usize].block_is_zero(host)
-    }
-
-    pub fn host_block_is_encrypted(&self, group: u32, host: u32) -> bool {
-        if group == self.state_pool() {
-            return self.host_states().is_encrypted(host);
-        }
-        self.host_pools[group as usize].is_encrypted(host)
-    }
+    memory_inspection!();
 
     /// Whether a slot holds no per-sequence state: no block mapped, no base, no tail and
     /// no drafter state.
     pub fn slot_state_is_zero(&self, slot: Slot) -> bool {
         let s = slot as usize;
-        self.kv.is_unmapped(slot)
+        self.kv.groups.iter().all(|g| g.is_unmapped(slot))
             && self.tails[s].is_zero()
             && self.live.is_zero(slot)
             && self.hiddens[s].is_zero()
@@ -395,27 +298,11 @@ impl<M: RecurrentModel> RecurrentExecutor<M> {
         std::mem::take(&mut *self.stored.lock().expect("stored lock"))
     }
 
-    /// Bytes one KV block of `group` takes, and one state buffer.
-    pub fn block_bytes(&self, group: u32) -> usize {
-        if group == self.state_pool() {
-            return self.states.buffer_bytes();
-        }
-        self.kv.pools[group as usize].block_bytes()
-    }
-
     /// The floats of a state buffer that hold the n-gram injections' part (tests): their
     /// offset and length in the image.
     pub fn ngram_part(&self) -> std::ops::Range<usize> {
         let at = self.layout.deltanet_floats();
         at..at + self.layout.ngram_floats()
-    }
-
-    fn reset_slot(&mut self, slot: Slot) {
-        let s = slot as usize;
-        self.kv.unmap(slot);
-        self.tails[s].reset();
-        self.live.zero(slot);
-        self.hiddens[s].reset();
     }
 
     /// The state at `len` for `slot`: its base, folded over its tail.
@@ -443,7 +330,7 @@ impl<M: RecurrentModel> RecurrentExecutor<M> {
             );
             return self.layout.zero_state();
         }
-        self.layout.unpack(self.states.read(base, base_len))
+        self.layout.unpack(self.states.pool.read(base, base_len))
     }
 
     /// One position through every part's recurrence, from its kept inputs: the state's part
@@ -462,7 +349,9 @@ impl<M: RecurrentModel> RecurrentExecutor<M> {
     /// Stores the state at `len` into `buffer`.
     fn store(&mut self, slot: Slot, buffer: u32, len: u32, state: &State) {
         let layout = &self.layout;
-        self.states.write(buffer, len, |d| layout.pack(state, d));
+        self.states
+            .pool
+            .write(buffer, len, |d| layout.pack(state, d));
         if self.cfg.record {
             let tokens = self.kv.tokens(slot, len);
             self.stored.lock().expect("stored lock").push(StoredState {
@@ -536,7 +425,7 @@ impl<M: RecurrentModel> RecurrentExecutor<M> {
                 );
             } else {
                 assert!(
-                    self.states.is_zero(w.buffer),
+                    self.states.pool.is_zero(w.buffer),
                     "state buffer {}: written while it holds a state",
                     w.buffer
                 );
@@ -636,7 +525,7 @@ impl<M: RecurrentModel> RecurrentExecutor<M> {
         };
 
         // The drafter's rows over the host positions.
-        let drafting = self.kv.pools.len() > DRAFTER;
+        let drafting = self.kv.groups.len() > DRAFTER;
         let mut draft_hidden = None;
         if drafting {
             let from = row.c.max(1);
@@ -729,24 +618,13 @@ impl<M: RecurrentModel> RecurrentExecutor<M> {
 
         // Sampling and chain acceptance.
         if row.sample {
-            let params = row.params;
-            row.produced = if row.k == 0 {
-                vec![sampling::sample(
-                    self.spec.logits(&row.target_logits[&row.p]),
-                    &params,
-                    row.p as u64 + 1,
-                )]
-            } else {
-                let p_rows: Vec<Vec<f64>> = (row.p..=row.p + row.k)
-                    .map(|pos| {
-                        sampling::processed_probs(
-                            self.spec.logits(&row.target_logits[&pos]),
-                            &params,
-                        )
-                    })
-                    .collect();
-                sampling::chain_accept(&p_rows, &row.drafts, &params, row.p as u64 + 1)
-            };
+            row.produced = produce(
+                &self.spec,
+                &row.params,
+                row.p,
+                &row.drafts,
+                &row.target_logits,
+            );
         }
         let accepted = row.produced.len().saturating_sub(1) as u32;
 
@@ -805,155 +683,11 @@ impl<M: RecurrentModel> RecurrentExecutor<M> {
         Ok(row)
     }
 
-    fn maintain(&mut self, step: &StepInput) {
-        let state = self.state_pool();
-        for m in &step.maintenance {
-            match *m {
-                Maintenance::SaveState { slot, len, buffer } => {
-                    let tail = &self.tails[slot as usize];
-                    let (base, _) = tail
-                        .base
-                        .expect("a state saved from a slot that holds none");
-                    assert!(
-                        len.is_multiple_of(self.cfg.block_size),
-                        "a state saved off a boundary"
-                    );
-                    assert!(
-                        buffer == base || self.states.is_zero(buffer),
-                        "state buffer {buffer}: saved into while it holds a state"
-                    );
-                    let s = self.fold(slot, len);
-                    self.store(slot, buffer, len, &s);
-                }
-                Maintenance::ResetSlot { slot } => self.reset_slot(slot),
-                Maintenance::Copy { group, src, dst } => {
-                    assert_ne!(group, state, "a copy names the state pool");
-                    self.kv.pools[group as usize].copy(src, dst);
-                }
-                Maintenance::Zero { group, block } => {
-                    if group == state {
-                        self.states.zero(block);
-                    } else {
-                        self.kv.pools[group as usize].zero(block);
-                    }
-                    if self.cfg.record {
-                        self.zero_log.push((self.steps, group, block));
-                    }
-                }
-                Maintenance::Encrypt {
-                    group,
-                    block,
-                    key,
-                    nonce,
-                }
-                | Maintenance::Decrypt {
-                    group,
-                    block,
-                    key,
-                    nonce,
-                } => {
-                    let encrypt = matches!(m, Maintenance::Encrypt { .. });
-                    let key = step
-                        .kv_keys
-                        .get(key as usize)
-                        .unwrap_or_else(|| panic!("maintenance names key {key}, not in the step"));
-                    if group == state {
-                        self.states.crypt(block, key, &nonce, encrypt);
-                    } else {
-                        self.kv.pools[group as usize].crypt(block, key, &nonce, encrypt);
-                    }
-                    if self.cfg.record {
-                        self.crypt_log.push((self.steps, group, block, encrypt));
-                    }
-                }
-                Maintenance::Demote { group, block, host } => {
-                    if group == state {
-                        assert!(
-                            self.states.is_encrypted(block),
-                            "state buffer {block}: demote of a plaintext buffer"
-                        );
-                        let to = self.host_states.as_mut().expect("a host tier");
-                        StatePool::transfer(&self.states, block, to, host);
-                    } else {
-                        let g = group as usize;
-                        assert!(
-                            self.kv.pools[g].is_encrypted(block),
-                            "group {group} block {block}: demote of a plaintext block"
-                        );
-                        Pool::transfer(&self.kv.pools[g], block, &mut self.host_pools[g], host);
-                    }
-                    if self.cfg.record {
-                        self.transfer_log
-                            .push((self.steps, group, block, host, true));
-                    }
-                }
-                Maintenance::Promote { group, host, block } => {
-                    if group == state {
-                        let from = self.host_states.as_ref().expect("a host tier");
-                        assert!(
-                            from.is_encrypted(host),
-                            "state host buffer {host}: promote of a buffer holding no ciphertext"
-                        );
-                        assert!(
-                            self.states.is_zero(block),
-                            "state buffer {block}: promote into a buffer that is not zero"
-                        );
-                        StatePool::transfer(from, host, &mut self.states, block);
-                    } else {
-                        let g = group as usize;
-                        assert!(
-                            self.host_pools[g].is_encrypted(host),
-                            "group {group} host block {host}: promote of a block holding no ciphertext"
-                        );
-                        assert!(
-                            self.kv.pools[g].block_is_zero(block)
-                                && !self.kv.pools[g].is_encrypted(block),
-                            "group {group} block {block}: promote into a block that is not zero"
-                        );
-                        Pool::transfer(&self.host_pools[g], host, &mut self.kv.pools[g], block);
-                    }
-                    if self.cfg.record {
-                        self.transfer_log
-                            .push((self.steps, group, block, host, false));
-                    }
-                }
-                Maintenance::ZeroHost { group, host } => {
-                    if group == state {
-                        self.host_states.as_mut().expect("a host tier").zero(host);
-                    } else {
-                        self.host_pools[group as usize].zero(host);
-                    }
-                    if self.cfg.record {
-                        self.host_zero_log.push((self.steps, group, host));
-                    }
-                }
-            }
-        }
-    }
-
     fn row_of(&self, step: &StepInput, i: usize, e: &SeqEntry, writes: Vec<StateWrite>) -> Row {
-        assert!(e.num_tokens >= 1, "a row needs at least one host token");
         let start = e.token_start as usize;
         let end = start + e.num_tokens as usize;
-        for (j, &pos) in step.positions[start..end].iter().enumerate() {
-            assert_eq!(
-                pos,
-                e.context_len + j as u32,
-                "positions disagree with context_len"
-            );
-        }
         let p = e.context_len + e.num_tokens - 1;
         let k = if e.sample { e.num_drafts } else { 0 };
-        assert!(
-            k <= self.cfg.draft_tokens,
-            "{k} drafts requested; the executor drafts {}",
-            self.cfg.draft_tokens
-        );
-        assert!(
-            p > 0 || k == 0,
-            "slot {}: {k} drafts requested at position 0",
-            e.slot
-        );
         let h = self.spec.token_history as usize;
         Row {
             slot: e.slot,
@@ -968,18 +702,59 @@ impl<M: RecurrentModel> RecurrentExecutor<M> {
             writes,
             drafts: Vec::new(),
             produced: Vec::new(),
-            target_logits: BTreeMap::new(),
+            target_logits: PositionLogits::new(),
             drafter_logits: Vec::new(),
             chain_logits: Vec::new(),
         }
     }
 }
 
-fn refuse_lock(e: std::io::Error) -> ! {
-    panic!(
-        "cannot lock the host tier into memory ({e}); raise the memory-lock limit \
-         (RLIMIT_MEMLOCK) or give the executor no host tier"
-    )
+impl<M: RecurrentModel> Maintained for RecurrentExecutor<M> {
+    fn group(&self, group: u32) -> &dyn Tiered {
+        match self.kv.groups.get(group as usize) {
+            Some(g) => g,
+            None if group as usize == self.kv.groups.len() => &self.states,
+            None => panic!("no pool {group}"),
+        }
+    }
+
+    fn group_mut(&mut self, group: u32) -> &mut dyn Tiered {
+        let state = self.kv.groups.len();
+        match self.kv.groups.get_mut(group as usize) {
+            Some(g) => g,
+            None if group as usize == state => &mut self.states,
+            None => panic!("no pool {group}"),
+        }
+    }
+
+    fn reset_slot(&mut self, slot: Slot) {
+        for g in &mut self.kv.groups {
+            g.unmap(slot);
+        }
+        let s = slot as usize;
+        self.tails[s].reset();
+        self.live.zero(slot);
+        self.hiddens[s].reset();
+    }
+
+    fn save_state(&mut self, slot: Slot, len: u32, buffer: u32) {
+        let (base, _) =
+            (self.tails[slot as usize].base).expect("a state saved from a slot that holds none");
+        assert!(
+            len.is_multiple_of(self.cfg.block_size),
+            "a state saved off a boundary"
+        );
+        assert!(
+            buffer == base || self.states.pool.is_zero(buffer),
+            "state buffer {buffer}: saved into while it holds a state"
+        );
+        let s = self.fold(slot, len);
+        self.store(slot, buffer, len, &s);
+    }
+
+    fn log(&mut self) -> Option<(&mut Log, u64)> {
+        (self.cfg.record).then_some((&mut self.log, self.steps))
+    }
 }
 
 impl<M: RecurrentModel> Executor for RecurrentExecutor<M> {
@@ -989,25 +764,14 @@ impl<M: RecurrentModel> Executor for RecurrentExecutor<M> {
 
     fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError> {
         self.steps += 1;
-        if step.seqs.len() as u32 > step.bucket.max_seqs
-            || step.query_tokens() > step.bucket.max_tokens
-        {
-            return Err(ExecutorError("batch exceeds its bucket".into()));
-        }
+        step.check(&self.spec)?;
         self.maintain(step);
         for u in &step.table_updates {
-            self.kv.set_table(u.slot, u.group, u.index, u.block);
+            let group = (self.kv.groups.get_mut(u.group as usize)).unwrap_or_else(|| {
+                panic!("a table update names group {}, which pages no KV", u.group)
+            });
+            group.set_table(u.slot, u.index, u.block);
         }
-        assert_eq!(
-            step.aux.state_rows.len(),
-            step.seqs.len(),
-            "every row names its state base"
-        );
-        assert_eq!(
-            step.aux.history_ids.len(),
-            step.seqs.len() * self.spec.token_history as usize,
-            "every row carries its token history"
-        );
         let mut by_row: HashMap<u32, Vec<StateWrite>> = HashMap::new();
         let mut written = std::collections::HashSet::new();
         for w in &step.aux.state_writes {
@@ -1072,25 +836,10 @@ impl<M: RecurrentModel> Executor for RecurrentExecutor<M> {
             done.push(self.finish(prep, hidden_a, inputs_a, logits.select_rows(&mine))?);
         }
 
-        let stride = self.spec.max_draft_tokens + 1;
-        let mut out = StepOutput {
-            tokens: vec![0; done.len() * stride as usize],
-            stride,
-            num_tokens: vec![0; done.len()],
-            logits: step.return_logits.then(Vec::new),
-        };
-        for (i, row) in done.iter().enumerate() {
-            let base = i * stride as usize;
-            out.tokens[base..base + row.produced.len()].copy_from_slice(&row.produced);
-            out.num_tokens[i] = row.produced.len() as u32;
-            if let Some(l) = out.logits.as_mut() {
-                l.push(
-                    (0..row.produced.len() as u32)
-                        .map(|j| row.target_logits[&(row.p + j)].clone())
-                        .collect(),
-                );
-            }
-        }
+        let rows = done
+            .iter()
+            .map(|r| (r.p, &r.produced[..], &r.target_logits));
+        let out = output(&self.spec, step, rows);
         if self.cfg.record {
             for row in done {
                 let mut tokens = self.kv.tokens(row.slot, row.c);

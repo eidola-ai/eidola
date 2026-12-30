@@ -18,6 +18,7 @@
 use eidola_engine::kv_cipher::{KvKeystream, KvNonce};
 use eidola_engine::secret::KvKey;
 
+use crate::maintenance::Blocks;
 use crate::page::PageBuf;
 
 /// State buffers: a device pool, its host tier, or the slots' live states (one buffer a
@@ -41,22 +42,8 @@ impl StatePool {
         }
     }
 
-    pub fn lock(&mut self) -> std::io::Result<()> {
-        let locked = self.data.lock().and_then(|()| self.tags.lock());
-        if locked.is_err() {
-            self.data.unlock();
-            self.tags.unlock();
-        }
-        locked
-    }
-
     fn range(&self, b: u32) -> std::ops::Range<usize> {
         b as usize * self.floats..(b as usize + 1) * self.floats
-    }
-
-    /// Bytes one buffer takes: its data, its tag and its encrypted flag.
-    pub fn buffer_bytes(&self) -> usize {
-        self.floats * 4 + 4 + 1
     }
 
     /// The state at `len` held by buffer `b`. Panics unless the buffer is plaintext
@@ -87,28 +74,48 @@ impl StatePool {
         let tag = self.tags[b as usize];
         (tag != 0 && !self.encrypted[b as usize]).then(|| tag - 1)
     }
+}
 
-    /// Whether buffer `b` holds nothing: zero bytes, and not encrypted.
-    pub fn is_zero(&self, b: u32) -> bool {
+impl Blocks for StatePool {
+    fn num_blocks(&self) -> usize {
+        self.encrypted.len()
+    }
+
+    fn like(&self, num_blocks: usize) -> Self {
+        Self::new(self.floats, num_blocks)
+    }
+
+    fn lock(&mut self) -> std::io::Result<()> {
+        let locked = self.data.lock().and_then(|()| self.tags.lock());
+        if locked.is_err() {
+            self.data.unlock();
+            self.tags.unlock();
+        }
+        locked
+    }
+
+    fn block_bytes(&self) -> usize {
+        self.floats * 4 + 4 + 1
+    }
+
+    fn is_zero(&self, b: u32) -> bool {
         !self.encrypted[b as usize]
             && self.tags[b as usize] == 0
             && self.data[self.range(b)].iter().all(|x| x.to_bits() == 0)
     }
 
-    pub fn is_encrypted(&self, b: u32) -> bool {
+    fn is_encrypted(&self, b: u32) -> bool {
         self.encrypted[b as usize]
     }
 
-    pub fn zero(&mut self, b: u32) {
+    fn zero(&mut self, b: u32) {
         let r = self.range(b);
         self.data[r].fill(0.0);
         self.tags[b as usize] = 0;
         self.encrypted[b as usize] = false;
     }
 
-    /// Encrypts (`encrypt`) or decrypts buffer `b` in place: one keystream XOR over its
-    /// image. Panics on encrypting an encrypted buffer or decrypting a plaintext one.
-    pub fn crypt(&mut self, b: u32, key: &KvKey, nonce: &KvNonce, encrypt: bool) {
+    fn crypt(&mut self, b: u32, key: &KvKey, nonce: &KvNonce, encrypt: bool) {
         assert_ne!(
             self.encrypted[b as usize],
             encrypt,
@@ -126,9 +133,7 @@ impl StatePool {
         ks.range(1, |_, k| *tag ^= k);
     }
 
-    /// Copies buffer `src` of `from` over buffer `dst` of `to`: data, tag and the
-    /// encrypted flag.
-    pub fn transfer(from: &StatePool, src: u32, to: &mut StatePool, dst: u32) {
+    fn transfer(from: &Self, src: u32, to: &mut Self, dst: u32) {
         assert_eq!(
             from.floats, to.floats,
             "transfer between pools of one layout"
@@ -139,14 +144,17 @@ impl StatePool {
         to.encrypted[dst as usize] = from.encrypted[src as usize];
     }
 
-    /// The buffer's image as words, in [`StatePool::crypt`]'s order (tests).
-    pub fn image(&self, b: u32) -> Vec<u32> {
+    fn image(&self, b: u32) -> Vec<u32> {
         let mut out: Vec<u32> = self.data[self.range(b)]
             .iter()
             .map(|x| x.to_bits())
             .collect();
         out.push(self.tags[b as usize]);
         out
+    }
+
+    fn copy(&mut self, _src: u32, _dst: u32) {
+        panic!("a copy names the state pool");
     }
 }
 

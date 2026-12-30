@@ -16,17 +16,21 @@
 //!   paged per group beside a recurrent state kept as buffers at block boundaries and a
 //!   per-slot tail of inputs, with MTP drafting.
 //!
-//! Shared: `page`, the page-owned memory every pool is built from; `pool`, the per-layer
+//! Shared: `page`, the page-owned memory every pool is built from; `maintenance`, a KV
+//! group's blocks, host tier and tables, and what a step's maintenance does to them;
+//! `rows`, a row's sampling and the step's output; `pool`, the per-layer
 //! K|V block pool MiMo-V2.6 and the recurrent models page their KV in; and `state`, the
 //! recurrent executor's state buffers and slot tails.
 //!
 //! Doctrine lives in this crate's `AGENTS.md`.
 
 pub mod deepseek;
+mod maintenance;
 pub mod mimo;
 mod page;
 mod pool;
 pub mod qwen;
 pub mod qwen4;
 pub mod recurrent;
+mod rows;
 mod state;

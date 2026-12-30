@@ -1,9 +1,9 @@
-//! The paged KV a recurrent model's passes read and write: the groups' pools and each
-//! slot's block tables, every row checked against its tag.
+//! The paged KV a recurrent model's passes read and write: each group's pool and
+//! the slots' tables over it, every row checked against its tag.
 
 use eidola_engine::executor::Slot;
-use eidola_engine::spec::NULL_BLOCK;
 
+use crate::maintenance::Group;
 use crate::page::Tag;
 use crate::pool::Pool;
 
@@ -13,75 +13,34 @@ pub(crate) const TARGET: usize = 0;
 /// position `s`, so position 0 has none.
 pub(crate) const DRAFTER: usize = 1;
 
-/// The device's KV pools, one per group, and the slots' tables over them.
+/// The KV groups, each with the slots' tables over it.
 #[derive(Debug)]
 pub struct Kv {
     block_size: u32,
-    pub(crate) pools: Vec<Pool>,
-    /// `[slot][group][logical block]`.
-    tables: Vec<Vec<Vec<u32>>>,
+    pub(crate) groups: Vec<Group<Pool>>,
 }
 
 impl Kv {
-    pub(crate) fn new(block_size: u32, pools: Vec<Pool>, slots: usize, width: usize) -> Self {
-        Self {
-            block_size,
-            tables: vec![vec![vec![NULL_BLOCK; width]; pools.len()]; slots],
-            pools,
-        }
-    }
-
-    pub(crate) fn set_table(&mut self, slot: Slot, group: u32, index: u32, block: u32) {
-        assert!(
-            (group as usize) < self.pools.len(),
-            "a table update names group {group}, which pages no KV"
-        );
-        self.tables[slot as usize][group as usize][index as usize] = block;
-    }
-
-    pub(crate) fn unmap(&mut self, slot: Slot) {
-        for g in &mut self.tables[slot as usize] {
-            g.fill(NULL_BLOCK);
-        }
-    }
-
-    pub(crate) fn is_unmapped(&self, slot: Slot) -> bool {
-        (self.tables[slot as usize].iter().flatten()).all(|&b| b == NULL_BLOCK)
+    pub(crate) fn new(block_size: u32, groups: Vec<Group<Pool>>) -> Self {
+        Self { block_size, groups }
     }
 
     /// The block and offset holding position `pos`.
     fn locate(&self, slot: Slot, group: usize, pos: u32) -> (u32, usize) {
-        let b = self.tables[slot as usize][group][(pos / self.block_size) as usize];
-        assert_ne!(
-            b, NULL_BLOCK,
-            "slot {slot} group {group} position {pos}: unmapped block"
-        );
-        (b, (pos % self.block_size) as usize)
+        let block = self.groups[group].block(slot, pos / self.block_size, pos);
+        (block, (pos % self.block_size) as usize)
     }
 
-    /// [`Self::locate`] for a write: a block mapped exclusively at
-    /// `(slot, pos / block_size)` within `group`.
+    /// [`Self::locate`] for a write.
     fn locate_mut(&self, slot: Slot, group: usize, pos: u32) -> (u32, usize) {
-        let (b, off) = self.locate(slot, group, pos);
-        let idx = (pos / self.block_size) as usize;
-        let shared = self
-            .tables
-            .iter()
-            .enumerate()
-            .any(|(s, t)| s != slot as usize && t[group][idx] == b);
-        assert!(
-            !shared,
-            "slot {slot} group {group} position {pos}: write to a shared block"
-        );
-        #[cfg(debug_assertions)]
-        crate::pool::assert_exclusive_mapping(&self.tables, slot as usize, group, idx);
-        (b, off)
+        let block = self.groups[group].writable(slot, pos / self.block_size, pos);
+        (block, (pos % self.block_size) as usize)
     }
 
     /// Layer `layer`'s keys and values at `pos`, read in place.
     pub(crate) fn row(&self, slot: Slot, group: usize, layer: usize, pos: u32) -> (&[f32], &[f32]) {
         let (b, off) = self.locate(slot, group, pos);
-        let (k, v, tag) = self.pools[group].read(b, layer, off);
+        let (k, v, tag) = self.groups[group].pool.read(b, layer, off);
         assert_eq!(
             tag.pos_plus_one,
             pos + 1,
@@ -94,7 +53,7 @@ impl Kv {
     /// The index floats stored beside [`Self::row`].
     pub(crate) fn index(&self, slot: Slot, group: usize, layer: usize, pos: u32) -> &[f32] {
         let (b, off) = self.locate(slot, group, pos);
-        self.pools[group].read_index(b, layer, off)
+        self.groups[group].pool.read_index(b, layer, off)
     }
 
     /// Stores layer `layer`'s row at `pos`, tagged with its token.
@@ -112,7 +71,7 @@ impl Kv {
             pos_plus_one: pos + 1,
             token,
         };
-        self.pools[group].write(b, layer, off, tag, k, v);
+        self.groups[group].pool.write(b, layer, off, tag, k, v);
     }
 
     pub(crate) fn write_index(
@@ -124,18 +83,18 @@ impl Kv {
         x: &[f32],
     ) {
         let (b, off) = self.locate_mut(slot, group, pos);
-        self.pools[group].write_index(b, layer, off, x);
+        self.groups[group].pool.write_index(b, layer, off, x);
     }
 
     /// The boundary tap of the drafter block ending at `pos`.
     pub(crate) fn tap(&self, slot: Slot, pos: u32) -> Option<&[f32]> {
         let (b, _) = self.locate(slot, DRAFTER, pos);
-        self.pools[DRAFTER].read_tap(b, pos)
+        self.groups[DRAFTER].pool.read_tap(b, pos)
     }
 
     pub(crate) fn write_tap(&mut self, slot: Slot, pos: u32, h: &[f32]) {
         let (b, _) = self.locate_mut(slot, DRAFTER, pos);
-        self.pools[DRAFTER].write_tap(b, pos, h);
+        self.groups[DRAFTER].pool.write_tap(b, pos, h);
     }
 
     /// Tokens at positions `0..n`, read back from the target group's row tags.
@@ -143,7 +102,7 @@ impl Kv {
         (0..n)
             .map(|pos| {
                 let (b, off) = self.locate(slot, TARGET, pos);
-                let tag = self.pools[TARGET].tag(b, 0, off);
+                let tag = self.groups[TARGET].pool.tag(b, 0, off);
                 assert_eq!(tag.pos_plus_one, pos + 1, "slot {slot}: tag at {pos}");
                 tag.token
             })
