@@ -31,7 +31,7 @@ Prompt rendering, tokenization, and streaming output parsing (`reasoning_content
 
 - Parsers never panic, scan linearly, bound recursion (JSON 256, Python 200), are split-invariant, and emit strict JSON `arguments`; unclosed/undeclared tool blocks stay in `content`.
 - `src/args.rs` inverts the template (`parse(render(args)) == args`) for byte-exact KV history; SGLang's lossy rule (`ArgumentTyping::Sglang`) is test-only.
-- **Continuation:** MiMo only (`continue_final_message`), gated by `OutputParser::resumes_exactly_as_tokens`. DeepSeek-V4.1, Qwen3.8, and Qwen3.5 are never continuable (`resumes_exactly` is `false`); nor is Qwen4.
+- **Continuation:** MiMo (template `continue_final_message`) and DeepSeek-V4.1 (`EncodeOptions::continue_final_message`: the continued message verbatim after the generation header, never `</think>` after continued reasoning, never the EOS), gated by `OutputParser::resumes_exactly_as_tokens`, which must also refuse output the format refuses in a message sent back (DeepSeek's image placeholder). `prompt_rules::check` and the encoder must agree on which messages continue (`tests/prompt_rules.rs` in `eidola-server-engine`). Qwen3.8 and Qwen3.5 are never continuable (`resumes_exactly` is `false`); nor is Qwen4.
 - **Qwen4 prefix rule:** the turn-extension rule and snapshot points are in `src/qwen4/mod.rs`, held by `tests/qwen4_prefix.rs`.
 
 ## Verification and fixtures

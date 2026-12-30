@@ -38,8 +38,8 @@ Each of Eidola's hosted models renders a conversation in its own prompt format, 
 - A `system` message after the first, on Qwen3.5 and Qwen3.8, which take one only first.
 - On Qwen3.5 and Qwen3.8, a conversation with no user message other than tool responses.
 - A replayed tool call whose `name` or `arguments` its model's format cannot read, such as `arguments` that are not a JSON object.
-- On DeepSeek, a conversation ending in an assistant message or made of one system message, a `null` `content` on a user or tool message (leave it out instead), and a message that spells the model's image placeholder.
-- Continuing a final assistant message (`continue_final_message`) on a model whose answers cannot be continued exactly. Of Eidola's hosted models, only MiMo continues one.
+- On DeepSeek, a conversation ending in an assistant message or made of one system message, a `null` `content` on a user or tool message (leave it out instead), and a message that spells the model's image placeholder. A continued assistant message must directly follow a user message, tool results or a `system` message after the first.
+- Continuing a final assistant message (`continue_final_message`) on a model whose answers cannot be continued exactly. Of Eidola's hosted models, MiMo and DeepSeek continue one. On DeepSeek, send the `reasoning_effort` or `enable_thinking` the answer began with: the setting still chooses how the continued message is rendered.
 - `enable_thinking: false` beside a `reasoning_effort` other than `none`, or `enable_thinking: true` beside `none`, and turning reasoning off while continuing a message's reasoning. One of the two would not apply.
 
 ### Reasoning effort

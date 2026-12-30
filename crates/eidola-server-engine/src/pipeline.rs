@@ -191,7 +191,9 @@ pub fn prepare_checked(
                 Served::Mimo { template, .. } => {
                     render_mimo(template, messages, tools, parse_tools, continuation, thinks)?
                 }
-                Served::DeepSeek { .. } => render_deepseek(messages, tools, parse_tools, thinks)?,
+                Served::DeepSeek { .. } => {
+                    render_deepseek(messages, tools, parse_tools, continuation, thinks)?
+                }
                 Served::Qwen { template, .. } => {
                     render_qwen(template, messages, tools, parse_tools, thinks)?
                 }
@@ -305,15 +307,20 @@ pub fn deepseek_options(thinks: Option<Thinks>) -> Result<EncodeOptions, ApiErro
 }
 
 /// DeepSeek-V4.1: the compiled-in encoder over the request (the request's tools on its
-/// system message, history tool-call arguments as sent), opening a new assistant turn.
-/// The shared rules refuse a continuation (its answers are never continuable) and a
-/// request whose last message the format does not answer, so the prompt ends with the
-/// encoder's own generation header; one that does not is a failure here, never sent to
-/// the engine.
+/// system message, history tool-call arguments as sent), opening a new assistant turn,
+/// or for a continuation ending inside the final message, at the field it continues, with
+/// its output parsed from there. The shared rules refuse a request whose last message the
+/// format does not answer, and a continuation of a message that does not directly follow
+/// a message the format answers, so the prompt ends with the encoder's own generation
+/// header, followed for a continuation by the final message's data (and in thinking mode
+/// the `</think>` before a continued answer) and nothing else of the encoder's; one that
+/// does not is a failure here, never sent to the engine. The thinking setting renders on a
+/// continuation too: it picks the header, so it must be the one the answer began under.
 fn render_deepseek(
     messages: Json,
     tools: Option<Json>,
     parse_tools: bool,
+    continuation: Option<ContinueField>,
     thinks: Option<Thinks>,
 ) -> Result<(Prompt, OutputConfig), ApiError> {
     let invalid = |e: eidola_engine_chat::ChatError| ApiError::invalid(e.to_string());
@@ -321,7 +328,11 @@ fn render_deepseek(
         (Some(tools), true) => Some(deepseek::tool_schemas(tools).map_err(invalid)?),
         _ => None,
     };
-    let options = deepseek_options(thinks)?;
+    let continuing = continuation.map(|field| field.field());
+    let options = EncodeOptions {
+        continue_final_message: continuing,
+        ..deepseek_options(thinks)?
+    };
     let input = ChatInput { messages, tools };
     let prompt = deepseek::encode(&input, options).map_err(invalid)?;
     let header = [
@@ -333,21 +344,60 @@ fn render_deepseek(
         },
     ]
     .concat();
-    let text = prompt.text();
-    let opens_a_turn = text.ends_with(&header)
-        && prompt
-            .data_spans()
-            .last()
-            .is_none_or(|data| data.end <= text.len() - header.len());
-    if !opens_a_turn {
+    // The encoder's own text after the header: none for a new turn or a continued
+    // reasoning, the `</think>` that closes the reasoning before a continued answer.
+    let after_header: &[&str] = match continuation {
+        Some(ContinueField::Content) if options.thinking => &[deepseek::THINK_END],
+        _ => &[],
+    };
+    let Some(continued_text) =
+        ends_after_header(&prompt, &header, continuation.is_some(), after_header)
+    else {
         return Err(ApiError::Internal(
             "the prompt does not open an assistant turn",
         ));
+    };
+    let output = OutputConfig::deepseek_v4_1(options.thinking, schemas);
+    let output = match continuing {
+        Some(field) => output.continuing_after(field, continued_text),
+        None => output,
+    };
+    Ok((prompt, output))
+}
+
+/// Whether `prompt` ends with the encoder's `header`, its own text throughout, followed
+/// by nothing for a new turn; for a continuation (`continued`), by the continued message:
+/// request data, and the encoder's own `tags` between it, in order, each wholly its own.
+/// Returns the text of the final continued field (`""` for a new turn or an empty field).
+fn ends_after_header<'a>(
+    prompt: &'a Prompt,
+    header: &str,
+    continued: bool,
+    tags: &[&str],
+) -> Option<&'a str> {
+    let text = prompt.text();
+    let mut spans = prompt.data_spans().iter().rev().peekable();
+    let mut end = text.len();
+    // The data written right before `end`, if any: adjacent data is one span.
+    let mut skip_data = |end: &mut usize| {
+        if continued && let Some(span) = spans.next_if(|span| span.end == *end) {
+            *end = span.start;
+        }
+    };
+    skip_data(&mut end);
+    let tail = &text[end..];
+    for tag in tags.iter().rev() {
+        if !text[..end].ends_with(tag) {
+            return None;
+        }
+        end -= tag.len();
+        skip_data(&mut end);
     }
-    Ok((
-        prompt,
-        OutputConfig::deepseek_v4_1(options.thinking, schemas),
-    ))
+    (text[..end].ends_with(header)
+        && spans
+            .peek()
+            .is_none_or(|data| data.end <= end - header.len()))
+    .then_some(tail)
 }
 
 /// A Qwen model's template options for a request's thinking setting. One it does not

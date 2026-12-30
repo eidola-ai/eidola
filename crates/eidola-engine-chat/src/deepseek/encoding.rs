@@ -21,6 +21,24 @@
 //!   `<｜Assistant｜></think>` in chat mode when the last message is a user or
 //!   mid-conversation system message.
 //!
+//! # Continuing a final message
+//!
+//! The reference has no `continue_final_message`; [`EncodeOptions`] adds it.
+//! The encoder writes an assistant message's reasoning and content verbatim
+//! (nothing trimmed), so a continued message is rendered as the text the model
+//! generated after the generation header: the prompt is the one that opened
+//! the turn, followed by
+//!
+//! - `{reasoning}` when the reasoning is continued (thinking mode only, and
+//!   no content): the reasoning block is left open, with no `</think>`;
+//! - `{reasoning}</think>{content}` in thinking mode, or `{content}` in chat
+//!   mode, when the content is continued;
+//!
+//! and never the `<｜end▁of▁sentence｜>`. Only an assistant message without
+//! tool calls that is the last of the conversation and directly follows a
+//! message that opens a turn (a user turn, or a system message after the
+//! first, with no `task`) can be continued; anything else is refused.
+//!
 //! # Accepted input
 //!
 //! The reference is Python over untyped dicts, and prints Python's own
@@ -103,6 +121,11 @@ pub struct EncodeOptions {
     /// `drop_thinking`: leave out the reasoning of turns before the last user
     /// turn. Tools declared on any message override it to false.
     pub drop_thinking: bool,
+    /// Not the reference's: end the prompt inside the last message, an
+    /// assistant's, at the end of this field (`"content"` or
+    /// `"reasoning_content"`), instead of after the conversation (module
+    /// docs). `None` renders the reference's prompt.
+    pub continue_final_message: Option<&'static str>,
 }
 
 impl EncodeOptions {
@@ -113,6 +136,7 @@ impl EncodeOptions {
             thinking,
             reasoning_effort: ReasoningEffort::default(),
             drop_thinking: true,
+            continue_final_message: None,
         }
     }
 
@@ -152,6 +176,7 @@ impl EncodeOptions {
             thinking: thinking.unwrap_or(!effort_is_none),
             reasoning_effort: effort,
             drop_thinking: true,
+            continue_final_message: None,
         })
     }
 }
@@ -160,14 +185,20 @@ impl EncodeOptions {
 /// reference's `encode_messages` on the same messages (the request's `tools`
 /// attached as the module docs say), and the parts of it that are request
 /// data, which [`crate::Tokenizer::encode_prompt`] keeps from spelling an
-/// added token.
+/// added token. With [`EncodeOptions::continue_final_message`], the prompt
+/// ends inside the last message instead (module docs).
 pub fn encode(input: &ChatInput, options: EncodeOptions) -> Result<Prompt, ChatError> {
     let messages = conversation(input)?;
+    let continued = match options.continue_final_message {
+        None => None,
+        Some(field) => Some(continued_message(&messages, field, options.thinking)?),
+    };
     let last_user = last_user_index(&messages);
     let drop_thinking = options.drop_thinking && !messages.iter().any(|m| !m.tools.is_empty());
     let mut out = Writer::default();
     out.own(BOS_TOKEN);
-    for index in 0..messages.len() {
+    let rendered = messages.len() - usize::from(continued.is_some());
+    for index in 0..rendered {
         render_message(
             &mut out,
             &messages,
@@ -177,7 +208,84 @@ pub fn encode(input: &ChatInput, options: EncodeOptions) -> Result<Prompt, ChatE
             options,
         );
     }
+    if let Some((message, field)) = continued {
+        // The message before it opened the turn this message is in: its
+        // generation header, which a new turn's prompt would have ended with.
+        let header = [
+            ASSISTANT_TOKEN,
+            if options.thinking {
+                THINK_START
+            } else {
+                THINK_END
+            },
+        ]
+        .concat();
+        let opened = out.text.ends_with(&header)
+            && out
+                .data
+                .last()
+                .is_none_or(|data| data.end <= out.text.len() - header.len());
+        if !opened {
+            return Err(invalid(
+                "continue_final_message: the continued message does not follow a generation \
+                 header"
+                    .into(),
+            ));
+        }
+        if options.thinking {
+            out.data(message.reasoning);
+        }
+        if field == ContinuedField::Content {
+            if options.thinking {
+                out.own(THINK_END);
+            }
+            out.data(&message.content);
+        }
+    }
     Ok(Prompt::from_parts(out.text, out.data))
+}
+
+/// The field of the last message a continuation ends the prompt in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContinuedField {
+    Content,
+    Reasoning,
+}
+
+/// The message a continuation ends the prompt in, and the field: the last,
+/// an assistant's without tool calls, right after a message that opens a turn
+/// (a user turn, or a system message after the first, with no `task`).
+/// Continuing the reasoning needs thinking mode and no content, which would
+/// otherwise be dropped from the prompt.
+fn continued_message<'m, 'a>(
+    messages: &'m [Message<'a>],
+    field: &str,
+    thinking: bool,
+) -> Result<(&'m Message<'a>, ContinuedField), ChatError> {
+    let refuse = |why: &str| Err(invalid(format!("continue_final_message: {why}")));
+    let field = match field {
+        "content" => ContinuedField::Content,
+        "reasoning_content" => ContinuedField::Reasoning,
+        _ => return refuse("the field must be \"content\" or \"reasoning_content\""),
+    };
+    let [.., before, last] = messages else {
+        return refuse("the continued message must follow a user or later system message");
+    };
+    let opens_a_turn = match before.role {
+        Role::User => true,
+        Role::System => messages.len() > 2,
+        _ => false,
+    };
+    if !opens_a_turn || before.task.is_some() {
+        return refuse("the continued message must follow a user or later system message");
+    }
+    if last.role != Role::Assistant || !last.calls.is_empty() || last.task.is_some() {
+        return refuse("the last message must be an assistant's, without tool calls");
+    }
+    if field == ContinuedField::Reasoning && !(thinking && last.content.is_empty()) {
+        return refuse("continuing the reasoning needs thinking mode and no content");
+    }
+    Ok((last, field))
 }
 
 /// The tools a request declares, under the names the model calls them by

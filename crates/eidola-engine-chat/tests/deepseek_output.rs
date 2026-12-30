@@ -98,7 +98,17 @@ fn run(
     }
     let (rest, reason) = parser.finish(StopCause::EndOfSequence);
     add(rest);
-    assert!(!parser.resumes_exactly());
+    // A verdict of exact continuation means the output given out, rendered back
+    // as a continued message, is the text generated.
+    if parser.resumes_exactly() {
+        assert!(all.tool_calls.is_empty(), "{text:?}");
+        let rendered = if thinking && !all.content.is_empty() {
+            format!("{}</think>{}", all.reasoning_content, all.content)
+        } else {
+            format!("{}{}", all.reasoning_content, all.content)
+        };
+        assert_eq!(rendered, text);
+    }
     (all, reason)
 }
 
