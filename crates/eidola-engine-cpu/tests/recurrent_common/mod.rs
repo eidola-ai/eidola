@@ -1,27 +1,32 @@
-//! Shared harness: the serving core's engine over the Qwen CPU executor on the model
-//! crate's committed synthetic fixtures, with every row, every draft draw and every stored
-//! state checked against the dense oracle, and the memory checked after every step.
+//! Shared harness: the serving core's engine over a recurrent model's CPU executor
+//! (Qwen3.8's, Qwen3.5's or Qwen4's) on the model crate's committed synthetic fixtures,
+//! with every row, every draft draw and every stored state checked against the dense
+//! oracle, and the memory checked after every step.
 //!
-//! The fixture a test runs on is its thread's ([`on_fixture`]): Qwen3.8's FP8 storage
-//! (`qwen_tiny`) or Qwen3.5's BF16 storage with a tied head (`qwen_tiny_bf16_tied`).
-//! [`on_each_fixture!`] runs a test function on each, in a module of the fixture's name.
+//! * [`fixtures`]: the models, as [`Fixture`]s.
+//! * [`engine`], [`memory`]: the tests every one of them passes, run by [`suite!`] and
+//!   [`on_each_qwen_fixture!`].
 
 #![allow(dead_code)]
 
+pub mod engine;
+pub mod fixtures;
+pub mod memory;
+
 use std::collections::HashMap;
-use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use eidola_engine::engine::{CacheScope, Engine, FinishReason, Request, SchedulerConfig};
 use eidola_engine::kv::CachePolicy;
 use eidola_engine::sampling::{self, Logits, SamplingParams, mix64};
 use eidola_engine::secret::{BootKey, CacheKey, Lineage, SaltDeriver};
 use eidola_engine::spec::{Bucket, ModelSpec};
-use eidola_engine_cpu::qwen::{
-    QwenCpuExecutor, QwenCpuExecutorConfig, QwenDenseOracle, QwenDenseRun, QwenRowRecord,
-    StoredState, qwen_check_generation,
+use eidola_engine_cpu::recurrent::oracle::{DenseModel, DenseOracle, DenseRun, check_generation};
+use eidola_engine_cpu::recurrent::{
+    RecurrentExecutor, RecurrentExecutorConfig, RowRecord, StoredState,
 };
-use eidola_engine_model::qwen::{QwenModel, load_reference};
+
+pub use fixtures::Fixture;
 
 /// Deterministic test RNG (SplitMix64).
 pub struct TestRng(pub u64);
@@ -74,76 +79,14 @@ pub fn salt(n: u8) -> Lineage {
     SaltDeriver::with_boot_key(BootKey::from_bytes([0; 32])).lineage(&CacheKey::from_bytes([n; 32]))
 }
 
-/// The fixtures the tests run on.
-pub const FIXTURES: [&str; 2] = ["qwen_tiny", "qwen_tiny_bf16_tied"];
-
-std::thread_local! {
-    static FIXTURE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("qwen_tiny") };
-}
-
-/// Runs `test` with [`fixture`] the committed fixture named `name`.
-pub fn on_fixture(name: &'static str, test: impl FnOnce()) {
-    assert!(FIXTURES.contains(&name), "fixture {name}");
-    FIXTURE.with(|f| f.set(name));
-    test();
-}
-
-/// Each test function named, on each of [`FIXTURES`]: `qwen_tiny::<test>` and
-/// `qwen_tiny_bf16_tied::<test>`.
-#[macro_export]
-macro_rules! on_each_fixture {
-    ($($test:ident),* $(,)?) => {
-        $crate::on_each_fixture!(@one qwen_tiny [$($test),*]);
-        $crate::on_each_fixture!(@one qwen_tiny_bf16_tied [$($test),*]);
-    };
-    (@one $fixture:ident [$($test:ident),*]) => {
-        mod $fixture {
-            $(
-                #[test]
-                fn $test() {
-                    super::qwen_common::on_fixture(stringify!($fixture), super::$test)
-                }
-            )*
-        }
-    };
-}
-
-/// The name of the thread's committed synthetic fixture ([`on_fixture`]).
-pub fn fixture_name() -> &'static str {
-    FIXTURE.with(|f| f.get())
-}
-
-/// The thread's committed synthetic fixture ([`on_fixture`]): three DeltaNet layers and
-/// one gated attention layer at hidden size 128, one MTP layer, a vocabulary of 512 (500
-/// is end-of-sequence, 510 and 511 the vision placeholders); FP8 projections and its own
-/// head, or BF16 projections and the head tied to the embedding.
-pub fn fixture() -> Arc<QwenModel> {
-    static MODELS: OnceLock<std::sync::Mutex<HashMap<&'static str, Arc<QwenModel>>>> =
-        OnceLock::new();
-    let name = FIXTURE.with(|f| f.get());
-    let mut models = MODELS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    models
-        .entry(name)
-        .or_insert_with(|| {
-            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../eidola-engine-model/tests/fixtures")
-                .join(name);
-            Arc::new(load_reference(&dir, Ok).unwrap())
-        })
-        .clone()
-}
-
 /// Token ids prompts are drawn from.
 pub const VOCAB: u32 = 500;
-/// Token ids the executor may emit: every id but the vision placeholders.
+/// Token ids the executor may emit: every id but the vision placeholders (510, 511).
 pub const SAMPLEABLE: u32 = 508;
 
 /// Block 4, `blocks` KV blocks per group, `buffers` state buffers, 32 slots, `k` drafts.
-pub fn exec_config(blocks: u32, buffers: u32, k: u32) -> QwenCpuExecutorConfig {
-    QwenCpuExecutorConfig {
+pub fn exec_config(blocks: u32, buffers: u32, k: u32) -> RecurrentExecutorConfig {
+    RecurrentExecutorConfig {
         block_size: 4,
         num_blocks: blocks,
         host_blocks: 0,
@@ -227,12 +170,12 @@ pub fn bits(x: &[f32]) -> Vec<u32> {
 /// Dense runs keyed by token sequence; any extension of a record's tokens serves it.
 #[derive(Default)]
 pub struct DenseCache {
-    runs: Vec<(Vec<u32>, Arc<QwenDenseRun>)>,
+    runs: Vec<(Vec<u32>, Arc<DenseRun>)>,
     pub computed: usize,
 }
 
 impl DenseCache {
-    pub fn get(&mut self, oracle: &QwenDenseOracle, tokens: &[u32]) -> Arc<QwenDenseRun> {
+    pub fn get<M: DenseModel>(&mut self, oracle: &DenseOracle<M>, tokens: &[u32]) -> Arc<DenseRun> {
         if let Some((_, r)) = self.runs.iter().find(|(t, _)| t.starts_with(tokens)) {
             return r.clone();
         }
@@ -254,15 +197,17 @@ pub struct Checked {
     pub accepted: usize,
     /// Drafting rows by how many drafts they accepted (0 ..= 4).
     pub accepted_counts: [usize; 5],
+    /// Drafts at each depth from 1, `(proposed, accepted)`.
+    pub by_depth: [(usize, usize); 4],
     pub states: usize,
 }
 
 /// Checks one record bit for bit against the dense oracle: every target logit row, every
 /// drafter row, every chain row, every draft draw and the produced tokens.
-pub fn check_record(
-    oracle: &QwenDenseOracle,
+pub fn check_record<M: Fixture>(
+    oracle: &DenseOracle<M>,
     cache: &mut DenseCache,
-    r: &QwenRowRecord,
+    r: &RowRecord,
     sum: &mut Checked,
 ) {
     let dense = cache.get(oracle, &r.tokens);
@@ -312,7 +257,7 @@ pub fn check_record(
     } else {
         for (i, &drafted) in r.drafts.iter().enumerate() {
             let drafter = logits(&r.chain_logits[i]);
-            let d = sampling::argmax(drafter);
+            let d = M::drawn(i, drafter, params, p);
             assert_eq!(d, drafted, "{ctx}: draft {i}");
         }
         let p_rows: Vec<Vec<f64>> = (0..=k as u32)
@@ -322,16 +267,22 @@ pub fn check_record(
         sum.drafted += k;
         sum.accepted += out.len() - 1;
         sum.accepted_counts[out.len() - 1] += 1;
+        for (depth, d) in sum.by_depth[..k].iter_mut().enumerate() {
+            d.0 += 1;
+            d.1 += usize::from(depth < out.len() - 1);
+        }
         out
     };
     assert_eq!(r.produced, expected, "{ctx}: produced tokens");
 }
 
-/// Checks a stored state against the dense forward's states at its boundary, bit for bit.
-pub fn check_stored(oracle: &QwenDenseOracle, s: &StoredState) {
-    let want = oracle.states_at(&s.tokens, s.len as usize).unwrap();
-    assert_eq!(s.states.len(), want.len());
-    for (l, (got, want)) in s.states.iter().zip(&want).enumerate() {
+/// Checks a stored state against the dense forward's state at its boundary, bit for bit:
+/// every DeltaNet layer's and every n-gram injection's convolution history.
+pub fn check_stored<M: DenseModel>(oracle: &DenseOracle<M>, s: &StoredState) {
+    let want = oracle.state_at(&s.tokens, s.len as usize).unwrap();
+    let got = &s.state;
+    assert_eq!(got.deltanet.len(), want.deltanet.len());
+    for (l, (got, want)) in got.deltanet.iter().zip(&want.deltanet).enumerate() {
         assert_eq!(
             bits(&got.conv),
             bits(&want.conv),
@@ -347,28 +298,38 @@ pub fn check_stored(oracle: &QwenDenseOracle, s: &StoredState) {
             s.len
         );
     }
+    assert_eq!(got.ngram.len(), want.ngram.len());
+    for (i, (got, want)) in got.ngram.iter().zip(&want.ngram).enumerate() {
+        assert_eq!(
+            bits(got),
+            bits(want),
+            "slot {}: injection {i} history at {}",
+            s.slot,
+            s.len
+        );
+    }
 }
 
-pub struct Harness {
-    pub eng: Engine<QwenCpuExecutor>,
+pub struct Harness<M: Fixture> {
+    pub eng: Engine<RecurrentExecutor<M>>,
     pub spec: ModelSpec,
-    pub model: Arc<QwenModel>,
+    pub model: Arc<M>,
     pub drafting: bool,
     pub now: u64,
     pub outputs: HashMap<u64, Vec<u32>>,
     pub finished: HashMap<u64, FinishReason>,
     pub cached: HashMap<u64, u32>,
     pub prompts: HashMap<u64, (Vec<u32>, SamplingParams)>,
-    pub records: Vec<QwenRowRecord>,
+    pub records: Vec<RowRecord>,
     pub stored: Vec<StoredState>,
     /// Run the full memory scan after every step.
     pub checks: bool,
 }
 
-impl Harness {
-    pub fn new(model: Arc<QwenModel>, cfg: QwenCpuExecutorConfig, sched: SchedulerConfig) -> Self {
+impl<M: Fixture> Harness<M> {
+    pub fn new(model: Arc<M>, cfg: RecurrentExecutorConfig, sched: SchedulerConfig) -> Self {
         let drafting = cfg.draft_tokens > 0;
-        let exec = QwenCpuExecutor::new(model.clone(), cfg);
+        let exec = RecurrentExecutor::new(model.clone(), cfg);
         let spec = eidola_engine::executor::Executor::spec(&exec).clone();
         Self {
             eng: Engine::new(exec, sched).expect("valid configuration"),
@@ -387,11 +348,11 @@ impl Harness {
     }
 
     pub fn fixture(blocks: u32, buffers: u32, k: u32, sched: SchedulerConfig) -> Self {
-        Self::new(fixture(), exec_config(blocks, buffers, k), sched)
+        Self::new(M::fixture(), exec_config(blocks, buffers, k), sched)
     }
 
-    pub fn oracle(&self) -> QwenDenseOracle<'_> {
-        QwenDenseOracle {
+    pub fn oracle(&self) -> DenseOracle<'_, M> {
+        DenseOracle {
             model: &self.model,
             drafting: self.drafting,
             sampleable_vocab_size: self.spec.sampleable_vocab_size,
@@ -523,8 +484,8 @@ impl Harness {
         self.outputs[&id].clone()
     }
 
-    /// Checks every finished output against dense generation, every recorded row and every stored state against
-    /// the dense oracle, bit for bit, and returns the counters.
+    /// Checks every finished output against dense generation, every recorded row and every
+    /// stored state against the dense oracle, bit for bit, and returns the counters.
     pub fn check_all(&mut self, _spec_on: bool) -> Checked {
         let mut cache = DenseCache::default();
         let oracle = self.oracle();
@@ -540,7 +501,7 @@ impl Harness {
             all.extend(out);
             let dense = cache.get(&oracle, &all);
             if let Err(pos) =
-                qwen_check_generation(&dense, oracle.sampleable_vocab_size, prompt.len(), out, p)
+                check_generation(&dense, oracle.sampleable_vocab_size, prompt.len(), out, p)
             {
                 panic!("request {id}: output diverges from dense generation at {pos}");
             }

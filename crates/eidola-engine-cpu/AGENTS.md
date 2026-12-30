@@ -1,6 +1,6 @@
 # eidola-engine-cpu
 
-CPU reference executors for Eidola's inference engine: `src/mimo/` (`CpuExecutor`), `src/deepseek/` (`DsCpuExecutor`), `src/qwen/` (`QwenCpuExecutor`, Qwen3.8/3.5), and `src/qwen4/` (`Qwen4CpuExecutor`). Shared root: `src/page.rs` (`PageBuf`, `Tag`), `src/pool.rs`, `src/state.rs` (state buffers and slot tails, laid out by each architecture). Per-architecture state: [`../eidola-engine/architectures/README.md`](../eidola-engine/architectures/README.md). AGPL-3.0-only.
+CPU reference executors for Eidola's inference engine: `src/mimo/` (`CpuExecutor`), `src/deepseek/` (`DsCpuExecutor`), and `src/recurrent/` (`RecurrentExecutor`, whose `RecurrentModel` seam `src/qwen/` fills for Qwen3.8/3.5 as `QwenCpuExecutor` and `src/qwen4/` as `Qwen4CpuExecutor`; the other two stay apart, so each reads whole). Shared root: `src/page.rs` (`PageBuf`, `Tag`), `src/pool.rs`, `src/state.rs` (state buffers and slot tails, laid out by `src/recurrent/state.rs`). Per-architecture state: [`../eidola-engine/architectures/README.md`](../eidola-engine/architectures/README.md). AGPL-3.0-only.
 
 Oracle every GPU executor diffs against: proves paged, chunked, prefix-cached, preempted, and speculative execution through `Engine` reproduces `eidola-engine-model` **bit for bit** (`f32::to_bits`, zero tolerance).
 

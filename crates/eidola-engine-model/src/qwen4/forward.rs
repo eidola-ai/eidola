@@ -148,7 +148,8 @@ impl Qwen4Model {
         }
     }
 
-    fn geometry(&self) -> Geometry<'_> {
+    /// What the attention kernels read beside a layer's weights.
+    pub fn geometry(&self) -> Geometry<'_> {
         let c = self.config();
         Geometry {
             attention: &c.attention,
