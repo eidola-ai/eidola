@@ -4,8 +4,9 @@
 //! release unless the asset they fetch hashes to that value, so the bytes
 //! signed are always these bytes, re-fetched and re-checked by every
 //! subcommand that relies on them. `verify` and `attest` also require them
-//! to be the manifest the operator reproduced; `publish` relies on the
-//! attestants having done so, and checks only CI's signature.
+//! to be the manifest committed at the tag. That says nothing about whether
+//! anyone rebuilt it: `attest` asks the attestant for the hash their own
+//! build produced, and `publish` relies on the attestations.
 
 use std::path::Path;
 
@@ -13,9 +14,8 @@ use anyhow::{Context, Result, bail};
 
 /// Download `tag`'s `artifact-manifest.json` and its Sigstore bundle,
 /// verify CI's signature as the clients this tool speaks for verify it,
-/// and, given `reproduced`, the manifest the attestant regenerated from the
-/// tagged source, require byte equality with it. Returns the published
-/// bytes.
+/// and, given `committed`, the manifest in a checkout of the tag, require
+/// byte equality with it. Returns the published bytes.
 ///
 /// Byte equality is the bar, not JSON equivalence: the signed hash is of
 /// exact bytes. The JSON comparison only says which kind of divergence a
@@ -24,7 +24,7 @@ pub fn fetch_verified_manifest(
     repo: &str,
     tag: &str,
     git_commit: &str,
-    reproduced: Option<&Path>,
+    committed: Option<&Path>,
 ) -> Result<Vec<u8>> {
     println!("== Verifying {tag} artifact-manifest.json ==");
     let manifest_bytes = crate::github::fetch_asset(repo, tag, "artifact-manifest.json")?;
@@ -57,26 +57,26 @@ pub fn fetch_verified_manifest(
         verified.rekor_log_index
     );
 
-    let Some(reproduced) = reproduced else {
+    let Some(committed) = committed else {
         return Ok(manifest_bytes);
     };
-    let reproduced_bytes = std::fs::read(reproduced)
-        .with_context(|| format!("reading the reproduced manifest {}", reproduced.display()))?;
-    if reproduced_bytes != manifest_bytes {
-        let same_json = serde_json::from_slice::<serde_json::Value>(&reproduced_bytes).ok()
+    let committed_bytes = std::fs::read(committed)
+        .with_context(|| format!("reading the committed manifest {}", committed.display()))?;
+    if committed_bytes != manifest_bytes {
+        let same_json = serde_json::from_slice::<serde_json::Value>(&committed_bytes).ok()
             == serde_json::from_slice::<serde_json::Value>(&manifest_bytes).ok();
         let kind = if same_json {
             "they parse to identical JSON, so the difference is formatting only, which \
              still changes the sha256 that is signed and that clients check"
         } else {
-            "they differ in content: either the manifest was not regenerated before the \
-             tag was pushed, or the build does not reproduce on this hardware"
+            "they differ in content: the release does not carry the manifest committed at \
+             its tag, or this checkout is not the tag's"
         };
         bail!(
             "the published artifact-manifest.json differs byte for byte from {}: {kind}",
-            reproduced.display()
+            committed.display()
         );
     }
-    println!("  ✓ Reproduced manifest matches byte for byte");
+    println!("  ✓ Published manifest matches the tagged commit");
     Ok(manifest_bytes)
 }

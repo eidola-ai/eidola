@@ -213,15 +213,25 @@ export EIDOLA_ATTESTANT_NAME='Your Name'
 export EIDOLA_ATTESTANT_JURISDICTION='the State of California, United States'
 ```
 
-For a release tag that CI has already built and signed, check out the tag, regenerate its manifest (`just update-manifest`, which must leave the tree clean), then:
+Attesting claims that you reproduced the release yourself, so build it before you sign. From a clean checkout of the tag:
 
 ```bash
-just release-verify vX.Y.Z   # compare the reproduced manifest with the signed one and check the commit range
-just release-attest vX.Y.Z   # render claims, prompt to affirm each, sign with both keys
+just release-reproduce vX.Y.Z   # rebuild everything; prints the git commit and the manifest SHA-256
+```
+
+This is a long build and needs a Mac, because a Linux host cannot build every artifact. It needs no signing key and can run on a different machine from the one you attest on, as long as that machine is under your exclusive physical control. Keep the two values it prints. A hash that only CI has produced is not a reproduction. If your build does not match, do not attest the release.
+
+Once CI has built and signed the tag, check it out on the machine that has your signing keys, then:
+
+```bash
+just release-verify vX.Y.Z   # check CI's signature and the committed manifest, and list the changes to review
+just release-attest vX.Y.Z   # ask for your manifest SHA-256, render claims, prompt to affirm each, sign with both keys
 just release-attest vX.Y.Z-rc.N --dry-run   # rehearse on a release candidate: no affirmation, signature or upload
 ```
 
-Both build `release-tool` from the release the tag's manifest names as `previous_release` (or from the tag itself for the first release), in a worktree under `target/release-tool/`: a release is attested with what its predecessor's clients embed (`releases/README.md`, "Who attests a release"). The first run for a predecessor takes a full build.
+`release-attest` first asks for the manifest SHA-256 your build produced and stops if it is not the published one. Check that the commit in the `manifest_reproduced` claim names the source you built before you affirm it. If you did not reproduce the release, type `skip`: the tool then leaves that claim out, and the attestation does not count toward the required minimum.
+
+`release-verify` and `release-attest` build `release-tool` from the release the tag's manifest names as `previous_release` (or from the tag itself for the first release), in a worktree under `target/release-tool/`: a release is attested with what its predecessor's clients embed (`releases/README.md`, "Who attests a release"). The first run for a predecessor takes a full build.
 
 For a `pkcs11:` key, `release-attest` asks for the PIN once if `COSIGN_PKCS11_PIN` is unset. It passes the prompted PIN only to cosign. The tool sets `COSIGN_PKCS11_IGNORE_CERTIFICATE` so that the Sigstore bundle carries the pinned public key instead of the slot certificate.
 
