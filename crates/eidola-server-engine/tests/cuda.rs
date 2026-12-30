@@ -607,7 +607,6 @@ fn the_nodes_deepseek_configuration_computes_what_the_cpu_executor_does() {
         let config = config_from(&map).unwrap();
         let ExecutorConfig::Cuda {
             kv_device_bytes,
-            further_kv_device_bytes,
             graphs,
             ..
         } = &config.executor
@@ -618,7 +617,7 @@ fn the_nodes_deepseek_configuration_computes_what_the_cpu_executor_does() {
             ds,
             &config.sizing,
             &config.cache,
-            [*kv_device_bytes, further_kv_device_bytes[0]],
+            kv_device_bytes.for_devices().unwrap(),
             config.kv_host_bytes,
             *graphs,
             model.sampleable_vocab_size(),
@@ -1144,7 +1143,7 @@ fn qwen_cuda_config_for(
         qwen,
         &config.sizing,
         &config.cache,
-        *kv_device_bytes,
+        kv_device_bytes.for_devices::<1>().unwrap()[0],
         config.kv_host_bytes,
         *graphs,
         sampleable,
@@ -1308,7 +1307,10 @@ async fn real_flash_serves_what_the_executor_computes() {
             graphs,
             gpu_cc,
             ..
-        } => (kernels_dir.clone(), *kv_device_bytes, *graphs, *gpu_cc),
+        } => {
+            let [budget] = kv_device_bytes.for_devices().unwrap();
+            (kernels_dir.clone(), budget, *graphs, *gpu_cc)
+        }
         _ => unreachable!(),
     };
 
@@ -1598,7 +1600,10 @@ async fn real_qwen4_serves_what_the_executor_computes() {
             graphs,
             gpu_cc,
             ..
-        } => (kernels_dir.clone(), *kv_device_bytes, *graphs, *gpu_cc),
+        } => {
+            let [budget] = kv_device_bytes.for_devices().unwrap();
+            (kernels_dir.clone(), budget, *graphs, *gpu_cc)
+        }
         _ => unreachable!(),
     };
 

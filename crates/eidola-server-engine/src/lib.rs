@@ -302,22 +302,25 @@ fn cpu_host_blocks(
     Ok(blocks as u32)
 }
 
-/// Refuses unless `KV_DEVICE_BYTES` names one budget for each device the
-/// served architecture runs on (`eidola_common::architecture::Architecture::devices`):
-/// the node opens exactly the devices its configuration names, device `d` on GPU `d`.
-pub fn check_device_budgets(
+/// The KV budget of each of the `N` devices the served architecture runs on
+/// (`eidola_common::architecture::Architecture::devices`), refused unless
+/// `KV_DEVICE_BYTES` names exactly that many: the node opens exactly the devices its
+/// configuration names, device `d` on GPU `d`.
+pub fn device_budgets<const N: usize>(
     architecture: eidola_common::architecture::Architecture,
-    budgets: usize,
-) -> Result<(), BootError> {
-    let devices = architecture.devices().len();
-    if budgets == devices {
-        Ok(())
-    } else {
-        Err(BootError(format!(
-            "{} names {budgets} device budgets; {architecture} runs on {devices}",
-            config::env::KV_DEVICE_BYTES
-        )))
-    }
+    budgets: &config::DeviceBudgets,
+) -> Result<[u64; N], BootError> {
+    budgets
+        .for_devices()
+        .filter(|_| architecture.devices().len() == N)
+        .ok_or_else(|| {
+            BootError(format!(
+                "{} names {} device budgets; {architecture} runs on {}",
+                config::env::KV_DEVICE_BYTES,
+                budgets.as_slice().len(),
+                architecture.devices().len()
+            ))
+        })
 }
 
 /// The engine core's scheduler configuration for `sizing` and `cache` over `model`: the
@@ -582,14 +585,12 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
             ExecutorConfig::Cuda {
                 kernels_dir,
                 kv_device_bytes,
-                further_kv_device_bytes,
                 graphs,
                 gpu_cc,
             },
             Served::DeepSeek { .. },
         ) => {
-            check_device_budgets(model.architecture(), 1 + further_kv_device_bytes.len())?;
-            let budgets = [*kv_device_bytes, further_kv_device_bytes[0]];
+            let budgets: [u64; 2] = device_budgets(model.architecture(), kv_device_bytes)?;
             let prepared = cuda::prepare_deepseek(
                 &model,
                 &sizing,
@@ -655,19 +656,18 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
             ExecutorConfig::Cuda {
                 kernels_dir,
                 kv_device_bytes,
-                further_kv_device_bytes,
                 graphs,
                 gpu_cc,
             },
             Served::Qwen { .. },
         ) => {
-            check_device_budgets(model.architecture(), 1 + further_kv_device_bytes.len())?;
+            let [budget] = device_budgets(model.architecture(), kv_device_bytes)?;
             let prepared = cuda::prepare_qwen(
                 &model,
                 &sizing,
                 &config.cache,
                 kernels_dir,
-                *kv_device_bytes,
+                budget,
                 config.kv_host_bytes,
                 *graphs,
                 *gpu_cc,
@@ -728,18 +728,17 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
             ExecutorConfig::Cuda {
                 kernels_dir,
                 kv_device_bytes,
-                further_kv_device_bytes,
                 graphs,
                 gpu_cc,
             },
             Served::Qwen4 { .. },
         ) => {
-            check_device_budgets(model.architecture(), 1 + further_kv_device_bytes.len())?;
+            let [budget] = device_budgets(model.architecture(), kv_device_bytes)?;
             let prepared = cuda::prepare_qwen4(
                 &model,
                 &sizing,
                 kernels_dir,
-                *kv_device_bytes,
+                budget,
                 config.kv_host_bytes,
                 *graphs,
                 *gpu_cc,
@@ -811,19 +810,18 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
             ExecutorConfig::Cuda {
                 kernels_dir,
                 kv_device_bytes,
-                further_kv_device_bytes,
                 graphs,
                 gpu_cc,
             },
             Served::Mimo { .. },
         ) => {
-            check_device_budgets(model.architecture(), 1 + further_kv_device_bytes.len())?;
+            let [budget] = device_budgets(model.architecture(), kv_device_bytes)?;
             let prepared = cuda::prepare(
                 &model,
                 &sizing,
                 &config.cache,
                 kernels_dir,
-                *kv_device_bytes,
+                budget,
                 config.kv_host_bytes,
                 *graphs,
                 *gpu_cc,
@@ -974,19 +972,24 @@ mod tests {
 
     #[test]
     fn a_node_names_one_budget_per_device() {
-        assert!(check_device_budgets(Architecture::MimoV26Flash, 1).is_ok());
-        assert!(check_device_budgets(Architecture::DeepSeekV41Flash, 2).is_ok());
-        assert!(check_device_budgets(Architecture::Qwen38Dense27B, 1).is_ok());
-        assert!(check_device_budgets(Architecture::Qwen4Moe35BA3B, 1).is_ok());
-        for (arch, n) in [
-            (Architecture::MimoV26Flash, 2),
-            (Architecture::Qwen38Dense27B, 2),
-            (Architecture::Qwen4Moe35BA3B, 2),
-            (Architecture::DeepSeekV41Flash, 1),
-            (Architecture::DeepSeekV41Flash, 3),
+        let budgets = |n: u64| config::DeviceBudgets::new((1..=n).collect()).unwrap();
+        // The counts are the ones the boot's arms destructure.
+        for arch in [
+            Architecture::MimoV26Flash,
+            Architecture::Qwen38Dense27B,
+            Architecture::Qwen4Moe35BA3B,
         ] {
-            let e = check_device_budgets(arch, n).unwrap_err();
-            assert!(e.0.contains("device budgets"), "{e}");
+            assert_eq!(device_budgets(arch, &budgets(1)).unwrap(), [1], "{arch}");
+            let e = device_budgets::<1>(arch, &budgets(2)).unwrap_err();
+            assert!(e.0.contains("names 2 device budgets"), "{e}");
         }
+        let ds = Architecture::DeepSeekV41Flash;
+        assert_eq!(device_budgets(ds, &budgets(2)).unwrap(), [1, 2]);
+        for n in [1, 3] {
+            let e = device_budgets::<2>(ds, &budgets(n)).unwrap_err();
+            assert!(e.0.contains(&format!("names {n} device budgets")), "{e}");
+        }
+        // A budget read for another count than the architecture's.
+        assert!(device_budgets::<1>(ds, &budgets(1)).is_err());
     }
 }
