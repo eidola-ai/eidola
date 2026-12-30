@@ -218,8 +218,7 @@ fn an_explicit_locale_builds_its_bundle_once(cx: &mut TestAppContext) {
         "an explicit-locale lookup must reuse the bundle its locale already built"
     );
 
-    // And the active-locale path reaches the installed global, which is not a
-    // bundle this cache has to hold at all.
+    // And so does a lookup in the active locale.
     let before = i18n::bundles_built_for_test();
     for _ in 0..50 {
         let _ = cx.update(|cx| i18n::format(cx, "plans-list", None));
@@ -227,18 +226,16 @@ fn an_explicit_locale_builds_its_bundle_once(cx: &mut TestAppContext) {
     assert_eq!(
         i18n::bundles_built_for_test(),
         before,
-        "the active locale is answered by the installed global, not by a fresh bundle"
+        "a lookup in the active locale must reuse its bundle too"
     );
 }
 
-/// **Every window title fed from the resources is re-applied on a locale
-/// change.**
+/// **Every window title is one a locale change re-applies.**
 ///
-/// A title is set once, at open, and lives outside any render — so it does not
-/// follow a locale change the way a drawn string does, and `retitle_windows` is
-/// the observer that puts it right. The doctrine states that any newly
-/// localized title joins it; this makes the rule structural rather than a thing
-/// to remember, by reading `lib.rs` for the two halves and comparing them.
+/// A title is set once, at open, and lives outside any render, so it does not
+/// follow a locale change the way a drawn string does. `retitle_windows` goes
+/// through every `Utility` window and sets the title `Utility::title` answers,
+/// so a title is safe exactly when it comes from there.
 ///
 /// It is a source scan because the title has no readable seam: gpui's test
 /// platform keeps `PlatformWindow::get_title`'s empty default, and
@@ -246,38 +243,21 @@ fn an_explicit_locale_builds_its_bundle_once(cx: &mut TestAppContext) {
 /// installs. The trigger side is covered by
 /// `a_locale_change_notifies_global_observers` above.
 #[test]
-fn every_localized_window_title_is_re_applied_on_a_locale_change() {
+fn every_window_title_is_re_applied_on_a_locale_change() {
+    const SET: &str = "set_window_title(";
     let src = include_str!("../src/lib.rs");
-
-    // The titles set from the resources, wherever a window opens.
-    let mut localized: Vec<&str> = Vec::new();
-    for (i, _) in src.match_indices("set_window_title(&i18n::msg::") {
-        let rest = &src[i + "set_window_title(&i18n::msg::".len()..];
-        let name = &rest[..rest.find('(').expect("an accessor call")];
-        localized.push(name);
-    }
-    localized.sort_unstable();
-    localized.dedup();
-    assert!(
-        localized.len() >= 2,
-        "the scan found no localized window titles — it has stopped measuring anything"
+    let titles = src.match_indices(SET).map(|(i, _)| {
+        let rest = &src[i + SET.len()..];
+        &rest[..rest.find('\n').expect("a line")]
+    });
+    let of_a_utility = |t: &str| t.starts_with("&Utility::") && t.ends_with(".title(cx));");
+    let (windows, others): (Vec<&str>, Vec<&str>) = titles.partition(|t| of_a_utility(t));
+    assert!(windows.len() >= 2, "the scan found no titles: {others:?}");
+    assert_eq!(
+        others,
+        ["&title))"],
+        "only `retitle_windows` sets a title that is not a `Utility`'s own"
     );
-
-    // The body of the observer that re-applies them.
-    let start = src
-        .find("fn retitle_windows(")
-        .expect("retitle_windows must exist");
-    let body = &src[start..];
-    let end = body.find("\n}\n").expect("a closing brace") + 2;
-    let body = &body[..end];
-
-    for name in localized {
-        assert!(
-            body.contains(&format!("i18n::msg::{name}(")),
-            "`{name}` titles a window from the resources but `retitle_windows` never re-applies \
-             it — the window would keep the language it opened in"
-        );
-    }
 }
 
 /// The onboarding window's own title moves with the reader, which is what makes
