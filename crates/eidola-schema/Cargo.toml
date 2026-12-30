@@ -25,7 +25,7 @@ eidola-tls = { path = "../eidola-tls" }
 # migrations (tests/migrations.rs).
 eidola-billing = { path = "../eidola-billing" }
 eidola-server-accounts = { path = "../eidola-server-accounts" }
-deadpool-postgres = "0.14"
+deadpool-postgres = "0.15"
 uuid = "1"
 # The migration linter (README.md, Lint). 2.68.0 is the newest squawk whose
 # rust-version the toolchain meets; later ones need Rust 1.99 or newer.

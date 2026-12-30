@@ -106,8 +106,8 @@ SHELL ["/bin/sh", "-l", "-c"]
 # Empty, the inputs below are fetched from their hosts; CI points it at the
 # build-input mirror (docs/contributing/build-input-mirror.md). The checksums hold either way.
 ARG FETCH=""
-ADD --checksum=sha256:2e29140c04e81832902b70e5d37b9ce1bfa811c8fe4563bea08f76df8388cf20 \
-    ${FETCH}https://static.crates.io/crates/wasm-bindgen-cli/wasm-bindgen-cli-0.2.128.crate /build/wasm-bindgen-cli.tar.gz
+ADD --checksum=sha256:c37f6904387d19a319525c74af274c73912f3871c35555aa49f3ea64ebb2fc7a \
+    ${FETCH}https://static.crates.io/crates/wasm-bindgen-cli/wasm-bindgen-cli-0.2.130.crate /build/wasm-bindgen-cli.tar.gz
 
 # Crates through the build-input mirror when CRATES names it
 # (oci/cargo-fetch.sh; docs/contributing/build-input-mirror.md).
@@ -117,12 +117,12 @@ WORKDIR /build
 RUN <<-'EOF'
 	set -eux
 	tar -xzf wasm-bindgen-cli.tar.gz
-	cd wasm-bindgen-cli-0.2.128
+	cd wasm-bindgen-cli-0.2.130
 	cargo-fetch --locked --target x86_64-unknown-linux-musl
 EOF
 RUN --network=none <<-'EOF'
 	set -eux
-	cd wasm-bindgen-cli-0.2.128
+	cd wasm-bindgen-cli-0.2.130
 	cargo build --frozen --release --no-default-features --bin wasm-bindgen
 	install -D -m 0755 target/release/wasm-bindgen /out/wasm-bindgen
 	/out/wasm-bindgen --version

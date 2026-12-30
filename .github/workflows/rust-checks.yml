@@ -440,6 +440,27 @@ jobs:
             > "$RUNNER_TEMP/cargo-units/clippy.json"
           echo "::remove-matcher owner=rust::"
 
+      - name: Drop a restored build cache that no longer fits the lockfile
+        # When most of the dependency graph has moved since the restored cache
+        # was saved, that cache is about 10 GB nothing will reuse, and beside
+        # the test build it overflows the disk. Clippy's messages say how much
+        # was reused; if less than was compiled, keep only the units it used.
+        # A smaller change keeps the whole cache, whose test-profile units
+        # clippy does not name.
+        run: |
+          set -euo pipefail
+          units="$RUNNER_TEMP/cargo-units/clippy.json"
+          counts="$(jq -rs '
+            map(select(.reason == "compiler-artifact" and (.package_id | startswith("path+") | not)))
+            | "\(map(select(.fresh)) | length) \(map(select(.fresh | not)) | length)"' "$units")"
+          read -r reused compiled <<< "$counts"
+          echo "dependency units: $reused reused, $compiled compiled"
+          if [ "$compiled" -gt "$reused" ]; then
+            cargo metadata --no-deps --format-version 1 > "$RUNNER_TEMP/workspace.json"
+            python3 -I .github/scripts/prune-cargo-target.py --workspace "$RUNNER_TEMP/workspace.json" "$units"
+          fi
+          df -h /
+
       - name: Markdown lint
         if: needs.scope.outputs.markdown == 'true'
         # rumdl is pinned by the crates/devtools workspace and, locally, is
