@@ -1091,17 +1091,6 @@ const MINT_ATTEMPTS: u32 = 8;
 /// more.
 const MINT_RETRY_PAUSE: Duration = Duration::from_millis(50);
 
-/// Whether a failed mint lost a race to another instance minting the same
-/// epoch's key: a serialization failure (SQLSTATE 40001), or the table's
-/// one-key-per-epoch constraint refusing the second row (23505). Either way
-/// the other instance's row is there to be read.
-fn lost_mint_race(e: &ServerError) -> bool {
-    let ServerError::Internal(message) = e else {
-        return false;
-    };
-    message.contains("(sqlstate 40001)") || message.contains("(sqlstate 23505)")
-}
-
 /// Ensure that the current epoch's key and the next epoch's key exist in the
 /// database and are cached in memory. Returns the current key's hash (for
 /// issuance).
@@ -1174,16 +1163,13 @@ pub async fn ensure_keys(
                 // No key needed — break out and load from DB.
                 break;
             }
-            Err(e) => {
-                // Another instance raced us: read again, and mint only what
-                // is still missing.
-                if lost_mint_race(&e) && attempt + 1 < MINT_ATTEMPTS {
-                    info!("key provisioning conflict, retrying");
-                    tokio::time::sleep(MINT_RETRY_PAUSE * (attempt + 1)).await;
-                    continue;
-                }
-                return Err(e);
+            // Another instance raced us: read again, and mint only what is
+            // still missing.
+            Err(db::MintError::LostRace(_)) if attempt + 1 < MINT_ATTEMPTS => {
+                info!("key provisioning conflict, retrying");
+                tokio::time::sleep(MINT_RETRY_PAUSE * (attempt + 1)).await;
             }
+            Err(db::MintError::LostRace(e) | db::MintError::Failed(e)) => return Err(e),
         }
     }
 
@@ -3820,23 +3806,45 @@ pub(crate) mod tests {
     }
 
     /// A mint refused by a serialization failure or by the one-key-per-epoch
-    /// constraint lost a race and is read again; any other failure is not.
-    #[test]
-    fn a_mint_that_lost_a_race_is_recognised() {
-        let internal = |m: &str| ServerError::Internal(m.to_string());
-        assert!(lost_mint_race(&internal(
-            "commit failed: db error (sqlstate 40001)"
-        )));
-        assert!(lost_mint_race(&internal(
-            "insert issuer_key failed: db error (sqlstate 23505)"
-        )));
-        assert!(!lost_mint_race(&internal(
-            "insert issuer_key failed: db error (sqlstate 23514)"
-        )));
-        assert!(!lost_mint_race(&internal("db pool error: closed")));
-        assert!(!lost_mint_race(&ServerError::ServiceUnavailable(
-            "(sqlstate 23505)".to_string()
-        )));
+    /// constraint lost a race; one refused for anything else did not.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a disposable BILLING_TEST_DATABASE_URL"]
+    async fn a_mint_that_lost_a_race_is_recognised() {
+        use db::{MintError, insert_issuer_key_checked};
+
+        let database =
+            eidola_postgres::test_support::TestDatabase::new(eidola_schema::SCHEMA).await;
+        let pool = &database.pool;
+        let n = current_epoch();
+        let wanted = [
+            epoch_instants(n).unwrap().0,
+            epoch_instants(n + 1).unwrap().0,
+        ];
+        let key = |epoch| generate_key(&[7; 32], epoch).unwrap();
+
+        // Two instances that each saw neither key: the second to commit
+        // cannot be serialized after the first, though their rows differ.
+        let raced = insert_issuer_key_checked(pool, &wanted, |present| {
+            assert!(present.is_empty());
+            let other = insert_issuer_key_checked(pool, &wanted, |_| Ok(Some(key(n + 1))));
+            let other =
+                tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(other));
+            assert!(other.unwrap().is_some());
+            Ok(Some(key(n)))
+        })
+        .await;
+        assert!(matches!(raced, Err(MintError::LostRace(_))));
+
+        let taken = insert_issuer_key_checked(pool, &wanted, |_| Ok(Some(key(n + 1)))).await;
+        assert!(matches!(taken, Err(MintError::LostRace(_))));
+
+        let refused = insert_issuer_key_checked(pool, &wanted, |_| {
+            let mut backwards = key(n);
+            std::mem::swap(&mut backwards.issue_from, &mut backwards.issue_until);
+            Ok(Some(backwards))
+        })
+        .await;
+        assert!(matches!(refused, Err(MintError::Failed(_))));
     }
 
     /// A recording whose outcome was unknown is this call's only when every

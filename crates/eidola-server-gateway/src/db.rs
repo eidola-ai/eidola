@@ -5,6 +5,7 @@ use std::time::SystemTime;
 use deadpool_postgres::{Object, Pool};
 use eidola_postgres::error_summary;
 use eidola_telemetry::trace::in_span;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::types::Type;
 
 use crate::credentials::SealedRefundToken;
@@ -165,17 +166,48 @@ pub struct IssuerKeyRow {
     pub accept_until: SystemTime,
 }
 
+/// Why no key was minted.
+#[derive(Debug)]
+pub enum MintError {
+    /// Another instance minted the same epoch's key meanwhile, and its row is
+    /// there to be read: the transaction could not be serialized with that
+    /// one's, or the table already held a key for the epoch.
+    LostRace(ServerError),
+    Failed(ServerError),
+}
+
+impl MintError {
+    fn during(what: &'static str) -> impl FnOnce(tokio_postgres::Error) -> Self {
+        move |e| {
+            let error = ServerError::Internal(format!("{what} failed: {}", error_summary(&e)));
+            match e.code() {
+                Some(&SqlState::T_R_SERIALIZATION_FAILURE | &SqlState::UNIQUE_VIOLATION) => {
+                    Self::LostRace(error)
+                }
+                _ => Self::Failed(error),
+            }
+        }
+    }
+}
+
+impl From<ServerError> for MintError {
+    fn from(error: ServerError) -> Self {
+        Self::Failed(error)
+    }
+}
+
 /// Insert a new issuer key within a serializable transaction to prevent races.
 ///
 /// The `check` callback receives, inside the transaction, every key whose
 /// `issue_from` is one of `issue_froms` (the epochs the caller needs), and
 /// returns `Ok(Some(key))` to insert or `Ok(None)` to skip. This ensures the
-/// "is a new key needed?" check and the insert are atomic.
+/// "is a new key needed?" check and the insert are atomic, and a race lost to
+/// another instance is [`MintError::LostRace`].
 pub async fn insert_issuer_key_checked<F>(
     pool: &Pool,
     issue_froms: &[SystemTime],
     check: F,
-) -> Result<Option<IssuerKeyRow>, ServerError>
+) -> Result<Option<IssuerKeyRow>, MintError>
 where
     F: FnOnce(&[IssuerKeyRow]) -> Result<Option<IssuerKeyRow>, ServerError>,
 {
@@ -186,9 +218,7 @@ where
         .isolation_level(tokio_postgres::IsolationLevel::Serializable)
         .start()
         .await
-        .map_err(|e| {
-            ServerError::Internal(format!("begin transaction failed: {}", error_summary(&e)))
-        })?;
+        .map_err(MintError::during("begin transaction"))?;
 
     // Read the keys for the wanted epochs inside the transaction.
     let rows = tx
@@ -199,21 +229,14 @@ where
             &[&issue_froms],
         )
         .await
-        .map_err(|e| {
-            ServerError::Internal(format!(
-                "query issuer_keys by epoch failed: {}",
-                error_summary(&e)
-            ))
-        })?;
+        .map_err(MintError::during("query issuer_keys by epoch"))?;
 
     let present: Vec<IssuerKeyRow> = rows.iter().map(map_issuer_key_row).collect();
 
     let key = match check(&present)? {
         Some(k) => k,
         None => {
-            tx.rollback().await.map_err(|e| {
-                ServerError::Internal(format!("rollback failed: {}", error_summary(&e)))
-            })?;
+            tx.rollback().await.map_err(MintError::during("rollback"))?;
             return Ok(None);
         }
     };
@@ -234,13 +257,9 @@ where
         ],
     )
     .await
-    .map_err(|e| {
-        ServerError::Internal(format!("insert issuer_key failed: {}", error_summary(&e)))
-    })?;
+    .map_err(MintError::during("insert issuer_key"))?;
 
-    tx.commit()
-        .await
-        .map_err(|e| ServerError::Internal(format!("commit failed: {}", error_summary(&e))))?;
+    tx.commit().await.map_err(MintError::during("commit"))?;
 
     Ok(Some(key))
 }
