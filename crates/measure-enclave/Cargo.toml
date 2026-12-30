@@ -64,5 +64,6 @@ clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 
 [dev-dependencies]
+eidola-common = { path = "../eidola-common", features = ["deployment", "test-fixtures"] }
 # Tampering with a vendored Sigstore bundle's base64 members.
 base64 = "0.23"

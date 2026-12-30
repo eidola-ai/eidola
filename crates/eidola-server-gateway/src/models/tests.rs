@@ -3,6 +3,7 @@
 //! files, and the gateway's resolution of references.
 
 use eidola_common::architecture::Architecture;
+use eidola_common::test_fixtures::{edit, edit_all};
 
 use super::{CatalogRow, ModelRefError, ModelReference};
 use eidola_common::model_catalog::{self as file, Lifecycle, PinView, Row};
@@ -77,21 +78,20 @@ fn the_hash_is_the_manifests_aggregate() {
     // Change one file's hash, or its name, and the aggregate no longer
     // matches; the build refuses.
     let first_file_sha = &row.files[0].sha256;
-    let edited = FIXTURE.replacen(first_file_sha, &"0".repeat(64), 1);
+    let edited = edit(FIXTURE, first_file_sha, &"0".repeat(64));
     assert!(
         parse(&edited)
             .unwrap_err()
             .contains("manifest of files hashes to")
     );
-    let wrong = FIXTURE.replace(FIXTURE_SHA, &"0".repeat(64));
+    let wrong = edit(FIXTURE, FIXTURE_SHA, &"0".repeat(64));
     assert!(
         parse(&wrong)
             .unwrap_err()
             .contains("manifest of files hashes to")
     );
     // Sizes are published for checking a download, and are not hashed.
-    let resized = FIXTURE.replacen("size = 9\n", "size = 10\n", 1);
-    assert_ne!(resized, FIXTURE);
+    let resized = edit_all(FIXTURE, "size = 9\n", "size = 10\n");
     assert!(parse(&resized).is_ok());
 }
 
@@ -147,9 +147,9 @@ fn the_file_set_is_what_the_engine_hashes() {
 
 #[test]
 fn only_an_implemented_architecture_may_be_named() {
-    let pro = FIXTURE.replace("\"MimoV26Flash\"", "\"MimoV26Pro\"");
+    let pro = edit(FIXTURE, "\"MimoV26Flash\"", "\"MimoV26Pro\"");
     assert!(parse(&pro).unwrap_err().contains("not implemented"));
-    let unknown = FIXTURE.replace("\"MimoV26Flash\"", "\"Llama\"");
+    let unknown = edit(FIXTURE, "\"MimoV26Flash\"", "\"Llama\"");
     assert!(
         parse(&unknown)
             .unwrap_err()
@@ -167,14 +167,14 @@ fn tags_are_plain_names() {
         "a/b",
         &"x".repeat(65),
     ] {
-        let text = FIXTURE.replace("\"fixture-latest\"", &format!("{bad:?}"));
+        let text = edit(FIXTURE, "\"fixture-latest\"", &format!("{bad:?}"));
         assert!(parse(&text).unwrap_err().contains("tag"), "{bad:?}");
     }
     for good in ["A.b_c-9", "mimo-v2.6-flash", &"x".repeat(64)] {
-        let text = FIXTURE.replace("\"fixture-latest\"", &format!("{good:?}"));
+        let text = edit(FIXTURE, "\"fixture-latest\"", &format!("{good:?}"));
         assert!(parse(&text).is_ok(), "{good:?}");
     }
-    let twice = FIXTURE.replace("\"fixture-latest\"", "\"fixture-flash\"");
+    let twice = edit(FIXTURE, "\"fixture-latest\"", "\"fixture-flash\"");
     assert!(parse(&twice).unwrap_err().contains("listed twice"));
 }
 
@@ -182,31 +182,37 @@ fn tags_are_plain_names() {
 fn the_shape_is_strict() {
     let unknown_top = format!("extra = 1\n{FIXTURE}");
     assert!(parse(&unknown_top).is_err());
-    let unknown_nested = FIXTURE.replace("[price]\n", "[price]\ndiscount = 0.5\n");
+    let unknown_nested = edit(FIXTURE, "[price]\n", "[price]\ndiscount = 0.5\n");
     assert!(parse(&unknown_nested).is_err());
-    let repeated = FIXTURE.replace("[price]\n", "[price]\ninput_per_m = 2.0\n");
+    let repeated = edit(FIXTURE, "[price]\n", "[price]\ninput_per_m = 2.0\n");
     assert!(parse(&repeated).is_err());
     // TOML integers only, as sizes and limits are.
-    let float_size = FIXTURE.replacen("size = 9\n", "size = 9.0\n", 1);
+    let float_size = edit_all(FIXTURE, "size = 9\n", "size = 9.0\n");
     assert!(parse(&float_size).is_err());
 }
 
 #[test]
 fn display_capabilities_and_price_are_complete() {
-    let no_name = FIXTURE.replace("name = \"Fixture Flash\"", "name = \" \"");
+    let no_name = edit(FIXTURE, "name = \"Fixture Flash\"", "name = \" \"");
     assert!(parse(&no_name).is_err());
-    let no_window = FIXTURE.replace("context_length = 1048576", "context_length = 0");
+    let no_window = edit(FIXTURE, "context_length = 1048576", "context_length = 0");
     assert!(parse(&no_window).is_err());
-    let ceiling = FIXTURE.replace("max_output_tokens = 32768", "max_output_tokens = 1048576");
+    let ceiling = edit(
+        FIXTURE,
+        "max_output_tokens = 32768",
+        "max_output_tokens = 1048576",
+    );
     assert!(parse(&ceiling).unwrap_err().contains("max_output_tokens"));
     // No higher than a node generates for one request, so a held request is served whole.
     let most = eidola_common::engine_protocol::MAX_COMPLETION_TOKENS;
-    let at_most = FIXTURE.replace(
+    let at_most = edit(
+        FIXTURE,
         "max_output_tokens = 32768",
         &format!("max_output_tokens = {most}"),
     );
     assert!(parse(&at_most).is_ok());
-    let past = FIXTURE.replace(
+    let past = edit(
+        FIXTURE,
         "max_output_tokens = 32768",
         &format!("max_output_tokens = {}", most + 1),
     );
@@ -218,36 +224,40 @@ fn display_capabilities_and_price_are_complete() {
     // A token-priced row's completion is held at a ceiling no higher than
     // the one it declares, so it must declare one; a per-request row's price
     // does not depend on it.
-    let undeclared = FIXTURE.replace("max_output_tokens = 32768\n", "");
+    let undeclared = edit(FIXTURE, "max_output_tokens = 32768\n", "");
     assert_ne!(undeclared, FIXTURE);
     assert!(
         parse(&undeclared)
             .unwrap_err()
             .contains("token-priced row declares capabilities.max_output_tokens")
     );
-    let flat_undeclared = undeclared.replace(
+    let flat_undeclared = edit(
+        &undeclared,
         "input_per_m = 1.80\noutput_per_m = 5.75\ncached_input_per_m = 0.45",
         "per_request = 0.01",
     );
     assert_ne!(flat_undeclared, undeclared);
     assert_eq!(parse(&flat_undeclared).unwrap().max_output_tokens, None);
-    let no_text = FIXTURE.replace(
+    let no_text = edit(
+        FIXTURE,
         "input_modalities = [\"text\"]",
         "input_modalities = [\"image\"]",
     );
     assert!(parse(&no_text).unwrap_err().contains("must include text"));
-    let unknown_modality = FIXTURE.replace(
+    let unknown_modality = edit(
+        FIXTURE,
         "input_modalities = [\"text\"]",
         "input_modalities = [\"text\", \"video\"]",
     );
     assert!(parse(&unknown_modality).is_err());
-    let class = FIXTURE.replace("\"reasoning\"\n", "\"extended\"\n");
+    let class = edit(FIXTURE, "\"reasoning\"\n", "\"extended\"\n");
     assert!(parse(&class).unwrap_err().contains("output_budget_class"));
-    let negative = FIXTURE.replace("input_per_m = 1.80", "input_per_m = -1.0");
+    let negative = edit(FIXTURE, "input_per_m = 1.80", "input_per_m = -1.0");
     assert!(parse(&negative).unwrap_err().contains("price"));
-    let both = FIXTURE.replace("[price]\n", "[price]\nper_request = 0.01\n");
+    let both = edit(FIXTURE, "[price]\n", "[price]\nper_request = 0.01\n");
     assert!(parse(&both).unwrap_err().contains("price"));
-    let per_request = FIXTURE.replace(
+    let per_request = edit(
+        FIXTURE,
         "input_per_m = 1.80\noutput_per_m = 5.75\ncached_input_per_m = 0.45",
         "per_request = 0.01",
     );
@@ -256,15 +266,28 @@ fn display_capabilities_and_price_are_complete() {
         file::Price::PerRequest { usd: 0.01 }
     );
     // A cached rate sits beside a per-token price, at most its input price.
-    let uncached = FIXTURE.replace("cached_input_per_m = 0.45\n", "");
+    let uncached = edit(FIXTURE, "cached_input_per_m = 0.45\n", "");
     assert_eq!(parse(&uncached).unwrap().cached_input_per_m, None);
-    let above = FIXTURE.replace("cached_input_per_m = 0.45", "cached_input_per_m = 1.81");
+    let above = edit(
+        FIXTURE,
+        "cached_input_per_m = 0.45",
+        "cached_input_per_m = 1.81",
+    );
     assert!(parse(&above).unwrap_err().contains("cached_input_per_m"));
-    let at_input = FIXTURE.replace("cached_input_per_m = 0.45", "cached_input_per_m = 1.80");
+    let at_input = edit(
+        FIXTURE,
+        "cached_input_per_m = 0.45",
+        "cached_input_per_m = 1.80",
+    );
     assert_eq!(parse(&at_input).unwrap().cached_input_per_m, Some(1.80));
-    let negative_cached = FIXTURE.replace("cached_input_per_m = 0.45", "cached_input_per_m = -0.1");
+    let negative_cached = edit(
+        FIXTURE,
+        "cached_input_per_m = 0.45",
+        "cached_input_per_m = -0.1",
+    );
     assert!(parse(&negative_cached).is_err());
-    let cached_per_request = FIXTURE.replace(
+    let cached_per_request = edit(
+        FIXTURE,
         "input_per_m = 1.80\noutput_per_m = 5.75",
         "per_request = 0.01",
     );
@@ -273,9 +296,9 @@ fn display_capabilities_and_price_are_complete() {
             .unwrap_err()
             .contains("cached_input_per_m")
     );
-    let bad_repo = FIXTURE.replace("example/fixture-flash", "fixture-flash");
+    let bad_repo = edit(FIXTURE, "example/fixture-flash", "fixture-flash");
     assert!(parse(&bad_repo).unwrap_err().contains("source.repo"));
-    let bad_revision = FIXTURE.replace(&"4".repeat(40), &"4".repeat(39));
+    let bad_revision = edit(FIXTURE, &"4".repeat(40), &"4".repeat(39));
     assert!(
         parse(&bad_revision)
             .unwrap_err()
@@ -285,7 +308,7 @@ fn display_capabilities_and_price_are_complete() {
 
 #[test]
 fn the_lifecycle_is_consistent() {
-    let status = |s: &str| FIXTURE.replace("status = \"current\"", s);
+    let status = |s: &str| edit(FIXTURE, "status = \"current\"", s);
     assert_eq!(
         parse(&status(
             "status = \"deprecated\"\nretire_after = \"2027-02-28\""
@@ -577,12 +600,14 @@ fn a_listed_id_never_holds_an_at_sign() {
 #[test]
 fn output_ceiling_fits_the_node_generation_cap() {
     let most = eidola_common::engine_protocol::MAX_COMPLETION_TOKENS;
-    let at_most = FIXTURE.replace(
+    let at_most = edit(
+        FIXTURE,
         "max_output_tokens = 32768",
         &format!("max_output_tokens = {most}"),
     );
     assert!(parse(&at_most).is_ok());
-    let past = FIXTURE.replace(
+    let past = edit(
+        FIXTURE,
         "max_output_tokens = 32768",
         &format!("max_output_tokens = {}", most + 1),
     );
@@ -597,7 +622,7 @@ fn with_tiers(thresholds: &[u64]) -> String {
     let tiers: String = thresholds.iter().map(|threshold| format!(
         "\n[[price.prompt_tiers]]\nprompt_tokens_gte = {threshold}\ninput_per_m = 3.6\ncached_input_per_m = 0.9\noutput_per_m = 11.5\n"
     )).collect();
-    FIXTURE.replace("[lifecycle]", &format!("{tiers}\n[lifecycle]"))
+    edit(FIXTURE, "[lifecycle]", &format!("{tiers}\n[lifecycle]"))
 }
 
 #[test]
@@ -629,32 +654,63 @@ fn prompt_tiers_are_complete_bounded_and_strictly_ordered() {
     ] {
         let key = field.split(" = ").next().unwrap();
         for invalid in ["-0.1", "nan", "inf", "-inf"] {
-            assert!(parse(&valid.replace(field, &format!("{key} = {invalid}"))).is_err());
+            assert!(parse(&edit_all(&valid, field, &format!("{key} = {invalid}"))).is_err());
         }
-        assert!(parse(&valid.replace(&format!("{field}\n"), "")).is_err());
+        assert!(parse(&edit_all(&valid, &format!("{field}\n"), "")).is_err());
     }
-    assert!(parse(&valid.replace("cached_input_per_m = 0.9", "cached_input_per_m = 3.7")).is_err());
-    assert!(parse(&valid.replace("prompt_tokens_gte = 200001", "prompt_tokens_gte = -1")).is_err());
     assert!(
-        parse(&valid.replace("prompt_tokens_gte = 200001", "prompt_tokens_gte = 1.5")).is_err()
+        parse(&edit_all(
+            &valid,
+            "cached_input_per_m = 0.9",
+            "cached_input_per_m = 3.7"
+        ))
+        .is_err()
     );
-    assert!(parse(&valid.replace("input_per_m = 3.6", "input_per_m = 3.6\nunknown = 1")).is_err());
     assert!(
-        parse(&valid.replace(
+        parse(&edit(
+            &valid,
+            "prompt_tokens_gte = 200001",
+            "prompt_tokens_gte = -1"
+        ))
+        .is_err()
+    );
+    assert!(
+        parse(&edit(
+            &valid,
+            "prompt_tokens_gte = 200001",
+            "prompt_tokens_gte = 1.5"
+        ))
+        .is_err()
+    );
+    assert!(
+        parse(&edit_all(
+            &valid,
+            "input_per_m = 3.6",
+            "input_per_m = 3.6\nunknown = 1"
+        ))
+        .is_err()
+    );
+    assert!(
+        parse(&edit(
+            &valid,
             "input_per_m = 1.80\noutput_per_m = 5.75\ncached_input_per_m = 0.45",
             "per_request = 1.0"
         ))
         .is_err()
     );
     // A model without cached pricing has none in any tier.
-    let uncached = valid
-        .replace("cached_input_per_m = 0.45\n", "")
-        .replace("cached_input_per_m = 0.9\n", "");
+    let uncached = edit(&valid, "cached_input_per_m = 0.45\n", "");
+    let uncached = edit_all(&uncached, "cached_input_per_m = 0.9\n", "");
     assert!(parse(&uncached).is_ok());
-    assert!(parse(&valid.replace("cached_input_per_m = 0.45\n", "")).is_err());
-    let zero = valid
-        .replace("input_per_m = 3.6", "input_per_m = 0.0")
-        .replace("cached_input_per_m = 0.9", "cached_input_per_m = 0.0")
-        .replace("output_per_m = 11.5", "output_per_m = 0.0");
+    assert!(parse(&edit(&valid, "cached_input_per_m = 0.45\n", "")).is_err());
+    let mut zero = valid;
+    for price in [
+        "input_per_m = 3.6",
+        "cached_input_per_m = 0.9",
+        "output_per_m = 11.5",
+    ] {
+        let key = price.split(" = ").next().unwrap();
+        zero = edit_all(&zero, price, &format!("{key} = 0.0"));
+    }
     assert!(parse(&zero).is_ok());
 }

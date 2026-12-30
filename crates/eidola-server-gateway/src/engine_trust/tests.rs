@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use super::manifest::{self, CheckedCachePolicy, CheckedModel, CheckedWeights};
 use super::*;
 use eidola_common::engine_deployment;
+use eidola_common::test_fixtures::{DeploymentFixture, FixtureTee, edit, edit_all};
 
 /// The fixture model's weights hash, which it is listed under and its node
 /// is named by.
@@ -50,22 +51,6 @@ const CPU_RELEASE_SNP_MEASUREMENT: &str = "d712705df47368b82a283ba74501c5cf807f5
 
 /// The weights pack's data size in the fixture's `mpk` (`_17419419648_`).
 const FIXTURE_PACK_BYTES: u64 = 17_419_419_648;
-
-/// The fixture config's env, read by the node's own boot grammar.
-fn fixture_measured(tree: &Tree) -> engine_deployment::MeasuredConfig {
-    let text = tree.config_text();
-    let env: BTreeMap<String, String> = text
-        .lines()
-        .filter_map(|line| {
-            let (name, value) = line.trim_start().strip_prefix("- ")?.split_once(": ")?;
-            Some((name.to_string(), value.trim_matches('"').to_string()))
-        })
-        .collect();
-    let lookup = |name: &str| env.get(name).cloned();
-    let prefix = engine_deployment::deployment_env(&lookup).expect("the fixture's prefix");
-    engine_deployment::parse_measured(&prefix, &lookup)
-        .expect("the fixture's env is one the node boots with")
-}
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -138,26 +123,29 @@ impl Tree {
     /// Replace the config, keeping every hash of it the pin carries in step,
     /// so the rule under test is the only thing that can object.
     fn set_config(&mut self, text: String) {
+        self.set_config_of(0, CONFIG, text);
+    }
+
+    /// [`Self::set_config`] for the model's deployment `index`, whose config
+    /// is at `path`.
+    fn set_config_of(&mut self, index: usize, path: &str, text: String) {
         use sha2::Digest as _;
-        let hash: String = sha2::Sha256::digest(text.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        self.deployment()["config_sha256"] = hash.clone().into();
-        let platform = &mut self.deployment()["pin"]["platform"];
+        let hash = hex::encode(sha2::Sha256::digest(text.as_bytes()));
+        let deployment = &mut self.json["models"][MODEL][index];
+        deployment["config_sha256"] = hash.clone().into();
+        let platform = &mut deployment["pin"]["platform"];
         if let Some(tdx) = platform.get_mut("tdx") {
             tdx["mrconfigid"] = format!("{hash}{}", "00".repeat(16)).into();
         }
         if let Some(snp) = platform.get_mut("sev_snp") {
             snp["host_data"] = hash.into();
         }
-        self.files.insert(CONFIG.to_string(), text.into_bytes());
+        self.files.insert(path.to_string(), text.into_bytes());
     }
 
+    #[track_caller]
     fn edit_config(&mut self, from: &str, to: &str) {
-        let text = self.config_text();
-        assert!(text.contains(from), "the fixture config has no {from:?}");
-        self.set_config(text.replacen(from, to, 1));
+        self.set_config(edit(&self.config_text(), from, to));
     }
 
     /// Vendor `manifest` as the release manifest, and pin it in the config
@@ -709,7 +697,7 @@ fn the_config_serves_this_model_and_these_weights() {
 
     // Other weights, with the node named by them: not the pin's.
     let mut tree = Tree::fixture();
-    let text = tree.config_text().replace(&"3".repeat(64), &"8".repeat(64));
+    let text = edit_all(&tree.config_text(), &"3".repeat(64), &"8".repeat(64));
     tree.set_config(text);
     refused(&tree, "ENGINE_WEIGHTS_SHA256 is");
 
@@ -966,7 +954,6 @@ fn the_sidecar_is_read_strictly_at_every_level() {
         serde_json::to_string_pretty(&sidecar).unwrap()
     };
     let with = |edited: String| {
-        assert_ne!(edited, text, "the edit applied");
         let mut tree = Tree::fixture();
         tree.files.insert(SIDECAR.to_string(), edited.into_bytes());
         tree
@@ -974,50 +961,54 @@ fn the_sidecar_is_read_strictly_at_every_level() {
     for (name, edited, needle) in [
         (
             "tdx",
-            text.replacen("\"tdx\":", &format!("\"tdx\": {machines}, \"tdx\":"), 1),
+            edit(&text, "\"tdx\":", &format!("\"tdx\": {machines}, \"tdx\":")),
             "duplicate field `tdx`",
         ),
         (
             "an endorsements member",
-            text.replacen(
+            edit(
+                &text,
                 "\"policy\":",
                 "\"policy\": \"tdx-h200-prod\", \"policy\":",
-                1,
             ),
             "duplicate field `policy`",
         ),
         (
             "weights.revision",
-            text.replacen(
+            edit(
+                &text,
                 "\"revision\":",
                 &format!("\"revision\": \"{}\", \"revision\":", "4".repeat(40)),
-                1,
             ),
             "duplicate field `revision`",
         ),
         // A policy member written by hand: the policy is only ever derived.
         (
             "a hand-written policy member",
-            text.replacen(
+            edit(
+                &text,
                 "\"dynamic_platform\":",
                 "\"xfam\": \"e702060000000000\", \"dynamic_platform\":",
-                1,
             ),
             "unknown field `xfam`",
         ),
         (
             "an unknown endorsements member",
-            text.replacen("\"policy\":", "\"debug\": \"ok\", \"policy\":", 1),
+            edit(&text, "\"policy\":", "\"debug\": \"ok\", \"policy\":"),
             "unknown field `debug`",
         ),
         (
             "an unknown weights member",
-            text.replacen("\"revision\":", "\"branch\": \"main\", \"revision\":", 1),
+            edit(
+                &text,
+                "\"revision\":",
+                "\"branch\": \"main\", \"revision\":",
+            ),
             "unknown field `branch`",
         ),
         (
             "a null GPU count",
-            text.replacen("\"expected_gpus\": 8", "\"expected_gpus\": null", 1),
+            edit(&text, "\"expected_gpus\": 8", "\"expected_gpus\": null"),
             "invalid type: null",
         ),
         ("null machines", null_machines, "invalid type: null"),
@@ -1137,22 +1128,10 @@ fn every_deployment_of_a_model_agrees_and_none_is_pinned_twice() {
     assert_eq!(checked[0].deployments.len(), 2);
     let agreeing = tree.clone();
 
-    let config = String::from_utf8(tree.files[&format!("{variant}/tinfoil-config.yml")].clone())
-        .unwrap()
-        .replace("\"900\"", "\"600\"");
-    tree.files.insert(
-        format!("{variant}/tinfoil-config.yml"),
-        config.clone().into_bytes(),
-    );
-    use sha2::Digest as _;
-    let hash: String = sha2::Sha256::digest(config.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let entry = &mut tree.json["models"][MODEL][1];
-    entry["config_sha256"] = hash.clone().into();
-    entry["pin"]["platform"]["tdx"]["mrconfigid"] = format!("{hash}{}", "00".repeat(16)).into();
-    entry["prompt_cache"]["idle_ttl_secs"] = 600.into();
+    let variant_config = format!("{variant}/tinfoil-config.yml");
+    let config = edit(&tree.config_text(), "\"900\"", "\"600\"");
+    tree.set_config_of(1, &variant_config, config);
+    tree.json["models"][MODEL][1]["prompt_cache"]["idle_ttl_secs"] = 600.into();
     refused(
         &tree,
         "prompt_cache differs from the model's other deployments",
@@ -1161,24 +1140,12 @@ fn every_deployment_of_a_model_agrees_and_none_is_pinned_twice() {
     // The same variant serving a shorter window: a model's deployments share
     // one MAX_MODEL_LEN, the window its catalog row publishes.
     let mut tree = agreeing;
-    let config = String::from_utf8(tree.files[&format!("{variant}/tinfoil-config.yml")].clone())
-        .unwrap()
-        .replace(
-            "ENGINE_MAX_MODEL_LEN: \"131072\"",
-            "ENGINE_MAX_MODEL_LEN: \"65536\"",
-        );
-    assert!(config.contains("ENGINE_MAX_MODEL_LEN: \"65536\""));
-    tree.files.insert(
-        format!("{variant}/tinfoil-config.yml"),
-        config.clone().into_bytes(),
+    let config = edit(
+        &tree.config_text(),
+        "ENGINE_MAX_MODEL_LEN: \"131072\"",
+        "ENGINE_MAX_MODEL_LEN: \"65536\"",
     );
-    let hash: String = sha2::Sha256::digest(config.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let entry = &mut tree.json["models"][MODEL][1];
-    entry["config_sha256"] = hash.clone().into();
-    entry["pin"]["platform"]["tdx"]["mrconfigid"] = format!("{hash}{}", "00".repeat(16)).into();
+    tree.set_config_of(1, &variant_config, config);
     refused(&tree, "a model's deployments share one context window");
 }
 
@@ -1342,12 +1309,11 @@ fn the_endorsements_a_pin_is_derived_from_are_verified() {
 
     let mut tree = Tree::fixture();
     let text = String::from_utf8(tree.files[ENDORSEMENTS].clone()).unwrap();
-    let edited = text.replacen(
+    let edited = edit_all(
+        &text,
         "\"minimum_tcb_evaluation_data_number\": 19",
         "\"minimum_tcb_evaluation_data_number\": 17",
-        1,
     );
-    assert_ne!(edited, text);
     let edited_sha: String = {
         use sha2::Digest as _;
         sha2::Sha256::digest(edited.as_bytes())
@@ -1443,32 +1409,30 @@ fn a_cuda_deployment_attests_its_gpus() {
     }
 }
 
-/// The fixture deployment moved onto the `cpu` executor: the release's CPU
-/// image, no GPU attached, none of the CUDA executor's settings, no GPU
-/// evidence asked for, and the pin's launch measurement the CPU image's.
+/// The tree's deployment on the `cpu` executor and the TEE it was on: the
+/// release's CPU image, no GPU attached or attested, and the pin's launch
+/// measurement the CPU image's.
 fn on_cpu(tree: &mut Tree) {
     tree.files.insert(
         CPU_RELEASE_MANIFEST.to_string(),
         std::fs::read(fixture_root().join(CPU_RELEASE_MANIFEST)).unwrap(),
     );
-    tree.edit_config("gpus: 8\n", "");
-    tree.edit_config("    runtime: nvidia\n", "");
-    tree.edit_config("    gpus: all\n", "");
-    tree.edit_config("EXECUTOR: \"cuda\"", "EXECUTOR: \"cpu\"");
-    tree.edit_config(
-        "      - ENGINE_KV_DEVICE_BYTES: \"68719476736\"\n",
-        "      - ENGINE_KV_BLOCKS: \"4096\"\n",
-    );
-    tree.edit_config("      - ENGINE_KERNELS_DIR: \"/opt/eidola/kernels\"\n", "");
-    tree.edit_config("      - ENGINE_CUDA_GRAPHS: \"on\"\n", "");
-    tree.edit_config("      - ENGINE_GPU_CC: \"required\"\n", "");
-    tree.edit_config(
-        &format!("0.15.3-rc.1+gpu@sha256:{RELEASE_SHA256}"),
-        &format!("0.15.3-rc.1@sha256:{CPU_RELEASE_SHA256}"),
-    );
-    let cvm_version = format!("0.15.3-rc.1@sha256:{CPU_RELEASE_SHA256}");
-    tree.deployment()["cvm_version"] = cvm_version.into();
-    set_expected_gpus(tree, None);
+    let on_tdx = tree.deployment()["pin"]["platform"].get("tdx").is_some();
+    let cpu = DeploymentFixture {
+        release: "0.15.3-rc.1".into(),
+        manifest_sha256: CPU_RELEASE_SHA256.into(),
+        tee: if on_tdx {
+            FixtureTee::Tdx
+        } else {
+            FixtureTee::SevSnp
+        },
+        ..DeploymentFixture::cpu(engine_deployment::Architecture::MimoV26Flash)
+    };
+    tree.set_config(cpu.config_yaml());
+    tree.set_sidecar(serde_json::from_str(&cpu.sidecar_json()).unwrap());
+    tree.deployment()["cvm_version"] = cpu.cvm_version().into();
+    let pin = tree.deployment()["pin"].as_object_mut().unwrap();
+    pin.remove("expected_gpus");
     let manifest: serde_json::Value =
         serde_json::from_slice(&tree.files[CPU_RELEASE_MANIFEST]).unwrap();
     let mrtd = manifest["igvm"]["tdx_launch"]["mrtd"].as_str().unwrap();
@@ -1572,7 +1536,15 @@ fn allocations_are_capped_and_sizing_is_not_pinned() {
     refused(&tree, "ENGINE_KV_HOST_BYTES must be at most");
 
     // Past the VM and the device, in every direction the sizing aid refuses.
-    let measured = fixture_measured(&Tree::fixture());
+    let tree = Tree::fixture();
+    let measured = engine_deployment::deployment::check_deployment(
+        CONFIG,
+        &tree.files[CONFIG],
+        SIDECAR,
+        &tree.files[SIDECAR],
+    )
+    .unwrap()
+    .measured;
     let kv_min = engine_deployment::cuda_kv_min_bytes(FLASH, &measured.sizing, &measured.cache);
     let reserve = engine_deployment::cuda_device_reserve_bytes(FLASH, &measured.sizing);
     let room = engine_deployment::SUPPORTED_GPU_MEMORY_BYTES - FIXTURE_PACK_BYTES - reserve;
@@ -1700,38 +1672,38 @@ fn a_repeated_member_anywhere_is_refused() {
     for (name, edited) in [
         (
             "pin",
-            text.replacen("\"pin\":", &format!("\"pin\":{pin},\"pin\":"), 1),
+            edit(&text, "\"pin\":", &format!("\"pin\":{pin},\"pin\":")),
         ),
         (
             "model id",
-            text.replacen(
+            edit(
+                &text,
                 &format!("\"{MODEL}\":"),
                 &format!("\"{MODEL}\":{deployments},\"{MODEL}\":"),
-                1,
             ),
         ),
         (
             "weights",
-            text.replacen(
+            edit(
+                &text,
                 "\"weights\":",
                 &format!("\"weights\":{weights},\"weights\":"),
-                1,
             ),
         ),
         (
             "policy",
-            text.replacen(
+            edit(
+                &text,
                 "\"policy\":",
                 &format!("\"policy\":{policy},\"policy\":"),
-                1,
             ),
         ),
         (
             "schema_version",
-            text.replacen(
+            edit(
+                &text,
                 "\"schema_version\":1",
                 "\"schema_version\":1,\"schema_version\":1",
-                1,
             ),
         ),
     ] {
