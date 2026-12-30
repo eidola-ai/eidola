@@ -3086,6 +3086,79 @@ fn a_refund_whole_before_the_gateway_went_silent_is_settled_on() {
     });
 }
 
+/// **A billed completion settles once, from the same place, on either
+/// transport**: the refund in the answer is the one that settles, an answer
+/// without one is settled by recovery, and an upstream refusal is an answer
+/// like any other. Whichever it was, the hold is over, the credential has one
+/// successor, and the exchange has one row.
+#[test]
+fn both_transports_settle_a_hold_alike() {
+    const CHARGED: u128 = 17;
+    let cases = [
+        // `RefundMode::NotStored`: the copy in the answer is the only one.
+        (
+            ChatBehavior::StreamingWithMetadataRefund,
+            RefundMode::NotStored,
+            200,
+        ),
+        (
+            ChatBehavior::Non2xxWithRefund(503),
+            RefundMode::NotStored,
+            503,
+        ),
+        (ChatBehavior::OkStreaming, RefundMode::Succeed, 200),
+        (ChatBehavior::Non2xx(503), RefundMode::Succeed, 503),
+    ];
+    for (case, (chat, refund, answered)) in cases.into_iter().enumerate() {
+        for stream in [false, true] {
+            run(move || {
+                let at = format!("case {case}, stream: {stream}");
+                let in_band = matches!(refund, RefundMode::NotStored);
+                let (mock, core, _dir) = core_for(MockConfig {
+                    chat,
+                    refund,
+                    settled_charge: Some(CHARGED),
+                    ..Default::default()
+                });
+                with_account(&core);
+                let key = armed(&core);
+                let core = Arc::new(core);
+                let (status, body) = core.runtime().block_on(exchange(
+                    &core,
+                    &post(
+                        "/v1/chat/completions",
+                        &key,
+                        &format!(
+                            r#"{{"model":"{MODEL}","stream":{stream},"messages":[{{"role":"user","content":"hi"}}]}}"#
+                        ),
+                    ),
+                ));
+                assert_eq!(status, answered, "{at}: {body}");
+                assert!(!body.contains("\"refund\""), "{at}: {body}");
+                assert_eq!(mock.refund_hits() == 0, in_band, "{at}");
+
+                let wallet = core
+                    .runtime()
+                    .block_on(core.wallet_lifecycle("eidola"))
+                    .expect("wallet");
+                let of = |state: &str| wallet.iter().filter(|c| c.state == state).count();
+                assert_eq!(of("spending"), 0, "{at}: {wallet:?}");
+                assert_eq!(of("spent"), 1, "{at}: {wallet:?}");
+                assert_eq!(of("active"), 1, "{at}: {wallet:?}");
+                let rows = core
+                    .runtime()
+                    .block_on(core.list_requests(20, 0))
+                    .expect("record");
+                let rows = rows
+                    .iter()
+                    .filter(|r| r.path == "/v1/chat/completions")
+                    .count();
+                assert_eq!(rows, 1, "{at}");
+            });
+        }
+    }
+}
+
 /// A billed error body cut after its refunds settles from them, on either
 /// transport: the read fails, but the credential's successor arrived whole.
 #[test]

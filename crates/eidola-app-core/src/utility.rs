@@ -464,8 +464,15 @@ impl Inner {
                 if e.never_left() {
                     spend = Box::pin(self.release_unsent_spend(db_conn, spend)).await;
                 }
-                self.settle_utility_refund(db_conn, &mut spend, &route, None, now)
-                    .await;
+                self.settle_call(
+                    db_conn,
+                    &mut spend,
+                    &route.client,
+                    &route.base_url,
+                    None,
+                    "chore",
+                )
+                .await;
                 return Err(AppError::from_request(e));
             }
         };
@@ -507,8 +514,15 @@ impl Inner {
         let text = match text {
             Ok(text) => text,
             Err(e) => {
-                self.settle_utility_refund(db_conn, &mut spend, &route, settled_with.as_ref(), now)
-                    .await;
+                self.settle_call(
+                    db_conn,
+                    &mut spend,
+                    &route.client,
+                    &route.base_url,
+                    settled_with.as_ref(),
+                    "chore",
+                )
+                .await;
                 return Err(AppError::Network {
                     message: format!("failed to read the {} response: {e}", target.chore),
                 });
@@ -517,12 +531,13 @@ impl Inner {
         let parsed: serde_json::Value =
             serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
 
-        self.settle_utility_refund(
+        self.settle_call(
             db_conn,
             &mut spend,
-            &route,
+            &route.client,
+            &route.base_url,
             crate::inline_refund(&parsed),
-            now,
+            "chore",
         )
         .await;
 
@@ -549,31 +564,26 @@ impl Inner {
             .to_string())
     }
 
-    /// Settle a remote chore call's inputs: apply the inline refunds when
-    /// the response carried them, otherwise try the recovery endpoint, input
-    /// by input. A no-op for the zero-spend backends. Best-effort throughout
-    /// — a chore must never turn a wallet hiccup into a failed post.
-    async fn settle_utility_refund(
+    /// Settle the inputs of a completion that is not a turn (a chore's, a
+    /// `what` of "chore", or the proxy's): apply the inline refunds when the
+    /// response carried them, otherwise ask the recovery endpoint, input by
+    /// input. A no-op without a hold. Best effort throughout: a wallet hiccup
+    /// must not turn a delivered answer or a post into a failure.
+    pub(crate) async fn settle_call(
         &self,
         db_conn: &turso::Connection,
         spend: &mut Option<crate::SpendPrep>,
-        route: &UtilityRoute,
+        client: &crate::transport::Client,
+        base_url: &str,
         inline: Option<&serde_json::Value>,
-        now: i64,
+        what: &str,
     ) {
         let Some(spend) = spend else { return };
         let (_, error) = spend
-            .settle(
-                &route.client,
-                &route.base_url,
-                db_conn,
-                &self.bus,
-                inline,
-                now,
-            )
+            .settle(client, base_url, db_conn, &self.bus, inline, now_ms())
             .await;
         if let Some(e) = error {
-            eprintln!("warning: a utility call's credential refund was not applied: {e}");
+            eprintln!("warning: a {what} call's credential refund was not applied: {e}");
         }
     }
 }
