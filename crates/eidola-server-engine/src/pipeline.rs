@@ -573,7 +573,6 @@ struct TextReading {
     detok: Detokenizer,
     stop: StopMatcher,
     parser: OutputParser,
-    skip_special_tokens: bool,
     /// Bytes of text the detokenizer has given out.
     decoded: usize,
     /// Where in that text the model sampled an added token, for
@@ -620,12 +619,11 @@ impl Decoder {
                     "a Qwen4 response is read as ids"
                 );
                 Reading::Text(Box::new(TextReading {
-                    skip_special_tokens: output.skip_special_tokens,
                     decoded: 0,
                     added: Vec::new(),
                     dropped_token: false,
                     reasoning: ReasoningTokens::default(),
-                    detok: Detokenizer::new(output.skip_special_tokens),
+                    detok: Detokenizer::new(true),
                     stop: StopMatcher::new(stop),
                     parser: OutputParser::new(output, ids),
                 }))
@@ -816,7 +814,7 @@ impl TextReading {
                 self.parser.mark_lossy();
             }
             self.decoded += text.len();
-            if self.skip_special_tokens && tokenizer.is_special(t) {
+            if tokenizer.is_special(t) {
                 self.dropped_token = true;
             } else if tokenizer.is_added(t) && self.added.len() < MAX_TRACKED_ADDED {
                 // An added token's text is whole characters, so it ends the text

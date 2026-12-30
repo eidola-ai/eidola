@@ -25,7 +25,8 @@
 
 use std::ops::Range;
 
-use crate::ChatFormat;
+use eidola_common::engine_protocol::ContinueField;
+
 use crate::args::ToolSchemas;
 use crate::deepseek::IMAGE_PLACEHOLDER;
 use crate::deepseek::output::{DsmlParser, ReasoningSplitter};
@@ -78,52 +79,57 @@ pub fn finish_reason(cause: StopCause, tool_calls_emitted: bool) -> FinishReason
 /// How to interpret one response's output.
 #[derive(Clone, Debug)]
 pub struct OutputConfig {
-    /// Whether thinking is on (`enable_thinking` was not `false`).
-    pub thinking: bool,
+    /// Whether thinking is on.
+    thinking: bool,
     /// The request's tools; `None` (or no tools, or `tool_choice: "none"`)
     /// disables tool-call parsing and leaves the markup in the content.
-    pub tools: Option<ToolSchemas>,
-    /// Drop special tokens from the text (the OpenAI-compatible default).
-    pub skip_special_tokens: bool,
-    /// The final message's field the prompt ended inside
-    /// ([`crate::mimo::RenderOptions::continue_final_message`],
-    /// [`crate::deepseek::EncodeOptions::continue_final_message`]), so the output
-    /// continues it: `reasoning_content` starts inside the reasoning, any other
-    /// field in the answer. `None` for a new assistant turn.
-    pub continuing: Option<&'static str>,
-    /// Length of the longest prefix of DeepSeek's image placeholder at the end
-    /// of the continued field already in the prompt (`0` when none;
-    /// `IMAGE_PLACEHOLDER.len()` if that text already spells it).
-    continued_image_prefix: usize,
-    /// The format the output is written in.
-    pub format: ChatFormat,
+    tools: Option<ToolSchemas>,
+    format: Format,
+}
+
+/// The format the output is written in, and for the formats that continue a
+/// message, the final message's field the prompt ended inside
+/// ([`crate::mimo::RenderOptions::continue_final_message`],
+/// [`crate::deepseek::EncodeOptions::continue_final_message`]): the output starts
+/// there, inside the reasoning or in the answer. `None` for a new assistant turn.
+#[derive(Clone, Copy, Debug)]
+enum Format {
+    Mimo { continuing: Option<ContinueField> },
+    DeepSeek { continuing: Option<Continued> },
+    Qwen,
+}
+
+/// The field a DeepSeek-V4.1 output continues.
+#[derive(Clone, Copy, Debug)]
+struct Continued {
+    field: ContinueField,
+    /// Length of the longest prefix of the image placeholder at the end of the
+    /// field's text already in the prompt (`IMAGE_PLACEHOLDER.len()` if that text
+    /// already spells it).
+    image_prefix: usize,
 }
 
 impl OutputConfig {
-    /// The configuration for a MiMo response.
-    pub fn new(enable_thinking: Option<bool>, tools: Option<ToolSchemas>) -> OutputConfig {
+    fn of(format: Format, thinking: bool, tools: Option<ToolSchemas>) -> OutputConfig {
         OutputConfig {
-            thinking: enable_thinking != Some(false),
+            thinking,
             tools: tools.filter(|t| !t.is_empty()),
-            skip_special_tokens: true,
-            continuing: None,
-            continued_image_prefix: 0,
-            format: ChatFormat::MimoV2_6,
+            format,
         }
+    }
+
+    /// The configuration for a MiMo-V2.6 response to a prompt rendered with
+    /// [`crate::mimo::RenderOptions::enable_thinking`] as `enable_thinking`.
+    pub fn new(enable_thinking: Option<bool>, tools: Option<ToolSchemas>) -> OutputConfig {
+        let format = Format::Mimo { continuing: None };
+        OutputConfig::of(format, enable_thinking != Some(false), tools)
     }
 
     /// The configuration for a DeepSeek-V4.1 response to a prompt encoded
     /// with [`crate::deepseek::EncodeOptions::thinking`] as `thinking`;
     /// `tools` are the request's, from [`crate::deepseek::tool_schemas`].
     pub fn deepseek_v4_1(thinking: bool, tools: Option<ToolSchemas>) -> OutputConfig {
-        OutputConfig {
-            thinking,
-            tools: tools.filter(|t| !t.is_empty()),
-            skip_special_tokens: true,
-            continuing: None,
-            continued_image_prefix: 0,
-            format: ChatFormat::DeepSeekV4_1,
-        }
+        OutputConfig::of(Format::DeepSeek { continuing: None }, thinking, tools)
     }
 
     /// The configuration for a Qwen3.8 response to a prompt rendered with
@@ -131,10 +137,7 @@ impl OutputConfig {
     /// `tools` are the request's, from [`ToolSchemas::from_tools`]. A Qwen3.8
     /// response is never continuable ([`OutputParser::resumes_exactly`]).
     pub fn qwen3_8(enable_thinking: Option<bool>, tools: Option<ToolSchemas>) -> OutputConfig {
-        OutputConfig {
-            format: ChatFormat::Qwen3_8,
-            ..OutputConfig::new(enable_thinking, tools)
-        }
+        OutputConfig::of(Format::Qwen, enable_thinking != Some(false), tools)
     }
 
     /// The configuration for a Qwen3.5 response to a prompt rendered with
@@ -143,19 +146,20 @@ impl OutputConfig {
     /// prompt opened it (`Some(true)`; Qwen3.5 does not think by default). A
     /// Qwen3.5 response is never continuable.
     pub fn qwen3_5(enable_thinking: Option<bool>, tools: Option<ToolSchemas>) -> OutputConfig {
-        OutputConfig {
-            thinking: enable_thinking == Some(true),
-            format: ChatFormat::Qwen3_5,
-            ..OutputConfig::new(enable_thinking, tools)
-        }
+        OutputConfig::of(Format::Qwen, enable_thinking == Some(true), tools)
     }
 
     /// The same configuration for the output of a prompt rendered with
     /// `continue_final_message` set to `field`.
-    pub fn continuing_in(mut self, field: Option<&'static str>) -> OutputConfig {
-        self.continuing = field;
-        self.continued_image_prefix = 0;
-        self
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::continuing_after`].
+    pub fn continuing_in(self, field: Option<&'static str>) -> OutputConfig {
+        match field {
+            Some(field) => self.continuing_after(field, ""),
+            None => self,
+        }
     }
 
     /// The same configuration for the output of a prompt rendered with
@@ -163,17 +167,31 @@ impl OutputConfig {
     /// that field already in the prompt. For DeepSeek-V4.1, output that
     /// completes the image placeholder across the boundary from `existing` is
     /// not offered as continuable.
+    ///
+    /// # Panics
+    ///
+    /// For a `field` that is not a [`ContinueField`]'s name, or a format that
+    /// continues no message (the Qwen formats).
     pub fn continuing_after(mut self, field: &'static str, existing: &str) -> OutputConfig {
-        self.continuing = Some(field);
-        self.continued_image_prefix = if self.format == ChatFormat::DeepSeekV4_1 {
-            if existing.contains(IMAGE_PLACEHOLDER) {
-                IMAGE_PLACEHOLDER.len()
-            } else {
-                partial_suffix(existing, IMAGE_PLACEHOLDER)
+        let field = [ContinueField::Content, ContinueField::ReasoningContent]
+            .into_iter()
+            .find(|f| f.field() == field)
+            .unwrap_or_else(|| panic!("a message has no {field:?} to continue"));
+        match &mut self.format {
+            Format::Mimo { continuing } => *continuing = Some(field),
+            Format::DeepSeek { continuing } => {
+                let image_prefix = if existing.contains(IMAGE_PLACEHOLDER) {
+                    IMAGE_PLACEHOLDER.len()
+                } else {
+                    partial_suffix(existing, IMAGE_PLACEHOLDER)
+                };
+                *continuing = Some(Continued {
+                    field,
+                    image_prefix,
+                });
             }
-        } else {
-            0
-        };
+            Format::Qwen => panic!("a Qwen prompt continues no message"),
+        }
         self
     }
 }
@@ -247,6 +265,20 @@ impl Reasoning {
             Reasoning::DeepSeek(splitter) => splitter.extent(),
         }
     }
+
+    fn in_reasoning(&self) -> bool {
+        match self {
+            Reasoning::Think(parser) => parser.in_reasoning(),
+            Reasoning::DeepSeek(splitter) => splitter.in_reasoning(),
+        }
+    }
+
+    fn in_content(&self) -> bool {
+        match self {
+            Reasoning::Think(parser) => parser.in_content(),
+            Reasoning::DeepSeek(splitter) => splitter.in_content(),
+        }
+    }
 }
 
 /// A format's tool-call parser.
@@ -278,33 +310,131 @@ impl Tools {
     }
 }
 
+/// What a response has to be to be continued from what it gave out
+/// ([`OutputParser::resumes_exactly`]): the text fed in, against what the format
+/// renders back from the reasoning and content given out.
+struct Continuation {
+    raw: String,
+    reasoning: String,
+    content: String,
+    /// The tag a continued prompt writes before the reasoning given out (`""`
+    /// where this response's own prompt had written it); `None` when the output
+    /// started in the answer.
+    open: Option<&'static str>,
+    /// For DeepSeek-V4.1, whose encoder refuses its image placeholder in a message
+    /// sent back: how much of one the continued field's text in the prompt ends with
+    /// ([`Continued::image_prefix`]; 0 for a new turn).
+    image_prefix: Option<usize>,
+}
+
+impl Continuation {
+    /// `None` for an output that no continuation could resume, whatever it holds.
+    fn of(format: Format, thinking: bool) -> Option<Continuation> {
+        // Only MiMo-V2.6's template and DeepSeek-V4.1's encoder render a continued
+        // final message as the text the model generated; Qwen3.8's and Qwen3.5's
+        // templates trim the reasoning and the answer they continue. A new MiMo
+        // turn's output opens its reasoning with `<think>`; DeepSeek's prompt has
+        // already written it.
+        let (field, new_turn, image_prefix) = match format {
+            Format::Mimo { continuing } => (continuing, "<think>", None),
+            Format::DeepSeek { continuing } => {
+                let image_prefix = continuing.map_or(0, |c| c.image_prefix);
+                if image_prefix >= IMAGE_PLACEHOLDER.len() {
+                    return None;
+                }
+                (continuing.map(|c| c.field), "", Some(image_prefix))
+            }
+            Format::Qwen => return None,
+        };
+        Some(Continuation {
+            raw: String::new(),
+            reasoning: String::new(),
+            content: String::new(),
+            open: match field {
+                None => thinking.then_some(new_turn),
+                Some(ContinueField::ReasoningContent) => Some(""),
+                Some(ContinueField::Content) => None,
+            },
+            image_prefix,
+        })
+    }
+
+    /// Adds what was fed in and given out; false once the text given out can no
+    /// longer be sent back.
+    fn track(&mut self, fed: &str, reasoning: &str, content: &str) -> bool {
+        let before = (self.reasoning.len(), self.content.len());
+        self.raw.push_str(fed);
+        self.reasoning.push_str(reasoning);
+        self.content.push_str(content);
+        let Some(image_prefix) = self.image_prefix else {
+            return true;
+        };
+        // The continued field, where there is one.
+        let (first, checked) = match self.open {
+            Some(_) => (&self.reasoning, before.0),
+            None => (&self.content, before.1),
+        };
+        !completes_image(first, checked, image_prefix)
+            && !spells_image_since(&self.reasoning, before.0)
+            && !spells_image_since(&self.content, before.1)
+    }
+
+    /// What the template or encoder renders after the prompt when the reasoning
+    /// and content given out come back as a continued final message, and where
+    /// in it the format's own `<think>` and `</think>` are. `None` where no
+    /// continuation would resume a parse that has reached `at`.
+    fn rendered(&self, at: &Reasoning) -> Option<(String, Vec<Range<usize>>)> {
+        let (r, c) = (&self.reasoning, &self.content);
+        // Nothing given out is no point to resume from: a client would send an
+        // empty message back, as the reasoning, whatever mode the prompt was in.
+        if r.is_empty() && c.is_empty() {
+            return None;
+        }
+        // **The splitter must be in the mode a resumed one starts in**: the
+        // answer once there is any (a resumed parser in content), the reasoning
+        // before (a resumed parser inside the reasoning). Right after a lone
+        // `<think>` the splitter is still at the start, where a further `<think>`
+        // is a tag to strip: not where a continuation would resume.
+        let resumed_mode = if c.is_empty() {
+            at.in_reasoning()
+        } else {
+            at.in_content()
+        };
+        if !resumed_mode {
+            return None;
+        }
+        let Some(open) = self.open else {
+            // Thinking disabled, or the answer continued: the prompt already
+            // holds any reasoning, so all the output is answer.
+            return r.is_empty().then(|| (c.clone(), Vec::new()));
+        };
+        let mut text = String::new();
+        let mut tags = Vec::new();
+        if !open.is_empty() {
+            tags.push(0..open.len());
+        }
+        text.push_str(open);
+        text.push_str(r);
+        if !c.is_empty() {
+            tags.push(text.len()..text.len() + "</think>".len());
+            text.push_str("</think>");
+            text.push_str(c);
+        }
+        Some((text, tags))
+    }
+}
+
 /// The whole output pipeline for one response.
 pub struct OutputParser {
     detok: Detokenizer,
     reasoning: Reasoning,
     tools: Option<Tools>,
     tool_calls_emitted: bool,
-    /// What [`OutputParser::resumes_exactly`] compares: the text fed in, the
-    /// reasoning and content given out, whether the text lost bytes on the
-    /// way, and where the prompt ended. The three texts are kept only while the
-    /// verdict can still be true ([`Self::tracking`]), and released once it
-    /// cannot.
-    raw: String,
-    emitted_reasoning: String,
-    emitted_content: String,
-    lossy: bool,
-    /// The output ended inside a possible delimiter a splitter was holding back.
-    cut_in_delimiter: bool,
-    /// DeepSeek-V4.1's reasoning or content given out spells its image
-    /// placeholder (including across a continuation boundary), which its
-    /// encoder refuses in a message sent back.
-    spells_image: bool,
-    /// Length of the longest prefix of DeepSeek's image placeholder at the end
-    /// of the continued field already in the prompt (`0` when none).
-    continued_image_prefix: usize,
-    thinking: bool,
-    continuing: Option<&'static str>,
-    format: ChatFormat,
+    /// What the continuation verdict compares, kept only while it can still come
+    /// out true: `None` for a format that continues no message, and from the first
+    /// tool call, lossy character, ending inside a possible delimiter, or DeepSeek
+    /// image placeholder (each final).
+    continuation: Option<Continuation>,
 }
 
 impl std::fmt::Debug for OutputParser {
@@ -317,53 +447,39 @@ impl std::fmt::Debug for OutputParser {
 
 impl OutputParser {
     pub fn new(config: OutputConfig, ids: impl CallIdSource + 'static) -> OutputParser {
-        let tools = config.tools.filter(|t| !t.is_empty());
-        let reasoning = match config.format {
-            ChatFormat::MimoV2_6 | ChatFormat::Qwen3_8 | ChatFormat::Qwen3_5 => {
-                let parser = match config.continuing {
-                    None => ReasoningParser::new(config.thinking),
-                    Some(field) => ReasoningParser::resuming(field == "reasoning_content"),
-                };
-                Reasoning::Think(parser.with_tools(tools.is_some()))
+        let OutputConfig {
+            thinking,
+            tools,
+            format,
+        } = config;
+        let think = |parser: ReasoningParser| Reasoning::Think(parser.with_tools(tools.is_some()));
+        let reasoning = match format {
+            Format::Mimo {
+                continuing: Some(field),
+            } => think(ReasoningParser::resuming(
+                field == ContinueField::ReasoningContent,
+            )),
+            Format::Mimo { continuing: None } | Format::Qwen => {
+                think(ReasoningParser::new(thinking))
             }
-            ChatFormat::DeepSeekV4_1 => {
-                let thinking = config
-                    .continuing
-                    .map_or(config.thinking, |field| field == "reasoning_content");
+            Format::DeepSeek { continuing } => {
+                let thinking =
+                    continuing.map_or(thinking, |c| c.field == ContinueField::ReasoningContent);
                 Reasoning::DeepSeek(ReasoningSplitter::new(thinking).with_tools(tools.is_some()))
             }
         };
-        let spells_image = config.format == ChatFormat::DeepSeekV4_1
-            && config.continued_image_prefix >= IMAGE_PLACEHOLDER.len();
-        let continued_image_prefix = if config.format == ChatFormat::DeepSeekV4_1
-            && config.continuing.is_some()
-            && !spells_image
-        {
-            config.continued_image_prefix
-        } else {
-            0
-        };
         OutputParser {
-            detok: Detokenizer::new(config.skip_special_tokens),
+            detok: Detokenizer::new(true),
             reasoning,
-            tools: tools.map(|schemas| match config.format {
-                ChatFormat::MimoV2_6 => Tools::Xml(ToolCallParser::new(schemas, ids)),
-                ChatFormat::Qwen3_8 | ChatFormat::Qwen3_5 => {
+            tools: tools.map(|schemas| match format {
+                Format::Mimo { .. } => Tools::Xml(ToolCallParser::new(schemas, ids)),
+                Format::Qwen => {
                     Tools::Xml(ToolCallParser::in_markup(Markup::Newlines, schemas, ids))
                 }
-                ChatFormat::DeepSeekV4_1 => Tools::DeepSeek(DsmlParser::new(schemas, ids)),
+                Format::DeepSeek { .. } => Tools::DeepSeek(DsmlParser::new(schemas, ids)),
             }),
             tool_calls_emitted: false,
-            raw: String::new(),
-            emitted_reasoning: String::new(),
-            emitted_content: String::new(),
-            lossy: false,
-            cut_in_delimiter: false,
-            spells_image,
-            continued_image_prefix,
-            thinking: config.thinking,
-            continuing: config.continuing,
-            format: config.format,
+            continuation: Continuation::of(format, thinking),
         }
     }
 
@@ -372,7 +488,7 @@ impl OutputParser {
     /// [`Detokenizer::is_lossy`]), so it is not the bytes the model generated.
     /// Called by a caller that runs its own detokenizer and feeds text; final.
     pub fn mark_lossy(&mut self) {
-        self.lossy = true;
+        self.continuation = None;
     }
 
     /// **Whether this response can be continued from what it gave out**, read
@@ -395,8 +511,7 @@ impl OutputParser {
     /// after a lone `<think>`) each make it false — so a resumed parse of the
     /// rest splits exactly as an uninterrupted one would.
     pub fn resumes_exactly(&self) -> bool {
-        self.continued_text()
-            .is_some_and(|(expected, _)| expected == self.raw)
+        self.renders_back(|_| true)
     }
 
     /// [`Self::resumes_exactly`], **with the same control tokens as well as the
@@ -418,128 +533,32 @@ impl OutputParser {
     /// The model reads the same text and the same control tokens, not
     /// necessarily the same ids (and a prefix cache keyed by ids may miss).
     pub fn resumes_exactly_as_tokens(&self, added: &[Range<usize>]) -> bool {
-        self.continued_text()
-            .is_some_and(|(expected, tags)| expected == self.raw && added == tags)
+        self.renders_back(|tags| tags == added)
     }
 
-    /// Whether the verdict can still come out true, so the texts it compares
-    /// are worth keeping: only for the formats that continue a message
-    /// (MiMo-V2.6 and DeepSeek-V4.1), and never again once a tool call, a lossy
-    /// character, an ending inside a delimiter or DeepSeek's image placeholder
-    /// has been seen (each is final, and [`Self::continued_text`] refuses it).
-    fn tracking(&self) -> bool {
-        matches!(self.format, ChatFormat::MimoV2_6 | ChatFormat::DeepSeekV4_1)
-            && !self.tool_calls_emitted
-            && !self.lossy
-            && !self.cut_in_delimiter
-            && !self.spells_image
+    /// Whether a continued prompt renders the text fed in, with its own tags as
+    /// `tags` accepts them.
+    fn renders_back(&self, tags: impl FnOnce(&[Range<usize>]) -> bool) -> bool {
+        self.continuation.as_ref().is_some_and(|kept| {
+            kept.rendered(&self.reasoning)
+                .is_some_and(|(text, own)| text == kept.raw && tags(&own))
+        })
     }
 
-    /// Keeps what was fed in and given out while [`Self::tracking`], and frees
-    /// the texts once not.
+    /// Keeps what was fed in and given out for the continuation verdict.
     fn track(&mut self, fed: &str, reasoning: &str, content: &str) {
-        if self.tracking() {
-            let given_out = (self.emitted_reasoning.len(), self.emitted_content.len());
-            self.raw.push_str(fed);
-            self.emitted_reasoning.push_str(reasoning);
-            self.emitted_content.push_str(content);
-            if self.format == ChatFormat::DeepSeekV4_1 {
-                self.spells_image |= spells_image_since(&self.emitted_reasoning, given_out.0)
-                    || spells_image_since(&self.emitted_content, given_out.1)
-                    || self.completes_continued_image(given_out);
-            }
-        }
-        if !self.tracking()
-            && (self.raw.capacity() > 0
-                || self.emitted_reasoning.capacity() > 0
-                || self.emitted_content.capacity() > 0)
+        if let Some(kept) = &mut self.continuation
+            && !kept.track(fed, reasoning, content)
         {
-            self.raw = String::new();
-            self.emitted_reasoning = String::new();
-            self.emitted_content = String::new();
+            self.continuation = None;
         }
     }
 
-    /// Whether the continued field's emitted text completes DeepSeek's image
-    /// placeholder from the prefix left at the end of the continued prompt.
-    fn completes_continued_image(&self, given_out: (usize, usize)) -> bool {
-        if self.continued_image_prefix == 0 {
-            return false;
-        }
-        let (text, before) = match self.continuing {
-            Some("reasoning_content") => (&self.emitted_reasoning, given_out.0),
-            Some(_) => (&self.emitted_content, given_out.1),
-            None => return false,
-        };
-        let rest = &IMAGE_PLACEHOLDER[self.continued_image_prefix..];
-        // `<` occurs only at byte 0 of `IMAGE_PLACEHOLDER`, so no shorter
-        // suffix of the continued prefix can start a boundary match.
-        debug_assert!(!IMAGE_PLACEHOLDER[1..].contains('<'));
-        before < rest.len() && text.starts_with(rest)
-    }
-
-    /// What the template or encoder renders after the prompt when the reasoning
-    /// and content given out come back as a continued final message, and where
-    /// in it the format's own `<think>` and `</think>` are. `None` where no
-    /// continuation would resume this parse.
-    fn continued_text(&self) -> Option<(String, Vec<Range<usize>>)> {
-        // Only MiMo-V2.6's template and DeepSeek-V4.1's encoder render a
-        // continued final message as the text the model generated; Qwen3.8's
-        // and Qwen3.5's templates trim the reasoning and the answer they
-        // continue. A new MiMo turn's output opens its reasoning with `<think>`;
-        // DeepSeek's prompt has already written it.
-        let (in_reasoning, in_content, open) = match (self.format, &self.reasoning) {
-            (ChatFormat::MimoV2_6, Reasoning::Think(reasoning)) => {
-                (reasoning.in_reasoning(), reasoning.in_content(), "<think>")
-            }
-            (ChatFormat::DeepSeekV4_1, Reasoning::DeepSeek(splitter)) => {
-                (splitter.in_reasoning(), splitter.in_content(), "")
-            }
-            _ => return None,
-        };
-        if self.tool_calls_emitted || self.lossy || self.cut_in_delimiter || self.spells_image {
-            return None;
-        }
-        let (r, c) = (&self.emitted_reasoning, &self.emitted_content);
-        // Nothing given out is no point to resume from: a client would send an
-        // empty message back, as the reasoning, whatever mode the prompt was in.
-        if r.is_empty() && c.is_empty() {
-            return None;
-        }
-        // **The splitter must be in the mode a resumed one starts in**: the
-        // answer once there is any (a resumed parser in content), the reasoning
-        // before (a resumed parser inside the reasoning). Right after a lone
-        // `<think>` the splitter is still at the start, where a further `<think>`
-        // is a tag to strip: not where a continuation would resume.
-        let resumed_mode = if c.is_empty() {
-            in_reasoning
-        } else {
-            in_content
-        };
-        if !resumed_mode {
-            return None;
-        }
-        let after_reasoning = |open: &str| {
-            let mut text = String::new();
-            let mut tags = Vec::new();
-            for (tag, written) in [(open, true), (r, false), ("</think>", true), (c, false)] {
-                if tag == "</think>" && written && c.is_empty() {
-                    break;
-                }
-                if written && !tag.is_empty() {
-                    tags.push(text.len()..text.len() + tag.len());
-                }
-                text.push_str(tag);
-            }
-            (text, tags)
-        };
-        match self.continuing {
-            None if self.thinking => Some(after_reasoning(open)),
-            Some("reasoning_content") => Some(after_reasoning("")),
-            // Thinking disabled, or the answer continued: the prompt already
-            // holds any reasoning, so all the output is answer.
-            _ if r.is_empty() => Some((c.clone(), Vec::new())),
-            _ => None,
+    /// Notes tool calls given out: a tool round is never a continued answer.
+    fn note_calls(&mut self, calls: &[ToolCall]) {
+        if !calls.is_empty() {
+            self.tool_calls_emitted = true;
+            self.continuation = None;
         }
     }
 
@@ -555,7 +574,9 @@ impl OutputParser {
         let text = self.detok.push(tokenizer, id)?;
         // A skipped control token disappears entirely, unlike a byte that
         // is waiting for the rest of its UTF-8 sequence.
-        self.lossy |= self.detok.is_lossy() || (text.is_empty() && self.detok.skips(tokenizer, id));
+        if self.detok.is_lossy() || (text.is_empty() && self.detok.skips(tokenizer, id)) {
+            self.continuation = None;
+        }
         Ok(self.push_text(&text))
     }
 
@@ -575,48 +596,64 @@ impl OutputParser {
     }
 
     fn route_content(&mut self, content: &str) -> ChatDelta {
-        match &mut self.tools {
-            None => ChatDelta {
+        let Some(parser) = &mut self.tools else {
+            return ChatDelta {
                 content: content.to_string(),
                 ..ChatDelta::default()
-            },
-            Some(parser) => {
-                let parsed = parser.push(content);
-                self.tool_calls_emitted |= !parsed.calls.is_empty();
-                ChatDelta {
-                    content: parsed.content,
-                    tool_calls: parsed.calls,
-                    ..ChatDelta::default()
-                }
-            }
+            };
+        };
+        let parsed = parser.push(content);
+        self.note_calls(&parsed.calls);
+        ChatDelta {
+            content: parsed.content,
+            tool_calls: parsed.calls,
+            ..ChatDelta::default()
         }
     }
 
     /// Ends the response: flushes held-back text and maps the finish reason.
     pub fn finish(&mut self, cause: StopCause) -> (ChatDelta, FinishReason) {
         let tail = self.detok.finish();
-        self.lossy |= self.detok.is_lossy();
+        if self.detok.is_lossy() {
+            self.continuation = None;
+        }
         let mut delta = self.push_text(&tail);
         let held = self.reasoning.finish().reasoning;
         // What a splitter held back is a possible partial delimiter (`</thi`,
         // `<tool_`): given out as text here, but a parser resumed from it starts
         // with nothing held and would read the rest of the delimiter as text.
-        self.cut_in_delimiter |= !held.is_empty();
-        self.track("", &held, "");
+        if !held.is_empty() {
+            self.continuation = None;
+        }
         delta.reasoning_content.push_str(&held);
         if let Some(parser) = &mut self.tools {
             // Past a block, the parser no longer reads text as it does before one,
             // and a resumed parser would start before any.
-            self.cut_in_delimiter |= !parser.before_any_block();
+            let past_block = !parser.before_any_block();
             let rest = parser.finish();
-            self.tool_calls_emitted |= !rest.calls.is_empty();
-            self.cut_in_delimiter |= !rest.content.is_empty();
-            self.track("", "", &rest.content);
+            if past_block || !rest.content.is_empty() {
+                self.continuation = None;
+            }
+            self.note_calls(&rest.calls);
             delta.content.push_str(&rest.content);
             delta.tool_calls.extend(rest.calls);
         }
         (delta, finish_reason(cause, self.tool_calls_emitted))
     }
+}
+
+/// Whether a continued field's emitted `text`, `before` bytes of which were already
+/// checked, completes DeepSeek's image placeholder from the `prefix` bytes of it left
+/// at the end of the continued prompt.
+fn completes_image(text: &str, before: usize, prefix: usize) -> bool {
+    if prefix == 0 {
+        return false;
+    }
+    let rest = &IMAGE_PLACEHOLDER[prefix..];
+    // `<` occurs only at byte 0 of `IMAGE_PLACEHOLDER`, so no shorter suffix of the
+    // continued prefix can start a boundary match.
+    debug_assert!(!IMAGE_PLACEHOLDER[1..].contains('<'));
+    before < rest.len() && text.starts_with(rest)
 }
 
 /// Whether `text` spells DeepSeek's image placeholder in a match that ends past
@@ -663,7 +700,9 @@ mod tests {
 
     /// Bytes the parser holds for the continuation verdict.
     fn kept(p: &OutputParser) -> usize {
-        p.raw.capacity() + p.emitted_reasoning.capacity() + p.emitted_content.capacity()
+        p.continuation.as_ref().map_or(0, |kept| {
+            kept.raw.capacity() + kept.reasoning.capacity() + kept.content.capacity()
+        })
     }
 
     /// The texts the continuation verdict compares are kept only while it can still
@@ -1214,6 +1253,13 @@ mod tests {
         assert_eq!(resumed(true, "content", " a</think>b"), (true, false));
         assert!(!resumed(true, "content", "").0);
         assert!(!resumed(true, "reasoning_content", "").0);
+    }
+
+    /// A misspelled field is refused, never read as the answer.
+    #[test]
+    #[should_panic(expected = "no \"reasoning\" to continue")]
+    fn only_a_message_field_is_continued() {
+        let _ = OutputConfig::deepseek_v4_1(true, None).continuing_in(Some("reasoning"));
     }
 
     #[test]
