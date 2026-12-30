@@ -8,7 +8,7 @@ use std::time::Duration;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use base64::Engine;
-use deadpool_postgres::Pool;
+use eidola_postgres::test_support::TestDatabase;
 use eidola_server_accounts::AppState;
 use eidola_server_accounts::db;
 use serde_json::Value;
@@ -17,52 +17,19 @@ use uuid::Uuid;
 
 const ACCOUNT_SECRET: &str = "ledger-test-secret";
 
-struct TestDb {
-    pool: Pool,
-    admin: tokio_postgres::Client,
-    schema: String,
+struct TestDb(TestDatabase);
+
+impl std::ops::Deref for TestDb {
+    type Target = TestDatabase;
+
+    fn deref(&self) -> &TestDatabase {
+        &self.0
+    }
 }
 
 impl TestDb {
     async fn new() -> Self {
-        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
-        let url = std::env::var("BILLING_TEST_DATABASE_URL")
-            .expect("set BILLING_TEST_DATABASE_URL to a dedicated test database");
-        let tls =
-            eidola_postgres::tls_connector(std::env::var("DATABASE_SSL_CERT").ok().as_deref())
-                .unwrap();
-        let (admin, connection) = eidola_postgres::parse_database_url(&url)
-            .unwrap()
-            .connect(tls.clone())
-            .await
-            .unwrap();
-        tokio::spawn(async move { connection.await.unwrap() });
-        admin
-            .batch_execute("SELECT pg_advisory_lock(812441); CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public; SELECT pg_advisory_unlock(812441)")
-            .await
-            .unwrap();
-        let schema = format!("billing_ledger_{}", Uuid::new_v4().simple());
-        admin
-            .batch_execute(&format!("CREATE SCHEMA {schema}"))
-            .await
-            .unwrap();
-        let mut config = eidola_postgres::parse_database_url(&url).unwrap();
-        config.options(format!("-c search_path={schema},public"));
-        let pool = eidola_postgres::pool_builder(config, tls)
-            .max_size(8)
-            .build()
-            .unwrap();
-        pool.get()
-            .await
-            .unwrap()
-            .batch_execute(eidola_schema::SCHEMA)
-            .await
-            .unwrap();
-        Self {
-            pool,
-            admin,
-            schema,
-        }
+        Self(TestDatabase::new(eidola_schema::SCHEMA).await)
     }
 
     async fn account(&self) -> Uuid {
@@ -102,14 +69,6 @@ impl TestDb {
             .iter()
             .map(|row| row.get::<_, Uuid>(0).to_string())
             .collect()
-    }
-
-    async fn finish(self) {
-        self.pool.close();
-        self.admin
-            .batch_execute(&format!("DROP SCHEMA {} CASCADE", self.schema))
-            .await
-            .unwrap();
     }
 }
 
@@ -221,7 +180,6 @@ async fn cursor_pages_read_every_entry_once_in_order() {
     let (status, page) = get_ledger(&state, account, "?limit=1000").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(page_ids(&page), expected);
-    db.finish().await;
 }
 
 /// A writer whose transaction began before a cursor was handed out, but
@@ -270,5 +228,4 @@ async fn an_entry_committed_later_is_never_behind_a_cursor() {
         .map(|entry| entry["delta"].as_i64().unwrap())
         .collect();
     assert_eq!(deltas, [-20], "the later debit is missing after the cursor");
-    db.finish().await;
 }

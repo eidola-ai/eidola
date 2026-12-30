@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use deadpool_postgres::{Manager, Pool, Transaction};
+use deadpool_postgres::{Pool, Transaction};
+use eidola_postgres::test_support::TestDatabase;
 use uuid::Uuid;
 
 use crate::issuance::{self, IssuanceKeyState};
@@ -37,54 +38,31 @@ fn reference_function(name: &str) -> &'static str {
 
 struct Db {
     pool: Pool,
-    root: tokio_postgres::Client,
-    schema: String,
+    database: TestDatabase,
     reference: String,
 }
 
 impl Db {
-    /// A fresh `schema.sql` in a schema of its own, which the pool's
-    /// connections use, and the anchor's functions in another, which nothing
-    /// reaches unless it names it.
+    /// A fresh `schema.sql` in a schema of its own, and the anchor's functions
+    /// in another, which nothing reaches unless it names it.
     async fn new() -> Self {
-        let url = std::env::var("BILLING_TEST_DATABASE_URL")
-            .expect("BILLING_TEST_DATABASE_URL must name a disposable PostgreSQL database");
-        let tls =
-            eidola_postgres::tls_connector(std::env::var("DATABASE_SSL_CERT").ok().as_deref())
-                .unwrap();
-        let (root, connection) = eidola_postgres::parse_database_url(&url)
-            .unwrap()
-            .connect(tls.clone())
-            .await
-            .unwrap();
-        tokio::spawn(async move { connection.await.unwrap() });
-        let id = Uuid::new_v4().simple();
-        let (schema, reference) = (format!("billing_eq_{id}"), format!("billing_ref_{id}"));
+        let database = TestDatabase::new(eidola_schema::SCHEMA).await;
+        let reference = format!("{}_reference", database.schema);
+        let root = &database.admin;
         root.batch_execute(&format!(
-            "CREATE SCHEMA {schema}; CREATE SCHEMA {reference}; SET search_path TO {schema}"
+            "CREATE SCHEMA {reference}; SET search_path TO {reference}"
         ))
         .await
         .unwrap();
-        root.batch_execute(eidola_schema::SCHEMA).await.unwrap();
-        root.batch_execute(&format!("SET search_path TO {reference}"))
-            .await
-            .unwrap();
         for name in REFERENCE_FUNCTIONS {
             root.batch_execute(reference_function(name)).await.unwrap();
         }
-        root.batch_execute(&format!("SET search_path TO {schema}"))
+        root.batch_execute(&format!("SET search_path TO {}", database.schema))
             .await
             .unwrap();
-        let mut config = eidola_postgres::parse_database_url(&url).unwrap();
-        config.options(format!("-c search_path={schema}"));
-        let pool = Pool::builder(Manager::new(config, tls))
-            .max_size(4)
-            .build()
-            .unwrap();
         Self {
-            pool,
-            root,
-            schema,
+            pool: database.pool.clone(),
+            database,
             reference,
         }
     }
@@ -94,19 +72,16 @@ impl Db {
     async fn use_reference(&self, tx: &Transaction<'_>) {
         tx.batch_execute(&format!(
             "SET LOCAL search_path TO {}, {}",
-            self.reference, self.schema
+            self.reference, self.database.schema
         ))
         .await
         .unwrap();
     }
 
     async fn finish(self) {
-        self.pool.close();
-        self.root
-            .batch_execute(&format!(
-                "DROP SCHEMA {} CASCADE; DROP SCHEMA {} CASCADE",
-                self.schema, self.reference
-            ))
+        self.database
+            .admin
+            .batch_execute(&format!("DROP SCHEMA {} CASCADE", self.reference))
             .await
             .unwrap();
     }
@@ -579,7 +554,7 @@ async fn add_key(
     issue_until: f64,
     accept_until: f64,
 ) -> String {
-    db.root
+    db.database.admin
         .query_one(
             "INSERT INTO issuer_key (id, private_key_enc, public_key, domain_separator, \
              issue_from, issue_until, accept_until) \
@@ -598,7 +573,8 @@ async fn add_key(
 /// its debit and allocation, the keys' rows interleaved in the heap as they
 /// are across a rollover.
 async fn add_issuances(db: &Db, account: Uuid, keys: &[String], per_key: i32) {
-    db.root
+    db.database
+        .admin
         .execute(
             "WITH spec AS MATERIALIZED (
                  SELECT k.key, k.ord, n, gen_random_uuid() AS ledger, gen_random_uuid() AS issuance
@@ -626,7 +602,8 @@ async fn add_issuances(db: &Db, account: Uuid, keys: &[String], per_key: i32) {
 /// Every stored issuance, and how many allocations there are.
 async fn issuances(db: &Db) -> (BTreeSet<Uuid>, i64) {
     let ids = db
-        .root
+        .database
+        .admin
         .query("SELECT issuance_id FROM credential_issuance", &[])
         .await
         .unwrap()
@@ -634,7 +611,8 @@ async fn issuances(db: &Db) -> (BTreeSet<Uuid>, i64) {
         .map(|r| r.get(0))
         .collect();
     let allocations: i64 = db
-        .root
+        .database
+        .admin
         .query_one("SELECT count(*) FROM credential_issuance_allocation", &[])
         .await
         .unwrap()
@@ -650,7 +628,8 @@ async fn issuances(db: &Db) -> (BTreeSet<Uuid>, i64) {
 async fn resolving_an_issuance_matches_the_anchor_function() {
     let db = Db::new().await;
     let account = Uuid::new_v4();
-    db.root
+    db.database
+        .admin
         .execute(
             "INSERT INTO account (id, secret_hash) VALUES ($1, 'seeded')",
             &[&account],
@@ -667,7 +646,8 @@ async fn resolving_an_issuance_matches_the_anchor_function() {
     ];
     add_issuances(&db, account, &keys[..1], 1).await;
     let stored: Vec<u8> = db
-        .root
+        .database
+        .admin
         .query_one("SELECT idempotency_key FROM credential_issuance", &[])
         .await
         .unwrap()
@@ -727,7 +707,8 @@ async fn resolving_an_issuance_matches_the_anchor_function() {
 async fn pruning_in_batches_matches_the_anchor_function() {
     let db = Db::new().await;
     let account = Uuid::new_v4();
-    db.root
+    db.database
+        .admin
         .execute(
             "INSERT INTO account (id, secret_hash) VALUES ($1, 'seeded')",
             &[&account],
@@ -745,7 +726,8 @@ async fn pruning_in_batches_matches_the_anchor_function() {
     ];
     add_issuances(&db, account, &keys, 400).await;
     let blocks: i64 = db
-        .root
+        .database
+        .admin
         .query_one(
             "SELECT pg_relation_size('credential_issuance') / current_setting('block_size')::BIGINT",
             &[],

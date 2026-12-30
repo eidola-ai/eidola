@@ -3460,10 +3460,7 @@ dependencies = [
  "eidola-billing",
  "eidola-postgres",
  "eidola-server-accounts",
- "eidola-tls",
  "enum-iterator",
- "rustls",
- "rustls-pki-types",
  "sha2 0.11.3",
  "squawk-linter",
  "squawk-syntax",
@@ -3471,7 +3468,6 @@ dependencies = [
  "tokio-postgres",
  "tokio-postgres-rustls",
  "uuid",
- "webpki-roots",
 ]
 
 [[package]]

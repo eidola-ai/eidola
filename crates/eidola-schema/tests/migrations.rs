@@ -14,15 +14,13 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-use rustls_pki_types::CertificateDer;
-use rustls_pki_types::pem::PemObject;
+use eidola_postgres::test_support::ssl_cert;
+use eidola_postgres::{parse_database_url, tls_connector};
 use sha2::{Digest, Sha256};
 use squawk_linter::{Linter, Rule};
 use squawk_syntax::{SourceFile, SyntaxKind};
 use tokio_postgres::Client;
-use tokio_postgres::config::SslMode;
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 /// The anchor: `schema.sql` exactly as v0.1.0 released it, the schema the
@@ -788,8 +786,8 @@ impl Scratch {
     async fn new(label: &str) -> Self {
         let url = std::env::var("BILLING_TEST_DATABASE_URL")
             .expect("BILLING_TEST_DATABASE_URL must name a disposable PostgreSQL database");
-        let config = parse_url(&url);
-        let tls = tls();
+        let config = parse_database_url(&url).unwrap();
+        let tls = tls_connector(ssl_cert().as_deref()).unwrap();
         let (admin, connection) = config.connect(tls.clone()).await.unwrap();
         tokio::spawn(async move { connection.await.unwrap() });
         let nanos = std::time::SystemTime::now()
@@ -869,40 +867,6 @@ impl Drop for Scratch {
             dropped.unwrap().unwrap();
         }
     }
-}
-
-fn parse_url(url: &str) -> tokio_postgres::Config {
-    let url = url
-        .replace("sslmode=verify-full", "sslmode=require")
-        .replace("sslmode=verify-ca", "sslmode=require");
-    let mut config: tokio_postgres::Config = url.parse().unwrap();
-    assert_ne!(
-        config.get_ssl_mode(),
-        SslMode::Disable,
-        "the test database speaks TLS"
-    );
-    config.ssl_mode(SslMode::Require);
-    config
-}
-
-/// Verified TLS, as the services connect: the WebPKI roots, plus the root in
-/// `DATABASE_SSL_CERT` (PEM) when given.
-fn tls() -> MakeRustlsConnect {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    if let Ok(pem) = std::env::var("DATABASE_SSL_CERT")
-        && !pem.is_empty()
-    {
-        for cert in CertificateDer::pem_slice_iter(pem.as_bytes()) {
-            roots.add(cert.unwrap()).unwrap();
-        }
-    }
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(eidola_tls::provider()))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    MakeRustlsConnect::new(config)
 }
 
 /// Applies a file statement by statement, as `psql -v ON_ERROR_STOP=1 -f`.
@@ -1339,10 +1303,7 @@ impl Scratch {
     fn pool(&self) -> deadpool_postgres::Pool {
         let mut config = self.config.clone();
         config.dbname(&self.name);
-        let tls =
-            eidola_postgres::tls_connector(std::env::var("DATABASE_SSL_CERT").ok().as_deref())
-                .unwrap();
-        deadpool_postgres::Pool::builder(deadpool_postgres::Manager::new(config, tls))
+        eidola_postgres::pool_builder(config, self.tls.clone())
             .max_size(4)
             .build()
             .unwrap()

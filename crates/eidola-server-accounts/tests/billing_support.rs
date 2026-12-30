@@ -12,8 +12,8 @@ use axum::{
     response::IntoResponse,
 };
 use base64::Engine;
-use deadpool_postgres::Pool;
 use eidola_billing::stripe::StripeClient;
+use eidola_postgres::test_support::TestDatabase;
 use eidola_server_accounts::AppState;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -21,52 +21,19 @@ use uuid::Uuid;
 
 const ACCOUNT_SECRET: &str = "billing-boundary-secret";
 
-struct TestDb {
-    pool: Pool,
-    admin: tokio_postgres::Client,
-    schema: String,
+struct TestDb(TestDatabase);
+
+impl std::ops::Deref for TestDb {
+    type Target = TestDatabase;
+
+    fn deref(&self) -> &TestDatabase {
+        &self.0
+    }
 }
 
 impl TestDb {
     async fn new() -> Self {
-        let url = std::env::var("BILLING_TEST_DATABASE_URL")
-            .expect("set BILLING_TEST_DATABASE_URL to a dedicated test database");
-        let tls =
-            eidola_postgres::tls_connector(std::env::var("DATABASE_SSL_CERT").ok().as_deref())
-                .unwrap();
-        let (admin, connection) = eidola_postgres::parse_database_url(&url)
-            .unwrap()
-            .connect(tls.clone())
-            .await
-            .unwrap();
-        tokio::spawn(async move { connection.await.unwrap() });
-        // Extensions are shared by schemas. Install once outside the isolated
-        // schema so cleaning one test cannot remove another test's extension.
-        admin
-            .batch_execute("SELECT pg_advisory_lock(812441); CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public; SELECT pg_advisory_unlock(812441)")
-            .await.unwrap();
-        let schema = format!("billing_boundary_{}", Uuid::new_v4().simple());
-        admin
-            .batch_execute(&format!("CREATE SCHEMA {schema}"))
-            .await
-            .unwrap();
-        let mut config = eidola_postgres::parse_database_url(&url).unwrap();
-        config.options(format!("-c search_path={schema},public"));
-        let pool = eidola_postgres::pool_builder(config, tls)
-            .max_size(8)
-            .build()
-            .unwrap();
-        pool.get()
-            .await
-            .unwrap()
-            .batch_execute(eidola_schema::SCHEMA)
-            .await
-            .unwrap();
-        Self {
-            pool,
-            admin,
-            schema,
-        }
+        Self(TestDatabase::new(eidola_schema::SCHEMA).await)
     }
 
     fn state(&self, stripe: Option<StripeClient>) -> AppState {
@@ -81,14 +48,6 @@ impl TestDb {
             &[&id,&hash,&customer,&state],
         ).await.unwrap();
         id
-    }
-
-    async fn finish(self) {
-        self.pool.close();
-        self.admin
-            .batch_execute(&format!("DROP SCHEMA {} CASCADE", self.schema))
-            .await
-            .unwrap();
     }
 }
 
@@ -233,7 +192,6 @@ async fn acceptance_is_bound_to_the_exact_document_version_and_keeps_history() {
         accepted
     );
     drop(c);
-    fixture.finish().await;
 }
 
 #[derive(Debug, Clone)]
@@ -387,7 +345,6 @@ async fn repair_is_durable_without_stripe_and_survives_terms_closure_and_gateway
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get::<_, String>(0), "billing.account.reconcile");
     assert_eq!(rows[0].get::<_, String>(1), own.to_string());
-    db.finish().await;
 }
 
 #[tokio::test]
@@ -412,7 +369,6 @@ async fn repair_rejects_caller_chosen_effects_without_enqueuing_work() {
         .unwrap()
         .get(0);
     assert_eq!(count, 0);
-    db.finish().await;
 }
 
 #[tokio::test]
@@ -442,7 +398,6 @@ async fn repair_and_status_require_account_authentication() {
         .unwrap()
         .get(0);
     assert_eq!(count, 0);
-    db.finish().await;
 }
 
 #[tokio::test]
@@ -464,7 +419,6 @@ async fn failed_durable_repair_write_is_not_accepted() {
         .await
         .unwrap();
     assert!(response.status().is_server_error());
-    db.finish().await;
 }
 
 fn checkout_request(account: Uuid) -> Request<Body> {
@@ -521,7 +475,6 @@ async fn a_price_checkout_would_refuse_is_not_listed() {
         .map(|price| price["id"].as_str().unwrap())
         .collect();
     assert_eq!(ids, ["price_1"]);
-    db.finish().await;
 }
 
 #[tokio::test]
@@ -548,7 +501,6 @@ async fn checkout_reports_active_account_work_as_retryable_without_calling_strip
         checkout["checkout_url"],
         "https://checkout.stripe.test/session"
     );
-    db.finish().await;
 }
 
 #[tokio::test]
@@ -602,7 +554,6 @@ async fn checkout_snapshots_the_selected_grant_and_closure_refuses_new_checkout(
     let response = app.oneshot(checkout_request(own)).await.unwrap();
     assert_eq!(response.status(), StatusCode::CONFLICT);
     assert_eq!(provider.requests.lock().unwrap().len(), calls);
-    db.finish().await;
 }
 
 #[tokio::test]
@@ -702,7 +653,6 @@ async fn late_invoice_payment_records_cash_and_original_expiry_without_spendable
     assert_eq!(again["requested_generation"], 2);
     assert_eq!(again["completed_generation"], 1);
     assert_eq!(again["report"], status["report"]);
-    db.finish().await;
 }
 
 /// The account's `terms_outstanding` and `terms_upcoming`.
@@ -881,5 +831,4 @@ async fn a_dated_version_holds_existing_accounts_from_the_earliest_date_they_ski
         (json!(["privacy_policy", "terms_of_service"]), json!([]))
     );
     drop(c);
-    fixture.finish().await;
 }

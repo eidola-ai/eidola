@@ -1,11 +1,141 @@
 //! For tests against a real, disposable PostgreSQL database.
 
-use crate::parse_database_url;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::SystemTime;
+
+use deadpool_postgres::{Pool, PoolBuilder};
+use tokio_postgres_rustls::MakeRustlsConnect;
+
+use crate::{parse_database_url, pool_builder, tls_connector};
 
 /// The root a test database's certificate chains to, from `DATABASE_SSL_CERT`
 /// as the services read it (`scripts/dev-postgres-tls.sh` makes one).
 pub fn ssl_cert() -> Option<String> {
     std::env::var("DATABASE_SSL_CERT").ok()
+}
+
+/// A schema of its own in the database `BILLING_TEST_DATABASE_URL` names,
+/// with `sql` applied. Dropping this drops the schema, whether or not the
+/// test passed.
+pub struct TestDatabase {
+    /// A pool made as the services make theirs. Its connections see `schema`
+    /// and no other, so a missing table is not found in `public` instead.
+    pub pool: Pool,
+    /// A connection outside the pool, with the same search path.
+    pub admin: tokio_postgres::Client,
+    /// The schema's name, which every connection here also carries as its
+    /// application name.
+    pub schema: String,
+    config: tokio_postgres::Config,
+    tls: MakeRustlsConnect,
+}
+
+impl TestDatabase {
+    pub async fn new(sql: &str) -> Self {
+        Self::with_pool(sql, |builder| builder).await
+    }
+
+    /// As [`TestDatabase::new`], with the pool's builder adjusted by `adjust`.
+    pub async fn with_pool(sql: &str, adjust: impl FnOnce(PoolBuilder) -> PoolBuilder) -> Self {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        // The services' HTTP clients use the process's provider.
+        let _ = eidola_tls::provider().install_default();
+        let url = std::env::var("BILLING_TEST_DATABASE_URL")
+            .expect("BILLING_TEST_DATABASE_URL must name a disposable PostgreSQL database");
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let schema = format!(
+            "test_{}_{nanos}_{}",
+            std::process::id(),
+            COUNT.fetch_add(1, Ordering::Relaxed)
+        );
+        let tls = tls_connector(ssl_cert().as_deref()).unwrap();
+        let mut config = parse_database_url(&url).unwrap();
+        config.application_name(&schema);
+        config.options(format!("-c search_path={schema}"));
+
+        let admin = connect(&config, &tls).await.unwrap();
+        // Extensions are shared by schemas: made once, outside the schemas
+        // the tests drop.
+        admin
+            .batch_execute(&format!(
+                "SELECT pg_advisory_lock(812441); \
+                 CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public; \
+                 SELECT pg_advisory_unlock(812441); \
+                 CREATE SCHEMA {schema}"
+            ))
+            .await
+            .unwrap();
+        admin.batch_execute(sql).await.unwrap();
+        let pool = adjust(pool_builder(config.clone(), tls.clone()).max_size(8))
+            .build()
+            .unwrap();
+        Self {
+            pool,
+            admin,
+            schema,
+            config,
+            tls,
+        }
+    }
+
+    /// A pool whose connections act as `role`.
+    pub fn pool_as(&self, role: &str) -> Pool {
+        let mut config = self.config.clone();
+        config.options(format!("-c search_path={} -c role={role}", self.schema));
+        pool_builder(config, self.tls.clone())
+            .max_size(2)
+            .build()
+            .unwrap()
+    }
+}
+
+async fn connect(
+    config: &tokio_postgres::Config,
+    tls: &MakeRustlsConnect,
+) -> Result<tokio_postgres::Client, tokio_postgres::Error> {
+    let (client, connection) = config.connect(tls.clone()).await?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    Ok(client)
+}
+
+impl Drop for TestDatabase {
+    /// Drops the schema on a thread and runtime of its own, over a connection
+    /// of its own: the test's runtime cannot be relied on here, since this
+    /// may run while a failed test unwinds. The test's connections end first,
+    /// so none holds a lock on what is dropped.
+    fn drop(&mut self) {
+        let (mut config, tls) = (self.config.clone(), self.tls.clone());
+        config.application_name("cleanup");
+        let schema = self.schema.clone();
+        let dropped = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let admin = connect(&config, &tls).await?;
+                admin
+                    .execute(
+                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+                         WHERE application_name = $1",
+                        &[&schema],
+                    )
+                    .await?;
+                admin
+                    .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+                    .await
+            })
+        })
+        .join();
+        if !std::thread::panicking() {
+            dropped.unwrap().unwrap();
+        }
+    }
 }
 
 /// A TCP proxy in front of the test database that can hold every byte, both

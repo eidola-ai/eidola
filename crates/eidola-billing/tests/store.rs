@@ -12,6 +12,7 @@ use eidola_billing::issuance::{
 use eidola_billing::store::{
     DisputeObservation, Purchase, RefundObservation, RefundRequest, Store,
 };
+use eidola_postgres::test_support::TestDatabase;
 use uuid::Uuid;
 
 struct Fixture {
@@ -19,6 +20,7 @@ struct Fixture {
     store: Store,
     account: Uuid,
     key: String,
+    database: TestDatabase,
 }
 
 fn now() -> SystemTime {
@@ -32,29 +34,8 @@ fn now() -> SystemTime {
 }
 
 async fn fixture() -> Fixture {
-    let url = std::env::var("BILLING_TEST_DATABASE_URL")
-        .expect("BILLING_TEST_DATABASE_URL must name a disposable PostgreSQL database");
-    let tls =
-        eidola_postgres::tls_connector(std::env::var("DATABASE_SSL_CERT").ok().as_deref()).unwrap();
-    let (root, connection) = eidola_postgres::parse_database_url(&url)
-        .unwrap()
-        .connect(tls.clone())
-        .await
-        .unwrap();
-    tokio::spawn(async move { connection.await.unwrap() });
-    let schema = format!("billing_test_{}", Uuid::new_v4().simple());
-    root.batch_execute(&format!(
-        "CREATE SCHEMA {schema}; SET search_path TO {schema}"
-    ))
-    .await
-    .unwrap();
-    root.batch_execute(eidola_schema::SCHEMA).await.unwrap();
-    let mut config = eidola_postgres::parse_database_url(&url).unwrap();
-    config.options(format!("-c search_path={schema}"));
-    let pool = eidola_postgres::pool_builder(config, tls)
-        .max_size(8)
-        .build()
-        .unwrap();
+    let database = TestDatabase::new(eidola_schema::SCHEMA).await;
+    let (pool, root) = (database.pool.clone(), &database.admin);
     let account = Uuid::new_v4();
     root.execute(
         "INSERT INTO account(id,secret_hash,stripe_customer_id) VALUES($1,'test secret hash',$2)",
@@ -70,6 +51,7 @@ async fn fixture() -> Fixture {
         pool,
         account,
         key,
+        database,
     }
 }
 
@@ -1280,15 +1262,7 @@ async fn issuance_pruning_runs_in_bounded_batches_one_session_at_a_time() {
         ))
         .await
         .unwrap();
-    let url = std::env::var("BILLING_TEST_DATABASE_URL").unwrap();
-    let tls =
-        eidola_postgres::tls_connector(std::env::var("DATABASE_SSL_CERT").ok().as_deref()).unwrap();
-    let mut config = eidola_postgres::parse_database_url(&url).unwrap();
-    config.options(format!("-c search_path={schema} -c role={role}"));
-    let accounts = eidola_postgres::pool_builder(config, tls)
-        .max_size(2)
-        .build()
-        .unwrap();
+    let accounts = f.database.pool_as(&role);
 
     // A retired key and a live one, their issuances interleaved in the heap.
     let retired: String = admin
