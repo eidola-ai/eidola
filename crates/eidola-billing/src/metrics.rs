@@ -19,6 +19,7 @@ use std::time::Duration;
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Gauge, Histogram};
 
+use crate::observation::PurchaseKind;
 use crate::store::{Applied, Backlog};
 
 fn meter() -> opentelemetry::metrics::Meter {
@@ -190,14 +191,13 @@ static DISPUTES: LazyLock<Counter<u64>> = LazyLock::new(|| {
         .build()
 });
 
-/// Count what one commit changed. `renewal` says which purchases are a
-/// subscription's later periods.
-pub(crate) fn applied(applied: &Applied, renewal: impl Fn(&str) -> bool) {
+/// Count what one commit changed.
+pub(crate) fn applied(applied: &Applied) {
     for purchase in &applied.purchases {
-        let sale = match purchase.kind.as_str() {
-            "purchase" => "one_time",
-            _ if renewal(&purchase.id) => "subscription_renewal",
-            _ => "subscription_start",
+        let sale = match purchase.kind {
+            PurchaseKind::OneTime => "one_time",
+            PurchaseKind::SubscriptionStart => "subscription_start",
+            PurchaseKind::SubscriptionRenewal => "subscription_renewal",
         };
         let labels = [
             KeyValue::new("sale", sale),
@@ -210,7 +210,7 @@ pub(crate) fn applied(applied: &Applied, renewal: impl Fn(&str) -> bool) {
         REFUNDS.add(
             1,
             &[
-                KeyValue::new("status", *status),
+                KeyValue::new("status", status.as_str()),
                 KeyValue::new("origin", if *ours { "operation" } else { "external" }),
             ],
         );

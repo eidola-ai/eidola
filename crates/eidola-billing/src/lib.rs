@@ -12,6 +12,7 @@ pub mod error;
 pub mod inbox;
 pub mod issuance;
 pub mod metrics;
+pub mod observation;
 pub mod runtime;
 pub mod service;
 pub mod store;

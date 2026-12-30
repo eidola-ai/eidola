@@ -4,10 +4,8 @@
 use std::time::Duration;
 
 use eidola_billing::BillingError;
-use eidola_billing::store::{
-    Applied, DisputeObservation, Purchase, ReconciliationGuard, RefundObservation, RefundOperation,
-    RefundRequest, Store,
-};
+use eidola_billing::observation::{DisputeObservation, Purchase, RefundObservation};
+use eidola_billing::store::{Applied, ReconciliationGuard, RefundOperation, RefundRequest, Store};
 use uuid::Uuid;
 
 pub async fn lock(store: &Store, account: Uuid) -> ReconciliationGuard {
@@ -41,7 +39,7 @@ pub trait Locked {
         disputes: &[DisputeObservation],
     ) -> Result<Applied, BillingError>;
     /// Whether the purchase was new.
-    async fn record_purchase(&self, p: &Purchase) -> Result<bool, BillingError>;
+    async fn record_purchase(&self, account: Uuid, p: &Purchase) -> Result<bool, BillingError>;
     async fn observe_refund(
         &self,
         account: Uuid,
@@ -78,8 +76,8 @@ impl Locked for Store {
         locked!(self, account, guard => guard.apply_observations(purchases, refunds, disputes))
     }
 
-    async fn record_purchase(&self, p: &Purchase) -> Result<bool, BillingError> {
-        self.apply_observations(p.account_id, std::slice::from_ref(p), &[], &[])
+    async fn record_purchase(&self, account: Uuid, p: &Purchase) -> Result<bool, BillingError> {
+        self.apply_observations(account, std::slice::from_ref(p), &[], &[])
             .await
             .map(|applied| !applied.purchases.is_empty())
     }

@@ -14,7 +14,8 @@ use axum::http::{Request, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use deadpool_postgres::Hook;
-use eidola_billing::store::{Purchase, Store};
+use eidola_billing::observation::{Purchase, PurchaseKind};
+use eidola_billing::store::Store;
 use eidola_common::issuance_authorization::{
     AuthorizationError, AuthorizationKey, AuthorizationKeys, IssuanceAuthorization,
 };
@@ -601,7 +602,6 @@ async fn a_debit_takes_unexpired_lots_in_expiry_order_against_their_total() {
     let purchase =
         |name: &str, credits: i64, purchased_at: SystemTime, expires_at: SystemTime| Purchase {
             id: format!("{name}_{}", Uuid::new_v4()),
-            account_id: account,
             charge_id: None,
             payment_intent: None,
             invoice_id: None,
@@ -610,7 +610,7 @@ async fn a_debit_takes_unexpired_lots_in_expiry_order_against_their_total() {
             credits,
             expires_at,
             purchased_at,
-            kind: "purchase".into(),
+            kind: PurchaseKind::OneTime,
         };
     let expired = purchase("expired", 1_000, now - 2 * day, now - day);
     let later = purchase("later", 300, now, now + 2 * day);

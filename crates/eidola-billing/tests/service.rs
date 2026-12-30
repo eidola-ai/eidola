@@ -14,6 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Form, Json, Router};
 use deadpool_postgres::Pool;
 use eidola_billing::BillingError;
+use eidola_billing::observation::{AccountState, RefundState};
 use eidola_billing::service::BillingService;
 use eidola_billing::store::{RefundAmount, RefundRequest, Store};
 use eidola_billing::stripe::StripeClient;
@@ -221,10 +222,10 @@ async fn a_lost_refund_response_is_recovered_without_a_second_payment() {
             .await
             .unwrap()
             .state,
-        "submitting"
+        RefundState::Submitting
     );
     let operation = f.service.resume_refund(request.id).await.unwrap();
-    assert_eq!(operation.state, "succeeded");
+    assert_eq!(operation.state, RefundState::Succeeded);
     assert_eq!(f.provider.lock().unwrap().posts.len(), 1);
     assert_eq!(f.balance().await, 1_000_000);
 }
@@ -252,7 +253,7 @@ async fn a_rejected_retry_cannot_resolve_an_earlier_unknown_refund() {
             .await
             .unwrap()
             .state,
-        "submitting"
+        RefundState::Submitting
     );
     assert!(f.service.release_refund(request.id).await.is_err());
     assert!(
@@ -272,7 +273,7 @@ async fn a_rejected_retry_cannot_resolve_an_earlier_unknown_refund() {
     f.provider.lock().unwrap().refunds = delayed;
     assert_eq!(
         f.service.resume_refund(request.id).await.unwrap().state,
-        "succeeded"
+        RefundState::Succeeded
     );
     assert_eq!(f.provider.lock().unwrap().posts.len(), 2);
     assert_eq!(f.balance().await, 1_000_000);
@@ -295,12 +296,12 @@ async fn a_rejected_first_submission_can_release_its_refund_hold() {
             .await
             .unwrap()
             .state,
-        "failed"
+        RefundState::Failed
     );
     assert_eq!(f.balance().await, 1_000_000);
     assert_eq!(
         f.service.release_refund(request.id).await.unwrap().state,
-        "released"
+        RefundState::Released
     );
     assert_eq!(f.balance().await, 2_000_000);
     assert!(f.provider.lock().unwrap().refunds.is_empty());
@@ -334,7 +335,7 @@ async fn releasing_a_prepared_refund_never_submits_it_first() {
     let request = f.request();
     f.service.store().prepare_refund(&request).await.unwrap();
     let released = f.service.release_refund(request.id).await.unwrap();
-    assert_eq!(released.state, "released");
+    assert_eq!(released.state, RefundState::Released);
     assert_eq!(f.provider.lock().unwrap().posts.len(), 0);
     assert_eq!(f.balance().await, 2_000_000);
 }
@@ -379,7 +380,7 @@ async fn repair_resumes_closure_and_refunds_payments_arriving_after_it() {
     assert_eq!(f.provider.lock().unwrap().cancellations, 1);
     assert_eq!(
         f.service.store().account_state(f.account).await.unwrap(),
-        "closed"
+        AccountState::Closed
     );
     assert_eq!(f.balance().await, 0);
     f.provider.lock().unwrap().purchases = 2;
@@ -388,7 +389,7 @@ async fn repair_resumes_closure_and_refunds_payments_arriving_after_it() {
     assert_eq!(f.balance().await, 0);
     assert_eq!(
         f.service.store().account_state(f.account).await.unwrap(),
-        "closed"
+        AccountState::Closed
     );
 }
 
@@ -426,7 +427,7 @@ async fn durable_jobs_finish_work_started_by_an_operator_who_disappeared() {
     assert_eq!(report.failed, 0);
     assert_eq!(
         f.service.store().account_state(f.account).await.unwrap(),
-        "closed"
+        AccountState::Closed
     );
     assert_eq!(f.provider.lock().unwrap().cancellations, 1);
     assert_eq!(f.provider.lock().unwrap().posts.len(), 1);
@@ -441,7 +442,7 @@ async fn a_known_pending_refund_waits_for_observation_without_background_polling
     let request = f.request();
     assert_eq!(
         f.service.submit_refund(&request).await.unwrap().state,
-        "pending"
+        RefundState::Pending
     );
     assert_eq!(f.service.drain_events(32).await.unwrap().processed, 0);
     f.provider.lock().unwrap().refunds[0]["status"] = json!("succeeded");
@@ -453,7 +454,7 @@ async fn a_known_pending_refund_waits_for_observation_without_background_polling
             .await
             .unwrap()
             .state,
-        "succeeded"
+        RefundState::Succeeded
     );
     assert_eq!(f.provider.lock().unwrap().posts.len(), 1);
 }
@@ -469,7 +470,7 @@ async fn recording_an_alternate_payout_never_creates_a_stripe_refund() {
         .confirm_external_refund(request.id, "case-123-payment")
         .await
         .unwrap();
-    assert_eq!(operation.state, "succeeded");
+    assert_eq!(operation.state, RefundState::Succeeded);
     f.service.reconcile_account(f.account).await.unwrap();
     assert_eq!(f.provider.lock().unwrap().posts.len(), 0);
     assert_eq!(f.balance().await, 1_000_000);
@@ -512,7 +513,7 @@ async fn an_alternate_payout_survives_reconciliation_and_resumes_closure() {
     assert_eq!(f.service.drain_events(100).await.unwrap().failed, 0);
     assert_eq!(
         f.service.store().account_state(f.account).await.unwrap(),
-        "closed"
+        AccountState::Closed
     );
     f.service.reconcile_account(f.account).await.unwrap();
     assert_eq!(
@@ -522,7 +523,7 @@ async fn an_alternate_payout_survives_reconciliation_and_resumes_closure() {
             .await
             .unwrap()
             .state,
-        "succeeded"
+        RefundState::Succeeded
     );
     assert!(f.service.release_refund(request.id).await.is_err());
     assert!(
@@ -560,7 +561,7 @@ async fn releasing_a_hold_reopens_a_completed_closure_job() {
     assert_eq!(f.service.drain_events(100).await.unwrap().failed, 0);
     assert_eq!(
         f.service.store().account_state(f.account).await.unwrap(),
-        "closed"
+        AccountState::Closed
     );
     assert_eq!(
         f.service
@@ -569,7 +570,7 @@ async fn releasing_a_hold_reopens_a_completed_closure_job() {
             .await
             .unwrap()
             .state,
-        "released"
+        RefundState::Released
     );
     assert_eq!(f.provider.lock().unwrap().posts.len(), 2);
     assert_eq!(f.balance().await, 0);
@@ -605,7 +606,7 @@ async fn losing_the_database_lock_prevents_an_old_provider_response_from_overwri
     assert!(old.await.unwrap().is_err());
     assert_eq!(
         f.service.store().get_refund(id).await.unwrap().state,
-        "failed"
+        RefundState::Failed
     );
     assert_eq!(f.balance().await, 1_000_000);
 }
@@ -837,7 +838,7 @@ async fn incompatible_executors_refuse_before_provider_calls_while_v1_producers_
     );
     assert_eq!(
         f.service.store().account_state(f.account).await.unwrap(),
-        "open"
+        AccountState::Open
     );
     assert_eq!(f.provider.lock().unwrap().snapshot_reads, before);
     assert!(f.provider.lock().unwrap().posts.is_empty());

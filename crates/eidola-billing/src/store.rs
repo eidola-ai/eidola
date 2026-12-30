@@ -12,6 +12,10 @@ use uuid::Uuid;
 
 use crate::BillingError;
 use crate::inbox;
+use crate::observation::{
+    AccountState, DisputeObservation, DisputeStatus, Purchase, PurchaseKind, RefundObservation,
+    RefundState, RefundStatus,
+};
 use crate::service::ReconcileReport;
 
 /// The command envelope every producer writes: the webhook receiver, the
@@ -24,21 +28,6 @@ pub const EXECUTION_PROTOCOL_VERSION: i32 = 1;
 /// the worker need (`crates/eidola-schema/migrations`). Raise it with the
 /// first query that needs a later one.
 pub const SCHEMA_MIGRATION: i64 = 3;
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Purchase {
-    pub id: String,
-    pub account_id: Uuid,
-    pub charge_id: Option<String>,
-    pub payment_intent: Option<String>,
-    pub invoice_id: Option<String>,
-    pub currency: String,
-    pub paid_minor: i64,
-    pub credits: i64,
-    pub expires_at: SystemTime,
-    pub purchased_at: SystemTime,
-    pub kind: String,
-}
 
 /// A support command or a closure asking for a refund. A webhook never does.
 #[derive(Clone, Debug)]
@@ -79,7 +68,7 @@ impl RefundAmount {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct RefundOperation {
     pub id: Uuid,
     pub account_id: Uuid,
@@ -88,29 +77,10 @@ pub struct RefundOperation {
     pub amount_minor: i64,
     pub currency: String,
     pub charge_id: String,
-    pub state: String,
+    pub state: RefundState,
     pub refund_id: Option<String>,
     pub created_at: SystemTime,
     pub submitted_at: Option<SystemTime>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct RefundObservation {
-    pub id: String,
-    pub charge_id: String,
-    pub amount_minor: i64,
-    pub currency: String,
-    pub status: String,
-    pub operation_id: Option<Uuid>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DisputeObservation {
-    pub id: String,
-    pub charge_id: String,
-    pub amount_minor: i64,
-    pub currency: String,
-    pub status: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -148,15 +118,14 @@ pub struct RepairStatus {
 }
 
 /// What one committed set of observations changed, for the worker's
-/// counters ([`crate::metrics`]). Only a purchase's ID is kept, so the caller
-/// can classify its sale; it never becomes a label.
+/// counters ([`crate::metrics`]).
 #[derive(Debug, Default)]
 pub struct Applied {
     /// Purchases recorded for the first time.
     pub purchases: Vec<Purchase>,
     /// Refunds whose provider status is new or changed: the status, and
     /// whether the refund names one of our refund operations.
-    pub refunds: Vec<(&'static str, bool)>,
+    pub refunds: Vec<(RefundStatus, bool)>,
     /// Dispute events: `opened` for a dispute recorded for the first time,
     /// and the closing status (`won`, `lost` or `warning_closed`) when a
     /// dispute reaches it.
@@ -245,10 +214,16 @@ fn row_repair_status(r: Row) -> Result<RepairStatus, BillingError> {
     })
 }
 
-fn row_purchase(r: Row) -> Purchase {
-    Purchase {
+/// `text` from the database as `parse` reads it. A newer build may have
+/// written a name this one does not know.
+fn known<T>(parse: fn(&str) -> Option<T>, text: &str) -> Result<T, BillingError> {
+    parse(text)
+        .ok_or_else(|| BillingError::Parse(format!("stored billing state {text:?} is not known")))
+}
+
+fn row_purchase(r: &Row) -> Result<Purchase, BillingError> {
+    Ok(Purchase {
         id: r.get("id"),
-        account_id: r.get("account_id"),
         charge_id: r.get("charge_id"),
         payment_intent: r.get("payment_intent"),
         invoice_id: r.get("invoice_id"),
@@ -257,12 +232,12 @@ fn row_purchase(r: Row) -> Purchase {
         credits: r.get("credits"),
         expires_at: r.get("expires_at"),
         purchased_at: r.get("purchased_at"),
-        kind: r.get("kind"),
-    }
+        kind: known(PurchaseKind::from_stored, r.get("kind"))?,
+    })
 }
 
-fn row_refund(r: Row) -> RefundOperation {
-    RefundOperation {
+fn row_refund(r: &Row) -> Result<RefundOperation, BillingError> {
+    Ok(RefundOperation {
         id: r.get("id"),
         account_id: r.get("account_id"),
         purchase_id: r.get("purchase_id"),
@@ -270,11 +245,11 @@ fn row_refund(r: Row) -> RefundOperation {
         amount_minor: r.get("amount_minor"),
         currency: r.get("currency"),
         charge_id: r.get::<_, Option<String>>("charge_id").unwrap_or_default(),
-        state: r.get("state"),
+        state: known(RefundState::parse, r.get("state"))?,
         refund_id: r.get("refund_id"),
         created_at: r.get("created_at"),
         submitted_at: r.get("submitted_at"),
-    }
+    })
 }
 
 const REFUND_SELECT: &str = "SELECT r.*, o.account_id, o.created_at, p.charge_id, p.currency \
@@ -352,24 +327,30 @@ async fn wake_closure(c: &impl GenericClient, account: Uuid) -> Result<(), Billi
     Ok(())
 }
 
-async fn get_purchase(c: &impl GenericClient, id: &str) -> Result<Purchase, BillingError> {
-    c.query_opt("SELECT * FROM billing_purchase WHERE id = $1", &[&id])
-        .await
-        .map_err(db)?
-        .map(row_purchase)
-        .ok_or_else(|| BillingError::RequiresReview("payment has no verified purchase".into()))
+/// The purchase a Stripe charge paid for, and whose it is.
+async fn purchase_by_charge(
+    c: &impl GenericClient,
+    charge: &str,
+) -> Result<Option<(Uuid, Purchase)>, BillingError> {
+    c.query_opt(
+        "SELECT * FROM billing_purchase WHERE charge_id=$1",
+        &[&charge],
+    )
+    .await
+    .map_err(db)?
+    .map(|row| Ok((row.get("account_id"), row_purchase(&row)?)))
+    .transpose()
 }
 
 async fn find_refund(
     c: &impl GenericClient,
     id: Uuid,
 ) -> Result<Option<RefundOperation>, BillingError> {
-    Ok(
-        c.query_opt(&format!("{REFUND_SELECT} WHERE r.id = $1"), &[&id])
-            .await
-            .map_err(db)?
-            .map(row_refund),
-    )
+    c.query_opt(&format!("{REFUND_SELECT} WHERE r.id = $1"), &[&id])
+        .await
+        .map_err(db)?
+        .map(|row| row_refund(&row))
+        .transpose()
 }
 
 async fn get_refund(c: &impl GenericClient, id: Uuid) -> Result<RefundOperation, BillingError> {
@@ -382,8 +363,7 @@ fn validate_purchase(p: &Purchase) -> Result<(), BillingError> {
     if p.id.is_empty()
         || p.credits <= 0
         || p.paid_minor < 0
-        || (p.kind == "purchase" && p.expires_at <= p.purchased_at)
-        || !matches!(p.kind.as_str(), "purchase" | "subscription_renewal")
+        || (p.kind == PurchaseKind::OneTime && p.expires_at <= p.purchased_at)
         || p.currency.len() != 3
         || !p.currency.bytes().all(|b| b.is_ascii_lowercase())
         || (p.paid_minor > 0 && p.charge_id.as_ref().is_none_or(|s| s.is_empty()))
@@ -395,6 +375,7 @@ fn validate_purchase(p: &Purchase) -> Result<(), BillingError> {
 
 async fn record_purchase(
     c: &Transaction<'_>,
+    account: Uuid,
     p: &Purchase,
     applied: &mut Applied,
 ) -> Result<(), BillingError> {
@@ -405,6 +386,7 @@ async fn record_purchase(
         .map_err(db)?
     {
         let mut incoming = p.clone();
+        incoming.kind = known(PurchaseKind::from_stored, p.kind.stored())?;
         // PostgreSQL timestamps retain microseconds, while SystemTime can
         // carry nanoseconds. Compare the immutable values at stored precision.
         for time in [&mut incoming.expires_at, &mut incoming.purchased_at] {
@@ -417,7 +399,8 @@ async fn record_purchase(
                     BillingError::Invalid("purchase timestamp out of range".into())
                 })?);
         }
-        if row_purchase(existing) != incoming {
+        if existing.get::<_, Uuid>("account_id") != account || row_purchase(&existing)? != incoming
+        {
             return Err(BillingError::RequiresReview(
                 "purchase provenance changed".into(),
             ));
@@ -425,14 +408,15 @@ async fn record_purchase(
         return Ok(());
     }
     let op = Uuid::new_v4();
+    let kind = p.kind.stored();
     c.execute("INSERT INTO billing_operation(id,account_id,kind,reason) VALUES($1,$2,'purchase','verified payment')",
-              &[&op,&p.account_id]).await.map_err(db)?;
+              &[&op,&account]).await.map_err(db)?;
     c.execute("INSERT INTO billing_purchase(id,account_id,operation_id,charge_id,payment_intent,invoice_id,\
         currency,paid_minor,credits,expires_at,purchased_at,kind) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
-        &[&p.id,&p.account_id,&op,&p.charge_id,&p.payment_intent,&p.invoice_id,&p.currency,&p.paid_minor,
-          &p.credits,&p.expires_at,&p.purchased_at,&p.kind]).await.map_err(db)?;
+        &[&p.id,&account,&op,&p.charge_id,&p.payment_intent,&p.invoice_id,&p.currency,&p.paid_minor,
+          &p.credits,&p.expires_at,&p.purchased_at,&kind]).await.map_err(db)?;
     c.execute("INSERT INTO credit_ledger(account_id,delta,reason,expires_at,purchase_id,billing_operation_id,stripe_payment_intent) \
-        VALUES($1,$2,$3,$4,$5,$6,$7)", &[&p.account_id,&p.credits,&p.kind,&p.expires_at,&p.id,&op,&p.payment_intent]).await.map_err(db)?;
+        VALUES($1,$2,$3,$4,$5,$6,$7)", &[&account,&p.credits,&kind,&p.expires_at,&p.id,&op,&p.payment_intent]).await.map_err(db)?;
     // A dispute notification can arrive before enough purchase provenance was
     // available. Attach the already-recorded cash loss in the same transaction
     // as its eventual grant; the caller may then apply a newer provider state.
@@ -440,7 +424,7 @@ async fn record_purchase(
         .query(
             "SELECT id,charge_id,amount_minor,currency,status FROM billing_unmatched_observation \
         WHERE account_id=$1 AND kind='dispute' AND charge_id=$2 ORDER BY id",
-            &[&p.account_id, &p.charge_id],
+            &[&account, &p.charge_id],
         )
         .await
         .map_err(db)?;
@@ -452,9 +436,9 @@ async fn record_purchase(
                 charge_id: d.get(1),
                 amount_minor: d.get(2),
                 currency: d.get(3),
-                status: d.get(4),
+                status: known(DisputeStatus::parse, d.get(4))?,
             },
-            p.account_id,
+            account,
             applied,
         )
         .await?;
@@ -463,7 +447,7 @@ async fn record_purchase(
         .query(
             "SELECT d.id FROM billing_dispute d JOIN billing_purchase p ON p.id=d.purchase_id \
         WHERE p.account_id=$1 AND d.debt_minor>0 ORDER BY d.id",
-            &[&p.account_id],
+            &[&account],
         )
         .await
         .map_err(db)?;
@@ -480,14 +464,7 @@ async fn observe_refund(
     account: Uuid,
     applied: &mut Applied,
 ) -> Result<(), BillingError> {
-    let status = match r.status.as_str() {
-        "pending" => "pending",
-        "requires_action" => "requires_action",
-        "succeeded" => "succeeded",
-        "failed" => "failed",
-        "canceled" => "canceled",
-        _ => return Err(BillingError::Invalid("invalid refund observation".into())),
-    };
+    let status = r.status.as_str();
     if r.id.is_empty() || r.amount_minor <= 0 {
         return Err(BillingError::Invalid("invalid refund observation".into()));
     }
@@ -500,35 +477,15 @@ async fn observe_refund(
         .map_err(db)?
         .map(|row| row.get(0));
     if prior_status.as_deref() != Some(status) {
-        applied.refunds.push((status, r.operation_id.is_some()));
+        applied.refunds.push((r.status, r.operation_id.is_some()));
     }
-    let purchase = c
-        .query_opt(
-            "SELECT * FROM billing_purchase WHERE charge_id=$1",
-            &[&r.charge_id],
-        )
-        .await
-        .map_err(db)?
-        .map(row_purchase);
-    let Some(p) = purchase else {
-        unmatched(
-            c,
-            account,
-            "refund",
-            &r.id,
-            &r.charge_id,
-            r.amount_minor,
-            &r.currency,
-            &r.status,
-            r.operation_id,
-            "purchase_not_verified",
-        )
-        .await?;
+    let Some((owner, p)) = purchase_by_charge(c, &r.charge_id).await? else {
+        unmatched(c, account, Observed::Refund(r), "purchase_not_verified").await?;
         let recorded=c.execute("INSERT INTO billing_refund_observation(id,account_id,charge_id,amount_minor,currency,status) VALUES($1,$2,$3,$4,$5,$6) \
             ON CONFLICT(id) DO UPDATE SET status=EXCLUDED.status,observed_at=clock_timestamp() \
             WHERE billing_refund_observation.account_id=EXCLUDED.account_id AND billing_refund_observation.charge_id=EXCLUDED.charge_id \
             AND billing_refund_observation.amount_minor=EXCLUDED.amount_minor AND billing_refund_observation.currency=EXCLUDED.currency",
-            &[&r.id,&account,&r.charge_id,&r.amount_minor,&r.currency,&r.status]).await.map_err(db)?;
+            &[&r.id,&account,&r.charge_id,&r.amount_minor,&r.currency,&status]).await.map_err(db)?;
         if recorded != 1 {
             return Err(BillingError::RequiresReview(
                 "refund financial identity changed".into(),
@@ -536,53 +493,43 @@ async fn observe_refund(
         }
         return Ok(());
     };
-    if account != p.account_id || p.currency != r.currency || r.amount_minor > p.paid_minor {
+    if account != owner || p.currency != r.currency || r.amount_minor > p.paid_minor {
         return Err(BillingError::RequiresReview(
             "refund does not match purchase".into(),
         ));
     }
     if let Some(old) = c.query_opt("SELECT charge_id,amount_minor,currency,operation_id,account_id FROM billing_refund_observation WHERE id=$1", &[&r.id]).await.map_err(db)?
         && (old.get::<_,String>(0) != r.charge_id || old.get::<_,i64>(1) != r.amount_minor
-            || old.get::<_,String>(2) != r.currency || old.get::<_,Uuid>(4)!=p.account_id
+            || old.get::<_,String>(2) != r.currency || old.get::<_,Uuid>(4)!=account
             || old.get::<_,Option<Uuid>>(3).is_some_and(|old|Some(old)!=r.operation_id)) {
             return Err(BillingError::RequiresReview("refund identity changed".into()));
     }
     let mut binding = None;
     if let Some(id) = r.operation_id {
         if let Some(op) = find_refund(c, id).await? {
-            if op.account_id != p.account_id
+            if op.account_id != account
                 || op.charge_id != r.charge_id
                 || op.amount_minor != r.amount_minor
                 || op.currency != r.currency
                 || op.refund_id.as_ref().is_some_and(|old| *old != r.id)
             {
-                unmatched(
-                    c,
-                    p.account_id,
-                    "refund",
-                    &r.id,
-                    &r.charge_id,
-                    r.amount_minor,
-                    &r.currency,
-                    &r.status,
-                    r.operation_id,
-                    "operation_does_not_match",
-                )
-                .await?;
+                unmatched(c, account, Observed::Refund(r), "operation_does_not_match").await?;
             } else {
                 binding = Some(id);
                 let paid_externally: bool = c.query_one(
                     "SELECT EXISTS(SELECT 1 FROM billing_external_refund WHERE operation_id=$1)",
                     &[&id],
                 ).await.map_err(db)?.get(0);
-                if !paid_externally && !matches!(op.state.as_str(), "released" | "superseded") {
+                if !paid_externally
+                    && !matches!(op.state, RefundState::Released | RefundState::Superseded)
+                {
                     c.execute(
                         "UPDATE billing_refund_operation SET refund_id=$2,state=$3 WHERE id=$1",
-                        &[&id, &r.id, &r.status],
+                        &[&id, &r.id, &status],
                     )
                     .await
                     .map_err(db)?;
-                } else if !matches!(r.status.as_str(), "failed" | "canceled") {
+                } else if !matches!(r.status, RefundStatus::Failed | RefundStatus::Canceled) {
                     // The operator's payout already consumed this operation's
                     // cash allocation. A conflicting provider return is extra
                     // money, not another observation of that same payout.
@@ -591,14 +538,8 @@ async fn observe_refund(
                     }
                     unmatched(
                         c,
-                        p.account_id,
-                        "refund",
-                        &r.id,
-                        &r.charge_id,
-                        r.amount_minor,
-                        &r.currency,
-                        &r.status,
-                        r.operation_id,
+                        account,
+                        Observed::Refund(r),
                         if paid_externally {
                             "externally_settled_refund_returned_money"
                         } else {
@@ -610,24 +551,12 @@ async fn observe_refund(
                 complete_refund_job(c, id).await?;
             }
         } else {
-            unmatched(
-                c,
-                p.account_id,
-                "refund",
-                &r.id,
-                &r.charge_id,
-                r.amount_minor,
-                &r.currency,
-                &r.status,
-                r.operation_id,
-                "operation_not_found",
-            )
-            .await?;
+            unmatched(c, account, Observed::Refund(r), "operation_not_found").await?;
         }
     }
     c.execute("INSERT INTO billing_refund_observation(id,charge_id,amount_minor,currency,status,operation_id,account_id) \
         VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(id) DO UPDATE SET status=EXCLUDED.status,operation_id=EXCLUDED.operation_id,observed_at=clock_timestamp()",
-        &[&r.id,&r.charge_id,&r.amount_minor,&r.currency,&r.status,&binding,&p.account_id]).await.map_err(db)?;
+        &[&r.id,&r.charge_id,&r.amount_minor,&r.currency,&status,&binding,&account]).await.map_err(db)?;
     if r.operation_id.is_none() || binding.is_some() {
         c.execute("DELETE FROM billing_unmatched_observation WHERE kind='refund' AND id=$1 AND reason='purchase_not_verified'", &[&r.id]).await.map_err(db)?;
     }
@@ -641,56 +570,20 @@ async fn observe_dispute(
     account: Uuid,
     applied: &mut Applied,
 ) -> Result<(), BillingError> {
-    if d.id.is_empty()
-        || d.amount_minor <= 0
-        || !matches!(
-            d.status.as_str(),
-            "needs_response"
-                | "under_review"
-                | "lost"
-                | "won"
-                | "warning_needs_response"
-                | "warning_under_review"
-                | "warning_closed"
-        )
-    {
+    if d.id.is_empty() || d.amount_minor <= 0 {
         return Err(BillingError::Invalid("invalid dispute observation".into()));
     }
-    let purchase = c
-        .query_opt(
-            "SELECT * FROM billing_purchase WHERE charge_id=$1",
-            &[&d.charge_id],
-        )
-        .await
-        .map_err(db)?
-        .map(row_purchase);
-    let Some(p) = purchase else {
-        unmatched(
-            c,
-            account,
-            "dispute",
-            &d.id,
-            &d.charge_id,
-            d.amount_minor,
-            &d.currency,
-            &d.status,
-            None,
-            "purchase_not_verified",
-        )
-        .await?;
+    let Some((owner, p)) = purchase_by_charge(c, &d.charge_id).await? else {
+        unmatched(c, account, Observed::Dispute(d), "purchase_not_verified").await?;
         return Ok(());
     };
-    if account != p.account_id || p.currency != d.currency || d.amount_minor > p.paid_minor {
+    if account != owner || p.currency != d.currency || d.amount_minor > p.paid_minor {
         return Err(BillingError::RequiresReview(
             "dispute does not match purchase".into(),
         ));
     }
-    let closing = match d.status.as_str() {
-        "won" => Some("won"),
-        "lost" => Some("lost"),
-        "warning_closed" => Some("warning_closed"),
-        _ => None,
-    };
+    let status = d.status.as_str();
+    let closing = d.status.is_closed().then_some(status);
     if let Some(old) = c
         .query_opt(
             "SELECT purchase_id,amount_minor,status FROM billing_dispute WHERE id=$1",
@@ -704,20 +597,20 @@ async fn observe_dispute(
                 "dispute identity changed".into(),
             ));
         }
-        if old.get::<_, String>(2) != d.status {
+        if old.get::<_, String>(2) != status {
             applied.disputes.extend(closing);
         }
         c.execute(
             "UPDATE billing_dispute SET status=$2 WHERE id=$1",
-            &[&d.id, &d.status],
+            &[&d.id, &status],
         )
         .await
         .map_err(db)?;
     } else {
         let op = Uuid::new_v4();
-        c.execute("INSERT INTO billing_operation(id,account_id,kind,reason) VALUES($1,$2,'dispute','verified payment dispute')", &[&op,&p.account_id]).await.map_err(db)?;
+        c.execute("INSERT INTO billing_operation(id,account_id,kind,reason) VALUES($1,$2,'dispute','verified payment dispute')", &[&op,&account]).await.map_err(db)?;
         c.execute("INSERT INTO billing_dispute(id,purchase_id,operation_id,amount_minor,status) VALUES($1,$2,$3,$4,$5)",
-            &[&d.id,&p.id,&op,&d.amount_minor,&d.status]).await.map_err(db)?;
+            &[&d.id,&p.id,&op,&d.amount_minor,&status]).await.map_err(db)?;
         applied.disputes.push("opened");
         applied.disputes.extend(closing);
     }
@@ -731,19 +624,39 @@ async fn observe_dispute(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+enum Observed<'a> {
+    Refund(&'a RefundObservation),
+    Dispute(&'a DisputeObservation),
+}
+
+/// Keep an observation that cannot be tied to a purchase or operation of the
+/// account's for a person to review. It moves no credits.
 async fn unmatched(
     c: &impl GenericClient,
     account: Uuid,
-    kind: &str,
-    id: &str,
-    charge: &str,
-    amount: i64,
-    currency: &str,
-    status: &str,
-    operation: Option<Uuid>,
+    observed: Observed<'_>,
     reason: &str,
 ) -> Result<(), BillingError> {
+    let (kind, id, charge, amount, currency, status, operation) = match observed {
+        Observed::Refund(r) => (
+            "refund",
+            &r.id,
+            &r.charge_id,
+            r.amount_minor,
+            &r.currency,
+            r.status.as_str(),
+            r.operation_id,
+        ),
+        Observed::Dispute(d) => (
+            "dispute",
+            &d.id,
+            &d.charge_id,
+            d.amount_minor,
+            &d.currency,
+            d.status.as_str(),
+            None,
+        ),
+    };
     let count=c.execute("INSERT INTO billing_unmatched_observation(account_id,kind,id,charge_id,amount_minor,currency,status,operation_id,reason) \
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(kind,id) DO UPDATE SET status=EXCLUDED.status,reason=EXCLUDED.reason \
         WHERE billing_unmatched_observation.account_id=EXCLUDED.account_id AND billing_unmatched_observation.charge_id=EXCLUDED.charge_id \
@@ -857,8 +770,7 @@ impl Store {
         Ok(result)
     }
     pub async fn list_purchases(&self, account: Uuid) -> Result<Vec<Purchase>, BillingError> {
-        Ok(self
-            .client()
+        self.client()
             .await?
             .query(
                 "SELECT * FROM billing_purchase WHERE account_id=$1 ORDER BY purchased_at,id",
@@ -867,12 +779,11 @@ impl Store {
             .await
             .map_err(db)?
             .into_iter()
-            .map(row_purchase)
-            .collect())
+            .map(|row| row_purchase(&row))
+            .collect()
     }
     pub async fn list_refunds(&self, account: Uuid) -> Result<Vec<RefundOperation>, BillingError> {
-        Ok(self
-            .client()
+        self.client()
             .await?
             .query(
                 &format!("{REFUND_SELECT} WHERE o.account_id=$1 ORDER BY o.created_at,r.id"),
@@ -881,8 +792,8 @@ impl Store {
             .await
             .map_err(db)?
             .into_iter()
-            .map(row_refund)
-            .collect())
+            .map(|row| row_refund(&row))
+            .collect()
     }
     pub async fn debts(&self, account: Uuid) -> Result<Vec<Debt>, BillingError> {
         eidola_telemetry::trace::in_span(
@@ -895,21 +806,22 @@ impl Store {
         )
         .await
     }
-    pub async fn account_state(&self, account: Uuid) -> Result<String, BillingError> {
-        self.client()
+    pub async fn account_state(&self, account: Uuid) -> Result<AccountState, BillingError> {
+        let row = self
+            .client()
             .await?
             .query_opt("SELECT billing_state FROM account WHERE id=$1", &[&account])
             .await
             .map_err(db)?
-            .map(|r| r.get(0))
-            .ok_or_else(|| BillingError::NotFound("account not found".into()))
+            .ok_or_else(|| BillingError::NotFound("account not found".into()))?;
+        known(AccountState::parse, row.get(0))
     }
     pub async fn list_refundable_purchases(
         &self,
         account: Uuid,
     ) -> Result<Vec<(Purchase, i64)>, BillingError> {
         let c = self.client().await?;
-        Ok(c.query(
+        c.query(
             "SELECT p.*,SUM(cl.delta)::BIGINT AS remaining FROM billing_purchase p \
             JOIN account a ON a.id=p.account_id JOIN credit_ledger cl ON cl.purchase_id=p.id \
             WHERE p.account_id=$1 AND (p.expires_at>COALESCE(a.billing_close_requested_at,clock_timestamp()) OR p.purchased_at>=a.billing_close_requested_at) \
@@ -921,9 +833,9 @@ impl Store {
         .into_iter()
         .map(|r| {
             let amount = r.get("remaining");
-            (row_purchase(r), amount)
+            Ok((row_purchase(&r)?, amount))
         })
-        .collect())
+        .collect()
     }
     pub async fn enqueue_event(
         &self,
@@ -1332,10 +1244,11 @@ impl ReconciliationGuard {
         .await
         .map_err(db)?;
         let state = if op.amount_minor == 0 {
-            "succeeded"
+            RefundState::Succeeded
         } else {
-            "prepared"
-        };
+            RefundState::Prepared
+        }
+        .as_str();
         tx.execute("INSERT INTO billing_refund_operation(id,purchase_id,credits,amount_minor,state) VALUES($1,$2,$3,$4,$5)",
             &[&r.id,&r.purchase_id,&op.credits,&op.amount_minor,&state]).await.map_err(db)?;
         if op.amount_minor > 0 {
@@ -1383,10 +1296,10 @@ impl ReconciliationGuard {
     pub async fn release_refund(&mut self, id: Uuid) -> Result<(), BillingError> {
         let (tx, account) = self.begin().await?;
         let op = refund_of(&tx, account, id).await?;
-        if op.state == "released" {
+        if op.state == RefundState::Released {
             return Ok(());
         }
-        if !matches!(op.state.as_str(), "prepared" | "failed" | "canceled") {
+        if !op.state.is_unpaid() {
             return Err(BillingError::Conflict(
                 "refund outcome is not safely releasable".into(),
             ));
@@ -1456,7 +1369,7 @@ impl ReconciliationGuard {
             tx.commit().await.map_err(db)?;
             return Ok(op);
         }
-        if !matches!(old.state.as_str(), "failed" | "canceled") {
+        if !matches!(old.state, RefundState::Failed | RefundState::Canceled) {
             return Err(BillingError::Conflict(
                 "only a definitively failed refund may be retried".into(),
             ));
@@ -1511,7 +1424,7 @@ impl ReconciliationGuard {
             tx.commit().await.map_err(db)?;
             return Ok(());
         }
-        if !matches!(op.state.as_str(), "prepared" | "failed" | "canceled") {
+        if !op.state.is_unpaid() {
             return Err(BillingError::Conflict(
                 "refund outcome does not permit an alternate payout".into(),
             ));
@@ -1596,12 +1509,7 @@ impl ReconciliationGuard {
         let (tx, account) = self.begin().await?;
         let mut applied = Applied::default();
         for p in purchases {
-            if p.account_id != account {
-                return Err(BillingError::Invalid(
-                    "purchase belongs to another account".into(),
-                ));
-            }
-            record_purchase(&tx, p, &mut applied).await?;
+            record_purchase(&tx, account, p, &mut applied).await?;
         }
         for r in refunds {
             observe_refund(&tx, r, account, &mut applied).await?;
@@ -1632,12 +1540,15 @@ async fn quote(c: &impl GenericClient, r: &RefundRequest) -> Result<RefundOperat
             "refund requires a positive amount and a reason".into(),
         ));
     }
-    let p = get_purchase(c, &r.purchase_id).await?;
-    if p.account_id != r.account_id {
-        return Err(BillingError::NotFound(
-            "purchase not found for account".into(),
-        ));
-    }
+    let p = c
+        .query_opt(
+            "SELECT * FROM billing_purchase WHERE id=$1 AND account_id=$2",
+            &[&r.purchase_id, &r.account_id],
+        )
+        .await
+        .map_err(db)?
+        .ok_or_else(|| BillingError::NotFound("purchase not found for account".into()))?;
+    let p = row_purchase(&p)?;
     let row=c.query_one("SELECT (p.expires_at>COALESCE(a.billing_close_requested_at,clock_timestamp()) OR COALESCE(p.purchased_at>=a.billing_close_requested_at,FALSE)) AS eligible, \
         COALESCE((SELECT SUM(delta) FROM credit_ledger WHERE purchase_id=p.id),0)::BIGINT AS remaining, \
         clock_timestamp() AS requested_at FROM billing_purchase p JOIN account a ON a.id=p.account_id WHERE p.id=$1", &[&p.id]).await.map_err(db)?;
@@ -1692,7 +1603,7 @@ async fn quote(c: &impl GenericClient, r: &RefundRequest) -> Result<RefundOperat
         amount_minor: amount,
         currency: p.currency,
         charge_id: p.charge_id.unwrap_or_default(),
-        state: "preview".into(),
+        state: RefundState::Preview,
         refund_id: None,
         created_at: row.get("requested_at"),
         submitted_at: None,

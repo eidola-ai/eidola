@@ -1534,12 +1534,12 @@ async fn the_binaries_answer_the_same_through_the_migrations() {
 
     let store = eidola_billing::store::Store::new(pool.clone());
     assert_eq!(db::get_available_balance(&pool, b).await.unwrap(), -900);
-    let won = eidola_billing::store::DisputeObservation {
+    let won = eidola_billing::observation::DisputeObservation {
         id: "dp_b1".into(),
         charge_id: "ch_b1".into(),
         amount_minor: 999,
         currency: "usd".into(),
-        status: "won".into(),
+        status: eidola_billing::observation::DisputeStatus::Won,
     };
     let mut guard = store.lock_reconciliation(b).await.unwrap();
     guard.apply_observations(&[], &[], &[won]).await.unwrap();

@@ -11,11 +11,12 @@ use uuid::Uuid;
 
 use crate::BillingError;
 use crate::inbox::{self, Job};
+use crate::observation::{AccountState, RefundState};
 use crate::store::{
-    DisputeObservation, INGRESS_PROTOCOL_VERSION, Purchase, ReconciliationGuard, RefundAmount,
-    RefundObservation, RefundOperation, RefundRequest, Store,
+    INGRESS_PROTOCOL_VERSION, ReconciliationGuard, RefundAmount, RefundOperation, RefundRequest,
+    Store,
 };
-use crate::stripe::{RefundSnapshot, ReviewItem, StripeClient};
+use crate::stripe::{ReviewItem, StripeClient};
 
 /// A margin inside Stripe's minimum 24-hour idempotency retention. Once this
 /// expires, absence from a list is not permission to create another refund.
@@ -94,55 +95,20 @@ impl BillingService {
             return Ok(ReconcileReport::default());
         };
         let snapshot = self.stripe.fetch_account_snapshot(&customer).await?;
-        let renewals: std::collections::HashSet<String> = snapshot
-            .purchases
-            .iter()
-            .filter(|p| p.renewal)
-            .map(|p| p.id.clone())
-            .collect();
-        let purchases: Vec<_> = snapshot
-            .purchases
-            .into_iter()
-            .map(|p| Purchase {
-                id: p.id,
-                account_id,
-                charge_id: p.charge_id,
-                payment_intent: p.payment_intent,
-                invoice_id: p.invoice_id,
-                currency: p.currency,
-                paid_minor: p.paid_minor,
-                credits: p.credits,
-                expires_at: p.expires_at,
-                purchased_at: p.purchased_at,
-                kind: p.kind,
-            })
-            .collect();
-        let refunds: Vec<_> = snapshot.refunds.iter().map(refund_observation).collect();
-        let disputes: Vec<_> = snapshot
-            .disputes
-            .into_iter()
-            .map(|d| DisputeObservation {
-                id: d.id,
-                charge_id: d.charge_id,
-                amount_minor: d.amount,
-                currency: d.currency,
-                status: d.status,
-            })
-            .collect();
         // One commit prevents issuance between recognizing a purchase and
         // recognizing its already-known chargeback. Unknown financial graphs
         // fail closed; they must never become a grant with its debit omitted.
         let applied = guard
-            .apply_observations(&purchases, &refunds, &disputes)
+            .apply_observations(&snapshot.purchases, &snapshot.refunds, &snapshot.disputes)
             .await?;
-        crate::metrics::applied(&applied, |id| renewals.contains(id));
+        crate::metrics::applied(&applied);
         let mut report = ReconcileReport {
-            purchases: purchases.len(),
-            refunds: refunds.len(),
-            disputes: disputes.len(),
+            purchases: snapshot.purchases.len(),
+            refunds: snapshot.refunds.len(),
+            disputes: snapshot.disputes.len(),
             review: snapshot.review,
         };
-        for refund in &refunds {
+        for refund in &snapshot.refunds {
             if refund.operation_id.is_none() {
                 report.review.push(ReviewItem {
                     object_id: refund.id.clone(),
@@ -169,7 +135,7 @@ impl BillingService {
         // before its first provider call. It can never choose a new cash amount
         // or credit effect, both of which are fixed in the durable intent.
         for operation in self.store.list_refunds(account_id).await? {
-            if matches!(operation.state.as_str(), "prepared" | "submitting") {
+            if operation.state.is_unsubmitted() {
                 let id = operation.id;
                 match self.submit_reserved_locked(operation, guard).await {
                     Ok(_) => {}
@@ -182,7 +148,7 @@ impl BillingService {
             }
         }
         let state = self.store.account_state(account_id).await?;
-        if state == "closing" || state == "closed" {
+        if state != AccountState::Open {
             // A checkout begun before closure can finish afterwards. The
             // resulting payment remains a recorded obligation to refund.
             self.finish_closure_locked(account_id, &mut report, guard)
@@ -227,7 +193,7 @@ impl BillingService {
         mut operation: RefundOperation,
         guard: &mut ReconciliationGuard,
     ) -> Result<RefundOperation, BillingError> {
-        if operation.amount_minor == 0 || terminal_refund(&operation.state) {
+        if operation.amount_minor == 0 || operation.state.is_terminal() {
             return Ok(operation);
         }
 
@@ -246,14 +212,12 @@ impl BillingService {
         }
         if let Some(refund) = matches.first() {
             let applied = guard
-                .apply_observations(&[], &[refund_observation(refund)], &[])
+                .apply_observations(&[], std::slice::from_ref(*refund), &[])
                 .await?;
-            crate::metrics::applied(&applied, |_| false);
+            crate::metrics::applied(&applied);
             return self.store.get_refund(operation.id).await;
         }
-        if operation.refund_id.is_some()
-            || !matches!(operation.state.as_str(), "prepared" | "submitting")
-        {
+        if operation.refund_id.is_some() || !operation.state.is_unsubmitted() {
             return Err(BillingError::RequiresReview(
                 "recorded refund is absent from the complete provider list".into(),
             ));
@@ -297,9 +261,9 @@ impl BillingService {
         match response {
             Ok(refund) => {
                 let applied = guard
-                    .apply_observations(&[], &[refund_observation(&refund)], &[])
+                    .apply_observations(&[], std::slice::from_ref(&refund), &[])
                     .await?;
-                crate::metrics::applied(&applied, |_| false);
+                crate::metrics::applied(&applied);
                 self.store.get_refund(operation.id).await
             }
             Err(error @ BillingError::ProviderRejected(_)) => {
@@ -446,13 +410,16 @@ impl BillingService {
         let mut awaiting = false;
         for operation in self.store.list_refunds(account_id).await? {
             if matches!(
-                operation.state.as_str(),
-                "released" | "succeeded" | "superseded"
+                operation.state,
+                RefundState::Released | RefundState::Succeeded | RefundState::Superseded
             ) {
                 continue;
             }
             let operation = self.submit_reserved_locked(operation, guard).await?;
-            if operation.state != "succeeded" && operation.state != "released" {
+            if !matches!(
+                operation.state,
+                RefundState::Succeeded | RefundState::Released
+            ) {
                 awaiting = true;
             }
         }
@@ -469,7 +436,7 @@ impl BillingService {
             };
             let operation = guard.prepare_refund(&request).await?;
             let operation = self.submit_reserved_locked(operation, guard).await?;
-            awaiting |= operation.state != "succeeded";
+            awaiting |= operation.state != RefundState::Succeeded;
         }
         if awaiting {
             report.review.push(ReviewItem {
@@ -553,10 +520,7 @@ impl BillingService {
                 Ok(ReconcileReport::default())
             }
             Job::Close(account) => {
-                if !matches!(
-                    self.store.account_state(account).await?.as_str(),
-                    "closing" | "closed"
-                ) {
+                if self.store.account_state(account).await? == AccountState::Open {
                     return Err(BillingError::RequiresReview(
                         "closure was not requested".into(),
                     ));
@@ -592,17 +556,6 @@ fn finish_locked<T>(
     }
 }
 
-fn refund_observation(refund: &RefundSnapshot) -> RefundObservation {
-    RefundObservation {
-        id: refund.id.clone(),
-        charge_id: refund.charge_id.clone(),
-        amount_minor: refund.amount,
-        currency: refund.currency.clone(),
-        status: refund.status.clone(),
-        operation_id: refund.operation_id,
-    }
-}
-
 fn refund_idempotency_key(id: Uuid) -> String {
     format!("eidola/refund/v1/{id}")
 }
@@ -612,13 +565,6 @@ fn can_resubmit(submitted_at: Option<SystemTime>, now: SystemTime) -> bool {
         now.duration_since(submitted)
             .is_ok_and(|age| age < SAFE_RESUBMIT_WINDOW)
     })
-}
-
-fn terminal_refund(state: &str) -> bool {
-    matches!(
-        state,
-        "succeeded" | "failed" | "canceled" | "released" | "superseded"
-    )
 }
 
 static UNSUPPORTED_PROTOCOL: std::sync::atomic::AtomicBool =
@@ -655,14 +601,5 @@ mod tests {
         assert!(!can_resubmit(Some(first), first - Duration::from_secs(1)));
         let id = Uuid::new_v4();
         assert_eq!(refund_idempotency_key(id), refund_idempotency_key(id));
-    }
-
-    #[test]
-    fn terminal_failures_are_never_new_attempts_under_an_old_key() {
-        for state in ["succeeded", "failed", "canceled", "released"] {
-            assert!(terminal_refund(state));
-        }
-        assert!(!terminal_refund("submitting"));
-        assert!(!terminal_refund("pending"));
     }
 }

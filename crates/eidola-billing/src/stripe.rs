@@ -13,6 +13,9 @@ use tracing::Instrument as _;
 use uuid::Uuid;
 
 use crate::inbox::ObjectKind;
+use crate::observation::{
+    DisputeObservation, DisputeStatus, Purchase, PurchaseKind, RefundObservation, RefundStatus,
+};
 use crate::{BillingError, error::parse_error_summary};
 
 /// The Stripe API version every request pins, via the `Stripe-Version`
@@ -263,47 +266,10 @@ pub struct CheckoutParams<'a> {
 /// Unsupported historical purchases are review items, not invented grants.
 #[derive(Debug, Default)]
 pub struct AccountSnapshot {
-    pub purchases: Vec<PurchaseSnapshot>,
-    pub refunds: Vec<RefundSnapshot>,
-    pub disputes: Vec<DisputeSnapshot>,
+    pub purchases: Vec<Purchase>,
+    pub refunds: Vec<RefundObservation>,
+    pub disputes: Vec<DisputeObservation>,
     pub review: Vec<ReviewItem>,
-}
-
-#[derive(Debug, Clone)]
-pub struct PurchaseSnapshot {
-    pub id: String,
-    pub charge_id: Option<String>,
-    pub payment_intent: Option<String>,
-    pub invoice_id: Option<String>,
-    pub currency: String,
-    pub paid_minor: i64,
-    pub credits: i64,
-    pub expires_at: SystemTime,
-    pub purchased_at: SystemTime,
-    pub kind: String,
-    /// A subscription's later period (`billing_reason: subscription_cycle`),
-    /// as opposed to a one-time purchase or a subscription's first period.
-    /// Stored nowhere; it only classifies the sale for metrics.
-    pub renewal: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct RefundSnapshot {
-    pub id: String,
-    pub charge_id: String,
-    pub amount: i64,
-    pub currency: String,
-    pub status: String,
-    pub operation_id: Option<Uuid>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DisputeSnapshot {
-    pub id: String,
-    pub charge_id: String,
-    pub amount: i64,
-    pub currency: String,
-    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1046,7 +1012,7 @@ impl StripeClient {
         .await
     }
 
-    pub async fn list_refunds(&self, charge: &str) -> Result<Vec<RefundSnapshot>, BillingError> {
+    pub async fn list_refunds(&self, charge: &str) -> Result<Vec<RefundObservation>, BillingError> {
         validate_id(charge)?;
         self.list_all::<StripeRefund>(Operation::RefundsList, "/refunds", &[("charge", charge)])
             .await?
@@ -1055,12 +1021,15 @@ impl StripeClient {
                 if refund.charge.as_str() != charge {
                     return Err(malformed("refund charge mismatch"));
                 }
-                refund_snapshot(refund)
+                refund_observation(refund)
             })
             .collect()
     }
 
-    pub async fn list_disputes(&self, charge: &str) -> Result<Vec<DisputeSnapshot>, BillingError> {
+    pub async fn list_disputes(
+        &self,
+        charge: &str,
+    ) -> Result<Vec<DisputeObservation>, BillingError> {
         validate_id(charge)?;
         self.list_all::<StripeDispute>(Operation::DisputesList, "/disputes", &[("charge", charge)])
             .await?
@@ -1069,7 +1038,7 @@ impl StripeClient {
                 if dispute.charge.as_str() != charge {
                     return Err(malformed("dispute charge mismatch"));
                 }
-                dispute_snapshot(dispute)
+                dispute_observation(dispute)
             })
             .collect()
     }
@@ -1082,7 +1051,7 @@ impl StripeClient {
         amount_minor: i64,
         operation_id: Uuid,
         idempotency_key: &str,
-    ) -> Result<RefundSnapshot, BillingError> {
+    ) -> Result<RefundObservation, BillingError> {
         validate_id(charge)?;
         if amount_minor <= 0 || idempotency_key.is_empty() || idempotency_key.len() > 255 {
             return Err(BillingError::Invalid("invalid refund intent".into()));
@@ -1101,9 +1070,9 @@ impl StripeClient {
                     ]),
             )
             .await?;
-        let refund = refund_snapshot(refund)?;
+        let refund = refund_observation(refund)?;
         if refund.charge_id != charge
-            || refund.amount != amount_minor
+            || refund.amount_minor != amount_minor
             || refund.operation_id != Some(operation_id)
         {
             return Err(malformed("refund response does not match its intent"));
@@ -1313,7 +1282,7 @@ impl StripeClient {
         customer: &str,
         checkout: PaidCheckout,
         charges: &HashMap<String, StripeCharge>,
-    ) -> Result<PurchaseSnapshot, BillingError> {
+    ) -> Result<Purchase, BillingError> {
         if checkout.customer.as_ref().map(StripeId::as_str) != Some(customer)
             || checkout.status.as_deref() != Some("complete")
         {
@@ -1353,7 +1322,7 @@ impl StripeClient {
         let expires_at = purchased_at
             .checked_add(Duration::from_secs(365 * 24 * 3600))
             .ok_or_else(|| malformed("purchase expiry overflow"))?;
-        Ok(PurchaseSnapshot {
+        Ok(Purchase {
             id: checkout.id,
             charge_id,
             payment_intent,
@@ -1363,8 +1332,7 @@ impl StripeClient {
             credits,
             expires_at,
             purchased_at,
-            kind: "purchase".into(),
-            renewal: false,
+            kind: PurchaseKind::OneTime,
         })
     }
 
@@ -1373,7 +1341,7 @@ impl StripeClient {
         customer: &str,
         invoice: PaidInvoice,
         charges: &HashMap<String, StripeCharge>,
-    ) -> Result<PurchaseSnapshot, BillingError> {
+    ) -> Result<Purchase, BillingError> {
         if invoice.customer.as_str() != customer || invoice.status != "paid" {
             return Err(malformed("invoice owner or status mismatch"));
         }
@@ -1470,8 +1438,12 @@ impl StripeClient {
                 .await?;
             (Some(charge.id.clone()), Some(intent.to_owned()))
         };
-        let renewal = invoice.billing_reason.as_deref() == Some("subscription_cycle");
-        Ok(PurchaseSnapshot {
+        let kind = if invoice.billing_reason.as_deref() == Some("subscription_cycle") {
+            PurchaseKind::SubscriptionRenewal
+        } else {
+            PurchaseKind::SubscriptionStart
+        };
+        Ok(Purchase {
             id: invoice.id.clone(),
             charge_id,
             payment_intent,
@@ -1481,8 +1453,7 @@ impl StripeClient {
             credits,
             expires_at,
             purchased_at,
-            kind: "subscription_renewal".into(),
-            renewal,
+            kind,
         })
     }
 }
@@ -1543,52 +1514,36 @@ fn grant_terms<'a>(
     Ok((credits, price))
 }
 
-fn refund_snapshot(refund: StripeRefund) -> Result<RefundSnapshot, BillingError> {
+fn refund_observation(refund: StripeRefund) -> Result<RefundObservation, BillingError> {
     validate_money(refund.amount, &refund.currency)?;
-    if refund.amount == 0
-        || !matches!(
-            refund.status.as_str(),
-            "pending" | "requires_action" | "succeeded" | "failed" | "canceled"
-        )
-    {
-        return Err(malformed("unknown refund status or zero refund"));
-    }
+    let status = RefundStatus::parse(&refund.status)
+        .filter(|_| refund.amount > 0)
+        .ok_or_else(|| malformed("unknown refund status or zero refund"))?;
     let operation_id = refund
         .metadata
         .get("eidola_operation")
         .and_then(|v| Uuid::parse_str(v).ok());
-    Ok(RefundSnapshot {
+    Ok(RefundObservation {
         id: refund.id,
         charge_id: refund.charge.as_str().to_owned(),
-        amount: refund.amount,
+        amount_minor: refund.amount,
         currency: refund.currency,
-        status: refund.status,
+        status,
         operation_id,
     })
 }
 
-fn dispute_snapshot(dispute: StripeDispute) -> Result<DisputeSnapshot, BillingError> {
+fn dispute_observation(dispute: StripeDispute) -> Result<DisputeObservation, BillingError> {
     validate_money(dispute.amount, &dispute.currency)?;
-    if dispute.amount == 0
-        || !matches!(
-            dispute.status.as_str(),
-            "needs_response"
-                | "under_review"
-                | "won"
-                | "lost"
-                | "warning_needs_response"
-                | "warning_under_review"
-                | "warning_closed"
-        )
-    {
-        return Err(malformed("unknown dispute status or zero dispute"));
-    }
-    Ok(DisputeSnapshot {
+    let status = DisputeStatus::parse(&dispute.status)
+        .filter(|_| dispute.amount > 0)
+        .ok_or_else(|| malformed("unknown dispute status or zero dispute"))?;
+    Ok(DisputeObservation {
         id: dispute.id,
         charge_id: dispute.charge.as_str().to_owned(),
-        amount: dispute.amount,
+        amount_minor: dispute.amount,
         currency: dispute.currency,
-        status: dispute.status,
+        status,
     })
 }
 
@@ -2446,7 +2401,7 @@ mod reconciliation_tests {
         assert!(snapshot.purchases.is_empty());
         assert_eq!(snapshot.review[0].reason, "grant_snapshot_missing");
         assert_eq!(snapshot.refunds[0].id, "re_1");
-        assert_eq!(snapshot.disputes[0].status, "won");
+        assert_eq!(snapshot.disputes[0].status, DisputeStatus::Won);
     }
 
     #[tokio::test]
@@ -2594,7 +2549,7 @@ mod reconciliation_tests {
             .await
             .unwrap();
         assert_eq!(refund.operation_id, Some(operation));
-        assert_eq!(refund.status, "pending");
+        assert_eq!(refund.status, RefundStatus::Pending);
         let requests = stub.requests.lock().unwrap();
         assert_eq!(requests[0].method, "POST");
         assert_eq!(requests[0].headers["idempotency-key"], "durable_attempt_1");
@@ -2704,9 +2659,9 @@ mod reconciliation_tests {
         assert!(validate_id("ch_1?customer=cus_other").is_err());
         let mut value = refund();
         value["status"] = json!("new_provider_state");
-        assert!(refund_snapshot(serde_json::from_value(value).unwrap()).is_err());
+        assert!(refund_observation(serde_json::from_value(value).unwrap()).is_err());
         let mut value = dispute();
         value["status"] = json!("new_provider_state");
-        assert!(dispute_snapshot(serde_json::from_value(value).unwrap()).is_err());
+        assert!(dispute_observation(serde_json::from_value(value).unwrap()).is_err());
     }
 }
