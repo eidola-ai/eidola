@@ -622,6 +622,49 @@ release-provenance-enrich *args:
 release-provenance-check *args:
     cargo run -q -p release-tool -- provenance check {{ args }}
 
+# Confirm this clean checkout is the tag GitHub has, and print its commit.
+[private]
+release-checkout tag:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tag='{{ tag }}'
+    commit="$(git rev-parse --verify "refs/tags/$tag^{commit}")"
+    remote="$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" | sort -k2 | tail -n1 | cut -f1)"
+    if [ "$remote" != "$commit" ]; then
+      echo "error: tag $tag is ${remote:-missing} on origin but $commit here; fetch the pushed tag (git fetch origin --tags --force)" >&2
+      exit 1
+    fi
+    if [ "$(git rev-parse HEAD)" != "$commit" ]; then
+      echo "error: HEAD is not $tag; check it out (git checkout $tag)" >&2
+      exit 1
+    fi
+    if [ -n "$(git status --porcelain)" ]; then
+      echo "error: the working tree has changes; use a clean checkout of $tag (git status)" >&2
+      exit 1
+    fi
+    echo "$commit"
+
+# Reproduce a release: rebuild everything `tag`'s manifest records from a
+# clean checkout of it, require the result to equal the committed manifest,
+# and print the commit and the manifest SHA-256 that `release-attest` asks
+# for. Runs on any Mac the attestant exclusively controls; it needs no
+# signing key and need not be the machine that attests. Trailing args go to
+# `update-manifest`.
+release-reproduce tag *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    commit="$({{ just_executable() }} release-checkout '{{ tag }}')"
+    {{ just_executable() }} update-manifest --complete {{ args }}
+    if [ -n "$(git status --porcelain)" ]; then
+      git status --short >&2
+      echo "error: this build does not reproduce {{ tag }}; do not attest it. The files above differ from the tag (git diff)" >&2
+      exit 1
+    fi
+    echo
+    echo "Reproduced {{ tag }}"
+    echo "Git commit:       $commit"
+    echo "Manifest SHA-256: $(shasum -a 256 artifact-manifest.json | cut -d' ' -f1)"
+
 # The release tool that attests and publishes `tag`, built from the release
 # its manifest names as `previous_release`. The first release and the
 # pinned break after v0.1.1 use `tag` itself (releases/README.md).
@@ -635,20 +678,7 @@ release-tool-for tag:
     set -euo pipefail
     tag='{{ tag }}'
     root="$(git rev-parse --show-toplevel)"
-    commit="$(git rev-parse --verify "refs/tags/$tag^{commit}")"
-    remote="$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" | sort -k2 | tail -n1 | cut -f1)"
-    if [ "$remote" != "$commit" ]; then
-      echo "error: tag $tag is ${remote:-missing} on origin but $commit here; fetch the pushed tag (git fetch origin --tags --force)" >&2
-      exit 1
-    fi
-    if [ "$(git rev-parse HEAD)" != "$commit" ]; then
-      echo "error: HEAD is not $tag; check it out (git checkout $tag) and regenerate its manifest here" >&2
-      exit 1
-    fi
-    if [ -n "$(git status --porcelain)" ]; then
-      echo "error: the working tree has changes; the regenerated manifest must be the tagged one (git status)" >&2
-      exit 1
-    fi
+    commit="$({{ just_executable() }} release-checkout "$tag")"
     previous="$(git show "$commit:artifact-manifest.json" | jq -rs '
       if length == 1 and (.[0] | has("previous_release")) then .[0].previous_release
       else error("the manifest records no previous_release") end
@@ -686,9 +716,10 @@ release-tool-for tag:
     echo "$dir/target/debug/release-tool"
 
 # Check a tag CI has already built and signed, with the release tool that
-# will attest it: CI's signature on the manifest, the manifest regenerated
-# here against it byte for byte, and the release chain. Then the diff to
-# review against the previous release. Run before `release-attest`.
+# will attest it: CI's signature on the manifest, the manifest committed at
+# the tag against it byte for byte, and the release chain. Then the diff to
+# review against the previous release. Rebuilds nothing (release-reproduce
+# does). Run before `release-attest`.
 release-verify tag:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -706,7 +737,8 @@ release-verify tag:
     fi
 
 # Interactive, with the release tool that attests the tag (see
-# release-tool-for): render each claim, prompt to type 'yes' to affirm, sign
+# release-tool-for): ask for the manifest SHA-256 the attestant's own build
+# produced (release-reproduce), render each claim, prompt to type 'yes' to affirm, sign
 # with cosign v3 (local PEM, PKCS#11 URI for a YubiKey/SmartCard, or any
 # cosign-supported KMS URI) and the ML-DSA-87 key file, and upload the
 # attestation and release-statement signatures; `release-publish` then

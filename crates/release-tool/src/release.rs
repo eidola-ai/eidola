@@ -76,17 +76,16 @@ pub struct Release {
 /// Fetch and check the release `tag` names, and require this build to be
 /// the tool that attests it.
 ///
-/// `reproduced_manifest` is the manifest the attestant regenerated from the
-/// tagged source; the CI-built one must equal it byte for byte. `None` skips
-/// that comparison, for `publish`, which stands on the attestations of
-/// those who made it.
-pub fn identify(repo: &str, tag: &str, reproduced_manifest: Option<&Path>) -> Result<Release> {
+/// `committed_manifest` is the manifest in a checkout of the tag; the
+/// published one must equal it byte for byte. `None` skips that comparison,
+/// for `publish`, which stands on the attestations.
+pub fn identify(repo: &str, tag: &str, committed_manifest: Option<&Path>) -> Result<Release> {
     let version = tag_version(tag)?;
     // Resolve once. Check the certificate against the same commit that
     // attestants sign and publication records in the release index.
     let git_commit = crate::github::tag_commit(repo, tag)?;
     let manifest_bytes =
-        crate::manifest::fetch_verified_manifest(repo, tag, &git_commit, reproduced_manifest)?;
+        crate::manifest::fetch_verified_manifest(repo, tag, &git_commit, committed_manifest)?;
     let fields = read_fields(&manifest_bytes)
         .with_context(|| format!("reading the release fields of {tag}'s artifact-manifest.json"))?;
     check_lineage(

@@ -19,13 +19,16 @@ Usage:
   scripts/artifact-manifest.sh verify-full [--partial PATH ...] [--manifest PATH] [--config PATH] [--server-enclave PATH] [--output PATH] [--server-enclave-output PATH] [--verify-attestations]
   scripts/artifact-manifest.sh stamp-config [--metadata-file PATH] [--config PATH]
   scripts/artifact-manifest.sh check-engine-configs [--push] [--metadata-file PATH]
-  scripts/artifact-manifest.sh update [--output PATH] [--metadata-file PATH] [--builder NAME] [--ensure-builder] [--docker-jobs N] [--verify-attestations]
+  scripts/artifact-manifest.sh update [--output PATH] [--metadata-file PATH] [--builder NAME] [--ensure-builder] [--docker-jobs N] [--complete] [--verify-attestations]
 
 Options:
   --docker-jobs N              For `update`: maximum concurrent Docker client jobs
                                (default: 2), alongside one native Nix job. Each Linux
                                architecture is a separate job. Logs, partials and
                                per-job timings are kept in a printed temporary directory.
+  --complete                   For `update`: refuse a host that cannot build every row
+                               itself, instead of copying rows from the committed
+                               manifest.
   --push                       Push images directly from BuildKit to the registry (uses ci
                                bake group with type=image,push=true). Requires REGISTRY and
                                TAGS env vars. Without this flag, images are built in BuildKit
@@ -340,6 +343,7 @@ STATIC_CLI_ARCH="amd64"
 # "server cli postgres" for backward compatibility with single-file callers.
 PRINT_METADATA_FILES=()
 PRINT_TARGETS_LIST=()
+REQUIRE_COMPLETE=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -375,6 +379,10 @@ while [[ $# -gt 0 ]]; do
     --manifest)
       MANIFEST_FILE="$2"
       shift 2
+      ;;
+    --complete)
+      REQUIRE_COMPLETE=1
+      shift
       ;;
     --docker-jobs)
       DOCKER_JOBS="$2"
@@ -2182,6 +2190,10 @@ update_manifest() {
     echo "error: --docker-jobs must be a positive integer" >&2
     exit 1
   fi
+  if [[ "$REQUIRE_COMPLETE" -eq 1 && "$(uname -s)" != "Darwin" ]]; then
+    echo "error: only a macOS host builds every row of the manifest; this one would copy the rest from the committed manifest" >&2
+    exit 1
+  fi
   if [[ -z "$OUTPUT_FILE" ]]; then
     OUTPUT_FILE="$REPO_ROOT/artifact-manifest.json"
   fi
@@ -2299,6 +2311,11 @@ update_manifest() {
   echo "Updated $OUTPUT_FILE"
   PHASE_STARTED=$run_started
   phase_timing "total"
+  if [[ "$host_os" == "Darwin" ]]; then
+    echo "Manifest SHA-256: $(compute_sha256 "$OUTPUT_FILE")"
+  else
+    echo "Not a full reproduction: some rows were copied from the committed manifest." >&2
+  fi
   METADATA_FILE="$original_metadata"
   TARGETS="$original_targets"
   ENSURE_BUILDER="$original_ensure"
