@@ -389,7 +389,7 @@ fn manifest(schema: u64, row: Option<serde_json::Value>) -> Vec<u8> {
 fn release(server: &MockServer, indexed: bool) -> ReleaseIndex {
     let base = format!("{}/download/{TAG}", server.uri());
     let mut index = serde_json::json!({
-        "schema_version": 2,
+        "schema_version": 6,
         "version": TAG.trim_start_matches('v'),
         "git_commit": "9c3a000000000000000000000000000000000009",
         "git_tag": TAG,
@@ -872,8 +872,7 @@ async fn the_manifest_is_held_to_the_schema_it_declares() {
 // prepare: the desktop's verification, for real
 // ---------------------------------------------------------------------------
 
-const FIXTURE_MANIFEST: &[u8] = include_bytes!("fixtures/v0.0.8/artifact-manifest.json");
-const FIXTURE_ATTESTATION: &[u8] = include_bytes!("fixtures/v0.0.8/attestation-throwaway.json");
+use release_chain::{fixture_attestation, fixture_manifest};
 const FIXTURE_CI_IDENTITY_PATTERN: &str =
     "https://github.com/eidola-ai/eidola/.github/workflows/tinfoil-build.yml@refs/tags/v*";
 
@@ -891,7 +890,6 @@ async fn serve_v0_0_8(manifest: &[u8]) -> MockServer {
     let server = MockServer::start().await;
     let base = format!("{}/download/v0.0.8", server.uri());
     let mut index = serde_json::json!({
-        "schema_version": 1,
         "version": "0.0.8",
         "git_commit": "bb7773fafbaa90d40e7c7634ff7f690b54dd9be9",
         "git_tag": "v0.0.8",
@@ -912,22 +910,23 @@ async fn serve_v0_0_8(manifest: &[u8]) -> MockServer {
     });
     release_chain::upgrade(
         &mut index,
-        FIXTURE_MANIFEST,
+        fixture_manifest(),
+        &[("throwaway", fixture_attestation())],
         format!("{base}/release.bundle.json"),
         format!("{base}/release.ml-dsa-87.sig"),
     );
     let signature = release_chain::sign(&index);
-    let attestation = release_chain::attest(FIXTURE_ATTESTATION);
+    let attestation = release_chain::attest(fixture_attestation());
     Mock::given(method("GET"))
         .and(path("/latest/download/release.json"))
         .respond_with(ResponseTemplate::new(200).set_body_json(index))
         .mount(&server)
         .await;
-    let ci_bundle = release_chain::ci_sign(FIXTURE_MANIFEST, "v0.0.8");
+    let ci_bundle = release_chain::ci_sign(fixture_manifest(), "v0.0.8");
     for (name, bytes) in [
         ("artifact-manifest.json", manifest),
         ("artifact-manifest.json.sigstore", ci_bundle.as_slice()),
-        ("attestation-throwaway.json", FIXTURE_ATTESTATION),
+        ("attestation-throwaway.json", fixture_attestation()),
         (
             "attestation-throwaway.bundle.json",
             attestation.bundle.as_slice(),
@@ -950,7 +949,7 @@ async fn serve_v0_0_8(manifest: &[u8]) -> MockServer {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn prepare_verifies_a_real_release_before_reading_its_bundle() {
-    let server = serve_v0_0_8(FIXTURE_MANIFEST).await;
+    let server = serve_v0_0_8(fixture_manifest()).await;
     let err = mobile::prepare(&fetcher(), &server.uri(), "0.0.6", &fixture_pins())
         .await
         .unwrap_err();
@@ -968,7 +967,7 @@ async fn prepare_verifies_a_real_release_before_reading_its_bundle() {
 #[tokio::test(flavor = "multi_thread")]
 async fn prepare_refuses_a_manifest_its_signatures_do_not_cover() {
     // A manifest that is not the one CI signed and the attestation names.
-    let mut tampered = FIXTURE_MANIFEST.to_vec();
+    let mut tampered = fixture_manifest().to_vec();
     let at = tampered.iter().position(|b| *b == b'{').unwrap() + 1;
     tampered.insert(at, b' ');
     let server = serve_v0_0_8(&tampered).await;
@@ -980,7 +979,7 @@ async fn prepare_refuses_a_manifest_its_signatures_do_not_cover() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn prepare_refuses_a_release_attested_by_nobody_it_trusts() {
-    let server = serve_v0_0_8(FIXTURE_MANIFEST).await;
+    let server = serve_v0_0_8(fixture_manifest()).await;
     let mut pins = fixture_pins();
     pins.trusted_attestants = vec![];
     let err = mobile::prepare(&fetcher(), &server.uri(), "0.0.6", &pins)
@@ -991,7 +990,7 @@ async fn prepare_refuses_a_release_attested_by_nobody_it_trusts() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn prepare_offers_nothing_when_the_bundle_is_current() {
-    let server = serve_v0_0_8(FIXTURE_MANIFEST).await;
+    let server = serve_v0_0_8(fixture_manifest()).await;
     let prepared = mobile::prepare(&fetcher(), &server.uri(), "0.0.8", &fixture_pins())
         .await
         .unwrap();

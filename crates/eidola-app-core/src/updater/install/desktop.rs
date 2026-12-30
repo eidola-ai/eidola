@@ -821,7 +821,7 @@ mod tests {
     fn release(signed: bool) -> (ReleaseIndex, ReleaseEvidence) {
         let base = "https://example.invalid/download/v0.1.1";
         let mut index = serde_json::json!({
-            "schema_version": 5,
+            "schema_version": 6,
             "version": "0.1.1",
             "git_commit": "c".repeat(40),
             "git_tag": "v0.1.1",

@@ -119,7 +119,6 @@ pub fn verify_human_attestation_with(
         release,
         &signer.ecdsa_p384_fingerprint(),
         log_index,
-        trust_root::SUPPORTED_ATTESTATION_SCHEMA_VERSIONS,
     )
 }
 
@@ -133,14 +132,8 @@ pub fn check_attestation_content(
     release: &ReleaseIndex,
     fingerprint_hex: &str,
 ) -> Result<Vec<super::UnaffirmedClaim>, AppError> {
-    verify_attestation_content(
-        attestation_bytes,
-        release,
-        fingerprint_hex,
-        0,
-        trust_root::SUPPORTED_ATTESTATION_SCHEMA_VERSIONS,
-    )
-    .map(|checked| checked.unaffirmed)
+    verify_attestation_content(attestation_bytes, release, fingerprint_hex, 0)
+        .map(|checked| checked.unaffirmed)
 }
 
 /// Verify one attestant's two signatures over `statement`: the Sigstore
@@ -434,19 +427,11 @@ pub fn verify_signed_blob<'a>(
 /// character-for-character rendering of its pinned template (with
 /// declared `cross_checks` resolving to the corresponding `release.x.y`
 /// values).
-///
-/// `supported_schema_versions` is the set this client will read. It is a
-/// parameter rather than a direct read of the pinned constant so the
-/// rotation itself is testable: the whole point of accepting a schema one
-/// release before signing it is that a client pinned to the older set
-/// *refuses* the newer document, and a refusal nothing can exercise is a
-/// documented intention rather than an enforced one.
 fn verify_attestation_content(
     attestation_bytes: &[u8],
     release: &ReleaseIndex,
     fingerprint_hex: &str,
     rekor_log_index: u64,
-    supported_schema_versions: &[u32],
 ) -> Result<VerifiedAttestation, AppError> {
     let attestation: serde_json::Value =
         serde_json::from_slice(attestation_bytes).map_err(|e| AppError::Update {
@@ -458,11 +443,12 @@ fn verify_attestation_content(
         })?;
 
     // Schema-version gate.
-    if !supported_schema_versions.contains(&prose.schema_version) {
+    if !trust_root::SUPPORTED_ATTESTATION_SCHEMA_VERSIONS.contains(&prose.schema_version) {
         return Err(AppError::Update {
             message: format!(
                 "attestation schema_version {} not in supported set {:?}",
-                prose.schema_version, supported_schema_versions,
+                prose.schema_version,
+                trust_root::SUPPORTED_ATTESTATION_SCHEMA_VERSIONS,
             ),
         });
     }
@@ -555,13 +541,10 @@ fn verify_attestation_content(
         });
     }
 
-    // Only the signed inventory format supports partial attestations. An
-    // omitted claim is visible because the client knows the full template,
+    // An omitted claim is visible because the client knows the full template,
     // even if the signer supplied no note. Never infer intent from absence.
-    let partial = prose.schema_version == eidola_attestation::update_policy::ATTESTATION_SCHEMA
-        && release.schema_version == eidola_attestation::update_policy::RELEASE_SCHEMA;
     for (id, note) in &prose.notes {
-        if !partial || !templates.claims.contains_key(id) || prose.claims.contains_key(id) {
+        if !templates.claims.contains_key(id) || prose.claims.contains_key(id) {
             return Err(AppError::Update {
                 message: format!("unexpected attestation note for `{id}`"),
             });
@@ -629,11 +612,6 @@ fn verify_attestation_content(
         }
 
         let Some(signed_claim) = prose.claims.get(claim_id) else {
-            if !partial {
-                return Err(AppError::Update {
-                    message: format!("attestation missing required claim `{claim_id}`"),
-                });
-            }
             unaffirmed.push(super::UnaffirmedClaim {
                 claim_id: claim_id.clone(),
                 statement: rendered,
@@ -654,32 +632,29 @@ fn verify_attestation_content(
             });
         }
 
-        // Legacy attestations could leave out the fields map entirely.
-        if prose.schema_version != 1 || !signed_claim.fields.is_empty() {
-            let fields = &signed_claim.fields;
-            for (k, v) in fields {
-                let resolved = values.get(k).ok_or_else(|| AppError::Update {
+        let fields = &signed_claim.fields;
+        for (k, v) in fields {
+            let resolved = values.get(k).ok_or_else(|| AppError::Update {
+                message: format!(
+                    "claim `{claim_id}` declares field `{k}` that the template doesn't use"
+                ),
+            })?;
+            if v != resolved {
+                return Err(AppError::Update {
                     message: format!(
-                        "claim `{claim_id}` declares field `{k}` that the template doesn't use"
+                        "claim `{claim_id}` field `{k}` value `{v}` ≠ resolved `{resolved}`"
                     ),
-                })?;
-                if v != resolved {
-                    return Err(AppError::Update {
-                        message: format!(
-                            "claim `{claim_id}` field `{k}` value `{v}` ≠ resolved `{resolved}`"
-                        ),
-                    });
-                }
+                });
             }
-            // Every substituted placeholder must be present in `fields`.
-            for k in values.keys() {
-                if !fields.contains_key(k) {
-                    return Err(AppError::Update {
-                        message: format!(
-                            "claim `{claim_id}` is missing `fields.{k}` (the template substitutes it)"
-                        ),
-                    });
-                }
+        }
+        // Every substituted placeholder must be present in `fields`.
+        for k in values.keys() {
+            if !fields.contains_key(k) {
+                return Err(AppError::Update {
+                    message: format!(
+                        "claim `{claim_id}` is missing `fields.{k}` (the template substitutes it)"
+                    ),
+                });
             }
         }
 
@@ -1088,18 +1063,16 @@ mod tests {
         .unwrap()
     }
 
-    fn verify_fixture(
+    fn verify_fixture(attestation: &serde_json::Value) -> Result<VerifiedAttestation, AppError> {
+        verify_against(attestation, &fixture_release())
+    }
+
+    fn verify_against(
         attestation: &serde_json::Value,
-        supported: &[u32],
+        release: &ReleaseIndex,
     ) -> Result<VerifiedAttestation, AppError> {
         let bytes = serde_json::to_vec(attestation).unwrap();
-        verify_attestation_content(
-            &bytes,
-            &fixture_release(),
-            FIXTURE_FINGERPRINT,
-            42,
-            supported,
-        )
+        verify_attestation_content(&bytes, release, FIXTURE_FINGERPRINT, 42)
     }
 
     fn fixture() -> serde_json::Value {
@@ -1108,11 +1081,8 @@ mod tests {
 
     #[test]
     fn the_committed_attestation_verifies_against_the_committed_templates() {
-        let verified = verify_fixture(
-            &fixture(),
-            trust_root::SUPPORTED_ATTESTATION_SCHEMA_VERSIONS,
-        )
-        .expect("the committed fixture must verify against the committed templates");
+        let verified = verify_fixture(&fixture())
+            .expect("the committed fixture must verify against the committed templates");
         assert_eq!(verified.attestant_id, "throwaway");
         // A claim is only listed if it was rendered and compared, so the
         // list is the re-render equality result for every pinned claim.
@@ -1133,29 +1103,12 @@ mod tests {
         );
     }
 
-    fn verify_inventory_doc(
-        doc: &serde_json::Value,
-        mut release: ReleaseIndex,
-    ) -> Result<VerifiedAttestation, AppError> {
-        release.schema_version = 6;
-        verify_attestation_content(
-            &serde_json::to_vec(doc).unwrap(),
-            &release,
-            FIXTURE_FINGERPRINT,
-            1,
-            &[1, 2],
-        )
-    }
-
     #[test]
-    fn omissions_are_derived_only_for_the_signed_inventory_schema() {
+    fn a_claim_the_attestant_omits_is_reported_unaffirmed() {
         let mut doc = fixture();
         let id = "free_to_attest_truthfully";
         let removed = doc["claims"].as_object_mut().unwrap().remove(id).unwrap();
-        assert!(verify_inventory_doc(&doc, fixture_release()).is_err());
-        doc["schema_version"] = 2.into();
-        assert!(verify_fixture(&doc, &[1, 2]).is_err());
-        let evidence = verify_inventory_doc(&doc, fixture_release()).unwrap();
+        let evidence = verify_fixture(&doc).unwrap();
         assert_eq!(evidence.unaffirmed.len(), 1);
         assert_eq!(evidence.unaffirmed[0].claim_id, id);
         assert_eq!(evidence.unaffirmed[0].statement, removed["statement"]);
@@ -1163,29 +1116,20 @@ mod tests {
         assert!(!evidence.claims.iter().any(|c| c.claim_id == id));
 
         doc["notes"] = serde_json::json!({(id): "My note."});
-        let evidence = verify_inventory_doc(&doc, fixture_release()).unwrap();
+        let evidence = verify_fixture(&doc).unwrap();
         assert_eq!(evidence.unaffirmed[0].note.as_deref(), Some("My note."));
-        doc["schema_version"] = 1.into();
-        assert!(verify_inventory_doc(&doc, fixture_release()).is_err());
 
         let mut first = first_release_fixture();
-        first["schema_version"] = 2.into();
-        assert!(
-            verify_inventory_doc(&first, first_release())
-                .unwrap()
-                .unaffirmed
-                .is_empty()
-        );
+        assert!(verify_first_release(&first).unwrap().unaffirmed.is_empty());
         first["notes"] = serde_json::json!({"diff_reviewed": "No predecessor."});
-        assert!(verify_inventory_doc(&first, first_release()).is_err());
+        assert!(verify_first_release(&first).is_err());
     }
 
     #[test]
     fn accept_only_positive_claims_and_optional_notes_for_omissions() {
         use serde_json::json;
         let mut doc = fixture();
-        doc["schema_version"] = 2.into();
-        let verify = |doc: &serde_json::Value| verify_inventory_doc(doc, fixture_release());
+        let verify = verify_fixture;
         let key = "no_coercion";
         let statement = doc["claims"][key]["statement"].clone();
         for bad in [
@@ -1251,36 +1195,30 @@ mod tests {
     #[test]
     fn dependent_claims_require_the_review_itself() {
         let mut doc = fixture();
-        doc["schema_version"] = 2.into();
         for id in ["diff_reviewed", "code_delivers_guarantees"] {
             doc["claims"].as_object_mut().unwrap().remove(id);
-            assert!(verify_inventory_doc(&doc, fixture_release()).is_err());
+            assert!(verify_fixture(&doc).is_err());
         }
         doc["claims"]
             .as_object_mut()
             .unwrap()
             .remove("no_known_backdoor");
-        assert_eq!(
-            verify_inventory_doc(&doc, fixture_release())
-                .unwrap()
-                .unaffirmed
-                .len(),
-            3
-        );
+        assert_eq!(verify_fixture(&doc).unwrap().unaffirmed.len(), 3);
     }
 
     /// The schema gate: a document of a schema this client does not accept
     /// is refused even when everything in it would otherwise verify.
     #[test]
     fn an_attestation_of_a_schema_this_client_does_not_accept_is_refused() {
-        let mut attestation = fixture();
-        attestation["schema_version"] = serde_json::json!(2);
-        let err = verify_fixture(&attestation, &[1])
-            .expect_err("a client pinned to [1] must not read a schema-2 attestation");
-        assert!(
-            format!("{err}").contains("schema_version 2 not in supported set"),
-            "got: {err}"
-        );
+        for schema in [1, 3] {
+            let mut attestation = fixture();
+            attestation["schema_version"] = schema.into();
+            let err = verify_fixture(&attestation).unwrap_err();
+            assert!(
+                format!("{err}").contains(&format!("schema_version {schema} not in supported set")),
+                "got: {err}"
+            );
+        }
     }
 
     /// The document is held to its exact shape: a field no schema this
@@ -1290,7 +1228,7 @@ mod tests {
         for field in ["apple_team_id", "android_signed_apk_sha256"] {
             let mut attestation = fixture();
             attestation[field] = serde_json::json!("00");
-            let err = verify_fixture(&attestation, &[1])
+            let err = verify_fixture(&attestation)
                 .expect_err("a field the schema does not define is refused");
             assert!(format!("{err}").contains(field), "{field}: {err}");
         }
@@ -1300,7 +1238,7 @@ mod tests {
     fn a_claim_whose_text_is_not_its_template_is_refused() {
         let mut attestation = fixture();
         attestation["claims"]["no_coercion"]["statement"] = serde_json::json!("Something else.");
-        let err = verify_fixture(&attestation, &[1]).expect_err("altered claim text");
+        let err = verify_fixture(&attestation).expect_err("altered claim text");
         assert!(format!("{err}").contains("no_coercion"), "got: {err}");
     }
 
@@ -1327,14 +1265,7 @@ mod tests {
     fn verify_first_release(
         attestation: &serde_json::Value,
     ) -> Result<VerifiedAttestation, AppError> {
-        let bytes = serde_json::to_vec(attestation).unwrap();
-        verify_attestation_content(
-            &bytes,
-            &first_release(),
-            FIXTURE_FINGERPRINT,
-            42,
-            trust_root::SUPPORTED_ATTESTATION_SCHEMA_VERSIONS,
-        )
+        verify_against(attestation, &first_release())
     }
 
     #[test]
@@ -1365,50 +1296,22 @@ mod tests {
     }
 
     #[test]
-    fn schema_one_first_release_still_requires_every_standalone_claim() {
-        let mut attestation = first_release_fixture();
-        attestation["claims"]
-            .as_object_mut()
-            .unwrap()
-            .remove("manifest_reproduced");
-        let err = verify_first_release(&attestation).expect_err("a standalone claim is missing");
-        assert!(
-            format!("{err}").contains("missing required claim `manifest_reproduced`"),
-            "got: {err}"
-        );
-    }
-
-    #[test]
     fn the_content_check_holds_an_unsigned_document_to_the_client_rules() {
-        let made = serde_json::to_vec(&first_release_fixture()).unwrap();
-        check_attestation_content(&made, &first_release(), FIXTURE_FINGERPRINT)
-            .expect("the document release-tool writes for a first release");
+        let check = |document: &serde_json::Value| {
+            let bytes = serde_json::to_vec(document).unwrap();
+            check_attestation_content(&bytes, &first_release(), FIXTURE_FINGERPRINT)
+        };
         let mut attestation = first_release_fixture();
+        assert!(check(&attestation).unwrap().is_empty());
         attestation["claims"]
             .as_object_mut()
             .unwrap()
             .remove("manifest_reproduced");
-        let missing = serde_json::to_vec(&attestation).unwrap();
-        let err = check_attestation_content(&missing, &first_release(), FIXTURE_FINGERPRINT)
-            .expect_err("a standalone claim is missing");
-        assert!(
-            format!("{err}").contains("missing required claim `manifest_reproduced`"),
-            "got: {err}"
-        );
-    }
-
-    #[test]
-    fn schema_one_with_a_previous_release_requires_every_claim() {
-        for id in eidola_attestation::PREVIOUS_RELEASE_CLAIMS {
-            let mut attestation = fixture();
-            attestation["claims"].as_object_mut().unwrap().remove(*id);
-            let err = verify_fixture(&attestation, &[1])
-                .expect_err("a release that follows another makes every claim");
-            assert!(
-                format!("{err}").contains(&format!("missing required claim `{id}`")),
-                "{id}: {err}"
-            );
-        }
+        let unaffirmed = check(&attestation).unwrap();
+        assert_eq!(unaffirmed.len(), 1);
+        assert_eq!(unaffirmed[0].claim_id, "manifest_reproduced");
+        attestation["claims"]["no_coercion"]["statement"] = "Something else.".into();
+        assert!(check(&attestation).is_err());
     }
 
     fn synthesize_empty_trust() -> TrustedRoot {

@@ -7,14 +7,15 @@ const POLICY: &str = "1111111111111111111111111111111111111111111111111111111111
 
 fn index(n: u32) -> Value {
     json!({
-        "schema_version": 5, "version": format!("1.0.{n}"),
+        "schema_version": 6, "release_notes": "Notes.", "version": format!("1.0.{n}"),
         "git_tag": format!("v1.0.{n}"), "git_commit": format!("{n:040x}"),
         "released_at": "2026-11-30T00:00:00Z",
         "previous_release": {"version": format!("1.0.{}", n-1), "git_commit": format!("{:040x}", n-1)},
         "artifact_manifest": {"url": "manifest", "sigstore_bundle_url": "ci"},
         "human_attestations": [], "artifacts": {}, "release_signatures": [],
         "transition": {"artifact_manifest_sha256": "a".repeat(64),
-            "required_policy_sha256": POLICY, "installed_policy_sha256": POLICY},
+            "required_policy_sha256": POLICY, "installed_policy_sha256": POLICY,
+            "contents": {"notes_sha256": human_attestation::hex_encode(&sha2::Sha256::digest("Notes.")), "attestations": {}}},
     })
 }
 

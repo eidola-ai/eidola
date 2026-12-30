@@ -24,7 +24,8 @@ use eidola_app_core::updater::{self, Fetcher, VerifyOptions};
 /// same fixtures dir (so the URL→filename mapping is exercised).
 fn write_minimal_fixture(dir: &Path) {
     let release_json = r#"{
-        "schema_version": 1,
+        "schema_version": 6,
+        "release_notes": "Notes.",
         "version": "9.9.9",
         "git_commit": "9c3a000000000000000000000000000000000001",
         "git_tag": "v9.9.9",
@@ -40,14 +41,13 @@ fn write_minimal_fixture(dir: &Path) {
         }]
     }"#;
     let mut index: serde_json::Value = serde_json::from_str(release_json).unwrap();
-    index["schema_version"] = 5.into();
     index["human_attestations"][0]["ml_dsa_87_signature_url"] =
         "https://example.com/v9.9.9/attestation-test-attestant.ml-dsa-87.sig".into();
     index["artifacts"] = serde_json::json!({});
     index["release_signatures"] = serde_json::json!([]);
     index["previous_release"] = serde_json::json!({"version":"0.0.1", "git_commit":"a".repeat(40)});
     let policy = updater::ReleasePins::embedded().update_policy_sha256;
-    index["transition"] = serde_json::json!({"artifact_manifest_sha256":"a".repeat(64), "required_policy_sha256":policy, "installed_policy_sha256":policy});
+    index["transition"] = serde_json::json!({"artifact_manifest_sha256":"a".repeat(64), "required_policy_sha256":policy, "installed_policy_sha256":policy, "contents": eidola_attestation::trust_shapes::ReleaseContents::new("Notes.").unwrap()});
     std::fs::write(
         dir.join("release.json"),
         serde_json::to_vec(&index).unwrap(),
