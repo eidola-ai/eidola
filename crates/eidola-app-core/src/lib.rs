@@ -15,6 +15,7 @@ pub mod error;
 pub mod file_acl;
 #[cfg(feature = "desktop")]
 pub mod ipc;
+mod keyed;
 pub mod local_models;
 pub mod memory;
 pub mod model_catalog;
@@ -86,6 +87,7 @@ pub use direct_engine::EngineRefusal;
 pub use eidola_common::model_reference;
 pub use eidola_common::prompt_rules::ReasoningEffort;
 use error::{AppError, IssuerKeyRefusal};
+use keyed::CACHE_KEY_PLACEHOLDER;
 pub use local_models::{
     DetectedLocalModel, LoadRefusal, LocalModelFailure, LocalModelInfo, LocalModelIntegrity,
     LocalModelOrigin, LocalModelSource, LocalModelSpec, LocalModelStatus, LocalModelsState,
@@ -17826,58 +17828,8 @@ impl CacheClock {
     }
 }
 
-/// What a keyed request body carries in its `cache_key` member until the
-/// transport starts writing it: a well-formed key (32 zero bytes) of exactly a
-/// real key's length, so the body's length — and its `Content-Length` — is
-/// fixed before the key is chosen. Never sent: [`keyed_body`] replaces it.
-const CACHE_KEY_PLACEHOLDER: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-
-/// A keyed request's body, as the transport will write it: the serialized body
-/// with the lineage's key **claimed at the moment the transport first asks for
-/// the body's bytes** — after the connection is open, TLS is up and the peer's
-/// attestation has passed, which is when anything in the body can first be
-/// observed.
-///
-/// That is the one invariant the rotation rule needs: **a key is judged at the
-/// instant it becomes observable.** Judged earlier — when the request was
-/// prepared or built — a slow connection, a slow attestation, or a process
-/// suspended in between could carry a key past its idle TTL or maximum age
-/// before anyone saw it. And the claim stamps the lineage's use only then, so
-/// a request whose connection never opened (DNS, refused, a failed handshake
-/// or attestation) never asks for its body, claims nothing, and leaves the
-/// lineage's idle clock where it was; one that asked may have been delivered,
-/// and is counted at that instant.
-///
-/// **The claim is also what binds a client to a key** ([`client_pool`]). A
-/// request on a client that carries none yet claims as above, and the client
-/// is then bound to the key it was handed and kept for the lineage's later
-/// requests. A request on a client already bound may be handed only that key
-/// ([`db::ClaimOutcome::Moved`] otherwise), and a client whose key has moved,
-/// or whose lineage can no longer send, is retired, so the lineage's next key
-/// is claimed on a fresh client.
-///
-/// The body is one chunk of a length known up front ([`CACHE_KEY_PLACEHOLDER`]
-/// is a key's length), so it is sent with a `Content-Length` exactly as the
-/// unkeyed body is. If the lineage can no longer send
-/// ([`db::ClaimOutcome::Unsendable`]), its key has moved past the client
-/// carrying the request, or its key cannot be read or written, the body
-/// carries a fresh random key that is stored nowhere and used once — exactly
-/// as unlinkable as no key, and the same length. Only if the OS cannot supply
-/// randomness at all does the body fail, and the request with it.
+/// A keyed turn's body ([`keyed`]), its key claimed from the local database.
 fn keyed_body(prep: &TurnPrep, body: &serde_json::Value) -> (crate::transport::Body, usize) {
-    // Padded before the key goes in, which is the placeholder's length: the
-    // padding trails the value, so the member is found where it always was.
-    let mut bytes = wire_body(body, prep.padding());
-    // Object members serialize sorted, and `cache_key` sorts first among the
-    // body's members, so the first unescaped occurrence is the member itself
-    // (a message's text holding the same characters is escaped).
-    let needle = format!("\"cache_key\":\"{CACHE_KEY_PLACEHOLDER}\"");
-    let at = bytes
-        .windows(needle.len())
-        .position(|w| w == needle.as_bytes())
-        .expect("a keyed body carries the placeholder")
-        + "\"cache_key\":\"".len();
-    let len = bytes.len();
     let conn = prep.db_conn.clone();
     let space_id = prep.space_id.clone();
     let participant_id = prep.responder.participant_id.clone();
@@ -17893,7 +17845,7 @@ fn keyed_body(prep: &TurnPrep, body: &serde_json::Value) -> (crate::transport::B
     let client_slot = Arc::clone(&prep.client_slot);
     let pool = Arc::clone(&prep.pool);
     let lineage = prep.lineage.clone();
-    let chunk = async move {
+    keyed::KeyedBody::new(body, prep.padding()).claimed_by(async move {
         // The client sending this body: [`TurnPrep::send`] has chosen it by
         // now, and the transport asks for the body only once it is executing.
         let client = Arc::clone(&client_slot.lock().expect("turn client lock poisoned"));
@@ -17909,46 +17861,20 @@ fn keyed_body(prep: &TurnPrep, body: &serde_json::Value) -> (crate::transport::B
             clock.now_ms(),
         )
         .await;
-        let key = match claimed {
-            Ok(db::ClaimOutcome::Claimed(key, identity)) => {
-                *claimed_key.lock().expect("claimed key lock poisoned") = Some(identity);
-                if carrying.is_none()
-                    && client.bind(client_pool::Binding {
-                        lineage,
-                        key: identity,
-                        key_model: prefix_cache::key_model(&model, weights.as_deref()),
-                        scope,
-                    })
-                {
-                    pool.adopt(&client);
-                }
-                key
+        if claimed.is_err() {
+            eprintln!(
+                "warning: a turn's prefix-cache key could not be claimed; sending a one-use key"
+            );
+        }
+        pool.key_to_send(&client, carrying, claimed.ok(), &claimed_key, |key| {
+            client_pool::Binding {
+                lineage,
+                key,
+                key_model: prefix_cache::key_model(&model, weights.as_deref()),
+                scope,
             }
-            Ok(db::ClaimOutcome::Unsendable | db::ClaimOutcome::Moved) => {
-                if carrying.is_some() {
-                    pool.evict(&client);
-                }
-                one_use_key()?
-            }
-            Err(_) => {
-                eprintln!(
-                    "warning: a turn's prefix-cache key could not be claimed; sending a one-use key"
-                );
-                one_use_key()?
-            }
-        };
-        bytes[at..at + CACHE_KEY_PLACEHOLDER.len()].copy_from_slice(key.as_str().as_bytes());
-        Ok::<_, std::io::Error>(bytes::Bytes::from(bytes))
-    };
-    (transport::deferred_body(chunk), len)
-}
-
-/// A key stored nowhere and sent once: what a keyed body carries when its
-/// lineage cannot (or can no longer) hold one.
-fn one_use_key() -> Result<prefix_cache::CacheKey, std::io::Error> {
-    prefix_cache::mint()
-        .map(|bytes| prefix_cache::CacheKey::from_bytes(&bytes))
-        .ok_or_else(|| std::io::Error::other("the operating system supplied no randomness"))
+        })
+    })
 }
 
 /// The answer a continuation extends, and how the request asks for it.
@@ -25372,6 +25298,14 @@ impl Padding {
             Padding::Node => Some(eidola_common::engine_protocol::MAX_REQUEST_BODY_BYTES),
         }
     }
+
+    /// `bytes`, a JSON text, with this padding's trailing spaces.
+    fn pad(self, bytes: Vec<u8>) -> Vec<u8> {
+        match self.limit() {
+            Some(limit) => eidola_common::stream_shape::pad_request_body(bytes, limit),
+            None => bytes,
+        }
+    }
 }
 
 /// `body` as the bytes a chat request carries: padded with trailing spaces to
@@ -25384,10 +25318,7 @@ impl Padding {
 /// Local engines and external backends are sent the body as it is.
 pub(crate) fn wire_body(body: &serde_json::Value, padding: Padding) -> Vec<u8> {
     let bytes = serde_json::to_vec(body).expect("a JSON value serializes");
-    match padding.limit() {
-        Some(limit) => eidola_common::stream_shape::pad_request_body(bytes, limit),
-        None => bytes,
-    }
+    padding.pad(bytes)
 }
 
 /// `request` with `body` as its JSON, padded ([`wire_body`]) as `padding`
@@ -26996,7 +26927,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                assert!(matches!(claimed, db::ClaimOutcome::Claimed(..)));
+                assert!(matches!(claimed, prefix_cache::ClaimOutcome::Claimed(..)));
                 let mut rows = conn
                     .query(
                         "SELECT key_bytes FROM prefix_cache_key WHERE space_id = ?1",

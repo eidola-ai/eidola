@@ -356,6 +356,24 @@ pub(crate) fn declaration(
     )
 }
 
+/// What a claim hands the request being written.
+pub(crate) enum ClaimOutcome {
+    /// The lineage's key — reused, or freshly minted and stored — and which
+    /// of the lineage's keys it is.
+    Claimed(CacheKey, KeyIdentity),
+    /// The lineage can no longer send: it was forgotten or retired after the
+    /// request was prepared, or its participant answers there with another
+    /// model than the request's. Nothing was stored, and the request carries
+    /// no key of the lineage's.
+    Unsendable,
+    /// The request goes out on a client that carries one of the lineage's
+    /// keys (`crate::client_pool`), and that key is no longer the one the
+    /// rotation rule would send: nothing was stored or stamped, and the
+    /// request carries no key of the lineage's. The lineage's next key is
+    /// minted on a fresh client, so no connection carries two keys.
+    Moved,
+}
+
 /// 32 fresh bytes from the operating system's CSPRNG, or `None` when it
 /// cannot supply them — in which case the turn sends no key at all rather
 /// than a weaker one.
