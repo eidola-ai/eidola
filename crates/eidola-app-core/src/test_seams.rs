@@ -34,11 +34,13 @@ pub enum Window {
     ReportPersist,
     /// After a regeneration resolved its target, before it claims the item.
     RegenerationClaim,
+    /// Between a turn reading its backend's row and opening its route from it.
+    TurnRoute,
     /// Between a proxied request's settings snapshot and the read that
     /// authorizes it.
     ProxyResolve,
-    /// Between the read that authorized a proxy action and the action, an
-    /// engine start or a catalog scan.
+    /// Between the read that authorized a proxy action and the action, a
+    /// route's opening or a catalog scan.
     ProxyAuthorized,
     /// Before and after a summary request is admitted.
     SummaryRequest,

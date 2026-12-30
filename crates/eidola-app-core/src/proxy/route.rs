@@ -15,10 +15,11 @@
 //! person's tool asked for it, and the Record is where that person goes to see
 //! what left this machine.
 //!
-//! So the split is: **resolution is shared verbatim**
-//! ([`crate::Inner::resolve_utility_target`] — pure, no engine start, no
-//! network, so an unresolvable reference degrades before anything is started)
-//! and **opening is this module's own**.
+//! So the split is: **opening is shared** ([`crate::Inner::open_route`]), and
+//! **resolution is this module's own** ([`Inner::resolve_proxy_target`]),
+//! because the row has to be read together with the permission to use it. That
+//! row is what the opener acts on: an id that has come to name another backend
+//! since is not looked up again ([`Target`]).
 //!
 //! ## Two allowlists, one rule
 //!
@@ -52,12 +53,11 @@ use crate::keyed::{CACHE_KEY_PLACEHOLDER, KeyedBody};
 use crate::peer_read::MAX_RESPONSE_BYTES;
 use crate::prefix_cache::{CacheScope, KeyIdentity, ResumePoint};
 use crate::proxy_cache::{ProxyCacheStore, ProxyLineage};
-use crate::route::Catalog;
-use crate::transport::Purpose;
+use crate::route::{Catalog, Opening, Requester, Route, Target, Upstream};
 use crate::whole_answer::WholeAnswer;
 use crate::{
     ChargePricing, EidolaResolved, EventScan, Inner, ModelInfo, backends, client_pool, db,
-    is_event_stream, local_models, now_ms, parse_server_error_message,
+    is_event_stream, local_models, now_ms,
 };
 use eidola_common::engine_protocol::{CACHED_PREFIX_MEMBER, CachedPrefix};
 
@@ -377,9 +377,9 @@ impl StreamDelivery {
 ///
 /// **Including the ones nobody wrote here.** An enumeration is only true if
 /// nothing underneath it adds a header of its own, so a proxied route's client
-/// is built for [`Purpose::Proxy`], which sets no `User-Agent`. What is left on
-/// the wire besides this list is HTTP's own framing (`Host`,
-/// `Content-Length`): the protocol, not a fact about this app.
+/// is built for [`crate::transport::Purpose::Proxy`], which sets no
+/// `User-Agent`. What is left on the wire besides this list is HTTP's own
+/// framing (`Host`, `Content-Length`): the protocol, not a fact about this app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpstreamHeaders {
     /// `Some` iff the route carries an external backend's key, or a direct
@@ -712,63 +712,25 @@ enum ProxyThinking {
 }
 
 impl ProxyThinking {
-    fn of_route(kind: backends::BackendKind, renders: bool) -> Self {
-        match (kind, renders) {
-            (_, true) => ProxyThinking::Rendered,
-            (backends::BackendKind::OpenAi, false) => ProxyThinking::Forwarded,
+    fn of_route(route: &Route) -> Self {
+        match &route.upstream {
+            Upstream::OpenAi { .. } => ProxyThinking::Forwarded,
+            _ if route.architecture().is_some() => ProxyThinking::Rendered,
             _ => ProxyThinking::Refused,
         }
     }
 }
 
-/// An opened, **recording** route: everything one HTTP call needs, plus the
-/// forensic identity of where it is going.
+/// An opened route as a proxied request takes it.
 struct ProxyRoute {
-    client: crate::transport::Client,
-    base_url: String,
-    /// The model id the backend's own API expects.
-    wire_model: String,
-    /// The canonical `<model>@<backend>` string the caller named.
-    canonical: String,
-    backend_id: String,
-    /// How its requests' bodies are padded ([`crate::wire_body`]): to a
-    /// size bucket on an Eidola route.
-    padding: crate::Padding,
-    /// `(prompt_rate, completion_rate, scale_factor)` — `Some` only for a
-    /// route that bills.
-    pricing: Option<ChargePricing>,
-    /// An external backend's own bearer key, when it has one.
-    external_auth: Option<String>,
-    /// The largest completion the backend declares this model may be asked
-    /// for; `None` when nothing was declared, which is never read as a zero.
-    declared_max_output: Option<u64>,
-    /// The architecture an Eidola route's catalog row names, whose prompt
-    /// rules ([`eidola_common::prompt_rules`]) a request is held to before it
-    /// pays; `None` on a route that judges requests by its own rules.
-    architecture: Option<eidola_common::architecture::Architecture>,
-    /// Held for the life of the call so the engine is not evicted underneath
-    /// it.
-    #[allow(dead_code)]
-    engine_lease: Option<local_models::EngineLease>,
-    /// The client a keyed request's lineage sends on ([`client_pool`]): its
-    /// pooled one while the lineage's key holds, otherwise a fresh one that
-    /// binds to the key its request claims. `None` for every other route,
-    /// which builds its own client with an attestation observer.
-    turn_client: Option<Arc<client_pool::TurnClient>>,
-    /// What a `turn_client` route needs to replace its client.
-    keyed_eidola: Option<KeyedEidola>,
+    /// Where it goes.
+    to: Route,
+    /// The client its next request goes out on: its lineage's pooled one
+    /// while the lineage's key holds ([`client_pool`]), or one of its own.
+    client: Arc<client_pool::TurnClient>,
     /// The request's prefix-cache lineage and key scope, when it is sent
     /// under a key.
     cache: Option<RouteCache>,
-    /// A direct engine's route: the weights every request names, its token,
-    /// and what each response's connection must have attested
-    /// ([`crate::direct_engine::EngineRoute`]).
-    engine: Option<Arc<crate::direct_engine::EngineRoute>>,
-}
-
-/// The Eidola backend a `turn_client` route talks to, as it was resolved.
-struct KeyedEidola {
-    eidola: EidolaResolved,
 }
 
 /// A keyed request's prefix-cache scope and everything its claim needs
@@ -812,10 +774,8 @@ impl ProxyRoute {
     /// fee, and is never replayed; the lineage's next request reads the
     /// catalog again.
     fn forget_kept_catalog(&self, status: http::StatusCode) {
-        if !status.is_success()
-            && let Some(client) = &self.turn_client
-        {
-            client.forget_catalog();
+        if !status.is_success() {
+            self.client.forget_catalog();
         }
     }
 
@@ -824,10 +784,10 @@ impl ProxyRoute {
     /// `None` for a backend whose stream carries no padding, which may be
     /// silent while it works and is waited on while its caller waits.
     fn silence_bound(&self) -> Option<std::time::Duration> {
-        match (&self.engine, &self.pricing) {
-            (Some(engine), _) => Some(engine.liveness.idle),
-            (None, Some(_)) => Some(gateway_stream_idle()),
-            (None, None) => None,
+        match &self.to.upstream {
+            Upstream::Engine { node, .. } => Some(node.liveness.idle),
+            Upstream::Gateway { .. } => Some(gateway_stream_idle()),
+            Upstream::Local { .. } | Upstream::OpenAi { .. } => None,
         }
     }
 
@@ -838,19 +798,17 @@ impl ProxyRoute {
     /// the caller's departure ends the read and an engine's whole exchange is
     /// bounded already.
     fn body_silence_bound(&self) -> Option<std::time::Duration> {
-        match (&self.engine, &self.pricing) {
-            (None, Some(_)) => Some(gateway_stream_idle()),
+        match &self.to.upstream {
+            Upstream::Gateway { .. } => Some(gateway_stream_idle()),
             _ => None,
         }
     }
 
     /// How a blocking answer is read: [`WholeAnswer::Padded`] for the
     /// gateway's assembled stream, so a stopped gateway ends the read.
-    fn whole(&self, whole: WholeAnswer) -> WholeAnswer {
-        match whole {
-            WholeAnswer::Assembled if self.pricing.is_some() => {
-                WholeAnswer::Padded(gateway_stream_idle())
-            }
+    fn whole(&self) -> WholeAnswer {
+        match self.to.upstream.whole_answer() {
+            WholeAnswer::Assembled => WholeAnswer::Padded(gateway_stream_idle()),
             other => other,
         }
     }
@@ -1026,7 +984,7 @@ impl Inner {
     async fn resolve_proxy_target(
         &self,
         model_ref: &str,
-    ) -> Result<(crate::utility::UtilityTarget, local_models::EngineEpoch), AppError> {
+    ) -> Result<(Target, local_models::EngineEpoch), AppError> {
         // The gap this stages is the one the doc above is about: a settings
         // snapshot is already in hand, and the read below is what decides.
         self.pause(Window::ProxyResolve).await;
@@ -1042,377 +1000,191 @@ impl Inner {
                 model: model_ref.to_string(),
             });
         };
-        Ok((
-            crate::utility::utility_target_for(backend, mref, "proxy")?,
-            epoch,
-        ))
+        Ok((Target::new(backend, mref)?, epoch))
     }
 
-    /// Open the route: lease or start the engine, build the client, verify and
-    /// **record** the attestation, read the catalog's pricing when the call
-    /// bills.
-    async fn open_proxy_route(
-        &self,
-        target: &crate::utility::UtilityTarget,
-        epoch: local_models::EngineEpoch,
-        request: &ProxyChatRequest,
-    ) -> Result<ProxyRoute, AppError> {
-        let backend = &target.backend;
-        match target.kind {
-            backends::BackendKind::Local => {
-                // The gap this stages: the backend can be disabled, and enabled
-                // again, after its row authorized this request.
-                self.pause(Window::ProxyAuthorized).await;
-                // Leased only while this request's authorization stands
-                // (`lease_authorized_engine`).
-                let leased = self.local.lease_authorized_engine(&target.model, epoch);
-                let (engine_url, engine_auth, lease) = match leased {
-                    // The change gate, as a turn passes it: a model whose file
-                    // went missing or changed refuses before anything is sent,
-                    // although an engine is serving it. (A load passes the
-                    // gate itself.)
-                    Some(leased) => {
-                        self.gate_local_model_for_turn(&target.model).await?;
-                        (leased.url, leased.secret.bearer(), leased.lease)
-                    }
-                    None => {
-                        // The exposure setting is a *permission to start an
-                        // engine*, so it is enforced here rather than only in
-                        // the listing: a tool that names a model the listing
-                        // withheld must not be able to start it anyway.
-                        //
-                        // **And it is read here, at the branch that acts on
-                        // it.** A `ProxySettings` snapshot taken when the
-                        // request arrived says what the permission was a whole
-                        // resolve-and-catalog ago; a reader who takes the
-                        // permission back in that window would still have a
-                        // subprocess started on their machine, which is the one
-                        // thing the setting exists to prevent. Same rule as the
-                        // backend's own exposure (`db::exposed_backend`): the
-                        // read that authorizes is the read that decides.
-                        if self.proxy_local_exposure().await? == LocalExposure::Loaded {
-                            return Err(AppError::ModelUnavailable {
-                                model: target.canonical.clone(),
-                            });
-                        }
-                        // **The backend's own exposure is read here too, for
-                        // the same reason.** `enabled` retires the backend's
-                        // engines and bumps its epoch, so the load and the
-                        // lease already refuse a withdrawn one; the proxy's
-                        // exposure of the backend moves nothing of the kind, so
-                        // the row the request was authorized with is a stale
-                        // licence to start a subprocess. One read of the
-                        // exposed row answers it, at the decision.
-                        {
-                            let conn = self.db_conn().await?;
-                            if db::exposed_backend(&conn, &backend.id).await?.is_none() {
-                                return Err(AppError::ModelUnavailable {
-                                    model: target.canonical.clone(),
-                                });
-                            }
-                        }
-                        self.load_authorized_engine(&target.model, epoch).await?;
-                        self.local
-                            .lease_authorized_engine(&target.model, epoch)
-                            .map(|leased| (leased.url, leased.secret.bearer(), leased.lease))
-                            .ok_or_else(|| AppError::LocalEngine {
-                                failure: crate::LocalModelFailure::EngineLoadStopped {
-                                    message: format!(
-                                        "`{}` was unloaded while starting",
-                                        target.canonical
-                                    ),
-                                },
-                            })?
-                    }
-                };
-                Ok(ProxyRoute {
-                    client: self.plain_client(Purpose::Proxy)?,
-                    base_url: engine_url,
-                    wire_model: target.canonical.clone(),
-                    canonical: target.canonical.clone(),
-                    backend_id: backend.id.clone(),
-                    padding: crate::Padding::None,
-                    pricing: None,
-                    // The engine's own key, never the reader's tool's.
-                    external_auth: Some(engine_auth),
-                    declared_max_output: None,
-                    architecture: None,
-                    engine_lease: Some(lease),
-                    turn_client: None,
-                    keyed_eidola: None,
-                    cache: None,
-                    engine: None,
-                })
-            }
-            backends::BackendKind::OpenAi => {
-                let base_url = backend
-                    .base_url
-                    .clone()
-                    .ok_or_else(|| AppError::NotConfigured {
-                        message: format!("backend `{}` has no base URL", backend.id),
-                    })?;
-                let client = self.external_client(backend, Purpose::Proxy).await?;
-                Ok(ProxyRoute {
-                    client,
-                    base_url,
-                    wire_model: target.model.clone(),
-                    canonical: target.canonical.clone(),
-                    backend_id: backend.id.clone(),
-                    padding: crate::Padding::None,
-                    pricing: None,
-                    external_auth: backend.api_key.as_ref().map(|k| format!("Bearer {k}")),
-                    declared_max_output: None,
-                    architecture: None,
-                    engine_lease: None,
-                    turn_client: None,
-                    keyed_eidola: None,
-                    cache: None,
-                    engine: None,
-                })
-            }
-            backends::BackendKind::Eidola => {
-                // The same gap for an Eidola route: the authorized row is in
-                // hand, and everything below — the address, the pins, a direct
-                // engine's token — is read from it, never from the id again.
-                self.pause(Window::ProxyAuthorized).await;
-                let db_conn = self.db_conn().await?;
-                let eidola = EidolaResolved::from_row(
-                    &backend.id,
-                    Some(backend),
-                    &crate::backends::network(&db_conn).await?,
-                )?;
-                // **A request that may be sent under a prefix-cache key goes
-                // out on its lineage's client**, as a turn's does, to a
-                // gateway or a direct engine alike.
-                if let Some((lineage, cache_epoch)) = request.caller.as_ref().and_then(|caller| {
-                    ProxyLineage::of(
-                        &caller.key_id,
-                        caller.auto_prompt_cache,
-                        &backend.id,
-                        &target.canonical,
-                        request.prompt_cache_key.as_deref(),
-                        request.effective_tool_schemas(),
-                        &request.messages,
-                    )
-                    .map(|lineage| (lineage, caller.epoch))
-                }) {
-                    return Box::pin(self.open_keyed_eidola_route(
-                        target,
-                        eidola,
-                        &db_conn,
-                        lineage,
-                        cache_epoch,
-                    ))
-                    .await;
-                }
-                // Its own isolation group, which carries its catalog fetch
-                // and nothing kept for another request
-                // ([`Self::open_keyed_eidola_route`]).
-                let client = self.build_client(&eidola).await?;
-                // **The same deadline the listing takes.** Opening a route is
-                // its own catalog fetch — pricing has to be read before a hold
-                // can be computed — and it sat outside every bound: an endpoint
-                // that accepted the connection and then said nothing left the
-                // completion, and the proxy connection behind it, pending for
-                // ever without the chat request ever being made. One deadline
-                // per catalog read, wherever the read happens.
-                let catalog = match tokio::time::timeout(
-                    model_list_timeout() + eidola.connection_allowance(),
-                    self.read_catalog(&eidola, &client),
-                )
-                .await
-                {
-                    Ok(catalog) => catalog?,
-                    Err(_) => {
-                        return Err(AppError::Network {
-                            message: format!(
-                                "`{}` did not answer its model catalog in time",
-                                backend.id
-                            ),
-                        });
-                    }
-                };
-                let selected =
-                    self.select_model(&catalog, &backend.id, &target.model, &target.canonical)?;
-                let entry = selected.entry;
-                let engine_route = catalog.engine.clone();
-                Ok(ProxyRoute {
-                    client,
-                    base_url: eidola.base_url.clone(),
-                    wire_model: selected.wire_model,
-                    canonical: target.canonical.clone(),
-                    backend_id: backend.id.clone(),
-                    padding: crate::Padding::of_route(true, engine_route.is_some()),
-                    pricing: selected.pricing,
-                    external_auth: engine_route.as_ref().map(|route| route.bearer()),
-                    declared_max_output: entry.max_output_tokens,
-                    architecture: entry.architecture(),
-                    engine_lease: None,
-                    turn_client: None,
-                    keyed_eidola: None,
-                    cache: None,
-                    engine: engine_route,
-                })
-            }
-        }
-    }
-
-    /// Open an Eidola route for a request that may be sent under a
-    /// prefix-cache key: one whose caller named a cache key, or whose proxy
-    /// key keys requests that name none ([`ProxyLineage::of`]).
+    /// Open the route of a request its target authorized.
     ///
-    /// **Its requests go out on the lineage's client** ([`client_pool`]): the
-    /// pooled one while the lineage's key holds under this configuration, and
-    /// otherwise a fresh one, which the request's claim binds to the key it
-    /// is handed. So a lineage's requests share one isolation group, its
-    /// connections and (over Tor or a SOCKS pool) one circuit or proxy, while
-    /// they share a key, and no others ride it. The catalog fetch rides it
-    /// too, as a turn's does, and a gateway's catalog is kept on the client
-    /// for the lineage's next requests ([`KEPT_CATALOG_FOR`]).
+    /// **A request that may be sent under a prefix-cache key goes out on its
+    /// lineage's client** ([`client_pool`]), as a turn's does: one whose
+    /// caller named a cache key, or whose proxy key keys requests that name
+    /// none ([`ProxyLineage::of`]), to a gateway or a direct engine alike. So
+    /// a lineage's requests share one isolation group, its connections and
+    /// (over Tor or a SOCKS pool) one circuit or proxy, while they share a
+    /// key, and no others ride it. The catalog fetch rides it too.
     ///
     /// An unkeyed request keeps nothing: it opens an isolation group of its
     /// own, and fetches the catalog over it. A catalog shared between such
     /// requests would make a connection that skipped the fetch a sign that
     /// the same client asked moments before.
-    ///
-    /// Whether the request is keyed is known only from the catalog: a model
-    /// that declares no prefix cache is sent no key, on a client of its own
-    /// rather than the lineage's.
-    async fn open_keyed_eidola_route(
+    async fn open_proxy_route(
         &self,
-        target: &crate::utility::UtilityTarget,
-        eidola: EidolaResolved,
-        db_conn: &turso::Connection,
-        lineage: ProxyLineage,
-        cache_epoch: u64,
+        target: &Target,
+        epoch: local_models::EngineEpoch,
+        request: &ProxyChatRequest,
     ) -> Result<ProxyRoute, AppError> {
-        let backend = &target.backend;
-        let pooled = self
-            .client_pool
-            .checkout(
-                &client_pool::Lineage::Proxy(lineage.clone()),
-                &self.client_identity(&eidola),
-                db_conn,
+        // The gap this stages: the authorized row is in hand, and its id can
+        // be disabled, or come to name another backend, before anything acts
+        // on it.
+        self.pause(Window::ProxyAuthorized).await;
+        let conn = self.db_conn().await?;
+        let keyed = request
+            .caller
+            .as_ref()
+            .filter(|_| target.kind == backends::BackendKind::Eidola)
+            .and_then(|caller| {
+                ProxyLineage::of(
+                    &caller.key_id,
+                    caller.auto_prompt_cache,
+                    &target.backend.id,
+                    &target.canonical,
+                    request.prompt_cache_key.as_deref(),
+                    request.effective_tool_schemas(),
+                    &request.messages,
+                )
+                .map(|lineage| (lineage, caller.epoch))
+            });
+        let pooled = keyed
+            .as_ref()
+            .map(|(lineage, _)| client_pool::Lineage::Proxy(lineage.clone()));
+        let opening = Opening {
+            by: Requester::Proxy(epoch),
+            lineage: pooled.as_ref(),
+        };
+        let (to, mut client) = Box::pin(self.open_route(&conn, target, opening)).await?;
+        let cache = keyed.and_then(|(lineage, epoch)| {
+            Some(RouteCache {
+                lineage,
+                scope: to.cache_scope()?,
+                key_model: to.key_model(),
+                // The epoch the caller was authenticated at, not now: a
+                // withdrawal while the body uploaded or the catalog was read
+                // has already forgotten this lineage, and must not see it
+                // claimed again (`ProxyCaller::epoch`).
+                epoch,
+                context_length: to.context_length(),
+                store: Arc::clone(&self.proxy_cache),
+                pool: Arc::clone(&self.client_pool),
+                clock: self.cache_clock.clone(),
+                claimed: Arc::new(Mutex::new(None)),
+            })
+        });
+        // Whether the request is keyed is known only from the catalog: one
+        // that turns out to carry no key never rides a client bound to one.
+        if cache.is_none()
+            && client.carrying().is_some()
+            && let Some(listed) = to.upstream.listed()
+        {
+            client = self.fresh_turn_client(&listed.eidola).await?;
+        }
+        Ok(ProxyRoute { to, client, cache })
+    }
+
+    /// Lease `target`'s engine for a proxied request, **only while the
+    /// authorization it was resolved under stands**
+    /// (`LocalRuntime::lease_authorized_engine`), starting it when the reader
+    /// permits a tool to.
+    pub(crate) async fn lease_for_proxy(
+        &self,
+        target: &Target,
+        epoch: local_models::EngineEpoch,
+    ) -> Result<local_models::LeasedEngine, AppError> {
+        // The change gate, as a turn passes it: a model whose file went
+        // missing or changed refuses before anything is sent, although an
+        // engine is serving it. (A load passes the gate itself.)
+        if let Some(leased) = self.local.lease_authorized_engine(&target.model, epoch) {
+            self.gate_local_model_for_turn(&target.model).await?;
+            return Ok(leased);
+        }
+        // **Whether a tool may start an engine is read here, at the branch
+        // that acts on it**, and not in the listing or from a snapshot taken
+        // when the request arrived: a reader who took the permission back
+        // since must not have a subprocess started on their machine. The
+        // local exposure setting is one half of it, and the backend's own
+        // exposure the other, whose withdrawal moves no epoch.
+        let exposed = self.proxy_local_exposure().await? != LocalExposure::Loaded && {
+            let conn = self.db_conn().await?;
+            db::exposed_backend(&conn, &target.backend.id)
+                .await?
+                .is_some()
+        };
+        if !exposed {
+            return Err(AppError::ModelUnavailable {
+                model: target.canonical.clone(),
+            });
+        }
+        self.load_authorized_engine(&target.model, epoch).await?;
+        self.local
+            .lease_authorized_engine(&target.model, epoch)
+            .ok_or_else(|| crate::route::engine_unloaded(target))
+    }
+
+    /// The catalog a proxied request is priced and pinned by, **waited for
+    /// only as long as every other catalog read here** ([`model_list_timeout`]):
+    /// an endpoint that accepted the connection and then said nothing would
+    /// otherwise hold the completion, and the proxy connection behind it, for
+    /// ever.
+    ///
+    /// For a request of a lineage (`keep`), a gateway's catalog is fetched
+    /// once for the lineage's client and kept on it ([`KEPT_CATALOG_FOR`]), so
+    /// it goes out only over the isolation group the lineage's requests
+    /// already share. A kept one that would refuse this model is not trusted
+    /// to: the model may have come back, so it is fetched again, and a refusal
+    /// (and its announcement) only ever comes from that fresh read
+    /// ([`Inner::catalog_entry_for_new_work`]).
+    pub(crate) async fn catalog_for_proxy(
+        &self,
+        eidola: &EidolaResolved,
+        client: &client_pool::TurnClient,
+        target: &Target,
+        keep: bool,
+    ) -> Result<Catalog, AppError> {
+        let keep = keep && eidola.role == backends::EidolaRole::Gateway;
+        if keep
+            && let Some(models) = client.kept_catalog(self.cache_clock.now_ms(), kept_catalog_ms())
+            && crate::catalog_notice::entry_for_new_work(
+                &models.data,
+                &target.model,
+                &target.canonical,
             )
-            .await;
-        let mut client = match pooled {
-            Some(client) => client,
-            None => self.fresh_turn_client(&eidola).await?,
-        };
-        // **A gateway's catalog is fetched once for the lineage's client and
-        // kept on it** ([`KEPT_CATALOG_FOR`]), so it goes out only over the
-        // isolation group the lineage's requests already share. A kept one
-        // that would refuse this model is not trusted to: the model may have
-        // come back, so it is fetched again, and a refusal (and its
-        // announcement) only ever comes from that fresh read
-        // ([`Inner::catalog_entry_for_new_work`]).
-        let kept = match eidola.role {
-            crate::backends::EidolaRole::Gateway => client
-                .kept_catalog(self.cache_clock.now_ms(), kept_catalog_ms())
-                .filter(|models| {
-                    crate::catalog_notice::entry_for_new_work(
-                        &models.data,
-                        &target.model,
-                        &target.canonical,
-                    )
-                    .is_ok()
-                }),
-            crate::backends::EidolaRole::Engine => None,
-        };
-        // **The same deadline every other catalog read takes.** A direct
-        // engine says which weights it serves instead, over the same client.
-        let listed = async {
-            if let Some(models) = kept {
-                return Ok(Catalog {
-                    models,
-                    engine: None,
-                });
-            }
-            let catalog = self.read_catalog(&eidola, client.client()).await?;
-            if catalog.engine.is_none() {
-                client.keep_catalog(Arc::clone(&catalog.models), self.cache_clock.now_ms());
-            }
-            Ok::<_, AppError>(catalog)
-        };
-        let catalog = match tokio::time::timeout(
+            .is_ok()
+        {
+            return Ok(Catalog {
+                models,
+                engine: None,
+            });
+        }
+        let catalog = tokio::time::timeout(
             model_list_timeout() + eidola.connection_allowance(),
-            listed,
+            self.read_catalog(eidola, client.client()),
         )
         .await
-        {
-            Ok(fetched) => fetched?,
-            Err(_) => {
-                return Err(AppError::Network {
-                    message: format!("`{}` did not answer its model catalog in time", backend.id),
-                });
-            }
-        };
-        let selected =
-            self.select_model(&catalog, &backend.id, &target.model, &target.canonical)?;
-        let entry = selected.entry;
-        let engine_route = catalog.engine.clone();
-        let cache = entry.declared_prompt_cache().map(|policy| RouteCache {
-            lineage,
-            scope: CacheScope {
-                policy,
-                trust_domain: eidola.cache_trust_domain(),
-                backend_id: eidola.backend_id.clone(),
-            },
-            // Bound to the weights the request names, as a turn's key is: a
-            // followed tag that moves is another model to its key.
-            key_model: crate::prefix_cache::key_model(
-                &target.canonical,
-                selected.sha256.as_deref(),
+        .map_err(|_| AppError::Network {
+            message: format!(
+                "`{}` did not answer its model catalog in time",
+                eidola.backend_id
             ),
-            // The epoch the caller was authenticated at, not now: a
-            // withdrawal while the body uploaded or the catalog was read has
-            // already forgotten this lineage, and must not see it claimed
-            // again (`ProxyCaller::epoch`).
-            epoch: cache_epoch,
-            context_length: entry.context_length,
-            store: Arc::clone(&self.proxy_cache),
-            pool: Arc::clone(&self.client_pool),
-            clock: self.cache_clock.clone(),
-            claimed: Arc::new(Mutex::new(None)),
-        });
-        // A request that turns out to carry no key never rides a client bound
-        // to one: only the catalog fetch of its own lineage did.
-        if cache.is_none() && client.carrying().is_some() {
-            client = self.fresh_turn_client(&eidola).await?;
+        })??;
+        if keep {
+            client.keep_catalog(Arc::clone(&catalog.models), self.cache_clock.now_ms());
         }
-        Ok(ProxyRoute {
-            client: client.client().clone(),
-            base_url: eidola.base_url.clone(),
-            wire_model: selected.wire_model,
-            canonical: target.canonical.clone(),
-            backend_id: backend.id.clone(),
-            padding: crate::Padding::of_route(true, engine_route.is_some()),
-            // A direct engine bills nothing; its token is its authorization.
-            pricing: selected.pricing,
-            external_auth: engine_route.as_ref().map(|route| route.bearer()),
-            declared_max_output: entry.max_output_tokens,
-            architecture: entry.architecture(),
-            engine_lease: None,
-            turn_client: Some(client),
-            keyed_eidola: Some(KeyedEidola { eidola }),
-            cache,
-            engine: engine_route,
-        })
+        Ok(catalog)
     }
 
     /// Make sure a keyed route's client may carry its next request, and give
     /// the route a fresh one when it may not ([`client_pool::ClientPool::
     /// may_carry`]): a pooled client whose key was replaced, has gone idle
     /// past its limit or is due to rotate, or one retired by a trust change.
-    /// A no-op for every other route.
+    /// A no-op for a route to a plain backend.
     async fn ready_keyed_client(
         &self,
         route: &mut ProxyRoute,
         db_conn: &turso::Connection,
     ) -> Result<(), AppError> {
-        let (Some(current), Some(keyed)) = (&route.turn_client, &route.keyed_eidola) else {
+        let Some(listed) = route.to.upstream.listed() else {
             return Ok(());
         };
+        let current = &route.client;
         #[cfg(feature = "test-support")]
         if self
             .test
@@ -1442,9 +1214,7 @@ impl Inner {
             return Ok(());
         }
         self.client_pool.evict(current);
-        let fresh = self.fresh_turn_client(&keyed.eidola).await?;
-        route.client = fresh.client().clone();
-        route.turn_client = Some(fresh);
+        route.client = self.fresh_turn_client(&listed.eidola).await?;
         Ok(())
     }
 
@@ -1614,10 +1384,10 @@ impl Inner {
                 .map_err(|refusal| AppError::UnsupportedRequest { refusal })?;
             }
             let route = inner.open_proxy_route(&target, epoch, &asked).await?;
-            Ok::<_, AppError>((target, route))
+            Ok::<_, AppError>(route)
         });
         let opened = unless_caller_leaves(caller, None, &mut opening).await;
-        let (target, route) = match opened {
+        let route = match opened {
             Some(Ok(opened)) => opened?,
             Some(Err(join)) => {
                 return Err(AppError::Network {
@@ -1650,7 +1420,7 @@ impl Inner {
         // rest of what it is sent. Anywhere else it would be dropped: a local
         // engine's template, or an Eidola catalog row that names no
         // architecture, says nothing of what it renders.
-        let thinking = ProxyThinking::of_route(target.kind, route.architecture.is_some());
+        let thinking = ProxyThinking::of_route(&route.to);
         for (name, sent, taken) in [
             (
                 "enable_thinking",
@@ -1671,15 +1441,14 @@ impl Inner {
                 }));
             }
         }
-        let max_completion_tokens =
-            Self::proxy_completion_budget(request, route.declared_max_output);
+        let max_completion_tokens = Self::proxy_completion_budget(request, route.to.max_output());
         // A non-streamed completion from a backend that answers chat only as
         // a stream asks it for one, assembled into the answer
         // (`whole_answer`).
-        let whole = WholeAnswer::for_route(target.kind, route.engine.as_deref());
+        let whole = route.to.upstream.whole_answer();
         let mut body = Self::proxy_request_body(
             request,
-            &route.wire_model,
+            &route.to.wire_model,
             max_completion_tokens,
             stream || whole.streams(),
         );
@@ -1694,23 +1463,23 @@ impl Inner {
         // **Judged before anything is spent**: on an Eidola route, the body
         // as the gateway and its node read it, then by the rules the route's
         // model refuses by.
-        if let Some(limit) = route.padding.limit() {
+        if let Some(limit) = route.to.upstream.padding().limit() {
             super::contract::hold_to_contract(
                 &mut body,
                 request.unknown_members_mode(),
                 limit,
-                route.pricing.is_some(),
+                route.to.upstream.pricing().is_some(),
             )
             .map_err(refused)?;
         }
-        if let Some(architecture) = route.architecture {
+        if let Some(format) = route.to.prompt_format() {
             request
-                .check_prompt_rules(architecture.prompt_format(), &body)
+                .check_prompt_rules(format, &body)
                 .map_err(|refusal| refused(refusal.into()))?;
         }
         // A node answers only a stream carrying its usage; a caller that did
         // not ask for usage is not sent it ([`engine_chunk`]).
-        if route.engine.is_some()
+        if route.to.upstream.node().is_some()
             && let Some(object) = body.as_object_mut()
         {
             object.insert(
@@ -1733,24 +1502,26 @@ impl Inner {
         let db_conn = self.db_conn().await?;
         let mut spend = None;
         let mut declared = None;
-        let auth_value = match route.pricing {
-            None => route.external_auth.clone(),
-            Some(pricing) => {
-                declared = self.proxy_declaration(&route, pricing, &body);
-                spend = Some(
-                    self.fund_proxy_request(
-                        &route.backend_id,
-                        &db_conn,
-                        &mut body,
-                        pricing,
-                        declared,
-                        crate::Funding::MayConvert,
-                    )
-                    .await?,
-                );
-                None
-            }
+        // A node's token is named here too: the allowlist replaces whatever its
+        // route set.
+        let auth_value = match route.to.upstream.node() {
+            Some(node) => Some(node.bearer()),
+            None => route.to.upstream.plain_authorization(),
         };
+        if let Some(pricing) = route.to.upstream.pricing() {
+            declared = self.proxy_declaration(&route, pricing, &body);
+            spend = Some(
+                self.fund_proxy_request(
+                    &route.to.backend_id,
+                    &db_conn,
+                    &mut body,
+                    pricing,
+                    declared,
+                    crate::Funding::MayConvert,
+                )
+                .await?,
+            );
+        }
         Ok(ProxyPreflight {
             route,
             body,
@@ -1789,10 +1560,7 @@ impl Inner {
         let cache_tools = effective_tools(body);
         // Judged at the send margin of the client that will carry it, as the
         // pool judges the key before the send (the turn's rule).
-        let margin = route
-            .turn_client
-            .as_ref()
-            .map_or(0, |client| client.send_margin_ms());
+        let margin = route.client.send_margin_ms();
         let prefix = cache.store.declaration(
             &cache.lineage,
             &cache.key_model,
@@ -2003,18 +1771,18 @@ impl Inner {
             // (`answer_past_ceiling`).
             let refusal = if answer.over_ceiling {
                 Some(crate::peer_read::answer_past_ceiling(
-                    &exchange.route.backend_id,
+                    &exchange.route.to.backend_id,
                 ))
             } else {
                 status
                     .is_success()
                     .then(|| match parsed.as_ref() {
                         None => Some(malformed_json_answer(
-                            &exchange.route.backend_id,
+                            &exchange.route.to.backend_id,
                             status.as_u16(),
                         )),
                         Some(body) if !is_completion(body) => Some(shapeless_answer(
-                            &exchange.route.backend_id,
+                            &exchange.route.to.backend_id,
                             status.as_u16(),
                         )),
                         Some(_) => None,
@@ -2035,7 +1803,7 @@ impl Inner {
                 return Err(refusal);
             }
             if !status.is_success() {
-                return Err(upstream_failure(route, status.as_u16(), &text));
+                return Err(route.to.answered_error(status.as_u16(), &text));
             }
 
             // This is the arm `refusal` was built for — the status is a success and
@@ -2050,7 +1818,7 @@ impl Inner {
             // A success that reached here parsed and passed the shape check, so the
             // `else` is unreachable — and refuses rather than inventing a body.
             let Some(mut parsed) = parsed else {
-                return Err(malformed_json_answer(&route.backend_id, status.as_u16()));
+                return Err(malformed_json_answer(&route.to.backend_id, status.as_u16()));
             };
             // An answered keyed request that asked for a new turn is an anchor its
             // lineage's later requests may declare.
@@ -2074,7 +1842,10 @@ impl Inner {
                 // answer names it back. (Only an external OpenAI backend's wire id
                 // differs from the canonical one — an engine's alias *is* the
                 // canonical id, and an Eidola model is spelled bare either way.)
-                object.insert("model".to_string(), Value::String(route.canonical.clone()));
+                object.insert(
+                    "model".to_string(),
+                    Value::String(route.to.canonical.clone()),
+                );
             }
             return Ok(ProxyChatResponse {
                 status: status.as_u16(),
@@ -2128,12 +1899,12 @@ impl Inner {
                 }
                 let refusal = answer
                     .over_ceiling
-                    .then(|| crate::peer_read::answer_past_ceiling(&exchange.route.backend_id));
+                    .then(|| crate::peer_read::answer_past_ceiling(&exchange.route.to.backend_id));
                 exchange
                     .close(inline.as_ref(), refusal.as_ref().map(ToString::to_string))
                     .await;
                 return Err(refusal
-                    .unwrap_or_else(|| upstream_failure(&exchange.route, status.as_u16(), &text)));
+                    .unwrap_or_else(|| exchange.route.to.answered_error(status.as_u16(), &text)));
             }
 
             // **A `200` is not an answer until it is the *shape* that was asked
@@ -2168,9 +1939,9 @@ impl Inner {
                 // that status would present as an answered request. The ceiling,
                 // where it stopped the read, is the refusal that names it.
                 let refusal = if answer.over_ceiling {
-                    crate::peer_read::answer_past_ceiling(&exchange.route.backend_id)
+                    crate::peer_read::answer_past_ceiling(&exchange.route.to.backend_id)
                 } else {
-                    malformed_stream_answer(&exchange.route.backend_id, status.as_u16())
+                    malformed_stream_answer(&exchange.route.to.backend_id, status.as_u16())
                 };
                 exchange
                     .close(inline.as_ref(), Some(refusal.to_string()))
@@ -2243,13 +2014,13 @@ impl Inner {
                         // body is late, and the caller has its whole answer.
                         Err(_) if done => break,
                         Err(_) => {
-                            read_error = Some(match exchange.route.engine {
+                            read_error = Some(match exchange.route.to.upstream.node() {
                                 Some(_) => crate::direct_engine::refused(
-                                    &exchange.route.backend_id,
+                                    &exchange.route.to.backend_id,
                                     crate::direct_engine::EngineRefusal::Unresponsive,
                                 ),
                                 None => crate::whole_answer::stream_went_silent(
-                                    &exchange.route.backend_id,
+                                    &exchange.route.to.backend_id,
                                 ),
                             });
                             break;
@@ -2273,18 +2044,20 @@ impl Inner {
                     // caller has its whole answer.
                     Err(_) if done => break,
                     Err(e) => {
-                        read_error = Some(if exchange.route.engine.is_some() && e.is_timeout() {
-                            // A node's request ran out its whole-exchange
-                            // bound.
-                            crate::direct_engine::refused(
-                                &exchange.route.backend_id,
-                                crate::direct_engine::EngineRefusal::Unresponsive,
-                            )
-                        } else {
-                            AppError::Network {
-                                message: format!("stream read failed: {e}"),
-                            }
-                        });
+                        read_error = Some(
+                            if exchange.route.to.upstream.node().is_some() && e.is_timeout() {
+                                // A node's request ran out its whole-exchange
+                                // bound.
+                                crate::direct_engine::refused(
+                                    &exchange.route.to.backend_id,
+                                    crate::direct_engine::EngineRefusal::Unresponsive,
+                                )
+                            } else {
+                                AppError::Network {
+                                    message: format!("stream read failed: {e}"),
+                                }
+                            },
+                        );
                         break;
                     }
                 };
@@ -2310,8 +2083,8 @@ impl Inner {
                         &event,
                         &terminator,
                         request.include_usage,
-                        &exchange.route.canonical,
-                        &exchange.route.backend_id,
+                        &exchange.route.to.canonical,
+                        &exchange.route.to.backend_id,
                     ) {
                         Ok(relayed) => relayed,
                         Err(e) => {
@@ -2382,7 +2155,7 @@ impl Inner {
                 }
                 if oversized || crate::peer_read::event_past_ceiling(None, buf.len()) {
                     read_error = Some(crate::peer_read::oversized_event(
-                        &exchange.route.backend_id,
+                        &exchange.route.to.backend_id,
                     ));
                     // Refused, so not forwarded: the tail below exists to hand a
                     // downstream parser the bytes the upstream really sent, and
@@ -2400,7 +2173,7 @@ impl Inner {
             // only below, where the stream turns out to be whole.
             let mut tail = None;
             if !buf.is_empty() && !unreadable_event {
-                let (out, refund) = forward_sse_event(&buf, &exchange.route.canonical);
+                let (out, refund) = forward_sse_event(&buf, &exchange.route.to.canonical);
                 if refund.is_some() {
                     inline_refund = refund;
                 }
@@ -2551,7 +2324,7 @@ impl<'a, T> Exchange<'a, T> {
     async fn send(&mut self) -> Result<crate::transport::Response, AppError> {
         let headers = UpstreamHeaders {
             authorization: self.auth_value.clone(),
-            weights: self.route.engine.as_ref().map(|e| e.sha256.clone()),
+            weights: self.route.to.upstream.node().map(|e| e.sha256.clone()),
             streaming: self.streaming || self.whole.streams(),
         }
         .materialize();
@@ -2631,8 +2404,8 @@ impl<'a, T> Exchange<'a, T> {
     ) -> Result<CappedBody, AppError> {
         let reading =
             self.route
-                .whole(self.whole)
-                .read(response, MAX_RESPONSE_BYTES, &self.route.backend_id);
+                .whole()
+                .read(response, MAX_RESPONSE_BYTES, &self.route.to.backend_id);
         let owed = self.spend.is_some().then_some(&mut self.ticket);
         let (error, refund) = match unless_caller_leaves(self.caller, owed, reading).await {
             Some(Ok(crate::whole_answer::Answer { body })) => return Ok(body),
@@ -2703,13 +2476,18 @@ impl<'a, T> Exchange<'a, T> {
                     .into(),
             });
         }
-        let pricing = self.route.pricing.ok_or_else(|| AppError::Internal {
-            message: "a declared request on a route that does not bill".into(),
-        })?;
+        let pricing = self
+            .route
+            .to
+            .upstream
+            .pricing()
+            .ok_or_else(|| AppError::Internal {
+                message: "a declared request on a route that does not bill".into(),
+            })?;
         let hold = self
             .inner
             .fund_proxy_request(
-                &self.route.backend_id,
+                &self.route.to.backend_id,
                 &self.db_conn,
                 &mut self.body,
                 pricing,
@@ -2738,8 +2516,8 @@ impl<'a, T> Exchange<'a, T> {
             .settle_call(
                 &self.db_conn,
                 &mut self.spend,
-                &self.route.client,
-                &self.route.base_url,
+                self.route.client.client(),
+                &self.route.to.base_url,
                 inline,
                 "proxied",
             )
@@ -2853,12 +2631,10 @@ struct RelayedEvent {
 
 impl Relay {
     fn of(route: &ProxyRoute) -> Self {
-        if route.engine.is_some() {
-            Relay::Engine
-        } else if route.pricing.is_some() {
-            Relay::Billed
-        } else {
-            Relay::Plain
+        match &route.to.upstream {
+            Upstream::Engine { .. } => Relay::Engine,
+            Upstream::Gateway { .. } => Relay::Billed,
+            Upstream::Local { .. } | Upstream::OpenAi { .. } => Relay::Plain,
         }
     }
 
@@ -3014,8 +2790,8 @@ async fn proxy_send(
     route: &ProxyRoute,
     outbound: crate::transport::Request,
 ) -> Result<crate::transport::Response, (bool, AppError)> {
-    let sent = route.client.execute(outbound);
-    let Some(engine) = &route.engine else {
+    let sent = route.client.client().execute(outbound);
+    let Some(engine) = route.to.upstream.node() else {
         return sent
             .await
             .map_err(|e| (e.never_left(), AppError::from_request(e)));
@@ -3023,7 +2799,7 @@ async fn proxy_send(
     engine
         .exchange(sent)
         .await
-        .map_err(|e| (e.never_left(), e.into_app_error(&route.backend_id)))
+        .map_err(|e| (e.never_left(), e.into_app_error(&route.to.backend_id)))
 }
 
 /// One chunk of a direct engine's stream as the proxy forwards it: the
@@ -3050,21 +2826,6 @@ fn engine_chunk(mut chunk: Value, caller_wants_usage: bool) -> Option<Value> {
         object.remove("usage");
     }
     Some(chunk)
-}
-
-/// The failure a non-2xx answer on `route` is: a direct engine's refusal
-/// before admission by its exact pair ([`crate::direct_engine::refusal_of`]),
-/// and the server's status and message otherwise.
-fn upstream_failure(route: &ProxyRoute, status: u16, text: &str) -> AppError {
-    if route.engine.is_some()
-        && let Some(refusal) = crate::direct_engine::refusal_of(status, text)
-    {
-        return crate::direct_engine::refused(&route.backend_id, refusal);
-    }
-    AppError::Server {
-        status,
-        message: parse_server_error_message(text),
-    }
 }
 
 /// Build the upstream request so its header set is **exactly** the allowlist.
@@ -3098,8 +2859,9 @@ fn build_upstream_request(
     let sent = crate::body_with_spend(body, spend);
     let builder = route
         .client
-        .post(format!("{}/v1/chat/completions", route.base_url))
-        .record_backend(&route.backend_id)
+        .client()
+        .post(format!("{}/v1/chat/completions", route.to.base_url))
+        .record_backend(&route.to.backend_id)
         .record_credential(spend.map(|spend| spend.first_nonce().to_string()));
     // A direct engine's request is prepared by its route alone, its
     // whole-exchange bound included. The headers it sets are replaced below
@@ -3107,17 +2869,18 @@ fn build_upstream_request(
     // The gateway's is bounded as a whole ([`GATEWAY_REQUEST_LIMIT`]); a
     // plain backend's is waited on as long as its caller waits, and dropped
     // with it when nothing is owed.
-    let builder = match &route.engine {
-        Some(engine) => engine.prepare(builder),
-        None if route.pricing.is_some() => builder.timeout(GATEWAY_REQUEST_LIMIT),
-        None => builder,
+    let builder = match &route.to.upstream {
+        Upstream::Engine { node, .. } => node.prepare(builder),
+        Upstream::Gateway { .. } => builder.timeout(GATEWAY_REQUEST_LIMIT),
+        Upstream::Local { .. } | Upstream::OpenAi { .. } => builder,
     };
-    let (builder, keyed_length) = match (&route.cache, &route.turn_client) {
-        (Some(cache), Some(client)) => {
-            let (body, len) = proxy_keyed_body(cache, client, &sent, route.padding);
+    let padding = route.to.upstream.padding();
+    let (builder, keyed_length) = match &route.cache {
+        Some(cache) => {
+            let (body, len) = proxy_keyed_body(cache, &route.client, &sent, padding);
             (builder.body(body), Some(len))
         }
-        _ => (builder.body(crate::wire_body(&sent, route.padding)), None),
+        None => (builder.body(crate::wire_body(&sent, padding)), None),
     };
     let mut request = builder.build().map_err(|e| AppError::Network {
         message: format!(
@@ -3332,7 +3095,7 @@ fn malformed_json_answer(backend_id: &str, status: u16) -> AppError {
 fn unsent_error(route: &ProxyRoute, error: &AppError) -> String {
     format!(
         "{error} — nothing was sent; the request would have gone to {}",
-        route.base_url
+        route.to.base_url
     )
 }
 
@@ -3520,25 +3283,20 @@ mod tests {
         // Building a client needs the provider `AppCore::new` installs in
         // production. Idempotent.
         let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
+        let client = reqwest::Client::builder()
+            .build()
+            .expect("a client with no TLS work to do");
         ProxyRoute {
-            client: reqwest::Client::builder()
-                .build()
-                .expect("a client with no TLS work to do")
-                .into(),
-            base_url: base_url.to_string(),
-            wire_model: "m".into(),
-            canonical: "m".into(),
-            backend_id: "eidola".into(),
-            padding: crate::Padding::Gateway,
-            pricing: None,
-            external_auth: None,
-            declared_max_output: None,
-            architecture: None,
-            engine_lease: None,
-            turn_client: None,
-            keyed_eidola: None,
+            to: Route {
+                backend_id: "acme".into(),
+                canonical: "m@acme".into(),
+                base_url: base_url.to_string(),
+                wire_model: "m".into(),
+                sha256: None,
+                upstream: Upstream::OpenAi { api_key: None },
+            },
+            client: client_pool::TurnClient::plain(0, client.into()),
             cache: None,
-            engine: None,
         }
     }
 

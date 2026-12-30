@@ -13767,6 +13767,77 @@ fn an_external_turns_destination_survives_the_backend_being_replaced() {
     });
 }
 
+/// **A turn goes to the backend its selection resolved to, whatever the id
+/// names by the time its route is opened**: the address and the key are that
+/// row's, whether the reader has since edited the backend or put another in
+/// its place, and the new address is asked nothing.
+#[test]
+fn a_backend_replaced_while_a_turn_opens_its_route_is_never_sent_it() {
+    run(|| {
+        for replaced in [false, true] {
+            let (resolved, core, _dir) = setup(MockConfig {
+                chat: ChatBehavior::OkEitherTransport,
+                ..MockConfig::default()
+            });
+            let other = core
+                .runtime()
+                .block_on(chat_harness::start(MockConfig::default()));
+            let external = |url: &str, key: &str| eidola_app_core::NewBackend {
+                id: "ext".into(),
+                kind: eidola_app_core::BackendKind::OpenAi,
+                display_name: String::new(),
+                base_url: Some(url.into()),
+                api_key: Some(key.into()),
+                model_overrides: None,
+            };
+            core.runtime()
+                .block_on(core.add_backend(external(&resolved.base_url, "sk-resolved")))
+                .expect("add backend");
+            let mut window = core.test_open_window(eidola_app_core::test_seams::Window::TurnRoute);
+            core.runtime().block_on(async {
+                let turn = core.chat("hi".into(), "qwen3-8b@ext".into(), None);
+                let change = async {
+                    let resume = window.recv().await.expect("the turn has read its backend");
+                    if replaced {
+                        core.remove_backend("ext".to_string())
+                            .await
+                            .expect("remove");
+                        core.add_backend(external(&other.base_url, "sk-other"))
+                            .await
+                            .expect("re-add under the same id");
+                    } else {
+                        core.update_backend(
+                            "ext".to_string(),
+                            eidola_app_core::BackendUpdate {
+                                base_url: Some(Some(other.base_url.clone())),
+                                api_key: Some(Some("sk-other".into())),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .expect("edit");
+                    }
+                    let _ = resume.send(());
+                };
+                let (answered, ()) = tokio::join!(turn, change);
+                answered.expect("the turn completes");
+            });
+
+            assert_eq!(resolved.chat_hits(), 1, "replaced={replaced}");
+            assert_eq!(other.chat_hits(), 0, "replaced={replaced}");
+            let rows = completion_rows(&core);
+            assert_eq!(rows.len(), 1);
+            let detail = request_detail(&core, &rows[0].id);
+            assert_eq!(detail.base_url.as_deref(), Some(resolved.base_url.as_str()));
+            let headers = detail.request_headers.unwrap_or_default();
+            assert!(
+                headers.contains("sk-resolved") && !headers.contains("sk-other"),
+                "replaced={replaced}: {headers}"
+            );
+        }
+    });
+}
+
 /// The engine twin: an engine's address is a port this process picked, and the
 /// next start picks another, so only a row written as the turn sends can say
 /// where its prompt went.
