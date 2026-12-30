@@ -448,6 +448,18 @@
           done < <(find ${dir} -type f -print0)
         '';
 
+        # Shell that joins `bin` out of a derivation's `$arm64` and `$x86_64`
+        # builds into the universal binary `output`, with LC_UUID zeroed in
+        # each slice so the output is a function of source.
+        # autoSignDarwinBinariesHook signs it in postFixup, with the
+        # deterministic ad-hoc signature Apple silicon needs to launch it.
+        lipoUniversal = bin: output: ''
+          lipo -create "$arm64/bin/${bin}" "$x86_64/bin/${bin}" -output "${output}"
+          chmod +w "${output}"
+          python3 ${./scripts/zero-macho-uuid.py} "${output}"
+          chmod -w "${output}"
+        '';
+
         # Target configuration helper
         # Takes explicit Rust target and optional Nix cross-system (pkgsCross attr name).
         # - rustTarget: Rust target triple (e.g., "aarch64-apple-darwin")
@@ -822,35 +834,7 @@
               # the sidecar NAR itself is a function of source; autoSign
               # re-signs in postFixup.
               chmod u+w "$out/bin/llama-server"
-              python3 -c '
-              import struct, sys
-              def zero_uuid(data, offset):
-                  magic = struct.unpack_from("<I", data, offset)[0]
-                  assert magic == 0xFEEDFACF, f"bad Mach-O magic at {offset:#x}"
-                  ncmds = struct.unpack_from("<I", data, offset + 16)[0]
-                  pos = offset + 32
-                  for _ in range(ncmds):
-                      cmd, cmdsize = struct.unpack_from("<II", data, pos)
-                      if cmd == 0x1B:
-                          data[pos + 8 : pos + 24] = b"\x00" * 16
-                          return
-                      pos += cmdsize
-                  sys.exit(f"LC_UUID not found at offset {offset:#x}")
-
-              path = sys.argv[1]
-              with open(path, "r+b") as f:
-                  data = bytearray(f.read())
-              magic = struct.unpack_from(">I", data, 0)[0]
-              if magic == 0xCAFEBABE:
-                  nfat = struct.unpack_from(">I", data, 4)[0]
-                  for i in range(nfat):
-                      offset = struct.unpack_from(">I", data, 8 + i * 20 + 8)[0]
-                      zero_uuid(data, offset)
-              else:
-                  zero_uuid(data, 0)
-              with open(path, "wb") as f:
-                  f.write(data)
-              ' "$out/bin/llama-server"
+              python3 ${./scripts/zero-macho-uuid.py} "$out/bin/llama-server"
             '';
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
@@ -1017,48 +1001,7 @@
 
               buildPhase = ''
                 mkdir -p $out/bin
-                lipo -create \
-                  "$arm64/bin/eidola" \
-                  "$x86_64/bin/eidola" \
-                  -output "$out/bin/eidola"
-
-                # Zero LC_UUID in each Mach-O slice for reproducibility.
-                # lld computes the UUID from a hash that includes nondeterministic
-                # linker state, producing different values across macOS environments
-                # even when the compiled code is byte-for-byte identical.
-                chmod +w "$out/bin/eidola"
-                python3 -c '
-import struct, sys
-def zero_uuid(data, offset):
-    magic = struct.unpack_from("<I", data, offset)[0]
-    assert magic == 0xFEEDFACF, f"bad Mach-O magic at {offset:#x}"
-    ncmds = struct.unpack_from("<I", data, offset + 16)[0]
-    pos = offset + 32
-    for _ in range(ncmds):
-        cmd, cmdsize = struct.unpack_from("<II", data, pos)
-        if cmd == 0x1B:
-            data[pos + 8 : pos + 24] = b"\x00" * 16
-            return
-        pos += cmdsize
-    sys.exit(f"LC_UUID not found at offset {offset:#x}")
-
-path = sys.argv[1]
-with open(path, "r+b") as f:
-    data = bytearray(f.read())
-magic = struct.unpack_from(">I", data, 0)[0]
-if magic == 0xCAFEBABE:
-    nfat = struct.unpack_from(">I", data, 4)[0]
-    for i in range(nfat):
-        offset = struct.unpack_from(">I", data, 8 + i * 20 + 8)[0]
-        zero_uuid(data, offset)
-else:
-    zero_uuid(data, 0)
-with open(path, "wb") as f:
-    f.write(data)
-' "$out/bin/eidola"
-
-                # autoSignDarwinBinariesHook re-signs in postFixup
-                chmod -w "$out/bin/eidola"
+                ${lipoUniversal "eidola" "$out/bin/eidola"}
 
                 # Ship the on-device inference engine sidecar next to the CLI
                 # binary; app-core accepts a sibling `llama-server` next to the
@@ -1131,53 +1074,7 @@ with open(path, "wb") as f:
                 # Lipo into Contents/MacOS/Eidola. The binary is renamed to
                 # match CFBundleExecutable in Info.plist; mismatch makes
                 # AppKit fall back to tool-mode and breaks menu dispatch.
-                lipo -create \
-                  "$arm64/bin/eidola-gui" \
-                  "$x86_64/bin/eidola-gui" \
-                  -output "$APP/Contents/MacOS/Eidola"
-
-                # Zero LC_UUID in each Mach-O slice. lld computes the UUID
-                # from a hash that includes nondeterministic linker state,
-                # producing different values across macOS environments even
-                # when the compiled code is byte-for-byte identical. Same
-                # trick as the cli universal-binary build above.
-                chmod +w "$APP/Contents/MacOS/Eidola"
-                python3 -c '
-import struct, sys
-def zero_uuid(data, offset):
-    magic = struct.unpack_from("<I", data, offset)[0]
-    assert magic == 0xFEEDFACF, f"bad Mach-O magic at {offset:#x}"
-    ncmds = struct.unpack_from("<I", data, offset + 16)[0]
-    pos = offset + 32
-    for _ in range(ncmds):
-        cmd, cmdsize = struct.unpack_from("<II", data, pos)
-        if cmd == 0x1B:
-            data[pos + 8 : pos + 24] = b"\x00" * 16
-            return
-        pos += cmdsize
-    sys.exit(f"LC_UUID not found at offset {offset:#x}")
-
-path = sys.argv[1]
-with open(path, "r+b") as f:
-    data = bytearray(f.read())
-magic = struct.unpack_from(">I", data, 0)[0]
-if magic == 0xCAFEBABE:
-    nfat = struct.unpack_from(">I", data, 4)[0]
-    for i in range(nfat):
-        offset = struct.unpack_from(">I", data, 8 + i * 20 + 8)[0]
-        zero_uuid(data, offset)
-else:
-    zero_uuid(data, 0)
-with open(path, "wb") as f:
-    f.write(data)
-' "$APP/Contents/MacOS/Eidola"
-
-                # autoSignDarwinBinariesHook re-signs the binary in
-                # postFixup. The hook uses Nix's sigtool to produce a
-                # deterministic ad-hoc signature, which is sufficient to
-                # launch the binary on Apple Silicon (the bundle wraps it
-                # for AppKit's benefit; signing happens at the Mach-O level).
-                chmod -w "$APP/Contents/MacOS/Eidola"
+                ${lipoUniversal "eidola-gui" "$APP/Contents/MacOS/Eidola"}
 
                 # Static bundle resources. Info.plist is referenced as a
                 # direct path (outside the filtered cargo source) so its
