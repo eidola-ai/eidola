@@ -30,7 +30,7 @@ mode = os.environ.get("MODE", "success")
 if mode in ("fail", "cancel"):
     if name == "linux-arm64":
         # A descendant that refuses TERM must not survive cancellation.
-        child = subprocess.Popen([sys.executable, "-c", "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"])
+        child = subprocess.Popen([sys.executable, "-I", "-c", "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"])
         Path(os.environ["CHILD_PID"]).write_text(str(child.pid))
         Path(os.environ["EIDOLA_MANIFEST_JOB_DIR"], "linux-arm64.cid").write_text("a" * 64)
     if mode == "fail" and name == "linux-amd64":

@@ -233,7 +233,7 @@ The generator refuses to write a manifest missing a row its schema requires (`sc
 
 1. Download the tag's `eidola-mobile-android-unsigned` artifact and check `sha256sum eidola-mobile-android-apk.apk` against the signed manifest's `eidola-mobile-android-apk` row.
 2. Sign it, v2 and v3 only, alignment preserved, so the signature strips back to the recorded bytes: `apksigner sign --ks <release key store> --min-sdk-version 30 --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true --alignment-preserved --out Eidola-<version>-android.apk eidola-mobile-android-apk.apk`.
-3. Check it before publishing: `python3 mobile/android/tools/strip_apk_signature.py Eidola-<version>-android.apk stripped.apk` must give the recorded bytes, and `apksigner verify --print-certs` prints the certificate's SHA-256, which must be the release key's (the same every release: Android refuses an update signed by another key).
+3. Check it before publishing: `python3 -I mobile/android/tools/strip_apk_signature.py Eidola-<version>-android.apk stripped.apk` must give the recorded bytes, and `apksigner verify --print-certs` prints the certificate's SHA-256, which must be the release key's (the same every release: Android refuses an update signed by another key).
 4. Publish the signed APK as a release asset. The APK is never a manifest row.
 5. Sign the App Bundle with the upload key (`jarsigner`, or Play Console's own upload flow) and upload it to Play.
 

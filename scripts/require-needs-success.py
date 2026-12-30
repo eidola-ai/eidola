@@ -8,7 +8,7 @@ counts a skipped job as satisfying a required status check, as does
 
     env:
       NEEDS_JSON: ${{ toJSON(needs) }}
-    run: python3 scripts/require-needs-success.py
+    run: python3 -I scripts/require-needs-success.py
 
 Exit 0 only if the context names at least one job and every job's `result`
 is `success`; otherwise print each job that did not succeed and exit 1. A

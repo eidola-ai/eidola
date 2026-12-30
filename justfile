@@ -34,7 +34,7 @@ dev-test:
 
 # Check local orchestration, checkpoint verification and Compose without starting services.
 test-dev:
-    python3 scripts/test-dev.py
+    python3 -I scripts/test-dev.py
     ./scripts/test-weights-hash.sh
     docker compose --profile '*' config --quiet
 
@@ -434,7 +434,7 @@ update-openapi:
 # the .icns needs iconutil; Assets.car needs actool + ictool). See
 # brand/AGENTS.md.
 update-brand:
-    python3 brand/generate.py
+    python3 -I brand/generate.py
 
 # Re-run the Apple detached-signature round-trip checks (macOS only) against
 # a built universal .app: ad-hoc signing determinism, detach -> apply byte

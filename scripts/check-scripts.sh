@@ -54,6 +54,7 @@ run python3 -I scripts/test-dev.py
 # CI's own gates.
 run ./scripts/test-require-needs-success.sh
 run ./scripts/test-check-legal-doc-versions.sh
+run python3 -I scripts/check-python-isolated.py
 run python3 -I .github/scripts/test-rust-check-scope.py
 run python3 -I .github/scripts/test-run-workspace-tests.py
 run .github/scripts/test-prune-cargo-target.sh

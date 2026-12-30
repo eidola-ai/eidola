@@ -456,7 +456,7 @@
         lipoUniversal = bin: output: ''
           lipo -create "$arm64/bin/${bin}" "$x86_64/bin/${bin}" -output "${output}"
           chmod +w "${output}"
-          python3 ${./scripts/zero-macho-uuid.py} "${output}"
+          python3 -I ${./scripts/zero-macho-uuid.py} "${output}"
           chmod -w "${output}"
         '';
 
@@ -834,7 +834,7 @@
               # the sidecar NAR itself is a function of source; autoSign
               # re-signs in postFixup.
               chmod u+w "$out/bin/llama-server"
-              python3 ${./scripts/zero-macho-uuid.py} "$out/bin/llama-server"
+              python3 -I ${./scripts/zero-macho-uuid.py} "$out/bin/llama-server"
             '';
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
@@ -843,7 +843,7 @@
           # recipe that adds a library input fails here instead of shipping
           # a nix-store reference that does not exist on a user's machine.
           postFixup = (o.postFixup or "") + ''
-            python3 -c '
+            python3 -I -c '
             import struct, sys
             LOAD_CMDS = {0xC, 0x20, 0x80000018, 0x8000001F, 0x80000023}
             def dylibs(data, offset):
