@@ -17,6 +17,8 @@ use gpui_component::{
     v_flex,
 };
 
+use tokio::sync::oneshot;
+
 use super::{BackendsSettingsView, CaKind, copy_verb, quiet_verb, trust_row};
 use crate::actions::OpenRecord;
 use crate::i18n::{fmt, msg};
@@ -70,6 +72,7 @@ impl BackendsSettingsView {
     /// Reveal the add-a-measurement input ("Trust a measurement…") and focus
     /// it.
     pub fn begin_add_measurement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.saving.remove(MEASUREMENTS_ROW_KEY);
         self.adding_measurement = true;
         self.add_measurement_state
             .update(cx, |s, cx| s.focus(window, cx));
@@ -78,6 +81,7 @@ impl BackendsSettingsView {
 
     /// Hide the add-a-measurement input without adding.
     pub fn cancel_add_measurement(&mut self, cx: &mut Context<Self>) {
+        self.saving.remove(MEASUREMENTS_ROW_KEY);
         self.adding_measurement = false;
         cx.notify();
     }
@@ -90,6 +94,7 @@ impl BackendsSettingsView {
     /// Reveal a hardware-CA row's paste-PEM textarea ("Set custom
     /// certificate…" / "Replace…") and focus it.
     pub fn begin_edit_ca(&mut self, kind: CaKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.saving.remove(ca_row_key(kind));
         self.editing_ca = Some(kind);
         let state = match kind {
             CaKind::Root => &self.root_ca_state,
@@ -101,7 +106,9 @@ impl BackendsSettingsView {
 
     /// Hide the CA textarea without setting anything.
     pub fn cancel_edit_ca(&mut self, cx: &mut Context<Self>) {
-        self.editing_ca = None;
+        if let Some(kind) = self.editing_ca.take() {
+            self.saving.remove(ca_row_key(kind));
+        }
         cx.notify();
     }
 
@@ -146,6 +153,7 @@ impl BackendsSettingsView {
     /// Enter the base-URL edit state, seeding the input with the resolved
     /// value.
     pub fn begin_edit_base_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.saving.remove(URL_ROW_KEY);
         let current = self
             .config
             .read(cx)
@@ -167,32 +175,36 @@ impl BackendsSettingsView {
     }
 
     pub fn cancel_edit_base_url(&mut self, cx: &mut Context<Self>) {
+        self.saving.remove(URL_ROW_KEY);
         self.editing_base_url = false;
         cx.notify();
     }
 
     /// Save the edited value as an override. Saving the pin itself is
     /// treated as a revert — the row stays honest about its source.
-    pub fn save_base_url(&mut self, cx: &mut Context<Self>) {
+    pub fn save_base_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let backend = self.trust_backend(cx);
         let value = self.base_url_state.read(cx).value().trim().to_string();
-        if value.is_empty() {
+        if value.is_empty() || self.saving.contains_key(URL_ROW_KEY) {
             return;
         }
         let pin = self
             .config
             .read(cx)
-            .eidola_trust(&self.trust_backend(cx))
+            .eidola_trust(&backend)
             .map(|t| t.base_url_pin.clone());
-        self.config.update(cx, |c, cx| {
+        let saved = self.config.update(cx, |c, cx| {
             if pin.as_deref() == Some(value.as_str()) {
-                c.clear_base_url_override(&backend, cx);
+                c.clear_base_url_override(&backend, cx)
             } else {
-                c.set_base_url(&backend, value, cx);
+                c.set_base_url(&backend, value.clone(), cx)
             }
         });
-        self.editing_base_url = false;
-        cx.notify();
+        self.close_once_saved(URL_ROW_KEY, saved, window, cx, move |this, _, cx| {
+            let unchanged = this.base_url_state.read(cx).value().trim() == value;
+            this.editing_base_url &= !unchanged;
+            unchanged
+        });
     }
 
     /// One-click revert from a base-URL override back to the built-in pin.
@@ -225,27 +237,27 @@ impl BackendsSettingsView {
             .value()
             .trim()
             .to_string();
-        if spec.is_empty() {
+        if spec.is_empty() || self.saving.contains_key(MEASUREMENTS_ROW_KEY) {
             return;
         }
-        self.config
-            .update(cx, |c, cx| c.trust_measurement(&backend, spec, cx));
-        if self.config.read(cx).error().is_none() {
-            self.add_measurement_state
-                .update(cx, |s, cx| s.set_value("", window, cx));
-            self.adding_measurement = false;
-        }
-        cx.notify();
-    }
-
-    /// The add field's submit, from its Add verb or Enter in the field: on
-    /// success the field and both its verbs go, so a press from inside the
-    /// row hands the keyboard back; a refused spec keeps them all standing.
-    pub fn submit_add_measurement_from(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.press_unmounting(MEASUREMENTS_ROW_KEY, window, cx, |this, window, cx| {
-            this.submit_add_measurement(window, cx);
-            !this.adding_measurement
-        });
+        let saved = self
+            .config
+            .update(cx, |c, cx| c.trust_measurement(&backend, spec.clone(), cx));
+        self.close_once_saved(
+            MEASUREMENTS_ROW_KEY,
+            saved,
+            window,
+            cx,
+            move |this, window, cx| {
+                let field = &this.add_measurement_state;
+                if field.read(cx).value().trim() != spec {
+                    return false;
+                }
+                field.update(cx, |s, cx| s.set_value("", window, cx));
+                this.adding_measurement = false;
+                true
+            },
+        );
     }
 
     /// Test seam: the handle a trust row's value column tracks, once painted
@@ -284,55 +296,52 @@ impl BackendsSettingsView {
     /// Set a hardware CA override from the pasted PEM. Validation lives in
     /// app-core; a failure lands in the op-error banner and the input is kept.
     pub fn submit_ca(&mut self, kind: CaKind, window: &mut Window, cx: &mut Context<Self>) {
-        let backend = self.trust_backend(cx);
         let state = match kind {
             CaKind::Root => &self.root_ca_state,
             CaKind::Intermediate => &self.intermediate_ca_state,
         }
         .clone();
         let pem = state.read(cx).value().trim().to_string();
-        if pem.is_empty() {
+        if pem.is_empty() || self.saving.contains_key(ca_row_key(kind)) {
             return;
         }
-        if let Some(engine) = self.open_engine_id(cx) {
-            let root = kind == CaKind::Root;
-            if self
-                .config
-                .update(cx, |c, cx| c.set_engine_ca(&engine, root, Some(pem), cx))
-            {
+        let saved = self.write_ca(kind, Some(pem.clone()), cx);
+        self.close_once_saved(
+            ca_row_key(kind),
+            saved,
+            window,
+            cx,
+            move |this, window, cx| {
+                if state.read(cx).value().trim() != pem {
+                    return false;
+                }
                 state.update(cx, |s, cx| s.set_value("", window, cx));
-                self.editing_ca = None;
-            }
-            cx.notify();
-            return;
-        }
-        self.config.update(cx, |c, cx| match kind {
-            CaKind::Root => c.set_hardware_root_ca(&backend, pem, cx),
-            CaKind::Intermediate => c.set_hardware_intermediate_ca(&backend, pem, cx),
-        });
-        if self.config.read(cx).error().is_none() {
-            state.update(cx, |s, cx| s.set_value("", window, cx));
-            self.editing_ca = None;
-        }
+                // The other certificate's editor may have opened since.
+                this.editing_ca.take_if(|open| *open == kind).is_some()
+            },
+        );
+    }
+
+    /// Clear a hardware CA override (reverts toward the built-in AMD/Intel
+    /// vendor chain).
+    pub fn clear_ca(&mut self, kind: CaKind, cx: &mut Context<Self>) {
+        self.write_ca(kind, None, cx);
         cx.notify();
     }
 
-    /// Clear a hardware CA override (row column back to NULL — reverts toward
-    /// the built-in AMD/Intel vendor chain).
-    pub fn clear_ca(&mut self, kind: CaKind, cx: &mut Context<Self>) {
-        if let Some(engine) = self.open_engine_id(cx) {
-            let root = kind == CaKind::Root;
-            self.config
-                .update(cx, |c, cx| c.set_engine_ca(&engine, root, None, cx));
-            cx.notify();
-            return;
-        }
+    /// Write the open backend's hardware CA, a direct engine's or a gateway's.
+    fn write_ca(
+        &mut self,
+        kind: CaKind,
+        pem: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<bool> {
+        let engine = self.open_engine_id(cx);
         let backend = self.trust_backend(cx);
-        self.config.update(cx, |c, cx| match kind {
-            CaKind::Root => c.clear_hardware_root_ca(&backend, cx),
-            CaKind::Intermediate => c.clear_hardware_intermediate_ca(&backend, cx),
-        });
-        cx.notify();
+        self.config.update(cx, |c, cx| match engine {
+            Some(engine) => c.set_engine_ca(&engine, kind, pem, cx),
+            None => c.set_gateway_ca(&backend, kind, pem, cx),
+        })
     }
 
     /// The Eidola detail.
@@ -455,12 +464,11 @@ impl BackendsSettingsView {
                                     gpui::Role::Button,
                                     msg::backends_save(cx),
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.press_unmounting(URL_ROW_KEY, window, cx, |this, _, cx| {
-                                        this.save_base_url(cx);
-                                        !this.editing_base_url
-                                    })
-                                }))
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.save_base_url(window, cx)
+                                    }),
+                                )
                                 .child(
                                     Button::new("eidola-save-base-url")
                                         .role(RoleOverride::Presentational)
@@ -782,7 +790,7 @@ impl BackendsSettingsView {
                                     msg::backends_eidola_add_measurement_submit_name(cx),
                                 )
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.submit_add_measurement_from(window, cx)
+                                    this.submit_add_measurement(window, cx)
                                 })),
                         )
                         .child(
@@ -1053,17 +1061,7 @@ impl BackendsSettingsView {
                                 msg::backends_eidola_ca_set_name(cx, subject.clone()),
                             )
                             .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.press_unmounting(
-                                        ca_row_key(kind),
-                                        window,
-                                        cx,
-                                        |this, window, cx| {
-                                            this.submit_ca(kind, window, cx);
-                                            this.editing_ca != Some(kind)
-                                        },
-                                    )
-                                },
+                                move |this, _, window, cx| this.submit_ca(kind, window, cx),
                             )),
                         )
                         .child(

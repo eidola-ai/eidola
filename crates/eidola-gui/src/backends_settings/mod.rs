@@ -64,14 +64,16 @@ use eidola_app_core::{
 };
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
-    div, prelude::FluentBuilder, px,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
+    Window, div, prelude::FluentBuilder, px,
 };
 use gpui_component::{
     ActiveTheme, StyledExt, h_flex,
     input::{Input, InputContentType, InputEvent, InputState, TextareaState},
     v_flex,
 };
+
+use tokio::sync::oneshot;
 
 use crate::i18n::{fmt, msg};
 use crate::loadable::Loadable;
@@ -81,14 +83,7 @@ use crate::stores::{
     BackendOp, BackendsStore, ConfigStore, LocalModelsStore, ModelsStore, NetworkStore, Stores,
 };
 
-/// Which hardware CA a trust-editor row targets. The two are the same
-/// component parameterized; the core has a separate setter/clearer per kind.
-/// Public so behavior tests can drive `submit_ca` / `clear_ca`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum CaKind {
-    Root,
-    Intermediate,
-}
+pub use crate::stores::config::CaKind;
 
 /// A kind of backend the add flow can make: an OpenAI-compatible server,
 /// another Eidola gateway, or an Eidola engine of the reader's own, reached
@@ -188,6 +183,11 @@ pub struct BackendsSettingsView {
     base_url_state: Entity<InputState>,
     /// Whether the base-URL row is in its edit state (input + save/cancel).
     editing_base_url: bool,
+    /// The trust rows whose save still waits for its answer, which decides
+    /// whether that row's editor closes. One wait a row: a second press has
+    /// nothing newer to say, and an editor cancelled, reopened or left takes
+    /// its wait (never the write) with it.
+    saving: HashMap<&'static str, Task<()>>,
     /// Whether the trusted-measurements row is showing its add input
     /// ("Trust a measurement…" revealed it). The same edit-in-place shape as
     /// the base-URL row: the input appears on demand, the row's resting state
@@ -291,12 +291,7 @@ impl BackendsSettingsView {
                 window,
                 |this, _, event: &InputEvent, window, cx| {
                     if matches!(event, InputEvent::PressEnter { .. }) {
-                        this.press_unmounting(
-                            "engine-token-row",
-                            window,
-                            cx,
-                            |this, window, cx| this.save_engine_token(window, cx),
-                        );
+                        this.save_engine_token(window, cx);
                     }
                 },
             ),
@@ -325,7 +320,7 @@ impl BackendsSettingsView {
                 window,
                 |this, _, event: &InputEvent, window, cx| {
                     if matches!(event, InputEvent::PressEnter { .. }) {
-                        this.submit_add_measurement_from(window, cx);
+                        this.submit_add_measurement(window, cx);
                     }
                 },
             ),
@@ -343,6 +338,7 @@ impl BackendsSettingsView {
             folder_state,
             base_url_state,
             editing_base_url: false,
+            saving: HashMap::new(),
             adding_measurement: false,
             editing_ca: None,
             add_measurement_state,
@@ -435,6 +431,33 @@ impl BackendsSettingsView {
         self.hand_back_focus(held && went, window, cx);
     }
 
+    /// Wait for a trust editor's write. Accepted, `close` takes the editor
+    /// away and answers whether it did, and the keyboard is handed back when
+    /// the subtree `key` tracks holds it by then; refused, the editor stands
+    /// with what was typed. The field stays editable meanwhile, so `close`
+    /// leaves one whose text is no longer what was submitted.
+    fn close_once_saved(
+        &mut self,
+        key: &'static str,
+        saved: oneshot::Receiver<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        close: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) -> bool + 'static,
+    ) {
+        let wait = cx.spawn_in(window, async move |this, cx| {
+            let accepted = saved.await.unwrap_or(false);
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.saving.remove(key);
+                if accepted {
+                    this.press_unmounting(key, window, cx, close);
+                }
+                cx.notify();
+            });
+        });
+        self.saving.insert(key, wait);
+        cx.notify();
+    }
+
     // -- Navigation ----------------------------------------------------------
 
     /// The id of the backend whose detail is open, if one is.
@@ -454,6 +477,7 @@ impl BackendsSettingsView {
         }
         // The trust editors and a removal belong to the detail they were
         // opened in.
+        self.saving.clear();
         self.editing_base_url = false;
         self.adding_measurement = false;
         self.editing_ca = None;

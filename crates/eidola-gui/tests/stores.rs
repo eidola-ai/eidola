@@ -483,6 +483,80 @@ fn refresh_supersede_cancels_predecessor(cx: &mut TestAppContext) {
     });
 }
 
+/// What the config store shows of the database is read and written off the UI
+/// thread: asking for either comes back before the answer does, and the answer
+/// lands by itself.
+#[gpui::test]
+fn the_config_projection_is_read_and_written_off_the_ui_thread(cx: &mut TestAppContext) {
+    const GATEWAY: &str = eidola_app_core::EIDOLA_BACKEND_ID;
+    let (stores, backing) = backed_stores(cx);
+    let core = &backing.core;
+    let shown = |cx: &mut TestAppContext| {
+        stores.config.read_with(cx, |c, _| {
+            c.eidola_trust(GATEWAY).map(|t| t.base_url.clone())
+        })
+    };
+    let first = shown(cx);
+    assert!(first.is_some(), "read once before there is a window");
+
+    let elsewhere = "https://elsewhere.example".to_string();
+    core.runtime()
+        .block_on(core.set_base_url(GATEWAY, elsewhere.clone()))
+        .expect("write");
+    let at_once = stores.config.update(cx, |c, cx| {
+        c.refresh(cx);
+        c.eidola_trust(GATEWAY).map(|t| t.base_url.clone())
+    });
+    assert_eq!(at_once, first, "the read did not hold the UI thread");
+    wait_until(cx, "the read to land", |cx| {
+        shown(cx) == Some(elsewhere.clone())
+    });
+
+    let here = "https://here.example".to_string();
+    let (saved, writing, at_once) = stores.config.update(cx, |c, cx| {
+        let saved = c.set_base_url(GATEWAY, here.clone(), cx);
+        let at_once = c.eidola_trust(GATEWAY).map(|t| t.base_url.clone());
+        (saved, c.writing(), at_once)
+    });
+    assert!(writing);
+    assert_eq!(at_once, Some(elsewhere), "nor did the write");
+    wait_until(cx, "the write to land", |cx| {
+        shown(cx) == Some(here.clone())
+    });
+    assert_eq!(cx.foreground_executor.block_test(saved), Ok(true));
+}
+
+/// A refused write that a later one on the same control has replaced reports
+/// nothing: the reader is waiting on the newer outcome.
+#[gpui::test]
+fn a_replaced_gateway_write_does_not_report_its_refusal(cx: &mut TestAppContext) {
+    const GATEWAY: &str = eidola_app_core::EIDOLA_BACKEND_ID;
+    let (stores, _backing) = backed_stores(cx);
+    let here = "https://here.example".to_string();
+    let (refused, saved) = stores.config.update(cx, |c, cx| {
+        (
+            c.set_base_url(GATEWAY, "not a url".into(), cx),
+            c.set_base_url(GATEWAY, here.clone(), cx),
+        )
+    });
+    wait_until(cx, "both writes to land", |cx| {
+        stores.config.read_with(cx, |c, _| !c.writing())
+    });
+    assert_eq!(cx.foreground_executor.block_test(refused), Ok(false));
+    assert_eq!(cx.foreground_executor.block_test(saved), Ok(true));
+    assert!(stores.config.read_with(cx, |c, _| c.error().is_none()));
+
+    // The last one on its control does report, whatever else was written.
+    stores.config.update(cx, |c, cx| {
+        drop(c.set_base_url(GATEWAY, "not a url".into(), cx));
+        drop(c.revert_trusted_measurements(GATEWAY, cx));
+    });
+    wait_until(cx, "both writes to land", |cx| {
+        stores.config.read_with(cx, |c, _| !c.writing())
+    });
+    assert!(stores.config.read_with(cx, |c, _| c.error().is_some()));
+}
+
 /// The circadian appearance settings are synchronous config writes: the
 /// `ConfigStore` writes through `AppCore` (persisting `config.toml`) and
 /// re-reads the snapshot in the same update — no task, no bus round-trip
