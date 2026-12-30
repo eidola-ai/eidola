@@ -75,6 +75,10 @@ impl From<eidola_billing::BillingError> for ServerError {
             BillingError::Network(message) => Self::Network(message),
             BillingError::Parse(message) => Self::Parse(message),
             BillingError::ServiceUnavailable(message) => Self::ServiceUnavailable(message),
+            error @ (BillingError::Busy
+            | BillingError::SchemaBehind
+            | BillingError::ProtocolUnconfigured
+            | BillingError::ProtocolIncompatible) => Self::ServiceUnavailable(error.to_string()),
             BillingError::ProviderRejected(_) => {
                 Self::ServiceUnavailable("payment provider could not complete the operation".into())
             }

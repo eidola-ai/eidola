@@ -292,6 +292,62 @@ fn an_issuance_checks_out_one_connection_per_phase() {
     });
 }
 
+/// An issuance refused for load answers `503` and debits nothing.
+#[test]
+#[ignore = "requires BILLING_TEST_DATABASE_URL"]
+fn an_issuance_refused_for_load_debits_nothing() {
+    on_large_stack(|| async {
+        let db = TestDb::new().await;
+        let state = AppState::new(
+            db.pool.clone(),
+            None,
+            Some(AuthorizationKey::from_bytes([0x11; 32])),
+            None,
+        )
+        .unwrap();
+        let account = db.funded_account(5_000).await;
+        let key_id = db.key(ISSUING.0, ISSUING.1, ISSUING.2).await;
+        /// Lets the held checks end when dropped, so a failed test ends too.
+        struct Hold(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Hold {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+
+        // More checks than the service admits, holding every thread until the
+        // answer is in.
+        let hold = Hold(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        for _ in 0..4_096 {
+            let (checks, held) = (state.proof_checks.clone(), hold.0.clone());
+            tokio::spawn(async move {
+                let held = move || {
+                    while held.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                };
+                let _ = checks.check(held).await;
+            });
+        }
+        tokio::task::yield_now().await;
+
+        let (status, body) = post_issuance(
+            &state,
+            account,
+            &blinded_request(&params()),
+            1_000,
+            &"4e".repeat(32),
+            &key_id,
+        )
+        .await;
+        drop(hold);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["error"]["type"], "overloaded");
+        assert_eq!(db.balance(account).await, 5_000);
+        db.finish().await;
+    });
+}
+
 /// A document version the account has not accepted leaves issuance alone
 /// until its date, and refuses it, with nothing debited, from then on.
 #[test]

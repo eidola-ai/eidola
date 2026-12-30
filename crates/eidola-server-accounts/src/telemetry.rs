@@ -176,29 +176,70 @@ pub mod metrics {
         0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
     ];
 
-    /// Every `outcome` a webhook delivery is counted under.
-    pub const WEBHOOK_OUTCOMES: &[&str] = &[
-        "stored",
-        "duplicate",
-        "unsupported_ack",
-        "missing_signature",
-        "malformed_signature",
-        "bad_signature",
-        "stale_timestamp",
-        "snapshot_refused",
-        "malformed",
-        "too_large",
-        "unreadable",
-        "conflict",
-        "protocol_refused",
-        "db_failed",
-        "unconfigured",
-    ];
+    /// A label's fixed set of values.
+    macro_rules! labels {
+        ($(#[$doc:meta])* $name:ident { $($(#[$variant_doc:meta])* $variant:ident = $label:literal,)+ }) => {
+            $(#[$doc])*
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            pub enum $name { $($(#[$variant_doc])* $variant,)+ }
+
+            impl $name {
+                fn label(self) -> &'static str {
+                    match self { $(Self::$variant => $label,)+ }
+                }
+            }
+        };
+    }
+
+    labels! {
+        /// The `outcome` a webhook delivery is counted under.
+        WebhookOutcome {
+            Stored = "stored",
+            Duplicate = "duplicate",
+            UnsupportedAck = "unsupported_ack",
+            MissingSignature = "missing_signature",
+            MalformedSignature = "malformed_signature",
+            BadSignature = "bad_signature",
+            StaleTimestamp = "stale_timestamp",
+            SnapshotRefused = "snapshot_refused",
+            Malformed = "malformed",
+            TooLarge = "too_large",
+            Unreadable = "unreadable",
+            Conflict = "conflict",
+            ProtocolRefused = "protocol_refused",
+            DbFailed = "db_failed",
+            Unconfigured = "unconfigured",
+        }
+    }
+
+    labels! {
+        /// The `outcome` an issuance request is counted under.
+        IssuanceOutcome {
+            Issued = "issued",
+            /// A stored issuance authorized again.
+            Replayed = "replayed",
+            /// An idempotency key reused for another request.
+            Mismatch = "mismatch",
+            Insufficient = "insufficient",
+            TermsRequired = "terms_required",
+            KeyRetired = "key_retired",
+            KeyPending = "key_pending",
+            Closed = "closed",
+            /// No authorization key.
+            Unconfigured = "unconfigured",
+            /// Refused for load before its proof was checked.
+            Overloaded = "overloaded",
+            /// A malformed request.
+            Invalid = "invalid",
+            /// Anything else.
+            Failed = "failed",
+        }
+    }
 
     /// Stripe webhook deliveries, by `event_type` (a supported Stripe event
     /// type, `unsupported` for an authenticated thin event of another type,
     /// or `unknown` for a delivery refused before its type was read) and
-    /// `outcome` ([`WEBHOOK_OUTCOMES`]).
+    /// `outcome` ([`WebhookOutcome`]).
     static WEBHOOK_DELIVERIES: LazyLock<Counter<u64>> = LazyLock::new(|| {
         meter()
             .u64_counter("billing.webhook.deliveries")
@@ -206,13 +247,12 @@ pub mod metrics {
             .build()
     });
 
-    pub fn webhook_delivery(event_type: &'static str, outcome: &'static str) {
-        debug_assert!(WEBHOOK_OUTCOMES.contains(&outcome), "{outcome}");
+    pub fn webhook_delivery(event_type: &'static str, outcome: WebhookOutcome) {
         WEBHOOK_DELIVERIES.add(
             1,
             &[
                 KeyValue::new("event_type", event_type),
-                KeyValue::new("outcome", outcome),
+                KeyValue::new("outcome", outcome.label()),
             ],
         );
     }
@@ -240,28 +280,7 @@ pub mod metrics {
         );
     }
 
-    /// Every `outcome` an issuance request is counted under.
-    pub const ISSUANCE_OUTCOMES: &[&str] = &[
-        "issued",
-        "replayed",
-        "mismatch",
-        "insufficient",
-        "terms_required",
-        "key_retired",
-        "key_pending",
-        "closed",
-        "unconfigured",
-        "invalid",
-        "failed",
-    ];
-
-    /// Issuance authorization requests, by `outcome` ([`ISSUANCE_OUTCOMES`]):
-    /// `issued`, `replayed` (a stored issuance authorized again),
-    /// `mismatch` (an idempotency key reused for another request),
-    /// `insufficient`, `terms_required`, `key_retired`, `key_pending`,
-    /// `closed`, `unconfigured` (no authorization key), `overloaded` (refused
-    /// for load before its proof was checked), `invalid` (a malformed
-    /// request) or `failed` (anything else).
+    /// Issuance authorization requests, by `outcome` ([`IssuanceOutcome`]).
     static CREDENTIAL_ISSUANCE: LazyLock<Counter<u64>> = LazyLock::new(|| {
         meter()
             .u64_counter("credentials.issuance")
@@ -269,9 +288,8 @@ pub mod metrics {
             .build()
     });
 
-    pub fn credential_issuance(outcome: &'static str) {
-        debug_assert!(ISSUANCE_OUTCOMES.contains(&outcome), "{outcome}");
-        CREDENTIAL_ISSUANCE.add(1, &[KeyValue::new("outcome", outcome)]);
+    pub fn credential_issuance(outcome: IssuanceOutcome) {
+        CREDENTIAL_ISSUANCE.add(1, &[KeyValue::new("outcome", outcome.label())]);
     }
 
     /// The credits of every issuance debited, with no attribute: a retry

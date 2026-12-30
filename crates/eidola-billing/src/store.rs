@@ -171,9 +171,7 @@ async fn check_protocol(c: &tokio_postgres::Client, ingress: bool) -> Result<(),
         )
         .await
         .map_err(db)?
-        .ok_or_else(|| {
-            BillingError::ServiceUnavailable(crate::error::PROTOCOL_UNCONFIGURED.into())
-        })?;
+        .ok_or(BillingError::ProtocolUnconfigured)?;
     let supported = if ingress {
         INGRESS_PROTOCOL_VERSION
     } else {
@@ -185,9 +183,7 @@ async fn check_protocol(c: &tokio_postgres::Client, ingress: bool) -> Result<(),
         "execution_version"
     });
     if actual != supported {
-        return Err(BillingError::ServiceUnavailable(
-            crate::error::PROTOCOL_INCOMPATIBLE.into(),
-        ));
+        return Err(BillingError::ProtocolIncompatible);
     }
     Ok(())
 }
@@ -778,7 +774,7 @@ impl Store {
     }
     /// Whether the database has had [`SCHEMA_MIGRATION`], or a later one. One
     /// that has no record of migrations, or whose record this role may not
-    /// read, is taken not to have ([`BillingError::schema_behind`]).
+    /// read, is taken not to have ([`BillingError::SchemaBehind`]).
     pub async fn check_schema(&self) -> Result<(), BillingError> {
         use tokio_postgres::error::SqlState;
 
@@ -805,9 +801,7 @@ impl Store {
                 if newest >= Some(SCHEMA_MIGRATION) {
                     return Ok(());
                 }
-                Err(BillingError::ServiceUnavailable(
-                    crate::error::SCHEMA_BEHIND.into(),
-                ))
+                Err(BillingError::SchemaBehind)
             },
         )
         .await
@@ -1375,9 +1369,7 @@ impl Store {
                     || row.get::<_, String>("object_id") != account.to_string()
                     || row.get::<_, i32>("protocol_version") != INGRESS_PROTOCOL_VERSION
                 {
-                    return Err(BillingError::ServiceUnavailable(
-                        "account repair protocol is incompatible".into(),
-                    ));
+                    return Err(BillingError::ProtocolIncompatible);
                 }
                 row_repair_status(row)
             },
@@ -1411,7 +1403,7 @@ impl Store {
             .get_or_init(|| Arc::new(Semaphore::new(4)))
             .clone()
             .try_acquire_owned()
-            .map_err(|_| BillingError::ServiceUnavailable("billing workers are busy".into()))?;
+            .map_err(|_| BillingError::Busy)?;
         let client = Client::take(self.client().await?);
         let acquired: bool = client
             .query_one(
@@ -1545,9 +1537,7 @@ impl Store {
             .get_or_init(|| Arc::new(Semaphore::new(4)))
             .clone()
             .try_acquire_owned()
-            .map_err(|_| {
-                BillingError::ServiceUnavailable("billing reconciliation is busy".into())
-            })?;
+            .map_err(|_| BillingError::Busy)?;
         // Detach so a session lock can never return to the pool, including on
         // future cancellation. A global limit bounds the extra connections.
         let client = Client::take(self.client().await?);
@@ -1613,6 +1603,9 @@ impl EventGuard {
             | "provider_unavailable"
             | "database_unavailable"
             | "conflict"
+            | "busy"
+            | "protocol_unconfigured"
+            | "protocol_incompatible"
             | "unsupported_kind"
             | "unsupported_protocol" => reason,
             _ => "reconciliation_failed",

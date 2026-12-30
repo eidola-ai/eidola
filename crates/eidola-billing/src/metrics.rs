@@ -104,7 +104,8 @@ pub(crate) fn stripe_request(
 /// and `outcome`: `completed`, or the failure category the job is left
 /// pending with (`requires_review`, `provider_unavailable`,
 /// `provider_rejected`, `database_unavailable`, `conflict`, `not_found`,
-/// `invalid`, `parse`, `unsupported_kind`, `unsupported_protocol`).
+/// `invalid`, `parse`, `busy`, `schema_behind`, `protocol_unconfigured`,
+/// `protocol_incompatible`, `unsupported_kind`, `unsupported_protocol`).
 static JOBS: LazyLock<Counter<u64>> = LazyLock::new(|| {
     meter()
         .u64_counter("billing.jobs")
