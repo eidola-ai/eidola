@@ -33,8 +33,8 @@ use gpui::{
 use gpui_component::{ActiveTheme as _, Icon};
 use gpui_kit_assets::IconName;
 
+use super::account_flow::{EIDOLA_BACKEND, answer};
 use super::i18n::{fmt, msg};
-use super::loadable::Loadable;
 use super::nav::{Dest, NavEvent};
 use super::now_ms;
 use super::onboarding::document_name;
@@ -46,6 +46,7 @@ use super::widgets::{
 };
 use super::{GUTTER, TOUCH, scaled};
 use crate::protocol::ShellError;
+use eidola_gui_common::loadable::Loadable;
 use eidola_gui_common::probe::Probe as _;
 
 /// Credits grouped for reading, as the reader's language groups them ("1,250").
@@ -102,13 +103,15 @@ impl AccountView {
             cx.notify();
         })
         .detach();
-        // Live reads, nothing on the bus invalidates them: asked on every
-        // visit.
-        stores.account.update(cx, |a, cx| {
-            a.refresh_balances(cx);
-            a.refresh_subscription(cx);
-        });
-        let shown_for = identity(&stores, cx);
+        cx.observe(&stores.shared.config, |this, _, cx| {
+            this.forget_if_identity_moved(cx);
+            cx.notify();
+        })
+        .detach();
+        // Live reads: a purchase made elsewhere announces nothing here, so
+        // they are asked on every visit.
+        stores.refresh_standing(cx);
+        let shown_for = stores.credentials(cx);
         Self {
             stores,
             scroll: ScrollHandle::new(),
@@ -121,7 +124,7 @@ impl AccountView {
     }
 
     fn forget_if_identity_moved(&mut self, cx: &mut Context<Self>) {
-        let now = identity(&self.stores, cx);
+        let now = self.stores.credentials(cx);
         if now != self.shown_for {
             self.shown_for = now;
             self.reveal_secret = false;
@@ -136,9 +139,9 @@ impl AccountView {
             return;
         }
         self.portal_error = None;
-        let mint = self.stores.account.read(cx).request_portal();
+        let mint = self.stores.account.read(cx).request_portal(EIDOLA_BACKEND);
         self.portal_task = Some(cx.spawn(async move |this, cx| {
-            let result = mint.await;
+            let result = answer(mint).await;
             this.update(cx, |this, cx| this.land_portal(result, cx))
                 .ok();
         }));
@@ -149,13 +152,14 @@ impl AccountView {
         self.portal_task = None;
         match result {
             Ok(mint)
-                if self
-                    .stores
-                    .account
-                    .read(cx)
-                    .mint_is_current(&mint.minted_for) =>
+                if self.stores.account.read(cx).mint_is_current(
+                    EIDOLA_BACKEND,
+                    &mint.minted_for,
+                    None,
+                ) =>
             {
                 let open = self.stores.host.open_external(mint.url);
+                let minted_for = mint.minted_for;
                 self.portal_task = Some(cx.spawn(async move |this, cx| {
                     let opened = open.await;
                     this.update(cx, |this, cx| {
@@ -163,7 +167,9 @@ impl AccountView {
                         if let Err(e) = opened {
                             this.portal_error = Some(DoorFailure::Shell(e));
                         } else {
-                            this.stores.account.update(cx, |a, _| a.checkout_opened());
+                            this.stores
+                                .account_flow
+                                .update(cx, |f, _| f.checkout_opened(minted_for));
                         }
                         cx.notify();
                     })
@@ -194,7 +200,12 @@ impl AccountView {
     }
 
     fn render_balance(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let balances = self.stores.account.read(cx).balances().clone();
+        let balances = self
+            .stores
+            .account
+            .read(cx)
+            .balances(EIDOLA_BACKEND)
+            .clone();
         let mut col = div().flex().flex_col();
         match &balances {
             Loadable::NotLoaded | Loadable::Loading => {
@@ -222,7 +233,7 @@ impl AccountView {
                         Box::new(cx.listener(|this, _, _, cx| {
                             this.stores
                                 .account
-                                .update(cx, |a, cx| a.refresh_balances(cx))
+                                .update(cx, |a, cx| a.refresh_balances(EIDOLA_BACKEND, cx))
                         })),
                         cx,
                     )));
@@ -279,7 +290,7 @@ impl AccountView {
                     Box::new(cx.listener(|this, _, _, cx| {
                         this.stores
                             .account
-                            .update(cx, |a, cx| a.refresh_balances(cx))
+                            .update(cx, |a, cx| a.refresh_balances(EIDOLA_BACKEND, cx))
                     })),
                     cx,
                 )));
@@ -291,7 +302,13 @@ impl AccountView {
     /// What the last balance read says the account has to accept, now or by a
     /// date, and the way to the agreement page.
     fn render_terms(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let balances = self.stores.account.read(cx).balances().value()?.clone();
+        let balances = self
+            .stores
+            .account
+            .read(cx)
+            .balances(EIDOLA_BACKEND)
+            .value()?
+            .clone();
         if balances.terms_outstanding.is_empty() && balances.terms_upcoming.is_empty() {
             return None;
         }
@@ -337,7 +354,12 @@ impl AccountView {
     }
 
     fn render_subscription(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let subscription = self.stores.account.read(cx).subscription().clone();
+        let subscription = self
+            .stores
+            .account
+            .read(cx)
+            .subscription(EIDOLA_BACKEND)
+            .clone();
         let opening = self.portal_task.is_some();
         let mut col = div().flex().flex_col().gap_2();
         let door = |name: &'static str, label: SharedString, cx: &mut Context<Self>| {
@@ -423,7 +445,7 @@ impl AccountView {
             Box::new(cx.listener(|this, _, _, cx| {
                 this.stores
                     .account
-                    .update(cx, |a, cx| a.refresh_subscription(cx))
+                    .update(cx, |a, cx| a.refresh_subscription(EIDOLA_BACKEND, cx))
             })),
             cx,
         )))
@@ -450,7 +472,9 @@ impl AccountView {
                             true,
                             Box::new(cx.listener(|this, _, _, cx| {
                                 this.reset_armed = false;
-                                this.stores.account.update(cx, |a, cx| a.reset(cx));
+                                this.stores
+                                    .account
+                                    .update(cx, |a, cx| a.reset_account(EIDOLA_BACKEND, cx));
                             })),
                             cx,
                         ))
@@ -483,20 +507,14 @@ impl AccountView {
     }
 }
 
-fn identity(stores: &Stores, cx: &App) -> Option<(String, String)> {
-    let config = stores.account.read(cx).config();
-    Some((config.account_id.clone()?, config.account_secret.clone()?))
-}
-
 impl Render for AccountView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let account = self.stores.account.read(cx);
-        let credentials = account
-            .has_account()
-            .then(|| identity(&self.stores, cx))
-            .flatten();
-        let op_error = account
-            .op_error()
+        let credentials = self.stores.credentials(cx);
+        let op_error = self
+            .stores
+            .account
+            .read(cx)
+            .account_op_error(EIDOLA_BACKEND)
             .map(|e| eidola_gui_common::error_copy::text(e, cx).to_string());
         let back = Box::new(cx.listener(|_, _, _, cx| cx.emit(NavEvent::Back)));
         let mut body =
@@ -632,7 +650,9 @@ impl EventEmitter<NavEvent> for WalletView {}
 impl WalletView {
     pub fn new(stores: Stores, cx: &mut Context<Self>) -> Self {
         cx.observe(&stores.wallet, |_, _, cx| cx.notify()).detach();
-        stores.wallet.update(cx, |w, cx| w.refresh(cx));
+        stores
+            .wallet
+            .update(cx, |w, cx| w.refresh(EIDOLA_BACKEND, cx));
         Self {
             stores,
             list: ListState::new(0, ListAlignment::Top, px(600.)),
@@ -646,7 +666,8 @@ impl WalletView {
         self.stores
             .wallet
             .read(cx)
-            .expiry()
+            .expiry(EIDOLA_BACKEND)
+            .value()
             .filter(|e| !e.keys.is_empty())
             .cloned()
     }
@@ -665,7 +686,7 @@ impl WalletView {
             .stores
             .wallet
             .read(cx)
-            .lifecycle()
+            .lifecycle(EIDOLA_BACKEND)
             .value()
             .and_then(|rows| rows.get(ix - self.head))
             .cloned()
@@ -879,7 +900,12 @@ fn wallet_row(ix: usize, cred: &CredentialLifecycleInfo, cx: &App) -> impl IntoE
 
 impl Render for WalletView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let lifecycle = self.stores.wallet.read(cx).lifecycle().clone();
+        let lifecycle = self
+            .stores
+            .wallet
+            .read(cx)
+            .lifecycle(EIDOLA_BACKEND)
+            .clone();
         let back = Box::new(cx.listener(|_, _, _, cx| cx.emit(NavEvent::Back)));
         let refresh = div()
             .id("wallet-refresh")
@@ -891,9 +917,11 @@ impl Render for WalletView {
             .text_size(scaled(cx, 15.))
             .text_color(cx.theme().link)
             .on_mouse_down(MouseButton::Left, keep_keyboard)
-            .on_click(
-                cx.listener(|this, _, _, cx| this.stores.wallet.update(cx, |w, cx| w.refresh(cx))),
-            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.stores
+                    .wallet
+                    .update(cx, |w, cx| w.refresh(EIDOLA_BACKEND, cx))
+            }))
             .child(msg::account_refresh(cx))
             .into_any_element();
         let body = match &lifecycle {

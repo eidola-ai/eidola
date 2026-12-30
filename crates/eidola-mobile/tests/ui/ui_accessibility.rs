@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard};
 
 use eidola_app_core::{AppCore, PriceAmount, PriceCadence, PriceInfo, ReferenceSpec};
+use eidola_gui_common::loadable::Loadable;
 use eidola_gui_common::probe::{ProbeEntry, clear_window, set_probes_enabled, window_entries};
 use eidola_mobile::protocol::Hello;
 use eidola_mobile::ui::about::LICENCES_PATH;
@@ -514,7 +515,11 @@ fn what_expires_is_told_in_the_readers_language(cx: &mut TestAppContext) {
             converting: 0,
         };
         stores.wallet.update(cx, |wallet, cx| {
-            wallet.set_expiry_for_test(WalletExpiry { keys: vec![key] }, cx)
+            wallet.set_expiry_for_test(
+                "eidola",
+                Loadable::loaded(WalletExpiry { keys: vec![key] }),
+                cx,
+            )
         });
         fmt::date_time_utc(cx, soon)
     });
@@ -914,7 +919,9 @@ fn the_account_scrolls_to_where_the_keyboard_goes(cx: &mut TestAppContext) {
     let app = phone.app.clone();
     phone.cx.update(|_, cx| {
         let account = app.read(cx).account_for_test().expect("an open profile");
-        account.update(cx, |account, cx| account.set_prices_for_test(plans, cx));
+        account.update(cx, |account, cx| {
+            account.set_prices_for_test("eidola", plans, cx)
+        });
     });
     phone.wait_for("purchase/plan/0");
     tab_through(&mut phone, "purchase", 7);
@@ -999,7 +1006,7 @@ fn verifying_an_account_leaves_focus_on_the_page(cx: &mut TestAppContext) {
         let app = root.read(cx).view().clone().downcast::<AppView>().unwrap();
         app.read(cx).stores_for_test().unwrap()
     });
-    stores.account.update(&mut phone.cx, |account, cx| {
+    stores.account_flow.update(&mut phone.cx, |account, cx| {
         account.land_link_for_test(
             Ok(eidola_app_core::BalancesResult {
                 available: 10,

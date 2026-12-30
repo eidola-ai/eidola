@@ -42,6 +42,7 @@ use gpui::{
 use gpui_component::{ActiveTheme as _, Icon};
 use gpui_kit_assets::IconName;
 
+use super::account_flow::EIDOLA_BACKEND;
 use super::account_view::format_credits;
 use super::i18n::{fmt, msg};
 use super::nav::{Dest, NavEvent};
@@ -158,24 +159,28 @@ impl OnboardingView {
         cx.on_release(|this: &mut Self, cx| {
             this.stores
                 .account
-                .update(cx, |a, cx| a.leave_account_steps(cx));
+                .read(cx)
+                .leave_account_setup(EIDOLA_BACKEND);
         })
         .detach();
-        // The account operations are the store's (navigation cancels none of
-        // them); this screen follows their outcomes.
-        cx.observe(&stores.account, |this, account, cx| {
-            if matches!(account.read(cx).link_outcome(), Some(Ok(_)))
+        cx.observe(&stores.account, |_, _, cx| cx.notify()).detach();
+        cx.observe(&stores.shared.config, |_, _, cx| cx.notify())
+            .detach();
+        // The account operations outlive this screen (navigation cancels none
+        // of them); it follows their outcomes.
+        cx.observe(&stores.account_flow, |this, flow, cx| {
+            if matches!(flow.read(cx).link_outcome(), Some(Ok(_)))
                 && !this.secret_field.read(cx).value(cx).is_empty()
             {
                 this.secret_field.update(cx, |f, cx| f.clear(cx));
             }
-            let linked = matches!(account.read(cx).link_outcome(), Some(Ok(_)));
+            let linked = matches!(flow.read(cx).link_outcome(), Some(Ok(_)));
             if linked && !this.linked && this.page() == Page::ExistingAccount {
                 // The form goes, and the focus it held with it.
                 this.page_turned = true;
             }
             this.linked = linked;
-            if this.awaiting_create && matches!(account.read(cx).create_outcome(), Some(Ok(_))) {
+            if this.awaiting_create && matches!(flow.read(cx).create_outcome(), Some(Ok(_))) {
                 this.awaiting_create = false;
                 // The new account's credentials, wherever in the account
                 // steps the reader is now: they are what to save.
@@ -187,13 +192,15 @@ impl OnboardingView {
             cx.notify();
         })
         .detach();
-        stores.account.update(cx, |a, cx| {
-            a.forget_settled_outcomes();
-            if start == OnboardingStart::AcceptTerms {
-                a.refresh_terms(cx);
-            }
-        });
-        let creating = stores.account.read(cx).creating();
+        stores
+            .account_flow
+            .update(cx, |f, cx| f.forget_settled_outcomes(cx));
+        if start == OnboardingStart::AcceptTerms {
+            stores
+                .account
+                .update(cx, |a, cx| a.refresh_terms(EIDOLA_BACKEND, cx));
+        }
+        let creating = stores.account_flow.read(cx).creating();
         let first = match start {
             OnboardingStart::Welcome => Page::About,
             OnboardingStart::Choose => Page::GetStarted,
@@ -227,8 +234,8 @@ impl OnboardingView {
         if matches!(page, Page::CreateAccount | Page::AcceptTerms) {
             self.agreed_to = None;
             self.stores.account.update(cx, |a, cx| {
-                a.refresh_terms(cx);
-                a.forget_accept_outcome();
+                a.refresh_terms(EIDOLA_BACKEND, cx);
+                a.forget_acceptance(EIDOLA_BACKEND, cx);
             });
         }
         self.pages.push(page);
@@ -271,7 +278,7 @@ impl OnboardingView {
         if self.leaving.is_some() {
             return;
         }
-        let disable = self.stores.account.read(cx).set_eidola_enabled(false);
+        let disable = self.stores.account_flow.read(cx).disable_eidola();
         self.leaving = Some(cx.spawn(async move |this, cx| {
             if let Err(e) = disable.await {
                 log::error!("could not turn the Eidola backend off: {e}");
@@ -290,7 +297,7 @@ impl OnboardingView {
             self.stores
                 .account
                 .read(cx)
-                .terms()
+                .terms(EIDOLA_BACKEND)
                 .value()
                 .map(|docs| consent_fingerprint(docs))
         } else {
@@ -304,14 +311,20 @@ impl OnboardingView {
     /// snapshot moved since it was ticked. The Create button's state and the
     /// creation both read this, at the moment they need it.
     pub fn consented_terms(&self, cx: &App) -> Option<Vec<TermsDocument>> {
-        let documents = self.stores.account.read(cx).terms().value()?.clone();
+        let documents = self
+            .stores
+            .account
+            .read(cx)
+            .terms(EIDOLA_BACKEND)
+            .value()?
+            .clone();
         let agreed_to = self.agreed_to.as_ref()?;
         (*agreed_to == consent_fingerprint(&documents)).then_some(documents)
     }
 
     fn unsaved_on_screen(&self, cx: &App) -> bool {
         matches!(
-            self.stores.account.read(cx).create_outcome(),
+            self.stores.account_flow.read(cx).create_outcome(),
             Some(Err(AppError::AccountNotSaved { .. }))
         )
     }
@@ -319,7 +332,7 @@ impl OnboardingView {
     fn begin_create(&mut self, cx: &mut Context<Self>) {
         // An account created but not saved is on screen with the only copy of
         // its secret; another attempt would replace it.
-        if self.stores.account.read(cx).identity_busy() || self.unsaved_on_screen(cx) {
+        if self.stores.account_flow.read(cx).identity_busy() || self.unsaved_on_screen(cx) {
             return;
         }
         let Some(accepted) = self.consented_terms(cx) else {
@@ -327,15 +340,15 @@ impl OnboardingView {
         };
         if self
             .stores
-            .account
-            .update(cx, |a, cx| a.create(accepted, cx))
+            .account_flow
+            .update(cx, |f, cx| f.create(accepted, cx))
         {
             self.awaiting_create = true;
         }
     }
 
     fn begin_verify(&mut self, cx: &mut Context<Self>) {
-        if self.stores.account.read(cx).identity_busy() {
+        if self.stores.account_flow.read(cx).identity_busy() {
             return;
         }
         self.id_field.update(cx, |f, cx| f.commit(cx));
@@ -348,23 +361,23 @@ impl OnboardingView {
             return;
         }
         self.stores
-            .account
-            .update(cx, |a, cx| a.link(id, secret, cx));
+            .account_flow
+            .update(cx, |f, cx| f.link(id, secret, cx));
         cx.notify();
     }
 
     /// Record the agreement to the documents on screen for the account this
     /// profile holds.
     fn begin_accept(&mut self, cx: &mut Context<Self>) {
-        if self.stores.account.read(cx).accepting() {
+        if self.stores.account.read(cx).accepting(EIDOLA_BACKEND) {
             return;
         }
         let Some(presented) = self.consented_terms(cx) else {
             return;
         };
-        self.stores
-            .account
-            .update(cx, |a, cx| a.accept_terms(presented, cx));
+        self.stores.account.update(cx, |a, cx| {
+            a.request_accept_terms(EIDOLA_BACKEND, presented, cx)
+        });
     }
 
     fn open(&mut self, url: String, cx: &mut Context<Self>) {
@@ -522,7 +535,7 @@ impl OnboardingView {
                     )
                     .into_any_element(),
                 );
-                if !self.stores.account.read(cx).has_account() {
+                if !self.stores.has_account(cx) {
                     out.push(
                         div()
                             .id("onboarding-skip")
@@ -549,7 +562,7 @@ impl OnboardingView {
             }
             Page::CreateAccount => out.extend(self.render_create(cx)),
             Page::NewAccount => {
-                let created = match self.stores.account.read(cx).create_outcome() {
+                let created = match self.stores.account_flow.read(cx).create_outcome() {
                     Some(Ok(created)) => Some(created.clone()),
                     _ => None,
                 };
@@ -655,7 +668,7 @@ impl OnboardingView {
     /// the consent the creation and a later agreement both submit.
     fn render_consent(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut out: Vec<AnyElement> = Vec::new();
-        let terms = self.stores.account.read(cx).terms().clone();
+        let terms = self.stores.account.read(cx).terms(EIDOLA_BACKEND).clone();
         let documents = terms.value().cloned();
         match documents.as_deref() {
             // A server with no acceptance gate: nothing to record, but the
@@ -719,7 +732,11 @@ impl OnboardingView {
                     msg::onboarding_terms_retry(cx),
                     Pill::Secondary,
                     true,
-                    |this, _, cx| this.stores.account.update(cx, |a, cx| a.refresh_terms(cx)),
+                    |this, _, cx| {
+                        this.stores
+                            .account
+                            .update(cx, |a, cx| a.refresh_terms(EIDOLA_BACKEND, cx))
+                    },
                     cx,
                 )
                 .into_any_element(),
@@ -787,7 +804,7 @@ impl OnboardingView {
     fn render_create(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut out = self.render_consent(cx);
         let agreed = self.consented_terms(cx).is_some();
-        let creating = self.stores.account.read(cx).creating();
+        let creating = self.stores.account_flow.read(cx).creating();
         let unsaved = self.unsaved_on_screen(cx);
         out.push(
             self.cta(
@@ -798,7 +815,7 @@ impl OnboardingView {
                     msg::onboarding_cta_create(cx)
                 },
                 Pill::Primary,
-                agreed && !self.stores.account.read(cx).identity_busy() && !unsaved,
+                agreed && !self.stores.account_flow.read(cx).identity_busy() && !unsaved,
                 |this, _, cx| this.begin_create(cx),
                 cx,
             )
@@ -814,7 +831,7 @@ impl OnboardingView {
             );
         }
 
-        let outcome = self.stores.account.read(cx).create_outcome().cloned();
+        let outcome = self.stores.account_flow.read(cx).create_outcome().cloned();
         match outcome.as_ref().and_then(|o| o.as_ref().err()) {
             Some(AppError::AccountNotSaved { account, reason }) => {
                 out.push(
@@ -870,7 +887,7 @@ impl OnboardingView {
 
     fn render_existing(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut out: Vec<AnyElement> = Vec::new();
-        let outcome = self.stores.account.read(cx).link_outcome().cloned();
+        let outcome = self.stores.account_flow.read(cx).link_outcome().cloned();
         let linked = matches!(outcome, Some(Ok(_)));
         // What is wrong, shown beneath the button and said with the field it
         // is about: an empty one, or both when the server refused the pair.
@@ -923,7 +940,7 @@ impl OnboardingView {
                 )
                 .into_any_element(),
             );
-            let verifying = self.stores.account.read(cx).linking();
+            let verifying = self.stores.account_flow.read(cx).linking();
             out.push(
                 self.cta(
                     "onboarding/cta/verify",
@@ -933,7 +950,7 @@ impl OnboardingView {
                         msg::onboarding_cta_verify(cx)
                     },
                     Pill::Primary,
-                    !self.stores.account.read(cx).identity_busy(),
+                    !self.stores.account_flow.read(cx).identity_busy(),
                     |this, _, cx| this.begin_verify(cx),
                     cx,
                 )
@@ -1008,8 +1025,14 @@ impl OnboardingView {
         let mut out = self.render_consent(cx);
         let agreed = self.consented_terms(cx).is_some();
         let account = self.stores.account.read(cx);
-        let accepting = account.accepting();
-        let outcome = account.accept_outcome().cloned();
+        let accepting = account.accepting(EIDOLA_BACKEND);
+        let acceptance = account.acceptance(EIDOLA_BACKEND);
+        // What an attempt still on its way replaces is not its outcome.
+        let outcome = match acceptance.error() {
+            _ if accepting => None,
+            Some(e) => Some(Err(e.clone())),
+            None => acceptance.value().cloned().map(Ok),
+        };
         let complete = matches!(outcome, Some(Ok(TermsAcceptance::Complete)));
         if !complete {
             out.push(

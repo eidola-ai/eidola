@@ -44,7 +44,8 @@ impl EventEmitter<NavEvent> for AppearanceView {}
 
 impl AppearanceView {
     pub fn new(stores: Stores, cx: &mut Context<Self>) -> Self {
-        cx.observe(&stores.account, |_, _, cx| cx.notify()).detach();
+        cx.observe(&stores.shared.config, |_, _, cx| cx.notify())
+            .detach();
         Self {
             stores,
             scroll: ScrollHandle::new(),
@@ -187,7 +188,14 @@ impl AppearanceView {
 
 impl Render for AppearanceView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let config = self.stores.account.read(cx).config().clone();
+        let config = self
+            .stores
+            .shared
+            .config
+            .read(cx)
+            .state()
+            .cloned()
+            .unwrap_or_else(|| self.stores.core.config_state());
         let back = Box::new(cx.listener(|_, _, _, cx| cx.emit(NavEvent::Back)));
 
         let day_night: Vec<gpui::AnyElement> = [

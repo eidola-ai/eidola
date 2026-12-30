@@ -23,7 +23,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use eidola_app_core::AppCore;
+use eidola_gui_common::loadable::Loadable;
 use eidola_gui_common::probe::Probe as _;
+use eidola_gui_common::stores::ConfigStore;
 use eidola_gui_common::window_input::WindowInput;
 use futures_util::future::LocalBoxFuture;
 use gpui::{
@@ -34,6 +36,7 @@ use gpui::{
 use gpui_component::ActiveTheme as _;
 
 use super::about::{AboutView, LicencesView};
+use super::account_flow::EIDOLA_BACKEND;
 use super::account_view::{AccountView, WalletView};
 use super::appearance::AppearanceView;
 use super::conversation_view::{ConversationSessions, ConversationView, ConversationViewEvent};
@@ -48,7 +51,7 @@ use super::onboarding::{OnboardingStart, OnboardingView};
 use super::purchase::PurchaseView;
 use super::settings::SettingsView;
 use super::shell_copy;
-use super::stores::{self, Stores};
+use super::stores::Stores;
 use super::theme;
 use super::updates_view::UpdatesView;
 use super::widgets::{focus_screen, keep_keyboard};
@@ -115,6 +118,23 @@ fn start_failure(error: &BootError, cx: &gpui::App) -> SharedString {
     msg::app_start_failed_detail(cx, reason.to_string())
 }
 
+/// Keep the theme and the language on what the profile's config says, now and
+/// at every change of it. App-lifetime, so detached.
+fn follow_config(stores: &Stores, preferred_languages: Vec<String>, cx: &mut gpui::App) {
+    let config = stores.shared.config.clone();
+    let follow = move |config: Entity<ConfigStore>, cx: &mut gpui::App| {
+        let Some(state) = config.read(cx).state() else {
+            return;
+        };
+        let settings = theme::settings_of(state);
+        let language = i18n::resolve(state.language.as_deref(), &preferred_languages);
+        theme::set_settings(settings, cx);
+        i18n::apply(language, cx);
+    };
+    follow(config.clone(), cx);
+    cx.observe(&config, follow).detach();
+}
+
 enum AppState {
     Starting,
     Failed(BootError),
@@ -149,7 +169,7 @@ pub struct AppView {
 impl AppView {
     /// The account store of an open profile.
     #[doc(hidden)]
-    pub fn account_for_test(&self) -> Option<Entity<super::account_store::AccountStore>> {
+    pub fn account_for_test(&self) -> Option<Entity<eidola_gui_common::stores::AccountStore>> {
         match &self.state {
             AppState::Ready { stores, .. } => Some(stores.account.clone()),
             _ => None,
@@ -211,8 +231,8 @@ impl AppView {
                     let returned = this.update(cx, |this, cx| {
                         if let AppState::Ready { stores, .. } = &this.state {
                             stores
-                                .account
-                                .update(cx, |a, cx| a.returned_to_foreground(cx));
+                                .account_flow
+                                .update(cx, |f, cx| f.returned_to_foreground(cx));
                         }
                     });
                     if returned.is_err() {
@@ -278,22 +298,16 @@ impl AppView {
             }
             Ok(booted) => {
                 let core = Arc::new(booted.core);
-                let config = core.config_state();
-                theme::set_settings(theme::settings_of(&config), cx);
-                i18n::apply(
-                    i18n::resolve(config.language.as_deref(), &preferred_languages),
-                    cx,
-                );
-                theme::start_clock(cx);
                 let stores = Stores::new(core, booted.host, cx);
-                stores::install_bus_bridge(&stores, preferred_languages, cx);
+                follow_config(&stores, preferred_languages, cx);
+                theme::start_clock(cx);
                 self.confirm = Some(booted.confirm);
                 // The first screen: the first run when there is no account
                 // and the reader has not chosen to go on without one (the
                 // Eidola backend is still enabled), else the Library. Waits
                 // for the registry read, so nothing flashes.
-                let account = stores.account.clone();
-                self._first_screen = Some(cx.observe(&account, |this, _, cx| {
+                let backends = stores.shared.backends.clone();
+                self._first_screen = Some(cx.observe(&backends, |this, _, cx| {
                     this.choose_first_screen(cx);
                 }));
                 self.state = AppState::Ready {
@@ -315,13 +329,13 @@ impl AppView {
             self._first_screen = None;
             return;
         }
-        let account = stores.account.read(cx);
-        let first_run = match account.eidola_enabled() {
-            l if l.is_loading() => return,
-            // A failed read errs toward showing the first run, which the
-            // reader can leave.
-            l => !account.has_account() && l.value().copied().unwrap_or(true),
-        };
+        let backends = stores.shared.backends.read(cx);
+        if matches!(backends.state(), Loadable::NotLoaded | Loadable::Loading) {
+            return;
+        }
+        // A failed read errs toward showing the first run, which the reader
+        // can leave.
+        let first_run = !stores.has_account(cx) && backends.is_enabled(EIDOLA_BACKEND);
         self._first_screen = None;
         self.pending_navigation
             .push(Navigation::First { first_run });

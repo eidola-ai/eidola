@@ -1576,7 +1576,7 @@ fn register_settings(s: &mut Snapshots) {
         |window, cx| {
             let stores = settings_stores(cx);
             stores.account.update(cx, |s, cx| {
-                s.set_balances("eidola", balances_with_upcoming_terms(), cx);
+                s.set_balances_for_test("eidola", balances_with_upcoming_terms(), cx);
                 let document = |document: &str, version| eidola_app_core::TermsDocument {
                     document: document.into(),
                     version,

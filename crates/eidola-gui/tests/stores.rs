@@ -2554,7 +2554,7 @@ fn an_identity_switch_drops_the_previous_accounts_subscription(cx: &mut TestAppC
     });
 
     stores.account.update(cx, |s, cx| {
-        s.account_identity_changed(eidola_app_core::EIDOLA_BACKEND_ID, cx)
+        s.account_identity_changed(eidola_app_core::EIDOLA_BACKEND_ID, None, cx)
     });
 
     stores.account.read_with(cx, |s, _| {
@@ -2570,6 +2570,99 @@ fn an_identity_switch_drops_the_previous_accounts_subscription(cx: &mut TestAppC
             "and the new account's standing must already be on its way"
         );
     });
+}
+
+/// Seat what a surface would have read for the seeded gateway's account.
+fn seat_account_standing(stores: &Stores, cx: &mut TestAppContext) {
+    use eidola_app_core::{BalancesResult, SubscriptionInfo, SubscriptionState};
+    use eidola_gui::loadable::Loadable;
+
+    let backend = eidola_app_core::EIDOLA_BACKEND_ID;
+    stores.account.update(cx, |s, cx| {
+        s.set_balances_for_test(
+            backend,
+            BalancesResult {
+                available: 5,
+                pools: Vec::new(),
+                terms_outstanding: Vec::new(),
+                terms_upcoming: Vec::new(),
+            },
+            cx,
+        );
+        s.set_subscription_for_test(
+            backend,
+            Loadable::loaded(SubscriptionInfo {
+                state: SubscriptionState::Active,
+                status: Some("active".into()),
+                current_period_end: None,
+            }),
+            cx,
+        );
+    });
+}
+
+/// Whether the seeded gateway's cells hold a balance and a subscription.
+fn account_standing(stores: &Stores, cx: &mut TestAppContext) -> (bool, bool) {
+    let backend = eidola_app_core::EIDOLA_BACKEND_ID;
+    stores.account.read_with(cx, |s, _| {
+        (
+            s.balances(backend).has_value(),
+            s.subscription(backend).has_value(),
+        )
+    })
+}
+
+/// **Credentials changed from outside this store take the last account's
+/// balance and subscription with them** — a reset the command line asked this
+/// process for, say. Another setting changing leaves them alone.
+#[gpui::test]
+fn an_account_changed_elsewhere_drops_what_described_the_last_one(cx: &mut TestAppContext) {
+    let (stores, _backing) = backed_stores(cx);
+    let backend = eidola_app_core::EIDOLA_BACKEND_ID;
+    let core = stores.app_core().unwrap();
+    core.runtime()
+        .block_on(core.set_account_credentials(backend, "acct_a".into(), "secret".into()))
+        .unwrap();
+    let config_changed = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            eidola_gui::stores::dispatch_change_for_test(
+                &stores,
+                Some(eidola_app_core::changes::Change::Config),
+                cx,
+            )
+        })
+    };
+
+    seat_account_standing(&stores, cx);
+    core.set_font_scale(1.25).unwrap();
+    config_changed(cx);
+    assert_eq!(account_standing(&stores, cx), (true, true));
+
+    core.runtime()
+        .block_on(core.reset_account(backend))
+        .unwrap();
+    config_changed(cx);
+    assert_eq!(account_standing(&stores, cx), (false, false));
+}
+
+/// A reset from the pane commits, then drops the same things.
+#[gpui::test]
+fn a_reset_drops_what_described_the_account(cx: &mut TestAppContext) {
+    let (stores, _backing) = backed_stores(cx);
+    let backend = eidola_app_core::EIDOLA_BACKEND_ID;
+    let core = stores.app_core().unwrap();
+    core.runtime()
+        .block_on(core.set_account_credentials(backend, "acct_a".into(), "secret".into()))
+        .unwrap();
+    seat_account_standing(&stores, cx);
+
+    stores
+        .account
+        .update(cx, |s, cx| s.reset_account(backend, cx));
+    wait_until(cx, "the reset lands", |cx| {
+        account_standing(&stores, cx) == (false, false)
+    });
+    assert!(core.account_fingerprint(backend).is_none());
 }
 
 /// An account operation that *refuses* must leave the cell alone.

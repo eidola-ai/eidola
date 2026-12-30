@@ -1038,7 +1038,7 @@ fn outstanding_terms_are_announced_with_the_documents_to_accept(cx: &mut TestApp
 
     cx.update(|cx| {
         account.update(cx, |s, cx| {
-            s.set_balances(
+            s.set_balances_for_test(
                 eidola_app_core::EIDOLA_BACKEND_ID,
                 BalancesResult {
                     available: 4_200_000,
@@ -1152,7 +1152,7 @@ fn upcoming_terms_are_a_note_with_the_date_and_the_same_control(cx: &mut TestApp
     );
 
     account.update(cx, |s, cx| {
-        s.set_balances(
+        s.set_balances_for_test(
             eidola_app_core::EIDOLA_BACKEND_ID,
             balances_with_terms(
                 &["privacy_policy"],
@@ -1174,7 +1174,7 @@ fn upcoming_terms_are_a_note_with_the_date_and_the_same_control(cx: &mut TestApp
     // Named by a background read, whose documents nothing has asked for: the
     // note stands alone, and offers nothing to agree to.
     account.update(cx, |s, cx| {
-        s.set_balances(
+        s.set_balances_for_test(
             eidola_app_core::EIDOLA_BACKEND_ID,
             balances_with_terms(&[], &[("terms_of_service", 5, "2027-01-15")]),
             cx,
@@ -4689,7 +4689,7 @@ fn a_late_answer_for_the_previous_gateway_never_lands_on_the_account_pane(cx: &m
     // The seeded gateway's balance lands after the switch.
     cx.update(|cx| {
         stores.account.update(cx, |s, cx| {
-            s.set_balances(
+            s.set_balances_for_test(
                 eidola_app_core::EIDOLA_BACKEND_ID,
                 BalancesResult {
                     available: 9_999_999,

@@ -562,7 +562,7 @@ impl Render for AccountView {
         // acceptance in flight or refused.
         let terms_documents = account.terms(&backend).clone();
         let terms_error = account.terms(&backend).error().map(words);
-        let accepting = account.acceptance(&backend).is_loading();
+        let accepting = account.accepting(&backend);
         let acceptance_error = account.acceptance(&backend).error().map(words);
         // Only an answered *and* affirmative read filters the plans. An
         // unanswered or failed one leaves every plan offered: the server is
