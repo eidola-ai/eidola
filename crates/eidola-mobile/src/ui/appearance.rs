@@ -1,7 +1,7 @@
 //! Appearance: the desktop's Settings ▸ General appearance axes that apply on
 //! a phone — day and night, the time-of-day light, a fixed light, and the
 //! text size — and the app's language, each written to the profile's config and applied live through
-//! the bus (`Change::Config` → `theme::set_settings`).
+//! the bus (`Change::Config` → `theme::wire_config`).
 //!
 //! **One difference, said on the screen**: a webview cannot read the
 //! timezone's coordinates, so "Auto" and the time-of-day light follow a fixed

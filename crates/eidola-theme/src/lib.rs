@@ -4,9 +4,8 @@
 //! Everything here is pure: palettes are built from settings, the schedule is
 //! resolved from inputs a host supplies (its OS appearance, its wall clock, the
 //! sun where it knows it), and the prose style is built from the installed
-//! theme. Each host keeps its own wiring — where the settings come from, when
-//! to re-apply, which windows to refresh — so the desktop app and the mobile
-//! app read as one product without sharing any of their state machinery.
+//! theme. The driver that puts a palette on screen, and keeps it on the
+//! settings and the clock, is `eidola_gui_common::theme`.
 //!
 //! **Two axes**, resolved together in [`resolve`]:
 //!

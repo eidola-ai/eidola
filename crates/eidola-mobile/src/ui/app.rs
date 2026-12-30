@@ -118,21 +118,22 @@ fn start_failure(error: &BootError, cx: &gpui::App) -> SharedString {
     msg::app_start_failed_detail(cx, reason.to_string())
 }
 
-/// Keep the theme and the language on what the profile's config says, now and
-/// at every change of it. App-lifetime, so detached.
-fn follow_config(stores: &Stores, preferred_languages: Vec<String>, cx: &mut gpui::App) {
-    let config = stores.shared.config.clone();
+/// Keep the language on what the profile's config says, now and at every
+/// change of it. App-lifetime, so detached.
+fn follow_language(
+    config: &Entity<ConfigStore>,
+    preferred_languages: Vec<String>,
+    cx: &mut gpui::App,
+) {
     let follow = move |config: Entity<ConfigStore>, cx: &mut gpui::App| {
         let Some(state) = config.read(cx).state() else {
             return;
         };
-        let settings = theme::settings_of(state);
         let language = i18n::resolve(state.language.as_deref(), &preferred_languages);
-        theme::set_settings(settings, cx);
         i18n::apply(language, cx);
     };
     follow(config.clone(), cx);
-    cx.observe(&config, follow).detach();
+    cx.observe(config, follow).detach();
 }
 
 enum AppState {
@@ -299,8 +300,8 @@ impl AppView {
             Ok(booted) => {
                 let core = Arc::new(booted.core);
                 let stores = Stores::new(core, booted.host, cx);
-                follow_config(&stores, preferred_languages, cx);
-                theme::start_clock(cx);
+                theme::wire_config(&stores.shared.config, cx);
+                follow_language(&stores.shared.config, preferred_languages, cx);
                 self.confirm = Some(booted.confirm);
                 // The first screen: the first run when there is no account
                 // and the reader has not chosen to go on without one (the
