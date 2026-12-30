@@ -10,10 +10,11 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).with_name("check-oci-stub-workspace.sh")
+STUB = SCRIPT.parent.parent / "oci" / "stub-workspace.sh"
 
 
 class RehearsalTests(unittest.TestCase):
-    def run_rehearsal(self, fail=False):
+    def run_rehearsal(self, fail=False, stub_step="RUN stub-workspace\n"):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "scripts").mkdir()
@@ -26,9 +27,10 @@ class RehearsalTests(unittest.TestCase):
                 directory.mkdir(parents=True)
                 (directory / "Containerfile").write_text(
                     f"FROM {image}\nCOPY --parents crates/*/Cargo.toml /src/\n"
-                    "RUN find . -name Cargo.toml -exec sh -c 'mkdir -p \"$(dirname \"$1\")/src\"; "
-                    "touch \"$(dirname \"$1\")/src/lib.rs\"' sh {} \\;\nRUN cargo fetch --locked\n"
+                    "COPY --chmod=0755 oci/stub-workspace.sh /usr/local/bin/stub-workspace\n"
+                    f"{stub_step}RUN cargo fetch --locked\n"
                 )
+            shutil.copy(STUB, root / "oci" / STUB.name)
             (root / "oci/kernels").mkdir(parents=True)
             (root / "oci/kernels/Containerfile").write_text(
                 "FROM nix AS eval\nRUN nix-instantiate /src\nFROM eval AS build\nRUN nix-build /src\n"
@@ -82,6 +84,31 @@ elif args != ["volume", "rm", "disposable-downloads"]:
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(len([c for c in calls if c[0] == "run"]), 2)
         self.assertEqual(calls[-1], ["volume", "rm", "disposable-downloads"])
+
+    def test_an_image_that_does_not_stub_is_an_error(self):
+        result, calls = self.run_rehearsal(stub_step="")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not stub", result.stderr)
+        self.assertEqual([c for c in calls if c[0] == "run"], [])
+
+    def test_the_stubs_cover_libraries_binaries_and_build_scripts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifests = {
+                "plain": "[package]\n",
+                "binary": "[[bin]]\n",
+                "script": "[target.'cfg(unix)'.build-dependencies]\n",
+            }
+            (root / "Cargo.toml").write_text("[workspace]\n")
+            for name, manifest in manifests.items():
+                (root / "crates" / name).mkdir(parents=True)
+                (root / "crates" / name / "Cargo.toml").write_text(manifest)
+            subprocess.run([str(STUB)], cwd=root, check=True)
+            stubs = sorted(str(p.relative_to(root)) for p in root.rglob("*.rs"))
+            self.assertEqual(stubs, [
+                "crates/binary/src/lib.rs", "crates/binary/src/main.rs", "crates/plain/src/lib.rs",
+                "crates/script/build.rs", "crates/script/src/lib.rs",
+            ])
 
 
 if __name__ == "__main__":

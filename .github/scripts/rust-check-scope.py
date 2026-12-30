@@ -18,7 +18,7 @@ def plan(paths, full=False):
     oci = full or any(
         PurePosixPath(path).name in ("Cargo.toml", "Cargo.lock")
         or any(fnmatchcase(path, pattern) for pattern in (
-            "rust-toolchain*", ".cargo/*", ".dockerignore", "oci/*/Containerfile",
+            "rust-toolchain*", ".cargo/*", ".dockerignore", "oci/*/Containerfile", "oci/*.sh",
             "crates/eidola-engine-kernels/*", "scripts/*check-oci-stub-workspace*",
             ".github/workflows/rust-checks.yml", ".github/scripts/*",
         ))
