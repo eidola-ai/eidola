@@ -1076,6 +1076,7 @@ async fn a_stream_dropped_before_it_opens_is_settled() {
         validated,
         Ok(crate::backend::ResolvedModel {
             model,
+            architecture: eidola_common::architecture::Architecture::MimoV26Flash,
             echo: MODEL_A.to_string(),
         }),
         recording,
@@ -2376,6 +2377,7 @@ async fn paid_handler_on(
         validated,
         Ok(crate::backend::ResolvedModel {
             model: catalog_model(),
+            architecture: eidola_common::architecture::Architecture::MimoV26Flash,
             echo: MODEL_A.to_string(),
         }),
         recording,

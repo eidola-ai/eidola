@@ -994,11 +994,8 @@ fn refuse_unserved(
     resolved: Option<&ResolvedModel>,
 ) -> Result<(), ServerError> {
     crate::engine_router::subset::check(validated)?;
-    // Every catalog row names an implemented architecture (`models`).
-    if let Some(architecture) = resolved
-        .and_then(|r| eidola_common::architecture::Architecture::from_name(&r.model.architecture))
-    {
-        crate::engine_router::subset::check_prompt(validated, architecture)?;
+    if let Some(resolved) = resolved {
+        crate::engine_router::subset::check_prompt(validated, resolved.architecture)?;
     }
     Ok(())
 }
@@ -4119,6 +4116,7 @@ pub(crate) mod tests {
         let resolved = |model: Model| -> Result<ResolvedModel, ModelRefError> {
             Ok(ResolvedModel {
                 model,
+                architecture: eidola_common::architecture::Architecture::MimoV26Flash,
                 echo: "test-model".to_string(),
             })
         };
