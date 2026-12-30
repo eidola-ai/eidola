@@ -163,3 +163,6 @@ gpui_util = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-0.
 # The source fix and the archive checksum are recorded on this branch in
 # provenance.json.
 gpui-pre-macros = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-pre-macros-0.3.16" }
+# The published dcap-qvl-webpki 0.103.15 on rsa 0.10 and ed25519-dalek 3.
+# Drop this once a release with that change ships.
+dcap-qvl-webpki = { git = "https://github.com/eidola-ai/dcap-qvl-webpki", branch = "eidola-0.103.15" }
