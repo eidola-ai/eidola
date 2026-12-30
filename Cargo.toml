@@ -166,3 +166,6 @@ gpui-pre-macros = { git = "https://github.com/eidola-ai/zed", branch = "eidola-g
 # The published dcap-qvl-webpki 0.103.15 on rsa 0.10 and ed25519-dalek 3.
 # Drop this once a release with that change ships.
 dcap-qvl-webpki = { git = "https://github.com/eidola-ai/dcap-qvl-webpki", branch = "eidola-0.103.15" }
+# The published sev 9.0.0 on rsa 0.10, p384 0.14 and x509-cert 0.3. Drop this
+# once a release with that change ships.
+sev = { git = "https://github.com/eidola-ai/sev", branch = "eidola-9.0.0" }

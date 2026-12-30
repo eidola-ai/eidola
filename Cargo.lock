@@ -3515,7 +3515,7 @@ dependencies = [
  "eidola-tls",
  "futures-util",
  "hex",
- "hkdf 0.13.0",
+ "hkdf",
  "opentelemetry",
  "opentelemetry-appender-tracing",
  "opentelemetry_sdk",
@@ -3645,8 +3645,6 @@ dependencies = [
  "ff 0.13.1",
  "generic-array",
  "group 0.13.0",
- "hkdf 0.12.4",
- "pem-rfc7468 0.7.0",
  "pkcs8 0.10.2",
  "rand_core 0.6.4",
  "sec1 0.7.3",
@@ -3666,7 +3664,7 @@ dependencies = [
  "digest 0.11.3",
  "ff 0.14.0",
  "group 0.14.0",
- "hkdf 0.13.0",
+ "hkdf",
  "hybrid-array",
  "pem-rfc7468 1.0.0",
  "pkcs8 0.11.0",
@@ -5557,15 +5555,6 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
-
-[[package]]
-name = "hkdf"
-version = "0.12.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b5f8eb2ad728638ea2c7d47a21db23b7b58a72ed6a38256b8a1849f15fbbdf7"
-dependencies = [
- "hmac 0.12.1",
-]
 
 [[package]]
 name = "hkdf"
@@ -8283,7 +8272,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "hex",
- "hkdf 0.13.0",
+ "hkdf",
  "md-5",
  "num",
  "num-bigint-dig 0.9.1",
@@ -11045,8 +11034,7 @@ dependencies = [
 [[package]]
 name = "sev"
 version = "9.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d16d4e670d6cc97c9c5c3a7c7c33595a0dd1f1ef4a5b7bd71f04244d4f2a8fb"
+source = "git+https://github.com/eidola-ai/sev?branch=eidola-9.0.0#eafacae7b16b3c150ced446b501aec761c4c6fff"
 dependencies = [
  "base64 0.22.1",
  "bitfield",
@@ -11057,12 +11045,12 @@ dependencies = [
  "iocuddle",
  "lazy_static",
  "libc",
- "p384 0.13.1",
- "rsa 0.9.10",
- "sha2 0.10.9",
+ "p384 0.14.0",
+ "rsa 0.10.0",
+ "sha2 0.11.3",
  "static_assertions",
  "uuid",
- "x509-cert 0.2.5",
+ "x509-cert 0.3.2",
 ]
 
 [[package]]
@@ -13211,7 +13199,7 @@ dependencies = [
  "enum_dispatch",
  "futures",
  "futures-util",
- "hkdf 0.13.0",
+ "hkdf",
  "hmac 0.13.0",
  "itertools 0.15.0",
  "metrics",

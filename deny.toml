@@ -93,22 +93,12 @@ ignore = [
 
     # rsa 0.9: Marvin timing side channel, fixed only in the 0.10 line, which
     # every direct user here and the TLS provider (rustls-rustcrypto) link.
-    # 0.9 is reached through `sev` (its newest release requires it), which
-    # verifies the ARK→ASK→VCEK chain with it, and through Arti's
-    # tor-llcrypto and tor-key-forge (desktop and CLI), which verify the
-    # directory authorities' signatures. Both are public-key operations; the
-    # side channel requires observing RSA private-key operations, which no
-    # Eidola binary performs. Drop this when both move to rsa 0.10.
-    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 is verification-only in this graph (sev and Arti); Marvin requires RSA private-key operations; everything else is on the fixed 0.10" },
-
-    # crypto-bigint 0.5.5: secret-dependent branches in arithmetic meant to
-    # be constant-time; fixed only in the 0.7 line (>=0.7.6, locked at a
-    # patched 0.7 release), with no 0.5 release. 0.5.5 is reached only
-    # through `sev` (p384 0.13), which verifies report signatures: public
-    # values only. The credentials, TLS key exchange and every other
-    # P-256/P-384 use run on elliptic-curve 0.14 (the patched 0.7 line).
-    # Drop this when `sev` moves to p384 0.14.
-    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 (no 0.5 fix) is reached only through sev's report verification; credentials and TLS run on the patched 0.7 copy" },
+    # 0.9 is reached only through Arti's tor-llcrypto and tor-key-forge
+    # (desktop and CLI), which verify the directory authorities' signatures.
+    # That is a public-key operation; the side channel requires observing RSA
+    # private-key operations, which no Eidola binary performs. Drop this when
+    # Arti moves to rsa 0.10.
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 is verification-only in this graph (Arti); Marvin requires RSA private-key operations; everything else is on the fixed 0.10" },
 
     # unsafe-libyaml: unmaintained (archived upstream), no replacement
     # release. eidola-common reads its event stream directly, behind the
@@ -310,7 +300,7 @@ allow-git = []
 [sources.allow-org]
 # github.com organizations to allow git sources for:
 #   - eidola-ai: our own pinned forks (gpui-component, gpui, pulldown-cmark, turso, arti,
-#     dcap-qvl-webpki)
+#     dcap-qvl-webpki, sev)
 github = ["eidola-ai"]
 # gitlab.com organizations to allow git sources for
 gitlab = []
