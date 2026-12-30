@@ -138,14 +138,14 @@ install_ncu() {
     if ! grep -rqs 'developer.download.nvidia.com/compute/cuda/repos' /etc/apt/; then
         x curl -fsSL -o "$WORK/cuda-keyring.deb" \
             "https://developer.download.nvidia.com/compute/cuda/repos/$release/x86_64/cuda-keyring_1.1-1_all.deb"
-        x sudo dpkg -i "$WORK/cuda-keyring.deb"
+        as_root dpkg -i "$WORK/cuda-keyring.deb"
     fi
-    x sudo apt-get update -y
+    as_root apt-get update -y
     local pkg
     pkg="$( (apt-cache search --names-only '^nsight-compute-[0-9]' 2>/dev/null || true) |
         cut -d' ' -f1 | sort -V | tail -1)"
     [ -n "$pkg" ] || pkg=nsight-compute
-    x sudo apt-get install -y "$pkg"
+    as_root apt-get install -y "$pkg"
 }
 
 # profile_case <name> <bench arguments>...: one bench run under ncu, and its
@@ -154,16 +154,14 @@ profile_case() {
     local name="$1"
     shift
     local ncu="$NCU" bin="$CARGO_TARGET_DIR/release/examples/deepseek_gemm_bench" dir="$OUT/ncu"
-    local sudo=(sudo -E)
-    [ "$(id -u)" -eq 0 ] && sudo=()
-    x ${sudo[@]+"${sudo[@]}"} "$ncu" --target-processes all --kernel-name regex:'^eidola_ds_lin[48]_' \
+    as_root "$ncu" --target-processes all --kernel-name regex:'^eidola_ds_lin[48]_' \
         --section SpeedOfLight --section MemoryWorkloadAnalysis --section MemoryWorkloadAnalysis_Tables \
         --section LaunchStats --section Occupancy --section WarpStateStats --section SchedulerStats \
         --section ComputeWorkloadAnalysis --section InstructionStats --section SourceCounters \
         --export "$dir/$name" --force-overwrite \
         "$bin" "$KERNELS" --once --forms banded,tolerance "$@" > "$dir/$name.run.txt"
     grep '^launch ' "$dir/$name.run.txt" > "$dir/$name.launches.txt" || [ -n "$DRY_RUN" ]
-    x ${sudo[@]+"${sudo[@]}"} chown "$(id -u):$(id -g)" "$dir/$name.ncu-rep"
+    as_root chown "$(id -u):$(id -g)" "$dir/$name.ncu-rep"
     x "$ncu" --import "$dir/$name.ncu-rep" --page details > "$dir/$name.details.txt"
     x "$ncu" --import "$dir/$name.ncu-rep" --page details --csv > "$dir/$name.details.csv"
     x "$ncu" --import "$dir/$name.ncu-rep" --print-summary per-kernel > "$dir/$name.summary.txt"

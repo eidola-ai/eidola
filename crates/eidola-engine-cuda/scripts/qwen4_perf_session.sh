@@ -328,7 +328,7 @@ serve_profile() {
     local nsys
     nsys="$(command -v nsys || ls /opt/nvidia/nsight-systems/*/bin/nsys 2>/dev/null | head -1 || true)"
     if [ -z "$nsys" ]; then
-        x sudo apt-get install -y nsight-systems || die "no nsys, and nsight-systems did not install"
+        as_root apt-get install -y nsight-systems || die "no nsys, and nsight-systems did not install"
         nsys="$(command -v nsys || ls /opt/nvidia/nsight-systems/*/bin/nsys 2>/dev/null | head -1 || true)"
         [ -n "$nsys" ] || [ -n "$DRY_RUN" ] || die "nsight-systems installed no nsys"
         nsys="${nsys:-nsys}"

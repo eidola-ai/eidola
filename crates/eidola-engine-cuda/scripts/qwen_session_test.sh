@@ -23,7 +23,8 @@ device() { [ "\${EIDOLA_REQUIRE_DEVICE:-}" = 1 ]; }
 pipefail() { false | cat; }
 printer() { x touch "\$WORK/printed-effect"; }
 build() { echo building; }
-main "good bad late device pipefail printer build summary" "" "\$@"
+root() { as_root touch "\$WORK/as-root"; }
+main "good bad late device pipefail printer build root summary" "" "\$@"
 STUB
 
 run() { WORK="$T/work-$1" bash "$T/session.sh" "${@:2}" > "$T/log-$1" 2>&1; }
@@ -52,6 +53,15 @@ check "a dry run marks nothing" [ -z "$(ls "$T/work-d/out/done")" ]
 
 run e build
 check "an unmarked step (build) is never marked" [ ! -e "$T/work-e/out/done/build" ]
+
+# As root, on an image without sudo.
+mkdir "$T/bin"
+printf '#!/bin/sh\necho 0\n' > "$T/bin/id"
+printf '#!/bin/sh\necho no sudo here >&2; exit 127\n' > "$T/bin/sudo"
+printf '#!/bin/sh\necho a stub GPU\n' > "$T/bin/nvidia-smi"
+chmod +x "$T/bin"/*
+PATH="$T/bin:$PATH" run r root || true
+check "root needs no sudo" [ -e "$T/work-r/as-root" ]
 
 ! run f nonesuch
 check "an unknown step fails" grep -q "unknown step nonesuch" "$T/log-f"
@@ -189,6 +199,10 @@ resume() {
         bash "$R/crates/eidola-engine-cuda/scripts/qwen_real_session.sh" golden_tokens \
         > "$T/log-resume-$1" 2>&1 || true
 }
+PATH="$T/bin:$PATH" WORK="$T/archive" bash "$R/crates/eidola-engine-cuda/scripts/qwen_real_session.sh" facts \
+    > "$T/log-archive" 2>&1 || true
+check "an unpacked archive, with no revision to name, gets past facts" \
+    [ -e "$T/archive/out/done/facts" ]
 resume first
 resume first
 check "golden_tokens is never marked" [ ! -e "$T/resume-out/done/golden_tokens" ]

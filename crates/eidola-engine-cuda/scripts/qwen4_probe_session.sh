@@ -73,7 +73,7 @@ collect() {
         say "would write $OUT/results.json and $OUT/results.txt and pack $OUT into $WORK/qwen4-probe-out.tgz"
         return 0
     fi
-    command -v python3 >/dev/null || { sudo apt-get install -y python3 || die "no python3"; }
+    command -v python3 >/dev/null || { as_root apt-get install -y python3 || die "no python3"; }
     python3 -I - "$OUT" <<'EOF'
 import json, os, re, sys
 

@@ -66,6 +66,12 @@ x() {
     fi
 }
 
+# as_root <command...>: x, through sudo unless this is root (an image run as root may have
+# no sudo).
+as_root() {
+    if [ "$(id -u)" -eq 0 ]; then x "$@"; else x sudo -E "$@"; fi
+}
+
 # Steps a rerun repeats (cheap where their output is already there).
 UNMARKED=" setup build kernels_build summary "
 
@@ -123,14 +129,15 @@ facts() {
     if [ -z "$DRY_RUN" ]; then
         say "cpus: $(nproc), memory: $(awk '/MemTotal/ {print $2 " kB"}' /proc/meminfo)"
     fi
-    x git -C "$REPO" rev-parse HEAD
+    # An unpacked `git archive` has no revision to name.
+    x git -C "$REPO" rev-parse HEAD || say "revision unknown: $REPO is not a git checkout"
 }
 
 setup() {
     command -v nvidia-smi >/dev/null || [ -n "$DRY_RUN" ] || die "nvidia-smi not found: no NVIDIA driver"
     if ! command -v cc >/dev/null || ! command -v c++ >/dev/null || ! command -v curl >/dev/null; then
-        x sudo apt-get update -y
-        x sudo apt-get install -y build-essential curl ca-certificates
+        as_root apt-get update -y
+        as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential curl ca-certificates
     fi
     if ! command -v rustup >/dev/null; then
         if [ -n "$DRY_RUN" ]; then

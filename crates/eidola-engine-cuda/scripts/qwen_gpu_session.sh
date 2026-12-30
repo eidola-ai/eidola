@@ -54,13 +54,13 @@ qwen_profile() {
     local ncu
     ncu="$(command -v ncu || ls /usr/local/cuda*/bin/ncu 2>/dev/null | head -1 || true)"
     if [ -z "$ncu" ]; then
-        x sudo apt-get install -y nsight-compute || die "no ncu, and nsight-compute did not install"
+        as_root apt-get install -y nsight-compute || die "no ncu, and nsight-compute did not install"
         ncu="$(command -v ncu || ls /opt/nvidia/nsight-compute/*/ncu 2>/dev/null | head -1)"
     fi
     mkdir -p "$OUT/ncu"
     local bin
     bin="$CARGO_TARGET_DIR/release/examples/qwen_kernel_bench"
-    x sudo "$ncu" --set full --launch-count 40 -o "$OUT/ncu/qwen_kernels" -f "$bin" "$KERNELS" --quick
+    as_root "$ncu" --set full --launch-count 40 -o "$OUT/ncu/qwen_kernels" -f "$bin" "$KERNELS" --quick
 }
 
 main "facts setup build kernels_build kernels qwen_kernels qwen_host qwen_tiny qwen_fast regressions qwen_bench summary" \
