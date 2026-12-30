@@ -20,7 +20,7 @@ use tracing::error;
 use crate::AppState;
 use crate::auth::{ActSpend, AuthContext, AuthMethod};
 use crate::backend::{BackendStreamEvent, ResolvedModel};
-use crate::credentials::{self, KeyUse, RefundStage, SignedRefund};
+use crate::credentials::{self, KeyUse, RecordedSpend, RefundStage, SignedRefund, VerifiedSpend};
 use crate::engine_trust::protocol::ValidatedRequest;
 use crate::error::ServerError;
 use crate::padding::{self, Cadence, StreamEvent};
@@ -392,23 +392,25 @@ fn engines(state: &AppState) -> Result<&crate::engine_router::EngineRouter, Serv
 /// in the ACT spec — the resulting token will have `c - s + t` credits).
 ///
 /// The refund token is also stored in the nullifier row, sealed under the
-/// client's refund recovery key (`act.refund_key`), so the client can recover
+/// client's refund recovery key (`ActSpend::refund_key`), so the client can recover
 /// it via `POST /v1/credentials/refund` if the response is lost.
 ///
 /// The refund is signed under the spent credential's own key
 /// (`credentials::sign_refund` takes the key from `act`, and nothing else).
 pub(crate) async fn issue_refund_async(
     state: &AppState,
-    act: &ActSpend,
+    spend: &RecordedSpend,
     refund_credits: u128,
 ) -> Result<RefundInfo, ServerError> {
     // Signed off the async workers, as a paid verification: never refused,
     // and ahead of any unpaid one waiting (`verification::ProofVerifier::paid`).
     let key = {
         let cache = state.credential_key_cache.read().await;
-        credentials::spent_key(&cache, act, SystemTime::now())?
+        credentials::spent_key(&cache, &spend.act, SystemTime::now())?
     };
-    let signing = act.detached();
+    // The spend as presented, so that a verification still queued keeps
+    // nothing of the request alive.
+    let signing = spend.act.clone();
     let (refund_cbor, key_id) = state
         .proof_verifier
         .paid(move || credentials::sign_refund_under(&key, &signing, refund_credits))
@@ -419,7 +421,7 @@ pub(crate) async fn issue_refund_async(
     // enclave. Failure here is not fatal — the refund is still returned in the
     // response. Counted, not logged: a spend's refund is a per-request event
     // on the anonymous path.
-    if credentials::store_sealed_refund(state, act, &key_id, &refund_cbor)
+    if credentials::store_sealed_refund(state, spend, &key_id, &refund_cbor)
         .await
         .is_err()
     {
@@ -546,19 +548,15 @@ fn error_response_with_refunds(
     response
 }
 
-/// The inputs of one paid request, in the order it presented them, each with
-/// the provisional refund it was recorded with, and the share each one holds.
+/// The inputs of one paid request, in the order it presented them.
 #[derive(Clone)]
-pub(crate) struct PaidInputs {
-    acts: Vec<ActSpend>,
-    shares: Vec<u128>,
-}
+pub(crate) struct PaidInputs(Vec<RecordedSpend>);
 
 impl PaidInputs {
     /// The request's hold: the sum of its shares, already checked not to
     /// overflow ([`check_presented_spends`]).
     fn hold(&self) -> u128 {
-        self.shares.iter().sum()
+        self.0.iter().map(|spend| spend.share).sum()
     }
 }
 
@@ -581,15 +579,16 @@ pub(crate) async fn settle_inputs(
     inputs: &PaidInputs,
     charge: u128,
 ) -> Vec<RefundInfo> {
-    let returns = partial_returns(&inputs.shares, charge.min(inputs.hold()))
-        .unwrap_or_else(|| vec![0; inputs.shares.len()]);
-    let mut refunds = Vec::with_capacity(inputs.acts.len());
+    let shares: Vec<u128> = inputs.0.iter().map(|spend| spend.share).collect();
+    let returns = partial_returns(&shares, charge.min(inputs.hold()))
+        .unwrap_or_else(|| vec![0; shares.len()]);
+    let mut refunds = Vec::with_capacity(shares.len());
     let mut complete = true;
     let count = |outcome: &'static str| {
         crate::telemetry::metrics::CREDENTIAL_REFUNDS.add(1, &[KeyValue::new("outcome", outcome)]);
     };
-    for (act, t) in inputs.acts.iter().zip(returns) {
-        match issue_refund_async(state, act, t).await {
+    for (spend, t) in inputs.0.iter().zip(returns) {
+        match issue_refund_async(state, spend, t).await {
             Ok(info) => {
                 count("issued");
                 refunds.push(info);
@@ -600,7 +599,7 @@ pub(crate) async fn settle_inputs(
             // out of logs.
             Err(e) if t > 0 => {
                 error!("CRITICAL: failed to issue refund: {e}, retrying with zero");
-                match issue_refund_async(state, act, 0).await {
+                match issue_refund_async(state, spend, 0).await {
                     Ok(info) => {
                         count("zero_fallback");
                         refunds.push(info);
@@ -672,11 +671,11 @@ async fn check_spend_statics(state: &AppState, act: &ActSpend) -> Result<u128, S
 /// accepts spends.
 async fn spending_keys(
     state: &AppState,
-    acts: &[ActSpend],
+    acts: impl IntoIterator<Item = &ActSpend>,
 ) -> Result<Vec<std::sync::Arc<credentials::DecryptedIssuerKey>>, ServerError> {
     let cache = state.credential_key_cache.read().await;
     let now = SystemTime::now();
-    acts.iter()
+    acts.into_iter()
         .map(|act| {
             credentials::usable_key(&cache, &act.issuer_key_hash, KeyUse::Spend, now).cloned()
         })
@@ -686,8 +685,9 @@ async fn spending_keys(
 /// Every presented spend of a request, checked and verified, before anything
 /// is recorded: the cheap checks for every input first ([`check_spend_statics`],
 /// the hold's sum, distinct nullifiers), then each proof, stopping at the
-/// first that does not verify. Returns each input's share and the `t = 0`
-/// refund its verification signed (its provisional refund), in input order.
+/// first that does not verify. Returns them in input order, each with its
+/// share and the `t = 0` refund its verification signed (its provisional
+/// refund).
 ///
 /// **Verification.** The proofs are verified in one unpaid admission
 /// (`verification::ProofVerifier::unpaid`), off the async workers, under
@@ -705,10 +705,10 @@ async fn spending_keys(
 /// the whole request is refused. The atomic insert would refuse it too.
 pub(crate) async fn check_presented_spends(
     state: &AppState,
-    acts: &[ActSpend],
-) -> Result<(Vec<u128>, Vec<SignedRefund>), ServerError> {
+    acts: Vec<ActSpend>,
+) -> Result<Vec<VerifiedSpend>, ServerError> {
     let mut shares = Vec::with_capacity(acts.len());
-    for act in acts {
+    for act in &acts {
         shares.push(check_spend_statics(state, act).await?);
     }
     if eidola_common::spend_credentials::hold(&shares).is_none() {
@@ -728,19 +728,25 @@ pub(crate) async fn check_presented_spends(
             });
         }
     }
-    let keys = spending_keys(state, acts).await?;
-    let verifying: Vec<ActSpend> = acts.iter().map(ActSpend::detached).collect();
-    let provisionals = state
+    let keys = spending_keys(state, &acts).await?;
+    let verified = state
         .proof_verifier
         .unpaid(move || {
             keys.iter()
-                .zip(&verifying)
-                .map(|(key, act)| credentials::verify_presented_spend(key, act))
-                .collect::<Result<Vec<_>, _>>()
+                .zip(acts)
+                .zip(shares)
+                .map(|((key, act), share)| {
+                    Ok(VerifiedSpend {
+                        provisional: credentials::verify_presented_spend(key, &act)?,
+                        act,
+                        share,
+                    })
+                })
+                .collect::<Result<Vec<_>, ServerError>>()
         })
         .await??;
-    spending_keys(state, acts).await?;
-    Ok((shares, provisionals))
+    spending_keys(state, verified.iter().map(|spend| &spend.act)).await?;
+    Ok(verified)
 }
 
 /// Validate the model and the request's hold (the sum of its inputs'
@@ -1006,7 +1012,7 @@ async fn chat_completions_phases(
 ) -> Result<axum::response::Response, ServerError> {
     // Phase 1: Check and verify every input. Errors here mean a token is
     // invalid/malformed — no nullifier recorded, no refund needed.
-    let (shares, provisionals) = check_presented_spends(state, &acts).await?;
+    let spends = check_presented_spends(state, acts).await?;
     // The request is paid for: it stops counting against the memory set
     // aside for unverified bodies.
     drop(reading);
@@ -1016,7 +1022,7 @@ async fn chat_completions_phases(
         state.clone(),
         validated,
         resolution,
-        record_inputs(state.clone(), acts, shares, provisionals),
+        record_inputs(state.clone(), spends),
     )
     .await
 }
@@ -1033,34 +1039,35 @@ async fn chat_completions_phases(
 /// down lets none enter, and so records nothing.
 pub(crate) async fn record_inputs(
     state: AppState,
-    acts: Vec<ActSpend>,
-    shares: Vec<u128>,
-    provisionals: Vec<SignedRefund>,
+    spends: Vec<VerifiedSpend>,
 ) -> Result<PaidInputs, ServerError> {
-    let lives = acts
+    let lives = spends
         .iter()
-        .map(|act| state.live_spends.serve(act).map(std::sync::Arc::new))
+        .map(|spend| state.live_spends.serve(&spend.act))
         .collect::<Result<Vec<_>, _>>()?;
-    let recording: Vec<(&ActSpend, &SignedRefund)> = acts.iter().zip(&provisionals).collect();
+    let recording: Vec<(&ActSpend, &SignedRefund)> = spends
+        .iter()
+        .map(|spend| (&spend.act, &spend.provisional))
+        .collect();
     let recorded = credentials::record_spends(&state, &recording, RefundStage::Provisional).await?;
     let Some(recorded) = recorded else {
         return Err(ServerError::Conflict {
             message: "credential already spent (duplicate nullifier)".to_string(),
         });
     };
-    Ok(PaidInputs {
-        acts: acts
+    Ok(PaidInputs(
+        spends
             .into_iter()
             .zip(recorded)
             .zip(lives)
-            .map(|((act, sealed), live)| ActSpend {
-                provisional: Some(std::sync::Arc::new(sealed)),
-                live: Some(live),
-                ..act
+            .map(|((spend, sealed), live)| RecordedSpend {
+                act: spend.act,
+                share: spend.share,
+                provisional: std::sync::Arc::new(sealed),
+                _live: std::sync::Arc::new(live),
             })
             .collect(),
-        shares,
-    })
+    ))
 }
 
 /// Record a verified request's inputs (`recording`) and serve it, in a task
@@ -2092,9 +2099,21 @@ impl<S: Send + Sync> FromRequest<S> for ChatRequest {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    /// A request's inputs as a test builds them, without recording anything.
-    pub(crate) fn paid_inputs(acts: Vec<super::ActSpend>, shares: Vec<u128>) -> super::PaidInputs {
-        super::PaidInputs { acts, shares }
+    /// A request's inputs as if recorded and served by `state`, with nothing
+    /// on any row (`RecordedSpend::unrecorded`).
+    pub(crate) fn paid_inputs(
+        state: &super::AppState,
+        acts: Vec<super::ActSpend>,
+        shares: Vec<u128>,
+    ) -> super::PaidInputs {
+        super::PaidInputs(
+            acts.into_iter()
+                .zip(shares)
+                .map(|(act, share)| {
+                    super::RecordedSpend::unrecorded(&state.live_spends, act, share)
+                })
+                .collect(),
+        )
     }
 
     impl super::RequestLimit {
@@ -4213,14 +4232,9 @@ pub(crate) mod tests {
             cases.into_iter().zip(spends)
         {
             let validated = ValidatedRequest::from_bytes(bytes::Bytes::from(text)).unwrap();
-            let acts: Vec<ActSpend> = inputs
-                .iter()
-                .map(|(act, _)| ActSpend {
-                    live: Some(std::sync::Arc::new(state.live_spends.serve(act).unwrap())),
-                    ..act.clone()
-                })
-                .collect();
-            let recording = async move { Ok(paid_inputs(acts, shares.to_vec())) };
+            let acts = inputs.iter().map(|(act, _)| act.clone()).collect();
+            let paid = paid_inputs(&state, acts, shares.to_vec());
+            let recording = async move { Ok(paid) };
             let response = run_paid_request(state.clone(), validated, resolution, recording)
                 .await
                 .unwrap();

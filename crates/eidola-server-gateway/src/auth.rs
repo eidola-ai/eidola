@@ -70,32 +70,6 @@ pub struct ActSpend {
     /// The client's refund recovery key for this spend, from the same
     /// `credentials` element: what the stored refund is sealed under.
     pub refund_key: RefundKey,
-    /// The sealed provisional refund recorded with this spend's nullifier,
-    /// once this gateway has recorded it: what the final refund replaces, and
-    /// the only thing it may replace (`credentials::store_sealed_refund`).
-    pub provisional: Option<std::sync::Arc<crate::credentials::SealedRefundToken>>,
-    /// This spend's entry in the gateway's live set
-    /// (`credentials::LiveSpends`), shared by every clone, so the entry
-    /// leaves only when the last holder (the handler, or the stream task that
-    /// writes the final refund) is done.
-    pub live: Option<std::sync::Arc<crate::credentials::LiveSpend>>,
-}
-
-impl ActSpend {
-    /// The spend as presented, without this gateway's record of it (its
-    /// provisional refund and its place in the live set): what a proof
-    /// verification off the request's task takes, so that holding it there
-    /// keeps nothing of the request alive.
-    pub(crate) fn detached(&self) -> Self {
-        Self {
-            challenge_digest: self.challenge_digest,
-            issuer_key_hash: self.issuer_key_hash,
-            spend_proof: self.spend_proof.clone(),
-            refund_key: self.refund_key.clone(),
-            provisional: None,
-            live: None,
-        }
-    }
 }
 
 /// A client's refund recovery key (`eidola_common::refund_key`), held only in
@@ -220,8 +194,6 @@ fn parse_token(credential: &DecodedCredential) -> Result<ActSpend, ServerError> 
         issuer_key_hash,
         spend_proof,
         refund_key: RefundKey::from_bytes(credential.refund_key),
-        provisional: None,
-        live: None,
     })
 }
 

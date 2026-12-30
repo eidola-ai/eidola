@@ -1064,21 +1064,13 @@ async fn a_stream_dropped_before_it_opens_is_settled() {
         None,
         None,
     );
-    crate::handlers::check_presented_spends(&state, std::slice::from_ref(&act))
+    crate::handlers::check_presented_spends(&state, vec![act.clone()])
         .await
         .unwrap();
     assert_eq!(verification_count::of(&proof), 1);
 
-    let live = Arc::new(state.live_spends.serve(&act).unwrap());
-    let recording = async move {
-        Ok(crate::handlers::tests::paid_inputs(
-            vec![crate::auth::ActSpend {
-                live: Some(live),
-                ..act
-            }],
-            vec![hold],
-        ))
-    };
+    let inputs = crate::handlers::tests::paid_inputs(&state, vec![act], vec![hold]);
+    let recording = async move { Ok(inputs) };
     let mut handler = Box::pin(crate::handlers::run_paid_request(
         state.clone(),
         validated,
@@ -2374,19 +2366,11 @@ async fn paid_handler_on(
     within: Duration,
 ) -> (Handler, Vec<u8>) {
     let nullifier = act.spend_proof.nullifier().to_bytes().to_vec();
-    crate::handlers::check_presented_spends(state, std::slice::from_ref(&act))
+    crate::handlers::check_presented_spends(state, vec![act.clone()])
         .await
         .unwrap();
-    let live = Arc::new(state.live_spends.serve(&act).unwrap());
-    let recording = async move {
-        Ok(crate::handlers::tests::paid_inputs(
-            vec![crate::auth::ActSpend {
-                live: Some(live),
-                ..act
-            }],
-            vec![hold],
-        ))
-    };
+    let inputs = crate::handlers::tests::paid_inputs(state, vec![act], vec![hold]);
+    let recording = async move { Ok(inputs) };
     let handler = Box::pin(crate::handlers::run_paid_request_within(
         state.clone(),
         validated,
@@ -2530,8 +2514,6 @@ async fn a_credential_is_issued_spent_refunded_and_spent_again_async() {
             issuer_key_hash: hash,
             spend_proof: spend_proof.clone(),
             refund_key: crate::auth::RefundKey::from_bytes([0x11; 32]),
-            provisional: None,
-            live: None,
         };
         let (handler, nullifier) =
             paid_handler_on(&state, act, validated, hold, MAX_REQUEST_DURATION).await;

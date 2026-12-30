@@ -184,7 +184,6 @@ pub mod metrics {
         "db.prune_nullifier_batch",
         "db.record_nullifiers",
         "db.replace_refund_token",
-        "db.store_refund_token",
         "engine.chat_stream",
     ];
 

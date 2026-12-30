@@ -560,43 +560,6 @@ pub async fn record_nullifiers(
     .await
 }
 
-/// Store a sealed refund token on an existing nullifier row. Only a
-/// [`SealedRefundToken`] is accepted: the CBOR token carries the refund
-/// amount and is never written to Postgres in the clear.
-pub async fn store_refund_token(
-    pool: &Pool,
-    issuer_key_id: &str,
-    nullifier_value: &[u8],
-    refund_token: &SealedRefundToken,
-) -> Result<(), ServerError> {
-    in_span(
-        tracing::info_span!(
-            "db.store_refund_token",
-            otel.status_code = tracing::field::Empty
-        ),
-        async {
-            let client = checkout(pool).await?;
-
-            client
-                .execute(
-                    "UPDATE nullifier SET refund_token = $3 \
-             WHERE issuer_key_id = $1 AND value = $2",
-                    &[&issuer_key_id, &nullifier_value, &refund_token.as_bytes()],
-                )
-                .await
-                .map_err(|e| {
-                    ServerError::Internal(format!(
-                        "store_refund_token failed: {}",
-                        error_summary(&e)
-                    ))
-                })?;
-
-            Ok(())
-        },
-    )
-    .await
-}
-
 /// Replace the sealed refund token on a nullifier row with `new`, **only if**
 /// it is still exactly `expected`: `true` if it was replaced. A
 /// compare-and-swap, so of two writers racing over one row (settlement

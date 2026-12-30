@@ -554,6 +554,31 @@ impl Drop for LiveSpend {
     }
 }
 
+/// A spend whose proof verified and which nothing has recorded yet
+/// (`handlers::check_presented_spends`).
+pub(crate) struct VerifiedSpend {
+    pub(crate) act: crate::auth::ActSpend,
+    /// What it pays, in credits.
+    pub(crate) share: u128,
+    /// The refund its verification signed (`t = 0`), to record with it.
+    pub(crate) provisional: SignedRefund,
+}
+
+/// A spend this gateway recorded and has yet to settle.
+#[derive(Clone)]
+pub(crate) struct RecordedSpend {
+    pub(crate) act: crate::auth::ActSpend,
+    /// What it pays, in credits.
+    pub(crate) share: u128,
+    /// The sealed provisional refund on its row: what the final refund
+    /// replaces, and the only thing it may replace ([`store_sealed_refund`]).
+    pub(crate) provisional: Arc<SealedRefundToken>,
+    /// Its entry in [`LiveSpends`], shared by every clone, so the entry leaves
+    /// only when the last holder (the handler, or the stream task that writes
+    /// the final refund) is done.
+    pub(crate) _live: Arc<LiveSpend>,
+}
+
 const SEALED_REFUND_NONCE_LEN: usize = 12;
 
 /// A refund token as it is stored in `nullifier.refund_token`: AES-256-GCM
@@ -709,17 +734,18 @@ pub fn open_refund_token(
 /// ending of a request writes ([`sign_refund`]).
 ///
 /// **Only over the provisional refund this gateway recorded**
-/// (`act.provisional`): the write is a compare-and-swap, so once recovery has
+/// ([`RecordedSpend::provisional`]): the write is a compare-and-swap, so once recovery has
 /// declared the provisional refund final (by rewriting the row) a final
 /// refund still in flight changes nothing, and an answer recovery gave is
 /// never contradicted. Then nothing is written, and the refund reaches the
 /// client only in the response.
-pub async fn store_sealed_refund(
+pub(crate) async fn store_sealed_refund(
     state: &AppState,
-    act: &crate::auth::ActSpend,
+    spend: &RecordedSpend,
     issuer_key_id: &str,
     refund_cbor: &[u8],
 ) -> Result<(), ServerError> {
+    let act = &spend.act;
     let nullifier = act.spend_proof.nullifier().to_bytes().to_vec();
     let sealed = seal_refund_token(
         &act.refund_key,
@@ -728,14 +754,11 @@ pub async fn store_sealed_refund(
         RefundStage::Final,
         refund_cbor,
     )?;
-    let Some(provisional) = &act.provisional else {
-        return db::store_refund_token(&state.db_pool, issuer_key_id, &nullifier, &sealed).await;
-    };
     if db::replace_refund_token(
         &state.db_pool,
         issuer_key_id,
         &nullifier,
-        provisional,
+        &spend.provisional,
         &sealed,
     )
     .await?
@@ -2041,7 +2064,7 @@ pub(crate) async fn recover_presented_refund(
         check_presented_context(&key, act)?;
         key
     };
-    let verifying = act.detached();
+    let verifying = act.clone();
     let refused_refund = state
         .proof_verifier
         .unpaid(move || verify_and_sign_refused_refund(&key, &verifying, share))
@@ -2601,8 +2624,6 @@ pub(crate) mod tests {
             issuer_key_hash: key.key_hash,
             spend_proof,
             refund_key: RefundKey::from_bytes([0x11; 32]),
-            provisional: None,
-            live: None,
         };
         (act, pre_refund)
     }
@@ -3626,8 +3647,6 @@ pub(crate) mod tests {
                     .unwrap()
                     .0,
                 refund_key: RefundKey::from_bytes([0x22; 32]),
-                provisional: None,
-                live: None,
             })
             .collect();
         let (zero, _) = spend(&keys[&old], 1_000, 0);
@@ -3635,7 +3654,7 @@ pub(crate) mod tests {
         let (fill, _) = spend(&keys[&new], 1_000, 500);
         let state = unreachable_state(keys);
 
-        let err = crate::handlers::check_presented_spends(&state, &twice)
+        let err = crate::handlers::check_presented_spends(&state, twice.clone())
             .await
             .err()
             .expect("one credential twice is refused");
@@ -3646,21 +3665,22 @@ pub(crate) mod tests {
                 .all(|a| verification_count::of(&a.spend_proof) == 0)
         );
 
-        let with_zero = [drain.clone(), zero.clone()];
-        let err = crate::handlers::check_presented_spends(&state, &with_zero)
+        let with_zero = vec![drain.clone(), zero.clone()];
+        let err = crate::handlers::check_presented_spends(&state, with_zero)
             .await
             .err()
             .expect("a zero share is refused");
         assert!(matches!(err, ServerError::BadRequest { .. }), "{err:?}");
         assert_eq!(verification_count::of(&drain.spend_proof), 0);
 
-        let (shares, provisionals) =
-            crate::handlers::check_presented_spends(&state, &[drain.clone(), fill.clone()])
+        let verified =
+            crate::handlers::check_presented_spends(&state, vec![drain.clone(), fill.clone()])
                 .await
                 .unwrap();
-        assert_eq!(shares, [1_000, 500]);
-        assert_eq!(provisionals[0].issuer_key_id, hex::encode(old));
-        assert_eq!(provisionals[1].issuer_key_id, hex::encode(new));
+        assert_eq!(verified[0].share, 1_000);
+        assert_eq!(verified[1].share, 500);
+        assert_eq!(verified[0].provisional.issuer_key_id, hex::encode(old));
+        assert_eq!(verified[1].provisional.issuer_key_id, hex::encode(new));
         assert_eq!(verification_count::of(&drain.spend_proof), 1);
         assert_eq!(verification_count::of(&fill.spend_proof), 1);
     }
@@ -3699,6 +3719,7 @@ pub(crate) mod tests {
         ];
         let state = unreachable_state(keys);
         let inputs = crate::handlers::tests::paid_inputs(
+            &state,
             vec![drain.clone(), fill.clone()],
             vec![3_000, 3_200],
         );
@@ -3758,7 +3779,7 @@ pub(crate) mod tests {
         let (act, _) = spend(&keys[&hash], 100, 10);
         let proof = act.spend_proof.clone();
         let state = unreachable_state(keys);
-        crate::handlers::check_presented_spends(&state, std::slice::from_ref(&act))
+        crate::handlers::check_presented_spends(&state, vec![act.clone()])
             .await
             .unwrap();
         assert_eq!(verification_count::of(&proof), 1);
@@ -3768,16 +3789,8 @@ pub(crate) mod tests {
                 br#"{"model":"unknown","messages":[{"role":"user","content":"hi"}],"stream":true}"#,
             ))
             .unwrap();
-        let live = Arc::new(state.live_spends.serve(&act).unwrap());
-        let recording = async move {
-            Ok(crate::handlers::tests::paid_inputs(
-                vec![crate::auth::ActSpend {
-                    live: Some(live),
-                    ..act
-                }],
-                vec![10],
-            ))
-        };
+        let inputs = crate::handlers::tests::paid_inputs(&state, vec![act], vec![10]);
+        let recording = async move { Ok(inputs) };
 
         let settling = state.credential_key_cache.clone().write_owned().await;
         let mut handler = Box::pin(crate::handlers::run_paid_request(
@@ -4049,39 +4062,33 @@ pub(crate) mod tests {
         let (drain, drain_pre) = input(current, 1_000, 1_000, 90).await;
         let (fill, fill_pre) = input(next, 5_000, 2_000, 91).await;
         let (p_drain, p_fill) = (provisional_of(&drain).await, provisional_of(&fill).await);
-        let lives = [
-            Arc::new(state.live_spends.serve(&drain).unwrap()),
-            Arc::new(state.live_spends.serve(&fill).unwrap()),
-        ];
-        let sealed = record_spends(&state, &[(&drain, &p_drain), (&fill, &p_fill)], stage)
-            .await
-            .unwrap()
-            .expect("both inputs record");
-        let acts: Vec<ActSpend> = [drain.clone(), fill.clone()]
-            .into_iter()
-            .zip(sealed)
-            .zip(lives)
-            .map(|((act, sealed), live)| ActSpend {
-                provisional: Some(Arc::new(sealed)),
-                live: Some(live),
-                ..act
-            })
-            .collect();
-        for act in &acts {
+        let inputs = crate::handlers::record_inputs(
+            state.clone(),
+            vec![
+                VerifiedSpend {
+                    act: drain.clone(),
+                    share: 1_000,
+                    provisional: p_drain,
+                },
+                VerifiedSpend {
+                    act: fill.clone(),
+                    share: 2_000,
+                    provisional: p_fill,
+                },
+            ],
+        )
+        .await
+        .expect("both inputs record");
+        for act in [&drain, &fill] {
             let Json(answer) = recover_presented_refund(&state, act).await.unwrap();
             assert!(answer.provisional, "each input is provisional while served");
         }
-        let inputs = crate::handlers::tests::paid_inputs(acts.clone(), vec![1_000, 2_000]);
         let refunds = crate::handlers::settle_inputs(&state, &inputs, 1_500).await;
         assert_eq!(refunds.len(), 2);
         // The request is over: neither input is served any more.
         drop(inputs);
-        let acts: Vec<ActSpend> = acts
-            .into_iter()
-            .map(|act| ActSpend { live: None, ..act })
-            .collect();
         for ((act, pre, key_hash), expected) in
-            [(&acts[0], &drain_pre, current), (&acts[1], &fill_pre, next)]
+            [(&drain, &drain_pre, current), (&fill, &fill_pre, next)]
                 .into_iter()
                 .zip([0u128, 4_500])
         {
@@ -4103,6 +4110,23 @@ pub(crate) mod tests {
                 scalar_to_credit::<ACT_L>(&next_token.credits()).unwrap(),
                 expected
             );
+        }
+    }
+
+    impl RecordedSpend {
+        /// `act` as if recorded and served, with nothing on any row: storing
+        /// its final refund always fails.
+        pub(crate) fn unrecorded(
+            serving: &Arc<LiveSpends>,
+            act: crate::auth::ActSpend,
+            share: u128,
+        ) -> Self {
+            Self {
+                _live: Arc::new(serving.serve(&act).unwrap()),
+                act,
+                share,
+                provisional: Arc::new(SealedRefundToken::from_stored(Vec::new())),
+            }
         }
     }
 
@@ -4396,8 +4420,6 @@ pub(crate) mod tests {
             issuer_key_hash: key_hash,
             spend_proof: proof,
             refund_key,
-            provisional: None,
-            live: None,
         };
         let answer = |proof: SpendProof<ACT_L>, refund_key: RefundKey| {
             let state = state.clone();
@@ -4530,10 +4552,11 @@ pub(crate) mod tests {
             .is_none(),
             "a nullifier is recorded once"
         );
-        let in_flight_act = ActSpend {
-            provisional: Some(Arc::new(recorded)),
-            live: Some(serving),
-            ..in_flight_act
+        let in_flight_spend = RecordedSpend {
+            act: in_flight_act,
+            share: 300,
+            provisional: Arc::new(recorded),
+            _live: serving,
         };
         let (refund, is_provisional) = answer(in_flight.clone(), ck.clone()).await.unwrap();
         assert!(is_provisional, "provisional while this process serves it");
@@ -4542,12 +4565,12 @@ pub(crate) mod tests {
         assert!(is_provisional, "and on every ask while it does");
         let settled = {
             let cache = cache.read().await;
-            sign_refund(&cache, &in_flight_act, 117, SystemTime::now()).unwrap()
+            sign_refund(&cache, &in_flight_spend.act, 117, SystemTime::now()).unwrap()
         };
-        store_sealed_refund(&state, &in_flight_act, &key_id, &settled.0)
+        store_sealed_refund(&state, &in_flight_spend, &key_id, &settled.0)
             .await
             .unwrap();
-        drop(in_flight_act);
+        drop(in_flight_spend);
         let (refund, is_provisional) = answer(in_flight.clone(), ck.clone()).await.unwrap();
         assert!(!is_provisional);
         let refund = Refund::from_cbor(&URL_SAFE_NO_PAD.decode(&refund).unwrap()).unwrap();
@@ -4597,13 +4620,16 @@ pub(crate) mod tests {
             stored_row(&nullifier_of(&crashed)).await,
             crashed_recorded.as_bytes()
         );
-        let late = ActSpend {
-            provisional: Some(Arc::new(crashed_recorded)),
-            ..crashed_act.clone()
+        let elsewhere = Arc::new(LiveSpends::default());
+        let late = RecordedSpend {
+            _live: Arc::new(elsewhere.serve(&crashed_act).unwrap()),
+            act: crashed_act.clone(),
+            share: 300,
+            provisional: Arc::new(crashed_recorded),
         };
         let signed = {
             let cache = cache.read().await;
-            sign_refund(&cache, &late, 117, SystemTime::now()).unwrap()
+            sign_refund(&cache, &late.act, 117, SystemTime::now()).unwrap()
         };
         assert!(
             store_sealed_refund(&state, &late, &key_id, &signed.0)
@@ -4744,8 +4770,6 @@ pub(crate) mod tests {
                 issuer_key_hash: key_hash,
                 spend_proof: proof,
                 refund_key: ck.clone(),
-                provisional: None,
-                live: None,
             };
             let provisional = verify_presented_spend(key, &act).unwrap();
             (act, provisional)
@@ -4765,9 +4789,11 @@ pub(crate) mod tests {
         let record = async |act: &ActSpend, provisional: SignedRefund| {
             record_inputs(
                 state.clone(),
-                vec![act.clone()],
-                vec![300],
-                vec![provisional],
+                vec![VerifiedSpend {
+                    act: act.clone(),
+                    share: 300,
+                    provisional,
+                }],
             )
             .await
         };
@@ -4949,8 +4975,6 @@ pub(crate) mod tests {
                 issuer_key_hash: key_hash,
                 spend_proof: proof,
                 refund_key: ck.clone(),
-                provisional: None,
-                live: None,
             };
             let provisional = verify_presented_spend(key, &act).unwrap();
             (act, provisional, pre_refund)
@@ -4960,9 +4984,11 @@ pub(crate) mod tests {
                 limit,
                 record_inputs(
                     state.clone(),
-                    vec![act.clone()],
-                    vec![3_000],
-                    vec![provisional],
+                    vec![VerifiedSpend {
+                        act: act.clone(),
+                        share: 3_000,
+                        provisional,
+                    }],
                 ),
             )
             .await
@@ -5266,7 +5292,7 @@ pub(crate) mod tests {
                     if i % 2 == 0 {
                         recover_presented_refund(&state, &act).await.map(|_| ())
                     } else {
-                        crate::handlers::check_presented_spends(&state, std::slice::from_ref(&act))
+                        crate::handlers::check_presented_spends(&state, vec![act.clone()])
                             .await
                             .map(|_| ())
                     }
@@ -5387,19 +5413,22 @@ pub(crate) mod tests {
             None,
         );
 
-        crate::handlers::check_presented_spends(&state, std::slice::from_ref(&own))
+        let recorded = |act: &crate::auth::ActSpend| {
+            RecordedSpend::unrecorded(&state.live_spends, act.clone(), 10)
+        };
+        crate::handlers::check_presented_spends(&state, vec![own.clone()])
             .await
             .unwrap();
         assert_eq!(verification_count::of(&own.spend_proof), 1);
-        crate::handlers::issue_refund_async(&state, &own, 4)
+        crate::handlers::issue_refund_async(&state, &recorded(&own), 4)
             .await
             .unwrap();
         assert_eq!(verification_count::of(&own.spend_proof), 2);
 
-        crate::handlers::check_presented_spends(&state, std::slice::from_ref(&streaming))
+        crate::handlers::check_presented_spends(&state, vec![streaming.clone()])
             .await
             .unwrap();
-        let spent = streaming.clone();
+        let spent = recorded(&streaming).clone();
         crate::handlers::issue_refund_async(&state, &spent, 4)
             .await
             .unwrap();
