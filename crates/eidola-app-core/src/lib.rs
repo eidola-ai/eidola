@@ -9949,7 +9949,7 @@ impl Inner {
             ToolPolicy::Learned => !self.model_rejects_tools(&backend.id, &wire_model),
         };
 
-        let max_completion_tokens = completion_ceiling(declared_max_output, context_length);
+        let output_limit = completion_ceiling(declared_max_output, context_length);
 
         // The target (the post being replied to / the generation being revised)
         // must belong to this space — otherwise a caller could splice another
@@ -10033,8 +10033,7 @@ impl Inner {
             prompt_format: route_architecture
                 .map(eidola_common::architecture::Architecture::prompt_format),
             reasoning_effort,
-            max_completion_tokens,
-            output_limit: max_completion_tokens,
+            output_limit,
             answer: AnswerSoFar::default(),
             continues: context.continuation.is_some(),
             mechanical: directive.mechanical,
@@ -10053,13 +10052,11 @@ impl Inner {
             cache_scope,
             cache_clock: self.cache_clock.clone(),
             claimed_key: Arc::new(Mutex::new(None)),
-            declared: None,
             context_length,
             remote_pricing,
             budget,
-            charge_credits: 0,
+            hold: Hold::unpaid(output_limit),
             total_credits: 0,
-            spend: None,
             external_auth: auth_value,
             plain_route: backend_kind != BackendKind::Eidola,
             strictness: whole_answer::WholeAnswer::for_route(backend_kind, engine_route.as_deref())
@@ -10739,7 +10736,7 @@ impl Inner {
         let decision_id = prep.persist_decision(&reason).await?;
 
         self.bus.emit(Change::Space(prep.space_id.clone()));
-        if let Some(spend) = &prep.spend {
+        if let Some(spend) = &prep.hold.spend {
             self.bus.emit(Change::Wallet(spend.backend.clone()));
         }
         self.bus.emit(Change::Record);
@@ -10983,30 +10980,26 @@ impl Inner {
     /// Non-spend turns (local / openai backends) fall through
     /// untouched — they have no pricing, so a round costs nothing to start.
     async fn begin_next_round(&self, prep: &mut TurnPrep) -> Result<(), AppError> {
-        if prep.remote_pricing.is_none() {
+        self.fund_round(prep, Funding::MayConvert, true).await
+    }
+
+    /// **A hold is never abandoned to take another one.** `prep.hold` is the
+    /// only in-memory handle to the materials that settle the current one, so
+    /// replacing it unsettled would leave its credential `spending`, its face
+    /// value locked out of the wallet until a later recovery asks for it. The
+    /// request that took it normally settles it (inline refund, or recovery
+    /// when the response carries none); this is the last chance, and a failure
+    /// here ends the turn rather than spending a second credential against an
+    /// endpoint that has not settled the first.
+    async fn settle_before_next(&self, prep: &mut TurnPrep) -> Result<(), AppError> {
+        if prep.hold.is_settled() || prep.try_refund_recovery().await {
             return Ok(());
         }
-        // **A hold is never abandoned to take another one.** Acquiring below
-        // overwrites `prep.spend`, which is the only in-memory handle to the
-        // materials that settle the current one — so an unsettled hold would be
-        // dropped mid-turn and its credential left `spending`, its face value
-        // locked out of the wallet until a later recovery asks for it. The
-        // round that took it normally settles it (inline refund, or recovery
-        // when the response carries none); this is the last chance, and a
-        // failure here ends the turn rather than spending a second credential
-        // against an endpoint that has not settled the first. The guard lives
-        // here, at the one place `spend` is replaced, so no present or future
-        // caller has to remember it.
-        if prep.spend.as_ref().is_some_and(|s| !s.all_settled())
-            && !prep.try_refund_recovery().await
-        {
-            return Err(AppError::Credential {
-                message: "the previous round's credential could not be settled — its hold is \
-                          recoverable with `eidola wallet credentials recover`"
-                    .into(),
-            });
-        }
-        self.fund_round(prep, Funding::MayConvert, true).await
+        Err(AppError::Credential {
+            message: "the previous request's credential could not be settled — its hold is \
+                      recoverable with `eidola wallet credentials recover`"
+                .into(),
+        })
     }
 
     /// Price and pay for the next request of a turn: decide its declared
@@ -11015,8 +11008,9 @@ impl Inner {
     /// on a known Eidola prompt format before any spend hold is requested,
     /// compute its hold from that or from the byte contract, check the
     /// per-turn `budget` against it, and acquire the hold under `funding`.
-    /// The one place a turn's hold is sized, so every round is priced by the
-    /// rule its body states. A no-op for the non-spend backends.
+    /// The one place a turn's hold is sized and replaced, so every round is
+    /// priced by the rule its body states, and none is taken while the last is
+    /// unsettled ([`Self::settle_before_next`]). A no-op for the non-spend backends.
     async fn fund_round(
         &self,
         prep: &mut TurnPrep,
@@ -11024,9 +11018,9 @@ impl Inner {
         declare: bool,
     ) -> Result<(), AppError> {
         let Some(pricing) = prep.remote_pricing else {
-            prep.declared = None;
             return Ok(());
         };
+        self.settle_before_next(prep).await?;
         let declared = if declare {
             prep.declarable_prefix(pricing).await
         } else {
@@ -11054,29 +11048,25 @@ impl Inner {
             let projected = prep.projected_request_body(false, max_completion_tokens, declared);
             preflight_eidola_prompt(format, &projected)?;
         }
-        let charge_credits = pricing.hold(prompt, max_completion_tokens);
-        if charge_credits == 0 {
+        let credits = pricing.hold(prompt, max_completion_tokens);
+        if credits == 0 {
             return Err(AppError::Credential {
                 message: "computed charge is zero — model pricing may be missing".into(),
             });
         }
         // Spend budget ceiling — checked *per round*, so a tool loop's later
         // rounds re-check it against their own (grown) estimate.
-        check_turn_budget(charge_credits, prep.budget)?;
+        check_turn_budget(credits, prep.budget)?;
         let spend = self
-            .acquire_spend(
-                &prep.backend_id,
-                &prep.db_conn,
-                charge_credits,
-                prep.now,
-                funding,
-            )
+            .acquire_spend(&prep.backend_id, &prep.db_conn, credits, prep.now, funding)
             .await?;
-        prep.declared = declared;
-        prep.max_completion_tokens = max_completion_tokens;
-        prep.charge_credits = charge_credits;
-        prep.total_credits += charge_credits;
-        prep.spend = Some(spend);
+        prep.total_credits += credits;
+        prep.hold = Hold {
+            max_completion_tokens,
+            declared,
+            credits,
+            spend: Some(spend),
+        };
         Ok(())
     }
 
@@ -11100,15 +11090,6 @@ impl Inner {
         .await
         {
             eprintln!("warning: a lineage's cache resume point could not be forgotten: {e}");
-        }
-        if prep.spend.as_ref().is_some_and(|s| !s.all_settled())
-            && !prep.try_refund_recovery().await
-        {
-            return Err(AppError::Credential {
-                message: "the refused request's credential could not be settled — its hold is \
-                          recoverable with `eidola wallet credentials recover`"
-                    .into(),
-            });
         }
         self.fund_round(prep, Funding::HeldOnly, false).await
     }
@@ -11947,7 +11928,7 @@ impl Inner {
     fn announce_answer(&self, prep: &TurnPrep, written: bool) {
         if written {
             self.bus.emit(Change::Space(prep.space_id.clone()));
-            if let Some(spend) = &prep.spend {
+            if let Some(spend) = &prep.hold.spend {
                 self.bus.emit(Change::Wallet(spend.backend.clone()));
             }
         }
@@ -18320,12 +18301,54 @@ async fn attached_references(frame: &TurnFrame<'_>) -> Result<Vec<AttachedRefere
     Ok(attached)
 }
 
+/// What a turn's current request is sent under: the terms it was priced by, and
+/// what pays for it. Taken as a whole for each request
+/// ([`Inner::fund_round`]).
+struct Hold {
+    /// The ceiling on the current request. Paid turns recalculate it each
+    /// round using [`ladder_ceiling`] or [`whole_limit_ceiling`]. Other routes
+    /// keep the model's declared limit.
+    max_completion_tokens: u32,
+    /// The cached prefix the current round's request declares
+    /// ([`TurnPrep::declarable_prefix`]), and is priced by; `None` for a
+    /// request that declares none, which is every request that carries no
+    /// lineage key or goes to a model with no cached rate.
+    declared: Option<eidola_common::engine_protocol::CachedPrefix>,
+    /// What it is held for. `0` when `spend` is `None`.
+    credits: u128,
+    /// The in-flight credential spend — `None` for local turns, which have
+    /// no billing. Its absence disables the spend in the body, the refund
+    /// machinery, and the `Wallet` emissions throughout the turn.
+    ///
+    /// A hold is settled by the round that took it, input by input
+    /// ([`SpendPrep::all_settled`]). `spend` is the only in-memory handle to
+    /// the materials that mint each input's successor (proof, pre-refund and
+    /// public key), so replacing it while any input is unsettled abandons
+    /// them ([`Inner::settle_before_next`]).
+    spend: Option<SpendPrep>,
+}
+
+impl Hold {
+    /// A request nothing is held for, asking for the whole of `output_limit`.
+    fn unpaid(output_limit: u32) -> Self {
+        Self {
+            max_completion_tokens: output_limit,
+            declared: None,
+            credits: 0,
+            spend: None,
+        }
+    }
+
+    /// Whether nothing would be lost by taking another in its place.
+    fn is_settled(&self) -> bool {
+        self.spend.as_ref().is_none_or(SpendPrep::all_settled)
+    }
+}
+
 /// The shared preparation of a turn, built by [`Inner::prepare_turn`]:
 /// the attested client, the thread attach plan, the assembled upstream
-/// context, and the in-flight spend (proof + pending refund). The blocking
-/// and streaming transports differ only in how they carry the request and
-/// read the response; everything durable before and after the wire lives
-/// here.
+/// context, and the in-flight spend (proof + pending refund). Everything
+/// durable before and after the wire lives here.
 struct TurnPrep {
     db_conn: turso::Connection,
     /// The configured backend this turn routes through — recorded on the
@@ -18394,10 +18417,6 @@ struct TurnPrep {
     /// prompt format. A continuation's is the one the request it extends sent
     /// ([`ContinuationBasis::reasoning_effort`]).
     reasoning_effort: Option<ReasoningEffort>,
-    /// The ceiling on the current request. Paid turns recalculate it each
-    /// round using [`ladder_ceiling`] or [`whole_limit_ceiling`]. Other routes
-    /// keep the model's declared limit.
-    max_completion_tokens: u32,
     /// The model's declared output limit, within its window
     /// ([`completion_ceiling`]): the most one answer of this turn produces,
     /// however many requests it takes.
@@ -18436,11 +18455,6 @@ struct TurnPrep {
     /// written against ([`TurnPrep::note_answered`]). `None` until a claim,
     /// and for a request that carried a one-use key.
     claimed_key: Arc<Mutex<Option<prefix_cache::KeyIdentity>>>,
-    /// The cached prefix the current round's request declares
-    /// ([`TurnPrep::declarable_prefix`]), and is priced by; `None` for a
-    /// request that declares none, which is every request that carries no
-    /// lineage key or goes to a model with no cached rate.
-    declared: Option<eidola_common::engine_protocol::CachedPrefix>,
     /// The model's context window as the catalog states it (`0` when it is not
     /// known): a declaration whose prompt limit exceeds it is not sent.
     context_length: u64,
@@ -18450,28 +18464,12 @@ struct TurnPrep {
     /// The per-turn spend ceiling, checked **per round** against that round's
     /// own estimate over the grown messages array.
     budget: Option<i64>,
-    /// Estimated hold for the *current* round. Always `0` when `spend` is
-    /// `None`.
-    charge_credits: u128,
-    /// Sum of every round's hold — what `ChatResult::credits_charged` reports.
-    /// Equal to `charge_credits` for a single-round turn, so nothing changes
-    /// for the common case. A hold released because its request never left
+    /// The current request's hold.
+    hold: Hold,
+    /// Sum of every request's hold — what `ChatResult::credits_charged`
+    /// reports. A hold released because its request never left
     /// is taken back out ([`Self::settle_failed_send`]).
     total_credits: u128,
-    /// The in-flight credential spend — `None` for local turns, which have
-    /// no billing. Its absence disables the spend in the body, the refund
-    /// machinery, and the `Wallet` emissions throughout the transports.
-    ///
-    /// A hold is settled by the round that took it, input by input
-    /// ([`SpendPrep::all_settled`]). `spend` is the only in-memory handle to
-    /// the materials that mint each input's successor (proof, pre-refund and
-    /// public key), so replacing it while any input is unsettled abandons
-    /// them: that credential then sits `spending` until the next startup
-    /// recovery sweep, its face value locked out of the wallet.
-    /// [`Inner::begin_next_round`] refuses to replace an unsettled hold, which
-    /// is what makes that unrepresentable rather than merely avoided at each
-    /// call site.
-    spend: Option<SpendPrep>,
     /// An external backend's own `Authorization` value (an OpenAI-compatible
     /// backend's key); `None` for every Eidola turn, whose spend travels in
     /// the body ([`TurnPrep::with_body`]).
@@ -19183,9 +19181,9 @@ impl TurnPrep {
         // minimal — but a local llama-server only reports usage when the
         // client asks.
         self.projected_request_body(
-            self.spend.is_none(),
-            self.max_completion_tokens,
-            self.declared,
+            self.hold.spend.is_none(),
+            self.hold.max_completion_tokens,
+            self.hold.declared,
         )
     }
 
@@ -19311,11 +19309,11 @@ impl TurnPrep {
                 cached_tokens: u64::from(prefix.cached_tokens),
                 new_tokens: u64::from(prefix.new_tokens),
             },
-            self.max_completion_tokens,
+            self.hold.max_completion_tokens,
         );
         let counted = pricing.hold(
             pricing.counted_prompt(&self.context.messages, &self.context.tool_schemas),
-            self.max_completion_tokens,
+            self.hold.max_completion_tokens,
         );
         (declared != 0 && declared < counted).then_some(prefix)
     }
@@ -19378,7 +19376,7 @@ impl TurnPrep {
         body: &serde_json::Value,
         text: &str,
     ) -> Option<AppError> {
-        self.declared?;
+        self.hold.declared?;
         let kind = body
             .get("error")
             .and_then(|e| e.get("type"))
@@ -19443,7 +19441,7 @@ impl TurnPrep {
         let reported = output_tokens
             .and_then(|t| u64::try_from(t).ok())
             .unwrap_or(0);
-        u64::from(self.max_completion_tokens).max(reported)
+        u64::from(self.hold.max_completion_tokens).max(reported)
     }
 
     /// A known format must allow the request that would resume the answer.
@@ -19490,7 +19488,7 @@ impl TurnPrep {
         let generated = self.request_generated(tokens.output);
         self.answer.request_ids.extend(exchange.record_id);
         self.answer.tokens = self.answer.tokens.plus(tokens);
-        self.answer.credits += self.charge_credits;
+        self.answer.credits += self.hold.credits;
         self.answer.generated = self.answer.generated.saturating_add(generated);
         let field = if content.is_empty() {
             ContinueField::ReasoningContent
@@ -19526,7 +19524,7 @@ impl TurnPrep {
         request: crate::transport::RequestBuilder,
         body: &serde_json::Value,
     ) -> crate::transport::RequestBuilder {
-        let body = body_with_spend(body, self.spend.as_ref());
+        let body = body_with_spend(body, self.hold.spend.as_ref());
         if self.cache_scope.is_none() {
             return with_chat_body(request, &body, self.padding());
         }
@@ -19544,7 +19542,7 @@ impl TurnPrep {
     /// whether to emit. Always `false` for local turns — there is no spend to
     /// recover.
     async fn try_refund_recovery(&mut self) -> bool {
-        if self.spend.is_none() {
+        if self.hold.spend.is_none() {
             return false;
         }
         self.settle_spend(None).await.is_ok()
@@ -19555,18 +19553,18 @@ impl TurnPrep {
     /// otherwise recovered, since the server may have received it. A release
     /// that fails to commit falls back to recovery.
     async fn settle_failed_send(&mut self, never_left: bool) {
-        if never_left && let Some(spend) = self.spend.take() {
+        if never_left && let Some(spend) = self.hold.spend.take() {
             match spend.release_unsent(&self.db_conn, &self.bus).await {
                 Ok(()) => {
                     // A released hold charged nothing, so it is no part of
                     // what the turn reports it was charged.
-                    self.total_credits = self.total_credits.saturating_sub(self.charge_credits);
-                    self.charge_credits = 0;
+                    self.total_credits = self.total_credits.saturating_sub(self.hold.credits);
+                    self.hold.credits = 0;
                     return;
                 }
                 Err((spend, e)) => {
                     eprintln!("warning: an unsent request's hold was not released: {e}");
-                    self.spend = Some(spend);
+                    self.hold.spend = Some(spend);
                 }
             }
         }
@@ -19585,7 +19583,7 @@ impl TurnPrep {
     /// credential as spending when it is not.
     async fn settle_spend(&mut self, inline: Option<&serde_json::Value>) -> Result<(), AppError> {
         let client = self.client();
-        let Some(spend) = self.spend.as_mut() else {
+        let Some(spend) = self.hold.spend.as_mut() else {
             return Ok(());
         };
         let (_, error) = spend
@@ -19735,7 +19733,7 @@ impl TurnPrep {
     /// Returns whether every input is settled; the `Wallet` emission is
     /// [`SpendPrep::settle`]'s. A no-op for a turn with no spend.
     async fn settle(&mut self, inline: Option<&serde_json::Value>) -> bool {
-        if self.spend.is_none() {
+        if self.hold.spend.is_none() {
             return false;
         }
         match self.settle_spend(inline).await {
@@ -19753,7 +19751,10 @@ impl TurnPrep {
     /// Recorded on the round's request row; `None` keeps local turns honest
     /// in the Record.
     fn credential_nonce(&self) -> Option<String> {
-        self.spend.as_ref().map(|s| s.first_nonce().to_string())
+        self.hold
+            .spend
+            .as_ref()
+            .map(|s| s.first_nonce().to_string())
     }
 
     /// State this app's own verdict on a round's recorded exchange
@@ -19904,9 +19905,10 @@ impl TurnPrep {
                 // This round's own holds — each round is a separate priced
                 // request, so each round's action carries its own charge.
                 credits_consumed: self
+                    .hold
                     .spend
                     .as_ref()
-                    .map(|_| (answer.credits + self.charge_credits) as i64),
+                    .map(|_| (answer.credits + self.hold.credits) as i64),
                 truncated: false,
                 resumable: false,
                 created_at: now_ms(),
@@ -20302,7 +20304,7 @@ impl TurnPrep {
         // their tokens, which it also reports).
         let answer = std::mem::take(&mut self.answer);
         let this_credits = if exchange.is_some() {
-            self.charge_credits
+            self.hold.credits
         } else {
             0
         };
