@@ -26,8 +26,8 @@ use crate::error::AppError;
 use crate::test_seams::Window;
 use crate::whole_answer::WholeAnswer;
 use crate::{
-    ChargePricing, EidolaResolved, Inner, backends, db, estimate_charge_credits, fetch_models,
-    local_models, now_ms,
+    ChargePricing, EidolaResolved, Inner, backends, db, estimate_charge_credits, local_models,
+    now_ms,
 };
 
 /// A summary's lifecycle reader must not wait indefinitely for its peer.
@@ -65,7 +65,7 @@ struct UtilityRoute {
     engine_lease: Option<local_models::EngineLease>,
     /// A direct engine's route: its weights, token and binding
     /// ([`crate::direct_engine::EngineRoute`]).
-    engine: Option<crate::direct_engine::EngineRoute>,
+    engine: Option<std::sync::Arc<crate::direct_engine::EngineRoute>>,
     /// The output a reasoning model must be given room for, when its catalog
     /// row says it reasons: see [`UtilityRoute::completion_tokens`]. `None`
     /// for a model that declares no reasoning (every `local` and `openai`
@@ -269,17 +269,7 @@ impl Inner {
                     &backends::network(&conn).await?,
                 )?;
                 let client = self.build_client(&eidola).await?;
-                // A direct engine says which weights it serves, listed from
-                // this build's catalog as its gateway would list them.
-                let (models, engine) = match eidola.role {
-                    backends::EidolaRole::Gateway => {
-                        (fetch_models(&client, &eidola.base_url).await?, None)
-                    }
-                    backends::EidolaRole::Engine => {
-                        let (route, _) = self.open_engine_route(&eidola, &client).await?;
-                        (self.engine_listing(&route), Some(route))
-                    }
-                };
+                let catalog = self.read_catalog(&eidola, &client).await?;
                 // A chore's model reference goes stale, or finds nothing
                 // serving it, exactly as a turn's does, and takes the same
                 // refusal (see [`AppError::ModelUnavailable`] and
@@ -287,14 +277,9 @@ impl Inner {
                 // with it is its own doctrine — the router degrades and lets
                 // the post through, unrefined, rather than routing through
                 // some other model.
-                // Matched as the gateway resolves the reference: a digest
-                // by hash, a tag by the row it names.
-                let entry = self.catalog_entry_for_new_work(
-                    &backend.id,
-                    &models.data,
-                    &target.model,
-                    &target.canonical,
-                )?;
+                let selected =
+                    self.select_model(&catalog, &backend.id, &target.model, &target.canonical)?;
+                let entry = selected.entry;
                 let reasoning_room = (entry.declared_budget_class()
                     == Some(crate::OutputBudgetClass::Reasoning))
                 .then(|| {
@@ -307,17 +292,11 @@ impl Inner {
                 Ok(UtilityRoute {
                     client,
                     base_url: eidola.base_url.clone(),
-                    // A node is named by its weights; nothing is billed there.
-                    wire_model: match &engine {
-                        Some(route) => route.sha256.clone(),
-                        None => target.model.clone(),
-                    },
-                    pricing: engine
-                        .is_none()
-                        .then(|| ChargePricing::from_catalog(&entry.pricing, entry.context_length)),
+                    wire_model: selected.wire_model,
+                    pricing: selected.pricing,
                     external_auth: None,
                     engine_lease: None,
-                    engine,
+                    engine: catalog.engine.clone(),
                     reasoning_room,
                     prompt_format: entry
                         .architecture()
@@ -382,7 +361,7 @@ impl Inner {
 
         // A backend that answers chat only as a stream is asked for one, and
         // its answer assembled into the body read below (`whole_answer`).
-        let whole = WholeAnswer::for_route(target.kind, route.engine.as_ref());
+        let whole = WholeAnswer::for_route(target.kind, route.engine.as_deref());
         let mut body = serde_json::json!({
             "model": route.wire_model,
             "messages": messages,
