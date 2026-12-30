@@ -4,7 +4,7 @@
 //! snapshot harness in `tests/visual.rs` is a local-only debug aid.
 //!
 //! Pattern:
-//! 1. Construct a `Core::stub()` entity with whatever fixture state you need.
+//! 1. Describe the state you need as stub stores (`stub_stores`).
 //! 2. Open a window with the view under test (via `cx.open_window`).
 //! 3. Drive interactions through the view's `focus_handle()` — the same path
 //!    keystrokes take in production.
@@ -12,7 +12,10 @@
 
 #[path = "support/backing.rs"]
 mod backing;
+#[path = "support/fixtures.rs"]
+mod fixtures;
 use backing::Backing;
+use fixtures::{agent_participant, stub_stores, wait_until};
 
 use eidola_app_core::AppCore;
 use eidola_app_core::changes::{Change, ChangeOrigin};
@@ -36,7 +39,7 @@ use eidola_gui::record::{RecordDetail, RecordSection, RecordView};
 use eidola_gui::settings::{SettingsPane, SettingsView};
 use eidola_gui::space_view::SpaceView;
 use eidola_gui::space_view::model::streaming_node_id;
-use eidola_gui::stores::{self, Stores, StoresStub};
+use eidola_gui::stores::{self, Stores};
 use eidola_gui::templates_settings::TemplatesSettingsView;
 use eidola_gui::updates::{UpdatesDisplay, UpdatesView};
 use eidola_gui::wallet::WalletView;
@@ -176,19 +179,10 @@ fn wallet_view_constructs_against_stub_stores(cx: &mut TestAppContext) {
 // Post fixtures (shared by the space-view tests)
 // ---------------------------------------------------------------------------
 
-/// A minimal fixture post — a user post with a real `action_id`, so the
-/// per-post affordances apply.
 /// Enable probe recording for the rest of the scope, **holding the suite's
-/// lock** — released, with probes switched back off, on drop.
-///
-/// Probe recording is a process-global flag, and this suite runs its tests in
-/// parallel. Toggling it bare let a neighbour's `set_probes_enabled(false)`
-/// land between one section's enable and its own `draw_window`, so the frame
-/// recorded nothing and the section's assertion failed with no defect behind
-/// it — reproducible at `--test-threads=32`, invisible at the default width.
-/// `tests/probe.rs` takes the same lock for the same reason; this is that
-/// idiom in the suite that grew probe reads later, made RAII so a failing
-/// assertion cannot leave the flag on for every test after it.
+/// lock**: what is recorded goes to one registry for the whole process, and
+/// this suite's tests run in parallel. Dropping it switches recording off, so a
+/// failing assertion cannot leave it on.
 struct ProbeSection(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
 impl Drop for ProbeSection {
@@ -205,6 +199,8 @@ fn probes_on() -> ProbeSection {
     ProbeSection(guard)
 }
 
+/// A minimal fixture post — a user post with a real `action_id`, so the
+/// per-post affordances apply.
 fn fixture_user_post(action_id: &str, text: &str) -> PostNode {
     PostNode {
         action_id: action_id.into(),
@@ -3206,16 +3202,6 @@ fn inspector_participants_render_with_scroll_indicator(cx: &mut TestAppContext) 
     draw_frame(cx, window);
 }
 
-/// Build stub stores from a declaratively-described scene — the replacement
-/// for the old `Core::stub()` field-poking.
-fn stub_stores(cx: &mut TestAppContext, setup: impl FnOnce(&mut StoresStub)) -> Stores {
-    cx.update(|cx| {
-        let mut fixture = StoresStub::default();
-        setup(&mut fixture);
-        Stores::stub_with(fixture, cx)
-    })
-}
-
 /// Stub stores representing a funded, ready account — the fixture the plain
 /// chat tests use.
 fn stub_stores_with_config(cx: &mut TestAppContext) -> Stores {
@@ -4640,26 +4626,6 @@ fn space_window_is_named_after_its_space(cx: &mut TestAppContext) {
 // separator bands. These tests drive the view's `set_band_menu_for_test` /
 // `ask_participant` seams directly (the "+" click is a probe-tested affordance).
 // ---------------------------------------------------------------------------
-
-/// A stub space-owned agent participant (the separator Ask menus + cascade
-/// notice read the space's agent set from `ParticipantsStore`).
-fn agent_participant(id: &str, label: &str) -> eidola_app_core::ParticipantInfo {
-    eidola_app_core::ParticipantInfo {
-        id: id.into(),
-        scope: "space".into(),
-        source: "owned".into(),
-        kind: "agent".into(),
-        label: label.into(),
-        model_ref: Some("kimi-k2-6".into()),
-        model_notices: Vec::new(),
-        system_prompt: None,
-        notify_policy: "human".into(),
-        role: "member".into(),
-        seed: None,
-        reference: None,
-        reasoning_effort: None,
-    }
-}
 
 /// Stub stores with two agent participants seeded for `space_id`.
 fn stub_stores_with_agents(cx: &mut TestAppContext, space_id: &str) -> Stores {
@@ -9069,25 +9035,6 @@ fn participants_scene(
     let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
     let backing = Backing::with_app(core.clone(), dir, cx);
     (stores, core, backing, space)
-}
-
-/// Poll `run_until_parked` until `pred` holds — a write-then-relist round-trips
-/// through the tokio runtime, which `run_until_parked` alone can return before
-/// (the tokio result lands after the gpui task parks). The DB op settles in
-/// milliseconds; ~10s ceiling. (Mirrors `tests/stores.rs::wait_for_backends`.)
-fn wait_until(
-    cx: &mut TestAppContext,
-    what: &str,
-    mut pred: impl FnMut(&mut TestAppContext) -> bool,
-) {
-    for _ in 0..400 {
-        cx.run_until_parked();
-        if pred(cx) {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    panic!("timed out waiting until {what}");
 }
 
 fn participant_labels(stores: &Stores, space: &str, cx: &mut TestAppContext) -> Vec<String> {

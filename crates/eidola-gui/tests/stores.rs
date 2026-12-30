@@ -53,7 +53,10 @@ fn test_core() -> (Arc<AppCore>, tempfile::TempDir) {
 
 #[path = "support/backing.rs"]
 mod backing;
+#[path = "support/fixtures.rs"]
+mod fixtures;
 use backing::Backing;
+use fixtures::wait_until;
 
 fn backed_stores(cx: &mut TestAppContext) -> (Stores, Backing) {
     // Declare the real tokio runtime to the test scheduler (see module docs).
@@ -756,29 +759,6 @@ fn template_router_write_survives_a_refresh_landing_mid_op(cx: &mut TestAppConte
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-}
-
-/// Poll `run_until_parked` until `pred` holds — a write-then-relist round-trips
-/// through the tokio runtime, which `run_until_parked` alone can return before.
-///
-/// The predicate must observe the **gpui** side of that round-trip when the
-/// next step is a store call that depends on it. `backed_stores` allows
-/// parking, so a `block_on` of the core can see the durable write while the
-/// store's continuation is still queued. The reopen-before-verdict
-/// regression is the one that caught that window.
-fn wait_until(
-    cx: &mut TestAppContext,
-    what: &str,
-    mut pred: impl FnMut(&mut TestAppContext) -> bool,
-) {
-    for _ in 0..400 {
-        cx.run_until_parked();
-        if pred(cx) {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    panic!("timed out waiting until {what}");
 }
 
 /// **A bus-driven refresh must not cancel a mutation's completion.** Both
