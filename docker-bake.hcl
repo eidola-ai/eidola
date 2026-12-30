@@ -263,13 +263,6 @@ target "server-engine" {
   tags       = ["eidola-server-engine:dev"]
 }
 
-target "shim" {
-  inherits   = ["_common"]
-  context    = "."
-  dockerfile = "oci/tinfoil-shim-mock/Containerfile"
-  tags       = ["tinfoil-shim-mock:dev"]
-}
-
 # Stripe CLI — pins the upstream image by digest so dependabot can propose
 # updates via the Containerfile, rather than silently pulling :latest.
 target "stripe-cli" {
@@ -277,10 +270,6 @@ target "stripe-cli" {
   dockerfile = "oci/stripe-cli/Containerfile"
   tags       = ["stripe-cli:dev"]
   attest     = []
-}
-
-group "default" {
-  targets = ["server", "cli", "postgres", "shim"]
 }
 
 # ── CI targets (registry push) ────────────────────────────────────────────────

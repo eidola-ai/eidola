@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Regenerate the committed OpenAPI specifications: the gateway's, from
-# SOURCE_SPEC when one is given (the flake's build of it) or generated here,
-# and the account service's, always generated here.
+# Regenerate the committed OpenAPI specifications of the gateway and the
+# account service.
 set -euo pipefail
 
 if ! git rev-parse --show-toplevel >/dev/null 2>&1; then
@@ -10,14 +9,10 @@ if ! git rev-parse --show-toplevel >/dev/null 2>&1; then
 fi
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
-SOURCE_SPEC="${1:-}"
 mkdir -p "$REPO_ROOT/target"
 
-if [[ -z "$SOURCE_SPEC" ]]; then
-  echo "No input provided. Generating locally..."
-  SOURCE_SPEC="$REPO_ROOT/target/openapi_gen.json"
-  (cd "$REPO_ROOT" && cargo run -q -p generate-openapi > "$SOURCE_SPEC")
-fi
+SOURCE_SPEC="$REPO_ROOT/target/openapi_gen.json"
+(cd "$REPO_ROOT" && cargo run -q -p generate-openapi > "$SOURCE_SPEC")
 
 copy_spec() {
   local source="$1" dest="$2"

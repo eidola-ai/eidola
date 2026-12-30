@@ -2021,8 +2021,8 @@ verify_full_manifest() {
   # Consistency check: the committed `releases/trust/server-enclave.json`
   # must match the enclave block we just recomputed from
   # `deploy/gateway/tinfoil-config.yml`. CI overwrites the committed file with the
-  # recomputed value before the cli builds run (see the `enclave` job in
-  # ci.yml), so the merged partials already contain reliable cli digests
+  # recomputed value before the cli builds run (the `oci` job in
+  # artifacts.yml), so the merged partials already contain reliable cli digests
   # even when the committed file is stale; this check is what surfaces
   # the drift to the developer so they know to update the committed file.
   if [[ -f "$SERVER_ENCLAVE_FILE" ]]; then
