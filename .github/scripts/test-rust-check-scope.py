@@ -16,7 +16,7 @@ class ScopeTests(unittest.TestCase):
     def test_oci_inputs(self):
         for path in ("Cargo.toml", "Cargo.lock", "crates/new/Cargo.toml",
                      "rust-toolchain.toml", ".cargo/config.toml", ".dockerignore",
-                     "oci/new/Containerfile", "crates/eidola-engine-kernels/nix/default.nix",
+                     "oci/new/Containerfile", "oci/stub-workspace.sh", "crates/eidola-engine-kernels/nix/default.nix",
                      "crates/eidola-engine-kernels/csrc/new.h", "crates/eidola-engine-kernels/src/lib.rs",
                      "scripts/check-oci-stub-workspace.sh", "scripts/test-check-oci-stub-workspace.py",
                      ".github/scripts/run-workspace-tests.py", ".github/workflows/rust-checks.yml"):
