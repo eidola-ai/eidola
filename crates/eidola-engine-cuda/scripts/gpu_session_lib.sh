@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# What the Qwen-family GPU sessions share (sourced by qwen_probe_session.sh,
-# qwen_gpu_session.sh, qwen_real_session.sh, qwen_perf_session.sh and the
-# qwen4_*_session.sh scripts; not run on its own).
+# What the GPU sessions share (sourced by the *_session.sh scripts; not run on
+# its own).
 #
 # A session is a list of steps. A finished step leaves a marker under
 # $OUT/done/ and is skipped on a rerun, so a session resumes, on the same
@@ -20,19 +19,25 @@
 #
 # Environment (all optional):
 #   WORK       scratch: the Rust target directory, the kernel build, the venvs
-#              (default ~/eidola-qwen)
+#              (default ~/eidola-gpu; the Qwen sessions set their own)
 #   OUT        results (default $WORK/out)
-#   KERNELS    a kernel build output directory; default: built on this
-#              machine by `kernels_build` into $WORK/kernels
+#   KERNELS    a kernel build output directory; default: the checkout's
+#              target/engine-kernels/amd64, else .../arm64, where a build is
+#              there, else $WORK/kernels, where `kernels_build` builds it
 #   DRY_RUN    1: print, run nothing
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../../.." && pwd)"
-WORK="${WORK:-$HOME/eidola-qwen}"
+WORK="${WORK:-$HOME/eidola-gpu}"
 OUT="${OUT:-$WORK/out}"
 DRY_RUN="${DRY_RUN:-}"
-KERNELS="${KERNELS:-$WORK/kernels}"
+if [ -z "${KERNELS:-}" ]; then
+    KERNELS="$WORK/kernels"
+    for dir in "$REPO/target/engine-kernels/arm64" "$REPO/target/engine-kernels/amd64"; do
+        if [ -d "$dir/cubin" ]; then KERNELS="$dir"; fi
+    done
+fi
 export PATH="$HOME/.cargo/bin:$PATH"
 RUSTUP_TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"/\1/p' "$REPO/rust-toolchain.toml")"
 export RUSTUP_TOOLCHAIN
@@ -87,12 +92,28 @@ run_step() {
     say "$name: done in $seconds s"
 }
 
+# The device suites that need no checkpoint.
+export MIMO_SUITES="sampler kv_cipher mimo_gemm mimo_moe_gemm mimo_attention mimo_kv mimo_copy_rows \
+    mimo_qkv_rope_kv mimo_quant_ops mimo_moe_ops mimo_preconditions"
+export DEEPSEEK_SUITES="deepseek_ops deepseek_gemm_ref deepseek_attention deepseek_index deepseek_tiny"
+
 # device_tests <test binary>...: this crate's tests, one at a time on the device.
 device_tests() {
     local args=()
     for t in "$@"; do args+=(--test "$t"); done
     (cd "$REPO" && x cargo test --release --locked -p eidola-engine-cuda "${args[@]}" -- \
         --nocapture --test-threads 1)
+}
+
+# device_test_named <test binary> <test name>: one test of a binary.
+device_test_named() {
+    (cd "$REPO" && x cargo test --release --locked -p eidola-engine-cuda --test "$1" -- \
+        --nocapture --test-threads 1 --exact "$2")
+}
+
+need_kernels() {
+    [ -n "$DRY_RUN" ] || [ -d "$KERNELS/cubin" ] ||
+        die "no kernel build output in $KERNELS: copy target/engine-kernels/<arch> here and set KERNELS"
 }
 
 facts() {
@@ -145,7 +166,8 @@ kernels_build() {
 
 # The images load and every entry resolves; the manifest holds.
 kernels() {
-    [ -n "$DRY_RUN" ] || [ -d "$KERNELS/cubin" ] || die "no kernel build output in $KERNELS"
+    need_kernels
+    say "kernels: $KERNELS"
     (cd "$REPO" && x cargo test --release --locked -p eidola-engine-kernels --test manifest)
     device_tests smoke
 }
@@ -153,7 +175,9 @@ kernels() {
 summary() {
     [ -n "$DRY_RUN" ] && { say "would write $OUT/session.json"; return 0; }
     {
-        printf '{\n  "steps": [\n'
+        printf '{\n  "gpu": "%s",\n  "kernels": "%s",\n  "steps": [\n' \
+            "$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -1 || true)" \
+            "$KERNELS"
         local sep=""
         if [ -f "$OUT/steps.txt" ]; then
             while read -r name status seconds; do

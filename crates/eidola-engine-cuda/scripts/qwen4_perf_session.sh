@@ -118,9 +118,9 @@
 # whole_compare 20 to 40 (the CPU forward of the passage, two walks of it, the
 # drafter beside the reference executor); whole_health 10; whole_generate 15;
 # each serving step a checkpoint load (2 to 4 minutes) and 5 to 15 minutes of
-# traffic. WORK defaults to ~/eidola-qwen4; see qwen_session_lib.sh.
+# traffic. WORK defaults to ~/eidola-qwen4; see gpu_session_lib.sh.
 WORK="${WORK:-$HOME/eidola-qwen4}"
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/qwen_session_lib.sh"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gpu_session_lib.sh"
 
 CHECKPOINT="${CHECKPOINT:-$WORK/checkpoint}"
 PROMPTS="${PROMPTS:-}"

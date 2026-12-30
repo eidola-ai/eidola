@@ -19,9 +19,10 @@
 #
 # Expected on a fresh 20-vCPU box: setup and build 25 to 35 minutes,
 # kernels_build 10 to 20 (first toolkit download), kernels and qwen_kernels a
-# few minutes, qwen_bench 5 to 10. See qwen_session_lib.sh for markers,
+# few minutes, qwen_bench 5 to 10. See gpu_session_lib.sh for markers,
 # resumption, DRY_RUN and the environment.
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/qwen_session_lib.sh"
+WORK="${WORK:-$HOME/eidola-qwen}"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gpu_session_lib.sh"
 
 qwen_kernels() { device_tests qwen_ops; }
 

@@ -39,10 +39,10 @@
 # Expected on a fresh 20-vCPU box (estimates): setup and build 25 to 35 minutes,
 # kernels_build 15 to 30 (first toolkit download), kernels and each Qwen4 step a
 # few minutes, qwen_regressions 10 to 25, regressions 5 to 10, qwen4_bench 5 to 10.
-# WORK defaults to ~/eidola-qwen4; see qwen_session_lib.sh for markers, resumption,
+# WORK defaults to ~/eidola-qwen4; see gpu_session_lib.sh for markers, resumption,
 # DRY_RUN and the environment.
 WORK="${WORK:-$HOME/eidola-qwen4}"
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/qwen_session_lib.sh"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gpu_session_lib.sh"
 UNMARKED="$UNMARKED collect "
 
 qwen4_kernels() { device_tests qwen4_ops; }
@@ -51,9 +51,7 @@ cutlass_params() { device_tests mimo_cutlass_params; }
 qwen4_tiny() { device_tests qwen4_tiny; }
 qwen_regressions() { device_tests qwen_ops qwen_tiny qwen_fast; }
 regressions() {
-    device_tests smoke sampler kv_cipher mimo_gemm mimo_moe_gemm mimo_attention mimo_kv \
-        mimo_copy_rows mimo_qkv_rope_kv mimo_quant_ops mimo_moe_ops mimo_preconditions \
-        deepseek_ops deepseek_gemm_ref deepseek_attention deepseek_index deepseek_tiny
+    device_tests smoke $MIMO_SUITES $DEEPSEEK_SUITES
 }
 
 qwen4_bench() {

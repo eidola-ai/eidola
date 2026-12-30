@@ -40,10 +40,12 @@ scripts/qwen_session_test.sh
 
 ### GPU device sessions
 
+The `scripts/*_session.sh` share `gpu_session_lib.sh`; `DRY_RUN=1` prints what one would run.
+
 Run with `--release --test-threads 1` and `EIDOLA_ENGINE_KERNELS_DIR` (correctness tests run exact arch cubin and `sm_100f`):
 
 ```sh
-# MiMo-V2.6 (add EIDOLA_ENGINE_CUDA_GRAPHS=on for graph-replay tests)
+# MiMo-V2.6 (scripts/mimo_gpu_session.sh; add EIDOLA_ENGINE_CUDA_GRAPHS=on for graph-replay tests)
 EIDOLA_ENGINE_KERNELS_DIR=<kernels> EIDOLA_MIMO_DIR=<ckpt> EIDOLA_MIMO_GOLDEN=<golden> \
   cargo test --release -p eidola-engine-cuda -- --nocapture --test-threads 1
 cargo run --release -p eidola-engine-cuda --example smoke -- <kernels>

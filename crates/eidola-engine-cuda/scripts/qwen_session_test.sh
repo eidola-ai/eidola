@@ -15,7 +15,7 @@ check() { # check <description> <condition...>
 
 # A session of stub steps over the real library.
 cat > "$T/session.sh" <<STUB
-source "$HERE/qwen_session_lib.sh"
+source "$HERE/gpu_session_lib.sh"
 good() { echo fine; }
 bad() { echo about to fail; false; }
 late() { echo late; }
@@ -170,7 +170,7 @@ check "the vLLM bench runs the shared workloads" \
 # model crate's session is a stub keeping its own markers, as the real one does.
 R="$T/repo"
 mkdir -p "$R/crates/eidola-engine-cuda/scripts" "$R/crates/eidola-engine-model/golden/qwen"
-cp "$HERE/qwen_session_lib.sh" "$HERE/qwen_real_session.sh" "$R/crates/eidola-engine-cuda/scripts/"
+cp "$HERE/gpu_session_lib.sh" "$HERE/qwen_real_session.sh" "$R/crates/eidola-engine-cuda/scripts/"
 cp "$HERE/../../../rust-toolchain.toml" "$R/"
 cat > "$R/crates/eidola-engine-model/golden/qwen/full_session.sh" <<'STUB'
 mkdir -p "$OUT/done"
@@ -200,7 +200,8 @@ check "a fresh machine writes the token sequences again" \
     [ -f "$T/fresh/checkpoint/golden/health.safetensors" ]
 
 # Every session script dry-runs to its end, marking nothing.
-for s in qwen_probe_session.sh qwen_gpu_session.sh qwen_real_session.sh qwen_perf_session.sh; do
+for s in qwen_probe_session.sh qwen_gpu_session.sh qwen_real_session.sh qwen_perf_session.sh \
+    mimo_gpu_session.sh deepseek_gpu_session.sh deepseek_staged_session.sh deepseek_two_gpu_session.sh; do
     WORK="$T/dry-$s" DRY_RUN=1 bash "$HERE/$s" > "$T/log-$s" 2>&1
     check "$s dry-runs" grep -q "results in" "$T/log-$s"
     check "$s dry run marks nothing" [ -z "$(ls "$T/dry-$s/out/done")" ]

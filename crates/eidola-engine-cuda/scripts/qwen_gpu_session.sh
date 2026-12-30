@@ -28,17 +28,16 @@
 #   under $OUT/ncu.
 #
 # Expected: build 25 to 35 minutes on 20 vCPUs; the device steps 1 to 15
-# minutes each (estimates). See qwen_session_lib.sh.
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/qwen_session_lib.sh"
+# minutes each (estimates). See gpu_session_lib.sh.
+WORK="${WORK:-$HOME/eidola-qwen}"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gpu_session_lib.sh"
 
 qwen_kernels() { device_tests qwen_ops; }
 qwen_host() { device_tests qwen_kernels_host qwen_host; }
 qwen_tiny() { device_tests qwen_tiny; }
 qwen_fast() { device_tests qwen_fast; }
 regressions() {
-    device_tests smoke sampler kv_cipher mimo_gemm mimo_moe_gemm mimo_attention mimo_kv \
-        mimo_copy_rows mimo_qkv_rope_kv mimo_quant_ops mimo_moe_ops mimo_preconditions \
-        deepseek_ops deepseek_gemm_ref deepseek_attention deepseek_index deepseek_tiny
+    device_tests smoke $MIMO_SUITES $DEEPSEEK_SUITES
 }
 
 qwen_bench() {

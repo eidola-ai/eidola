@@ -78,92 +78,30 @@
 # deepseek_gpu_session.sh). Nothing needs a secret: the checkpoint is public and the node's
 # gateway token is made here and thrown away.
 #
-# Every step is idempotent and resumable: a finished step leaves a marker under
-# $OUT/done/ and is skipped on a rerun (delete the marker to repeat it). Everything a
-# step prints is also in $OUT/logs/<step>.log. DRY_RUN=1 prints every command a step
-# would run instead of running it, and marks nothing. Copy $OUT back.
+# See gpu_session_lib.sh for markers, resumption, DRY_RUN and the environment. Copy
+# $OUT back.
 #
-# Environment (all optional):
-#   WORK          scratch                                      (default ~/eidola-gpu)
-#   OUT           results                                      (default $WORK/out)
+# Environment besides (all optional):
 #   CHECKPOINT    where the checkpoint is fetched to           (default $WORK/checkpoint)
-#   KERNELS       the kernel build output                      (as deepseek_gpu_session.sh)
 #   RECORDED      an earlier ds_halves recording of the passage, instead of `halves`
 #   CPU_RECORDED  a deepseek_generate output on the CPU (its run/ directory, with requests/)
 #   FETCH_WORKERS files fetched at a time                      (default 8)
-#   NODE_WIDTHS   the node's draft widths                      (default "0 3")
+#   NODE_WIDTHS   the node steps run when no step is named     (default "0 3")
 #   VLLM_PY       the Python vLLM runs in                      (default python3)
 #   VLLM_VERSION  installed with pip when vLLM is missing      (default 0.33.0)
 #   VLLM_READY_MINUTES  how long a vLLM start-up may take      (default 60)
 #   IMAGE         the container image, recorded in facts.json
-set -euo pipefail
-
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO="$(cd "$HERE/../../.." && pwd)"
-WORK="${WORK:-$HOME/eidola-gpu}"
-OUT="${OUT:-$WORK/out}"
-CHECKPOINT="${CHECKPOINT:-$WORK/checkpoint}"
-export PATH="$HOME/.cargo/bin:$PATH"
-RUSTUP_TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"/\1/p' "$REPO/rust-toolchain.toml")"
-export RUSTUP_TOOLCHAIN
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$WORK/target}"
-
-if [ -z "${KERNELS:-}" ]; then
-    for dir in "$REPO/target/engine-kernels/amd64" "$REPO/target/engine-kernels/arm64" "$WORK/kernels"; do
-        if [ -d "$dir/cubin" ]; then KERNELS="$dir"; break; fi
-    done
-fi
-export HERE REPO WORK OUT CHECKPOINT KERNELS="${KERNELS:-}"
-export EIDOLA_ENGINE_KERNELS_DIR="$KERNELS"
-# A device test that cannot run fails instead of passing as skipped.
-export EIDOLA_REQUIRE_DEVICE=1
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gpu_session_lib.sh"
+export CHECKPOINT="${CHECKPOINT:-$WORK/checkpoint}"
 export RECORDED="${RECORDED:-}" CPU_RECORDED="${CPU_RECORDED:-}"
 export FETCH_WORKERS="${FETCH_WORKERS:-8}" NODE_WIDTHS="${NODE_WIDTHS:-0 3}"
 export PY="${PY:-python3}" VLLM_PY="${VLLM_PY:-python3}" VLLM_VERSION="${VLLM_VERSION:-0.33.0}"
 export VLLM_READY_MINUTES="${VLLM_READY_MINUTES:-60}" IMAGE="${IMAGE:-}"
 export TOOL="$HERE/deepseek_two_gpu.py"
 export VLLM_DIR="$WORK/vllm-model" EXTRAS="$WORK/extras"
-export DRY_RUN="${DRY_RUN:-}"
-
-mkdir -p "$WORK" "$OUT/done" "$OUT/logs"
-
-say() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*"; }
-die() { say "FAILED: $*" >&2; exit 1; }
-
-# A command, or with DRY_RUN set the command printed.
-x() {
-    if [ -n "$DRY_RUN" ]; then
-        printf 'would run:'
-        printf ' %q' "$@"
-        printf '\n'
-    else
-        "$@"
-    fi
-}
-
-# run_step <name>: skip when done, log, mark, fail loudly.
-run_step() {
-    local name="$1"
-    if [ -e "$OUT/done/$name" ]; then say "$name: already done"; return 0; fi
-    say "$name: start"
-    local began=$SECONDS
-    set +e
-    bash -euo pipefail -c "$(declare -f); $name" 2>&1 | tee "$OUT/logs/$name.log"
-    local status=${PIPESTATUS[0]}
-    set -e
-    local seconds=$((SECONDS - began))
-    [ -n "$DRY_RUN" ] || printf '%s %s %s\n' "$name" "$status" "$seconds" >> "$OUT/steps.txt"
-    [ "$status" -eq 0 ] || die "$name exited with $status (see $OUT/logs/$name.log)"
-    [ -n "$DRY_RUN" ] || touch "$OUT/done/$name"
-    say "$name: done in $seconds s"
-}
 
 tool() { x "$PY" -I "$TOOL" "$@"; }
 cargo_r() { (cd "$REPO" && x cargo "$@"); }
-need_kernels() {
-    [ -n "$DRY_RUN" ] || { [ -n "$KERNELS" ] && [ -d "$KERNELS/cubin" ]; } ||
-        die "no kernel build output: copy target/engine-kernels/<arch> here and set KERNELS"
-}
 need_checkpoint() {
     [ -n "$DRY_RUN" ] || [ -e "$OUT/done/verify" ] || die "the checkpoint is not verified: run fetch_wait and verify"
 }
@@ -228,38 +166,12 @@ fetch_start() {
     say "fetching in the background (pid $!, log $OUT/logs/fetch.log)"
 }
 
-setup() {
-    if ! command -v cc >/dev/null || ! command -v c++ >/dev/null || ! command -v curl >/dev/null; then
-        say "installing a C toolchain and curl"
-        local sudo=(); [ "$(id -u)" -eq 0 ] || sudo=(sudo)
-        x ${sudo[@]+"${sudo[@]}"} apt-get update -y
-        x ${sudo[@]+"${sudo[@]}"} env DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential curl ca-certificates
-    fi
-    if ! command -v rustup >/dev/null; then
-        say "installing rustup"
-        if [ -n "$DRY_RUN" ]; then
-            echo "would run: curl https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none"
-        else
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
-        fi
-    fi
-    x rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-    x cargo --version
-}
-
 build() {
     cargo_r build --release --locked -p eidola-engine-cuda --example deepseek_two --example deepseek_halves
     cargo_r test --release --locked -p eidola-engine-cuda -p eidola-engine-kernels \
         --test deepseek_tiny --test smoke --test manifest --no-run
     cargo_r build --release --locked -p eidola-server-engine --features cuda --bin eidola-server-engine
     cargo_r test --release --locked -p eidola-server-engine --features cuda --test cuda --no-run
-}
-
-kernels() {
-    need_kernels
-    say "kernels: $KERNELS"
-    cargo_r test --release --locked -p eidola-engine-kernels --test manifest
-    cargo_r test --release --locked -p eidola-engine-cuda --test smoke -- --nocapture --test-threads 1
 }
 
 dev_two_gpu() {
@@ -495,19 +407,7 @@ summary() {
     tool summarize --out "$OUT"
 }
 
-ALL="facts fetch_start setup build kernels dev_two_gpu tiny_two_gpu tiny_two_gpu_memory fetch_wait verify sequences halves two_resident two_serving node_w0 node_w3 vllm_setup vllm_base vllm_spec summary"
-NAMED="halves_reference"
-for step in ${*:-$ALL}; do
-    case " $ALL $NAMED " in
-        *" $step "*) ;;
-        *) die "unknown step $step (steps: $ALL $NAMED)" ;;
-    esac
-    case "$step" in
-        summary) summary ;;
-        node_w*)
-            # NODE_WIDTHS chooses which of the node's widths run.
-            case " $NODE_WIDTHS " in *" ${step#node_w} "*) run_step "$step" ;; *) say "$step: not in NODE_WIDTHS" ;; esac ;;
-        *) run_step "$step" ;;
-    esac
-done
-say "results in $OUT"
+nodes=""
+for width in $NODE_WIDTHS; do nodes="$nodes node_w$width"; done
+main "facts fetch_start setup build kernels dev_two_gpu tiny_two_gpu tiny_two_gpu_memory fetch_wait verify sequences halves two_resident two_serving$nodes vllm_setup vllm_base vllm_spec summary" \
+    "halves_reference node_w0 node_w3" "$@"

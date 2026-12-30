@@ -66,8 +66,9 @@
 #
 # Expected (estimates): build 25 to 35 minutes; perf_tiny 5 to 10, perf_fast
 # 10 to 20; each serving step a checkpoint load (2 to 4 minutes, graphs
-# captured after it) and 5 to 20 minutes of traffic. See qwen_session_lib.sh.
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/qwen_session_lib.sh"
+# captured after it) and 5 to 20 minutes of traffic. See gpu_session_lib.sh.
+WORK="${WORK:-$HOME/eidola-qwen}"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gpu_session_lib.sh"
 
 CHECKPOINT="${CHECKPOINT:-$WORK/checkpoint}"
 PROMPTS="${PROMPTS:-}"
