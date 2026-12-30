@@ -4982,18 +4982,37 @@ pub async fn insert_participant(
     Ok(())
 }
 
+const PARTICIPANT_COLUMNS: &str = "id, scope, owner_space_id, owner_template_id, kind, label, \
+     model_ref, system_prompt, notify_policy, role, removed_at, reasoning_effort, seed";
+
+/// The participant [`PARTICIPANT_COLUMNS`] select.
+fn participant_row(row: &turso::Row) -> Result<ParticipantRow, AppError> {
+    Ok(ParticipantRow {
+        id: row.get::<String>(0).map_err(AppError::db)?,
+        scope: row.get::<String>(1).map_err(AppError::db)?,
+        owner_space_id: row.get::<Option<String>>(2).map_err(AppError::db)?,
+        owner_template_id: row.get::<Option<String>>(3).map_err(AppError::db)?,
+        kind: row.get::<String>(4).map_err(AppError::db)?,
+        label: row.get::<String>(5).map_err(AppError::db)?,
+        model_ref: row.get::<Option<String>>(6).map_err(AppError::db)?,
+        system_prompt: row.get::<Option<String>>(7).map_err(AppError::db)?,
+        notify_policy: row.get::<String>(8).map_err(AppError::db)?,
+        role: row.get::<String>(9).map_err(AppError::db)?,
+        removed_at: row.get::<Option<i64>>(10).map_err(AppError::db)?,
+        reasoning_effort: effort_column(row, 11)?,
+        seed: read_seed(row, 12)?,
+    })
+}
+
 /// Fetch one participant's own row by id.
 pub async fn get_participant(
     conn: &Connection,
     id: &str,
 ) -> Result<Option<ParticipantRow>, AppError> {
     let mut stmt = conn
-        .prepare(
-            "SELECT id, scope, owner_space_id, owner_template_id, kind, label, \
-                    model_ref, system_prompt, notify_policy, role, removed_at, \
-                    reasoning_effort, seed \
-             FROM participant WHERE id = ?1",
-        )
+        .prepare(&format!(
+            "SELECT {PARTICIPANT_COLUMNS} FROM participant WHERE id = ?1",
+        ))
         .await
         .map_err(AppError::db)?;
     let mut rows = stmt
@@ -5002,21 +5021,7 @@ pub async fn get_participant(
         .map_err(AppError::db)?;
     match rows.next().await.map_err(AppError::db)? {
         None => Ok(None),
-        Some(row) => Ok(Some(ParticipantRow {
-            id: row.get::<String>(0).map_err(AppError::db)?,
-            scope: row.get::<String>(1).map_err(AppError::db)?,
-            owner_space_id: row.get::<Option<String>>(2).map_err(AppError::db)?,
-            owner_template_id: row.get::<Option<String>>(3).map_err(AppError::db)?,
-            kind: row.get::<String>(4).map_err(AppError::db)?,
-            label: row.get::<String>(5).map_err(AppError::db)?,
-            model_ref: row.get::<Option<String>>(6).map_err(AppError::db)?,
-            system_prompt: row.get::<Option<String>>(7).map_err(AppError::db)?,
-            notify_policy: row.get::<String>(8).map_err(AppError::db)?,
-            role: row.get::<String>(9).map_err(AppError::db)?,
-            removed_at: row.get::<Option<i64>>(10).map_err(AppError::db)?,
-            reasoning_effort: effort_column(&row, 11)?,
-            seed: read_seed(&row, 12)?,
-        })),
+        Some(row) => Ok(Some(participant_row(&row)?)),
     }
 }
 
@@ -5164,9 +5169,7 @@ async fn owned_participants(
     owner_id: &str,
 ) -> Result<Vec<ParticipantRow>, AppError> {
     let sql = format!(
-        "SELECT id, scope, owner_space_id, owner_template_id, kind, label, \
-                model_ref, system_prompt, notify_policy, role, removed_at, \
-                reasoning_effort, seed \
+        "SELECT {PARTICIPANT_COLUMNS} \
          FROM participant WHERE {owner_col} = ?1 AND removed_at IS NULL \
          ORDER BY created_at, id"
     );
@@ -5177,21 +5180,7 @@ async fn owned_participants(
         .map_err(AppError::db)?;
     let mut out = Vec::new();
     while let Some(row) = rows.next().await.map_err(AppError::db)? {
-        out.push(ParticipantRow {
-            id: row.get::<String>(0).map_err(AppError::db)?,
-            scope: row.get::<String>(1).map_err(AppError::db)?,
-            owner_space_id: row.get::<Option<String>>(2).map_err(AppError::db)?,
-            owner_template_id: row.get::<Option<String>>(3).map_err(AppError::db)?,
-            kind: row.get::<String>(4).map_err(AppError::db)?,
-            label: row.get::<String>(5).map_err(AppError::db)?,
-            model_ref: row.get::<Option<String>>(6).map_err(AppError::db)?,
-            system_prompt: row.get::<Option<String>>(7).map_err(AppError::db)?,
-            notify_policy: row.get::<String>(8).map_err(AppError::db)?,
-            role: row.get::<String>(9).map_err(AppError::db)?,
-            removed_at: row.get::<Option<i64>>(10).map_err(AppError::db)?,
-            reasoning_effort: effort_column(&row, 11)?,
-            seed: read_seed(&row, 12)?,
-        });
+        out.push(participant_row(&row)?);
     }
     Ok(out)
 }
@@ -6209,7 +6198,7 @@ pub async fn referenced_post(
     let mut stmt = conn
         .prepare(&format!(
             "SELECT a.space_id, s.title, a.item_id, \
-                    COALESCE(sp.override_label, p.label), a.action_type, a.created_at \
+                    {POST_AUTHOR_LABEL_SQL}, a.action_type, a.created_at \
              FROM action a \
              JOIN space s ON s.id = a.space_id \
              JOIN participant p ON p.id = a.participant_id \
@@ -6280,9 +6269,7 @@ pub async fn participant_spaces(
     participant_id: &str,
 ) -> Result<Vec<SpaceListRow>, AppError> {
     let sql = format!(
-        "SELECT s.id, s.title, s.created_at, s.archived_at, \
-                COALESCE(MAX(a.created_at), s.created_at) AS last_activity_at, \
-                COUNT(a.id) AS message_count \
+        "SELECT {SPACE_LIST_COLUMNS} \
          FROM space s \
          LEFT JOIN action a ON a.space_id = s.id \
               AND a.action_type IN ({POST_ACTION_TYPES_SQL}) \
@@ -6313,20 +6300,12 @@ pub async fn participant_spaces(
         .map_err(AppError::db)?;
     let mut out = Vec::new();
     while let Some(row) = rows.next().await.map_err(AppError::db)? {
-        out.push(SpaceListRow {
-            id: row.get::<String>(0).map_err(AppError::db)?,
-            title: row.get::<Option<String>>(1).map_err(AppError::db)?,
-            created_at: row.get::<i64>(2).map_err(AppError::db)?,
-            archived_at: row.get::<Option<i64>>(3).map_err(AppError::db)?,
-            last_activity_at: row.get::<i64>(4).map_err(AppError::db)?,
-            message_count: row.get::<i64>(5).map_err(AppError::db)?,
-            // **Deliberately never a parent here.** This read is model-facing
-            // (`list_my_spaces`), and membership is its whole boundary: naming
-            // the conversation a delegated room was opened from would report a
-            // space the asking agent may well not be in, from a listing that
-            // exists to report only the ones it is.
-            parent: None,
-        });
+        // **Deliberately never a parent here.** This read is model-facing
+        // (`list_my_spaces`), and membership is its whole boundary: naming
+        // the conversation a delegated room was opened from would report a
+        // space the asking agent may well not be in, from a listing that
+        // exists to report only the ones it is.
+        out.push(space_list_row(&row, None)?);
     }
     Ok(out)
 }
@@ -8276,8 +8255,8 @@ impl ReferenceEdgeRow {
 /// (a reading space's override is that space's name for somebody, and using it
 /// on a cross-space passage misattributes it), and there is **no liveness
 /// filter** — who wrote a post goes on being named after they retire, which is
-/// exactly the record retirement promises to leave alone. Expects the author's
-/// action to be in scope as `ant`, and binds `p` / `sp`.
+/// exactly the record retirement promises to leave alone. Reads the author as
+/// `p` and their membership of the post's space as `sp`.
 pub(crate) const POST_AUTHOR_LABEL_SQL: &str = "COALESCE(sp.override_label, p.label)";
 
 /// The joins [`POST_AUTHOR_LABEL_SQL`] reads from.
@@ -8318,6 +8297,27 @@ fn delegation_end_of(row: &turso::Row, column: usize) -> Result<Option<Delegatio
     Ok(stored.as_deref().and_then(DelegationEnd::parse))
 }
 
+const REFERENCE_EDGE_COLUMNS: &str = "aa.ordinal, aa.antecedent_action_id, aa.content_block_id, \
+     aa.range_start, aa.range_end, aa.annotation, cb.text_content, ant.action_type, cb.block_type";
+
+/// The edge [`REFERENCE_EDGE_COLUMNS`], [`POST_AUTHOR_LABEL_SQL`] then
+/// `aa.delegation_end` select.
+fn reference_edge_row(row: &turso::Row) -> Result<ReferenceEdgeRow, AppError> {
+    Ok(ReferenceEdgeRow {
+        ordinal: row.get::<i64>(0).map_err(AppError::db)?,
+        antecedent_action_id: row.get::<String>(1).map_err(AppError::db)?,
+        content_block_id: row.get::<Option<String>>(2).map_err(AppError::db)?,
+        range_start: row.get::<Option<i64>>(3).map_err(AppError::db)?,
+        range_end: row.get::<Option<i64>>(4).map_err(AppError::db)?,
+        annotation: row.get::<Option<String>>(5).map_err(AppError::db)?,
+        block_text: row.get::<Option<String>>(6).map_err(AppError::db)?,
+        antecedent_action_type: row.get::<String>(7).map_err(AppError::db)?,
+        block_type: row.get::<Option<String>>(8).map_err(AppError::db)?,
+        antecedent_author_label: row.get::<String>(9).map_err(AppError::db)?,
+        delegation_end: delegation_end_of(row, 10)?,
+    })
+}
+
 /// The `reference`-relation antecedents of an action, ordinal order. Used by
 /// `edit_post` to replicate references onto a new generation and by the
 /// upstream-context embed expansion — which also renders each passage's
@@ -8328,10 +8328,7 @@ pub async fn reference_antecedents(
 ) -> Result<Vec<ReferenceEdgeRow>, AppError> {
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT aa.ordinal, aa.antecedent_action_id, aa.content_block_id, \
-                    aa.range_start, aa.range_end, aa.annotation, cb.text_content, \
-                    ant.action_type, cb.block_type, \
-                    {POST_AUTHOR_LABEL_SQL}, aa.delegation_end \
+            "SELECT {REFERENCE_EDGE_COLUMNS}, {POST_AUTHOR_LABEL_SQL}, aa.delegation_end \
              FROM action_antecedent aa \
              JOIN action ant ON ant.id = aa.antecedent_action_id \
              {POST_AUTHOR_JOIN_SQL} \
@@ -8347,19 +8344,7 @@ pub async fn reference_antecedents(
         .map_err(AppError::db)?;
     let mut out = Vec::new();
     while let Some(row) = rows.next().await.map_err(AppError::db)? {
-        out.push(ReferenceEdgeRow {
-            ordinal: row.get::<i64>(0).map_err(AppError::db)?,
-            antecedent_action_id: row.get::<String>(1).map_err(AppError::db)?,
-            content_block_id: row.get::<Option<String>>(2).map_err(AppError::db)?,
-            range_start: row.get::<Option<i64>>(3).map_err(AppError::db)?,
-            range_end: row.get::<Option<i64>>(4).map_err(AppError::db)?,
-            annotation: row.get::<Option<String>>(5).map_err(AppError::db)?,
-            block_text: row.get::<Option<String>>(6).map_err(AppError::db)?,
-            antecedent_action_type: row.get::<String>(7).map_err(AppError::db)?,
-            block_type: row.get::<Option<String>>(8).map_err(AppError::db)?,
-            antecedent_author_label: row.get::<String>(9).map_err(AppError::db)?,
-            delegation_end: delegation_end_of(&row, 10)?,
-        });
+        out.push(reference_edge_row(&row)?);
     }
     Ok(out)
 }
@@ -8430,10 +8415,8 @@ async fn reference_antecedents_batch_chunked(
         let placeholders = sql_placeholders(chunk.len());
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT aa.action_id, aa.ordinal, aa.antecedent_action_id, aa.content_block_id, \
-                        aa.range_start, aa.range_end, aa.annotation, cb.text_content, \
-                        ant.action_type, cb.block_type, \
-                        {POST_AUTHOR_LABEL_SQL}, aa.delegation_end \
+                "SELECT {REFERENCE_EDGE_COLUMNS}, {POST_AUTHOR_LABEL_SQL}, \
+                        aa.delegation_end, aa.action_id \
                  FROM action_antecedent aa \
                  JOIN action ant ON ant.id = aa.antecedent_action_id \
                  {POST_AUTHOR_JOIN_SQL} \
@@ -8450,20 +8433,10 @@ async fn reference_antecedents_batch_chunked(
         let mut rows = stmt.query(params).await.map_err(AppError::db)?;
         queries += 1;
         while let Some(row) = rows.next().await.map_err(AppError::db)? {
-            let action_id = row.get::<String>(0).map_err(AppError::db)?;
-            out.entry(action_id).or_default().push(ReferenceEdgeRow {
-                ordinal: row.get::<i64>(1).map_err(AppError::db)?,
-                antecedent_action_id: row.get::<String>(2).map_err(AppError::db)?,
-                content_block_id: row.get::<Option<String>>(3).map_err(AppError::db)?,
-                range_start: row.get::<Option<i64>>(4).map_err(AppError::db)?,
-                range_end: row.get::<Option<i64>>(5).map_err(AppError::db)?,
-                annotation: row.get::<Option<String>>(6).map_err(AppError::db)?,
-                block_text: row.get::<Option<String>>(7).map_err(AppError::db)?,
-                antecedent_action_type: row.get::<String>(8).map_err(AppError::db)?,
-                block_type: row.get::<Option<String>>(9).map_err(AppError::db)?,
-                antecedent_author_label: row.get::<String>(10).map_err(AppError::db)?,
-                delegation_end: delegation_end_of(&row, 11)?,
-            });
+            let action_id = row.get::<String>(11).map_err(AppError::db)?;
+            out.entry(action_id)
+                .or_default()
+                .push(reference_edge_row(&row)?);
         }
     }
     Ok((out, queries))
@@ -9236,6 +9209,32 @@ pub struct RawBlockRow {
     pub data: Option<String>,
 }
 
+/// An action's content blocks, in order.
+async fn raw_blocks(conn: &Connection, action_id: &str) -> Result<Vec<RawBlockRow>, AppError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT block_type, text_content, tool_name, tool_call_id, data \
+             FROM content_block WHERE action_id = ?1 ORDER BY ordinal ASC",
+        )
+        .await
+        .map_err(AppError::db)?;
+    let mut rows = stmt
+        .query([Value::Text(action_id.to_string())])
+        .await
+        .map_err(AppError::db)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await.map_err(AppError::db)? {
+        out.push(RawBlockRow {
+            block_type: row.get::<String>(0).map_err(AppError::db)?,
+            text_content: row.get::<Option<String>>(1).map_err(AppError::db)?,
+            tool_name: row.get::<Option<String>>(2).map_err(AppError::db)?,
+            tool_call_id: row.get::<Option<String>>(3).map_err(AppError::db)?,
+            data: row.get::<Option<String>>(4).map_err(AppError::db)?,
+        });
+    }
+    Ok(out)
+}
+
 /// Every action in a space, oldest first, with its blocks and reply parent.
 pub async fn raw_space_actions(
     conn: &Connection,
@@ -9271,26 +9270,7 @@ pub async fn raw_space_actions(
         });
     }
     for action in out.iter_mut() {
-        let mut stmt = conn
-            .prepare(
-                "SELECT block_type, text_content, tool_name, tool_call_id, data \
-                 FROM content_block WHERE action_id = ?1 ORDER BY ordinal ASC",
-            )
-            .await
-            .map_err(AppError::db)?;
-        let mut rows = stmt
-            .query([Value::Text(action.id.clone())])
-            .await
-            .map_err(AppError::db)?;
-        while let Some(row) = rows.next().await.map_err(AppError::db)? {
-            action.blocks.push(RawBlockRow {
-                block_type: row.get::<String>(0).map_err(AppError::db)?,
-                text_content: row.get::<Option<String>>(1).map_err(AppError::db)?,
-                tool_name: row.get::<Option<String>>(2).map_err(AppError::db)?,
-                tool_call_id: row.get::<Option<String>>(3).map_err(AppError::db)?,
-                data: row.get::<Option<String>>(4).map_err(AppError::db)?,
-            });
-        }
+        action.blocks = raw_blocks(conn, &action.id).await?;
     }
     Ok(out)
 }
@@ -9471,9 +9451,9 @@ pub async fn space_trace_rows(
     space_id: &str,
 ) -> Result<Vec<TraceActionRow>, AppError> {
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT a.id, a.action_type, a.created_at, a.participant_id, \
-                    COALESCE(sp.override_label, p.label), \
+                    {POST_AUTHOR_LABEL_SQL}, \
                     (SELECT aa.antecedent_action_id FROM action_antecedent aa \
                       WHERE aa.action_id = a.id AND aa.relation = 'reply'), \
                     (SELECT ic.current_action_id \
@@ -9499,7 +9479,7 @@ pub async fn space_trace_rows(
              WHERE a.space_id = ?1 \
                AND a.action_type IN ('tool_call', 'tool_result', 'decision') \
              ORDER BY a.created_at ASC, a.id ASC",
-        )
+        ))
         .await
         .map_err(AppError::db)?;
     let mut rows = stmt
@@ -9529,26 +9509,7 @@ pub async fn space_trace_rows(
         });
     }
     for action in out.iter_mut() {
-        let mut stmt = conn
-            .prepare(
-                "SELECT block_type, text_content, tool_name, tool_call_id, data \
-                 FROM content_block WHERE action_id = ?1 ORDER BY ordinal ASC",
-            )
-            .await
-            .map_err(AppError::db)?;
-        let mut rows = stmt
-            .query([Value::Text(action.id.clone())])
-            .await
-            .map_err(AppError::db)?;
-        while let Some(row) = rows.next().await.map_err(AppError::db)? {
-            action.blocks.push(RawBlockRow {
-                block_type: row.get::<String>(0).map_err(AppError::db)?,
-                text_content: row.get::<Option<String>>(1).map_err(AppError::db)?,
-                tool_name: row.get::<Option<String>>(2).map_err(AppError::db)?,
-                tool_call_id: row.get::<Option<String>>(3).map_err(AppError::db)?,
-                data: row.get::<Option<String>>(4).map_err(AppError::db)?,
-            });
-        }
+        action.blocks = raw_blocks(conn, &action.id).await?;
     }
     Ok(out)
 }
@@ -9965,6 +9926,24 @@ pub struct ParentSpace {
     pub title: Option<String>,
 }
 
+/// A listing's columns, of a space `s` grouped over its posts `a`.
+const SPACE_LIST_COLUMNS: &str = "s.id, s.title, s.created_at, s.archived_at, \
+     COALESCE(MAX(a.created_at), s.created_at) AS last_activity_at, \
+     COUNT(a.id) AS message_count";
+
+/// The listing row [`SPACE_LIST_COLUMNS`] select, under `parent`.
+fn space_list_row(row: &turso::Row, parent: Option<ParentSpace>) -> Result<SpaceListRow, AppError> {
+    Ok(SpaceListRow {
+        id: row.get::<String>(0).map_err(AppError::db)?,
+        title: row.get::<Option<String>>(1).map_err(AppError::db)?,
+        created_at: row.get::<i64>(2).map_err(AppError::db)?,
+        archived_at: row.get::<Option<i64>>(3).map_err(AppError::db)?,
+        last_activity_at: row.get::<i64>(4).map_err(AppError::db)?,
+        message_count: row.get::<i64>(5).map_err(AppError::db)?,
+        parent,
+    })
+}
+
 pub async fn list_spaces(
     conn: &Connection,
     include_archived: bool,
@@ -9987,10 +9966,7 @@ pub async fn list_spaces(
     // or on being a notebook — a room can be opened from either, and naming
     // where a row came from is not a door into it.
     let sql = format!(
-        "SELECT s.id, s.title, s.created_at, s.archived_at, \
-                COALESCE(MAX(a.created_at), s.created_at) AS last_activity_at, \
-                COUNT(a.id) AS message_count, \
-                s.parent_space_id, p.title \
+        "SELECT {SPACE_LIST_COLUMNS}, s.parent_space_id, p.title \
          FROM space s \
          LEFT JOIN space p ON p.id = s.parent_space_id \
          LEFT JOIN action a ON a.space_id = s.id \
@@ -10007,21 +9983,14 @@ pub async fn list_spaces(
     let mut rows = stmt.query(()).await.map_err(AppError::db)?;
     let mut results = Vec::new();
     while let Some(row) = rows.next().await.map_err(AppError::db)? {
-        results.push(SpaceListRow {
-            id: row.get::<String>(0).map_err(AppError::db)?,
-            title: row.get::<Option<String>>(1).map_err(AppError::db)?,
-            created_at: row.get::<i64>(2).map_err(AppError::db)?,
-            archived_at: row.get::<Option<i64>>(3).map_err(AppError::db)?,
-            last_activity_at: row.get::<i64>(4).map_err(AppError::db)?,
-            message_count: row.get::<i64>(5).map_err(AppError::db)?,
-            parent: row
-                .get::<Option<String>>(6)
-                .map_err(AppError::db)?
-                .map(|space_id| ParentSpace {
-                    space_id,
-                    title: row.get::<Option<String>>(7).ok().flatten(),
-                }),
-        });
+        let parent = row
+            .get::<Option<String>>(6)
+            .map_err(AppError::db)?
+            .map(|space_id| ParentSpace {
+                space_id,
+                title: row.get::<Option<String>>(7).ok().flatten(),
+            });
+        results.push(space_list_row(&row, parent)?);
     }
     Ok(results)
 }
@@ -10123,6 +10092,25 @@ pub struct SpaceActionRow {
     pub created_at: i64,
 }
 
+const SPACE_ACTION_COLUMNS: &str = "a.id, a.item_id, a.action_type, a.participant_id, p.kind, \
+     a.status, cb.text_content, cb.ordinal, a.created_at";
+
+/// The action [`SPACE_ACTION_COLUMNS`] then [`POST_AUTHOR_LABEL_SQL`] select.
+fn space_action_row(row: &turso::Row) -> Result<SpaceActionRow, AppError> {
+    Ok(SpaceActionRow {
+        action_id: row.get::<String>(0).map_err(AppError::db)?,
+        item_id: row.get::<String>(1).map_err(AppError::db)?,
+        action_type: row.get::<String>(2).map_err(AppError::db)?,
+        participant_id: row.get::<String>(3).map_err(AppError::db)?,
+        participant_kind: row.get::<String>(4).map_err(AppError::db)?,
+        participant_label: row.get::<String>(9).map_err(AppError::db)?,
+        status: row.get::<String>(5).map_err(AppError::db)?,
+        text_content: row.get::<Option<String>>(6).map_err(AppError::db)?,
+        block_ordinal: row.get::<Option<i64>>(7).map_err(AppError::db)?,
+        created_at: row.get::<i64>(8).map_err(AppError::db)?,
+    })
+}
+
 /// Returns every current-generation action in a space with its text content
 /// blocks — the flat **whole-space** view backing `get_space_messages`. Turns
 /// no longer send this upstream (`get_upstream_context` assembles the
@@ -10144,10 +10132,8 @@ pub async fn get_space_actions_for_context(
     // the model's context, not jump to the end (same rule as the render
     // order in `get_space_tree_data`).
     let mut stmt = conn
-        .prepare(
-            "SELECT a.id, a.item_id, a.action_type, a.participant_id, p.kind, \
-                    COALESCE(sp.override_label, p.label), a.status, \
-                    cb.text_content, cb.ordinal, a.created_at \
+        .prepare(&format!(
+            "SELECT {SPACE_ACTION_COLUMNS}, {POST_AUTHOR_LABEL_SQL} \
              FROM action a \
              JOIN item_current ic \
                ON ic.current_action_id = a.id \
@@ -10161,7 +10147,7 @@ pub async fn get_space_actions_for_context(
              WHERE a.space_id = ?1 \
                AND a.status IN ('complete', 'cancelled') \
              ORDER BY origin.created_at ASC, origin.id ASC, cb.ordinal ASC",
-        )
+        ))
         .await
         .map_err(AppError::db)?;
     let mut rows = stmt
@@ -10170,18 +10156,7 @@ pub async fn get_space_actions_for_context(
         .map_err(AppError::db)?;
     let mut results = Vec::new();
     while let Some(row) = rows.next().await.map_err(AppError::db)? {
-        results.push(SpaceActionRow {
-            action_id: row.get::<String>(0).map_err(AppError::db)?,
-            item_id: row.get::<String>(1).map_err(AppError::db)?,
-            action_type: row.get::<String>(2).map_err(AppError::db)?,
-            participant_id: row.get::<String>(3).map_err(AppError::db)?,
-            participant_kind: row.get::<String>(4).map_err(AppError::db)?,
-            participant_label: row.get::<String>(5).map_err(AppError::db)?,
-            status: row.get::<String>(6).map_err(AppError::db)?,
-            text_content: row.get::<Option<String>>(7).map_err(AppError::db)?,
-            block_ordinal: row.get::<Option<i64>>(8).map_err(AppError::db)?,
-            created_at: row.get::<i64>(9).map_err(AppError::db)?,
-        });
+        results.push(space_action_row(&row)?);
     }
     Ok(results)
 }
@@ -10234,10 +10209,8 @@ pub async fn get_upstream_context(
     let mut results = Vec::new();
     for id in &chain {
         let mut stmt = conn
-            .prepare(
-                "SELECT a.id, a.item_id, a.action_type, a.participant_id, p.kind, \
-                        COALESCE(sp.override_label, p.label), a.status, \
-                        cb.text_content, cb.ordinal, a.created_at \
+            .prepare(&format!(
+                "SELECT {SPACE_ACTION_COLUMNS}, {POST_AUTHOR_LABEL_SQL} \
                  FROM action a \
                  JOIN participant p ON p.id = a.participant_id \
                  LEFT JOIN space_participant sp \
@@ -10247,7 +10220,7 @@ pub async fn get_upstream_context(
                  WHERE a.id = ?1 \
                    AND a.status IN ('complete', 'cancelled') \
                  ORDER BY cb.ordinal ASC",
-            )
+            ))
             .await
             .map_err(AppError::db)?;
         let mut rows = stmt
@@ -10255,18 +10228,7 @@ pub async fn get_upstream_context(
             .await
             .map_err(AppError::db)?;
         while let Some(row) = rows.next().await.map_err(AppError::db)? {
-            results.push(SpaceActionRow {
-                action_id: row.get::<String>(0).map_err(AppError::db)?,
-                item_id: row.get::<String>(1).map_err(AppError::db)?,
-                action_type: row.get::<String>(2).map_err(AppError::db)?,
-                participant_id: row.get::<String>(3).map_err(AppError::db)?,
-                participant_kind: row.get::<String>(4).map_err(AppError::db)?,
-                participant_label: row.get::<String>(5).map_err(AppError::db)?,
-                status: row.get::<String>(6).map_err(AppError::db)?,
-                text_content: row.get::<Option<String>>(7).map_err(AppError::db)?,
-                block_ordinal: row.get::<Option<i64>>(8).map_err(AppError::db)?,
-                created_at: row.get::<i64>(9).map_err(AppError::db)?,
-            });
+            results.push(space_action_row(&row)?);
         }
     }
     Ok(results)
@@ -10486,7 +10448,7 @@ pub async fn get_space_tree_data(
     // upstream-context view (`get_space_actions_for_context`).
     let action_sql = format!(
         "SELECT ar.action_id, ar.item_id, p.kind, \
-                COALESCE(sp.override_label, p.label), ar.action_type, \
+                {POST_AUTHOR_LABEL_SQL}, ar.action_type, \
                 ar.model, ar.credits_consumed, ar.truncated, ar.generation, \
                 ar.created_at \
          FROM action_resolved ar \
