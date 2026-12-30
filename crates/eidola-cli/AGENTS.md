@@ -8,7 +8,7 @@ CLI over `eidola-app-core`. Bundled in GUI payloads and shipped as static musl L
 - Startup and command errors route through one `report(&err)` renderer with actionable hints.
 - `serve` owns the profile in the foreground. The desktop GUI runs the same workers, proxy and same-user IPC server.
 - Ordinary profile operations require a connected owner: never silently take the DB lock when the socket is absent. Check both profile roots in `hello` before dispatch.
-- Account identity, trust and consent administration remain offline (`Cli::offline_admin`); proxy administration, including key grants and revocation, is live over same-user IPC only. Never expose it through inference HTTP.
+- Account identity, trust and consent administration remain offline (`Profile::held`; everything else is `Profile::asked`); proxy administration, including key grants and revocation, is live over same-user IPC only. Never expose it through inference HTTP.
 
 ## Command invariants
 

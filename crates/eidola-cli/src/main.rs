@@ -5164,7 +5164,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = held("ours", "s1");
         let swap = config.clone();
-        let app = FakeApp::start(dir.path(), move |request| {
+        FakeApp::start(dir.path(), move |request| {
             if request.verb == "account.fingerprint" {
                 return fingerprint_answer(request, &swap);
             }
@@ -5207,7 +5207,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = held("same", "s1");
         let minted_for = fingerprint_at(&config);
-        let app = FakeApp::start(dir.path(), move |request| {
+        FakeApp::start(dir.path(), move |request| {
             if request.verb == "account.fingerprint" {
                 return fingerprint_answer(request, &config);
             }
@@ -5235,7 +5235,7 @@ mod tests {
         // not the account.
         let dir = tempfile::tempdir().expect("tempdir");
         let config = held("ours", "s1");
-        let app = FakeApp::start(dir.path(), move |request| {
+        FakeApp::start(dir.path(), move |request| {
             if request.verb == "account.fingerprint" {
                 return fingerprint_answer(request, &config);
             }
