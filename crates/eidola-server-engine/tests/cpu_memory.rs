@@ -5,9 +5,7 @@
 mod common;
 
 use common::{qwen_loaded, qwen4_loaded};
-use eidola_common::architecture::{
-    HybridDims, QWEN4_MOE_35B_A3B, QWEN38_DENSE_27B, Shape, SparseMoeDims,
-};
+use eidola_common::architecture::{MemoryModel, QWEN4_MOE_35B_A3B, QWEN38_DENSE_27B, Shape};
 use eidola_common::engine_deployment::{
     CacheConfig, Sizing, cpu_kv_bytes, recurrent_seat_bytes, recurrent_state_buffers,
     sparse_moe_seat_bytes, sparse_moe_state_buffers,
@@ -52,11 +50,9 @@ fn the_qwen_executors_pools_are_the_sizing_aids() {
     else {
         panic!("the Qwen dev model")
     };
-    let dims: HybridDims = qwen_dims(reference.config());
+    let dims = qwen_dims(reference.config());
     let shape = Shape {
-        recurrent: Some(dims),
-        global_kv_bytes_per_position: dims.kv_bytes_per_position(),
-        drafter_kv_bytes_per_position: dims.drafter_kv_bytes_per_position(),
+        memory: MemoryModel::Hybrid(dims),
         ..QWEN38_DENSE_27B
     };
     for k in [0, 3] {
@@ -86,12 +82,9 @@ fn the_qwen4_executors_pools_are_the_sizing_aids() {
     else {
         panic!("the Qwen4 dev model")
     };
-    let dims: SparseMoeDims = qwen4_dims(reference.config());
-    let row = dims.row_kv_bytes_per_position();
+    let dims = qwen4_dims(reference.config());
     let shape = Shape {
-        sparse_moe: Some(dims),
-        global_kv_bytes_per_position: row,
-        drafter_kv_bytes_per_position: row / dims.attention_layers,
+        memory: MemoryModel::SparseMoe(dims),
         ..QWEN4_MOE_35B_A3B
     };
     for k in [0, 3] {

@@ -1376,7 +1376,7 @@ fn device_report(gpu: &Gpu, kv_device_bytes: u64) -> Result<DeviceReport, BootEr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eidola_common::architecture::{Shape, UniformKvGroup};
+    use eidola_common::architecture::{MemoryModel, Shape, UniformKvGroup};
     use eidola_engine::spec::KvRole;
 
     fn group(attention: AttentionKind, layers: u32, heads: u32) -> KvGroupSpec {
@@ -1826,25 +1826,29 @@ mod tests {
     /// either, and likewise the host tier.
     #[test]
     fn the_shared_deepseek_minimums_are_the_derivations() {
-        use eidola_common::architecture::DEEPSEEK_V41_FLASH;
+        use eidola_common::architecture::{DEEPSEEK_V41_FLASH_DIMS, PooledDims};
         use eidola_common::engine_deployment::{
             cuda_kv_host_min_bytes, cuda_kv_min_bytes, uniform_kv_bank_block_bytes,
             uniform_kv_window_block_bytes, uniform_kv_window_blocks,
         };
-        let dev = DEV_GROUPS.map(|groups| Shape {
-            uniform_kv_groups: groups,
+        let dev = DEV_GROUPS.map(|groups| PooledDims {
+            kv_groups: groups,
             sliding_window: 48,
-            ..DEEPSEEK_V41_FLASH[0]
+            ..DEEPSEEK_V41_FLASH_DIMS[0]
         });
         let cases = [
             (
                 deepseek_released(),
-                DEEPSEEK_V41_FLASH,
+                DEEPSEEK_V41_FLASH_DIMS,
                 vec![4096, 131_072, 1 << 20],
             ),
             (deepseek_tiny(), dev, vec![64, 1000, 1024]),
         ];
-        for (ds, shapes, lengths) in cases {
+        for (ds, devices, lengths) in cases {
+            let shapes = devices.map(|dims| Shape {
+                memory: MemoryModel::Pooled(dims),
+                ..eidola_common::architecture::DEEPSEEK_V41_FLASH[0]
+            });
             for block in [2u32, 16, 64, 256] {
                 for &len in &lengths {
                     for (seats, step) in [(2, 32), (64, 8192)] {
@@ -1860,7 +1864,7 @@ mod tests {
                             let cache = cache(enabled);
                             let at = (block, len, seats, step, enabled, draft);
                             let (spec, per_block) = ds_spec(&ds, &sizing);
-                            for (s, bytes) in shapes.iter().zip(per_block) {
+                            for (s, bytes) in devices.iter().zip(per_block) {
                                 assert_eq!(
                                     (
                                         uniform_kv_bank_block_bytes(s, &sizing),
@@ -1876,7 +1880,7 @@ mod tests {
                                 derive_deepseek_kv_blocks(&ds, &spec, min, &sizing, &cache)
                                     .unwrap_or_else(|e| panic!("{at:?}: {e}"));
                             assert_eq!(blocks.bank, needed, "{at:?}");
-                            for s in &shapes {
+                            for s in &devices {
                                 assert_eq!(
                                     u64::from(blocks.window),
                                     uniform_kv_window_blocks(s, &sizing, &cache),
@@ -2025,7 +2029,7 @@ mod tests {
 
     /// The sizing aid bounds each device's step scratch by
     /// `engine_deployment::step_scratch_bytes` of the released shapes
-    /// (`DEEPSEEK_V41_FLASH`'s `step_scratch`). Across contexts, step sizes (below and
+    /// (`DEEPSEEK_V41_FLASH_DIMS`' `step_scratch`). Across contexts, step sizes (below and
     /// above a draft pass's rows), seats and draft widths, laid out by the executor
     /// itself: the indexer's scores and candidate mask, the part that grows with step
     /// tokens times the context, are exactly `step_scratch_rows × index_scratch_row_bytes`
@@ -2035,7 +2039,7 @@ mod tests {
     /// `device_weights_bytes` and the shared RoPE term.
     #[test]
     fn the_shared_step_scratch_is_the_executors() {
-        use eidola_common::architecture::DEEPSEEK_V41_FLASH;
+        use eidola_common::architecture::{DEEPSEEK_V41_FLASH, DEEPSEEK_V41_FLASH_DIMS};
         use eidola_common::engine_deployment::{
             device_weights_bytes, index_scratch_row_bytes, step_scratch_bytes, step_scratch_rows,
         };
@@ -2047,21 +2051,22 @@ mod tests {
                         let at = (len, step, seats, draft);
                         let x = released_layout(&sizing, [1 << 32; 2], None)
                             .unwrap_or_else(|e| panic!("{at:?}: {e}"));
-                        for ((half, shape), m) in [Half::Encoder, Half::Decoder]
+                        for (((half, shape), dims), m) in [Half::Encoder, Half::Decoder]
                             .into_iter()
                             .zip(&DEEPSEEK_V41_FLASH)
+                            .zip(&DEEPSEEK_V41_FLASH_DIMS)
                             .zip(x.memory())
                         {
                             let n = x.half(half);
                             let index = (n.s.scores.bytes + n.s.mask.bytes) as u64;
                             assert_eq!(
-                                step_scratch_rows(shape, &sizing)
-                                    * index_scratch_row_bytes(shape, &sizing),
+                                step_scratch_rows(dims, &sizing)
+                                    * index_scratch_row_bytes(dims, &sizing),
                                 index,
                                 "{at:?} {half:?}"
                             );
-                            let shared = step_scratch_bytes(shape, &sizing);
-                            let fixed = shape.step_scratch.unwrap().fixed_bytes;
+                            let shared = step_scratch_bytes(dims, &sizing);
+                            let fixed = dims.step_scratch.fixed_bytes;
                             let held = m.scratch + m.state;
                             assert!(
                                 held <= shared && shared - held <= fixed,
@@ -2070,7 +2075,7 @@ mod tests {
                             let blocks = u64::from(len.div_ceil(256));
                             let groups = eidola_common::engine_deployment::kv_groups(draft);
                             assert!(m.tables <= u64::from(seats) * blocks * groups * 4);
-                            let rope = u64::from(len) * shape.rope_device_bytes_per_position;
+                            let rope = u64::from(len) * dims.rope_bytes_per_position;
                             assert!(
                                 m.weights <= device_weights_bytes(shape, &sizing).unwrap() + rope,
                                 "{at:?} {half:?}: weights {}",
@@ -2246,20 +2251,13 @@ mod tests {
         use eidola_common::architecture::{Architecture, QWEN38_DIMS};
         let dims = qwen_dims(&qwen_released());
         assert_eq!(dims, QWEN38_DIMS);
-        let shape = Architecture::Qwen38Dense27B.shape();
-        assert_eq!(shape.recurrent, Some(dims));
-        assert_eq!(
-            shape.global_kv_bytes_per_position,
-            dims.kv_bytes_per_position()
-        );
+        assert_eq!(Architecture::Qwen38Dense27B.devices(), [qwen_shape(dims)]);
     }
 
     fn qwen_shape(dims: HybridDims) -> Shape {
         Shape {
-            recurrent: Some(dims),
-            global_kv_bytes_per_position: dims.kv_bytes_per_position(),
-            drafter_kv_bytes_per_position: dims.drafter_kv_bytes_per_position(),
-            ..*eidola_common::architecture::Architecture::Qwen38Dense27B.shape()
+            memory: MemoryModel::Hybrid(dims),
+            ..eidola_common::architecture::QWEN38_DENSE_27B
         }
     }
 
@@ -2494,13 +2492,13 @@ mod tests {
         use eidola_common::architecture::{Architecture, QWEN4_35B_A3B_DIMS};
         let dims = qwen4_dims(&qwen4_released());
         assert_eq!(dims, QWEN4_35B_A3B_DIMS);
-        assert_eq!(Architecture::Qwen4Moe35BA3B.shape().sparse_moe, Some(dims));
+        assert_eq!(Architecture::Qwen4Moe35BA3B.devices(), [qwen4_shape(dims)]);
     }
 
     fn qwen4_shape(dims: SparseMoeDims) -> Shape {
         Shape {
-            sparse_moe: Some(dims),
-            ..*eidola_common::architecture::Architecture::Qwen4Moe35BA3B.shape()
+            memory: MemoryModel::SparseMoe(dims),
+            ..eidola_common::architecture::QWEN4_MOE_35B_A3B
         }
     }
 
