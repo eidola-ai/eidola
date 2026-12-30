@@ -49,6 +49,7 @@
 
 use std::ops::Range;
 
+use crate::embed::EmbedMap;
 use crate::render_spec::{
     BlockKind, Container, InlineRun, InlineStyle, ListItemKind, MarkerOverlay, RenderBlock,
     RenderSpec, Substitution,
@@ -117,15 +118,15 @@ use crate::syntax::{Alert, ListKind, NodeKind, SyntaxNode};
 ///
 /// `tree` is `parse(&state.markdown)`; every structural query the render
 /// makes reads it rather than parsing again.
-pub fn render(state: &EditorState, tree: &[SyntaxNode]) -> RenderSpec {
-    render_with_cursor(state, tree, CursorRange::from(&state.selection))
+pub fn render(state: &EditorState, tree: &[SyntaxNode], embeds: &EmbedMap) -> RenderSpec {
+    render_with_cursor(state, tree, CursorRange::from(&state.selection), embeds)
 }
 
 /// Render as **published** markdown — no live cursor, so every WYSIWYG
 /// delimiter is hidden and the content reads as finished prose. Used for a
 /// disabled (read-only) editor, where there is no caret to reveal syntax near.
-pub fn render_readonly(state: &EditorState, tree: &[SyntaxNode]) -> RenderSpec {
-    render_with_cursor(state, tree, CursorRange::nowhere())
+pub fn render_readonly(state: &EditorState, tree: &[SyntaxNode], embeds: &EmbedMap) -> RenderSpec {
+    render_with_cursor(state, tree, CursorRange::nowhere(), embeds)
 }
 
 /// The parsed document a render walks, with what its per-line queries
@@ -167,13 +168,18 @@ impl<'a> Doc<'a> {
     }
 }
 
-fn render_with_cursor(state: &EditorState, tree: &[SyntaxNode], cursor: CursorRange) -> RenderSpec {
+fn render_with_cursor(
+    state: &EditorState,
+    tree: &[SyntaxNode],
+    cursor: CursorRange,
+    embeds: &EmbedMap,
+) -> RenderSpec {
     let doc = Doc::new(tree, &state.markdown);
     let mut real_blocks = Vec::new();
     for node in tree {
         render_node(node, &doc, &state.markdown, cursor, &[], &mut real_blocks);
     }
-    promote_embeds(&mut real_blocks, &state.markdown, &state.embeds);
+    promote_embeds(&mut real_blocks, &state.markdown, embeds);
     let mut blocks = inject_empty_paragraphs(&state.markdown, &doc, cursor, real_blocks);
     // Read-only, a block of nothing but HTML comments takes no room, as
     // the website prints nothing for it. It is dropped only now, after
@@ -387,7 +393,7 @@ fn source_ranges_for(pieces: &[DisplayPiece], seg: &Range<usize>) -> Vec<Range<u
 /// (`analysis::is_forbidden_position_with`) and the delete-as-unit rules.
 /// Unmapped / non-sole / nested / escaped markers stay ordinary paragraphs —
 /// the honest-degradation and escaping story (see [`crate::embed`]).
-fn promote_embeds(blocks: &mut [RenderBlock], source: &str, embeds: &crate::embed::EmbedMap) {
+fn promote_embeds(blocks: &mut [RenderBlock], source: &str, embeds: &EmbedMap) {
     if embeds.is_empty() || !source.contains("{{") {
         return;
     }
@@ -3194,11 +3200,18 @@ mod tests {
     use super::*;
     use crate::parser::parse;
 
+    fn render(state: &EditorState, tree: &[SyntaxNode]) -> RenderSpec {
+        super::render(state, tree, &EmbedMap::default())
+    }
+
+    fn render_readonly(state: &EditorState, tree: &[SyntaxNode]) -> RenderSpec {
+        super::render_readonly(state, tree, &EmbedMap::default())
+    }
+
     fn render_with_cursor(src: &str, cursor: usize) -> RenderSpec {
         let state = EditorState {
             markdown: src.into(),
             selection: Selection::Cursor(cursor),
-            ..Default::default()
         };
         let tree = parse(src);
         render(&state, &tree)
@@ -3319,7 +3332,6 @@ mod tests {
         let state = EditorState {
             markdown: "**bold**".into(),
             selection: Selection::Range { anchor: 1, head: 6 },
-            ..Default::default()
         };
         let tree = parse(&state.markdown);
         let spec = render(&state, &tree);
@@ -5460,7 +5472,6 @@ mod tests {
             let state = EditorState {
                 markdown: src.clone(),
                 selection: Selection::Cursor(src.len()),
-                ..Default::default()
             };
             let tree = parse(&src);
             let readonly = render_readonly(&state, &tree);
@@ -5482,6 +5493,7 @@ mod tests {
             let edited = crate::update::update(
                 state.clone(),
                 crate::event::EditorEvent::InsertText("y".into()),
+                &EmbedMap::default(),
             );
             assert!(edited.markdown.contains('y'));
             (
@@ -5519,7 +5531,6 @@ mod tests {
                 let state = EditorState {
                     markdown: src.clone(),
                     selection: Selection::Cursor(at),
-                    ..Default::default()
                 };
                 crate::parser::PARSES.with(|n| n.set(0));
                 let _ = render(&state, &tree);

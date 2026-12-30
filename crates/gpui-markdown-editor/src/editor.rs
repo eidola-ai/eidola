@@ -348,6 +348,11 @@ fn coalescible_type_end(before: &EditorState, after: &EditorState) -> Option<usi
 /// `Render` — the element renders it.
 pub struct MarkdownEditorState {
     pub(crate) state: EditorState,
+    /// The host's embed map (see [`crate::embed`]): which `{{ embed N }}`
+    /// markers draw as blocks, and what they show. Not in [`EditorState`],
+    /// whose snapshots the undo history restores: undo gives back words, and
+    /// never what the host said they stand for.
+    pub(crate) embeds: crate::embed::EmbedMap,
     pub focus_handle: FocusHandle,
     /// When true, the element skips registering mutating key/IME handlers, the
     /// `EntityInputHandler` text-mutation methods early-return, and the caret is
@@ -542,6 +547,7 @@ impl MarkdownEditorState {
         ];
         Self {
             state,
+            embeds: crate::embed::EmbedMap::default(),
             focus_handle,
             disabled: false,
             hide_frontmatter: false,
@@ -722,11 +728,7 @@ impl MarkdownEditorState {
     /// can't `cmd-z` their way back into a document the host swapped out
     /// from under them. Typed edits after the swap build a fresh history.
     pub fn set_value(&mut self, markdown: impl Into<String>, cx: &mut Context<Self>) {
-        // The embed map is render-time state supplied by the host, not
-        // document content — a buffer swap keeps it.
-        let embeds = std::mem::take(&mut self.state.embeds);
         self.state = EditorState::with_markdown(markdown);
-        self.state.embeds = embeds;
         self.end_composition(cx);
         self.intended_x = None;
         self.wrap_affinity = WrapAffinity::Downstream;
@@ -798,7 +800,7 @@ impl MarkdownEditorState {
         let snap = |offset| {
             crate::analysis::nearest_allowed_position_with(
                 &self.state.markdown,
-                &self.state.embeds,
+                &self.embeds,
                 offset,
             )
         };
@@ -844,7 +846,7 @@ impl MarkdownEditorState {
         entries: impl IntoIterator<Item = (u64, String)>,
         cx: &mut Context<Self>,
     ) {
-        self.state.embeds = crate::embed::EmbedMap::new(entries);
+        self.embeds = crate::embed::EmbedMap::new(entries);
         // Installing a map can turn a position the caret legally occupied (a
         // literal, unmapped marker's interior) into a forbidden embed
         // interior. Re-snap the selection against the new map immediately —
@@ -856,7 +858,7 @@ impl MarkdownEditorState {
 
     /// The current embed map.
     pub fn embeds(&self) -> &crate::embed::EmbedMap {
-        &self.state.embeds
+        &self.embeds
     }
 
     /// Supply the highlight ranges on [`crate::highlight::HighlightLayer::Base`]
@@ -990,9 +992,10 @@ impl MarkdownEditorState {
         self.dispatch(EditorEvent::InsertText(text), cx);
     }
 
-    /// Remove the `{{ embed N }}` marker for `ordinal` — the symmetric twin of
-    /// [`Self::insert_embed_marker`], and the host's only way to un-place an
-    /// embed without rewriting the whole buffer.
+    /// Remove the first `{{ embed N }}` marker for `ordinal`, and say whether
+    /// one went — the symmetric twin of [`Self::insert_embed_marker`],
+    /// and the host's only way to un-place an embed without rewriting the
+    /// whole buffer.
     ///
     /// Only a **recognized** embed block is removed (the marker must be mapped
     /// in the current embed set and stand as its own top-level paragraph), so
@@ -1002,13 +1005,13 @@ impl MarkdownEditorState {
     /// surrounding prose joined as if the embed had never been placed. Routed
     /// through the normal update pipeline, so it is one undo step and emits
     /// [`MarkdownEditorEvent::Change`]. A no-op when no such block exists.
-    pub fn remove_embed_marker(&mut self, ordinal: u64, cx: &mut Context<Self>) {
+    pub fn remove_embed_marker(&mut self, ordinal: u64, cx: &mut Context<Self>) -> bool {
         let md = &self.state.markdown;
-        let Some(block) = crate::embed::embed_blocks(md, &self.state.embeds)
+        let Some(block) = crate::embed::embed_blocks(md, &self.embeds)
             .into_iter()
             .find(|b| b.ordinal == ordinal)
         else {
-            return;
+            return false;
         };
         let (mut start, mut end) = (block.range.start, block.range.end);
         // Swallow exactly one paragraph separator so the neighbours rejoin as
@@ -1029,7 +1032,9 @@ impl MarkdownEditorState {
             }
         }
         self.state.selection = Selection::range(start, end);
+        let before = self.state.markdown.len();
         self.dispatch(EditorEvent::InsertText(String::new()), cx);
+        self.state.markdown.len() < before
     }
 
     /// Drive the internal update pipeline with a raw [`EditorEvent`], the way
@@ -1099,13 +1104,13 @@ impl MarkdownEditorState {
         // pixel-identical to a clean rendered reply (used by the space view to
         // render every transcript post through the same editor as the composer).
         if self.disabled {
-            let mut spec = render_readonly(&self.state, tree);
+            let mut spec = render_readonly(&self.state, tree, &self.embeds);
             if self.hide_frontmatter {
                 crate::render::hide_frontmatter(&mut spec, &self.state.markdown);
             }
             spec
         } else {
-            render(&self.state, tree)
+            render(&self.state, tree, &self.embeds)
         }
     }
 
@@ -1456,9 +1461,9 @@ impl MarkdownEditorState {
         // readonly update keeps the buffer byte-identical to what the host
         // seeded (see `update::update_readonly`).
         self.state = if self.disabled {
-            update::update_readonly(before.clone(), event)
+            update::update_readonly(before.clone(), event, &self.embeds)
         } else {
-            update::update_guarded(before.clone(), event, &mut self.table_guard)
+            update::update_guarded(before.clone(), event, &self.embeds, &mut self.table_guard)
         };
         // **A fragment surface may select only what it paints.** Applied here
         // rather than at each verb, because this is the one place a selection
@@ -1528,6 +1533,7 @@ impl MarkdownEditorState {
             return;
         };
         let current = std::mem::replace(&mut self.state, prev);
+        self.state.selection = self.snapped(self.state.selection);
         self.redo_stack.push(current);
         self.end_composition(cx);
         self.intended_x = None;
@@ -1544,6 +1550,7 @@ impl MarkdownEditorState {
             return;
         };
         let current = std::mem::replace(&mut self.state, next);
+        self.state.selection = self.snapped(self.state.selection);
         self.undo_stack.push(current);
         self.end_composition(cx);
         self.intended_x = None;
@@ -1734,7 +1741,8 @@ impl MarkdownEditorState {
                 self.intended_x = None;
                 self.wrap_affinity = WrapAffinity::Downstream;
                 let next = std::mem::take(&mut self.state);
-                self.state = update::update_guarded(next, fallback, &mut self.table_guard);
+                self.state =
+                    update::update_guarded(next, fallback, &self.embeds, &mut self.table_guard);
                 self.end_composition(cx);
                 cx.notify();
                 return;
@@ -1762,6 +1770,7 @@ impl MarkdownEditorState {
         self.state = update::update_guarded(
             next,
             EditorEvent::SetSelection(new_sel),
+            &self.embeds,
             &mut self.table_guard,
         );
         self.end_composition(cx);
@@ -1878,7 +1887,8 @@ impl MarkdownEditorState {
             Some(offset) => offset,
             None => {
                 let next = std::mem::take(&mut self.state);
-                self.state = update::update_guarded(next, fallback, &mut self.table_guard);
+                self.state =
+                    update::update_guarded(next, fallback, &self.embeds, &mut self.table_guard);
                 self.end_composition(cx);
                 cx.notify();
                 return;
@@ -1902,6 +1912,7 @@ impl MarkdownEditorState {
         self.state = update::update_guarded(
             next,
             EditorEvent::SetSelection(new_sel),
+            &self.embeds,
             &mut self.table_guard,
         );
         self.end_composition(cx);
@@ -3306,7 +3317,7 @@ fn describe(
         source,
         tree,
         links,
-        embeds: editor.state.embeds.clone(),
+        embeds: editor.embeds.clone(),
         embeds_press: editor.on_embed_click.is_some(),
         words: accessibility.words,
         style,

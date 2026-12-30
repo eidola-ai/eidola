@@ -76,7 +76,6 @@ impl Session {
         let editor_state = EditorState {
             markdown: String::new(),
             selection: Selection::Cursor(0),
-            ..Default::default()
         };
 
         cx.update(gpui_component::init);

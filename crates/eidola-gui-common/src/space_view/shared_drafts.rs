@@ -136,16 +136,23 @@ impl SpaceView {
         }
     }
 
-    /// Share the draft node `id` as it now stands.
+    /// Share the draft node `id` as it now stands, with the references its
+    /// body has markers for again.
     pub(crate) fn publish_draft(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(index) = self.drafts.iter().position(|d| d.id == id) else {
             return;
         };
+        let draft = &mut self.drafts[index];
+        let body = draft.editor.read(cx).value().to_string();
+        if draft.restore_removed_references(&body) {
+            let embeds = draft.embed_map();
+            draft.editor.update(cx, |e, cx| e.set_embeds(embeds, cx));
+            cx.notify();
+        }
         let draft = &self.drafts[index];
         // A reply to a post whose own save is still running has no post to
         // name yet.
         let parent = draft.parent.clone().filter(|p| self.is_post(p));
-        let body = draft.editor.read(cx).value().to_string();
         let space_id = self.space.read(cx).id().to_string();
         let published = self.stores.drafts.update(cx, |drafts, cx| {
             drafts.publish(
@@ -227,6 +234,7 @@ impl SpaceView {
             if let Some(draft) = self.drafts.iter_mut().find(|d| d.id == id) {
                 draft.shared = None;
                 draft.references.clear();
+                draft.removed_references.clear();
                 draft.editor.update(cx, |e, cx| {
                     e.set_embeds(Vec::new(), cx);
                     e.sync_value("", cx);
@@ -279,7 +287,7 @@ impl SpaceView {
             return;
         };
         draft.parent = parent;
-        draft.references = references;
+        draft.set_references(references);
         draft.shared = Some(SharedLink {
             id: shared.id,
             revision: shared.revision,

@@ -426,7 +426,8 @@ impl Outline<'_> {
         let source = self.embeds.get(ordinal).unwrap_or_default();
         let state = EditorState::with_markdown(source);
         let tree = crate::parser::parse(source);
-        let mut spec = crate::render::render_readonly(&state, &tree);
+        let mut spec =
+            crate::render::render_readonly(&state, &tree, &crate::embed::EmbedMap::default());
         self.style.title_alerts(&mut spec.blocks);
         let blocks: Vec<Block> = spec
             .blocks

@@ -120,10 +120,14 @@ struct StyleExpectation {
     styles: InlineStyles,
 }
 
-pub(crate) fn toggle(state: EditorState, format: InlineFormat) -> EditorState {
+pub(crate) fn toggle(
+    state: EditorState,
+    format: InlineFormat,
+    embeds: &embed::EmbedMap,
+) -> EditorState {
     let tree = parse(&state.markdown);
     let mut islands = Vec::new();
-    collect_islands(&tree, &state.markdown, &state.embeds, format, &mut islands);
+    collect_islands(&tree, &state.markdown, embeds, format, &mut islands);
 
     let selections = selected_ranges(&state, &islands);
     if selections.is_empty() {
@@ -173,7 +177,6 @@ pub(crate) fn toggle(state: EditorState, format: InlineFormat) -> EditorState {
     let candidate = crate::update::enforce_invariants(EditorState {
         markdown: markdown.clone(),
         selection,
-        embeds: state.embeds.clone(),
     });
     // Formatting is validated against the same canonical buffer the editable
     // update pipeline will commit. Conservatively refuse candidates that need
@@ -190,8 +193,8 @@ pub(crate) fn toggle(state: EditorState, format: InlineFormat) -> EditorState {
             != protected_inline_fingerprint(&candidate.markdown, &next_tree)
         || resolved_span_fingerprint(&state.markdown, &tree)
             != resolved_span_fingerprint(&candidate.markdown, &next_tree)
-        || embed_fingerprint(&state.markdown, &state.embeds)
-            != embed_fingerprint(&candidate.markdown, &state.embeds)
+        || embed_fingerprint(&state.markdown, embeds)
+            != embed_fingerprint(&candidate.markdown, embeds)
         || !opposite_styles_hold(&state.markdown, &tree, &next_tree, &edits, format)
         || !expectations_hold(&next_tree, &edits, &expectations)
     {
@@ -1201,12 +1204,15 @@ fn touches(a: &Range<usize>, b: &Range<usize>) -> bool {
 mod tests {
     use super::*;
 
+    fn toggle(state: EditorState, format: InlineFormat) -> EditorState {
+        super::toggle(state, format, &embed::EmbedMap::default())
+    }
+
     fn apply(markdown: &str, selection: Selection, format: InlineFormat) -> EditorState {
         toggle(
             EditorState {
                 markdown: markdown.into(),
                 selection,
-                ..Default::default()
             },
             format,
         )
@@ -1405,16 +1411,17 @@ mod tests {
     #[test]
     fn removing_format_cannot_materialize_a_mapped_embed() {
         let markdown = "**{{ embed 1 }}**";
-        let state = toggle(
+        let embeds = embed::EmbedMap::new([(1, "embedded content".into())]);
+        let state = super::toggle(
             EditorState {
                 markdown: markdown.into(),
                 selection: Selection::range(0, markdown.len()),
-                embeds: embed::EmbedMap::new([(1, "embedded content".into())]),
             },
             InlineFormat::Strong,
+            &embeds,
         );
         assert_eq!(state.markdown, markdown);
-        assert!(embed::embed_blocks(&state.markdown, &state.embeds).is_empty());
+        assert!(embed::embed_blocks(&state.markdown, &embeds).is_empty());
     }
 
     #[test]
