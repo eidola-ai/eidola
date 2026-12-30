@@ -24,6 +24,7 @@ run ./scripts/check-manifest-determinism.sh
 run ./scripts/artifact-manifest.sh check-complete
 run ./scripts/test-manifest-composition.sh
 run python3 -I scripts/test-manifest-client-jobs.py
+run python3 -I scripts/test-extract-static-cli.py
 run ./scripts/test-nix-build-store.sh
 run python3 -I scripts/check-server-crate-versions.py
 run ./scripts/check-rust-toolchain.sh
