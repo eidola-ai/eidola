@@ -648,13 +648,14 @@ release-checkout tag:
 # clean checkout of it, require the result to equal the committed manifest,
 # and print the commit and the manifest SHA-256 that `release-attest` asks
 # for. Runs on any Mac the attestant exclusively controls; it needs no
-# signing key and need not be the machine that attests. Trailing args go to
-# `update-manifest`.
-release-reproduce tag *args:
+# signing key and need not be the machine that attests. Only the number of
+# concurrent Docker builds can be set: the manifest script's other options
+# can redirect what the comparison below reads, or change what is built.
+release-reproduce tag docker_jobs='2':
     #!/usr/bin/env bash
     set -euo pipefail
     commit="$({{ just_executable() }} release-checkout '{{ tag }}')"
-    {{ just_executable() }} update-manifest --complete {{ args }}
+    ./scripts/artifact-manifest.sh update --ensure-builder --complete --docker-jobs '{{ docker_jobs }}'
     if [ -n "$(git status --porcelain)" ]; then
       git status --short >&2
       echo "error: this build does not reproduce {{ tag }}; do not attest it. The files above differ from the tag (git diff)" >&2
