@@ -27,7 +27,7 @@
 #   * `file` rows naming a static binary (`eidola-cli-linux-static-<arch>`)
 #     carry the executable's own `sha256`. Published as `<key>`, with no
 #     extension, because the download is the program.
-#   * `bundle` rows (the mobile app bundle, from manifest schema 6) carry
+#   * `bundle` rows (the mobile app bundle) carry
 #     the `sha256` of the container its files are published in, an
 #     uncompressed `ustar` archive. Published as `<key>.tar`: the one asset
 #     `release.json` indexes for the key, which the mobile updater

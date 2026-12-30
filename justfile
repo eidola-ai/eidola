@@ -539,10 +539,10 @@ test-release-assets:
     ./scripts/test-release-assets.sh
     ./scripts/test-weights-hash.sh
 
-# Run the next manifest schema's emit side over fixtures, with the emitted
-# schema flipped in a copy of the script; --update rewrites its fixture.
-test-manifest-schema-flip *args:
-    ./scripts/test-manifest-schema-flip.sh {{args}}
+# Compose a manifest from fixtures with the generator's own producers;
+# --update rewrites the committed result.
+test-manifest-composition *args:
+    ./scripts/test-manifest-composition.sh {{args}}
 
 # Compute enclave measurements from deploy/gateway/tinfoil-config.yml and CVM artifacts
 measure:

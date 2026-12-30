@@ -1870,10 +1870,6 @@ with open(path, "wb") as f:
         }
         // pkgs.lib.optionalAttrs (eidolaCliMacosUniversal != null) {
           eidola-cli-macos-universal = eidolaCliMacosUniversal;
-          eidola-cli-macos-universal-archive = mkReproducibleArchive {
-            pname = "eidola-cli-macos-universal";
-            payload = eidolaCliMacosUniversal;
-          };
         }
         // pkgs.lib.optionalAttrs (eidolaGuiMacosUniversal != null) {
           eidola-gui-macos-universal = eidolaGuiMacosUniversal;

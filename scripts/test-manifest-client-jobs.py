@@ -64,7 +64,7 @@ class Supervisor(unittest.TestCase):
 
     def command(self, jobs=2, host="Darwin"):
         return ["python3", "-I", str(self.root / SUPERVISOR.name), "--work-dir", str(self.work),
-                "--host-os", host, "--docker-jobs", str(jobs), "--linux-arm64", "--mobile"]
+                "--host-os", host, "--docker-jobs", str(jobs)]
 
     def events(self):
         return [json.loads(line) for line in (self.root / "events").read_text().splitlines()]
@@ -215,8 +215,8 @@ class Coordinator(unittest.TestCase):
         # composition is held to the artifact set that schema requires.
         emitted = re.search(r"^MANIFEST_SCHEMA_VERSION=(\d+)$", source, re.M).group(1)
         shutil.copy(fixtures / f"manifest-determinism/good-schema-{emitted}-emitted.json", self.root / "expected.json")
-        shutil.copy(fixtures / "manifest-flip/release-fields.json", self.root / "release-fields.json")
-        shutil.copy(fixtures / "manifest-flip/server-enclave.json", self.root / "enclave.json")
+        shutil.copy(fixtures / "manifest-composition/release-fields.json", self.root / "release-fields.json")
+        shutil.copy(fixtures / "manifest-composition/server-enclave.json", self.root / "enclave.json")
         shutil.copy(self.root / "expected.json", self.root / "artifact-manifest.json")
         uname = self.root / "bin/uname"
         uname.write_text('#!/bin/sh\nif [ "$1" = -s ]; then echo "$TEST_HOST"; else echo x86_64; fi\n')
