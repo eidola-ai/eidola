@@ -1,9 +1,7 @@
 # About (Traditional Chinese). See the English source for what each message is.
 about-title = 關於
 about-name = Eidola
-about-purpose-lead = 一個與機器一同思考的安靜頁面——隱私源於架構，而非源於承諾。
 about-purpose-attestation = 每一次請求都在密封的、經硬體證明的飛地中執行，本應用程式會在任何內容離開你的手機之前驗證其密碼學證據。
-about-app-version = 版本
 about-section-shell = 外殼
 about-shell-reports = 包覆本應用程式的原生外殼負責提供它，並說明提供的是哪個套件。以下是外殼的說法，而非本應用程式的。
 about-shell = 外殼

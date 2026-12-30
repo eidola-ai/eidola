@@ -6,7 +6,5 @@ library-untitled = Conversation sans titre
 library-row-label = { $title }, { $when }
 library-load-failed = Impossible de charger vos conversations.
 library-refresh-failed = Actualisation impossible — réessayer
-library-retry = Réessayer
 
-library-settings = Réglages
 library-loading = Chargement de vos conversations…

@@ -25,7 +25,7 @@ use gpui_component::ActiveTheme as _;
 
 use super::account_flow::{EIDOLA_BACKEND, answer};
 use super::account_view::format_credits;
-use super::i18n::{fmt, msg};
+use super::i18n::{fmt, msg, shared};
 use super::nav::{Dest, NavEvent};
 use super::shell_copy;
 use super::stores::Stores;
@@ -148,13 +148,13 @@ impl PurchaseView {
 /// A price's own line: what it costs and how often, in the reader's words.
 fn price_line(price: &PriceInfo, cx: &App) -> SharedString {
     if price.amount.is_none() {
-        return msg::plans_free(cx);
+        return shared::plans_free(cx);
     }
     let amount = price.amount_display.clone();
     match &price.cadence {
         PriceCadence::OneTime => amount.into(),
         PriceCadence::Every { interval, count } => {
-            msg::plans_price_cadence(cx, *count, interval.clone(), amount)
+            shared::plans_price_cadence(cx, *count, interval.clone(), amount)
         }
     }
 }
@@ -163,9 +163,9 @@ fn price_line(price: &PriceInfo, cx: &App) -> SharedString {
 fn credits_line(price: &PriceInfo, cx: &App) -> SharedString {
     let credits = format_credits(cx, price.credits);
     let line = if price.cadence == PriceCadence::OneTime {
-        msg::plans_credits_one_time(cx, price.credits, credits)
+        shared::plans_credits_one_time(cx, price.credits, credits)
     } else {
-        msg::plans_credits_recurring(cx, price.credits, credits)
+        shared::plans_credits_recurring(cx, price.credits, credits)
     };
     match price
         .product_description
@@ -173,7 +173,7 @@ fn credits_line(price: &PriceInfo, cx: &App) -> SharedString {
         .filter(|d| !d.trim().is_empty())
     {
         Some(description) => {
-            msg::plans_credits_described(cx, line.to_string(), description.to_string())
+            shared::plans_credits_described(cx, line.to_string(), description.to_string())
         }
         None => line,
     }
@@ -214,7 +214,7 @@ impl Render for PurchaseView {
                 body = body.child(value_row(
                     "purchase/balance",
                     msg::account_balance(cx),
-                    msg::account_credits(cx, available, format_credits(cx, available)),
+                    shared::wallet_pane_credits(cx, available, format_credits(cx, available)),
                     false,
                     cx,
                 ));
@@ -222,12 +222,12 @@ impl Render for PurchaseView {
             if subscribed {
                 body = body.child(note(msg::purchase_subscribed_note(cx), cx));
             }
-            body = body.child(section(msg::plans_list(cx), cx));
+            body = body.child(section(shared::plans_list(cx), cx));
             match &prices {
                 Loadable::NotLoaded | Loadable::Loading => {
                     body = body.child(status_note(
                         "purchase/loading",
-                        msg::purchase_loading(cx),
+                        shared::account_plans_loading(cx),
                         cx,
                     ));
                 }
@@ -260,9 +260,9 @@ impl Render for PurchaseView {
                     if plans.is_empty() {
                         body = body.child(note(
                             if subscribed {
-                                msg::purchase_none_topups(cx)
+                                shared::account_plans_none_topups(cx)
                             } else {
-                                msg::purchase_none(cx)
+                                shared::onboarding_purchase_none_plans(cx)
                             },
                             cx,
                         ));
@@ -271,7 +271,7 @@ impl Render for PurchaseView {
                         let pending = self.pending.as_deref() == Some(price.id.as_str());
                         let busy = self.pending.is_some();
                         let line = if pending {
-                            msg::plans_opening_checkout(cx)
+                            shared::plans_opening_checkout(cx)
                         } else {
                             price_line(price, cx)
                         };
@@ -336,7 +336,7 @@ impl Render for PurchaseView {
             if self.pending.is_some() {
                 body = body.child(spoken_status(
                     "purchase/opening",
-                    msg::plans_opening_checkout(cx),
+                    shared::plans_opening_checkout(cx),
                 ));
             }
             // A checkout refused for want of the terms: the way to agree is
@@ -367,7 +367,7 @@ impl Render for PurchaseView {
                     )));
             } else if let Some(failure) = &self.failure {
                 let text = match failure {
-                    CheckoutFailure::StaleMint => msg::account_stale_mint(cx),
+                    CheckoutFailure::StaleMint => shared::onboarding_checkout_stale_mint(cx),
                     CheckoutFailure::Refused(e) => msg::account_door_failed(
                         cx,
                         eidola_gui_common::error_copy::text(e, cx).to_string(),

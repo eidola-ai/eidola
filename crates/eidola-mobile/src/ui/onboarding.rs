@@ -44,7 +44,7 @@ use gpui_kit_assets::IconName;
 
 use super::account_flow::EIDOLA_BACKEND;
 use super::account_view::format_credits;
-use super::i18n::{fmt, msg};
+use super::i18n::{fmt, msg, shared};
 use super::nav::{Dest, NavEvent};
 use super::shell_copy;
 use super::stores::Stores;
@@ -398,16 +398,16 @@ impl OnboardingView {
         match self.page() {
             Page::About => format!(
                 "{}\n\n{}",
-                msg::onboarding_pause_body(cx),
-                msg::onboarding_control_body(cx)
+                shared::onboarding_pause_body(cx),
+                shared::onboarding_control_body(cx)
             )
             .into(),
-            Page::Responsibility => msg::onboarding_responsibility_body(cx),
+            Page::Responsibility => shared::onboarding_responsibility_body(cx),
             Page::GetStarted => msg::onboarding_get_started_body(cx),
-            Page::CreateAccount => msg::onboarding_create_account_body(cx),
-            Page::NewAccount => msg::onboarding_new_account_body(cx),
-            Page::ExistingAccount => msg::onboarding_existing_account_body(cx),
-            Page::Purchase => msg::onboarding_purchase_body(cx),
+            Page::CreateAccount => shared::onboarding_create_account_body(cx),
+            Page::NewAccount => shared::onboarding_new_account_body(cx),
+            Page::ExistingAccount => shared::onboarding_existing_account_body(cx),
+            Page::Purchase => shared::onboarding_purchase_body(cx),
             Page::AcceptTerms => msg::onboarding_accept_terms_body(cx),
         }
     }
@@ -420,7 +420,7 @@ fn link_row(
     url: String,
     cx: &mut Context<OnboardingView>,
 ) -> impl IntoElement {
-    let text = msg::onboarding_link_external(cx, label.to_string());
+    let text = shared::onboarding_link_external(cx, label.to_string());
     div()
         .id(SharedString::from(name.clone()))
         .probe(name, Role::Link, text.clone())
@@ -439,8 +439,8 @@ fn link_row(
 /// A terms document's published name.
 pub fn document_name(document: &str, cx: &App) -> SharedString {
     match document {
-        "terms_of_service" => msg::onboarding_link_terms_of_service(cx),
-        "privacy_policy" => msg::onboarding_link_privacy_policy(cx),
+        "terms_of_service" => shared::onboarding_link_terms_of_service(cx),
+        "privacy_policy" => shared::onboarding_link_privacy_policy(cx),
         other => SharedString::from(other.replace('_', " ")),
     }
 }
@@ -456,7 +456,7 @@ fn document_link(doc: &TermsDocument, cx: &App) -> (String, SharedString) {
     let name = document_name(&doc.document, cx);
     (
         slug,
-        msg::onboarding_document_version(cx, name.to_string(), doc.version),
+        shared::onboarding_document_version(cx, name.to_string(), doc.version),
     )
 }
 
@@ -487,7 +487,7 @@ impl OnboardingView {
                 out.push(
                     self.cta(
                         "onboarding/cta/understood",
-                        msg::onboarding_cta_understood(cx),
+                        shared::onboarding_cta_understood(cx),
                         Pill::Primary,
                         true,
                         |this, window, cx| {
@@ -516,7 +516,7 @@ impl OnboardingView {
                 out.push(
                     self.cta(
                         "onboarding/cta/new-account",
-                        msg::onboarding_cta_new_account(cx),
+                        shared::onboarding_cta_new_account(cx),
                         Pill::Primary,
                         true,
                         |this, window, cx| this.go(Page::CreateAccount, window, cx),
@@ -527,7 +527,7 @@ impl OnboardingView {
                 out.push(
                     self.cta(
                         "onboarding/cta/existing-account",
-                        msg::onboarding_cta_existing_account(cx),
+                        shared::onboarding_cta_existing_account(cx),
                         Pill::Secondary,
                         true,
                         |this, window, cx| this.go(Page::ExistingAccount, window, cx),
@@ -572,7 +572,7 @@ impl OnboardingView {
                     out.push(
                         copy_row(
                             "onboarding/copy/account-id",
-                            msg::onboarding_account_id(cx),
+                            shared::onboarding_account_id(cx),
                             id.clone(),
                             id.to_string(),
                             cx,
@@ -582,7 +582,7 @@ impl OnboardingView {
                     out.push(
                         copy_row(
                             "onboarding/copy/account-secret",
-                            msg::onboarding_account_secret(cx),
+                            shared::onboarding_account_secret(cx),
                             secret.clone(),
                             secret.to_string(),
                             cx,
@@ -590,7 +590,7 @@ impl OnboardingView {
                         .into_any_element(),
                     );
                 }
-                out.push(note(msg::onboarding_new_account_note(cx), cx).into_any_element());
+                out.push(note(shared::onboarding_new_account_note(cx), cx).into_any_element());
                 // The account exists either way; whether its agreement to the
                 // terms was recorded is what the server reported back. A
                 // purchase is refused until it is, so say so here, and offer
@@ -614,7 +614,7 @@ impl OnboardingView {
                 out.push(
                     self.cta(
                         "onboarding/cta/saved",
-                        msg::onboarding_cta_saved(cx),
+                        shared::onboarding_cta_saved(cx),
                         Pill::Primary,
                         true,
                         |this, window, cx| this.go(Page::Purchase, window, cx),
@@ -626,7 +626,9 @@ impl OnboardingView {
             Page::ExistingAccount => out.extend(self.render_existing(cx)),
             Page::AcceptTerms => out.extend(self.render_accept(cx)),
             Page::Purchase => {
-                out.push(note(msg::onboarding_purchase_checkout_note(cx), cx).into_any_element());
+                out.push(
+                    note(shared::onboarding_purchase_checkout_note(cx), cx).into_any_element(),
+                );
                 out.push(
                     self.cta(
                         "onboarding/cta/plans",
@@ -641,7 +643,7 @@ impl OnboardingView {
                 out.push(
                     self.cta(
                         "onboarding/cta/purchase-later",
-                        msg::onboarding_cta_purchase_later(cx),
+                        shared::onboarding_cta_purchase_later(cx),
                         Pill::Secondary,
                         true,
                         |this, _, cx| this.finish(cx),
@@ -677,7 +679,7 @@ impl OnboardingView {
                 out.push(
                     link_row(
                         "onboarding/link/terms-of-service".into(),
-                        msg::onboarding_link_terms_of_service(cx),
+                        shared::onboarding_link_terms_of_service(cx),
                         TERMS_URL.into(),
                         cx,
                     )
@@ -686,7 +688,7 @@ impl OnboardingView {
                 out.push(
                     link_row(
                         "onboarding/link/privacy-policy".into(),
-                        msg::onboarding_link_privacy_policy(cx),
+                        shared::onboarding_link_privacy_policy(cx),
                         PRIVACY_URL.into(),
                         cx,
                     )
@@ -710,7 +712,7 @@ impl OnboardingView {
             None if terms.error().is_none() => out.push(
                 status_note(
                     "onboarding/terms/loading",
-                    msg::onboarding_terms_loading(cx),
+                    shared::onboarding_terms_loading(cx),
                     cx,
                 )
                 .into_any_element(),
@@ -729,7 +731,7 @@ impl OnboardingView {
             out.push(
                 self.cta(
                     "onboarding/terms/retry",
-                    msg::onboarding_terms_retry(cx),
+                    shared::onboarding_terms_retry(cx),
                     Pill::Secondary,
                     true,
                     |this, _, cx| {
@@ -745,7 +747,7 @@ impl OnboardingView {
 
         // The sentence the reader affirms: the box's label and its accessible
         // name, said once.
-        let consent = msg::onboarding_consent_agree(cx);
+        let consent = shared::onboarding_consent_agree(cx);
         let have_documents = documents.is_some();
         let agreed = self.consented_terms(cx).is_some();
         let theme = cx.theme().clone();
@@ -810,9 +812,9 @@ impl OnboardingView {
             self.cta(
                 "onboarding/cta/create",
                 if creating {
-                    msg::onboarding_cta_create_pending(cx)
+                    shared::onboarding_cta_create_pending(cx)
                 } else {
-                    msg::onboarding_cta_create(cx)
+                    shared::onboarding_cta_create(cx)
                 },
                 Pill::Primary,
                 agreed && !self.stores.account_flow.read(cx).identity_busy() && !unsaved,
@@ -825,7 +827,7 @@ impl OnboardingView {
             out.push(
                 spoken_status(
                     "onboarding/create/pending",
-                    msg::onboarding_cta_create_pending(cx),
+                    shared::onboarding_cta_create_pending(cx),
                 )
                 .into_any_element(),
             );
@@ -837,7 +839,7 @@ impl OnboardingView {
                 out.push(
                     error_note(
                         "onboarding/error/create",
-                        msg::onboarding_create_not_saved(cx, reason.clone()),
+                        shared::onboarding_create_not_saved(cx, reason.clone()),
                         cx,
                     )
                     .into_any_element(),
@@ -845,7 +847,7 @@ impl OnboardingView {
                 out.push(
                     copy_row(
                         "onboarding/copy/unsaved-account-id",
-                        msg::onboarding_account_id(cx),
+                        shared::onboarding_account_id(cx),
                         account.account_id.clone().into(),
                         account.account_id.clone(),
                         cx,
@@ -855,7 +857,7 @@ impl OnboardingView {
                 out.push(
                     copy_row(
                         "onboarding/copy/unsaved-account-secret",
-                        msg::onboarding_account_secret(cx),
+                        shared::onboarding_account_secret(cx),
                         account.secret.expose().to_string().into(),
                         account.secret.expose().to_string(),
                         cx,
@@ -863,7 +865,8 @@ impl OnboardingView {
                     .into_any_element(),
                 );
                 if let Some(path) = &account.recovery_file {
-                    let line = msg::onboarding_create_recovery_file(cx, path.display().to_string());
+                    let line =
+                        shared::onboarding_create_recovery_file(cx, path.display().to_string());
                     out.push(
                         status_note("onboarding/create/recovery-file", line, cx).into_any_element(),
                     );
@@ -893,14 +896,14 @@ impl OnboardingView {
         // is about: an empty one, or both when the server refused the pair.
         let missing = self
             .missing_credentials
-            .then(|| msg::onboarding_verify_missing_credentials(cx));
+            .then(|| shared::onboarding_verify_missing_credentials(cx));
         let refused = match &outcome {
             Some(Err(e)) if !self.missing_credentials => Some(match e {
                 // The server answers "no such account" and "wrong secret"
                 // alike, so the words name both.
                 AppError::Server {
                     status: 401 | 403, ..
-                } => (msg::onboarding_verify_unverifiable(cx), true),
+                } => (shared::onboarding_verify_unverifiable(cx), true),
                 other => (
                     msg::onboarding_verify_failed(
                         cx,
@@ -922,8 +925,8 @@ impl OnboardingView {
                 text_field(
                     &self.id_field,
                     "onboarding/input/account-id",
-                    msg::onboarding_account_id(cx),
-                    msg::onboarding_account_id_placeholder(cx),
+                    shared::onboarding_account_id(cx),
+                    shared::onboarding_account_id_placeholder(cx),
                     field_error(&self.id_field, cx),
                     cx,
                 )
@@ -933,8 +936,8 @@ impl OnboardingView {
                 text_field(
                     &self.secret_field,
                     "onboarding/input/account-secret",
-                    msg::onboarding_account_secret(cx),
-                    msg::onboarding_account_secret_placeholder(cx),
+                    shared::onboarding_account_secret(cx),
+                    shared::onboarding_account_secret_placeholder(cx),
                     field_error(&self.secret_field, cx),
                     cx,
                 )
@@ -945,9 +948,9 @@ impl OnboardingView {
                 self.cta(
                     "onboarding/cta/verify",
                     if verifying {
-                        msg::onboarding_cta_verify_pending(cx)
+                        shared::onboarding_cta_verify_pending(cx)
                     } else {
-                        msg::onboarding_cta_verify(cx)
+                        shared::onboarding_cta_verify(cx)
                     },
                     Pill::Primary,
                     !self.stores.account_flow.read(cx).identity_busy(),
@@ -960,7 +963,7 @@ impl OnboardingView {
                 out.push(
                     spoken_status(
                         "onboarding/verify/pending",
-                        msg::onboarding_cta_verify_pending(cx),
+                        shared::onboarding_cta_verify_pending(cx),
                     )
                     .into_any_element(),
                 );
@@ -971,7 +974,7 @@ impl OnboardingView {
         }
         match &outcome {
             Some(Ok(available)) => {
-                let line = msg::onboarding_verified_balance(
+                let line = shared::onboarding_verified_balance(
                     cx,
                     *available,
                     format_credits(cx, *available),
@@ -990,7 +993,7 @@ impl OnboardingView {
                 out.push(
                     self.cta(
                         "onboarding/cta/existing-purchase",
-                        msg::onboarding_cta_existing_purchase(cx),
+                        shared::onboarding_cta_existing_purchase(cx),
                         Pill::Secondary,
                         true,
                         |this, window, cx| this.go(Page::Purchase, window, cx),
@@ -1001,7 +1004,7 @@ impl OnboardingView {
                 out.push(
                     self.cta(
                         "onboarding/cta/existing-done",
-                        msg::onboarding_cta_existing_done(cx),
+                        shared::onboarding_cta_existing_done(cx),
                         Pill::Primary,
                         true,
                         |this, _, cx| this.finish(cx),

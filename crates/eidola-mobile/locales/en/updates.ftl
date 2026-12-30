@@ -1,13 +1,7 @@
 # Updates (src/ui/updates_view.rs): the desktop's verified update flow, and
 # the approval that installs an update on the phone.
 
-updates-title = Updates
-updates-checking = Checking for updates…
-updates-checking-short = Checking…
 updates-check = Check now
-updates-up-to-date = Eidola is up to date.
-updates-latest = Latest release: v{ $version }
-updates-no-latest = No release is marked latest yet.
 updates-unbundled = Eidola v{ $version } is out, but it carries no app for phones.
 updates-unbundled-note = This app stays on its version until a release carries one.
 updates-available = Eidola v{ $version } is available.
@@ -15,8 +9,6 @@ updates-verified = Verified against this app’s embedded trust root.
 # $names lists who attested the release; $logs their transparency-log entries.
 updates-attested-by = Attested by { $names } · Manifest signed by the release workflow · Rekor { $logs }
 updates-unaffirmed = { $name } did not affirm a required claim.
-updates-signed-note = Signed note
-updates-no-note = No note provided.
 updates-insufficient = Self-update blocked. Too few complete attestations: { $complete } of the { $required } required.
 updates-attested-by-none = Attested by no one this app trusts by name.
 updates-released = Released
@@ -34,13 +26,11 @@ updates-claims-changed-note = The release is authentically signed, but what it a
 updates-claims-matching = { $matching } of { $total } expected manifest claims match.
 updates-claim-expected = Expected: { $value }
 updates-claim-attested = Attested: { $value }
-updates-claim-absent = absent
 updates-accept-claims = Treat as update
 updates-claims-accepted = Its claims differ from this app’s expectations; you chose to treat it as an update.
 # Exactly what failed is quoted after it.
 updates-unverifiable = Security warning: the release marked latest could not be verified.
 updates-unverifiable-note = This may be a fake release or a compromised update channel. Eidola won’t offer it.
-updates-check-failed = Couldn’t check for updates (offline?).
 updates-section-running = Running
 updates-app-version = This app
 updates-serving = Running bundle, as the shell reports it
@@ -58,10 +48,6 @@ updates-revert = Go back to the built-in version
 updates-revert-note = The app can always go back to the version built into it, and restarts into it.
 updates-reverting = Going back…
 updates-revert-failed = Couldn’t go back. { $reason }
-
-# Every verified intermediate release is listed, oldest first.
-updates-skipped-versions = Verified versions skipped: { $versions }
-updates-checkpoint = Install this version before continuing to newer releases.
 
 # Under a check that could not reach the release feed. $reason is what the
 # network reported (English), quoted as it came.

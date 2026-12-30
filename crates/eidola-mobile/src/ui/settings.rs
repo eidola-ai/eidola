@@ -9,7 +9,7 @@ use gpui::{
 use gpui_component::ActiveTheme as _;
 
 use super::account_flow::EIDOLA_BACKEND;
-use super::i18n::{fmt, msg};
+use super::i18n::{fmt, msg, shared};
 use super::nav::{Dest, NavEvent};
 use super::stores::Stores;
 use super::widgets::{OnClick, header, nav_row, section};
@@ -88,7 +88,7 @@ impl Render for SettingsView {
             .flex_col()
             .child(header(
                 "settings",
-                msg::settings_title(cx),
+                shared::window_title_settings(cx),
                 Some(back),
                 None,
                 cx,
@@ -100,10 +100,10 @@ impl Render for SettingsView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .child(section(msg::settings_section_account(cx), cx))
+                    .child(section(shared::settings_account(cx), cx))
                     .child(nav_row(
                         "settings/account",
-                        msg::settings_account(cx),
+                        shared::settings_account(cx),
                         Some(account_detail),
                         account_color,
                         go(Dest::Account, cx),
@@ -121,7 +121,7 @@ impl Render for SettingsView {
                     }))
                     .child(nav_row(
                         "settings/wallet",
-                        msg::settings_wallet(cx),
+                        shared::settings_wallet(cx),
                         Some(msg::settings_wallet_detail(cx)),
                         None,
                         go(Dest::Wallet, cx),
@@ -130,7 +130,7 @@ impl Render for SettingsView {
                     .child(section(msg::settings_section_app(cx), cx))
                     .child(nav_row(
                         "settings/appearance",
-                        msg::settings_appearance(cx),
+                        shared::general_appearance(cx),
                         Some(msg::settings_appearance_detail(cx)),
                         None,
                         go(Dest::Appearance, cx),
@@ -138,7 +138,7 @@ impl Render for SettingsView {
                     ))
                     .child(nav_row(
                         "settings/updates",
-                        msg::settings_updates(cx),
+                        shared::window_title_updates(cx),
                         Some(updates_detail),
                         updates_color,
                         go(Dest::Updates, cx),

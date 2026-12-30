@@ -34,7 +34,7 @@ use gpui_component::{ActiveTheme as _, Icon};
 use gpui_kit_assets::IconName;
 
 use super::account_flow::{EIDOLA_BACKEND, answer};
-use super::i18n::{fmt, msg};
+use super::i18n::{fmt, msg, shared};
 use super::nav::{Dest, NavEvent};
 use super::now_ms;
 use super::onboarding::document_name;
@@ -191,7 +191,7 @@ impl AccountView {
             .child(note(msg::account_none(cx), cx))
             .child(div().px(GUTTER).child(pill(
                 "account/set-up",
-                msg::account_set_up(cx),
+                shared::account_set_up(cx),
                 Pill::Primary,
                 true,
                 Box::new(cx.listener(|_, _, _, cx| cx.emit(NavEvent::To(Dest::SetUpAccount)))),
@@ -211,7 +211,7 @@ impl AccountView {
             Loadable::NotLoaded | Loadable::Loading => {
                 col = col.child(status_note(
                     "account/balance/loading",
-                    msg::account_balance_loading(cx),
+                    shared::account_loading(cx),
                     cx,
                 ));
             }
@@ -246,7 +246,7 @@ impl AccountView {
                 col = col.child(value_row(
                     "account/balance",
                     msg::account_balance(cx),
-                    msg::account_credits(cx, value.available, credits),
+                    shared::wallet_pane_credits(cx, value.available, credits),
                     false,
                     cx,
                 ));
@@ -284,7 +284,7 @@ impl AccountView {
                 }
                 col = col.child(div().px(GUTTER).pt(px(8.)).child(pill(
                     "account/balance/refresh",
-                    msg::account_refresh(cx),
+                    shared::account_refresh(cx),
                     Pill::Secondary,
                     true,
                     Box::new(cx.listener(|this, _, _, cx| {
@@ -316,7 +316,7 @@ impl AccountView {
         if !balances.terms_outstanding.is_empty() {
             col = col.child(standing_refusal(
                 "account/terms",
-                msg::account_terms_outstanding(cx),
+                shared::account_terms_outstanding(cx),
                 cx,
             ));
         }
@@ -333,7 +333,7 @@ impl AccountView {
                 cx,
             ));
             for terms in &balances.terms_upcoming {
-                let line = msg::account_terms_upcoming_document(
+                let line = shared::account_terms_upcoming_document(
                     cx,
                     document_name(&terms.document, cx).to_string(),
                     terms.version,
@@ -366,7 +366,7 @@ impl AccountView {
             div().px(GUTTER).child(pill(
                 name,
                 if opening {
-                    msg::account_opening(cx)
+                    shared::account_opening(cx)
                 } else {
                     label
                 },
@@ -387,7 +387,7 @@ impl AccountView {
             None => {
                 col = col.child(status_note(
                     "account/subscription/checking",
-                    msg::account_subscription_checking(cx),
+                    shared::account_subscription_checking(cx),
                     cx,
                 ))
             }
@@ -399,34 +399,37 @@ impl AccountView {
                             Some("trialing") => msg::account_subscription_trialing(cx),
                             Some("past_due") => msg::account_subscription_past_due(cx),
                             Some(other) => msg::account_subscription_other(cx, other.to_string()),
-                            None => msg::account_subscription_in_force(cx),
+                            None => shared::account_subscription_in_force(cx),
                         };
                         col = col.child(note(standing, cx)).child(door(
                             "account/manage",
-                            msg::account_manage(cx),
+                            shared::account_manage(cx),
                             cx,
                         ));
                     }
                     SubscriptionState::Inactive => {
                         col = col
-                            .child(note(msg::account_subscription_inactive(cx), cx))
-                            .child(door("account/billing", msg::account_billing(cx), cx));
+                            .child(note(shared::account_subscription_inactive(cx), cx))
+                            .child(door("account/billing", shared::account_billing(cx), cx));
                     }
                     SubscriptionState::NoCustomer => {
-                        col = col.child(note(msg::account_subscription_none(cx), cx));
+                        col = col.child(note(shared::account_subscription_none(cx), cx));
                     }
                 }
                 if subscription.error().is_some() {
-                    col = col.child(note(msg::account_subscription_stale(cx), cx));
+                    col = col.child(note(shared::account_subscription_stale(cx), cx));
                 }
             }
         }
         if opening {
-            col = col.child(spoken_status("account/opening", msg::account_opening(cx)));
+            col = col.child(spoken_status(
+                "account/opening",
+                shared::account_opening(cx),
+            ));
         }
         if let Some(failure) = &self.portal_error {
             let text = match failure {
-                DoorFailure::StaleMint => msg::account_stale_mint(cx),
+                DoorFailure::StaleMint => shared::onboarding_checkout_stale_mint(cx),
                 DoorFailure::Refused(e) => msg::account_door_failed(
                     cx,
                     eidola_gui_common::error_copy::text(e, cx).to_string(),
@@ -439,7 +442,7 @@ impl AccountView {
         }
         col.child(div().px(GUTTER).child(pill(
             "account/subscription/check",
-            msg::account_check_again(cx),
+            shared::account_subscription_check_again(cx),
             Pill::Secondary,
             true,
             Box::new(cx.listener(|this, _, _, cx| {
@@ -467,7 +470,7 @@ impl AccountView {
                         .gap_2()
                         .child(pill(
                             "account/reset/confirm",
-                            msg::account_reset_confirm(cx),
+                            shared::account_reset_confirm(cx),
                             Pill::Danger,
                             true,
                             Box::new(cx.listener(|this, _, _, cx| {
@@ -480,7 +483,7 @@ impl AccountView {
                         ))
                         .child(pill(
                             "account/reset/keep",
-                            msg::account_reset_keep(cx),
+                            shared::account_reset_keep(cx),
                             Pill::Secondary,
                             true,
                             Box::new(cx.listener(|this, _, _, cx| {
@@ -493,7 +496,7 @@ impl AccountView {
         } else {
             col = col.child(div().px(GUTTER).child(pill(
                 "account/reset",
-                msg::account_reset(cx),
+                shared::account_reset(cx),
                 Pill::Secondary,
                 true,
                 Box::new(cx.listener(|this, _, _, cx| {
@@ -549,7 +552,7 @@ impl Render for AccountView {
                     .child(section(msg::account_section_credentials(cx), cx))
                     .child(copy_row(
                         "account/id",
-                        msg::account_id(cx),
+                        shared::account_id_label(cx),
                         id.clone().into(),
                         id,
                         cx,
@@ -560,7 +563,7 @@ impl Render for AccountView {
                             .items_end()
                             .child(div().flex_1().min_w_0().child(copy_row_spoken(
                                 "account/secret",
-                                msg::account_secret(cx),
+                                shared::account_secret_label(cx),
                                 shown_secret,
                                 spoken_secret,
                                 // The secret itself, masked or not: the mask
@@ -597,7 +600,7 @@ impl Render for AccountView {
                             ),
                     )
                     .child(note(msg::account_secret_note(cx), cx))
-                    .child(section(msg::account_section_balance(cx), cx))
+                    .child(section(shared::account_balance_heading(cx), cx))
                     .child(self.render_balance(cx))
                     .children(self.render_terms(cx))
                     .child(div().px(GUTTER).pt(px(12.)).child(pill(
@@ -608,7 +611,7 @@ impl Render for AccountView {
                         Box::new(cx.listener(|_, _, _, cx| cx.emit(NavEvent::To(Dest::Purchase)))),
                         cx,
                     )))
-                    .child(section(msg::account_section_subscription(cx), cx))
+                    .child(section(shared::account_subscription_heading(cx), cx))
                     .child(self.render_subscription(cx))
                     .child(section(msg::account_section_reset(cx), cx))
                     .child(self.render_reset(cx));
@@ -627,7 +630,7 @@ impl Render for AccountView {
             .flex_col()
             .child(header(
                 "account",
-                msg::account_title(cx),
+                shared::settings_account(cx),
                 Some(back),
                 None,
                 cx,
@@ -674,7 +677,7 @@ impl WalletView {
 
     fn render_row(&mut self, ix: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
         if ix == 0 {
-            return note(msg::wallet_note(cx), cx).into_any_element();
+            return note(shared::wallet_pane_note(cx), cx).into_any_element();
         }
         if self.head == 2 && ix == 1 {
             return match self.shown_expiry(cx) {
@@ -736,7 +739,7 @@ fn expiry_summary(expiry: &WalletExpiry, now: i64, cx: &App) -> impl IntoElement
         .border_b_1()
         .border_color(theme.border);
     if let Some(n) = expiry.notice(now) {
-        let text = msg::wallet_expiry_notice(
+        let text = shared::wallet_expiry_notice(
             cx,
             n.credits,
             format_credits(cx, n.credits),
@@ -759,7 +762,7 @@ fn expiry_summary(expiry: &WalletExpiry, now: i64, cx: &App) -> impl IntoElement
     }
     for key in expiry.upcoming(now) {
         let held = key.held();
-        let line = msg::wallet_expiry_row(
+        let line = shared::wallet_expiry_row(
             cx,
             held,
             format_credits(cx, held),
@@ -772,14 +775,14 @@ fn expiry_summary(expiry: &WalletExpiry, now: i64, cx: &App) -> impl IntoElement
         col = col.child(div().text_size(scaled(cx, 14.)).child(line));
         let mut details = Vec::new();
         if key.settling > 0 {
-            details.push(msg::wallet_expiry_settling(
+            details.push(shared::wallet_expiry_settling(
                 cx,
                 key.settling,
                 format_credits(cx, key.settling),
             ));
         }
         if key.converting > 0 {
-            details.push(msg::wallet_expiry_converting(
+            details.push(shared::wallet_expiry_converting(
                 cx,
                 key.converting,
                 format_credits(cx, key.converting),
@@ -797,14 +800,14 @@ fn expiry_summary(expiry: &WalletExpiry, now: i64, cx: &App) -> impl IntoElement
     }
     let lapsed = expiry.lapsed_total(now);
     if let Some(last) = lapsed.last_deadline {
-        let mut lost = vec![msg::wallet_expired_total(
+        let mut lost = vec![shared::wallet_expired_total(
             cx,
             lapsed.credits,
             format_credits(cx, lapsed.credits),
             fmt::date_time_utc(cx, last),
         )];
         if lapsed.converting > 0 {
-            lost.push(msg::wallet_expired_converting(
+            lost.push(shared::wallet_expired_converting(
                 cx,
                 lapsed.converting,
                 format_credits(cx, lapsed.converting),
@@ -824,7 +827,7 @@ fn expiry_summary(expiry: &WalletExpiry, now: i64, cx: &App) -> impl IntoElement
     summary.child(col.probe_value(
         "wallet/expiry",
         Role::Label,
-        msg::wallet_expiry_heading(cx),
+        shared::wallet_expiry_heading(cx),
         lines.join("\n"),
     ))
 }
@@ -835,25 +838,25 @@ fn wallet_row(ix: usize, cred: &CredentialLifecycleInfo, cx: &App) -> impl IntoE
     let held = cred.spend_amount.unwrap_or(0);
     let (state_line, color) = match cred.state.as_str() {
         "active" => (
-            msg::wallet_active(cx, cred.generation),
+            shared::wallet_pane_active(cx, cred.generation),
             theme.muted_foreground,
         ),
         "spending" => (
-            msg::wallet_spending(cx, held, format_credits(cx, held)),
+            shared::wallet_pane_spending(cx, held, format_credits(cx, held)),
             theme.warning,
         ),
         "spent" => (
-            msg::wallet_spent(cx, held, format_credits(cx, held)),
+            shared::wallet_pane_spent(cx, held, format_credits(cx, held)),
             theme.muted_foreground,
         ),
-        "expired" => (msg::wallet_expired(cx), theme.muted_foreground),
+        "expired" => (shared::wallet_pane_expired(cx), theme.muted_foreground),
         other => (
             msg::wallet_other(cx, other.to_string()),
             theme.muted_foreground,
         ),
     };
     let nonce: String = cred.nonce.chars().take(16).collect();
-    let credits = msg::account_credits(cx, cred.credits, format_credits(cx, cred.credits));
+    let credits = shared::wallet_pane_credits(cx, cred.credits, format_credits(cx, cred.credits));
     div()
         .id(("wallet-row", ix))
         .probe(
@@ -909,7 +912,7 @@ impl Render for WalletView {
         let back = Box::new(cx.listener(|_, _, _, cx| cx.emit(NavEvent::Back)));
         let refresh = div()
             .id("wallet-refresh")
-            .probe("wallet/refresh", Role::Button, msg::account_refresh(cx))
+            .probe("wallet/refresh", Role::Button, shared::account_refresh(cx))
             .min_h(TOUCH)
             .px(px(12.))
             .flex()
@@ -922,14 +925,14 @@ impl Render for WalletView {
                     .wallet
                     .update(cx, |w, cx| w.refresh(EIDOLA_BACKEND, cx))
             }))
-            .child(msg::account_refresh(cx))
+            .child(shared::account_refresh(cx))
             .into_any_element();
         let body = match &lifecycle {
             Loadable::NotLoaded | Loadable::Loading => div()
                 .flex_1()
                 .child(status_note(
                     "wallet/loading",
-                    msg::account_balance_loading(cx),
+                    shared::account_loading(cx),
                     cx,
                 ))
                 .into_any_element(),
@@ -950,11 +953,11 @@ impl Render for WalletView {
                 match wallet_body(rows, expiry.is_some()) {
                     WalletBody::Empty { expiry: shown } => div()
                         .flex_1()
-                        .child(note(msg::wallet_note(cx), cx))
+                        .child(note(shared::wallet_pane_note(cx), cx))
                         .when_some(expiry.filter(|_| shown), |d, expiry| {
                             d.child(expiry_summary(&expiry, now_ms(), cx))
                         })
-                        .child(note(msg::wallet_empty(cx), cx))
+                        .child(note(shared::wallet_pane_empty(cx), cx))
                         .into_any_element(),
                     WalletBody::List { head, count } => {
                         if count != self.count || head != self.head {
@@ -979,7 +982,7 @@ impl Render for WalletView {
             .flex_col()
             .child(header(
                 "wallet",
-                msg::wallet_title(cx),
+                shared::settings_wallet(cx),
                 Some(back),
                 Some(refresh),
                 cx,

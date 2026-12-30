@@ -16,7 +16,7 @@ use eidola_mobile::protocol::Hello;
 use eidola_mobile::ui::about::LICENCES_PATH;
 use eidola_mobile::ui::app::{AppView, Booted};
 use eidola_mobile::ui::host::{Page, ShellHost};
-use eidola_mobile::ui::i18n::msg;
+use eidola_mobile::ui::i18n::{msg, shared};
 use eidola_mobile::ui::theme;
 use eidola_mobile::ui::widgets::screen_focus;
 use gpui::{
@@ -437,33 +437,36 @@ fn read_every_screen(cx: &mut TestAppContext, language: &str) {
         &[|cx| msg::library_title(cx), |cx| msg::library_empty(cx)],
     );
     phone.tap("library/settings");
-    phone.read("settings", &[|cx| msg::settings_title(cx)]);
+    phone.read("settings", &[|cx| shared::window_title_settings(cx)]);
     let screens: [(&str, &[Sentence]); 5] = [
         (
             "appearance",
             &[
-                |cx| msg::appearance_day_night(cx),
-                |cx| msg::appearance_language(cx),
+                |cx| shared::general_day_night(cx),
+                |cx| shared::general_language(cx),
                 |cx| msg::appearance_language_note(cx),
             ],
         ),
         (
             "updates",
             &[
-                |cx| msg::updates_check_failed(cx),
+                |cx| shared::updates_check_failed(cx),
                 |cx| msg::updates_section_running(cx),
             ],
         ),
         ("account", &[|cx| msg::account_none(cx)]),
         (
             "wallet",
-            &[|cx| msg::wallet_note(cx), |cx| msg::wallet_empty(cx)],
+            &[
+                |cx| shared::wallet_pane_note(cx),
+                |cx| shared::wallet_pane_empty(cx),
+            ],
         ),
         (
             "about",
             &[
                 |cx| msg::about_name(cx),
-                |cx| msg::about_purpose_lead(cx),
+                |cx| shared::about_purpose_lead(cx),
                 |cx| msg::about_sheet_pointer(cx),
             ],
         ),
@@ -501,7 +504,7 @@ fn what_expires_is_told_in_the_readers_language(cx: &mut TestAppContext) {
     phone.tap("library/settings");
     phone.tap("settings/wallet");
     // The screen's own read is over, so it cannot replace what is seated here.
-    phone.read("wallet", &[|cx| msg::wallet_empty(cx)]);
+    phone.read("wallet", &[|cx| shared::wallet_pane_empty(cx)]);
 
     let app = phone.app.clone();
     let soon = eidola_app_core::now_ms() + 2 * DAY + DAY / 2;
@@ -549,7 +552,7 @@ fn a_field_that_was_left_empty_says_what_is_wrong(cx: &mut TestAppContext) {
     phone.read("onboarding", &[]);
     let wrong = phone
         .cx
-        .update(|_, cx| msg::onboarding_verify_missing_credentials(cx));
+        .update(|_, cx| shared::onboarding_verify_missing_credentials(cx));
     let tree = phone.tree();
     for field in [
         "onboarding/input/account-id",
@@ -619,7 +622,7 @@ fn an_accounts_screens_read_whole_and_keep_its_secret(cx: &mut TestAppContext) {
         &[
             |cx| msg::purchase_intro(cx),
             |cx| msg::purchase_checkout_note(cx),
-            |cx| msg::plans_list(cx),
+            |cx| shared::plans_list(cx),
         ],
     );
     phone.wait_for("purchase/error");

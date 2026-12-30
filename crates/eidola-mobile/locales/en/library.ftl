@@ -16,10 +16,6 @@ library-row-label = { $title }, { $when }
 library-load-failed = Couldn’t load your conversations.
 # A refresh failed over a list that is still shown.
 library-refresh-failed = Couldn’t refresh — retry
-# Retry a failed load.
-library-retry = Retry
-# The button that opens Settings (its accessible name).
-library-settings = Settings
 
 # While the list is read; a screen reader says it, the screen stays blank.
 library-loading = Loading your conversations…
