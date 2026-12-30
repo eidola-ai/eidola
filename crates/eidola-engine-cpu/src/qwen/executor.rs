@@ -22,13 +22,14 @@ use eidola_engine::spec::{
     StateGroupSpec, StateSpec,
 };
 use eidola_engine_model::Matrix;
+use eidola_engine_model::deltanet::{DeltaNetState, token_core, token_state};
+use eidola_engine_model::linear::linear_bf16_dense;
 use eidola_engine_model::qwen::config::LayerKind;
-use eidola_engine_model::qwen::deltanet::{CoreWeights, token_core, token_state};
 use eidola_engine_model::qwen::forward::AttentionSeq;
 use eidola_engine_model::qwen::forward::{residual_add, rms_norm_zc_rows};
-use eidola_engine_model::qwen::linear::{linear_bf16_dense, linear_rows};
+use eidola_engine_model::qwen::linear::linear_rows;
 use eidola_engine_model::qwen::weights::{LayerWeights, MixerWeights};
-use eidola_engine_model::qwen::{DeltaNetState, KvCache, LogitRows, QwenModel};
+use eidola_engine_model::qwen::{KvCache, LogitRows, QwenModel};
 
 use crate::page::{PageBuf, Tag};
 use crate::pool::{GroupLayout, Pool};
@@ -657,13 +658,7 @@ impl QwenCpuExecutor {
         let c = self.model.config();
         for (di, (s, (mixed, a, b))) in states.iter_mut().zip(entry).enumerate() {
             let w = self.deltanet_weights(self.deltanet[di]);
-            let core = CoreWeights {
-                conv: &w.conv,
-                a_log: &w.a_log,
-                dt_bias: &w.dt_bias,
-                norm: &w.norm,
-            };
-            token_state(&c.deltanet, s, mixed, a, b, &core);
+            token_state(&c.deltanet, s, mixed, a, b, &w.core(c.rms_norm_eps));
         }
     }
 
@@ -724,12 +719,7 @@ impl QwenCpuExecutor {
                     let z = linear_rows(&x, &dw.in_proj_z);
                     let b = linear_bf16_dense(&x, &dw.in_proj_b);
                     let a = linear_bf16_dense(&x, &dw.in_proj_a);
-                    let core = CoreWeights {
-                        conv: &dw.conv,
-                        a_log: &dw.a_log,
-                        dt_bias: &dw.dt_bias,
-                        norm: &dw.norm,
-                    };
+                    let core = dw.core(eps);
                     let mut o = Matrix::zeros(toks.len(), c.deltanet.value_dim());
                     let mut r = 0;
                     for (pass, kept) in passes.iter_mut().zip(&mut inputs) {
@@ -742,7 +732,6 @@ impl QwenCpuExecutor {
                                 a.row(r),
                                 b.row(r),
                                 &core,
-                                eps,
                             );
                             o.row_mut(r).copy_from_slice(&out);
                             kept.push((

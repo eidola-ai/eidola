@@ -5,7 +5,7 @@
 //! f32, and takes `cos` / `sin` (`inference/model.py`, `precompute_freqs_cis`).
 //! Adjacent elements pair up as one complex number.
 
-use super::numeric::{bf16_round, det_ln, det_sin_cos, pow32};
+use crate::rounding::{bf16_round, det_ln, det_sin_cos, pow32};
 
 /// YaRN frequency rescaling for sequences longer than the training context.
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -1,17 +1,12 @@
 //! The Qwen3.8 and Qwen3.5 projections: a [`Linear`] in the checkpoint's
 //! format (FP8 in Qwen3.8-27B-FP8, BF16 in Qwen3.5's checkpoints), which
-//! [`linear_rows`] runs. The products themselves are the crate's shared
-//! [`crate::linear`], re-exported under the names this module's users read.
+//! [`linear_rows`] runs by the crate's shared products ([`crate::linear`]).
 
 use std::sync::Arc;
 
-pub use crate::linear::{
-    Bf16Matrix, Fp8Linear, Quantised, Stored, act_quant, fp8_block_dot, fp8_row_dot, lin8_rows,
-    linear_bf16_dense, linear_bf16_rows, quantise_rows,
-};
-
 use super::config::WeightFormat;
 use crate::error::Result;
+use crate::linear::{Bf16Matrix, Fp8Linear, lin8_rows, linear_bf16_rows};
 use crate::safetensors::WeightSet;
 use crate::tensor::Matrix;
 

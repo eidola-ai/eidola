@@ -14,9 +14,8 @@
 //! target's states.
 
 use eidola_engine::sampling::{self, Logits, SamplingParams};
-use eidola_engine_model::qwen::{
-    DeltaNetState, KvCache, LayerState, LogitRows, QwenForwardOptions, QwenModel,
-};
+use eidola_engine_model::deltanet::DeltaNetState;
+use eidola_engine_model::qwen::{KvCache, LayerState, LogitRows, QwenForwardOptions, QwenModel};
 use eidola_engine_model::{Matrix, Result};
 
 /// Dense logits for one token sequence.

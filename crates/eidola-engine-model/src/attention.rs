@@ -79,3 +79,33 @@ pub fn attend(q: &[f32], keys: &[&[f32]], values: &[&[f32]], scale: f32, out: &m
         *o = bf16_round(*o);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn position_zero_is_the_identity_and_the_tail_passes_through() {
+        let f = inv_freq_of(1e7, 4);
+        assert_eq!(f[0], 1.0);
+        let (c, s) = rope_cos_sin(&f, 0);
+        let mut h = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        apply_rope(&mut h, &c, &s);
+        assert_eq!(h, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        let (c, s) = rope_cos_sin(&f, 3);
+        apply_rope(&mut h, &c, &s);
+        assert_eq!(&h[4..], &[5.0, 6.0, 7.0, 8.0]);
+        // Dimension 0 pairs with dimension 2 (half the rotary width), not 1.
+        let mut a = [1.0, 0.0, 0.0, 0.0];
+        apply_rope(&mut a, &c, &s);
+        assert_eq!(a[1], 0.0);
+        assert_eq!(a[2], bf16_round(s[2]));
+    }
+
+    #[test]
+    fn one_key_returns_its_value() {
+        let mut out = [0.0f32; 2];
+        attend(&[1.0, 0.0], &[&[3.0, 1.0]], &[&[2.0, -4.0]], 0.5, &mut out);
+        assert_eq!(out, [2.0, -4.0]);
+    }
+}

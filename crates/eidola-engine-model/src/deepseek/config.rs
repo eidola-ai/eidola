@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::engram::{EngramLayerSpec, engram_layout};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, positive_f32};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -475,16 +475,6 @@ pub struct DsConfig {
     fields: Fields,
 }
 
-fn positive_f32(v: f64, name: &str) -> Result<f32> {
-    let f = v as f32;
-    if !f.is_finite() || f <= 0.0 {
-        return Err(Error::InvalidConfig(format!(
-            "{name} = {v} is not a positive finite f32"
-        )));
-    }
-    Ok(f)
-}
-
 fn inv_sqrt(n: usize) -> f64 {
     1.0 / (n as f64).sqrt()
 }
@@ -832,7 +822,7 @@ impl DsConfig {
             })
         };
 
-        let weight_scale = super::numeric::bf16_round(
+        let weight_scale = crate::rounding::bf16_round(
             (inv_sqrt(f.index_head_dim) * inv_sqrt(f.index_n_heads)) as f32,
         );
         Ok(DsConfig {

@@ -10,7 +10,8 @@
 
 use serde::Deserialize;
 
-use crate::error::{Error, Result};
+use crate::deltanet::DeltaNetSpec;
+use crate::error::{Error, Result, invalid, positive_f32, require, unsupported};
 use crate::linear::QUANT_BLOCK;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -201,38 +202,6 @@ pub struct IndexerSpec {
     pub budget_groups: usize,
 }
 
-/// Gated DeltaNet's geometry.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeltaNetSpec {
-    pub num_k_heads: usize,
-    pub num_v_heads: usize,
-    pub k_head_dim: usize,
-    pub v_head_dim: usize,
-    /// Width of the causal depthwise convolution (taps, current token last).
-    pub conv_kernel: usize,
-}
-
-impl DeltaNetSpec {
-    pub fn key_dim(&self) -> usize {
-        self.num_k_heads * self.k_head_dim
-    }
-    pub fn value_dim(&self) -> usize {
-        self.num_v_heads * self.v_head_dim
-    }
-    /// Channels of the convolution: queries, keys, values.
-    pub fn conv_dim(&self) -> usize {
-        2 * self.key_dim() + self.value_dim()
-    }
-    /// Value heads per key head; value head `h` reads key head `h / group`.
-    pub fn group(&self) -> usize {
-        self.num_v_heads / self.num_k_heads
-    }
-    /// f32 elements of one layer's recurrent state.
-    pub fn state_len(&self) -> usize {
-        self.num_v_heads * self.k_head_dim * self.v_head_dim
-    }
-}
-
 /// The mixture of experts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MoeSpec {
@@ -315,28 +284,6 @@ pub struct Qwen4Config {
     /// Token ids of the vision placeholders, embedded from their rows like any
     /// other id (vision is not served).
     pub vision_token_ids: Vec<u32>,
-}
-
-fn positive_f32(v: f64, name: &str) -> Result<f32> {
-    let f = v as f32;
-    if !(f.is_finite() && f > 0.0) {
-        return Err(Error::InvalidConfig(format!(
-            "{name} = {v} is not a positive finite f32"
-        )));
-    }
-    Ok(f)
-}
-
-fn unsupported(what: impl Into<String>) -> Error {
-    Error::UnsupportedConfig(what.into())
-}
-
-fn invalid(what: impl Into<String>) -> Error {
-    Error::InvalidConfig(what.into())
-}
-
-fn require(cond: bool, err: impl FnOnce() -> Error) -> Result<()> {
-    if cond { Ok(()) } else { Err(err()) }
 }
 
 fn layer_kind(name: &str) -> Result<LayerKind> {

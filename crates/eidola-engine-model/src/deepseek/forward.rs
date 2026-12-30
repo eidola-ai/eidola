@@ -17,13 +17,13 @@ use super::engram::{EngramHasher, inject};
 use super::linear::{lin8, linear_bf16, linear_f32};
 use super::mhc::{self, Mixes};
 use super::moe::{DsRouting, route, routed_expert, shared_expert};
-use super::numeric::{bf16_round, exp32};
 use super::quant::{fake_quant_fp4_e4m3, fake_quant_fp4_pow2, fake_quant_fp8};
 use super::rope::{RopeTable, Yarn, rotate, unrotate};
 use super::weights::{
     CompressorWeights, DsAttentionWeights, DsMoeWeights, DsWeights, IndexerWeights, rms,
 };
 use crate::error::{Error, Result};
+use crate::rounding::{bf16_round, exp32};
 use crate::tensor::{Matrix, dot};
 
 /// The top-k selection an index source publishes for the layers that reuse it.

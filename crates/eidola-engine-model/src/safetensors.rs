@@ -332,6 +332,15 @@ impl WeightSet {
         self.semantic.get(name).map(Vec::as_slice)
     }
 
+    /// The checkpoint's `config.json`.
+    pub fn config_json(&self) -> Result<&[u8]> {
+        self.semantic_file("config.json")
+            .ok_or_else(|| Error::Safetensors {
+                path: self.dir().join("config.json"),
+                reason: "no config.json was read with these weights".into(),
+            })
+    }
+
     /// sha256 of every loaded file (shards and semantic files), keyed by file
     /// name.
     pub fn sha256_manifest(&self) -> BTreeMap<String, String> {

@@ -4,7 +4,7 @@ Config parsing, mmapped safetensors loader with SHA-256 manifest, exact dequanti
 
 ## Layout and numerics contract
 
-- **Shared root:** `safetensors.rs` (`WeightSet` hashes semantic files once, rejects non-UTF-8 names), `numeric.rs`, `tensor.rs`, `compare.rs` (`NonFinite` on NaN/Inf); `rounding.rs`, `linear.rs`, `deltanet.rs`, `attention.rs` (Qwen3.8's kernels, shared with Qwen4; changes must leave both suites unchanged).
+- **Shared root:** `safetensors.rs` (`WeightSet` hashes semantic files once, rejects non-UTF-8 names), `numeric.rs`, `tensor.rs`, `compare.rs` (`NonFinite` on NaN/Inf); `rounding.rs` (every BF16 forward's bits, DeepSeek's included), `linear.rs`, `deltanet.rs`, `attention.rs` (Qwen3.8's kernels, shared with Qwen4). A change to any of them must leave every user's suite unchanged.
 - **Sibling architectures:** `src/mimo/`, `src/deepseek/`, `src/qwen/`, `src/qwen4/` (independent).
 - Fixed reduction order (`tensor::dot` 16-lane → halving tree → tail; ascending position/expert sums) and deterministic f64 transcendentals (`det_exp`, `det_ln`, `det_sin_cos` — never libm).
 - CPU executors call public kernels directly; MiMo is f32, DeepSeek/Qwen match BF16/FP8/FP4 rounding (nearest-even, saturating; NaN → `+0` on cast, `-inf` in top-k).

@@ -15,8 +15,8 @@
 //! The n-gram hash's context (the two ids before a position) is no part of either: the
 //! host passes it with every row.
 
-use eidola_engine_model::qwen4::config::{DeltaNetSpec, Qwen4Config};
-use eidola_engine_model::qwen4::deltanet::DeltaNetState;
+use eidola_engine_model::deltanet::{DeltaNetSpec, DeltaNetState};
+use eidola_engine_model::qwen4::config::Qwen4Config;
 
 /// The state at one position: every DeltaNet layer's, then every n-gram injection's
 /// convolution history.

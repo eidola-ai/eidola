@@ -10,8 +10,7 @@
 
 use eidola_engine::kv_cipher::KvNonce;
 use eidola_engine::secret::KvKey;
-use eidola_engine_model::qwen::DeltaNetState;
-use eidola_engine_model::qwen::config::DeltaNetSpec;
+use eidola_engine_model::deltanet::{DeltaNetSpec, DeltaNetState};
 
 use crate::state;
 

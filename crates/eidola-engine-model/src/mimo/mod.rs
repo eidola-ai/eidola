@@ -27,19 +27,13 @@ pub use config::ModelConfig;
 pub use forward::{ForwardOptions, ForwardOutput, LogitsAt, MtpOutput, ReferenceModel};
 pub use weights::{LoadOptions, ModelWeights};
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::safetensors::WeightSet;
 
 /// The model configuration from the `config.json` a weight set read (and
 /// hashed) in [`WeightSet::open_dir`].
 pub fn config_of(store: &WeightSet) -> Result<ModelConfig> {
-    let bytes = store
-        .semantic_file("config.json")
-        .ok_or_else(|| Error::Safetensors {
-            path: store.dir().join("config.json"),
-            reason: "no config.json was read with these weights".into(),
-        })?;
-    ModelConfig::from_json_bytes(bytes, "config.json")
+    ModelConfig::from_json_bytes(store.config_json()?, "config.json")
 }
 
 /// Load `config.json` and every safetensors file in `dir`, optionally keeping

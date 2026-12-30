@@ -10,14 +10,16 @@ use eidola_engine_cuda::qwen::QwenDevice;
 use eidola_engine_cuda::qwen::abi::*;
 use eidola_engine_cuda::qwen::kernels::MAX_SPLITS;
 use eidola_engine_model::Matrix;
-use eidola_engine_model::qwen::attention::{apply_rope, attend, inv_freq, rope_cos_sin};
-use eidola_engine_model::qwen::config::{AttentionSpec, DeltaNetSpec};
-use eidola_engine_model::qwen::deltanet::{CoreWeights, DeltaNetState, recurrent_step, token_core};
-use eidola_engine_model::qwen::forward::rms_norm_zc;
-use eidola_engine_model::qwen::linear::{
+use eidola_engine_model::attention::{apply_rope, attend, inv_freq_of, rope_cos_sin};
+use eidola_engine_model::deltanet::{
+    CoreWeights, DeltaNetSpec, DeltaNetState, recurrent_step, token_core,
+};
+use eidola_engine_model::linear::{
     Bf16Matrix, Fp8Linear, Stored, act_quant, lin8_rows, linear_bf16_rows,
 };
-use eidola_engine_model::qwen::numeric::{bf16_round, sigmoid32, silu32};
+use eidola_engine_model::qwen::config::AttentionSpec;
+use eidola_engine_model::qwen::forward::rms_norm_zc;
+use eidola_engine_model::rounding::{bf16_round, sigmoid32, silu32};
 
 use super::{Lcg, bits, buf, read, widen, zeros};
 
@@ -128,7 +130,7 @@ pub fn norm<D: QwenDevice>(dev: &D, seed: u64) -> Result<(), String> {
         rope_theta: 1e7,
         softmax_scale: 1.0 / 16.0,
     };
-    let freq = inv_freq(&spec);
+    let freq = inv_freq_of(spec.rope_theta, spec.rotary_dim);
     let positions: Vec<u32> = vec![0, 7, 1000, 262_143 % 4096];
     let max_pos = 4096usize;
     let mut cos = vec![0.0f32; max_pos * 64];
@@ -551,6 +553,8 @@ pub fn deltanet<D: QwenDevice>(dev: &D, seed: u64) -> Result<(), String> {
             a_log: &a_log,
             dt_bias: &dt_bias,
             norm: &norm,
+            eps: 1e-6,
+            gate: silu32,
         };
         // The reference: token by token, the states after each token kept.
         let mut st = DeltaNetState::new(&spec);
@@ -565,7 +569,6 @@ pub fn deltanet<D: QwenDevice>(dev: &D, seed: u64) -> Result<(), String> {
                 &a[p * v_heads..(p + 1) * v_heads],
                 &b[p * v_heads..(p + 1) * v_heads],
                 &w,
-                1e-6,
             );
             outs.extend(o);
             states.push(st.recurrent.clone());
@@ -581,7 +584,7 @@ pub fn deltanet<D: QwenDevice>(dev: &D, seed: u64) -> Result<(), String> {
         }
         let exp_a: Vec<f32> = a_log
             .iter()
-            .map(|&x| eidola_engine_model::qwen::numeric::exp32(x))
+            .map(|&x| eidola_engine_model::rounding::exp32(x))
             .collect();
         let cin = buf(dev, &conv_in);
         let wb = buf(dev, &window);

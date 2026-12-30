@@ -7,8 +7,8 @@
 //! ```
 //!
 //! with zero-centred RMSNorms (`bf16(x · rsqrt(mean(x²) + eps) · (1 + w))`, one
-//! rounding), the mixer a Gated DeltaNet ([`super::deltanet`]) or gated full
-//! attention ([`super::attention`]), and the MLP
+//! rounding), the mixer a Gated DeltaNet ([`crate::deltanet`]) or gated full
+//! attention ([`crate::attention`]), and the MLP
 //! `down(bf16(bf16(silu(gate(x))) · up(x)))`, every projection in the
 //! checkpoint's format ([`super::linear::linear_rows`]). After the last layer
 //! the final norm, then the head (its own, or the embedding when tied), its
@@ -21,15 +21,16 @@
 
 use rayon::prelude::*;
 
-use super::attention::{apply_rope, attend, inv_freq, rope_cos_sin};
 use super::config::{LayerKind, QwenConfig};
-use super::deltanet::{CoreWeights, DeltaNetState, token_core};
-use super::linear::{linear_bf16_dense, linear_bf16_rows, linear_rows};
-use super::numeric::{bf16_round, rsqrt32, sigmoid32, silu32};
+use super::linear::linear_rows;
 use super::weights::{
     AttentionWeights, LayerWeights, MixerWeights, MlpWeights, QwenWeights, ZcNorm,
 };
+use crate::attention::{apply_rope, attend, inv_freq_of, rope_cos_sin};
+use crate::deltanet::{DeltaNetState, token_core};
 use crate::error::{Error, Result};
+use crate::linear::{linear_bf16_dense, linear_bf16_rows};
+use crate::rounding::{bf16_round, rsqrt32, sigmoid32, silu32};
 use crate::tensor::{Matrix, dot};
 
 /// The zero-centred RMSNorm of one row: `bf16((x · r) · (1 + w))` with
@@ -149,7 +150,10 @@ pub struct QwenModel {
 
 impl QwenModel {
     pub fn new(weights: QwenWeights) -> Self {
-        let inv_freq = inv_freq(&weights.config.attention);
+        let inv_freq = inv_freq_of(
+            weights.config.attention.rope_theta,
+            weights.config.attention.rotary_dim,
+        );
         QwenModel { weights, inv_freq }
     }
 
@@ -338,17 +342,11 @@ impl QwenModel {
         x: &Matrix,
     ) -> Matrix {
         let spec = &self.config().deltanet;
-        let eps = self.config().rms_norm_eps;
         let mixed = linear_rows(x, &w.in_proj_qkv);
         let z = linear_rows(x, &w.in_proj_z);
         let b = linear_bf16_dense(x, &w.in_proj_b);
         let a = linear_bf16_dense(x, &w.in_proj_a);
-        let core = CoreWeights {
-            conv: &w.conv,
-            a_log: &w.a_log,
-            dt_bias: &w.dt_bias,
-            norm: &w.norm,
-        };
+        let core = w.core(self.config().rms_norm_eps);
         let mut n = Matrix::zeros(x.rows, spec.value_dim());
         for r in 0..x.rows {
             let o = token_core(
@@ -359,7 +357,6 @@ impl QwenModel {
                 a.row(r),
                 b.row(r),
                 &core,
-                eps,
             );
             n.row_mut(r).copy_from_slice(&o);
         }

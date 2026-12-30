@@ -2,7 +2,7 @@
 //! reference forward.
 //!
 //! - [`config`] reads either config shape into a typed per-layer table.
-//! - [`numeric`], [`quant`], [`linear`], [`rope`], [`mhc`], [`attention`],
+//! - [`quant`], [`linear`], [`rope`], [`mhc`], [`attention`],
 //!   [`moe`] and [`engram`] are the kernels, each with its rounding points
 //!   and summation orders fixed. An executor that wants bit equality with
 //!   this oracle calls them.
@@ -21,10 +21,14 @@ pub mod forward;
 pub mod linear;
 pub mod mhc;
 pub mod moe;
-pub mod numeric;
 pub mod quant;
 pub mod rope;
 pub mod weights;
+
+/// The shared rounding points, under the path [`engram`] imports them by.
+mod numeric {
+    pub(super) use crate::rounding::{bf16_round, pinned_sum, rsqrt32, sigmoid32};
+}
 
 use std::path::Path;
 use std::sync::Arc;
@@ -36,18 +40,12 @@ pub use forward::{
 };
 pub use weights::{DsLoadOptions, DsWeights};
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::safetensors::WeightSet;
 
 /// The configuration a weight directory's `config.json` describes.
 pub fn config_of(store: &WeightSet) -> Result<DsConfig> {
-    let bytes = store
-        .semantic_file("config.json")
-        .ok_or_else(|| Error::Safetensors {
-            path: store.dir().join("config.json"),
-            reason: "no config.json was read with these weights".into(),
-        })?;
-    DsConfig::from_json_bytes(bytes, "config.json")
+    DsConfig::from_json_bytes(store.config_json()?, "config.json")
 }
 
 /// Load `config.json` and every safetensors file in `dir`. `configure` may

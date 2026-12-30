@@ -3,7 +3,8 @@
 //!
 //! Every computation is the model crate's: the residual mixers (`mixer::mix`,
 //! `mixer::combine`), the n-gram injection (`ngram::row_ids`, `ngram::inject`), the
-//! DeltaNet's per-token core (`deltanet::token_core`) and its projections, the sparse
+//! DeltaNet's per-token core (`deltanet::token_core`, and its state's part
+//! `deltanet::token_state` where no output is needed) and its projections, the sparse
 //! attention and its indexer (`attention::attention_mix_with_index`, over the KV and indexer keys read
 //! from the pages), the mixture of experts (`moe::moe`), the final mixer and the head. The
 //! executor only decides what runs where, and keeps what the seam says it keeps.
@@ -55,11 +56,12 @@ use eidola_engine::spec::{
 };
 use eidola_engine_model::Matrix;
 use eidola_engine_model::attention::inv_freq_of;
+use eidola_engine_model::deltanet::{token_core, token_state};
 use eidola_engine_model::linear::{linear_bf16_dense, linear_bf16_rows};
 use eidola_engine_model::qwen4::Qwen4Model;
 use eidola_engine_model::qwen4::attention::{AttentionState, Geometry, attention_mix_with_index};
 use eidola_engine_model::qwen4::config::LayerKind;
-use eidola_engine_model::qwen4::deltanet::{DeltaNetWeights, token_core};
+use eidola_engine_model::qwen4::deltanet::DeltaNetWeights;
 use eidola_engine_model::qwen4::mixer::{combine, mix};
 use eidola_engine_model::qwen4::moe::moe;
 use eidola_engine_model::qwen4::ngram::{
@@ -747,15 +749,14 @@ impl Qwen4CpuExecutor {
         self.layout.unpack(self.states.read(base, base_len))
     }
 
-    /// One position through every part's recurrence, from its kept inputs: the model's
-    /// per-token DeltaNet core (its output unused), and the injection's convolution
-    /// history shifted by the position's input.
+    /// One position through every part's recurrence, from its kept inputs: the state's part
+    /// of the model's per-token DeltaNet core (no output is needed), and the injection's
+    /// convolution history shifted by the position's input.
     fn advance(&self, state: &mut Qwen4State, entry: &TailEntry) {
         let c = self.model.config();
-        let z = vec![0.0f32; c.deltanet.value_dim()];
         for (di, (s, (mixed, a, b))) in state.deltanet.iter_mut().zip(&entry.deltanet).enumerate() {
             let w = self.deltanet_weights(self.deltanet[di]);
-            token_core(&c.deltanet, w, s, mixed, &z, a, b, c.rms_norm_eps);
+            token_state(&c.deltanet, s, mixed, a, b, &w.core(c.rms_norm_eps));
         }
         for (h, n) in state.ngram.iter_mut().zip(&entry.ngram) {
             self.layout.push_ngram(h, n);
@@ -871,19 +872,19 @@ impl Qwen4CpuExecutor {
                     let z = linear_bf16_rows(&m.x, &dw.in_proj_z);
                     let b = linear_bf16_dense(&m.x, &dw.in_proj_b);
                     let a = linear_bf16_dense(&m.x, &dw.in_proj_a);
+                    let core = dw.core(eps);
                     let mut o = Matrix::zeros(toks.len(), c.deltanet.value_dim());
                     let mut r = 0;
                     for (pass, kept) in passes.iter_mut().zip(&mut inputs) {
                         for (j, kept) in kept.iter_mut().enumerate() {
                             let out = token_core(
                                 &c.deltanet,
-                                dw,
                                 &mut pass.state.deltanet[di],
                                 mixed.row(r),
                                 z.row(r),
                                 a.row(r),
                                 b.row(r),
-                                eps,
+                                &core,
                             );
                             o.row_mut(r).copy_from_slice(&out);
                             kept.deltanet.push((
