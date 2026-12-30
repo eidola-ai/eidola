@@ -16,7 +16,7 @@ pub fn fixture_post(
     action_id: &str,
     kind: &str,
     label: &str,
-    action_type: &str,
+    action_type: eidola_app_core::ActionType,
     text: &str,
     depth: usize,
     is_branch: bool,
@@ -30,7 +30,7 @@ pub fn fixture_post(
             kind: kind.into(),
             label: label.into(),
         },
-        action_type: action_type.into(),
+        action_type,
         generation: generation_count - 1,
         generation_count,
         is_current: true,
@@ -133,7 +133,7 @@ pub fn kitchen_sink_posts() -> Vec<PostNode> {
     let post = |action_id: &str,
                 kind: &str,
                 label: &str,
-                atype: &str,
+                atype: eidola_app_core::ActionType,
                 depth: usize,
                 is_branch: bool,
                 parent: Option<&str>,
@@ -158,7 +158,7 @@ pub fn kitchen_sink_posts() -> Vec<PostNode> {
             "a1",
             "human",
             "user",
-            "user_input",
+            eidola_app_core::ActionType::UserInput,
             0,
             false,
             None,
@@ -176,7 +176,7 @@ pub fn kitchen_sink_posts() -> Vec<PostNode> {
             "a2",
             "agent",
             "kimi-k2",
-            "inference",
+            eidola_app_core::ActionType::Inference,
             0,
             false,
             Some("a1"),
@@ -189,7 +189,7 @@ pub fn kitchen_sink_posts() -> Vec<PostNode> {
             "a3",
             "human",
             "Mara",
-            "user_input",
+            eidola_app_core::ActionType::UserInput,
             0,
             false,
             Some("a2"),
@@ -206,7 +206,7 @@ pub fn kitchen_sink_posts() -> Vec<PostNode> {
             "a4",
             "agent",
             "kimi-k2",
-            "inference",
+            eidola_app_core::ActionType::Inference,
             0,
             false,
             Some("a3"),
@@ -219,7 +219,7 @@ pub fn kitchen_sink_posts() -> Vec<PostNode> {
             "a7",
             "human",
             "Mara",
-            "user_input",
+            eidola_app_core::ActionType::UserInput,
             0,
             false,
             Some("a4"),
@@ -238,7 +238,7 @@ pub fn kitchen_sink_posts() -> Vec<PostNode> {
             "a8",
             "human",
             "Mara",
-            "user_input",
+            eidola_app_core::ActionType::UserInput,
             0,
             false,
             Some("a7"),
@@ -251,7 +251,7 @@ pub fn kitchen_sink_posts() -> Vec<PostNode> {
             "a9",
             "agent",
             "kimi-k2",
-            "inference",
+            eidola_app_core::ActionType::Inference,
             0,
             false,
             Some("a8"),
@@ -268,7 +268,7 @@ pub fn kitchen_sink_posts() -> Vec<PostNode> {
             "a5",
             "human",
             "user",
-            "user_input",
+            eidola_app_core::ActionType::UserInput,
             1,
             true,
             Some("a2"),
@@ -284,7 +284,7 @@ pub fn kitchen_sink_posts() -> Vec<PostNode> {
             "a6",
             "agent",
             "gemma-4-E2B_q4_0-it@local",
-            "inference",
+            eidola_app_core::ActionType::Inference,
             1,
             false,
             Some("a5"),
@@ -330,7 +330,16 @@ pub fn cross_space_reference_posts() -> Vec<PostNode> {
     // is the generic `user` and whose gutter therefore reads "You". Row 1 is
     // what makes the rail's first source visible: it says what the gutter two
     // inches up says, not what the edge carries.
-    let mut here = fixture_post("c1", "human", "user", "user_input", &source, 0, false, 1);
+    let mut here = fixture_post(
+        "c1",
+        "human",
+        "user",
+        eidola_app_core::ActionType::UserInput,
+        &source,
+        0,
+        false,
+        1,
+    );
     here.blocks[0].id = block.into();
     here.created_at = 1;
 
@@ -338,7 +347,7 @@ pub fn cross_space_reference_posts() -> Vec<PostNode> {
         "c2",
         "human",
         "user",
-        "user_input",
+        eidola_app_core::ActionType::UserInput,
         "Four passages, and only one of them is from this conversation.\n\n\
          {{ embed 1 }}\n\nSofia put it the other way round over in the seminar thread:\n\n\
          {{ embed 2 }}\n\nThe rest I'm still chewing on.",
@@ -425,7 +434,7 @@ pub fn delegation_report_posts() -> Vec<PostNode> {
         "d1",
         "human",
         "user",
-        "user_input",
+        eidola_app_core::ActionType::UserInput,
         "Before we commit to Friday: is the tide going to be a problem?",
         0,
         false,
@@ -435,7 +444,7 @@ pub fn delegation_report_posts() -> Vec<PostNode> {
         "d2",
         "agent",
         "Navigator",
-        "inference",
+        eidola_app_core::ActionType::Inference,
         "I've asked the two of them to look at it properly.",
         0,
         false,
@@ -447,7 +456,7 @@ pub fn delegation_report_posts() -> Vec<PostNode> {
         "d3",
         "agent",
         "Navigator",
-        "inference",
+        eidola_app_core::ActionType::Inference,
         "Both came back the same way: Friday morning is fine, Friday evening is not.          Surveyor has the tables; Pilot has the approach.",
         0,
         false,
@@ -557,7 +566,16 @@ pub fn quoted_reference_posts() -> (Vec<PostNode>, Vec<(String, Vec<QuotedIncomi
     let a_long_end = a_end + 30;
 
     let block = "blk-1";
-    let mut source_post = fixture_post("q1", "agent", "kimi-k2", "inference", src, 0, false, 1);
+    let mut source_post = fixture_post(
+        "q1",
+        "agent",
+        "kimi-k2",
+        eidola_app_core::ActionType::Inference,
+        src,
+        0,
+        false,
+        1,
+    );
     source_post.blocks[0].id = block.into();
     source_post.created_at = 1;
 
@@ -567,7 +585,7 @@ pub fn quoted_reference_posts() -> (Vec<PostNode>, Vec<(String, Vec<QuotedIncomi
         "q2",
         "human",
         "user",
-        "user_input",
+        eidola_app_core::ActionType::UserInput,
         "That's the sentence I keep snagging on:\n\n{{ embed 1 }}\n\nIf the care is real, \
          doesn't the shepherd analogy quietly concede Socrates' point — that the craft does \
          aim at its object after all?",
@@ -597,7 +615,7 @@ pub fn quoted_reference_posts() -> (Vec<PostNode>, Vec<(String, Vec<QuotedIncomi
         "q3",
         "human",
         "Mara",
-        "user_input",
+        eidola_app_core::ActionType::UserInput,
         "Two things, separately.\n\n{{ embed 1 }}\n\nand\n\n{{ embed 2 }}\n\nThe first is a \
          concession; the second is the actual test. I'd keep the second and drop the first.",
         1,
@@ -679,7 +697,7 @@ pub fn trace_posts() -> (Vec<PostNode>, Vec<eidola_app_core::PostTrace>) {
         "t1",
         "human",
         "user",
-        "user_input",
+        eidola_app_core::ActionType::UserInput,
         "Which branch actually settled the sampling question? I've lost the thread.",
         0,
         false,
@@ -691,7 +709,7 @@ pub fn trace_posts() -> (Vec<PostNode>, Vec<eidola_app_core::PostTrace>) {
         "t2",
         "agent",
         "Gemma",
-        "inference",
+        eidola_app_core::ActionType::Inference,
         "The one you opened off my second reply — **#h3f2a9c**, \"temperature vs. \
          top-p\". It runs eight posts and ends with you agreeing to pin top-p at \
          0.9 and leave temperature alone.\n\nThe other branch never came back to \
@@ -708,7 +726,7 @@ pub fn trace_posts() -> (Vec<PostNode>, Vec<eidola_app_core::PostTrace>) {
         "t3",
         "human",
         "user",
-        "user_input",
+        eidola_app_core::ActionType::UserInput,
         "Mara — you were in that branch. Does that match how you remember it?",
         0,
         false,

@@ -171,7 +171,7 @@ fn tree(core: &AppCore, space_id: &str) -> Vec<PostNode> {
 fn inference_count(nodes: &[PostNode]) -> usize {
     nodes
         .iter()
-        .filter(|n| n.action_type == "inference")
+        .filter(|n| n.action_type == eidola_app_core::ActionType::Inference)
         .count()
 }
 
@@ -264,8 +264,8 @@ fn a_delegated_room_takes_its_turns_with_nobody_watching() {
 
         let room = tree(&core, &out.space.id);
         assert_eq!(room.len(), 2, "brief + the helper's answer: {room:?}");
-        assert_eq!(room[0].action_type, "brief");
-        assert_eq!(room[1].action_type, "inference");
+        assert_eq!(room[0].action_type, eidola_app_core::ActionType::Brief);
+        assert_eq!(room[1].action_type, eidola_app_core::ActionType::Inference);
         assert_eq!(room[1].participant.label, "Surveyor");
 
         // Two requests: the helper's turn, and the owner's report.
@@ -302,8 +302,8 @@ fn a_solo_delegation_works_its_own_brief() {
             2,
             "brief + the owner's own answer to it: {room:?}"
         );
-        assert_eq!(room[0].action_type, "brief");
-        assert_eq!(room[1].action_type, "inference");
+        assert_eq!(room[0].action_type, eidola_app_core::ActionType::Brief);
+        assert_eq!(room[1].action_type, eidola_app_core::ActionType::Inference);
         assert_eq!(
             room[1].participant.label, "Navigator",
             "the agent that opened the room is the one that works in it"
@@ -419,7 +419,10 @@ fn a_router_that_selects_nobody_cannot_empty_a_brief() {
 
         let room_tree = tree(&core, &room);
         assert_eq!(room_tree.len(), 2, "brief + a worked turn: {room_tree:?}");
-        assert_eq!(room_tree[1].action_type, "inference");
+        assert_eq!(
+            room_tree[1].action_type,
+            eidola_app_core::ActionType::Inference
+        );
         assert_eq!(
             room_tree[1].participant.label, "Navigator",
             "the agent answerable for the delegation takes the turn the router emptied"
@@ -1029,7 +1032,7 @@ fn a_regeneration_mid_walk_is_planned_once_at_its_visible_tip() {
                 .expect("the walk reaches its window");
             let first = tree(&core, &room)
                 .into_iter()
-                .find(|n| n.action_type == "inference")
+                .find(|n| n.action_type == eidola_app_core::ActionType::Inference)
                 .expect("the first helper has answered");
             let old = first.action_id.clone();
             core.runtime()
@@ -1037,7 +1040,7 @@ fn a_regeneration_mid_walk_is_planned_once_at_its_visible_tip() {
                 .expect("regenerate the first helper's answer");
             let tip = tree(&core, &room)
                 .into_iter()
-                .find(|n| n.action_type == "inference")
+                .find(|n| n.action_type == eidola_app_core::ActionType::Inference)
                 .expect("the regenerated answer is visible")
                 .action_id;
             assert_ne!(tip, old, "it really is a new generation");
@@ -1127,7 +1130,7 @@ fn an_edit_of_a_fan_out_target_is_answered_at_its_visible_tip() {
                 .block_on(core.test_space_actions(room.clone()))
                 .expect("actions")
                 .into_iter()
-                .find(|a| a.action_type == "inference")
+                .find(|a| a.action_type == eidola_app_core::ActionType::Inference)
                 .expect("the first helper has answered");
             assert_eq!(
                 first.reply_to.as_deref(),
@@ -1150,7 +1153,7 @@ fn an_edit_of_a_fan_out_target_is_answered_at_its_visible_tip() {
             .block_on(core.test_space_actions(room.clone()))
             .expect("actions")
             .into_iter()
-            .filter(|a| a.action_type == "inference")
+            .filter(|a| a.action_type == eidola_app_core::ActionType::Inference)
             .map(|a| (a.id, a.reply_to))
             .collect();
         let to_old = replies
@@ -1289,7 +1292,7 @@ fn a_regeneration_of_a_finding_is_quoted_at_its_visible_tip() {
                 .expect("the walk reaches the report's window");
             let old = tree(&core, &room)
                 .into_iter()
-                .find(|n| n.action_type == "inference")
+                .find(|n| n.action_type == eidola_app_core::ActionType::Inference)
                 .expect("the helper has answered")
                 .action_id;
             core.runtime()
@@ -1297,7 +1300,7 @@ fn a_regeneration_of_a_finding_is_quoted_at_its_visible_tip() {
                 .expect("regenerate the finding");
             let tip = tree(&core, &room)
                 .into_iter()
-                .find(|n| n.action_type == "inference")
+                .find(|n| n.action_type == eidola_app_core::ActionType::Inference)
                 .expect("the regenerated finding is visible")
                 .action_id;
             assert_ne!(tip, old, "it really is a new generation");
@@ -1370,7 +1373,7 @@ fn a_regeneration_during_the_report_is_quoted_at_its_visible_tip() {
                 .expect("the walk reaches the report's persist window");
             let old = tree(&core, &room)
                 .into_iter()
-                .find(|n| n.action_type == "inference")
+                .find(|n| n.action_type == eidola_app_core::ActionType::Inference)
                 .expect("the helper has answered")
                 .action_id;
             core.runtime()
@@ -1378,7 +1381,7 @@ fn a_regeneration_during_the_report_is_quoted_at_its_visible_tip() {
                 .expect("regenerate the finding while the report is in flight");
             let tip = tree(&core, &room)
                 .into_iter()
-                .find(|n| n.action_type == "inference")
+                .find(|n| n.action_type == eidola_app_core::ActionType::Inference)
                 .expect("the regenerated finding is visible")
                 .action_id;
             assert_ne!(tip, old, "it really is a new generation");
@@ -3551,7 +3554,7 @@ fn a_branch_whose_responders_all_decline_is_still_reported() {
         let room = tree(&core, &out.space.id);
         let findings: Vec<String> = room
             .iter()
-            .filter(|n| n.action_type == "inference")
+            .filter(|n| n.action_type == eidola_app_core::ActionType::Inference)
             .map(|n| n.action_id.clone())
             .collect();
         assert_eq!(
@@ -3777,7 +3780,7 @@ fn a_fan_out_reports_every_branchs_finding() {
         let room = tree(&core, &out.space.id);
         let findings: Vec<String> = room
             .iter()
-            .filter(|n| n.action_type == "inference")
+            .filter(|n| n.action_type == eidola_app_core::ActionType::Inference)
             .map(|n| n.action_id.clone())
             .collect();
         assert_eq!(findings.len(), 2, "both helpers answered: {room:?}");
@@ -4678,16 +4681,20 @@ fn a_combined_ask_does_not_double_drive_a_delegated_room() {
         wait_until(&core, || {
             tree(&core, &sub)
                 .iter()
-                .any(|n| n.action_type == "user_input")
+                .any(|n| n.action_type == eidola_app_core::ActionType::UserInput)
                 && tree(&core, &sub).len() >= 4
         });
         let room = tree(&core, &sub);
         assert!(
-            room.iter().any(|n| n.action_type == "user_input"),
+            room.iter()
+                .any(|n| n.action_type == eidola_app_core::ActionType::UserInput),
             "the joined post landed: {room:?}"
         );
         assert!(
-            room.iter().filter(|n| n.action_type == "inference").count() >= 2,
+            room.iter()
+                .filter(|n| n.action_type == eidola_app_core::ActionType::Inference)
+                .count()
+                >= 2,
             "the driver answered the brief and the human's post: {room:?}"
         );
     });

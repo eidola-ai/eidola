@@ -31,6 +31,7 @@ pub mod search;
 pub mod socks;
 pub mod spend_queue;
 pub mod storage;
+mod stored;
 pub mod subspace_driver;
 pub mod subspaces;
 pub mod summaries;
@@ -94,6 +95,7 @@ pub use socks::{
     SocksProxyInfo,
 };
 pub use spend_queue::{FundingTimings, TimingSummary};
+pub use stored::{ActionStatus, ActionType};
 pub use subspace_driver::{
     ANCHOR_WAIT_GRACE, DelegationEnd, DelegationFailure, MAX_ATTEMPTS_PER_TAIL,
     MAX_CONCURRENT_WALKS, MAX_DELEGATION_TURNS,
@@ -1771,8 +1773,8 @@ fn assemble_post_traces(rows: Vec<db::TraceActionRow>) -> Vec<PostTrace> {
             }
         });
 
-        match row.action_type.as_str() {
-            "tool_call" => {
+        match row.action_type {
+            ActionType::ToolCall => {
                 for block in row.blocks.iter().filter(|b| b.block_type == "tool_use") {
                     let call_id = block.tool_call_id.clone().unwrap_or_default();
                     pending.insert((key.clone(), call_id.clone()), group.entries.len());
@@ -1786,7 +1788,7 @@ fn assemble_post_traces(rows: Vec<db::TraceActionRow>) -> Vec<PostTrace> {
                     });
                 }
             }
-            "tool_result" => {
+            ActionType::ToolResult => {
                 for block in row.blocks.iter().filter(|b| b.block_type == "tool_result") {
                     let call_id = block.tool_call_id.clone().unwrap_or_default();
                     let Some(&at) = pending.get(&(key.clone(), call_id)) else {
@@ -1797,7 +1799,7 @@ fn assemble_post_traces(rows: Vec<db::TraceActionRow>) -> Vec<PostTrace> {
                     }
                 }
             }
-            "decision" => {
+            ActionType::Decision => {
                 let reason = row
                     .blocks
                     .iter()
@@ -1838,8 +1840,7 @@ pub struct PostNode {
     /// superseded generation.
     pub parent_action_id: Option<String>,
     pub participant: PostParticipant,
-    /// `user_input` | `inference` | … (the post's action type).
-    pub action_type: String,
+    pub action_type: ActionType,
     /// Derived 0-based generation number of the current tip.
     pub generation: i64,
     /// Total number of generations of this item (`>= 1`); drives the 5.4
@@ -2241,7 +2242,7 @@ pub struct SpendTrailEntry {
     pub duration_ms: Option<i64>,
     pub attempt_number: i64,
     pub action_id: Option<String>,
-    pub action_type: Option<String>,
+    pub action_type: Option<ActionType>,
     pub model: Option<String>,
     pub credits_consumed: Option<i64>,
     pub intent: Option<String>,
@@ -7109,7 +7110,7 @@ impl Inner {
                 message: format!("referenced action not found: {}", spec.antecedent_action_id),
             });
         };
-        if !db::is_post_action_type(&source_action_type) {
+        if !source_action_type.is_post() {
             return Err(AppError::NotConfigured {
                 message: format!(
                     "action {} is a {source_action_type}, not a post — only posts can be quoted",
@@ -9017,7 +9018,7 @@ impl Inner {
         require_post_kind(
             &db_conn,
             &tip,
-            "user_input",
+            ActionType::UserInput,
             "only your own posts can be edited",
         )
         .await?;
@@ -10137,7 +10138,8 @@ impl Inner {
         for row in &context_rows {
             if spine.last().map(String::as_str) != Some(row.action_id.as_str()) {
                 spine.push(row.action_id.clone());
-                if row.action_type == "inference" && row.participant_id == responder.participant_id
+                if row.action_type == ActionType::Inference
+                    && row.participant_id == responder.participant_id
                 {
                     own_inferences.push(row.action_id.clone());
                 }
@@ -11962,7 +11964,7 @@ impl Inner {
         // renders in the assistant slot, so a surface offering Regenerate by
         // role would offer it): the brief is the contract the room is working
         // from, and there is no attempt to repeat.
-        require_post_kind(&db_conn, &tip, "inference", refusal).await?;
+        require_post_kind(&db_conn, &tip, ActionType::Inference, refusal).await?;
         drop(db_conn);
 
         Ok((space_id, tip, guard))
@@ -12158,7 +12160,7 @@ impl Inner {
         // declined turn (see [`decline`]); the guard is cheap and the failure
         // it prevents is silent.
         let action_type = match db::action_type(&conn, post_action_id).await? {
-            Some(t) if db::is_post_action_type(&t) => t,
+            Some(t) if t.is_post() => t,
             _ => return Ok(MechanicalOutcome::nothing()),
         };
 
@@ -12233,7 +12235,7 @@ impl Inner {
         // "nobody" is a valid answer from it, and over a brief that answer is
         // the room doing no work at all. So the floor travels beside the plan
         // rather than only inside it — see [`MechanicalOutcome`].
-        let floor = (action_type == db::BRIEF_ACTION_TYPE)
+        let floor = (action_type == ActionType::Brief)
             .then(|| {
                 members
                     .iter()
@@ -19946,27 +19948,27 @@ impl TurnPrep {
             &self.db_conn,
             &db::ActionEntry {
                 id: action_id.clone(),
-                space_id: self.space_id.clone(),
-                // The requesting agent authors its own tool calls.
-                participant_id: self.responder.participant_id.clone(),
-                item_id: Uuid::now_v7().to_string(),
-                supersedes_action_id: None,
-                action_type: "tool_call".to_string(),
-                status: "complete".to_string(),
                 intent: self.action_intent(),
-                model: Some(self.model.clone()),
-                input_tokens: sum_tokens(answer.tokens.input, input_tokens),
-                output_tokens: sum_tokens(answer.tokens.output, output_tokens),
-                // This round's own holds — each round is a separate priced
-                // request, so each round's action carries its own charge.
-                credits_consumed: self
-                    .hold
-                    .spend
-                    .as_ref()
-                    .map(|_| (answer.credits + self.hold.credits) as i64),
-                truncated: false,
-                resumable: false,
-                created_at: now_ms(),
+                generation: Some(db::Generation {
+                    model: self.model.clone(),
+                    input_tokens: sum_tokens(answer.tokens.input, input_tokens),
+                    output_tokens: sum_tokens(answer.tokens.output, output_tokens),
+                    // This round's own holds — each round is a separate priced
+                    // request, so each round's action carries its own charge.
+                    credits_consumed: self
+                        .hold
+                        .spend
+                        .as_ref()
+                        .map(|_| (answer.credits + self.hold.credits) as i64),
+                    ending: db::Ending::Finished,
+                }),
+                // The requesting agent authors its own tool calls.
+                ..db::ActionEntry::new(
+                    ActionType::ToolCall,
+                    self.space_id.clone(),
+                    self.responder.participant_id.clone(),
+                    now_ms(),
+                )
             },
         )
         .await?;
@@ -20041,34 +20043,27 @@ impl TurnPrep {
     ) -> Result<String, AppError> {
         let action_id = Uuid::now_v7().to_string();
         let status = if outcomes.iter().all(|o| o.ok) {
-            "complete"
+            ActionStatus::Complete
         } else {
-            "error"
+            ActionStatus::Error
         };
         db::insert_action(
             &self.db_conn,
             &db::ActionEntry {
                 id: action_id.clone(),
-                space_id: self.space_id.clone(),
-                // Recorded against the agent the results are for: the harness
-                // is not a participant, and an action must be authored by a
-                // global or space-owned participant (the pinned composite
-                // echo). The `tool_result` action type is what marks it as
-                // harness work rather than the agent's own words.
-                participant_id: self.responder.participant_id.clone(),
                 item_id: Uuid::now_v7().to_string(),
-                supersedes_action_id: None,
-                action_type: "tool_result".to_string(),
-                status: status.to_string(),
-                intent: None,
-                model: None,
-                input_tokens: None,
-                output_tokens: None,
-                // Tools run locally — no inference was purchased.
-                credits_consumed: None,
-                truncated: false,
-                resumable: false,
-                created_at: now_ms(),
+                status,
+                ..db::ActionEntry::new(
+                    ActionType::ToolResult,
+                    self.space_id.clone(),
+                    // Recorded against the agent the results are for: the harness
+                    // is not a participant, and an action must be authored by a
+                    // global or space-owned participant (the pinned composite
+                    // echo). The `tool_result` action type is what marks it as
+                    // harness work rather than the agent's own words.
+                    self.responder.participant_id.clone(),
+                    now_ms(),
+                )
             },
         )
         .await?;
@@ -20163,20 +20158,18 @@ impl TurnPrep {
             &self.db_conn,
             &db::ActionEntry {
                 id: action_id.clone(),
-                space_id: self.space_id.clone(),
-                participant_id: self.responder.participant_id.clone(),
                 item_id: Uuid::now_v7().to_string(),
-                supersedes_action_id: None,
-                action_type: "decision".to_string(),
-                status: "complete".to_string(),
                 intent: Some("decline".to_string()),
-                model: Some(self.model.clone()),
-                input_tokens: None,
-                output_tokens: None,
-                credits_consumed: None,
-                truncated: false,
-                resumable: false,
-                created_at: now_ms(),
+                generation: Some(db::Generation {
+                    model: self.model.clone(),
+                    ..db::Generation::default()
+                }),
+                ..db::ActionEntry::new(
+                    ActionType::Decision,
+                    self.space_id.clone(),
+                    self.responder.participant_id.clone(),
+                    now_ms(),
+                )
             },
         )
         .await?;
@@ -20329,31 +20322,40 @@ impl TurnPrep {
             &self.db_conn,
             &db::ActionEntry {
                 id: inference_action_id.clone(),
-                space_id: self.space_id.clone(),
-                participant_id: self.responder.participant_id.clone(),
                 item_id: self.attach.item_id.clone(),
                 supersedes_action_id: self.attach.supersedes.clone(),
-                action_type: "inference".to_string(),
-                status: "complete".to_string(),
                 intent: self.action_intent(),
-                model: Some(self.model.clone()),
-                input_tokens: tokens.input,
-                output_tokens: tokens.output,
-                // A turn that bills nothing records no charge (`None`), not a
-                // fake zero. Asked of the pricing rather than of the spend in
-                // hand: an answer written as it stood after its continuation
-                // never left holds no spend (the unsent hold was released),
-                // and its earlier requests were still paid.
-                credits_consumed: self
-                    .remote_pricing
-                    .map(|_| (answer.credits + this_credits) as i64),
-                truncated,
-                // Never offer a continuation that paid prompt preflight
-                // would refuse. Direct engines decide for themselves.
-                resumable: truncated
-                    && resumable
-                    && (self.remote_pricing.is_none() || self.format_allows_continuation()),
-                created_at: now_ms(),
+                generation: Some(db::Generation {
+                    model: self.model.clone(),
+                    input_tokens: tokens.input,
+                    output_tokens: tokens.output,
+                    // A turn that bills nothing records no charge (`None`), not
+                    // a fake zero. Asked of the pricing rather than of the
+                    // spend in hand: an answer written as it stood after its
+                    // continuation never left holds no spend (the unsent hold
+                    // was released), and its earlier requests were still paid.
+                    credits_consumed: self
+                        .remote_pricing
+                        .map(|_| (answer.credits + this_credits) as i64),
+                    ending: if truncated {
+                        db::Ending::Truncated {
+                            // Never offer a continuation that paid prompt
+                            // preflight would refuse. Direct engines decide
+                            // for themselves.
+                            resumable: resumable
+                                && (self.remote_pricing.is_none()
+                                    || self.format_allows_continuation()),
+                        }
+                    } else {
+                        db::Ending::Finished
+                    },
+                }),
+                ..db::ActionEntry::new(
+                    ActionType::Inference,
+                    self.space_id.clone(),
+                    self.responder.participant_id.clone(),
+                    now_ms(),
+                )
             },
         )
         .await?;
@@ -22926,7 +22928,7 @@ async fn continuation_basis(
         return Ok(None);
     };
     let kind = backend_kind_of(conn, &backends::parse_model_ref(&model).backend_id).await?;
-    if source.action_type != "inference"
+    if source.action_type != ActionType::Inference
         || !source.truncated
         || !source.resumable
         || !can_continue(Some(&model), |_| kind)
@@ -23465,7 +23467,7 @@ fn render_messages(
     let mut current_action_id: Option<&str> = None;
 
     for row in action_rows {
-        if !db::is_post_action_type(&row.action_type) {
+        if !row.action_type.is_post() {
             continue; // skip tool_call, tool_result, etc. for now
         }
         let role = match responder_participant_id {
@@ -23484,7 +23486,7 @@ fn render_messages(
             // more brief. As `user` it is what it always was to every other
             // participant: the request. Nothing is misattributed — the message
             // header still names its author.
-            Some(_) if row.action_type == db::BRIEF_ACTION_TYPE => "user",
+            Some(_) if row.action_type == ActionType::Brief => "user",
             Some(responder) => {
                 if row.participant_id == responder {
                     "assistant"
@@ -23496,7 +23498,7 @@ fn render_messages(
             // words whether it inferred them or authored them directly (a
             // sub-space brief), and there is no responder here to ask.
             None => {
-                if db::is_agent_post_action_type(&row.action_type) {
+                if row.action_type.is_agent_post() {
                     "assistant"
                 } else {
                     "user"
@@ -23679,8 +23681,8 @@ fn trace_messages(
         if !seen.insert(action_id.to_string()) {
             continue;
         }
-        match group[0].action_type.as_str() {
-            "tool_call" => {
+        match group[0].action_type {
+            ActionType::ToolCall => {
                 let calls: Vec<serde_json::Value> = group
                     .iter()
                     .filter(|b| b.block_type == "tool_use")
@@ -23707,7 +23709,7 @@ fn trace_messages(
                     .collect();
                 messages.push(narrated_tool_call_message(calls, &narration));
             }
-            "tool_result" => {
+            ActionType::ToolResult => {
                 for b in group.iter().filter(|b| b.block_type == "tool_result") {
                     messages.push(tool_result_message(
                         b.tool_call_id.as_deref().unwrap_or_default(),
@@ -23801,7 +23803,7 @@ fn build_post_tree(data: db::SpaceTreeData) -> Vec<PostNode> {
             // existence is public), but the passage is withheld — this feeds
             // the footnote rail *and* `read_post`'s quote list, which is a
             // model-facing surface.
-            let quotable = db::is_post_action_type(&e.antecedent_action_type)
+            let quotable = e.antecedent_action_type.is_post()
                 && e.block_type.as_deref() == Some(db::QUOTABLE_BLOCK_TYPE);
             let snippet = match (e.range_start, e.range_end, e.block_text.as_deref()) {
                 (Some(rs), Some(re), Some(text)) if quotable => {
@@ -23878,7 +23880,7 @@ fn build_post_tree(data: db::SpaceTreeData) -> Vec<PostNode> {
                 kind: row.participant_kind.clone(),
                 label: row.participant_label.clone(),
             },
-            action_type: row.action_type.clone(),
+            action_type: row.action_type,
             generation: row.generation,
             generation_count: row.generation + 1,
             is_current: true,
@@ -23887,7 +23889,9 @@ fn build_post_tree(data: db::SpaceTreeData) -> Vec<PostNode> {
             truncated: row.truncated,
             // A candidate only: which backend wrote it, and everything else
             // that decides, is the door's (`continuation_basis`).
-            continuable: row.truncated && row.action_type == "inference" && row.model.is_some(),
+            continuable: row.truncated
+                && row.action_type == ActionType::Inference
+                && row.model.is_some(),
             relation: reply_parent.get(&action_id).map(|_| "reply".to_string()),
             depth,
             is_branch,
@@ -24646,10 +24650,10 @@ const SNIPPET_MAX_CHARS: usize = 120;
 async fn require_post_kind(
     conn: &turso::Connection,
     action_id: &str,
-    expected: &str,
+    expected: ActionType,
     reason: &str,
 ) -> Result<(), AppError> {
-    match db::action_type(conn, action_id).await?.as_deref() {
+    match db::action_type(conn, action_id).await? {
         Some(t) if t == expected => Ok(()),
         _ => Err(AppError::WrongPostKind {
             message: reason.to_string(),
@@ -27403,7 +27407,7 @@ mod tests {
                 kind: "human".to_string(),
                 label: label.to_string(),
             },
-            action_type: "user_input".to_string(),
+            action_type: ActionType::UserInput,
             generation: 0,
             generation_count: 1,
             is_current: true,
@@ -27869,7 +27873,7 @@ mod tests {
             item_id: item_id.into(),
             participant_kind: "human".into(),
             participant_label: "user".into(),
-            action_type: "user_input".into(),
+            action_type: ActionType::UserInput,
             model: None,
             credits_consumed: None,
             generation: 0,
@@ -27893,7 +27897,7 @@ mod tests {
             annotation: None,
             delegation_end: None,
             block_text: None,
-            antecedent_action_type: "user_input".into(),
+            antecedent_action_type: ActionType::UserInput,
             block_type: None,
             antecedent_author_label: "User".into(),
             antecedent_author_kind: "human".into(),
@@ -27918,16 +27922,16 @@ mod tests {
     fn build_tree_linear_chain_is_flat() {
         // u1 <- i1 <- u2 <- i2 (each replies to the prior tail).
         let mut a1 = post_action("u1", "iu1", 1);
-        a1.action_type = "user_input".into();
+        a1.action_type = ActionType::UserInput;
         let mut a2 = post_action("i1", "ii1", 2);
-        a2.action_type = "inference".into();
+        a2.action_type = ActionType::Inference;
         a2.participant_kind = "agent".into();
         a2.participant_label = "kimi".into();
         a2.model = Some("kimi".into());
         let mut a3 = post_action("u2", "iu2", 3);
-        a3.action_type = "user_input".into();
+        a3.action_type = ActionType::UserInput;
         let mut a4 = post_action("i2", "ii2", 4);
-        a4.action_type = "inference".into();
+        a4.action_type = ActionType::Inference;
 
         let data = db::SpaceTreeData {
             actions: vec![a1, a2, a3, a4],
@@ -28098,7 +28102,7 @@ mod tests {
                     annotation: Some("see here".into()),
                     delegation_end: None,
                     block_text: Some("hello world".into()),
-                    antecedent_action_type: "user_input".into(),
+                    antecedent_action_type: ActionType::UserInput,
                     block_type: Some("text".into()),
                     antecedent_author_label: "User".into(),
                     antecedent_author_kind: "human".into(),
@@ -28248,7 +28252,7 @@ mod tests {
             annotation: None,
             delegation_end: None,
             block_text: Some("passage".into()),
-            antecedent_action_type: "user_input".into(),
+            antecedent_action_type: ActionType::UserInput,
             block_type: Some("text".into()),
             antecedent_author_label: label.into(),
         }
@@ -28648,11 +28652,11 @@ mod tests {
         let row = |participant: &str, label: &str, item: &str| db::SpaceActionRow {
             action_id: format!("a-{participant}"),
             item_id: item.to_string(),
-            action_type: "inference".to_string(),
+            action_type: ActionType::Inference,
             participant_id: participant.to_string(),
             participant_kind: "agent".to_string(),
             participant_label: label.to_string(),
-            status: "complete".to_string(),
+            status: ActionStatus::Complete,
             text_content: Some("hello".to_string()),
             block_ordinal: Some(0),
             created_at: TEST_AT,
@@ -29582,7 +29586,7 @@ mod tests {
     fn a_reopened_round_replays_its_arguments_as_the_live_round_did() {
         let block = |id: &str, data: Option<&str>| db::TraceBlockRow {
             action_id: "a1".into(),
-            action_type: "tool_call".into(),
+            action_type: ActionType::ToolCall,
             block_type: "tool_use".into(),
             tool_name: Some("echo".into()),
             tool_call_id: Some(id.into()),
@@ -29618,7 +29622,7 @@ mod tests {
     ) -> db::TraceActionRow {
         db::TraceActionRow {
             id: id.into(),
-            action_type: action_type.into(),
+            action_type: ActionType::parse(action_type).unwrap(),
             created_at: 0,
             participant_id: "p-agent".into(),
             participant_label: "Gemma".into(),
@@ -30168,20 +30172,13 @@ mod tests {
         let human = db::HUMAN_PARTICIPANT_ID;
         let mk_action = |id: &str, item: &str, kind: &str, ts: i64| db::ActionEntry {
             id: id.into(),
-            space_id: "s1".into(),
-            participant_id: human.into(),
             item_id: item.into(),
-            supersedes_action_id: None,
-            action_type: kind.into(),
-            status: "complete".into(),
-            intent: None,
-            model: None,
-            input_tokens: None,
-            output_tokens: None,
-            credits_consumed: None,
-            truncated: false,
-            resumable: false,
-            created_at: ts,
+            ..db::ActionEntry::new(
+                ActionType::parse(kind).unwrap(),
+                "s1".into(),
+                human.into(),
+                ts,
+            )
         };
 
         // Source post + non-post trace action.
@@ -30231,11 +30228,11 @@ mod tests {
             raw_rows.push(db::SpaceActionRow {
                 action_id: aid.clone(),
                 item_id: iid.clone(),
-                action_type: "user_input".into(),
+                action_type: ActionType::UserInput,
                 participant_id: human.into(),
                 participant_kind: "human".into(),
                 participant_label: "You".into(),
-                status: "complete".into(),
+                status: ActionStatus::Complete,
                 text_content: Some(body),
                 block_ordinal: Some(0),
                 created_at: 100 + i as i64,
@@ -30256,11 +30253,11 @@ mod tests {
                 raw_rows.push(db::SpaceActionRow {
                     action_id: aid.clone(),
                     item_id: iid.clone(),
-                    action_type: "user_input".into(),
+                    action_type: ActionType::UserInput,
                     participant_id: human.into(),
                     participant_kind: "human".into(),
                     participant_label: "You".into(),
-                    status: "complete".into(),
+                    status: ActionStatus::Complete,
                     text_content: Some("Second block tail".into()),
                     block_ordinal: Some(1),
                     created_at: 100 + i as i64,
@@ -30340,11 +30337,11 @@ mod tests {
             .map(|r| db::SpaceActionRow {
                 action_id: r.action_id.clone(),
                 item_id: r.item_id.clone(),
-                action_type: r.action_type.clone(),
+                action_type: r.action_type,
                 participant_id: r.participant_id.clone(),
                 participant_kind: r.participant_kind.clone(),
                 participant_label: r.participant_label.clone(),
-                status: r.status.clone(),
+                status: r.status,
                 text_content: r.text_content.clone(),
                 block_ordinal: r.block_ordinal,
                 created_at: r.created_at,
@@ -30573,20 +30570,13 @@ mod tests {
 
         let mk_action = |id: &str, item: &str, kind: &str, ts: i64| db::ActionEntry {
             id: id.into(),
-            space_id: "s-tools".into(),
-            participant_id: "agent-1".into(),
             item_id: item.into(),
-            supersedes_action_id: None,
-            action_type: kind.into(),
-            status: "complete".into(),
-            intent: None,
-            model: None,
-            input_tokens: None,
-            output_tokens: None,
-            credits_consumed: None,
-            truncated: false,
-            resumable: false,
-            created_at: ts,
+            ..db::ActionEntry::new(
+                ActionType::parse(kind).unwrap(),
+                "s-tools".into(),
+                "agent-1".into(),
+                ts,
+            )
         };
 
         let mut spine = Vec::new();

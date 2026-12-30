@@ -5,6 +5,7 @@ use eidola_common::prompt_rules::ReasoningEffort;
 use turso::{Builder, Connection, Database, Value};
 
 use crate::error::AppError;
+use crate::stored::{ActionStatus, ActionType, FINISHED_STATUSES_SQL, POST_TYPES_SQL};
 use crate::subspace_driver::DelegationEnd;
 use crate::subspaces::{
     MAX_LIVE_SUBSPACES_PER_OWNER, MAX_SPAWN_DEPTH, MAX_SUBAGENTS_PER_SPAWN, SpawnRefusal,
@@ -3847,9 +3848,11 @@ pub async fn is_live_subspace(conn: &Connection, space_id: &str) -> Result<bool,
 pub async fn turns_taken_in_space(conn: &Connection, space_id: &str) -> Result<i64, AppError> {
     let mut rows = conn
         .query(
-            "SELECT COUNT(*) FROM action \
+            &format!(
+                "SELECT COUNT(*) FROM action \
              WHERE space_id = ?1 AND action_type IN ('inference', 'decision') \
-               AND status IN ('complete', 'cancelled')",
+               AND status IN ({FINISHED_STATUSES_SQL})"
+            ),
             (Value::Text(space_id.to_string()),),
         )
         .await
@@ -3866,7 +3869,7 @@ pub async fn turns_taken_in_space(conn: &Connection, space_id: &str) -> Result<i
 /// at most one of each).
 #[derive(Debug, Clone)]
 pub struct ContinuationSource {
-    pub action_type: String,
+    pub action_type: ActionType,
     pub participant_id: String,
     pub model: Option<String>,
     pub truncated: bool,
@@ -3893,7 +3896,7 @@ pub async fn continuation_source(
         return Ok(None);
     };
     let mut source = ContinuationSource {
-        action_type: row.get::<String>(3).map_err(AppError::db)?,
+        action_type: ActionType::column(&row, 3)?,
         participant_id: row.get::<String>(0).map_err(AppError::db)?,
         model: row.get::<Option<String>>(1).map_err(AppError::db)?,
         truncated: row.get::<i64>(2).map_err(AppError::db)? != 0,
@@ -4021,8 +4024,8 @@ pub async fn has_reference_from(
            AND origin.supersedes_action_id IS NULL \
          WHERE aa.relation = 'reference' AND aa.antecedent_action_id = ?1 \
            AND a.space_id = ?2 AND origin.participant_id = ?3 \
-           AND a.status IN ('complete', 'cancelled') \
-           AND a.action_type IN ({POST_ACTION_TYPES_SQL}) \
+           AND a.status IN ({FINISHED_STATUSES_SQL}) \
+           AND a.action_type IN ({POST_TYPES_SQL}) \
          LIMIT 1"
     );
     let mut rows = conn
@@ -4120,8 +4123,8 @@ pub async fn last_reply_by_participant(
          WHERE a.space_id = ?1 AND origin.participant_id = ?2 \
            AND ante.item_id = anchored.item_id AND ante.space_id = anchored.space_id \
            AND a.rowid > ?4 \
-           AND a.status IN ('complete', 'cancelled') \
-           AND a.action_type IN ({POST_ACTION_TYPES_SQL}) \
+           AND a.status IN ({FINISHED_STATUSES_SQL}) \
+           AND a.action_type IN ({POST_TYPES_SQL}) \
          ORDER BY a.rowid DESC LIMIT 1"
     );
     let mut stmt = conn.prepare(&sql).await.map_err(AppError::db)?;
@@ -4187,8 +4190,8 @@ pub async fn last_post_by_participant(
          JOIN action origin ON origin.item_id = a.item_id AND origin.space_id = a.space_id \
            AND origin.supersedes_action_id IS NULL \
          WHERE a.space_id = ?1 AND origin.participant_id = ?2 \
-           AND a.status IN ('complete', 'cancelled') \
-           AND a.action_type IN ({POST_ACTION_TYPES_SQL}) \
+           AND a.status IN ({FINISHED_STATUSES_SQL}) \
+           AND a.action_type IN ({POST_TYPES_SQL}) \
          ORDER BY a.rowid DESC LIMIT 1"
     );
     let mut rows = conn
@@ -4683,20 +4686,13 @@ async fn spawn_subspace_tx_body(
         conn,
         &ActionEntry {
             id: plan.brief_action_id.to_string(),
-            space_id: plan.space_id.to_string(),
-            participant_id: plan.owner_participant_id.to_string(),
             item_id: plan.brief_item_id.to_string(),
-            supersedes_action_id: None,
-            action_type: BRIEF_ACTION_TYPE.to_string(),
-            status: "complete".to_string(),
-            intent: None,
-            model: None,
-            input_tokens: None,
-            output_tokens: None,
-            credits_consumed: None,
-            truncated: false,
-            resumable: false,
-            created_at: plan.now,
+            ..ActionEntry::new(
+                ActionType::Brief,
+                plan.space_id.to_string(),
+                plan.owner_participant_id.to_string(),
+                plan.now,
+            )
         },
     )
     .await?;
@@ -6077,7 +6073,7 @@ pub struct ReferencedPostRow {
     /// Effective label of the author in *its own* space (the override applies
     /// where the post was written, which is where it is being read from).
     pub participant_label: String,
-    pub action_type: String,
+    pub action_type: ActionType,
     /// The action's `text` blocks, concatenated in ordinal order (`thinking`
     /// and tool blocks are never part of the readable transcript).
     pub text: String,
@@ -6112,7 +6108,7 @@ pub async fn referenced_post(
              JOIN participant p ON p.id = a.participant_id \
              LEFT JOIN space_participant sp \
                     ON sp.space_id = a.space_id AND sp.participant_id = a.participant_id \
-             WHERE a.id = ?1 AND a.action_type IN ({POST_ACTION_TYPES_SQL})",
+             WHERE a.id = ?1 AND a.action_type IN ({POST_TYPES_SQL})",
         ))
         .await
         .map_err(AppError::db)?;
@@ -6127,7 +6123,7 @@ pub async fn referenced_post(
     let space_title = row.get::<Option<String>>(1).map_err(AppError::db)?;
     let item_id = row.get::<String>(2).map_err(AppError::db)?;
     let participant_label = row.get::<String>(3).map_err(AppError::db)?;
-    let action_type = row.get::<String>(4).map_err(AppError::db)?;
+    let action_type = ActionType::column(&row, 4)?;
     let created_at = row.get::<i64>(5).map_err(AppError::db)?;
 
     // The readable transcript is `text` blocks only — the same rule both
@@ -6180,8 +6176,8 @@ pub async fn participant_spaces(
         "SELECT {SPACE_LIST_COLUMNS} \
          FROM space s \
          LEFT JOIN action a ON a.space_id = s.id \
-              AND a.action_type IN ({POST_ACTION_TYPES_SQL}) \
-              AND a.status IN ('complete', 'cancelled') \
+              AND a.action_type IN ({POST_TYPES_SQL}) \
+              AND a.status IN ({FINISHED_STATUSES_SQL}) \
               AND NOT EXISTS ( \
                   SELECT 1 FROM action sup WHERE sup.supersedes_action_id = a.id \
               ) \
@@ -7510,21 +7506,62 @@ pub struct ActionEntry {
     /// Prior generation this one replaces; `None` for gen 0. (The generation
     /// *number* is derived from this chain, not stored.)
     pub supersedes_action_id: Option<String>,
-    pub action_type: String,
-    pub status: String,
+    pub action_type: ActionType,
+    pub status: ActionStatus,
     pub intent: Option<String>,
-    pub model: Option<String>,
+    /// The model call that wrote this action, for one a model wrote.
+    pub generation: Option<Generation>,
+    pub created_at: i64,
+}
+
+impl ActionEntry {
+    /// A complete action that begins a new item, with its own fresh ids and
+    /// nothing generated.
+    pub fn new(
+        action_type: ActionType,
+        space_id: String,
+        participant_id: String,
+        created_at: i64,
+    ) -> Self {
+        Self {
+            id: uuid::Uuid::now_v7().to_string(),
+            space_id,
+            participant_id,
+            item_id: uuid::Uuid::now_v7().to_string(),
+            supersedes_action_id: None,
+            action_type,
+            status: ActionStatus::Complete,
+            intent: None,
+            generation: None,
+            created_at,
+        }
+    }
+}
+
+/// What a model call left on the action it wrote.
+#[derive(Clone, Debug, Default)]
+pub struct Generation {
+    pub model: String,
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
+    /// `None` when the call bills nothing.
     pub credits_consumed: Option<i64>,
-    /// The upstream stopped this generation at the completion ceiling rather
-    /// than because the model was done. Only an `inference` may set it (the
-    /// schema CHECKs that); every other writer passes `false`.
-    pub truncated: bool,
-    /// A truncated generation whose text is exactly what the model generated, so
-    /// it can be continued (the schema CHECKs it implies `truncated`).
-    pub resumable: bool,
-    pub created_at: i64,
+    pub ending: Ending,
+}
+
+/// How a generation stopped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ending {
+    /// The model was done.
+    #[default]
+    Finished,
+    /// The upstream stopped it at the completion ceiling. Only an `inference`
+    /// may say so (the schema CHECKs that).
+    Truncated {
+        /// Its text is exactly what the model generated, so it can be
+        /// continued.
+        resumable: bool,
+    },
 }
 
 /// Everything one saved post is made of — see [`post_tx`].
@@ -7618,20 +7655,13 @@ async fn post_tx_body(conn: &Connection, plan: &PostPlan<'_>) -> Result<PostOutc
         conn,
         &ActionEntry {
             id: plan.action_id.to_string(),
-            space_id: plan.space_id.to_string(),
-            participant_id: plan.participant_id.to_string(),
             item_id: plan.item_id.to_string(),
-            supersedes_action_id: None,
-            action_type: "user_input".to_string(),
-            status: "complete".to_string(),
-            intent: None,
-            model: None,
-            input_tokens: None,
-            output_tokens: None,
-            credits_consumed: None,
-            truncated: false,
-            resumable: false,
-            created_at: plan.created_at,
+            ..ActionEntry::new(
+                ActionType::UserInput,
+                plan.space_id.to_string(),
+                plan.participant_id.to_string(),
+                plan.created_at,
+            )
         },
     )
     .await?;
@@ -7720,20 +7750,14 @@ async fn edit_post_tx_body(conn: &Connection, plan: &EditPostPlan<'_>) -> Result
         conn,
         &ActionEntry {
             id: plan.action_id.to_string(),
-            space_id: plan.space_id.to_string(),
-            participant_id: plan.participant_id.to_string(),
             item_id: plan.item_id.to_string(),
             supersedes_action_id: Some(plan.supersedes_action_id.to_string()),
-            action_type: "user_input".to_string(),
-            status: "complete".to_string(),
-            intent: None,
-            model: None,
-            input_tokens: None,
-            output_tokens: None,
-            credits_consumed: None,
-            truncated: false,
-            resumable: false,
-            created_at: plan.created_at,
+            ..ActionEntry::new(
+                ActionType::UserInput,
+                plan.space_id.to_string(),
+                plan.participant_id.to_string(),
+                plan.created_at,
+            )
         },
     )
     .await?;
@@ -7933,6 +7957,11 @@ pub async fn last_model_sha256(
 /// `participant_scope` is `NOT NULL`, so an unknown participant fails loudly
 /// here instead of inserting a NULL echo (which MATCH SIMPLE would then skip).
 pub async fn insert_action(conn: &Connection, entry: &ActionEntry) -> Result<(), AppError> {
+    let generation = entry.generation.as_ref();
+    let (truncated, resumable) = match generation.map(|g| g.ending) {
+        None | Some(Ending::Finished) => (false, false),
+        Some(Ending::Truncated { resumable }) => (true, resumable),
+    };
     conn.execute(
         "INSERT INTO action (id, space_id, participant_id, participant_scope, item_id, \
          supersedes_action_id, supersedes_item_id, action_type, status, \
@@ -7953,24 +7982,15 @@ pub async fn insert_action(conn: &Connection, entry: &ActionEntry) -> Result<(),
                 Some(_) => Value::Text(entry.item_id.clone()),
                 None => Value::Null,
             },
-            Value::Text(entry.action_type.clone()),
-            Value::Text(entry.status.clone()),
+            Value::Text(entry.action_type.as_str().into()),
+            Value::Text(entry.status.as_str().into()),
             opt_text(&entry.intent),
-            opt_text(&entry.model),
-            match entry.input_tokens {
-                Some(t) => Value::Integer(t),
-                None => Value::Null,
-            },
-            match entry.output_tokens {
-                Some(t) => Value::Integer(t),
-                None => Value::Null,
-            },
-            match entry.credits_consumed {
-                Some(c) => Value::Integer(c),
-                None => Value::Null,
-            },
-            Value::Integer(i64::from(entry.truncated)),
-            Value::Integer(i64::from(entry.resumable)),
+            opt_text(&generation.map(|g| g.model.clone())),
+            opt_int(generation.and_then(|g| g.input_tokens)),
+            opt_int(generation.and_then(|g| g.output_tokens)),
+            opt_int(generation.and_then(|g| g.credits_consumed)),
+            Value::Integer(i64::from(truncated)),
+            Value::Integer(i64::from(resumable)),
             Value::Integer(entry.created_at),
         ),
     )
@@ -8120,7 +8140,7 @@ pub struct ReferenceEdgeRow {
     /// [`is_post_action_type`] + [`QUOTABLE_BLOCK_TYPE`] — *without* the query
     /// dropping rows: `edit_post` replicates whatever edges exist, and a
     /// replication that silently lost one would rewrite history.
-    pub antecedent_action_type: String,
+    pub antecedent_action_type: ActionType,
     pub block_type: Option<String>,
     /// The quoted post's author, as its **own** space names it:
     /// `COALESCE(space_participant.override_label, participant.label)` joined
@@ -8135,7 +8155,7 @@ impl ReferenceEdgeRow {
     /// `text` block and nothing else (see [`crate::Inner::validate_reference_spec`]
     /// for why an edge could be otherwise).
     pub fn is_quotable(&self) -> bool {
-        is_post_action_type(&self.antecedent_action_type)
+        self.antecedent_action_type.is_post()
             && self.block_type.as_deref() == Some(QUOTABLE_BLOCK_TYPE)
     }
 
@@ -8211,7 +8231,7 @@ fn reference_edge_row(row: &turso::Row) -> Result<ReferenceEdgeRow, AppError> {
         range_end: row.get::<Option<i64>>(4).map_err(AppError::db)?,
         annotation: row.get::<Option<String>>(5).map_err(AppError::db)?,
         block_text: row.get::<Option<String>>(6).map_err(AppError::db)?,
-        antecedent_action_type: row.get::<String>(7).map_err(AppError::db)?,
+        antecedent_action_type: ActionType::column(row, 7)?,
         block_type: row.get::<Option<String>>(8).map_err(AppError::db)?,
         antecedent_author_label: row.get::<String>(9).map_err(AppError::db)?,
         delegation_end: delegation_end_of(row, 10)?,
@@ -8403,7 +8423,7 @@ pub async fn first_content_block(
 pub async fn action_space_and_type(
     conn: &Connection,
     action_id: &str,
-) -> Result<Option<(String, String)>, AppError> {
+) -> Result<Option<(String, ActionType)>, AppError> {
     let mut stmt = conn
         .prepare("SELECT space_id, action_type FROM action WHERE id = ?1")
         .await
@@ -8416,7 +8436,7 @@ pub async fn action_space_and_type(
         None => Ok(None),
         Some(row) => Ok(Some((
             row.get::<String>(0).map_err(AppError::db)?,
-            row.get::<String>(1).map_err(AppError::db)?,
+            ActionType::column(&row, 1)?,
         ))),
     }
 }
@@ -8434,8 +8454,8 @@ async fn is_visible_post_in_space(
         "SELECT 1 FROM action a \
          JOIN item_current ic ON ic.current_action_id = a.id \
          WHERE a.id = ?1 AND a.space_id = ?2 \
-           AND a.status IN ('complete', 'cancelled') \
-           AND a.action_type IN ({POST_ACTION_TYPES_SQL}) \
+           AND a.status IN ({FINISHED_STATUSES_SQL}) \
+           AND a.action_type IN ({POST_TYPES_SQL}) \
          LIMIT 1"
     );
     let mut rows = conn
@@ -8484,8 +8504,8 @@ pub async fn visible_post_of_item(
          JOIN action tip ON tip.id = ic.current_action_id \
          WHERE ic.item_id = ?1 AND ic.space_id = ?2 \
            AND tip.rowid > ?3 \
-           AND tip.status IN ('complete', 'cancelled') \
-           AND tip.action_type IN ({POST_ACTION_TYPES_SQL}) \
+           AND tip.status IN ({FINISHED_STATUSES_SQL}) \
+           AND tip.action_type IN ({POST_TYPES_SQL}) \
          LIMIT 1"
     );
     let mut rows = conn
@@ -8516,8 +8536,8 @@ pub async fn visible_tip_of_action(
          JOIN item_current ic ON ic.item_id = a.item_id AND ic.space_id = a.space_id \
          JOIN action tip ON tip.id = ic.current_action_id \
          WHERE a.id = ?1 \
-           AND tip.status IN ('complete', 'cancelled') \
-           AND tip.action_type IN ({POST_ACTION_TYPES_SQL}) \
+           AND tip.status IN ({FINISHED_STATUSES_SQL}) \
+           AND tip.action_type IN ({POST_TYPES_SQL}) \
          LIMIT 1"
     );
     let mut rows = conn
@@ -8597,9 +8617,9 @@ pub async fn references_to(
                ON rsp.space_id = ar.space_id AND rsp.participant_id = ar.participant_id \
              WHERE aa.antecedent_action_id = ?1 \
                AND aa.relation = 'reference' \
-               AND ar.action_type IN ({POST_ACTION_TYPES_SQL}) \
+               AND ar.action_type IN ({POST_TYPES_SQL}) \
                AND ar.is_current = 1 \
-               AND ar.status IN ('complete', 'cancelled') \
+               AND ar.status IN ({FINISHED_STATUSES_SQL}) \
              ORDER BY ar.created_at ASC, aa.action_id ASC, aa.ordinal ASC"
         ))
         .await
@@ -8703,10 +8723,6 @@ pub async fn current_branch_summaries(
 // ---------------------------------------------------------------------------
 // Layer 2 — Semantic: Agent memory (see [`crate::memory`])
 // ---------------------------------------------------------------------------
-
-/// `action_type` of one generation of a memory block. Not a post type, so
-/// every render, tree and context query collapses it out for free.
-pub const MEMORY_ACTION_TYPE: &str = "memory";
 
 /// A new memory block's identity row, as it is **written**. Its *contents*
 /// live on the item's action generations; this is who owns it, what it is
@@ -9083,14 +9099,14 @@ pub async fn insert_tool_result_content_block(
 #[derive(Debug, Clone)]
 pub struct RawActionRow {
     pub id: String,
-    pub action_type: String,
+    pub action_type: ActionType,
     /// The acting participant, with the pinned composite echo of its scope.
     /// The echo is a constraint device, not a historical claim — task 36's
     /// in-place promotion rewrites it across an agent's whole trail via
     /// `ON UPDATE CASCADE` while `participant_id`, the identity, never moves.
     pub participant_id: String,
     pub participant_scope: String,
-    pub status: String,
+    pub status: ActionStatus,
     pub model: Option<String>,
     /// The weights hash the action's Eidola model reference resolved to.
     pub model_sha256: Option<String>,
@@ -9158,8 +9174,8 @@ pub async fn raw_space_actions(
     while let Some(row) = rows.next().await.map_err(AppError::db)? {
         out.push(RawActionRow {
             id: row.get::<String>(0).map_err(AppError::db)?,
-            action_type: row.get::<String>(1).map_err(AppError::db)?,
-            status: row.get::<String>(2).map_err(AppError::db)?,
+            action_type: ActionType::column(&row, 1)?,
+            status: ActionStatus::column(&row, 2)?,
             model: row.get::<Option<String>>(3).map_err(AppError::db)?,
             credits_consumed: row.get::<Option<i64>>(4).map_err(AppError::db)?,
             reply_to: row.get::<Option<String>>(5).map_err(AppError::db)?,
@@ -9303,7 +9319,7 @@ pub const DECLINE_TRACE_ORDINAL: i64 = 1;
 pub struct TraceActionRow {
     pub id: String,
     /// `tool_call` | `tool_result` | `decision`.
-    pub action_type: String,
+    pub action_type: ActionType,
     pub created_at: i64,
     pub participant_id: String,
     /// The acting participant's **effective** label in this space.
@@ -9393,7 +9409,7 @@ pub async fn space_trace_rows(
     while let Some(row) = rows.next().await.map_err(AppError::db)? {
         out.push(TraceActionRow {
             id: row.get::<String>(0).map_err(AppError::db)?,
-            action_type: row.get::<String>(1).map_err(AppError::db)?,
+            action_type: ActionType::column(&row, 1)?,
             created_at: row.get::<i64>(2).map_err(AppError::db)?,
             participant_id: row.get::<String>(3).map_err(AppError::db)?,
             participant_label: row
@@ -9422,7 +9438,7 @@ pub struct TraceBlockRow {
     /// The `tool_call` / `tool_result` action the block belongs to.
     pub action_id: String,
     /// `tool_call` | `tool_result`.
-    pub action_type: String,
+    pub action_type: ActionType,
     /// `text` (a `tool_call`'s narration) | `tool_use` | `tool_result`.
     pub block_type: String,
     pub tool_name: Option<String>,
@@ -9475,7 +9491,7 @@ pub async fn assembly_trace_blocks(
     while let Some(row) = rows.next().await.map_err(AppError::db)? {
         out.push(TraceBlockRow {
             action_id: row.get::<String>(0).map_err(AppError::db)?,
-            action_type: row.get::<String>(1).map_err(AppError::db)?,
+            action_type: ActionType::column(&row, 1)?,
             block_type: row.get::<String>(2).map_err(AppError::db)?,
             tool_name: row.get::<Option<String>>(3).map_err(AppError::db)?,
             tool_call_id: row.get::<Option<String>>(4).map_err(AppError::db)?,
@@ -9555,7 +9571,7 @@ async fn trace_blocks_for_actions_chunked(
                 .or_default()
                 .push(TraceBlockRow {
                     action_id,
-                    action_type: row.get::<String>(1).map_err(AppError::db)?,
+                    action_type: ActionType::column(&row, 1)?,
                     block_type: row.get::<String>(2).map_err(AppError::db)?,
                     tool_name: row.get::<Option<String>>(3).map_err(AppError::db)?,
                     tool_call_id: row.get::<Option<String>>(4).map_err(AppError::db)?,
@@ -9744,7 +9760,7 @@ pub async fn post_authors(
         "SELECT a.id, a.participant_id \
          FROM action a \
          JOIN item_current ic ON ic.current_action_id = a.id \
-         WHERE a.space_id = ?1 AND a.action_type IN ({POST_ACTION_TYPES_SQL})"
+         WHERE a.space_id = ?1 AND a.action_type IN ({POST_TYPES_SQL})"
     );
     let mut stmt = conn.prepare(&sql).await.map_err(AppError::db)?;
     let mut rows = stmt
@@ -9870,8 +9886,8 @@ pub async fn list_spaces(
          FROM space s \
          LEFT JOIN space p ON p.id = s.parent_space_id \
          LEFT JOIN action a ON a.space_id = s.id \
-              AND a.action_type IN ({POST_ACTION_TYPES_SQL}) \
-              AND a.status IN ('complete', 'cancelled') \
+              AND a.action_type IN ({POST_TYPES_SQL}) \
+              AND a.status IN ({FINISHED_STATUSES_SQL}) \
               AND NOT EXISTS ( \
                   SELECT 1 FROM action sup WHERE sup.supersedes_action_id = a.id \
               ) \
@@ -9976,14 +9992,14 @@ pub struct SpaceActionRow {
     /// This is what the upstream message header's handle is derived from
     /// (`crate::post_handle`), so a post keeps its handle when edited.
     pub item_id: String,
-    pub action_type: String,
+    pub action_type: ActionType,
     pub participant_id: String,
     pub participant_kind: String,
     /// The author's **effective** label in this space: a referenced global's
     /// per-membership `override_label` when set, else the participant's own.
     /// Rendered into the upstream message header next to the handle.
     pub participant_label: String,
-    pub status: String,
+    pub status: ActionStatus,
     pub text_content: Option<String>,
     pub block_ordinal: Option<i64>,
     /// Creation time of **this generation** (the item's current tip), epoch ms.
@@ -10000,11 +10016,11 @@ fn space_action_row(row: &turso::Row) -> Result<SpaceActionRow, AppError> {
     Ok(SpaceActionRow {
         action_id: row.get::<String>(0).map_err(AppError::db)?,
         item_id: row.get::<String>(1).map_err(AppError::db)?,
-        action_type: row.get::<String>(2).map_err(AppError::db)?,
+        action_type: ActionType::column(row, 2)?,
         participant_id: row.get::<String>(3).map_err(AppError::db)?,
         participant_kind: row.get::<String>(4).map_err(AppError::db)?,
         participant_label: row.get::<String>(9).map_err(AppError::db)?,
-        status: row.get::<String>(5).map_err(AppError::db)?,
+        status: ActionStatus::column(row, 5)?,
         text_content: row.get::<Option<String>>(6).map_err(AppError::db)?,
         block_ordinal: row.get::<Option<i64>>(7).map_err(AppError::db)?,
         created_at: row.get::<i64>(8).map_err(AppError::db)?,
@@ -10045,7 +10061,7 @@ pub async fn get_space_actions_for_context(
              LEFT JOIN content_block cb \
                ON cb.action_id = a.id AND cb.block_type = 'text' \
              WHERE a.space_id = ?1 \
-               AND a.status IN ('complete', 'cancelled') \
+               AND a.status IN ({FINISHED_STATUSES_SQL}) \
              ORDER BY origin.created_at ASC, origin.id ASC, cb.ordinal ASC",
         ))
         .await
@@ -10118,7 +10134,7 @@ pub async fn get_upstream_context(
                  LEFT JOIN content_block cb \
                    ON cb.action_id = a.id AND cb.block_type = 'text' \
                  WHERE a.id = ?1 \
-                   AND a.status IN ('complete', 'cancelled') \
+                   AND a.status IN ({FINISHED_STATUSES_SQL}) \
                  ORDER BY cb.ordinal ASC",
             ))
             .await
@@ -10202,47 +10218,6 @@ async fn reply_antecedent_tip(
 // trace types (request/tool/retrieval/…) are collapsed out here.
 // ---------------------------------------------------------------------------
 
-/// Action types that render as posts in the threaded view. Trace types are
-/// excluded so requests/tool plumbing don't appear as posts. (Widen this as
-/// tool_call/tool_result/error gain a post render.)
-///
-/// `brief` is the post an agent authors directly rather than by inferring it
-/// — the opening post of an agent-spawned sub-space. It is a post on every
-/// axis that matters here (it renders, it is replied to, it notifies, it may
-/// be quoted), so it belongs to this set; what it is not is a human's input or
-/// a model's answer, which is why it is its own type.
-pub const POST_ACTION_TYPES_SQL: &str = "'user_input', 'inference', 'brief'";
-
-/// The same set, for the checks that happen in Rust rather than in SQL — the
-/// reference gate (what a quote may name) and the read-side filters that back
-/// it up. Kept beside [`POST_ACTION_TYPES_SQL`] so the two cannot drift.
-pub const POST_ACTION_TYPES: [&str; 3] = ["user_input", "inference", BRIEF_ACTION_TYPE];
-
-/// The opening post of an agent-spawned sub-space — the only action type this
-/// module writes outside a turn, and written in exactly one place
-/// ([`spawn_subspace_tx`]). Named because planning asks about it by name (a
-/// brief is the one post that must schedule somebody; see
-/// `crate::Inner::mechanical_plan`), and a rule that spelled the type inline
-/// would be a rule that drifts from the writer.
-pub const BRIEF_ACTION_TYPE: &str = "brief";
-
-/// Action types an **agent** authors as a post. The role split that renders a
-/// transcript for a model is participant-derived (only the responder's own
-/// posts are `assistant`), but the display-side view has no responder to ask,
-/// so it reads this.
-pub const AGENT_POST_ACTION_TYPES: [&str; 2] = ["inference", BRIEF_ACTION_TYPE];
-
-/// Whether an action type is a post an agent authored (see
-/// [`AGENT_POST_ACTION_TYPES`]).
-pub fn is_agent_post_action_type(action_type: &str) -> bool {
-    AGENT_POST_ACTION_TYPES.contains(&action_type)
-}
-
-/// Whether an action type renders as a post.
-pub fn is_post_action_type(action_type: &str) -> bool {
-    POST_ACTION_TYPES.contains(&action_type)
-}
-
 /// The only block type a reference may quote, and the only one any context
 /// query sends upstream. A `thinking` block is a render-side disclosure and a
 /// `tool_use` / `tool_result` block is trace plumbing; neither is transcript.
@@ -10263,7 +10238,7 @@ pub struct PostActionRow {
     /// liveness-filtered: who wrote a post goes on being named after
     /// retirement.
     pub participant_label: String,
-    pub action_type: String,
+    pub action_type: ActionType,
     pub model: Option<String>,
     pub credits_consumed: Option<i64>,
     /// The upstream stopped this generation at its completion ceiling — the
@@ -10313,7 +10288,7 @@ pub struct AntecedentEdgeRow {
     /// the quotable rule (a post's `text` block and nothing else), applied by
     /// `build_post_tree` when it resolves the snippet. The *edge* still
     /// renders (its existence is public); only the passage is withheld.
-    pub antecedent_action_type: String,
+    pub antecedent_action_type: ActionType,
     pub block_type: Option<String>,
     /// The quoted post's author, as **its own** space names it
     /// (`COALESCE(space_participant.override_label, participant.label)` joined
@@ -10359,8 +10334,8 @@ pub async fn get_space_tree_data(
            AND origin.space_id = ar.space_id AND origin.item_id = ar.item_id \
          WHERE ar.space_id = ?1 \
            AND ar.is_current = 1 \
-           AND ar.status IN ('complete', 'cancelled') \
-           AND ar.action_type IN ({POST_ACTION_TYPES_SQL}) \
+           AND ar.status IN ({FINISHED_STATUSES_SQL}) \
+           AND ar.action_type IN ({POST_TYPES_SQL}) \
          ORDER BY origin.created_at ASC, origin.id ASC"
     );
     let mut stmt = conn.prepare(&action_sql).await.map_err(AppError::db)?;
@@ -10375,7 +10350,7 @@ pub async fn get_space_tree_data(
             item_id: row.get::<String>(1).map_err(AppError::db)?,
             participant_kind: row.get::<String>(2).map_err(AppError::db)?,
             participant_label: row.get::<String>(3).map_err(AppError::db)?,
-            action_type: row.get::<String>(4).map_err(AppError::db)?,
+            action_type: ActionType::column(&row, 4)?,
             model: row.get::<Option<String>>(5).map_err(AppError::db)?,
             credits_consumed: row.get::<Option<i64>>(6).map_err(AppError::db)?,
             truncated: row.get::<i64>(7).map_err(AppError::db)? != 0,
@@ -10392,8 +10367,8 @@ pub async fn get_space_tree_data(
          JOIN action_resolved ar ON ar.action_id = cb.action_id \
          WHERE ar.space_id = ?1 \
            AND ar.is_current = 1 \
-           AND ar.status IN ('complete', 'cancelled') \
-           AND ar.action_type IN ({POST_ACTION_TYPES_SQL}) \
+           AND ar.status IN ({FINISHED_STATUSES_SQL}) \
+           AND ar.action_type IN ({POST_TYPES_SQL}) \
          ORDER BY cb.action_id ASC, cb.ordinal ASC"
     );
     let mut stmt = conn.prepare(&block_sql).await.map_err(AppError::db)?;
@@ -10440,8 +10415,8 @@ pub async fn get_space_tree_data(
          LEFT JOIN content_block qcb ON qcb.id = aa.content_block_id \
          WHERE ar.space_id = ?1 \
            AND ar.is_current = 1 \
-           AND ar.status IN ('complete', 'cancelled') \
-           AND ar.action_type IN ({POST_ACTION_TYPES_SQL}) \
+           AND ar.status IN ({FINISHED_STATUSES_SQL}) \
+           AND ar.action_type IN ({POST_TYPES_SQL}) \
          ORDER BY aa.action_id ASC, aa.ordinal ASC"
     );
     let mut stmt = conn.prepare(&edge_sql).await.map_err(AppError::db)?;
@@ -10462,7 +10437,7 @@ pub async fn get_space_tree_data(
             antecedent_current_action_id: row.get::<Option<String>>(7).map_err(AppError::db)?,
             content_block_id: row.get::<Option<String>>(8).map_err(AppError::db)?,
             block_text: row.get::<Option<String>>(9).map_err(AppError::db)?,
-            antecedent_action_type: row.get::<String>(10).map_err(AppError::db)?,
+            antecedent_action_type: ActionType::column(&row, 10)?,
             block_type: row.get::<Option<String>>(11).map_err(AppError::db)?,
             antecedent_author_label: row.get::<String>(12).map_err(AppError::db)?,
             antecedent_author_kind: row.get::<String>(13).map_err(AppError::db)?,
@@ -10536,8 +10511,8 @@ pub async fn posts_in_space_since(
         "SELECT a.id FROM action a \
          JOIN item_current ic ON ic.current_action_id = a.id \
          WHERE a.space_id = ?1 AND a.rowid > ?2 \
-           AND a.status IN ('complete', 'cancelled') \
-           AND a.action_type IN ({POST_ACTION_TYPES_SQL}) \
+           AND a.status IN ({FINISHED_STATUSES_SQL}) \
+           AND a.action_type IN ({POST_TYPES_SQL}) \
          ORDER BY a.rowid ASC"
     );
     let mut stmt = conn.prepare(&sql).await.map_err(AppError::db)?;
@@ -10584,8 +10559,8 @@ pub async fn last_action_in_space(
     let sql = format!(
         "SELECT a.id FROM action a \
          JOIN item_current ic ON ic.current_action_id = a.id \
-         WHERE a.space_id = ?1 AND a.status IN ('complete', 'cancelled') \
-           AND a.action_type IN ({POST_ACTION_TYPES_SQL}) \
+         WHERE a.space_id = ?1 AND a.status IN ({FINISHED_STATUSES_SQL}) \
+           AND a.action_type IN ({POST_TYPES_SQL}) \
          ORDER BY a.rowid DESC LIMIT 1"
     );
     let mut stmt = conn.prepare(&sql).await.map_err(AppError::db)?;
@@ -10676,7 +10651,10 @@ pub async fn reply_antecedent(
 /// An action's `action_type`. Used by notification planning to refuse to
 /// cascade off a non-post action (a `decision` / `tool_call` / `tool_result`
 /// is not something anyone replies to).
-pub async fn action_type(conn: &Connection, action_id: &str) -> Result<Option<String>, AppError> {
+pub async fn action_type(
+    conn: &Connection,
+    action_id: &str,
+) -> Result<Option<ActionType>, AppError> {
     let mut stmt = conn
         .prepare("SELECT action_type FROM action WHERE id = ?1")
         .await
@@ -10687,7 +10665,7 @@ pub async fn action_type(conn: &Connection, action_id: &str) -> Result<Option<St
         .map_err(AppError::db)?;
     match rows.next().await.map_err(AppError::db)? {
         None => Ok(None),
-        Some(row) => Ok(Some(row.get::<String>(0).map_err(AppError::db)?)),
+        Some(row) => Ok(Some(ActionType::column(&row, 0)?)),
     }
 }
 
@@ -10785,11 +10763,11 @@ pub async fn agent_cascade_depth(conn: &Connection, action_id: &str) -> Result<i
 /// Returns all action IDs in a space with terminal status, ordered by created_at.
 pub async fn space_action_ids(conn: &Connection, space_id: &str) -> Result<Vec<String>, AppError> {
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT id FROM action \
-             WHERE space_id = ?1 AND status IN ('complete', 'cancelled') \
-             ORDER BY created_at ASC",
-        )
+             WHERE space_id = ?1 AND status IN ({FINISHED_STATUSES_SQL}) \
+             ORDER BY created_at ASC"
+        ))
         .await
         .map_err(AppError::db)?;
     let mut rows = stmt
@@ -11180,7 +11158,7 @@ pub struct SpendTrailRow {
     pub duration_ms: Option<i64>,
     pub attempt_number: i64,
     pub action_id: Option<String>,
-    pub action_type: Option<String>,
+    pub action_type: Option<ActionType>,
     pub model: Option<String>,
     pub credits_consumed: Option<i64>,
     pub intent: Option<String>,
@@ -11220,7 +11198,11 @@ pub async fn list_spend_trail(
             duration_ms: row.get::<Option<i64>>(7).map_err(AppError::db)?,
             attempt_number: row.get::<i64>(8).map_err(AppError::db)?,
             action_id: row.get::<Option<String>>(9).map_err(AppError::db)?,
-            action_type: row.get::<Option<String>>(10).map_err(AppError::db)?,
+            action_type: row
+                .get::<Option<String>>(10)
+                .map_err(AppError::db)?
+                .map(|word| ActionType::parse(&word))
+                .transpose()?,
             model: row.get::<Option<String>>(11).map_err(AppError::db)?,
             credits_consumed: row.get::<Option<i64>>(12).map_err(AppError::db)?,
             intent: row.get::<Option<String>>(13).map_err(AppError::db)?,
@@ -12065,7 +12047,7 @@ mod tests {
             annotation: None,
             delegation_end: None,
             block_text: Some("text".into()),
-            antecedent_action_type: "user_input".into(),
+            antecedent_action_type: ActionType::UserInput,
             block_type: Some("text".into()),
             antecedent_author_label: "Ada".into(),
         }
@@ -12088,9 +12070,14 @@ mod tests {
         assert!(!thinking.is_quotable(), "only a post's text may be quoted");
         assert!(thinking.has_range());
 
-        for action_type in ["tool_call", "decision", "memory", "checkpoint"] {
+        for action_type in [
+            ActionType::ToolCall,
+            ActionType::Decision,
+            ActionType::Memory,
+            ActionType::Checkpoint,
+        ] {
             let non_post = ReferenceEdgeRow {
-                antecedent_action_type: action_type.into(),
+                antecedent_action_type: action_type,
                 ..quoting_edge()
             };
             assert!(!non_post.is_quotable(), "{action_type}");
@@ -12906,20 +12893,13 @@ mod tests {
             conn,
             &ActionEntry {
                 id: action_id.clone(),
-                space_id: space_id.to_string(),
-                participant_id: participant_id.to_string(),
                 item_id: uuid::Uuid::now_v7().to_string(),
-                supersedes_action_id: None,
-                action_type: "user_input".to_string(),
-                status: "complete".to_string(),
-                intent: None,
-                model: None,
-                input_tokens: None,
-                output_tokens: None,
-                credits_consumed: None,
-                truncated: false,
-                resumable: false,
-                created_at,
+                ..ActionEntry::new(
+                    ActionType::UserInput,
+                    space_id.to_string(),
+                    participant_id.to_string(),
+                    created_at,
+                )
             },
         )
         .await
@@ -13183,20 +13163,14 @@ mod tests {
             conn,
             &ActionEntry {
                 id: action_id.clone(),
-                space_id: space_id.to_string(),
-                participant_id: participant_id.to_string(),
                 item_id: item_id.to_string(),
                 supersedes_action_id: supersedes.map(str::to_string),
-                action_type: "inference".to_string(),
-                status: "complete".to_string(),
-                intent: None,
-                model: None,
-                input_tokens: None,
-                output_tokens: None,
-                credits_consumed: None,
-                truncated: false,
-                resumable: false,
-                created_at,
+                ..ActionEntry::new(
+                    ActionType::Inference,
+                    space_id.to_string(),
+                    participant_id.to_string(),
+                    created_at,
+                )
             },
         )
         .await
@@ -13233,20 +13207,14 @@ mod tests {
             conn,
             &ActionEntry {
                 id: action_id.clone(),
-                space_id: space_id.to_string(),
-                participant_id: participant_id.to_string(),
                 item_id: item_id.to_string(),
                 supersedes_action_id: supersedes.map(str::to_string),
-                action_type: "inference".to_string(),
-                status: "complete".to_string(),
-                intent: None,
-                model: None,
-                input_tokens: None,
-                output_tokens: None,
-                credits_consumed: None,
-                truncated: false,
-                resumable: false,
-                created_at,
+                ..ActionEntry::new(
+                    ActionType::Inference,
+                    space_id.to_string(),
+                    participant_id.to_string(),
+                    created_at,
+                )
             },
         )
         .await
@@ -13417,7 +13385,7 @@ mod tests {
                     annotation: None,
                     delegation_end: None,
                     block_text: None,
-                    antecedent_action_type: "user_input".into(),
+                    antecedent_action_type: ActionType::UserInput,
                     antecedent_author_label: "User".into(),
                     block_type: None,
                 }],
@@ -13459,7 +13427,7 @@ mod tests {
                     annotation: Some("a note".into()),
                     delegation_end: Some(DelegationEnd::Concluded { truncated: true }),
                     block_text: None,
-                    antecedent_action_type: "user_input".into(),
+                    antecedent_action_type: ActionType::UserInput,
                     antecedent_author_label: "User".into(),
                     block_type: None,
                 }],
@@ -13563,20 +13531,15 @@ mod tests {
             &conn,
             &ActionEntry {
                 id: uuid::Uuid::now_v7().to_string(),
-                space_id: "room".to_string(),
-                participant_id: user.clone(),
                 item_id,
                 supersedes_action_id: Some(second),
-                action_type: "inference".to_string(),
-                status: "error".to_string(),
-                intent: None,
-                model: None,
-                input_tokens: None,
-                output_tokens: None,
-                credits_consumed: None,
-                truncated: false,
-                resumable: false,
-                created_at: 4_000,
+                status: ActionStatus::Error,
+                ..ActionEntry::new(
+                    ActionType::Inference,
+                    "room".to_string(),
+                    user.clone(),
+                    4_000,
+                )
             },
         )
         .await
@@ -13757,20 +13720,19 @@ mod tests {
                 conn,
                 &ActionEntry {
                     id: id.to_string(),
-                    space_id: "space-t".to_string(),
-                    participant_id: participant.to_string(),
                     item_id: item.to_string(),
                     supersedes_action_id: supersedes.map(String::from),
-                    action_type: ty.to_string(),
-                    status: "complete".to_string(),
-                    intent: None,
-                    model: model.map(String::from),
-                    input_tokens: None,
-                    output_tokens: None,
-                    credits_consumed: credits,
-                    truncated: false,
-                    resumable: false,
-                    created_at: at,
+                    generation: model.map(|m| Generation {
+                        model: m.to_string(),
+                        credits_consumed: credits,
+                        ..Generation::default()
+                    }),
+                    ..ActionEntry::new(
+                        ActionType::parse(ty).unwrap(),
+                        "space-t".to_string(),
+                        participant.to_string(),
+                        at,
+                    )
                 },
             )
             .await
@@ -14145,20 +14107,14 @@ mod tests {
 
         let entry = |id: &str, supersedes: Option<&str>| ActionEntry {
             id: id.to_string(),
-            space_id: "space-r".to_string(),
-            participant_id: p.clone(),
             item_id: "item-1".to_string(),
             supersedes_action_id: supersedes.map(String::from),
-            action_type: "user_input".to_string(),
-            status: "complete".to_string(),
-            intent: None,
-            model: None,
-            input_tokens: None,
-            output_tokens: None,
-            credits_consumed: None,
-            truncated: false,
-            resumable: false,
-            created_at: 1_000,
+            ..ActionEntry::new(
+                ActionType::UserInput,
+                "space-r".to_string(),
+                p.clone(),
+                1_000,
+            )
         };
 
         insert_action(&conn, &entry("a1", None)).await.unwrap();
@@ -14252,20 +14208,16 @@ mod tests {
             conn,
             &ActionEntry {
                 id: "act-1".into(),
-                space_id: "space-1".into(),
-                participant_id: agent,
                 item_id: "item-1".into(),
-                supersedes_action_id: None,
-                action_type: "inference".into(),
-                status: "complete".into(),
                 intent: Some("answer".into()),
-                model: Some("gemma4-31b".into()),
-                input_tokens: Some(120),
-                output_tokens: Some(480),
-                credits_consumed: Some(700),
-                truncated: false,
-                resumable: false,
-                created_at: 2_200,
+                generation: Some(Generation {
+                    model: "gemma4-31b".into(),
+                    input_tokens: Some(120),
+                    output_tokens: Some(480),
+                    credits_consumed: Some(700),
+                    ..Generation::default()
+                }),
+                ..ActionEntry::new(ActionType::Inference, "space-1".into(), agent, 2_200)
             },
         )
         .await
@@ -16898,20 +16850,13 @@ mod tests {
             |id: &str, space: &str, participant: &str, item: &str, kind: &str, ts: i64| {
                 ActionEntry {
                     id: id.into(),
-                    space_id: space.into(),
-                    participant_id: participant.into(),
                     item_id: item.into(),
-                    supersedes_action_id: None,
-                    action_type: kind.into(),
-                    status: "complete".into(),
-                    intent: None,
-                    model: None,
-                    input_tokens: None,
-                    output_tokens: None,
-                    credits_consumed: None,
-                    truncated: false,
-                    resumable: false,
-                    created_at: ts,
+                    ..ActionEntry::new(
+                        ActionType::parse(kind).unwrap(),
+                        space.into(),
+                        participant.into(),
+                        ts,
+                    )
                 }
             };
 
@@ -17147,20 +17092,13 @@ mod tests {
         let mk_action =
             |id: &str, participant: &str, item: &str, kind: &str, ts: i64| ActionEntry {
                 id: id.into(),
-                space_id: "space-tr".into(),
-                participant_id: participant.into(),
                 item_id: item.into(),
-                supersedes_action_id: None,
-                action_type: kind.into(),
-                status: "complete".into(),
-                intent: None,
-                model: None,
-                input_tokens: None,
-                output_tokens: None,
-                credits_consumed: None,
-                truncated: false,
-                resumable: false,
-                created_at: ts,
+                ..ActionEntry::new(
+                    ActionType::parse(kind).unwrap(),
+                    "space-tr".into(),
+                    participant.into(),
+                    ts,
+                )
             };
 
         // Another participant's trace in the same space (must never be loaded
@@ -17395,7 +17333,7 @@ mod tests {
                 if oracle_seen.insert(aid.to_string()) {
                     kept.extend(blocks[idx..end].iter().map(|b| TraceBlockRow {
                         action_id: b.action_id.clone(),
-                        action_type: b.action_type.clone(),
+                        action_type: b.action_type,
                         block_type: b.block_type.clone(),
                         tool_name: b.tool_name.clone(),
                         tool_call_id: b.tool_call_id.clone(),

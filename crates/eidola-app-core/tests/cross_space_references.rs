@@ -983,7 +983,7 @@ fn quoting_a_thinking_block_is_refused() {
             .expect("tree");
         let inference = tree
             .iter()
-            .find(|n| n.action_type == "inference")
+            .find(|n| n.action_type == eidola_app_core::ActionType::Inference)
             .expect("an inference");
         let thinking = inference
             .blocks

@@ -323,7 +323,7 @@ fn a_turn_on_the_real_node_is_answered_directly() {
     assert!(
         actions
             .iter()
-            .filter(|a| a.action_type == "inference")
+            .filter(|a| a.action_type == eidola_app_core::ActionType::Inference)
             .all(|a| a.model_sha256.as_deref() == Some(hash)),
         "the answer records the weights it came from"
     );

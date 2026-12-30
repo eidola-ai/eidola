@@ -214,7 +214,7 @@ fn fixture_user_post(action_id: &str, text: &str) -> PostNode {
             kind: "human".into(),
             label: "user".into(),
         },
-        action_type: "user_input".into(),
+        action_type: eidola_app_core::ActionType::UserInput,
         generation: 0,
         generation_count: 1,
         is_current: true,
@@ -3276,9 +3276,9 @@ fn open_floating_composer_for_target(
             label: if user { "You".into() } else { "kimi".into() },
         },
         action_type: if user {
-            "user_input".into()
+            eidola_app_core::ActionType::UserInput
         } else {
-            "inference".into()
+            eidola_app_core::ActionType::Inference
         },
         generation: 0,
         generation_count: 1,
@@ -3523,9 +3523,9 @@ fn space_composer_dock_shadow_is_stable_cold(cx: &mut TestAppContext) {
             },
         },
         action_type: if role_user {
-            "user_input".into()
+            eidola_app_core::ActionType::UserInput
         } else {
-            "inference".into()
+            eidola_app_core::ActionType::Inference
         },
         generation: 0,
         generation_count: 1,
@@ -3615,7 +3615,7 @@ fn space_resize_above_column_cap_does_not_churn_height_cache(cx: &mut TestAppCon
             kind: "human".into(),
             label: "You".into(),
         },
-        action_type: "user_input".into(),
+        action_type: eidola_app_core::ActionType::UserInput,
         generation: 0,
         generation_count: 1,
         is_current: true,
@@ -5613,7 +5613,7 @@ fn space_cascade_notice_renders_dismisses_and_asks_to_continue(cx: &mut TestAppC
 /// participant and action type, so role resolves to "assistant".
 fn fixture_assistant_post(action_id: &str, text: &str) -> PostNode {
     let mut p = fixture_user_post(action_id, text);
-    p.action_type = "inference".into();
+    p.action_type = eidola_app_core::ActionType::Inference;
     p.participant = PostParticipant {
         kind: "agent".into(),
         label: "kimi-k2".into(),
@@ -5707,9 +5707,9 @@ fn space_composer_edit_arms_caret_scroll_into_view(cx: &mut TestAppContext) {
             label: if user { "You".into() } else { "kimi".into() },
         },
         action_type: if user {
-            "user_input".into()
+            eidola_app_core::ActionType::UserInput
         } else {
-            "inference".into()
+            eidola_app_core::ActionType::Inference
         },
         generation: 0,
         generation_count: 1,
@@ -5821,9 +5821,9 @@ fn space_scrolled_floating_composer_glides_to_its_top_by_the_dock(cx: &mut TestA
             label: if user { "You".into() } else { "kimi".into() },
         },
         action_type: if user {
-            "user_input".into()
+            eidola_app_core::ActionType::UserInput
         } else {
-            "inference".into()
+            eidola_app_core::ActionType::Inference
         },
         generation: 0,
         generation_count: 1,
@@ -7135,7 +7135,7 @@ fn space_persisted_thinking_block_renders_the_disclosure(cx: &mut TestAppContext
 
     let mut reply = fixture_user_post("a2", "The answer.");
     reply.parent_action_id = Some("a1".into());
-    reply.action_type = "inference".into();
+    reply.action_type = eidola_app_core::ActionType::Inference;
     reply.participant = PostParticipant {
         kind: "agent".into(),
         label: "gemma4-31b".into(),

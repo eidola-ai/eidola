@@ -16,7 +16,7 @@
 //! # A block is an item
 //!
 //! Storage mirrors the task-27 branch-summary precedent exactly. A memory block
-//! is an **item**; each revision is a generation ([`db::MEMORY_ACTION_TYPE`],
+//! is an **item**; each revision is a generation ([`crate::ActionType::Memory`],
 //! superseding the item's tip), so the existing generation machinery supplies
 //! append-only revision history, a diffable trail for the inspector, and —
 //! because every generation records its author — a **structural** distinction
@@ -648,26 +648,21 @@ impl Inner {
                 &conn,
                 &db::ActionEntry {
                     id: action_id.clone(),
-                    space_id: residence.clone(),
-                    // The **author** of this generation — which in v1 is always
-                    // the owner, and is the field a later human correction would
-                    // differ in.
-                    participant_id: owner_participant_id.to_string(),
                     item_id: item_id.clone(),
                     supersedes_action_id: supersedes,
-                    action_type: db::MEMORY_ACTION_TYPE.to_string(),
-                    status: "complete".to_string(),
                     // The block's name as of this revision — readable in the
                     // Record without a join. The `memory_block` row is the
                     // authority.
                     intent: Some(name.clone()),
-                    model: None,
-                    input_tokens: None,
-                    output_tokens: None,
-                    credits_consumed: None,
-                    truncated: false,
-                    resumable: false,
-                    created_at: now,
+                    ..db::ActionEntry::new(
+                        crate::ActionType::Memory,
+                        residence.clone(),
+                        // The **author** of this generation — which in v1 is always
+                        // the owner, and is the field a later human correction would
+                        // differ in.
+                        owner_participant_id.to_string(),
+                        now,
+                    )
                 },
             )
             .await?;

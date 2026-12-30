@@ -2151,7 +2151,7 @@ fn probe_post(action_id: &str, text: &str) -> PostNode {
             kind: "human".into(),
             label: "user".into(),
         },
-        action_type: "user_input".into(),
+        action_type: eidola_app_core::ActionType::UserInput,
         generation: 0,
         generation_count: 1,
         is_current: true,
@@ -2846,7 +2846,7 @@ fn stub_spend(request_id: &str) -> SpendTrailEntry {
         duration_ms: Some(742),
         attempt_number: 1,
         action_id: Some("act-1".into()),
-        action_type: Some("inference".into()),
+        action_type: Some(eidola_app_core::ActionType::Inference),
         model: Some("gemma4-31b".into()),
         credits_consumed: Some(950),
         intent: Some("chat".into()),
@@ -8322,7 +8322,7 @@ fn compact_post_metadata_stays_inside_its_row_at_large_type(cx: &mut TestAppCont
         kind: "agent".into(),
         label: selection.clone(),
     };
-    post.action_type = "inference".into();
+    post.action_type = eidola_app_core::ActionType::Inference;
     post.model = Some(selection);
     post.created_at = 1_700_000_000;
     let space = view.read_with(cx, |v, _| v.space().clone());
@@ -10232,13 +10232,13 @@ fn a_brief_offers_no_regenerate_and_an_answer_still_does(cx: &mut TestAppContext
     let space = view.read_with(cx, |v, _| v.space().clone());
 
     let mut brief = probe_post("a1", "Check the tide tables for Friday.");
-    brief.action_type = "brief".into();
+    brief.action_type = eidola_app_core::ActionType::Brief;
     brief.participant = PostParticipant {
         kind: "agent".into(),
         label: "Navigator".into(),
     };
     let mut answer = probe_post("a2", "Low water at 06:12 and 18:41.");
-    answer.action_type = "inference".into();
+    answer.action_type = eidola_app_core::ActionType::Inference;
     answer.parent_action_id = Some("a1".into());
     answer.participant = PostParticipant {
         kind: "agent".into(),
@@ -10330,7 +10330,7 @@ fn a_room_the_reader_only_watches_offers_no_regenerate(cx: &mut TestAppContext) 
     let space = view.read_with(cx, |v, _| v.space().clone());
 
     let mut answer = probe_post("a1", "Low water at 06:12.");
-    answer.action_type = "inference".into();
+    answer.action_type = eidola_app_core::ActionType::Inference;
     answer.participant = PostParticipant {
         kind: "agent".into(),
         label: "Surveyor".into(),
@@ -10429,7 +10429,7 @@ fn a_room_the_reader_belongs_to_keeps_its_verbs(cx: &mut TestAppContext) {
     let space = view.read_with(cx, |v, _| v.space().clone());
 
     let mut answer = probe_post("a1", "Low water at 06:12.");
-    answer.action_type = "inference".into();
+    answer.action_type = eidola_app_core::ActionType::Inference;
     answer.participant = PostParticipant {
         kind: "agent".into(),
         label: "Surveyor".into(),
@@ -10485,7 +10485,7 @@ fn the_acting_gate_converges_and_its_interim_withholds(cx: &mut TestAppContext) 
     let space = view.read_with(cx, |v, _| v.space().clone());
 
     let mut answer = probe_post("a1", "Low water at 06:12.");
-    answer.action_type = "inference".into();
+    answer.action_type = eidola_app_core::ActionType::Inference;
     answer.model = Some("gemma4-31b".into());
     answer.participant = PostParticipant {
         kind: "agent".into(),
@@ -10589,14 +10589,14 @@ fn a_brief_wears_no_backend_and_an_answer_still_does(cx: &mut TestAppContext) {
     let space = view.read_with(cx, |v, _| v.space().clone());
 
     let mut brief = probe_post("a1", "Check the tide tables for Friday.");
-    brief.action_type = "brief".into();
+    brief.action_type = eidola_app_core::ActionType::Brief;
     brief.model = None;
     brief.participant = PostParticipant {
         kind: "agent".into(),
         label: "Navigator".into(),
     };
     let mut answer = probe_post("a2", "Low water at 06:12.");
-    answer.action_type = "inference".into();
+    answer.action_type = eidola_app_core::ActionType::Inference;
     answer.parent_action_id = Some("a1".into());
     answer.model = Some("gemma4-31b".into());
     answer.participant = PostParticipant {
@@ -10715,7 +10715,7 @@ fn a_retained_roster_still_answers_the_acting_gate(cx: &mut TestAppContext) {
     let space = view.read_with(cx, |v, _| v.space().clone());
 
     let mut answer = probe_post("a1", "Low water at 06:12.");
-    answer.action_type = "inference".into();
+    answer.action_type = eidola_app_core::ActionType::Inference;
     answer.model = Some("gemma4-31b".into());
     answer.participant = PostParticipant {
         kind: "agent".into(),
@@ -10856,20 +10856,20 @@ fn a_conversations_turn_states_speak_the_readers_language(cx: &mut TestAppContex
     let space = view.read_with(cx, |v, _| v.space().clone());
 
     let mut answer = probe_post("a1", "Low water at 06:12 and 18:41.");
-    answer.action_type = "inference".into();
+    answer.action_type = eidola_app_core::ActionType::Inference;
     answer.participant = PostParticipant {
         kind: "agent".into(),
         label: "Surveyor".into(),
     };
     let mut second = probe_post("a2", "And high water at 12:26.");
-    second.action_type = "inference".into();
+    second.action_type = eidola_app_core::ActionType::Inference;
     second.parent_action_id = Some("a1".into());
     second.participant = PostParticipant {
         kind: "agent".into(),
         label: "Surveyor".into(),
     };
     let mut third = probe_post("a3", "Springs run through to Sunday, and the range");
-    third.action_type = "inference".into();
+    third.action_type = eidola_app_core::ActionType::Inference;
     third.parent_action_id = Some("a2".into());
     third.participant = PostParticipant {
         kind: "agent".into(),
@@ -11203,7 +11203,7 @@ fn a_post_being_regenerated_keeps_its_node_and_loses_only_its_text(cx: &mut Test
     let space = view.read_with(cx, |v, _| v.space().clone());
 
     let mut answer = probe_post("a1", "Low water at 06:12 and 18:41.");
-    answer.action_type = "inference".into();
+    answer.action_type = eidola_app_core::ActionType::Inference;
     answer.participant = PostParticipant {
         kind: "agent".into(),
         label: "Surveyor".into(),
@@ -12934,12 +12934,12 @@ fn a_cut_off_answer_offers_continue_where_it_can_be_continued(cx: &mut TestAppCo
         label: "Surveyor".into(),
     };
     let mut continuable = probe_post("a1", "The tides are driven by");
-    continuable.action_type = "inference".into();
+    continuable.action_type = eidola_app_core::ActionType::Inference;
     continuable.participant = agent();
     continuable.truncated = true;
     continuable.continuable = true;
     let mut local = probe_post("a2", "A local model's answer that ran out of");
-    local.action_type = "inference".into();
+    local.action_type = eidola_app_core::ActionType::Inference;
     local.parent_action_id = Some("a1".into());
     local.participant = agent();
     local.truncated = true;

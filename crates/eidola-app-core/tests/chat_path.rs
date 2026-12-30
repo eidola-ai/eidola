@@ -380,13 +380,13 @@ fn chat_persists_and_emits() {
             .expect("tree");
         let user_post = tree
             .iter()
-            .find(|n| n.action_type == "user_input")
+            .find(|n| n.action_type == eidola_app_core::ActionType::UserInput)
             .expect("user post");
         assert_eq!(user_post.participant.kind, "human");
         assert_eq!(user_post.participant.label, "User");
         let inference = tree
             .iter()
-            .find(|n| n.action_type == "inference")
+            .find(|n| n.action_type == eidola_app_core::ActionType::Inference)
             .expect("inference post");
         assert_eq!(inference.participant.kind, "agent");
         assert!(!inference.action_id.is_empty());
@@ -1936,7 +1936,7 @@ fn streamed_reasoning_persists_as_a_thinking_block() {
             .expect("space tree");
         let inference = tree
             .iter()
-            .find(|n| n.action_type == "inference")
+            .find(|n| n.action_type == eidola_app_core::ActionType::Inference)
             .expect("the persisted response");
 
         let kinds: Vec<&str> = inference
@@ -1997,7 +1997,7 @@ fn a_delta_carrying_both_reasoning_spellings_is_read_once() {
                 .expect("space tree");
             let inference = tree
                 .iter()
-                .find(|n| n.action_type == "inference")
+                .find(|n| n.action_type == eidola_app_core::ActionType::Inference)
                 .expect("the persisted response");
             assert_eq!(inference.blocks[0].block_type, "thinking");
             assert_eq!(
@@ -2689,12 +2689,12 @@ fn regenerate_replaces_answer_with_a_new_generation() {
             .unwrap();
         let answer = tree
             .iter()
-            .find(|post| post.action_type == "inference")
+            .find(|post| post.action_type == eidola_app_core::ActionType::Inference)
             .unwrap();
         assert_eq!((answer.generation, answer.generation_count), (1, 2));
         let question = tree
             .iter()
-            .find(|post| post.action_type == "user_input")
+            .find(|post| post.action_type == eidola_app_core::ActionType::UserInput)
             .unwrap();
         assert_eq!((question.generation, question.generation_count), (0, 1));
 
@@ -2758,7 +2758,7 @@ fn regenerate_sends_only_upstream_context_at_current_versions() {
         assert_eq!(tree.len(), 4, "u1, i1, u2, i2; got {tree:#?}");
         let u1 = tree[0].action_id.clone();
         let u1_item = tree[0].item_id.clone();
-        assert_eq!(tree[1].action_type, "inference");
+        assert_eq!(tree[1].action_type, eidola_app_core::ActionType::Inference);
         let i1 = tree[1].action_id.clone();
 
         // The header stamp names the post's *current generation*, so the
@@ -3351,7 +3351,7 @@ fn branch_reply_sends_only_its_branch_context() {
             .block_on(core.get_space_tree(first.space_id.clone()))
             .expect("tree");
         assert_eq!(tree.len(), 4, "u1, i1, u2, i2; got {tree:#?}");
-        assert_eq!(tree[1].action_type, "inference");
+        assert_eq!(tree[1].action_type, eidola_app_core::ActionType::Inference);
         let u1_item = tree[0].item_id.clone();
         let i1_item = tree[1].item_id.clone();
         let i1 = tree[1].action_id.clone();
@@ -4546,7 +4546,7 @@ fn a_rejected_tools_field_on_a_spending_backend_settles_both_holds() {
         assert_eq!(
             trail
                 .iter()
-                .filter(|e| e.action_type.as_deref() == Some("inference"))
+                .filter(|e| e.action_type == Some(eidola_app_core::ActionType::Inference))
                 .count(),
             3,
             "one inference per turn — two fixture turns and this one: {trail:?}"
@@ -5114,7 +5114,7 @@ fn the_round_before_the_last_says_it_is() {
             .expect("raw actions");
         let results: Vec<_> = actions
             .iter()
-            .filter(|a| a.action_type == "tool_result")
+            .filter(|a| a.action_type == eidola_app_core::ActionType::ToolResult)
             .collect();
         assert_eq!(results.len(), cap - 1, "no tool ran past the cap");
         // Persisted as sent, so a later turn replays the same bytes.
@@ -5425,7 +5425,7 @@ fn model_emitted_header_is_stripped_before_persisting() {
             .expect("tree");
         let answer = tree
             .iter()
-            .find(|n| n.action_type == "inference")
+            .find(|n| n.action_type == eidola_app_core::ActionType::Inference)
             .expect("inference post");
         let text_block = answer
             .blocks
@@ -7328,7 +7328,7 @@ fn two_round_turn_persists_tool_call_and_result_actions() {
         // Each round is its own priced request, so each round's action carries
         // its own hold.
         assert!(call.credits_consumed.unwrap_or(0) > 0);
-        assert_eq!(call.status, "complete");
+        assert_eq!(call.status, eidola_app_core::ActionStatus::Complete);
 
         // The tool_result action carries the echoed text keyed by call id.
         assert_eq!(tool_result.blocks.len(), 1);
@@ -7884,7 +7884,7 @@ fn a_settlement_that_lands_before_a_failed_round_still_emits_wallet() {
             .block_on(core.test_space_actions(probe_space))
             .expect("raw actions")
             .into_iter()
-            .find(|a| a.action_type == "tool_call")
+            .find(|a| a.action_type == eidola_app_core::ActionType::ToolCall)
             .and_then(|a| a.credits_consumed)
             .expect("round 1 recorded its hold");
 
@@ -7948,7 +7948,7 @@ fn budget_exceeded_mid_loop_fails_with_the_first_round_persisted() {
             .block_on(core.test_space_actions(probe_space))
             .expect("raw actions")
             .into_iter()
-            .find(|a| a.action_type == "tool_call")
+            .find(|a| a.action_type == eidola_app_core::ActionType::ToolCall)
             .and_then(|a| a.credits_consumed)
             .expect("round 1 recorded its hold");
 
@@ -8227,7 +8227,7 @@ fn repeated_reads_of_a_long_post_stay_within_the_rounds_budget() {
             .expect("raw actions");
         let stored: Vec<String> = actions
             .iter()
-            .find(|a| a.action_type == "tool_result")
+            .find(|a| a.action_type == eidola_app_core::ActionType::ToolResult)
             .expect("a tool_result action")
             .blocks
             .iter()
@@ -8293,10 +8293,10 @@ fn invalid_tool_arguments_are_reported_back_to_the_model() {
             .expect("raw actions");
         let tool_result = actions
             .iter()
-            .find(|a| a.action_type == "tool_result")
+            .find(|a| a.action_type == eidola_app_core::ActionType::ToolResult)
             .expect("a tool_result action");
         // The failure is visible in the trail…
-        assert_eq!(tool_result.status, "error");
+        assert_eq!(tool_result.status, eidola_app_core::ActionStatus::Error);
         let text = tool_result.blocks[0]
             .text_content
             .clone()
@@ -8537,7 +8537,7 @@ fn a_tool_rounds_narration_is_replayed_with_its_calls() {
             .expect("raw actions");
         let call = actions
             .iter()
-            .find(|a| a.action_type == "tool_call")
+            .find(|a| a.action_type == eidola_app_core::ActionType::ToolCall)
             .expect("the round");
         let blocks: Vec<(&str, Option<&str>)> = call
             .blocks
@@ -8616,11 +8616,11 @@ fn a_post_after_a_trace_ending_turn_threads_under_the_last_post() {
             .expect("raw actions");
         let first_post = actions
             .iter()
-            .find(|a| a.action_type == "user_input")
+            .find(|a| a.action_type == eidola_app_core::ActionType::UserInput)
             .expect("the original post");
         let follow_up = actions
             .iter()
-            .rfind(|a| a.action_type == "user_input")
+            .rfind(|a| a.action_type == eidola_app_core::ActionType::UserInput)
             .expect("the follow-up post");
         assert_ne!(first_post.id, follow_up.id);
         assert_eq!(
@@ -9645,7 +9645,7 @@ fn a_ceiling_exit_before_any_answer_is_written_and_marked() {
         assert_eq!(tree.len(), 2, "the question and the cut-off answer");
         let post = &tree[1];
         assert_eq!(post.action_id, answer);
-        assert_eq!(post.action_type, "inference");
+        assert_eq!(post.action_type, eidola_app_core::ActionType::Inference);
         assert!(
             post.truncated && post.continuable,
             "marked, and continuable"
@@ -9748,7 +9748,7 @@ fn a_regeneration_cut_off_before_its_answer_keeps_the_old_answer_one_generation_
             .block_on(core.get_space_tree(first.space_id.clone()))
             .expect("tree");
         let answer = tree[1].action_id.clone();
-        assert_eq!(tree[1].action_type, "inference");
+        assert_eq!(tree[1].action_type, eidola_app_core::ActionType::Inference);
         let original = block_text(&tree[1]);
         assert!(!original.is_empty(), "the answer has readable text");
 
@@ -9828,7 +9828,7 @@ fn a_partial_answer_at_the_ceiling_is_kept_and_reported_as_truncated() {
             .block_on(core.get_space_tree(answer.space_id))
             .expect("tree");
         for post in &tree {
-            let expected = post.action_type == "inference";
+            let expected = post.action_type == eidola_app_core::ActionType::Inference;
             assert_eq!(
                 post.truncated, expected,
                 "{} ({}) recorded the wrong ceiling verdict",
@@ -10229,7 +10229,7 @@ fn a_continuation_that_calls_a_tool_continues_as_a_tool_round() {
             .expect("raw actions");
         let round = actions
             .iter()
-            .find(|a| a.action_type == "tool_call")
+            .find(|a| a.action_type == eidola_app_core::ActionType::ToolCall)
             .expect("the continued round's trace");
         let narration: String = round
             .blocks
@@ -10742,7 +10742,7 @@ fn inferences(core: &AppCore, space_id: &str) -> Vec<eidola_app_core::PostNode> 
         .block_on(core.get_space_tree(space_id.to_string()))
         .expect("tree")
         .into_iter()
-        .filter(|n| n.action_type == "inference")
+        .filter(|n| n.action_type == eidola_app_core::ActionType::Inference)
         .collect()
 }
 
@@ -10811,7 +10811,7 @@ fn an_answer_longer_than_its_ceiling_is_continued_to_its_end_and_written_once() 
             .expect("actions");
         let inference = actions
             .iter()
-            .find(|a| a.action_type == "inference")
+            .find(|a| a.action_type == eidola_app_core::ActionType::Inference)
             .expect("the inference");
         let charges: u128 = mock.chat_charges().iter().map(|c| c.expect("a hold")).sum();
         assert_eq!(
@@ -11084,7 +11084,7 @@ fn remember_at_capacity_under_a_hidden_name_is_refused_without_a_trace() {
                         .block_on(core.test_space_actions(s.clone()))
                         .expect("actions")
                 })
-                .filter(|a| a.action_type == "memory")
+                .filter(|a| a.action_type == eidola_app_core::ActionType::Memory)
                 .count()
         };
         let held = memory_actions();
@@ -11267,7 +11267,7 @@ fn an_automatic_continuation_may_end_in_a_tool_round() {
             .expect("actions");
         let call = actions
             .iter()
-            .find(|a| a.action_type == "tool_call")
+            .find(|a| a.action_type == eidola_app_core::ActionType::ToolCall)
             .expect("the tool round");
         assert!(
             call.blocks.iter().any(|b| b.block_type == "thinking"
@@ -13542,7 +13542,9 @@ fn a_non_2xx_body_past_the_read_ceiling_is_refused_too() {
             .block_on(core.get_space_tree(space_id.clone()))
             .expect("tree");
         assert!(
-            !tree.iter().any(|n| n.action_type == "inference"),
+            !tree
+                .iter()
+                .any(|n| n.action_type == eidola_app_core::ActionType::Inference),
             "nothing is written from a fragment"
         );
         let rows = completion_rows(&core);
@@ -13730,7 +13732,7 @@ fn a_local_turn_records_its_models_hash_and_an_unadded_one_is_refused() {
             .block_on(core.test_space_actions(result.space_id))
             .expect("actions")
             .into_iter()
-            .filter(|a| a.action_type == "inference")
+            .filter(|a| a.action_type == eidola_app_core::ActionType::Inference)
             .map(|a| a.model_sha256)
             .collect();
         assert_eq!(recorded, [Some(sha256)]);
@@ -13753,7 +13755,7 @@ fn a_local_turn_records_its_models_hash_and_an_unadded_one_is_refused() {
             .block_on(core.test_space_actions(result.space_id))
             .expect("actions")
             .into_iter()
-            .filter(|a| a.action_type == "inference")
+            .filter(|a| a.action_type == eidola_app_core::ActionType::Inference)
             .map(|a| a.model_sha256)
             .collect();
         assert_eq!(recorded, [Some(chat_harness::ANY_WEIGHTS.to_string())]);
@@ -17204,7 +17206,7 @@ fn a_followed_tag_moves_with_the_catalog_and_the_record_says_which_weights_answe
             .block_on(core.test_space_actions(space))
             .expect("actions")
             .into_iter()
-            .filter(|a| a.action_type == "inference")
+            .filter(|a| a.action_type == eidola_app_core::ActionType::Inference)
             .map(|a| a.model_sha256)
             .collect();
         assert_eq!(
@@ -17779,7 +17781,7 @@ fn a_continuation_is_pinned_to_the_weights_that_wrote_the_partial_answer() {
             .block_on(core.test_space_actions(cut.space_id.clone()))
             .expect("actions")
             .into_iter()
-            .filter(|a| a.action_type == "inference")
+            .filter(|a| a.action_type == eidola_app_core::ActionType::Inference)
             .map(|a| a.model_sha256)
             .collect();
         assert!(
@@ -17881,7 +17883,7 @@ fn continuing_an_earlier_weights_answer_raises_no_update_notice() {
             .block_on(core.test_space_actions(space.clone()))
             .expect("actions")
             .into_iter()
-            .rfind(|a| a.action_type == "inference")
+            .rfind(|a| a.action_type == eidola_app_core::ActionType::Inference)
             .expect("the continued generation");
         assert_eq!(continued.model_sha256.as_deref(), Some(HASH_1));
         assert_eq!(answering(&core, &space).model_notices, vec![]);
@@ -17958,7 +17960,7 @@ fn a_failed_turn_does_not_move_the_last_answers_weights() {
             .block_on(core.test_space_actions(space.clone()))
             .expect("actions")
             .into_iter()
-            .filter(|a| a.action_type == "inference")
+            .filter(|a| a.action_type == eidola_app_core::ActionType::Inference)
             .count();
         assert_eq!(answers, 1, "only the first turn's");
         assert!(
@@ -19827,7 +19829,7 @@ fn inference_hashes(core: &AppCore, space_id: &str) -> Vec<Option<String>> {
         .block_on(core.test_space_actions(space_id.to_string()))
         .expect("actions")
         .into_iter()
-        .filter(|a| a.action_type == "inference")
+        .filter(|a| a.action_type == eidola_app_core::ActionType::Inference)
         .map(|a| a.model_sha256)
         .collect()
 }
@@ -20513,7 +20515,7 @@ fn a_chore_on_a_direct_engine_is_sent_what_its_node_accepts() {
             .block_on(core.test_space_actions(space))
             .expect("actions")
             .into_iter()
-            .filter(|a| a.action_type == "checkpoint")
+            .filter(|a| a.action_type == eidola_app_core::ActionType::Checkpoint)
             .count();
         assert_eq!(summaries, 1, "the summary is written");
     });
@@ -20631,7 +20633,7 @@ fn a_node_padding_without_progress_is_ended_by_the_request_bound() {
                 .block_on(core.test_space_actions(space))
                 .unwrap()
                 .iter()
-                .filter(|a| a.action_type == "checkpoint")
+                .filter(|a| a.action_type == eidola_app_core::ActionType::Checkpoint)
                 .count(),
             0,
             "no summary from a node that never answered"
@@ -20709,7 +20711,11 @@ fn an_archived_turns_failed_summary_still_settles() {
             .runtime()
             .block_on(core.test_space_actions(space))
             .unwrap();
-        assert!(actions.iter().all(|a| a.action_type != "checkpoint"));
+        assert!(
+            actions
+                .iter()
+                .all(|a| a.action_type != eidola_app_core::ActionType::Checkpoint)
+        );
     });
 }
 
@@ -20763,7 +20769,7 @@ fn a_summary_header_timeout_keeps_a_recoverable_spend() {
                     .await
                     .unwrap()
                     .iter()
-                    .all(|a| a.action_type != "checkpoint")
+                    .all(|a| a.action_type != eidola_app_core::ActionType::Checkpoint)
             );
         });
         assert_settled(&core);
@@ -21240,7 +21246,9 @@ fn a_known_prompt_format_refuses_invalid_prompts_before_any_spend_hold() {
             .block_on(core.test_space_actions(space))
             .expect("actions");
         assert!(
-            actions.iter().all(|a| a.action_type != "inference"),
+            actions
+                .iter()
+                .all(|a| a.action_type != eidola_app_core::ActionType::Inference),
             "no inference persisted: {actions:?}"
         );
     });
@@ -21474,10 +21482,20 @@ fn a_tool_round_refused_by_a_known_prompt_format_takes_no_second_hold_and_cleans
             .runtime()
             .block_on(core.test_space_actions(space.clone()))
             .expect("actions");
-        assert!(actions.iter().any(|a| a.action_type == "tool_call"));
-        assert!(actions.iter().any(|a| a.action_type == "tool_result"));
         assert!(
-            actions.iter().all(|a| a.action_type != "inference"),
+            actions
+                .iter()
+                .any(|a| a.action_type == eidola_app_core::ActionType::ToolCall)
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| a.action_type == eidola_app_core::ActionType::ToolResult)
+        );
+        assert!(
+            actions
+                .iter()
+                .all(|a| a.action_type != eidola_app_core::ActionType::Inference),
             "no bogus inference after round 2 preflight refusal"
         );
         let changes = drain(&mut rx);

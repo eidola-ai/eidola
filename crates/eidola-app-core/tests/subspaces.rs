@@ -255,7 +255,7 @@ fn a_spawn_opens_a_titled_room_with_no_human_in_it() {
             .expect("tree");
         assert_eq!(tree.len(), 1, "one post: {tree:?}");
         assert_eq!(tree[0].action_id, out.brief_action_id);
-        assert_eq!(tree[0].action_type, "brief");
+        assert_eq!(tree[0].action_type, eidola_app_core::ActionType::Brief);
         assert_eq!(tree[0].participant.kind, "agent");
         assert_eq!(tree[0].participant.label, "Navigator");
         let raw = core
@@ -1258,8 +1258,8 @@ fn the_brief_notifies_the_sub_agents_and_reaches_their_turn_as_a_post() {
             .block_on(core.get_space_tree(out.space.id))
             .expect("tree");
         assert_eq!(tree.len(), 2, "brief + answer: {tree:?}");
-        assert_eq!(tree[0].action_type, "brief");
-        assert_eq!(tree[1].action_type, "inference");
+        assert_eq!(tree[0].action_type, eidola_app_core::ActionType::Brief);
+        assert_eq!(tree[1].action_type, eidola_app_core::ActionType::Inference);
     });
 }
 
@@ -2121,7 +2121,7 @@ fn a_brief_can_be_neither_edited_nor_regenerated() {
             .block_on(core.get_space_tree(out.space.id))
             .expect("tree");
         assert_eq!(tree.len(), 1);
-        assert_eq!(tree[0].action_type, "brief");
+        assert_eq!(tree[0].action_type, eidola_app_core::ActionType::Brief);
         assert_eq!(tree[0].generation_count, 1);
 
         // And the ordinary cases still work: a human edits their own post, and
@@ -2346,7 +2346,7 @@ fn retiring_an_agent_archives_the_rooms_it_owned_and_keeps_their_transcripts() {
             .block_on(core.get_space_tree(live.space.id.clone()))
             .expect("tree");
         assert_eq!(tree.len(), 1);
-        assert_eq!(tree[0].action_type, "brief");
+        assert_eq!(tree[0].action_type, eidola_app_core::ActionType::Brief);
         assert_eq!(
             core.runtime()
                 .block_on(core.action_location(
@@ -2524,7 +2524,7 @@ fn retiring_an_owner_stops_the_helpers_mid_cascade() {
             .block_on(core.get_space_tree(sub))
             .expect("tree");
         assert_eq!(tree.len(), 1);
-        assert_eq!(tree[0].action_type, "brief");
+        assert_eq!(tree[0].action_type, eidola_app_core::ActionType::Brief);
     });
 }
 
@@ -3424,7 +3424,7 @@ fn the_delegate_tool_opens_a_room_from_the_turn_it_was_called_in() {
             .block_on(core.get_space_tree(room.id.clone()))
             .expect("tree");
         assert_eq!(tree.len(), 1);
-        assert_eq!(tree[0].action_type, "brief");
+        assert_eq!(tree[0].action_type, eidola_app_core::ActionType::Brief);
         assert_eq!(
             tree[0].blocks[0].text.as_deref(),
             Some("Read Friday's tide tables and say when the second high water is.")

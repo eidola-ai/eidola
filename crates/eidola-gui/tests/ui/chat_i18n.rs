@@ -54,11 +54,10 @@ fn post(id: &str, parent: Option<&str>, agent: Option<&str>, text: &str) -> Post
             label: agent.unwrap_or("user").into(),
         },
         action_type: if agent.is_some() {
-            "inference"
+            eidola_app_core::ActionType::Inference
         } else {
-            "user_input"
-        }
-        .into(),
+            eidola_app_core::ActionType::UserInput
+        },
         generation: 0,
         generation_count: 1,
         is_current: true,

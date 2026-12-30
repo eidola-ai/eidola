@@ -929,7 +929,7 @@ mod tests {
             space_title: title.map(str::to_string),
             item_id: "item-1".to_string(),
             participant_label: "Ada".to_string(),
-            action_type: "inference".to_string(),
+            action_type: crate::ActionType::Inference,
             text: text.to_string(),
             created_at: FOLLOWED_AT,
         }

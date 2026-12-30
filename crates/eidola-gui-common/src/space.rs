@@ -36,8 +36,8 @@ use std::sync::Arc;
 use eidola_app_core::changes::ChangeOrigin;
 use eidola_app_core::error::AppError;
 use eidola_app_core::{
-    AppCore, ChatResult, ChatStreamEvent, IncomingReference, NotificationPlan, PostNode,
-    PostReference, PostTrace, ReferenceSpec, SpaceMessage,
+    ActionType, AppCore, ChatResult, ChatStreamEvent, IncomingReference, NotificationPlan,
+    PostNode, PostReference, PostTrace, ReferenceSpec, SpaceMessage,
 };
 use gpui::{AnyWindowHandle, App, Context, EventEmitter, SharedString, Task, WindowId};
 use tokio::sync::{mpsc, oneshot};
@@ -264,10 +264,10 @@ impl ChatMessageView {
     /// not join the reading column, and it must not be quotable (the block
     /// spans that back a selection→quote carry only text blocks).
     pub fn from_post(node: PostNode) -> Self {
-        let role = match node.action_type.as_str() {
-            "user_input" => "user",
-            "inference" => "assistant",
-            "error" => "error",
+        let role = match node.action_type {
+            ActionType::UserInput => "user",
+            ActionType::Inference => "assistant",
+            ActionType::Error => "error",
             // An agent-authored post that was not inferred — today the `brief`
             // that opens a delegated conversation. Its author is an agent, so
             // it belongs in the same column under the same byline; what it is
@@ -277,7 +277,7 @@ impl ChatMessageView {
         .to_string();
         // Mirrors the core's own rule for `regenerate` (an `inference` tip), so
         // the affordance and the refusal cannot disagree.
-        let regenerable = node.action_type == "inference";
+        let regenerable = node.action_type == ActionType::Inference;
         // Concatenate the text blocks, recording each block's span within the
         // joined content (the selection→quote mapping); collect the thinking
         // blocks separately as the disclosure.

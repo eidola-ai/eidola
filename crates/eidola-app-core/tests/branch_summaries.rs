@@ -100,7 +100,7 @@ fn summary_actions(core: &AppCore, space: &str) -> Vec<(String, String)> {
         .block_on(core.test_space_actions(space.to_string()))
         .expect("actions")
         .into_iter()
-        .filter(|a| a.action_type == "checkpoint")
+        .filter(|a| a.action_type == eidola_app_core::ActionType::Checkpoint)
         .map(|a| {
             let text = a
                 .blocks
@@ -898,7 +898,8 @@ fn an_unchanged_branch_is_not_resummarized_and_growth_supersedes() {
             .block_on(core.get_space_tree(fx.space.clone()))
             .expect("tree");
         assert!(
-            tree.iter().all(|n| n.action_type != "checkpoint"),
+            tree.iter()
+                .all(|n| n.action_type != eidola_app_core::ActionType::Checkpoint),
             "a summary is not a post: it collapses out of the render"
         );
     });
