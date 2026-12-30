@@ -186,15 +186,15 @@ pub mod caps {
     /// than the supported GPU's memory ([`super::SUPPORTED_GPU_MEMORY_BYTES`]), as the
     /// node itself refuses a value not less than its device's. What a
     /// deployment may give the pools, beside its weights and the executor's
-    /// own reserve, is [`super::check_resources`]' to say.
+    /// own reserve, is [`super::check_fits`]' to say.
     pub const KV_DEVICE_BYTES: u64 = super::SUPPORTED_GPU_MEMORY_BYTES - 1;
     /// Host memory for the prefix cache's host tier: at most 2 TiB, more than
     /// any VM the platform launches. Whether a sizing leaves the VM room for
-    /// the rest is [`super::check_resources`]' to say.
+    /// the rest is [`super::check_fits`]' to say.
     pub const KV_HOST_BYTES: u64 = 2 << 40;
     /// Blocks per KV group (the `cpu` executor's): the device block tables are `i32`
     /// (`kv::GroupGeometry::validate`). The bytes they cost are
-    /// [`super::check_resources`]' to size.
+    /// [`super::check_fits`]' to size.
     pub const KV_BLOCKS: u32 = i32::MAX as u32;
     /// Sequences per step, which is also the state slots: the sampler's
     /// scratch is rows × the 152,576-entry vocabulary × 4 bytes (625 MB at
@@ -216,7 +216,7 @@ pub mod caps {
     pub const CUDA_DRAFT_TOKENS: u32 = 3;
     /// Admission slots: each may hold a request body of up to
     /// `engine_protocol::MAX_REQUEST_BODY_BYTES` and its parse, which
-    /// [`super::check_resources`] sizes against the VM's memory.
+    /// [`super::check_fits`] sizes against the VM's memory.
     pub const MAX_REQUESTS: u32 = 4096;
 }
 
@@ -240,7 +240,7 @@ pub const SUPPORTED_GPU: &str = "NVIDIA B300 SXM6 AC";
 pub const SUPPORTED_GPU_MEMORY_BYTES: u64 = 287_428_640_768;
 
 /// A GPU the CUDA executor runs on: the name its driver reports and its
-/// device memory as the driver reports it, which [`check_resources`] sizes a
+/// device memory as the driver reports it, which [`check_fits`] sizes a
 /// deployment's device allocations against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SupportedGpu {
@@ -1513,7 +1513,7 @@ fn cuda_windowed_pools_bytes(shape: &Shape, sizing: &Sizing, cache: &CacheConfig
 /// (`cuda::derive_deepseek_host_blocks`): the tier holds one count of blocks
 /// for every group of every device, at least two, so this device's share of
 /// the least tier is two blocks of [`uniform_kv_block_bytes`], whatever
-/// `kv_device_bytes`; [`check_device_resources`] sums the devices' shares.
+/// `kv_device_bytes`; [`check_fits`] sums the devices' shares.
 ///
 /// A shape with a [`Shape::recurrent`] state (Qwen3.8's) or a
 /// [`Shape::sparse_moe`] (Qwen4's) splits the tier by conversation instead
@@ -1560,159 +1560,101 @@ pub fn cuda_kv_host_min_bytes(
     u64::try_from((2 * device).div_ceil(smallest)).unwrap_or(u64::MAX)
 }
 
-/// A sizing aid: whether a VM of `memory_mib` and `gpus` of `gpu` hold what a
-/// configuration allocates, as far as configuration alone fixes it. No pin
-/// check calls it: the platform attests neither the VM's memory nor which GPU
-/// it attaches, and a node sized past its machine refuses to boot or serves
-/// less, which is liveness, not privacy. The node's own boot derivations it
-/// is built from are held equal to it by the node's tests. Host memory holds [`host_memory_bytes`], the prefix cache's host tier
-/// (`kv_host_bytes`, `KV_HOST_BYTES`: page-locked, so it can never be paged
-/// out to make room), plus, for the `cpu` executor, its KV cache
-/// (`KV_BLOCKS` × `KV_BLOCK_SIZE` × [`Shape::kv_bytes_per_position`]). For the
-/// `cuda` executor, which runs on one `gpu` (the deployment's), the VM has a GPU,
-/// `KV_DEVICE_BYTES` holds at least [`cuda_kv_min_bytes`], a non-zero
-/// `KV_HOST_BYTES` at least [`cuda_kv_host_min_bytes`], and
-/// `KV_DEVICE_BYTES` + `weights_bytes` + [`cuda_device_reserve_bytes`] fit
-/// its memory. `weights_bytes` bounds the weights' device
-/// footprint from above: the pack's data size ([`artifact_data_bytes`]),
-/// every file of it, whether the node loads it or not.
-#[allow(clippy::too_many_arguments)]
-pub fn check_resources(
-    shape: &Shape,
-    sizing: &Sizing,
-    cache: &CacheConfig,
-    executor: &ExecutorSettings,
-    kv_host_bytes: u64,
-    weights_bytes: u64,
-    memory_mib: u64,
-    gpus: u64,
-    gpu: &SupportedGpu,
-) -> Result<(), String> {
-    let host_kv = match executor {
-        ExecutorSettings::Cpu { kv_blocks } => u64::from(*kv_blocks)
-            .saturating_mul(u64::from(sizing.kv_block_size))
-            .saturating_mul(shape.kv_bytes_per_position())
-            .saturating_add(shape.recurrent.as_ref().map_or(0, |dims| {
-                recurrent_state_buffers(sizing, cache).saturating_mul(dims.state_image_bytes())
-            }))
-            .saturating_add(shape.sparse_moe.as_ref().map_or(0, |dims| {
-                sparse_moe_state_buffers(sizing, u64::from(*kv_blocks))
-                    .saturating_mul(dims.state_image_bytes())
-            })),
-        ExecutorSettings::Cuda { .. } => 0,
-    };
-    let host = host_memory_bytes(shape, sizing)
-        .saturating_add(host_kv)
-        .saturating_add(kv_host_bytes);
-    let host_limit = memory_mib.saturating_mul(1 << 20);
-    if host > host_limit {
-        return Err(format!(
-            "the node's request pools, block tables, host KV, host tier ({}) and headroom \
-             need {host} bytes, more than the VM's {host_limit} (memory)",
-            env::KV_HOST_BYTES
-        ));
-    }
-    if let ExecutorSettings::Cuda {
-        kv_device_bytes, ..
-    } = executor
-    {
-        if gpus == 0 {
-            return Err("the cuda executor needs a GPU, and the VM has none".into());
-        }
-        let [kv_device_bytes] = kv_device_bytes.for_devices().ok_or_else(|| {
-            format!(
-                "{} names {} budgets; the model runs on one device",
-                env::KV_DEVICE_BYTES,
-                kv_device_bytes.as_slice().len()
-            )
-        })?;
-        let needed = cuda_kv_min_bytes(shape, sizing, cache);
-        if kv_device_bytes < needed {
-            return Err(format!(
-                "{} ({kv_device_bytes}) is less than the {needed} bytes the KV pools need at \
-                 their smallest (one {} sequence, every seat's sliding window, pad blocks)",
-                env::KV_DEVICE_BYTES,
-                env::MAX_MODEL_LEN
-            ));
-        }
-        let host_needed = cuda_kv_host_min_bytes(shape, sizing, cache, kv_device_bytes);
-        if kv_host_bytes > 0 && kv_host_bytes < host_needed {
-            return Err(format!(
-                "{} ({kv_host_bytes}) is less than the {host_needed} bytes that give every KV \
-                 pool two host blocks; 0 is no host tier",
-                env::KV_HOST_BYTES
-            ));
-        }
-        let reserve = cuda_device_reserve_bytes(shape, sizing);
-        let device = kv_device_bytes
-            .saturating_add(weights_bytes)
-            .saturating_add(reserve);
-        if device > gpu.memory_bytes {
-            return Err(format!(
-                "{} ({kv_device_bytes}), the weights ({weights_bytes}) and the executor's \
-                 reserve ({reserve}) need {device} bytes of device memory, more than the \
-                 {}'s {}",
-                env::KV_DEVICE_BYTES,
-                gpu.name,
-                gpu.memory_bytes
-            ));
-        }
-    }
-    Ok(())
+/// The machine a deployment is sized for ([`check_fits`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Machine {
+    pub memory_mib: u64,
+    /// GPUs the VM attaches, each a `gpu`.
+    pub gpus: u64,
+    pub gpu: SupportedGpu,
 }
 
-/// A sizing aid, as [`check_resources`] is (no pin check calls it): whether
-/// a deployment of an architecture split across devices (`devices`, one
-/// [`Shape`] per device, [`crate::architecture::Architecture::devices`]) fits
-/// a VM and its GPUs, as far as configuration alone fixes it: the rule of
-/// [`check_resources`] on every device, with each device's own weights.
+/// Host bytes the `cpu` executor holds for one device's layers: `kv_blocks`
+/// blocks of every KV group, and for a model with recurrent layers its state
+/// pool and seats. It keeps K, V and index keys in f32, twice the BF16 the
+/// [`Shape`] counts, except in the packed entries of
+/// [`Shape::uniform_kv_groups`]. The tag it keeps with each row (8 bytes a
+/// layer and position) is left to [`PROCESS_HEADROOM_BYTES`]. Saturates.
+pub fn cpu_kv_bytes(shape: &Shape, sizing: &Sizing, cache: &CacheConfig, kv_blocks: u32) -> u64 {
+    let blocks = u64::from(kv_blocks);
+    let k = u64::from(sizing.draft_tokens);
+    let drafter = if k > 0 {
+        shape.drafter_kv_bytes_per_position + k * shape.drafter_kv_bytes_per_position_per_depth
+    } else {
+        0
+    };
+    let kv = blocks
+        .saturating_mul(u64::from(sizing.kv_block_size))
+        .saturating_mul(shape.kv_bytes_per_position() + drafter);
+    if !shape.uniform_kv_groups.is_empty() {
+        return kv;
+    }
+    let (tap, states, seat) = if let Some(dims) = &shape.recurrent {
+        (
+            2 * dims.tap_bytes() * k.min(1),
+            recurrent_state_buffers(sizing, cache).saturating_mul(dims.state_image_bytes()),
+            recurrent_seat_bytes(dims, sizing),
+        )
+    } else if let Some(dims) = &shape.sparse_moe {
+        (
+            2 * dims.tap_bytes() * k.min(1),
+            sparse_moe_state_buffers(sizing, blocks).saturating_mul(dims.state_image_bytes()),
+            sparse_moe_seat_bytes(dims, sizing),
+        )
+    } else {
+        (k * shape.drafter_tap_bytes_per_depth, 0, 0)
+    };
+    kv.saturating_mul(2)
+        .saturating_add(blocks.saturating_mul(tap))
+        .saturating_add(states)
+        .saturating_add(u64::from(sizing.max_seqs).saturating_mul(seat))
+}
+
+/// A sizing aid: whether `machine` holds what a configuration allocates, as
+/// far as configuration alone fixes it, for a model whose devices are
+/// `devices` ([`crate::architecture::Architecture::devices`]) and whose
+/// weights pack holds `pack_bytes` ([`artifact_data_bytes`]). No pin check
+/// calls it: the platform attests neither the VM's memory nor which GPU it
+/// attaches, and a node sized past its machine refuses to boot or serves
+/// less, which is liveness, not privacy. The node's own boot derivations it is
+/// built from are held equal to it by the node's tests.
 ///
-/// - The `cuda` executor runs device `d` on GPU `d`, so the VM attaches at
-///   least as many GPUs as there are devices, and `KV_DEVICE_BYTES` names one
-///   budget per device, in device order.
-/// - On device `d`: its budget holds at least [`cuda_kv_min_bytes`] of its
-///   shape, and the budget, [`Shape::weights_bytes`] and
-///   [`cuda_device_reserve_bytes`] of its shape fit `gpu`'s memory.
-/// - The pack's data size (`weights_bytes`, [`artifact_data_bytes`]) is at
-///   most the devices' weights together, so the per-device bounds are bounds
-///   on the weights the deployment pins.
-/// - Host memory holds [`host_memory_bytes`] and the host tier, and a
-///   non-zero tier holds at least the sum over devices of
-///   [`cuda_kv_host_min_bytes`] (every pool of every device two host blocks).
-///
-/// The `cpu` executor runs every device in host memory: the VM holds its KV
-/// pools (`KV_BLOCKS` × `KV_BLOCK_SIZE` × each device's
-/// [`Shape::kv_bytes_per_position`] and drafter bytes), and the weights,
-/// which it does not bound here.
+/// - Host memory holds [`host_memory_bytes`] and the prefix cache's host tier
+///   (`KV_HOST_BYTES`: page-locked, so it can never be paged out to make
+///   room).
+/// - The `cpu` executor runs every device's layers in host memory, which also
+///   holds [`cpu_kv_bytes`] of each. The weights, which it maps, are not
+///   bounded here.
+/// - The `cuda` executor runs device `d` on GPU `d`: the VM attaches at least
+///   as many GPUs as there are devices, and `KV_DEVICE_BYTES` names one budget
+///   per device, in device order. Each budget holds at least
+///   [`cuda_kv_min_bytes`] of its device, and fits the GPU's memory beside the
+///   device's weights and [`cuda_device_reserve_bytes`].
+/// - A device's weights are bounded by its [`Shape::weights_bytes`], which
+///   together must cover the pack; or, for a one-device model that states no
+///   bound, by the whole pack, whether the node loads every file of it or not.
+/// - A non-zero host tier holds at least two host blocks of every pool of
+///   every device ([`cuda_kv_host_min_bytes`]).
 ///
 /// There is no setting for running a device's experts or Engram tables out
 /// of host memory: a deployment places every tensor on its device.
-#[allow(clippy::too_many_arguments)]
-pub fn check_device_resources(
+pub fn check_fits(
     devices: &[Shape],
-    sizing: &Sizing,
-    cache: &CacheConfig,
-    executor: &ExecutorSettings,
-    kv_host_bytes: u64,
-    weights_bytes: u64,
-    memory_mib: u64,
-    gpus: u64,
-    gpu: &SupportedGpu,
+    measured: &MeasuredConfig,
+    machine: &Machine,
+    pack_bytes: u64,
 ) -> Result<(), String> {
+    let MeasuredConfig {
+        sizing,
+        cache,
+        executor,
+        kv_host_bytes,
+        ..
+    } = measured;
+    let kv_host_bytes = *kv_host_bytes;
     let host_kv = match executor {
         ExecutorSettings::Cpu { kv_blocks } => devices.iter().fold(0u64, |sum, d| {
-            let per_position =
-                d.kv_bytes_per_position()
-                    .saturating_add(if sizing.draft_tokens > 0 {
-                        d.drafter_kv_bytes_per_position
-                    } else {
-                        0
-                    });
-            sum.saturating_add(
-                u64::from(*kv_blocks)
-                    .saturating_mul(u64::from(sizing.kv_block_size))
-                    .saturating_mul(per_position),
-            )
+            sum.saturating_add(cpu_kv_bytes(d, sizing, cache, *kv_blocks))
         }),
         ExecutorSettings::Cuda { .. } => 0,
     };
@@ -1724,7 +1666,7 @@ pub fn check_device_resources(
     let host = host_memory_bytes(reading, sizing)
         .saturating_add(host_kv)
         .saturating_add(kv_host_bytes);
-    let host_limit = memory_mib.saturating_mul(1 << 20);
+    let host_limit = machine.memory_mib.saturating_mul(1 << 20);
     if host > host_limit {
         return Err(format!(
             "the node's request pools, block tables, host KV, host tier ({}) and headroom \
@@ -1732,16 +1674,20 @@ pub fn check_device_resources(
             env::KV_HOST_BYTES
         ));
     }
-    let ExecutorSettings::Cuda { .. } = executor else {
+    let ExecutorSettings::Cuda {
+        kv_device_bytes, ..
+    } = executor
+    else {
         return Ok(());
     };
     let n = devices.len();
-    if gpus < n as u64 {
+    if machine.gpus < n as u64 {
         return Err(format!(
-            "the model runs on {n} GPUs, one per device, and the VM attaches {gpus}"
+            "the model runs on {n} GPUs, one per device, and the VM attaches {}",
+            machine.gpus
         ));
     }
-    let budgets = executor.kv_device_budgets();
+    let budgets = kv_device_bytes.as_slice();
     if budgets.len() != n {
         return Err(format!(
             "{} names {} budgets; the model runs on {n} devices, one budget each, in device \
@@ -1753,9 +1699,13 @@ pub fn check_device_resources(
     let mut device_weights = 0u64;
     let mut host_needed = 0u64;
     for (d, (shape, &budget)) in devices.iter().zip(budgets).enumerate() {
-        let weights = shape
-            .weights_bytes
-            .ok_or_else(|| format!("device {d} states no weights bound"))?;
+        // What the executor loads leaves out the drafter's weights when it
+        // does not draft.
+        let (weights, loaded) = match (shape.weights_bytes, device_weights_bytes(shape, sizing)) {
+            (Some(weights), Some(loaded)) => (weights, loaded),
+            _ if n == 1 => (pack_bytes, pack_bytes),
+            _ => return Err(format!("device {d} states no weights bound")),
+        };
         device_weights = device_weights.saturating_add(weights);
         // A block of a pooled group holds whole entries (the executor refuses
         // any other block size).
@@ -1784,23 +1734,21 @@ pub fn check_device_resources(
         host_needed =
             host_needed.saturating_add(cuda_kv_host_min_bytes(shape, sizing, cache, budget));
         let reserve = cuda_device_reserve_bytes(shape, sizing);
-        // What the executor loads: the drafter's weights only when it drafts.
-        let loaded = device_weights_bytes(shape, sizing).unwrap_or(weights);
         let device = budget.saturating_add(loaded).saturating_add(reserve);
-        if device > gpu.memory_bytes {
+        if device > machine.gpu.memory_bytes {
             return Err(format!(
                 "device {d}: its {} budget ({budget}), its weights ({loaded}) and the \
                  executor's reserve ({reserve}) need {device} bytes of device memory, more \
                  than the {}'s {}",
                 env::KV_DEVICE_BYTES,
-                gpu.name,
-                gpu.memory_bytes
+                machine.gpu.name,
+                machine.gpu.memory_bytes
             ));
         }
     }
-    if weights_bytes > device_weights {
+    if pack_bytes > device_weights {
         return Err(format!(
-            "the weights pack holds {weights_bytes} bytes, more than the {device_weights} the \
+            "the weights pack holds {pack_bytes} bytes, more than the {device_weights} the \
              devices' weights bounds allow together"
         ));
     }
@@ -2325,7 +2273,7 @@ pub fn parse_measured(
 /// in device order (a model on one GPU names one), each a positive number of
 /// bytes of at most [`caps::KV_DEVICE_BYTES`], at most as many as
 /// [`CUDA_GPU_COUNTS`] allows GPUs. How many devices the model runs on is its
-/// architecture's ([`check_device_resources`]); the node holds the count to
+/// architecture's ([`check_fits`]); the node holds the count to
 /// its weights.
 pub fn parse_kv_device_bytes(name: &str, text: &str) -> Result<DeviceBudgets, ConfigError> {
     let mut budgets = Vec::new();
@@ -2620,7 +2568,7 @@ pub fn check_shim_paths(paths: &[&str]) -> Result<(), String> {
 /// `gpus`): one to eight, the range Tinfoil's validator accepts
 /// (`tinfoil-config/validation.go`: `gpus must be between 0 and 8`) less the
 /// zero that attaches none. The node computes on one GPU per device of its
-/// architecture (device `d` on GPU `d`; [`check_device_resources`] holds the
+/// architecture (device `d` on GPU `d`; [`check_fits`] holds the
 /// count to at least that); any further GPU a host shape attaches is attested
 /// like the others and left idle, so the count is the platform's shape to
 /// choose, and what protects the deployment is that every attached GPU is
@@ -2796,6 +2744,7 @@ pub fn check_cvm_image(executor: Executor, release: &CvmVersion<'_>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::architecture::Architecture;
 
     #[test]
     fn cache_seconds_are_positive_and_fit_in_milliseconds() {
@@ -2842,6 +2791,34 @@ mod tests {
         }
     }
 
+    /// A measured configuration of the values a fit depends on.
+    fn measured(
+        sizing: &Sizing,
+        cache: &CacheConfig,
+        executor: &ExecutorSettings,
+        kv_host_bytes: u64,
+    ) -> MeasuredConfig {
+        MeasuredConfig {
+            model_id: "m".into(),
+            weights_dir: "/tinfoil/models/weights".into(),
+            weights_sha256: "ab".repeat(32),
+            weights_storage: WeightsStorage::VerifiedReadonly,
+            executor: executor.clone(),
+            bind_addr: "0.0.0.0:8080".parse().unwrap(),
+            sizing: *sizing,
+            cache: *cache,
+            kv_host_bytes,
+        }
+    }
+
+    fn vm(memory_mib: u64, gpus: u64, gpu: SupportedGpu) -> Machine {
+        Machine {
+            memory_mib,
+            gpus,
+            gpu,
+        }
+    }
+
     fn cuda(kv_device_bytes: u64) -> ExecutorSettings {
         cuda_on(&[kv_device_bytes])
     }
@@ -2883,7 +2860,6 @@ mod tests {
     /// Qwen4's 417, not 383.
     #[test]
     fn hybrid_host_tiers_hold_more_conversations_split_by_conversation() {
-        use crate::architecture::Architecture;
         let tier = 112u64 << 30;
         // Conversations of 8,192 positions a tier of `n` blocks and `s` images holds.
         let held = |n: u64, s: u64| (s - 1).min(n * 16 / 8192);
@@ -2947,7 +2923,6 @@ mod tests {
     /// host tier fit the 192 GiB VM; a 171 GiB tier would not.
     #[test]
     fn qwen_fits_one_b200_at_its_whole_context() {
-        use crate::architecture::Architecture;
         let shape = Architecture::Qwen38Dense27B.shape();
         let dims = shape.recurrent.unwrap();
         let sizing = Sizing {
@@ -2973,30 +2948,25 @@ mod tests {
             - 1;
         assert_eq!(blocks * 16 / 10_000, 104, "{blocks}");
         assert!(budget >= cuda_kv_min_bytes(shape, &sizing, &DS_CACHE));
-        let check = |budget: u64, host: u64, gpu: &SupportedGpu| {
-            check_resources(
-                shape,
-                &sizing,
-                &DS_CACHE,
-                &cuda_on(&[budget]),
-                host,
+        let check = |budget: u64, host: u64, gpu: SupportedGpu| {
+            check_fits(
+                core::slice::from_ref(shape),
+                &measured(&sizing, &DS_CACHE, &cuda_on(&[budget]), host),
+                &vm(196_608, 1, gpu),
                 pack,
-                196_608,
-                1,
-                gpu,
             )
         };
-        check(budget, 112 << 30, &SupportedGpu::B200).unwrap();
-        check(budget, 170 << 30, &SupportedGpu::B200).unwrap();
+        check(budget, 112 << 30, SupportedGpu::B200).unwrap();
+        check(budget, 170 << 30, SupportedGpu::B200).unwrap();
         // A 171 GiB tier does not fit beside the node's host memory.
-        let err = check(budget, 171 << 30, &SupportedGpu::B200).unwrap_err();
+        let err = check(budget, 171 << 30, SupportedGpu::B200).unwrap_err();
         assert!(err.contains("(memory)"), "{err}");
         // What the B200 leaves is under 4 GB more.
         let room = SupportedGpu::B200.memory_bytes - pack - reserve;
         assert!(room - budget < 4_000_000_000, "{room}");
-        let err = check(room + 1, 0, &SupportedGpu::B200).unwrap_err();
+        let err = check(room + 1, 0, SupportedGpu::B200).unwrap_err();
         assert!(err.contains("NVIDIA B200"), "{err}");
-        check(room + 1, 0, &SupportedGpu::B300).unwrap();
+        check(room + 1, 0, SupportedGpu::B300).unwrap();
         // At 128 seats the state pool leaves the KV about 150,000 positions.
         let wide = Sizing {
             max_seqs: 128,
@@ -3024,7 +2994,6 @@ mod tests {
     /// headroom); with a 112 GiB host tier that is 147.2 GiB.
     #[test]
     fn qwen4_fits_one_b200_at_128_seats() {
-        use crate::architecture::Architecture;
         let shape = Architecture::Qwen4Moe35BA3B.shape();
         let dims = shape.sparse_moe.unwrap();
         let sizing = Sizing {
@@ -3057,32 +3026,27 @@ mod tests {
         let floor = (budget - 161 * dims.state_image_bytes()) / block - 1;
         assert_eq!(floor * 16 / 100_000, 34, "{floor}");
         assert!(budget >= cuda_kv_min_bytes(shape, &sizing, &DS_CACHE));
-        let check = |budget: u64, host: u64, memory: u64, gpu: &SupportedGpu| {
-            check_resources(
-                shape,
-                &sizing,
-                &DS_CACHE,
-                &cuda_on(&[budget]),
-                host,
+        let check = |budget: u64, host: u64, memory: u64, gpu: SupportedGpu| {
+            check_fits(
+                core::slice::from_ref(shape),
+                &measured(&sizing, &DS_CACHE, &cuda_on(&[budget]), host),
+                &vm(memory, 1, gpu),
                 pack,
-                memory,
-                1,
-                gpu,
             )
         };
         assert_eq!(live_request_bytes(shape, &sizing), 184 << 20);
         assert_eq!(host_memory_bytes(shape, &sizing), 36_000 << 20);
         let tier = 112u64 << 30;
-        check(budget, tier, 262_144, &SupportedGpu::B200).unwrap();
-        check(budget, tier, 150_688, &SupportedGpu::B200).unwrap();
-        let err = check(budget, tier, 150_687, &SupportedGpu::B200).unwrap_err();
+        check(budget, tier, 262_144, SupportedGpu::B200).unwrap();
+        check(budget, tier, 150_688, SupportedGpu::B200).unwrap();
+        let err = check(budget, tier, 150_687, SupportedGpu::B200).unwrap_err();
         assert!(err.contains("(memory)"), "{err}");
         // What the B200 leaves is under 3.3 GB more.
         let room = SupportedGpu::B200.memory_bytes - pack - reserve;
         assert!(room - budget < 3_300_000_000, "{room}");
-        let err = check(room + 1, 0, 262_144, &SupportedGpu::B200).unwrap_err();
+        let err = check(room + 1, 0, 262_144, SupportedGpu::B200).unwrap_err();
         assert!(err.contains("NVIDIA B200"), "{err}");
-        check(room + 1, 0, 262_144, &SupportedGpu::B300).unwrap();
+        check(room + 1, 0, 262_144, SupportedGpu::B300).unwrap();
     }
 
     /// The published text-only pack, bounded: the shards and files of the
@@ -3099,7 +3063,6 @@ mod tests {
     /// 609 blocks with the cache, 225 without.
     #[test]
     fn deepseek_kv_minimum_is_a_sequence_of_banks_beside_every_seats_windows() {
-        use crate::architecture::Architecture;
         let [d0, d1] = Architecture::DeepSeekV41Flash.devices() else {
             panic!()
         };
@@ -3203,7 +3166,6 @@ mod tests {
     /// budget.
     #[test]
     fn deepseek_fits_two_b300s_at_its_whole_window_by_its_step() {
-        use crate::architecture::Architecture;
         let devices = Architecture::DeepSeekV41Flash.devices();
         let [d0, d1] = devices else { panic!() };
         let room = |d: &Shape, s: &Sizing| {
@@ -3212,16 +3174,11 @@ mod tests {
                 - cuda_device_reserve_bytes(d, s) as i128
         };
         let check = |s: &Sizing, budgets: &[u64]| {
-            check_device_resources(
+            check_fits(
                 devices,
-                s,
-                &DS_CACHE,
-                &cuda_on(budgets),
-                0,
+                &measured(s, &DS_CACHE, &cuda_on(budgets), 0),
+                &vm(196_608, 2, SupportedGpu::B300),
                 DS_PACK_BYTES,
-                196_608,
-                2,
-                &SupportedGpu::B300,
             )
         };
         for (draft_tokens, step, room1) in [(0, 8192, 10_233_054_144), (3, 4096, 10_779_355_392)] {
@@ -3308,7 +3265,6 @@ mod tests {
     /// beside its KV budget and the executor's reserve on a 287.4 GB B300.
     #[test]
     fn deepseek_fits_two_b300s_at_a_131072_position_context() {
-        use crate::architecture::Architecture;
         let devices = Architecture::DeepSeekV41Flash.devices();
         let sizing = Sizing {
             max_model_len: 1 << 17,
@@ -3338,16 +3294,11 @@ mod tests {
 
         let memory_mib = 196_608;
         let check = |budgets: &[u64], gpus: u64, pack: u64, host: u64| {
-            check_device_resources(
+            check_fits(
                 devices,
-                &sizing,
-                &DS_CACHE,
-                &cuda_on(budgets),
-                host,
+                &measured(&sizing, &DS_CACHE, &cuda_on(budgets), host),
+                &vm(memory_mib, gpus, SupportedGpu::B300),
                 pack,
-                memory_mib,
-                gpus,
-                &SupportedGpu::B300,
             )
         };
         assert_eq!(check(&[room0, room1], 2, DS_PACK_BYTES, 0), Ok(()));
@@ -3407,16 +3358,11 @@ mod tests {
             kv_block_size: 15,
             ..sizing
         };
-        let err = check_device_resources(
+        let err = check_fits(
             devices,
-            &odd,
-            &DS_CACHE,
-            &cuda_on(&[room0, room1]),
-            0,
+            &measured(&odd, &DS_CACHE, &cuda_on(&[room0, room1]), 0),
+            &vm(memory_mib, 2, SupportedGpu::B300),
             DS_PACK_BYTES,
-            memory_mib,
-            2,
-            &SupportedGpu::B300,
         )
         .unwrap_err();
         assert!(
@@ -3428,16 +3374,11 @@ mod tests {
         let cpu = ExecutorSettings::Cpu { kv_blocks: 64 };
         let per_block = 256 * (534 + 20 * 528 + 356 + 20 * 528 + 3 * 528);
         let host = |mib| {
-            check_device_resources(
+            check_fits(
                 devices,
-                &sizing,
-                &DS_CACHE,
-                &cpu,
+                &measured(&sizing, &DS_CACHE, &cpu, 0),
+                &vm(mib, 0, SupportedGpu::B300),
                 0,
-                0,
-                mib,
-                0,
-                &SupportedGpu::B300,
             )
         };
         // One node reads both devices' output: DeepSeek-V4.1's reading.
@@ -3578,16 +3519,11 @@ mod tests {
         };
         let kv = cuda(64 << 30);
         assert!(
-            check_resources(
-                FLASH,
-                &sizing,
-                &cache,
-                &kv,
-                0,
-                FIXTURE_PACK,
-                65_536,
-                8,
-                &SupportedGpu::B300
+            check_fits(
+                core::slice::from_ref(FLASH),
+                &measured(&sizing, &cache, &kv, 0),
+                &vm(65_536, 8, SupportedGpu::B300),
+                FIXTURE_PACK
             )
             .is_ok()
         );
@@ -3638,75 +3574,50 @@ mod tests {
         );
         // Three requests, the headroom and the tables fit 8 GiB; four do not.
         assert!(
-            check_resources(
-                FLASH,
-                &near(3),
-                &cache,
-                &kv,
-                0,
-                FIXTURE_PACK,
-                8192,
-                8,
-                &SupportedGpu::B300
+            check_fits(
+                core::slice::from_ref(FLASH),
+                &measured(&near(3), &cache, &kv, 0),
+                &vm(8192, 8, SupportedGpu::B300),
+                FIXTURE_PACK
             )
             .is_ok()
         );
         assert!(
-            check_resources(
-                FLASH,
-                &near(4),
-                &cache,
-                &kv,
-                0,
-                FIXTURE_PACK,
-                8192,
-                8,
-                &SupportedGpu::B300
+            check_fits(
+                core::slice::from_ref(FLASH),
+                &measured(&near(4), &cache, &kv, 0),
+                &vm(8192, 8, SupportedGpu::B300),
+                FIXTURE_PACK
             )
             .is_err()
         );
         // Near the limit: eight preparation slots and 374 live requests fit 64
         // GiB; 375 do not.
         assert!(
-            check_resources(
-                FLASH,
-                &near(374),
-                &cache,
-                &kv,
-                0,
-                FIXTURE_PACK,
-                65_536,
-                8,
-                &SupportedGpu::B300
+            check_fits(
+                core::slice::from_ref(FLASH),
+                &measured(&near(374), &cache, &kv, 0),
+                &vm(65_536, 8, SupportedGpu::B300),
+                FIXTURE_PACK
             )
             .is_ok()
         );
         assert!(
-            check_resources(
-                FLASH,
-                &near(375),
-                &cache,
-                &kv,
-                0,
-                FIXTURE_PACK,
-                65_536,
-                8,
-                &SupportedGpu::B300
+            check_fits(
+                core::slice::from_ref(FLASH),
+                &measured(&near(375), &cache, &kv, 0),
+                &vm(65_536, 8, SupportedGpu::B300),
+                FIXTURE_PACK
             )
             .is_err()
         );
         // The cuda executor needs a GPU.
         assert!(
-            check_resources(
-                FLASH,
-                &sizing,
-                &cache,
-                &kv,
-                0,
-                FIXTURE_PACK,
-                65_536,
-                0,
-                &SupportedGpu::B300
+            check_fits(
+                core::slice::from_ref(FLASH),
+                &measured(&sizing, &cache, &kv, 0),
+                &vm(65_536, 0, SupportedGpu::B300),
+                FIXTURE_PACK
             )
             .is_err()
         );
@@ -3718,16 +3629,11 @@ mod tests {
             ..sizing
         };
         assert!(
-            check_resources(
-                FLASH,
-                &tables,
-                &cache,
-                &kv,
-                0,
-                FIXTURE_PACK,
-                16_384,
-                8,
-                &SupportedGpu::B300
+            check_fits(
+                core::slice::from_ref(FLASH),
+                &measured(&tables, &cache, &kv, 0),
+                &vm(16_384, 8, SupportedGpu::B300),
+                FIXTURE_PACK
             )
             .is_err()
         );
@@ -3735,33 +3641,105 @@ mod tests {
         // are 3.4 TiB.
         let cpu = |kv_blocks| ExecutorSettings::Cpu { kv_blocks };
         assert!(
-            check_resources(
-                FLASH,
-                &sizing,
-                &cache,
-                &cpu(1024),
-                0,
-                FIXTURE_PACK,
-                65_536,
-                0,
-                &SupportedGpu::B300
+            check_fits(
+                core::slice::from_ref(FLASH),
+                &measured(&sizing, &cache, &cpu(1024), 0),
+                &vm(65_536, 0, SupportedGpu::B300),
+                FIXTURE_PACK
             )
             .is_ok()
         );
         assert!(
-            check_resources(
-                FLASH,
-                &sizing,
-                &cache,
-                &cpu(1 << 20),
-                0,
-                FIXTURE_PACK,
-                65_536,
-                0,
-                &SupportedGpu::B300
+            check_fits(
+                core::slice::from_ref(FLASH),
+                &measured(&sizing, &cache, &cpu(1 << 20), 0),
+                &vm(65_536, 0, SupportedGpu::B300),
+                FIXTURE_PACK
             )
             .is_err()
         );
+    }
+
+    /// The cpu executor's host memory: K, V and taps in f32, and a recurrent
+    /// model's state pool and seats, each with and without drafting.
+    #[test]
+    fn the_cpu_executors_pools_are_counted_as_it_keeps_them() {
+        let sizing = Sizing {
+            kv_block_size: 16,
+            max_model_len: 16_384,
+            max_seqs: 4,
+            max_batched_tokens: 512,
+            max_prefill_chunk: 512,
+            draft_tokens: 0,
+            max_requests: 8,
+        };
+        let drafting = Sizing {
+            draft_tokens: 3,
+            ..sizing
+        };
+        let off = CacheConfig {
+            enabled: false,
+            ..DS_CACHE
+        };
+        let kv = |a: Architecture, s: &Sizing, c: &CacheConfig| {
+            cpu_kv_bytes(&a.devices()[0], s, c, 4097)
+        };
+        // MiMo: 222,720 BF16 bytes a position, and for each draft depth 5,120
+        // more and a tap of 4,096 f32 a block.
+        let mimo = Architecture::MimoV26Flash;
+        assert_eq!(kv(mimo, &sizing, &off), 4097 * 16 * 2 * 222_720);
+        assert_eq!(
+            kv(mimo, &drafting, &off),
+            4097 * (16 * 2 * (222_720 + 3 * 5_120) + 3 * 16_384)
+        );
+        // Qwen3.5-2B: 12,288 BF16 bytes a position, 9 state buffers (21 with
+        // the cache), and 4 seats; drafting, 2,048 bytes a position more and a
+        // tap of 2,048 f32.
+        let qwen = Architecture::Qwen35Dense2B;
+        let dims = &crate::architecture::QWEN35_2B_DIMS;
+        let image = dims.state_image_bytes();
+        let seats = |s: &Sizing| 4 * recurrent_seat_bytes(dims, s);
+        assert_eq!(
+            kv(qwen, &sizing, &off),
+            4097 * 16 * 2 * 12_288 + 9 * image + seats(&sizing)
+        );
+        assert_eq!(
+            kv(qwen, &drafting, &DS_CACHE),
+            4097 * (16 * 2 * (12_288 + 2_048) + 2_048 * 4) + 21 * image + seats(&drafting)
+        );
+        // Qwen4: 21 state buffers (a base a seat, a margin of 16, the zero).
+        let qwen4 = Architecture::Qwen4Moe35BA3B;
+        let shape = &qwen4.devices()[0];
+        let dims = &crate::architecture::QWEN4_35B_A3B_DIMS;
+        assert_eq!(
+            kv(qwen4, &sizing, &off),
+            4097 * 16 * 2 * shape.kv_bytes_per_position()
+                + 21 * dims.state_image_bytes()
+                + 4 * sparse_moe_seat_bytes(dims, &sizing)
+        );
+    }
+
+    /// A one-device model without a weights bound is bounded by its pack; a
+    /// model split across devices states one for each.
+    #[test]
+    fn a_split_model_states_its_weights() {
+        let sizing = Sizing {
+            max_model_len: 1 << 17,
+            ..ds_sizing()
+        };
+        let devices = [*FLASH, *FLASH];
+        let fits = |devices: &[Shape], budgets: &[u64]| {
+            check_fits(
+                devices,
+                &measured(&sizing, &DS_CACHE, &cuda_on(budgets), 0),
+                &vm(196_608, 2, SupportedGpu::B300),
+                FLASH_PACK,
+            )
+        };
+        let budget = 64 << 30;
+        assert_eq!(fits(&devices[..1], &[budget]), Ok(()));
+        let err = fits(&devices, &[budget, budget]).unwrap_err();
+        assert!(err.contains("device 0 states no weights bound"), "{err}");
     }
 
     #[test]
@@ -3806,16 +3784,11 @@ mod tests {
         }
         let min = cuda_kv_min_bytes(FLASH, &sizing, &cache(true));
         let fits = |bytes| {
-            check_resources(
-                FLASH,
-                &sizing,
-                &cache(true),
-                &cuda(bytes),
-                0,
+            check_fits(
+                core::slice::from_ref(FLASH),
+                &measured(&sizing, &cache(true), &cuda(bytes), 0),
+                &vm(65_536, 1, SupportedGpu::B300),
                 FIXTURE_PACK,
-                65_536,
-                1,
-                &SupportedGpu::B300,
             )
         };
         assert!(fits(min).is_ok());
@@ -3907,16 +3880,11 @@ mod tests {
         let drafting_reserve = cuda_device_reserve_bytes(FLASH, &drafting);
         assert!(cuda_kv_min_bytes(FLASH, &drafting, &cache) < 64 << 30);
         let fits_drafting = |kv: u64| {
-            check_resources(
-                FLASH,
-                &drafting,
-                &cache,
-                &cuda(kv),
-                0,
+            check_fits(
+                core::slice::from_ref(FLASH),
+                &measured(&drafting, &cache, &cuda(kv), 0),
+                &vm(65_536, 8, SupportedGpu::B300),
                 FLASH_PACK,
-                65_536,
-                8,
-                &SupportedGpu::B300,
             )
         };
         assert!(fits_drafting(64 << 30).is_ok());
@@ -3924,16 +3892,11 @@ mod tests {
         assert!(fits_drafting(room).is_ok());
         assert!(fits_drafting(room + 1).is_err());
         let fits = |kv: u64, weights: u64, gpus: u64| {
-            check_resources(
-                FLASH,
-                &sizing,
-                &cache,
-                &cuda(kv),
-                0,
+            check_fits(
+                core::slice::from_ref(FLASH),
+                &measured(&sizing, &cache, &cuda(kv), 0),
+                &vm(65_536, gpus, SupportedGpu::B300),
                 weights,
-                65_536,
-                gpus,
-                &SupportedGpu::B300,
             )
         };
         // A realistic Flash deployment: 64 GiB of KV beside the checkpoint.
@@ -4360,16 +4323,11 @@ mod tests {
         let rest = host_memory_bytes(FLASH, &m.sizing);
         let mib = |bytes: u64| bytes.div_ceil(1 << 20);
         let fits = |host: u64, memory: u64| {
-            check_resources(
-                FLASH,
-                &m.sizing,
-                &m.cache,
-                &m.executor,
-                host,
+            check_fits(
+                core::slice::from_ref(FLASH),
+                &measured(&m.sizing, &m.cache, &m.executor, host),
+                &vm(memory, 8, SupportedGpu::B300),
                 FIXTURE_PACK,
-                memory,
-                8,
-                &SupportedGpu::B300,
             )
         };
         let room = 65_536u64 << 20;
@@ -4632,7 +4590,6 @@ mod tests {
     /// `resources_fit_the_vm_and_gpus` and the deployments' fit tests.
     #[test]
     fn other_shapes_keep_their_pool_sizes() {
-        use crate::architecture::Architecture;
         let mut digest = 0xcbf2_9ce4_8422_2325u64;
         let mut fold = |v: u64| {
             for b in v.to_le_bytes() {

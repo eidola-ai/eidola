@@ -159,9 +159,7 @@ impl core::fmt::Display for Architecture {
 }
 
 /// The numbers an architecture fixes for what a deployment allocates on one
-/// device (`engine_deployment::check_resources`,
-/// `engine_deployment::check_device_resources` and the bounds they are built
-/// from).
+/// device (`engine_deployment::check_fits` and the bounds it is built from).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shape {
     /// KV-cache bytes per position of the global attention layers.
