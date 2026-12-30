@@ -826,7 +826,7 @@ struct ProxyRoute {
     /// The client a keyed request's lineage sends on ([`client_pool`]): its
     /// pooled one while the lineage's key holds, otherwise a fresh one that
     /// binds to the key its request claims. `None` for every other route,
-    /// which builds its own client with an attestation observer.
+    /// which builds its own client.
     turn_client: Option<Arc<client_pool::TurnClient>>,
     /// What a `turn_client` route needs to replace its client.
     keyed_eidola: Option<KeyedEidola>,

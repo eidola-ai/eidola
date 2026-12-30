@@ -222,9 +222,6 @@ pub fn attesting_client_factory(roots: AttestationRoots) -> ClientFactory {
                 inference_base_url: &spec.base_url,
                 trusted_ark_der: roots.trusted_ark_der.as_deref(),
                 trusted_ask_der: roots.trusted_ask_der.as_deref(),
-                snp_min_tcb: None,
-                snp_observer: None,
-                attestation_observer: None,
                 tls_roots: roots.tls_roots.clone(),
             })
             .await

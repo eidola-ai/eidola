@@ -4322,8 +4322,7 @@ impl Inner {
         // integration tests can drive the HTTP paths against a mock upstream.
         // Compiled only under the non-default `test-support` feature, so in a
         // release build the attesting path below is the only path that
-        // *exists*. The attestation observer is simply never invoked on this
-        // client (no enclave to observe).
+        // *exists*.
         #[cfg(feature = "test-support")]
         if let Some(client) = &self.http_override {
             return Ok(client.clone());
@@ -4605,9 +4604,8 @@ impl Inner {
     /// A fresh attested client for a turn's requests to the Eidola gateway
     /// ([`client_pool::TurnClient`]). A turn takes one when its lineage has no
     /// pooled client that may carry its requests, and whenever the one it
-    /// holds stops being able to. It needs no attestation observer: every
-    /// response names the connection that carried it and the attestation that
-    /// connection passed.
+    /// holds stops being able to. Every response names the connection that
+    /// carried it and the attestation that connection passed.
     async fn fresh_turn_client(
         &self,
         eidola: &EidolaResolved,

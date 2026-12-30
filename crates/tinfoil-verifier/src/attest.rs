@@ -71,26 +71,13 @@ pub(crate) struct AttestationCheck {
     attestation_host: String,
     trusted_ark_der: Option<Vec<u8>>,
     trusted_ask_der: Option<Vec<u8>>,
-    /// Per-generation minimum SVNs the SEV-SNP `reported_tcb` must satisfy.
-    /// Also drives the rollback check (`reported_tcb >= committed_tcb`),
-    /// which is structural and not configurable. Unused on TDX backends.
-    snp_policy: sevsnp::SevSnpTcbFloors,
-    /// Optional consumer-provided observer fired for every SEV-SNP
-    /// attestation that completes signature verification (including ones
-    /// the policy then rejects). Unused on TDX backends.
-    snp_observer: Option<sevsnp::SevSnpObserver>,
-    /// Optional consumer-provided observer fired for every successful
-    /// attestation. Same lifecycle as the platform-specific observers.
-    attestation_observer: Option<crate::AttestationObserver>,
 }
 
 impl AttestationCheck {
     /// Build the check a client's configuration describes: its pins
     /// compiled, its host derived from the base URL, the built-in Intel root.
     /// Both transports construct their check here.
-    pub(crate) fn from_config(
-        config: &mut crate::AttestingClientConfig<'_>,
-    ) -> Result<Self, Error> {
+    pub(crate) fn from_config(config: &crate::AttestingClientConfig<'_>) -> Result<Self, Error> {
         Ok(AttestationCheck {
             allowed_measurements: crate::measurement::compile_pins(config.allowed_measurements)?,
             intel_root_der: tdx::INTEL_SGX_ROOT_CA_DER.to_vec(),
@@ -98,9 +85,6 @@ impl AttestationCheck {
             attestation_host: crate::enclave_host(config.inference_base_url),
             trusted_ark_der: config.trusted_ark_der.map(|d| d.to_vec()),
             trusted_ask_der: config.trusted_ask_der.map(|d| d.to_vec()),
-            snp_policy: config.snp_min_tcb.take().unwrap_or_default(),
-            snp_observer: config.snp_observer.take(),
-            attestation_observer: config.attestation_observer.take(),
         })
     }
 
@@ -334,15 +318,7 @@ impl AttestationCheck {
         let ask_serial = sevsnp::cert_serial_from_der(carried_ask_der)?;
         sevsnp_crl::check_revocation_at(crl_der, &ark_x509, &[&vcek_serial, &ask_serial], now)?;
 
-        // Apply the operator-configured TCB policy. The observer fires
-        // *before* we propagate the policy result so consumers see the
-        // full population of observed TCB levels — including ones we
-        // will reject — for metrics and alerting.
-        let (snp_observation, policy_result) = self.snp_policy.evaluate(&report, generation);
-        if let Some(observer) = &self.snp_observer {
-            observer(&snp_observation);
-        }
-        policy_result?;
+        sevsnp::SevSnpTcbPolicy::for_generation(generation).check(&report)?;
 
         let policy = sevsnp::raw_policy(&resolved.report_bytes)?;
         let (observed, matching) =
@@ -362,29 +338,25 @@ impl AttestationCheck {
             check_device_policy(resolved, pin)
         })?;
 
+        let reported_tcb = sevsnp::SevSnpTcbSvns::try_from(report.reported_tcb)?;
+        let committed_tcb = sevsnp::SevSnpTcbSvns::try_from(report.committed_tcb)?;
         tracing::info!(
             measurement = %matched,
             tls_fingerprint = hex::encode(peer_spki),
             generation = %generation,
-            reported_tcb = %snp_observation.reported_tcb,
-            committed_tcb = %snp_observation.committed_tcb,
-            tcb_bucket = snp_observation.as_metric_label(),
+            %reported_tcb,
+            %committed_tcb,
             "SEV-SNP attestation verified for new connection",
         );
 
-        let verified = crate::VerifiedAttestation {
+        Ok(crate::VerifiedAttestation {
             platform: Platform::SevSnp,
             matched_measurement: matched,
             attestation_hash: hex::encode(sha2::Sha256::digest(&resolved.report_bytes)),
             attestation_doc: resolved.report_bytes.clone(),
             pcr_digest,
             peer_spki_hash: hex::encode(peer_spki),
-        };
-        if let Some(observer) = &self.attestation_observer {
-            observer(verified.clone());
-        }
-
-        Ok(verified)
+        })
     }
 
     /// Authenticate a TDX quote with the document's captured Intel
@@ -466,18 +438,14 @@ impl AttestationCheck {
             "TDX attestation verified for new connection",
         );
 
-        let verified = crate::VerifiedAttestation {
+        Ok(crate::VerifiedAttestation {
             platform: Platform::Tdx,
             matched_measurement: matched,
             attestation_hash: hex::encode(sha2::Sha256::digest(&resolved.report_bytes)),
             attestation_doc: resolved.report_bytes.clone(),
             pcr_digest,
             peer_spki_hash: hex::encode(peer_spki),
-        };
-        if let Some(observer) = &self.attestation_observer {
-            observer(verified.clone());
-        }
-        Ok(verified)
+        })
     }
 }
 
@@ -769,7 +737,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
 
     use super::*;
     use crate::measurement::{CompiledPin, compile_pins};
@@ -802,9 +769,6 @@ mod tests {
             attestation_host: "enclave.example".to_string(),
             trusted_ark_der: None,
             trusted_ask_der: None,
-            snp_policy: sevsnp::SevSnpTcbFloors::default(),
-            snp_observer: None,
-            attestation_observer: None,
         }
     }
 
@@ -1303,26 +1267,19 @@ mod tests {
 
     #[test]
     fn authenticated_quote_matching_its_pin_and_report_data_is_accepted() {
-        let seen = Arc::new(Mutex::new(Vec::new()));
         let mut check = check(&[AllowedMeasurement::tdx(crate::measurement::tests::tdx_pin())]);
         check.allowed_measurements[0].expected_gpus = None;
-        let sink = seen.clone();
-        check.attestation_observer = Some(Arc::new(move |att: crate::VerifiedAttestation| {
-            sink.lock().unwrap().push(att);
-        }));
         let doc = resolved(Platform::Tdx, b"quote".to_vec());
-        accept(&check, &doc, &bound_quote(&doc)).expect("accepted");
+        let verified = accept(&check, &doc, &bound_quote(&doc)).expect("accepted");
 
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].platform, Platform::Tdx);
+        assert_eq!(verified.platform, Platform::Tdx);
         let pin = crate::measurement::tests::tdx_pin();
         assert_eq!(
-            seen[0].pcr_digest,
+            verified.pcr_digest,
             format!("{}:{}", pin.mrtd, pin.mrconfigid)
         );
         assert!(
-            matches!(&seen[0].matched_measurement, MatchedMeasurement::Tdx(t) if t.mrtd == pin.mrtd)
+            matches!(&verified.matched_measurement, MatchedMeasurement::Tdx(t) if t.mrtd == pin.mrtd)
         );
     }
 
