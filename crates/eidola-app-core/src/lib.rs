@@ -6390,7 +6390,7 @@ impl Inner {
     /// stranded, nothing is sent. Returns the nonces settled.
     ///
     /// Who asks, and when: a turn for its own hold as it ends
-    /// ([`TurnPrep::try_refund_recovery`]); a request the wallet cannot pay,
+    /// ([`TurnPrep::settle`]); a request the wallet cannot pay,
     /// before it converts or fails ([`Inner::look_for_inputs`]); the
     /// long-lived process at random times
     /// ([`AppCore::start_credential_provisioner`]); and the reader, through
@@ -6422,56 +6422,23 @@ impl Inner {
         }
 
         let eidola = self.eidola_resolved(backend).await?;
-        let base_url = eidola.base_url.as_str();
         let client = self.build_client(&eidola).await?;
         let params = params_from_domain_separator(&self.domain_separator(backend).await?)?;
-        let now = now_ms();
+        let door = RefundDoor {
+            client: &client,
+            base_url: &eidola.base_url,
+            db_conn: &db_conn,
+            params: &params,
+            recovery_timeout: SPEND_RECOVERY_REQUEST_TIMEOUT,
+            now: now_ms(),
+        };
         let mut recovered = Vec::new();
 
         for row in rows {
-            let spend_proof_cbor = row.spend_proof_data;
-
-            let spend_proof = match SpendProof::<ACT_L>::from_cbor(&spend_proof_cbor) {
-                Ok(p) => p,
-                Err(_) => continue,
+            let Some(pending) = PendingSpend::from_row(&row) else {
+                continue;
             };
-            let pre_refund = match PreRefund::from_cbor(&row.pre_refund_data) {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-            let public_key = match PublicKey::from_cbor(&row.public_key_data) {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-
-            let issuer_key_hash = match hex_decode(&row.issuer_key_id) {
-                Ok(h) => h,
-                Err(_) => continue,
-            };
-
-            // The spend exactly as it was presented.
-            let presented =
-                PresentedSpend::new(&issuer_key_hash, &spend_proof_cbor, &row.pre_refund_data);
-            let answer = rt::timeout(
-                SPEND_RECOVERY_REQUEST_TIMEOUT + client.connection_allowance(),
-                recover_refund(&client, base_url, &presented, Some(row.spend_until)),
-            )
-            .await;
-            if let Ok(Ok(refund_obj)) = answer
-                && process_refund(
-                    &refund_obj,
-                    &params,
-                    &spend_proof,
-                    &pre_refund,
-                    &public_key,
-                    &db_conn,
-                    &row.pre_credential_id,
-                    row.generation + 1,
-                    now,
-                )
-                .await
-                .is_ok()
-            {
+            if pending.recover(&door, Some(row.spend_until)).await.is_ok() {
                 // Each successor is durable at its own write.
                 self.bus.emit(Change::Wallet(backend.to_string()));
                 recovered.push(row.nonce);
@@ -10929,13 +10896,17 @@ impl Inner {
             let presented =
                 PresentedSpend::new(&issuer_key_hash, &spend_proof_cbor, &pre_refund_cbor);
             proofs.push((pre_refund_cbor, spend_proof_cbor));
+            let generation = cred.generation + 1;
             inputs.push(SpendInput {
                 cred,
-                public_key,
-                spend_proof,
-                pre_refund,
-                presented,
-                pre_cred_id,
+                pending: PendingSpend {
+                    pre_cred_id,
+                    public_key,
+                    spend_proof,
+                    pre_refund,
+                    presented,
+                    generation,
+                },
                 share,
                 settled: None,
                 _live: live,
@@ -10949,7 +10920,7 @@ impl Inner {
             .zip(&proofs)
             .map(
                 |(input, (pre_refund_cbor, spend_proof_cbor))| db::SpendInputRecord {
-                    id: &input.pre_cred_id,
+                    id: &input.pending.pre_cred_id,
                     credential_nonce: &input.cred.nonce,
                     issuer_key_id: &input.cred.issuer_key_id,
                     data: pre_refund_cbor,
@@ -10992,7 +10963,7 @@ impl Inner {
     /// here ends the turn rather than spending a second credential against an
     /// endpoint that has not settled the first.
     async fn settle_before_next(&self, prep: &mut TurnPrep) -> Result<(), AppError> {
-        if prep.hold.is_settled() || prep.try_refund_recovery().await {
+        if prep.hold.is_settled() || prep.settle(None).await {
             return Ok(());
         }
         Err(AppError::Credential {
@@ -18780,10 +18751,12 @@ pub(crate) struct SpendPrep {
     recovery_timeout: std::time::Duration,
 }
 
-/// One input of a request: the credential it spends, the materials that
-/// mint its successor, and its share of the hold.
-struct SpendInput {
-    cred: db::SpendableCredential,
+/// One credential's spend, sent or about to be: the materials that turn its
+/// refund into its successor credential. Held by the request in flight
+/// ([`SpendInput`]), and read back from the wallet for one that was stranded
+/// ([`Self::from_row`]).
+struct PendingSpend {
+    pre_cred_id: String,
     public_key: PublicKey,
     spend_proof: SpendProof<ACT_L>,
     pre_refund: PreRefund,
@@ -18791,7 +18764,152 @@ struct SpendInput {
     /// [`refund_recovery_key`] of its stored `PreRefund` bytes. Sent with the
     /// spend and with any recovery of it.
     presented: PresentedSpend,
-    pre_cred_id: String,
+    /// The successor's generation.
+    generation: i64,
+}
+
+/// Where a spend's refund is asked for, and where its successor is written.
+struct RefundDoor<'a> {
+    client: &'a crate::transport::Client,
+    base_url: &'a str,
+    db_conn: &'a turso::Connection,
+    params: &'a Params,
+    /// The deadline on one recovery request, over what the client's own
+    /// connections may take.
+    recovery_timeout: std::time::Duration,
+    now: i64,
+}
+
+impl PendingSpend {
+    /// A stranded spend's materials, exactly as they were presented. `None`
+    /// where the stored ones cannot be read.
+    fn from_row(row: &db::SpendingCredentialRow) -> Option<Self> {
+        Some(Self {
+            pre_cred_id: row.pre_credential_id.clone(),
+            public_key: PublicKey::from_cbor(&row.public_key_data).ok()?,
+            spend_proof: SpendProof::<ACT_L>::from_cbor(&row.spend_proof_data).ok()?,
+            pre_refund: PreRefund::from_cbor(&row.pre_refund_data).ok()?,
+            presented: PresentedSpend::new(
+                &hex_decode(&row.issuer_key_id).ok()?,
+                &row.spend_proof_data,
+                &row.pre_refund_data,
+            ),
+            generation: row.generation + 1,
+        })
+    }
+
+    /// Ask the server for this spend's refund, then write its successor and
+    /// return the successor's balance. `spend_until`, when given, is the time
+    /// past which a refund the server still calls provisional is settled on
+    /// ([`recover_refund`]).
+    ///
+    /// **Bounded**: a recovery that does not answer leaves the credential
+    /// `spending` for a later one, exactly as a recovery that failed does,
+    /// rather than holding whatever waits on it for as long as the server
+    /// cares to stall.
+    async fn recover(
+        &self,
+        door: &RefundDoor<'_>,
+        spend_until: Option<i64>,
+    ) -> Result<i64, AppError> {
+        let refund = rt::timeout(
+            door.recovery_timeout + door.client.connection_allowance(),
+            recover_refund(door.client, door.base_url, &self.presented, spend_until),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(AppError::Network {
+                message: "the refund recovery did not answer in time".into(),
+            })
+        })?;
+        self.apply(door, &refund).await
+    }
+
+    /// Write the successor credential a refund object gives, and return its
+    /// balance: decode the refund and verify it against this spend's proof.
+    async fn apply(
+        &self,
+        door: &RefundDoor<'_>,
+        refund: &serde_json::Value,
+    ) -> Result<i64, AppError> {
+        let refund_b64 = refund
+            .get("refund")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| AppError::Credential {
+                message: "missing refund data in response".into(),
+            })?;
+        let refund_key_id = refund
+            .get("issuer_key_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| AppError::Credential {
+                message: "missing issuer_key_id in refund".into(),
+            })?;
+        // A refund is a credential under the spent credential's own key: it is
+        // verified against that key below, and it is stored under that key's id,
+        // never one the response names. A refund naming another key is refused
+        // rather than stored under a label that would misstate when it lapses.
+        let spent_key_id =
+            issuer_key_id_of(
+                &self
+                    .public_key
+                    .to_cbor()
+                    .map_err(|e| AppError::Credential {
+                        message: format!("failed to encode issuer public key: {e}"),
+                    })?,
+            );
+        if refund_key_id != spent_key_id {
+            return Err(AppError::Credential {
+                message: "the refund names a different issuer key from the spent credential's"
+                    .into(),
+            });
+        }
+
+        let refund_cbor = URL_SAFE_NO_PAD
+            .decode(refund_b64)
+            .map_err(|e| AppError::Credential {
+                message: format!("invalid refund base64: {e}"),
+            })?;
+        let refund = Refund::from_cbor(&refund_cbor).map_err(|e| AppError::Credential {
+            message: format!("invalid refund CBOR: {e}"),
+        })?;
+
+        let new_token = self
+            .pre_refund
+            .to_credit_token::<ACT_L>(door.params, &self.spend_proof, &refund, &self.public_key)
+            .map_err(|e| AppError::Credential {
+                message: format!("failed to construct refund credit token: {e:?}"),
+            })?;
+
+        let new_token_cbor = new_token.to_cbor().map_err(|e| AppError::Credential {
+            message: format!("failed to encode new credit token: {e}"),
+        })?;
+        let new_nonce = hex_encode(&new_token.nullifier().to_bytes());
+        let new_credits =
+            scalar_to_credit::<ACT_L>(&new_token.credits()).map_err(|e| AppError::Credential {
+                message: format!("invalid credit amount in refund token: {e}"),
+            })?;
+
+        db::insert_credential(
+            door.db_conn,
+            &new_nonce,
+            &self.pre_cred_id,
+            &spent_key_id,
+            &new_token_cbor,
+            new_credits as i64,
+            self.generation,
+            door.now,
+        )
+        .await?;
+
+        Ok(new_credits as i64)
+    }
+}
+
+/// One input of a request: the credential it spends, the materials that
+/// mint its successor, and its share of the hold.
+struct SpendInput {
+    cred: db::SpendableCredential,
+    pending: PendingSpend,
     /// This input's share of the hold: the whole hold for a lone input, the
     /// credential's whole balance for a drain, the rest for a fill.
     share: u128,
@@ -18807,8 +18925,11 @@ impl SpendPrep {
     /// The `credentials` member's value: one element per input, in input
     /// order.
     pub(crate) fn credentials(&self) -> serde_json::Value {
-        let presented: Vec<&PresentedSpend> =
-            self.inputs.iter().map(|input| &input.presented).collect();
+        let presented: Vec<&PresentedSpend> = self
+            .inputs
+            .iter()
+            .map(|input| &input.pending.presented)
+            .collect();
         PresentedSpend::credentials_of(&presented)
     }
 
@@ -18842,7 +18963,7 @@ impl SpendPrep {
             .inputs
             .iter()
             .filter(|input| input.settled.is_none())
-            .map(|input| input.pre_cred_id.clone())
+            .map(|input| input.pending.pre_cred_id.clone())
             .collect();
         match db::release_unsent_spend(db_conn, &ids).await {
             Ok(_) => {
@@ -18885,6 +19006,14 @@ impl SpendPrep {
     ) -> (usize, Option<AppError>) {
         let inline = inline.and_then(serde_json::Value::as_array);
         let count = self.inputs.len();
+        let door = RefundDoor {
+            client,
+            base_url,
+            db_conn,
+            params: &self.params,
+            recovery_timeout: self.recovery_timeout,
+            now,
+        };
         let was_unsettled = self.inputs.iter().all(|input| input.settled.is_none());
         let mut written = 0;
         let mut first_error = None;
@@ -18892,43 +19021,14 @@ impl SpendPrep {
             if input.settled.is_some() {
                 continue;
             }
-            let refund_obj = match inline {
-                Some(refunds) if refunds.len() == count => Ok(refunds[i].clone()),
+            let applied = match inline {
+                Some(refunds) if refunds.len() == count => {
+                    input.pending.apply(&door, &refunds[i]).await
+                }
                 Some(_) => Err(AppError::Credential {
                     message: "the response's refunds do not answer each input".into(),
                 }),
-                // **Bounded as a stranded hold's recovery is**: a recovery
-                // that does not answer leaves this input `spending` for a later
-                // one, exactly as a recovery that failed does, rather than
-                // holding the request (and what waits on it) for as long as
-                // the server cares to stall.
-                None => rt::timeout(
-                    self.recovery_timeout + client.connection_allowance(),
-                    recover_refund(client, base_url, &input.presented, None),
-                )
-                .await
-                .unwrap_or_else(|_| {
-                    Err(AppError::Network {
-                        message: "the refund recovery did not answer in time".into(),
-                    })
-                }),
-            };
-            let applied = match refund_obj {
-                Ok(refund_obj) => {
-                    process_refund(
-                        &refund_obj,
-                        &self.params,
-                        &input.spend_proof,
-                        &input.pre_refund,
-                        &input.public_key,
-                        db_conn,
-                        &input.pre_cred_id,
-                        input.cred.generation + 1,
-                        now,
-                    )
-                    .await
-                }
-                Err(e) => Err(e),
+                None => input.pending.recover(&door, None).await,
             };
             match applied {
                 Ok(credits) => {
@@ -19535,19 +19635,6 @@ impl TurnPrep {
             .body(stream)
     }
 
-    /// Best-effort refund recovery via `/v1/credentials/refund`, input by
-    /// input. Returns whether every input is now settled — the `Wallet`
-    /// emission for a written successor is [`SpendPrep::settle`]'s, so a
-    /// caller reads this only to decide its own control flow, never to decide
-    /// whether to emit. Always `false` for local turns — there is no spend to
-    /// recover.
-    async fn try_refund_recovery(&mut self) -> bool {
-        if self.hold.spend.is_none() {
-            return false;
-        }
-        self.settle_spend(None).await.is_ok()
-    }
-
     /// Settle the hold of a request whose send failed: **released at no cost
     /// when the request never left** ([`SpendPrep::release_unsent`]), and
     /// otherwise recovered, since the server may have received it. A release
@@ -19568,41 +19655,7 @@ impl TurnPrep {
                 }
             }
         }
-        let _ = self.try_refund_recovery().await;
-    }
-
-    /// [`SpendPrep::settle`] for this turn's spend: `inline` is a response's
-    /// `refunds` array, whose element `i` answers input `i`. `Ok` once every
-    /// input is settled, at once for a turn that spent nothing; inputs that did
-    /// settle stay settled when another fails.
-    ///
-    /// **A settled input emits `Change::Wallet` at its own write**, inside
-    /// [`SpendPrep::settle`]: writing a successor is the durable commit, its
-    /// credential leaves `spending` at that instant, and an exit that returns
-    /// before an emission of its own cannot leave subscribers showing a
-    /// credential as spending when it is not.
-    async fn settle_spend(&mut self, inline: Option<&serde_json::Value>) -> Result<(), AppError> {
-        let client = self.client();
-        let Some(spend) = self.hold.spend.as_mut() else {
-            return Ok(());
-        };
-        let (_, error) = spend
-            .settle(
-                &client,
-                &self.base_url,
-                &self.db_conn,
-                &self.bus,
-                inline,
-                self.now,
-            )
-            .await;
-        match error {
-            Some(e) => Err(e),
-            None if spend.all_settled() => Ok(()),
-            None => Err(AppError::Credential {
-                message: "a spend's input is not settled".into(),
-            }),
-        }
+        self.settle(None).await;
     }
 
     /// Build `request`, tagged for the Record with the turn's backend and
@@ -19730,21 +19783,34 @@ impl TurnPrep {
     /// [`Inner::begin_next_round`]'s last-chance attempt and a later recovery
     /// ([`Inner::recover_stranded_spends`]).
     ///
-    /// Returns whether every input is settled; the `Wallet` emission is
-    /// [`SpendPrep::settle`]'s. A no-op for a turn with no spend.
+    /// `inline` is a response's `refunds` array, whose element `i` answers
+    /// input `i`. Returns whether every input is settled: `false` for a turn
+    /// with no spend, which has none.
+    ///
+    /// **A settled input emits `Change::Wallet` at its own write**, inside
+    /// [`SpendPrep::settle`]: writing a successor is the durable commit, its
+    /// credential leaves `spending` at that instant, and an exit that returns
+    /// before an emission of its own cannot leave subscribers showing a
+    /// credential as spending when it is not.
     async fn settle(&mut self, inline: Option<&serde_json::Value>) -> bool {
-        if self.hold.spend.is_none() {
+        let client = self.client();
+        let Some(spend) = self.hold.spend.as_mut() else {
             return false;
+        };
+        let (_, error) = spend
+            .settle(
+                &client,
+                &self.base_url,
+                &self.db_conn,
+                &self.bus,
+                inline,
+                self.now,
+            )
+            .await;
+        if let (Some(e), Some(_)) = (error, inline) {
+            eprintln!("warning: a turn's in-band refund failed to apply: {e}");
         }
-        match self.settle_spend(inline).await {
-            Ok(()) => true,
-            Err(e) => {
-                if inline.is_some() {
-                    eprintln!("warning: a turn's in-band refund failed to apply: {e}");
-                }
-                false
-            }
-        }
+        spend.all_settled()
     }
 
     /// The nonce of the spending credential, if this turn carries a spend.
@@ -20448,89 +20514,6 @@ impl TurnPrep {
 // ============================================================================
 // Refund processing helpers
 // ============================================================================
-
-/// Apply a refund object to one pending input: decode + verify the refund
-/// against the input's spend proof and write the successor credential,
-/// returning its balance. Called from `SpendPrep::settle` (live requests)
-/// and from the startup wallet recovery (which reconstructs the spend
-/// materials from persisted rows — which is why this stays a free function
-/// taking them piecewise).
-#[allow(clippy::too_many_arguments)]
-async fn process_refund(
-    refund_obj: &serde_json::Value,
-    params: &Params,
-    spend_proof: &SpendProof<ACT_L>,
-    pre_refund: &PreRefund,
-    public_key: &PublicKey,
-    db_conn: &turso::Connection,
-    pre_cred_id: &str,
-    generation: i64,
-    now: i64,
-) -> Result<i64, AppError> {
-    let refund_b64 = refund_obj
-        .get("refund")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| AppError::Credential {
-            message: "missing refund data in response".into(),
-        })?;
-    let refund_key_id = refund_obj
-        .get("issuer_key_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| AppError::Credential {
-            message: "missing issuer_key_id in refund".into(),
-        })?;
-    // A refund is a credential under the spent credential's own key: it is
-    // verified against that key below, and it is stored under that key's id,
-    // never one the response names. A refund naming another key is refused
-    // rather than stored under a label that would misstate when it lapses.
-    let spent_key_id =
-        issuer_key_id_of(&public_key.to_cbor().map_err(|e| AppError::Credential {
-            message: format!("failed to encode issuer public key: {e}"),
-        })?);
-    if refund_key_id != spent_key_id {
-        return Err(AppError::Credential {
-            message: "the refund names a different issuer key from the spent credential's".into(),
-        });
-    }
-
-    let refund_cbor = URL_SAFE_NO_PAD
-        .decode(refund_b64)
-        .map_err(|e| AppError::Credential {
-            message: format!("invalid refund base64: {e}"),
-        })?;
-    let refund = Refund::from_cbor(&refund_cbor).map_err(|e| AppError::Credential {
-        message: format!("invalid refund CBOR: {e}"),
-    })?;
-
-    let new_token = pre_refund
-        .to_credit_token::<ACT_L>(params, spend_proof, &refund, public_key)
-        .map_err(|e| AppError::Credential {
-            message: format!("failed to construct refund credit token: {e:?}"),
-        })?;
-
-    let new_token_cbor = new_token.to_cbor().map_err(|e| AppError::Credential {
-        message: format!("failed to encode new credit token: {e}"),
-    })?;
-    let new_nonce = hex_encode(&new_token.nullifier().to_bytes());
-    let new_credits =
-        scalar_to_credit::<ACT_L>(&new_token.credits()).map_err(|e| AppError::Credential {
-            message: format!("invalid credit amount in refund token: {e}"),
-        })?;
-
-    db::insert_credential(
-        db_conn,
-        &new_nonce,
-        pre_cred_id,
-        &spent_key_id,
-        &new_token_cbor,
-        new_credits as i64,
-        generation,
-        now,
-    )
-    .await?;
-
-    Ok(new_credits as i64)
-}
 
 /// Attempt to recover a refund token from the server via
 /// `POST /v1/credentials/refund`. Returns the refund JSON object

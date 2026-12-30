@@ -3678,7 +3678,7 @@ fn malformed_stream_answer(backend_id: &str, status: u16) -> AppError {
 /// been thrown away. So the filter hands it back and recovery becomes the
 /// fallback for its *absence* — the order the blocking path already keeps.
 /// The object handed back is `RefundInfo` (`{refund, issuer_key_id}`), the
-/// same shape [`process_refund`] reads from a blocking body.
+/// same shape `PendingSpend::apply` reads from a blocking body.
 fn forward_sse_event(event: &[u8], canonical: &str) -> (Vec<u8>, Option<Value>) {
     let Ok(text) = std::str::from_utf8(event) else {
         return (event.to_vec(), None);
@@ -4166,7 +4166,7 @@ mod tests {
     #[test]
     fn an_sse_event_carrying_a_refund_yields_it_and_loses_it() {
         // The server's real terminal event: Eidola's own metadata, with the
-        // refund nested as `RefundInfo` — the shape `process_refund` reads.
+        // refund nested as `RefundInfo` — the shape `PendingSpend::apply` reads.
         let (out, refund) = forward_sse_event(
             br#"data: {"object":"eidola.chat.completion.metadata","id":"x","refunds":[{"refund":"credential-material","issuer_key_id":"ab"}]}"#,
             "m@eidola",
