@@ -3240,28 +3240,6 @@ fn effective_tools(body: &Value) -> &[Value] {
     }
 }
 
-/// Build the upstream request so its header set is **exactly** the allowlist.
-///
-/// "These headers and nothing else" was untrue in three ways at once, and only
-/// one of them was written anywhere: `RequestBuilder::header` **appends**, so
-/// `json()`'s `Content-Type` and the allowlist's became two of them on the
-/// wire; reqwest adds an `Accept: */*` of its own, which on a streaming request
-/// sat beside `Accept: text/event-stream` and left the upstream to choose;
-/// and the client's builder added a `User-Agent`. The claim is not something to
-/// re-audit each time a dependency moves, so the request is **built and then
-/// its headers replaced**: whatever a client or a body helper put there is
-/// cleared, and the enumeration becomes a fact. What hyper adds afterwards is
-/// framing (`Host`, `Content-Length`) — the protocol, not a claim about this
-/// app — and the body is serialized here rather than by `json()` for the same
-/// reason: a helper that sets a header is a second author of the set.
-///
-/// An Eidola spend goes into the body here, in its `credentials` member
-/// ([`crate::body_with_spend`]), onto a copy: `body` is what the Record keeps,
-/// and it never holds a credential. On the way to Eidola's gateway the copy
-/// is padded to its size bucket ([`crate::wire_body`]). A keyed request's
-/// body claims its key as the transport writes it ([`proxy_keyed_body`]),
-/// and so is sent with the `Content-Length` it was sized for: framing, as
-/// hyper's own is, and not part of the set the Record shows.
 /// Send `outbound` on `route`'s client. A direct engine's request is bounded
 /// by this client while it waits for the head, and its answer is not read
 /// unless the connection that carried it attested a pin bound to the weights
@@ -3324,6 +3302,28 @@ fn upstream_failure(route: &ProxyRoute, status: u16, text: &str) -> AppError {
     }
 }
 
+/// Build the upstream request so its header set is **exactly** the allowlist.
+///
+/// "These headers and nothing else" was untrue in three ways at once, and only
+/// one of them was written anywhere: `RequestBuilder::header` **appends**, so
+/// `json()`'s `Content-Type` and the allowlist's became two of them on the
+/// wire; reqwest adds an `Accept: */*` of its own, which on a streaming request
+/// sat beside `Accept: text/event-stream` and left the upstream to choose;
+/// and the client's builder added a `User-Agent`. The claim is not something to
+/// re-audit each time a dependency moves, so the request is **built and then
+/// its headers replaced**: whatever a client or a body helper put there is
+/// cleared, and the enumeration becomes a fact. What hyper adds afterwards is
+/// framing (`Host`, `Content-Length`) — the protocol, not a claim about this
+/// app — and the body is serialized here rather than by `json()` for the same
+/// reason: a helper that sets a header is a second author of the set.
+///
+/// An Eidola spend goes into the body here, in its `credentials` member
+/// ([`crate::body_with_spend`]), onto a copy: `body` is what the Record keeps,
+/// and it never holds a credential. On the way to Eidola's gateway the copy
+/// is padded to its size bucket ([`crate::wire_body`]). A keyed request's
+/// body claims its key as the transport writes it ([`proxy_keyed_body`]),
+/// and so is sent with the `Content-Length` it was sized for: framing, as
+/// hyper's own is, and not part of the set the Record shows.
 fn build_upstream_request(
     route: &ProxyRoute,
     body: &Value,
