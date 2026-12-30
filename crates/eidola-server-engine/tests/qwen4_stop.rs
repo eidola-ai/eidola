@@ -19,16 +19,13 @@ use common::*;
 use eidola_engine::engine::FinishReason as EngineFinish;
 use eidola_engine_chat::qwen4::{self, Qwen4Tokenizer};
 use eidola_engine_chat::{OutputConfig, ToolSchemas};
-use eidola_server_engine::model::{LoadedModel, Served};
-use eidola_server_engine::pipeline::{Decoder, Decoding};
+use eidola_server_engine::model::LoadedModel;
+use eidola_server_engine::pipeline::{Decoder, Decoding, IntoDecoding};
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
 fn tokenizer() -> Arc<Qwen4Tokenizer> {
-    match qwen4_loaded().served() {
-        Served::Qwen4 { tokenizer, .. } => tokenizer.clone(),
-        _ => panic!("the Qwen4 dev model"),
-    }
+    qwen4_loaded().qwen4_tokenizer().clone()
 }
 
 fn special(name: &str) -> u32 {
@@ -73,7 +70,7 @@ struct Out {
 /// `finish`.
 fn decode(
     model: Arc<LoadedModel>,
-    output: Decoding,
+    output: impl IntoDecoding,
     stop: &[&str],
     tokens: &[u32],
     chunks: &[usize],
@@ -120,6 +117,7 @@ fn decode(
 fn qwen4_output(thinks: bool, with_tools: bool) -> Decoding {
     let declared = eidola_engine_chat::json::parse(&tools().to_string()).unwrap();
     Decoding::Qwen4 {
+        tokenizer: tokenizer(),
         thinks,
         tools: with_tools.then(|| qwen4::tool_schemas(Some(&declared)).unwrap()),
     }
@@ -178,7 +176,7 @@ fn output_ids() -> impl Strategy<Value = Vec<u32>> {
             .prop_map(|s| tokenizer().encode_ordinary(s).unwrap()),
         1 => (0u32..248_320)
             .prop_filter("not an end of sequence", |&id| {
-                !qwen4_loaded().eos_token_ids().contains(&id) && id != special("<|im_end|>")
+                !qwen4_loaded().codec().eos_token_ids().contains(&id) && id != special("<|im_end|>")
             })
             .prop_map(|id| vec![id]),
         1 => proptest::sample::select(vec![0xC3u8, 0xA9, 0xF0, 0x9F]).prop_map(|b| vec![byte_id(b)]),
@@ -302,10 +300,7 @@ fn a_stop_reads_as_on_qwen3_8() {
         let read = |stop: &[&str], one_by_one: bool| {
             let q38 = decode(
                 qwen38.clone(),
-                Decoding::Text(OutputConfig::qwen3_8(
-                    None,
-                    Some(ToolSchemas::from_tools(&declared)),
-                )),
+                OutputConfig::qwen3_8(None, Some(ToolSchemas::from_tools(&declared))),
                 stop,
                 &q38,
                 &[if one_by_one { 1 } else { q38.len() }],

@@ -1090,9 +1090,7 @@ fn the_nodes_qwen_configuration_computes_what_the_cpu_executor_does() {
 /// A prompt that fills the dev node's 1,024-position window in whole steps.
 fn qwen_long_prompt() -> Vec<u32> {
     let model = qwen_loaded();
-    let eidola_server_engine::model::Served::Qwen { template, .. } = model.served() else {
-        panic!("the Qwen dev model");
-    };
+    let template = model.qwen_template();
     let text = "Name three primary colours, and say why each is one. ".repeat(60);
     let input = eidola_engine_chat::ChatInput::from_json(
         &json!([{"role": "user", "content": text}]).to_string(),
@@ -1577,7 +1575,6 @@ async fn real_qwen4_serves_what_the_executor_computes() {
     use eidola_engine::sampling::SamplingParams;
     use eidola_engine_chat::qwen4::{self as format, OutputParser};
     use eidola_engine_chat::{ChatDelta, ChatInput, PrefixedCallIds, StopCause};
-    use eidola_server_engine::model::Served;
 
     let (Some(weights), Some(kernels)) = (
         std::env::var_os("EIDOLA_TEST_QWEN4_WEIGHTS"),
@@ -1638,10 +1635,7 @@ async fn real_qwen4_serves_what_the_executor_computes() {
         .unwrap()
     };
     let model = Arc::new(model);
-    let Served::Qwen4 { tokenizer, .. } = model.served() else {
-        panic!("EIDOLA_TEST_QWEN4_WEIGHTS is not a Qwen4 checkpoint");
-    };
-    let tokenizer = tokenizer.clone();
+    let tokenizer = model.qwen4_tokenizer().clone();
 
     let node = {
         let model = model.clone();

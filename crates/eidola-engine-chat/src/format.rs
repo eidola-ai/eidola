@@ -1,4 +1,6 @@
-//! The chat formats this crate implements, one per model architecture.
+//! The chat formats whose output is read as text, over a `tokenizer.json`. Qwen4's
+//! ([`crate::qwen4`]) is not one: its tokenizer is another type and its output is read
+//! as ids. `eidola_common::prompt_rules::PromptFormat` names all of them.
 
 use crate::tokenizer::{
     CONFIG_FILE, GENERATION_CONFIG_FILE, PINNED_DEEPSEEK_V4_1_TOKENIZER_SHA256,
@@ -6,7 +8,7 @@ use crate::tokenizer::{
     PINNED_QWEN3_8_TOKENIZER_SHA256,
 };
 
-/// A model architecture's prompt and output format. The caller picks it from
+/// A text format, prompt and output. The caller picks it from
 /// the model it serves; everything format-specific is reached through it or
 /// through the format's own module.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

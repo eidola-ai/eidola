@@ -48,24 +48,57 @@ use eidola_engine_chat::qwen4::{self, Qwen4Tokenizer};
 use eidola_engine_chat::reasoning::ReasoningTokens;
 use eidola_engine_chat::{
     ChatDelta, ChatInput, Detokenizer, FinishReason, OutputConfig, OutputParser, PrefixedCallIds,
-    Prompt, StopCause, ToolSchemas,
+    Prompt, StopCause, Tokenizer, ToolSchemas,
 };
 
 use crate::api::ValidRequest;
 use crate::error::ApiError;
-use crate::model::{LoadedModel, Served};
+use crate::model::{Codec, LoadedModel, TextPrompt};
 
-/// How a response's tokens are read.
+/// How a response's tokens are read, by the tokenizer that encoded its prompt.
 #[derive(Debug)]
 pub enum Decoding {
     /// Decoded to text, through the stop sequences, into the format's text parser.
-    Text(OutputConfig),
+    Text {
+        tokenizer: Arc<Tokenizer>,
+        output: OutputConfig,
+    },
     /// Qwen4: into its parser as ids, reasoning first when the prompt left the think
     /// block open (`thinks`), calls of the request's `tools` parsed.
     Qwen4 {
+        tokenizer: Arc<Qwen4Tokenizer>,
         thinks: bool,
         tools: Option<ToolSchemas>,
     },
+}
+
+/// What a [`Decoder`] can be told to read a response by.
+pub trait IntoDecoding {
+    fn into_decoding(self, model: &LoadedModel) -> Decoding;
+}
+
+/// A prepared request's.
+impl IntoDecoding for Decoding {
+    fn into_decoding(self, _: &LoadedModel) -> Decoding {
+        self
+    }
+}
+
+/// A text format's configuration, over the model's own tokenizer.
+///
+/// # Panics
+///
+/// For a Qwen4 model, whose responses are read as ids.
+impl IntoDecoding for OutputConfig {
+    fn into_decoding(self, model: &LoadedModel) -> Decoding {
+        match model.codec() {
+            Codec::Text { tokenizer, .. } => Decoding::Text {
+                tokenizer: tokenizer.clone(),
+                output: self,
+            },
+            Codec::Qwen4(_) => panic!("a Qwen4 response is read as ids"),
+        }
+    }
 }
 
 /// The engine request for `req`, plus what the output side needs.
@@ -110,7 +143,7 @@ pub fn check_format(model: &LoadedModel, req: &ValidRequest) -> Result<(), ApiEr
         tools: req.tools.as_ref(),
         continuation: req.continuation,
     };
-    let format = model.prompt_format();
+    let format = model.codec().format();
     prompt_rules::check(format, &conversation)
         .and_then(|()| prompt_rules::thinking(format, thinking_of(req)))
         .map(|_| ())
@@ -136,7 +169,7 @@ pub fn prepare_checked(
     req: ValidRequest,
 ) -> Result<Prepared, ApiError> {
     // The setting the format renders: what `check_format` accepted.
-    let thinks = prompt_rules::thinking(model.prompt_format(), thinking_of(&req))
+    let thinks = prompt_rules::thinking(model.codec().format(), thinking_of(&req))
         .map_err(|refusal| ApiError::invalid(refusal.to_string()))?;
     let ValidRequest {
         messages,
@@ -175,9 +208,14 @@ pub fn prepare_checked(
     let invalid = |e: eidola_engine_chat::ChatError| ApiError::invalid(e.to_string());
     // Qwen4's prompts report the spans earlier turns generated, which an engine that
     // chunks prompt spans runs serially (`eidola_engine::span`).
-    let (tokens, generated_spans, output) = match model.served() {
-        Served::Qwen4 { tokenizer, .. } => {
-            let (prompt, output) = render_qwen4(messages, tools, parse_tools, thinks)?;
+    let (tokens, generated_spans, output) = match model.codec() {
+        Codec::Qwen4(tokenizer) => {
+            let (prompt, tools) = render_qwen4(messages, tools, parse_tools, thinks)?;
+            let output = Decoding::Qwen4 {
+                tokenizer: tokenizer.clone(),
+                thinks: prompt.effort().thinks(),
+                tools,
+            };
             match tokenizer
                 .encode_prompt_spans(&prompt, limit)
                 .map_err(invalid)?
@@ -186,24 +224,26 @@ pub fn prepare_checked(
                 None => (None, Vec::new(), output),
             }
         }
-        served => {
-            let (prompt, output) = match served {
-                Served::Mimo { template, .. } => {
+        Codec::Text { tokenizer, prompt } => {
+            let (prompt, output) = match prompt {
+                TextPrompt::Mimo(template) => {
                     render_mimo(template, messages, tools, parse_tools, continuation, thinks)?
                 }
-                Served::DeepSeek { .. } => {
+                TextPrompt::DeepSeek => {
                     render_deepseek(messages, tools, parse_tools, continuation, thinks)?
                 }
-                Served::Qwen { template, .. } => {
+                TextPrompt::Qwen(template) => {
                     render_qwen(template, messages, tools, parse_tools, thinks)?
                 }
-                Served::Qwen4 { .. } => unreachable!("matched above"),
             };
-            let tokens = model
-                .tokenizer()
+            let tokens = tokenizer
                 .encode_prompt_with_limit(&prompt, limit)
                 .map_err(invalid)?;
-            (tokens, Vec::new(), Decoding::Text(output))
+            let output = Decoding::Text {
+                tokenizer: tokenizer.clone(),
+                output,
+            };
+            (tokens, Vec::new(), output)
         }
     };
     // The window refusal precedes any cached-prefix budget refusal. A caller
@@ -492,7 +532,7 @@ pub fn qwen4_options(thinks: Option<Thinks>) -> Result<qwen4::EncodeOptions, Api
 }
 
 /// Qwen4: the compiled-in encoder over the request (its tools on the first system turn),
-/// opening a new assistant turn, and its output parsed from the ids. The encoder strips a
+/// opening a new assistant turn, with the schemas its output's calls are parsed by. The encoder strips a
 /// past answer's outer whitespace, so none of its answers is continuable: the shared
 /// rules refuse a continuation.
 fn render_qwen4(
@@ -500,23 +540,16 @@ fn render_qwen4(
     tools: Option<Json>,
     parse_tools: bool,
     thinks: Option<Thinks>,
-) -> Result<(qwen4::Qwen4Prompt, Decoding), ApiError> {
+) -> Result<(qwen4::Qwen4Prompt, Option<ToolSchemas>), ApiError> {
     let invalid = |e: eidola_engine_chat::ChatError| ApiError::invalid(e.to_string());
-    let tools_schemas = if parse_tools {
+    let schemas = if parse_tools {
         Some(qwen4::tool_schemas(tools.as_ref()).map_err(invalid)?)
     } else {
         None
     };
     let input = ChatInput { messages, tools };
     let prompt = qwen4::encode(&input, &qwen4_options(thinks)?).map_err(invalid)?;
-    let thinks = prompt.effort().thinks();
-    Ok((
-        prompt,
-        Decoding::Qwen4 {
-            thinks,
-            tools: tools_schemas,
-        },
-    ))
+    Ok((prompt, schemas))
 }
 
 /// A per-response random hex id.
@@ -542,10 +575,7 @@ pub struct Step {
 
 /// Turns one request's engine tokens into OpenAI deltas.
 pub struct Decoder {
-    model: Arc<LoadedModel>,
     completion_tokens: u32,
-    /// Of those, the ones spent reasoning ([`Self::reasoning_tokens`]).
-    reasoning_tokens: u32,
     done: bool,
     window_bound: bool,
     reading: Reading,
@@ -566,10 +596,13 @@ struct Qwen4Reading {
     /// the parser's state as it reached it. The rest (held back, cut by a match, the
     /// ending EOS) end the output, so they count by the state it ends in.
     parsed: u32,
+    /// The tokens spent reasoning.
+    reasoning: u32,
 }
 
 /// The text formats' reading: detokenizer, stop sequences, parser.
 struct TextReading {
+    tokenizer: Arc<Tokenizer>,
     detok: Detokenizer,
     stop: StopMatcher,
     parser: OutputParser,
@@ -588,52 +621,47 @@ struct TextReading {
 
 const MAX_TRACKED_ADDED: usize = 3;
 
+const UNKNOWN_TOKEN: ApiError = ApiError::Internal("the engine produced an unknown token");
+
 impl Decoder {
     /// A decoder of `output`'s kind, ending the response at the first of `stop`
     /// (module docs, Stop sequences).
     ///
-    /// # Panics
-    ///
-    /// For [`Decoding::Qwen4`] over a model that is not Qwen4, or [`Decoding::Text`]
-    /// over one that is.
+    /// `model` is the one served, which a bare [`OutputConfig`] takes its tokenizer from
+    /// ([`IntoDecoding`]).
     pub fn new(
         model: Arc<LoadedModel>,
-        output: impl Into<Decoding>,
+        output: impl IntoDecoding,
         stop: Vec<String>,
         call_prefix: String,
     ) -> Self {
         let ids = PrefixedCallIds(call_prefix);
-        let reading = match (output.into(), model.served()) {
-            (Decoding::Qwen4 { thinks, tools }, Served::Qwen4 { tokenizer, .. }) => {
-                Reading::Qwen4(Box::new(Qwen4Reading {
-                    parser: qwen4::OutputParser::new(tokenizer, thinks, tools, ids)
-                        .expect("the pinned tokenizer has every control token"),
-                    tokenizer: tokenizer.clone(),
-                    stop: TokenStopMatcher::new(stop),
-                    parsed: 0,
-                }))
-            }
-            (Decoding::Text(output), served) => {
-                assert!(
-                    !matches!(served, Served::Qwen4 { .. }),
-                    "a Qwen4 response is read as ids"
-                );
-                Reading::Text(Box::new(TextReading {
-                    decoded: 0,
-                    added: Vec::new(),
-                    dropped_token: false,
-                    reasoning: ReasoningTokens::default(),
-                    detok: Detokenizer::new(true),
-                    stop: StopMatcher::new(stop),
-                    parser: OutputParser::new(output, ids),
-                }))
-            }
-            (Decoding::Qwen4 { .. }, _) => panic!("only a Qwen4 model's response is read as ids"),
+        let reading = match output.into_decoding(&model) {
+            Decoding::Qwen4 {
+                tokenizer,
+                thinks,
+                tools,
+            } => Reading::Qwen4(Box::new(Qwen4Reading {
+                parser: qwen4::OutputParser::new(&tokenizer, thinks, tools, ids)
+                    .expect("the pinned tokenizer has every control token"),
+                tokenizer,
+                stop: TokenStopMatcher::new(stop),
+                parsed: 0,
+                reasoning: 0,
+            })),
+            Decoding::Text { tokenizer, output } => Reading::Text(Box::new(TextReading {
+                tokenizer,
+                decoded: 0,
+                added: Vec::new(),
+                dropped_token: false,
+                reasoning: ReasoningTokens::default(),
+                detok: Detokenizer::new(true),
+                stop: StopMatcher::new(stop),
+                parser: OutputParser::new(output, ids),
+            })),
         };
         Decoder {
-            model,
             completion_tokens: 0,
-            reasoning_tokens: 0,
             done: false,
             window_bound: false,
             reading,
@@ -670,7 +698,10 @@ impl Decoder {
     /// sequence) is counted once decided; the count is exact once finished.
     /// Informational: nothing prices from it.
     pub fn reasoning_tokens(&self) -> u32 {
-        self.reasoning_tokens
+        match &self.reading {
+            Reading::Text(text) => text.reasoning.count(),
+            Reading::Qwen4(qwen4) => qwen4.reasoning,
+        }
     }
 
     /// Feeds one engine event's tokens and finish.
@@ -678,91 +709,15 @@ impl Decoder {
         if self.done {
             return Ok(Step::default());
         }
-        match &mut self.reading {
+        let completion_tokens = &mut self.completion_tokens;
+        let step = match &mut self.reading {
             Reading::Text(text) => {
-                let tokenizer = self.model.tokenizer();
-                let step = text.push(
-                    tokenizer,
-                    &mut self.completion_tokens,
-                    self.window_bound,
-                    tokens,
-                    finish,
-                )?;
-                self.reasoning_tokens = text.reasoning.count();
-                self.done = step.finish.is_some();
-                Ok(step)
+                text.push(completion_tokens, self.window_bound, tokens, finish)?
             }
-            Reading::Qwen4(reading) => {
-                let Qwen4Reading {
-                    parser,
-                    tokenizer,
-                    stop,
-                    parsed,
-                } = &mut **reading;
-                let unknown = || ApiError::Internal("the engine produced an unknown token");
-                let reasoning_tokens = &mut self.reasoning_tokens;
-                let mut parse = |parser: &mut qwen4::OutputParser, id: u32| {
-                    *reasoning_tokens += u32::from(parser.in_reasoning());
-                    *parsed += 1;
-                    parser.push_token(tokenizer, id).map_err(|_| unknown())
-                };
-                let mut step = Step::default();
-                let mut ending = None;
-                for (i, &t) in tokens.iter().enumerate() {
-                    self.completion_tokens += 1;
-                    // The EOS that ends the response is not output.
-                    let last = i + 1 == tokens.len();
-                    if last && finish == Some(EngineFinish::Stop) && tokenizer.is_eos(t) {
-                        break;
-                    }
-                    let bytes = tokenizer.token_bytes(t).ok_or_else(unknown)?;
-                    let released = stop.push(t, bytes);
-                    for id in released.ids {
-                        append(&mut step.delta, parse(parser, id)?);
-                    }
-                    if let Some((id, len)) = released.partial {
-                        let bytes = tokenizer.token_bytes(id).ok_or_else(unknown)?;
-                        append(&mut step.delta, parser.push_text_bytes(&bytes[..len]));
-                    }
-                    if released.matched {
-                        ending = Some(StopCause::StopSequence);
-                        break;
-                    }
-                }
-                if ending.is_none()
-                    && let Some(f) = finish
-                {
-                    ending = Some(finish_cause(f)?);
-                    // Held back as a possible stop's beginning, and none came.
-                    for id in stop.flush() {
-                        append(&mut step.delta, parse(parser, id)?);
-                    }
-                }
-                if let Some(cause) = ending {
-                    if parser.in_reasoning() {
-                        self.reasoning_tokens += self.completion_tokens - *parsed;
-                    }
-                    let (tail, reason) = parser.finish(cause);
-                    append(&mut step.delta, tail);
-                    if cause == StopCause::StopSequence {
-                        step.stopped_by_sequence = true;
-                    } else if reason == FinishReason::Length {
-                        // The encoder strips a past answer's outer whitespace: no
-                        // continuation is exact.
-                        step.continuable = Some(false);
-                    }
-                    step.finish = Some(reason);
-                    self.done = true;
-                }
-                Ok(step)
-            }
-        }
-    }
-}
-
-impl From<OutputConfig> for Decoding {
-    fn from(output: OutputConfig) -> Decoding {
-        Decoding::Text(output)
+            Reading::Qwen4(qwen4) => qwen4.push(completion_tokens, tokens, finish)?,
+        };
+        self.done = step.finish.is_some();
+        Ok(step)
     }
 }
 
@@ -784,10 +739,77 @@ fn finish_cause(f: EngineFinish) -> Result<StopCause, ApiError> {
     })
 }
 
+impl Qwen4Reading {
+    /// Parses one id.
+    fn parse(&mut self, id: u32) -> Result<ChatDelta, ApiError> {
+        self.reasoning += u32::from(self.parser.in_reasoning());
+        self.parsed += 1;
+        self.parser
+            .push_token(&self.tokenizer, id)
+            .map_err(|_| UNKNOWN_TOKEN)
+    }
+
+    fn push(
+        &mut self,
+        completion_tokens: &mut u32,
+        tokens: &[u32],
+        finish: Option<EngineFinish>,
+    ) -> Result<Step, ApiError> {
+        let tokenizer = self.tokenizer.clone();
+        let mut step = Step::default();
+        let mut ending = None;
+        for (i, &t) in tokens.iter().enumerate() {
+            *completion_tokens += 1;
+            // The EOS that ends the response is not output.
+            let last = i + 1 == tokens.len();
+            if last && finish == Some(EngineFinish::Stop) && tokenizer.is_eos(t) {
+                break;
+            }
+            let bytes = tokenizer.token_bytes(t).ok_or(UNKNOWN_TOKEN)?;
+            let released = self.stop.push(t, bytes);
+            for id in released.ids {
+                append(&mut step.delta, self.parse(id)?);
+            }
+            if let Some((id, len)) = released.partial {
+                let bytes = tokenizer.token_bytes(id).ok_or(UNKNOWN_TOKEN)?;
+                append(&mut step.delta, self.parser.push_text_bytes(&bytes[..len]));
+            }
+            if released.matched {
+                ending = Some(StopCause::StopSequence);
+                break;
+            }
+        }
+        if ending.is_none()
+            && let Some(f) = finish
+        {
+            ending = Some(finish_cause(f)?);
+            // Held back as a possible stop's beginning, and none came.
+            for id in self.stop.flush() {
+                append(&mut step.delta, self.parse(id)?);
+            }
+        }
+        if let Some(cause) = ending {
+            if self.parser.in_reasoning() {
+                self.reasoning += *completion_tokens - self.parsed;
+            }
+            let (tail, reason) = self.parser.finish(cause);
+            append(&mut step.delta, tail);
+            if cause == StopCause::StopSequence {
+                step.stopped_by_sequence = true;
+            } else if reason == FinishReason::Length {
+                // The encoder strips a past answer's outer whitespace: no
+                // continuation is exact.
+                step.continuable = Some(false);
+            }
+            step.finish = Some(reason);
+        }
+        Ok(step)
+    }
+}
+
 impl TextReading {
     fn push(
         &mut self,
-        tokenizer: &eidola_engine_chat::Tokenizer,
         completion_tokens: &mut u32,
         window_bound: bool,
         tokens: &[u32],
@@ -798,14 +820,14 @@ impl TextReading {
             *completion_tokens += 1;
             // The EOS that ends the response is not text (it is usually special anyway).
             let last = i + 1 == tokens.len();
-            if last && finish == Some(EngineFinish::Stop) && tokenizer.is_eos(t) {
+            if last && finish == Some(EngineFinish::Stop) && self.tokenizer.is_eos(t) {
                 self.reasoning.sampled(self.decoded..self.decoded);
                 break;
             }
             let text = self
                 .detok
-                .push(tokenizer, t)
-                .map_err(|_| ApiError::Internal("the engine produced an unknown token"))?;
+                .push(&self.tokenizer, t)
+                .map_err(|_| UNKNOWN_TOKEN)?;
             self.reasoning
                 .sampled(self.decoded..self.decoded + text.len());
             if self.detok.is_lossy() {
@@ -814,12 +836,12 @@ impl TextReading {
                 self.parser.mark_lossy();
             }
             self.decoded += text.len();
-            if tokenizer.is_special(t) {
+            if self.tokenizer.is_special(t) {
                 self.dropped_token = true;
-            } else if tokenizer.is_added(t) && self.added.len() < MAX_TRACKED_ADDED {
+            } else if self.tokenizer.is_added(t) && self.added.len() < MAX_TRACKED_ADDED {
                 // An added token's text is whole characters, so it ends the text
                 // this push gave out.
-                let len = tokenizer.token_bytes(t).map_or(0, <[u8]>::len);
+                let len = self.tokenizer.token_bytes(t).map_or(0, <[u8]>::len);
                 self.added.push(self.decoded - len..self.decoded);
             }
             let (released, matched) = self.stop.push(&text);

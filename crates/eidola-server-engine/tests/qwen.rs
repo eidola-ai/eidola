@@ -11,13 +11,13 @@ use std::sync::Arc;
 use base64::Engine as _;
 use common::*;
 use eidola_common::engine_protocol::{CachedPrefix, declared_prompt};
+use eidola_common::prompt_rules::PromptFormat;
 use eidola_engine::engine::{CacheScope, Engine, FinishReason, Request, SchedulerConfig};
 use eidola_engine::kv::CachePolicy;
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::spec::Bucket;
 use eidola_engine_chat::{
-    ChatDelta, ChatFormat, ChatInput, OutputConfig, OutputParser, PrefixedCallIds, StopCause,
-    ToolSchemas,
+    ChatDelta, ChatInput, OutputConfig, OutputParser, PrefixedCallIds, StopCause, ToolSchemas,
 };
 use eidola_engine_cpu::qwen::{QwenCpuExecutor, QwenCpuExecutorConfig};
 use eidola_engine_model::qwen::QwenModel;
@@ -58,9 +58,7 @@ fn user(text: &str, max_tokens: u32) -> Value {
 /// options, rendered here (not by the node).
 fn prompt_text(messages: &Value, tools: Option<&Value>) -> String {
     let model = qwen_loaded();
-    let Served::Qwen { template, .. } = model.served() else {
-        panic!("the Qwen dev model")
-    };
+    let template = model.qwen_template();
     let input = ChatInput::from_json(
         &messages.to_string(),
         tools.map(|t| t.to_string()).as_deref(),
@@ -72,9 +70,7 @@ fn prompt_text(messages: &Value, tools: Option<&Value>) -> String {
 /// The prompt tokens for `messages` and `tools`, request data never a control token.
 fn prompt_tokens(messages: &Value, tools: Option<&Value>) -> Vec<u32> {
     let model = qwen_loaded();
-    let Served::Qwen { template, .. } = model.served() else {
-        panic!("the Qwen dev model")
-    };
+    let template = model.qwen_template();
     let input = ChatInput::from_json(
         &messages.to_string(),
         tools.map(|t| t.to_string()).as_deref(),
@@ -203,7 +199,7 @@ fn the_dev_model_is_qwen() {
         model.architecture(),
         eidola_common::architecture::Architecture::Qwen38Dense27B
     );
-    assert_eq!(model.format(), Some(ChatFormat::Qwen3_8));
+    assert_eq!(model.codec().format(), PromptFormat::Qwen38);
     assert_eq!(model.tokenizer().vocab_size(), 248_077);
     assert_eq!(model.sampleable_vocab_size(), 248_077);
     assert_eq!(model.max_positions(), 4096);
