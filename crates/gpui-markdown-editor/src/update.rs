@@ -703,9 +703,7 @@ impl ParseCache {
 ///
 /// This pass deletes the orphan opener line so the construct ends
 /// cleanly. Without it, every Backspace through the orphan triggers
-/// missing-prefix-repair against an ever-deepening BQ chain (see
-/// `bugs.md::backspace_oscillates_inside_corrupted_chain_in_fenced_code`),
-/// because pulldown counts each `>` on the orphan-rich tail as opening
+/// missing-prefix-repair against an ever-deepening BQ chain, because pulldown counts each `>` on the orphan-rich tail as opening
 /// another BQ scope.
 ///
 /// Restricted to the *exact* shape:
@@ -724,8 +722,7 @@ impl ParseCache {
 ///   is allowed to differ — `enforce_invariants`'s normalize passes
 ///   sometimes rewrite an auto-close orphan's prefix to a shallower
 ///   chain depth than the user's manually-typed closer, so a
-///   byte-for-byte match misses the deeper-chain case (see
-///   `bugs.md::auto_close_fence_orphan_after_user_typed_closer`).
+///   byte-for-byte match misses the deeper-chain case.
 fn dedupe_orphan_fence_closer(state: EditorState, cache: &mut ParseCache) -> EditorState {
     let bytes = state.markdown.as_bytes();
     // Walk pulldown's parse tree (not the byte scanner) so we see fences
@@ -1150,9 +1147,8 @@ fn promote_soft_breaks(
             //    on a prefix-only continuation line the user is
             //    *deleting* the prefix when they Backspace.
             //    Re-injecting the markers undoes their keystroke and
-            //    traps the buffer in the trailing-prefix oscillation
-            //    documented in
-            //    `bugs.md::backspace_oscillates_inside_corrupted_chain_in_fenced_code`.
+            //    traps the buffer in an oscillation: every Backspace
+            //    is repaired straight back.
             //
             // The guard is conservative: we only skip when the next
             // line carries *no* content past the partial prefix. A
@@ -2390,8 +2386,7 @@ fn delete_backward(state: EditorState, embeds: &EmbedMap) -> EditorState {
         //   list-item scopes.
         // - New chain has no BQ (pure LI or empty) → `\n\n[content]`
         //   (top-level paragraph break, LI continuation indent on
-        //   the new row only — Path B from
-        //   `bugs.md::backspace_on_empty_bq_paragraph_in_li_eats_hidden_chars`).
+        //   the new row only).
         let chain = analysis::enclosing_containers_at(&state.markdown, snapped);
         if matches!(
             chain.last(),
@@ -2471,9 +2466,7 @@ fn delete_backward(state: EditorState, embeds: &EmbedMap) -> EditorState {
     // indent — with no content; Backspace removes the entire line
     // including its leading `\n`. Without this, the user has to press
     // Backspace once per byte of hidden prefix to remove an empty
-    // body row that to them looks like one keystroke worth of content
-    // (the user-reported "deleting invisible, forbidden characters"
-    // case in `bugs.md`).
+    // body row that to them looks like one keystroke worth of content.
     if analysis::is_in_verbatim_region(&state.markdown, cursor) && cursor > 0 {
         let mut line_start = cursor;
         while line_start > 0 && bytes[line_start - 1] != b'\n' {

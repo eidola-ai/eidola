@@ -1352,9 +1352,8 @@ fn nested_code_blocks_session(cx: &mut TestAppContext) {
     const NO_PROGRESS_BAIL: usize = 60;
     // Treat a buffer that has grown to 1.5x its starting size as a
     // runaway. Backspace should monotonically shrink the buffer; a
-    // sustained net growth means the corrupted-state oscillation
-    // (`bugs.md::backspace_oscillates_inside_corrupted_chain`) is
-    // doing its work and we'll eventually overflow pulldown's
+    // sustained net growth means it is oscillating inside a corrupted
+    // chain, and we'll eventually overflow pulldown's
     // recursion if we keep going. Stop here, write the keyframe, and
     // let the regression review pick up from this state.
     let runaway_threshold = (initial_len * 3) / 2;

@@ -10,10 +10,13 @@
 //! `InlineRun` (cursor inside).
 //!
 //! Verbatim contexts where neither rule applies are the caller's
-//! concern: pass a sorted, non-overlapping `verbatim` slice and the
-//! scanner skips past those ranges.
+//! concern: pass a sorted, non-overlapping `verbatim` slice (a parsed
+//! document's is [`verbatim_ranges`]) and the scanner skips past those
+//! ranges.
 
 use std::ops::Range;
+
+use crate::syntax::{NodeKind, SyntaxNode};
 
 /// One §2.4 / §2.5 occurrence in the source.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -263,6 +266,99 @@ fn lookup_named_entity(name: &str) -> Option<&'static str> {
         "Omega" => "\u{3A9}",
         _ => return None,
     })
+}
+
+/// Collect every byte range in which CommonMark §2.4 backslash escapes
+/// and §2.5 entity references **do not** apply. Output is sorted by
+/// `start` and non-overlapping — [`scan`] skips past these in a single
+/// pass.
+///
+/// Autolinks and raw HTML are also verbatim contexts in the spec; we
+/// don't model them as first-class constructs yet, so they fall through
+/// to the scanner. That's a minor visual issue (e.g. an autolink URL
+/// containing `&copy;` would show `©` instead of `&copy;`), which we
+/// can revisit when those constructs land.
+pub(crate) fn verbatim_ranges(tree: &[SyntaxNode]) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    fn walk(node: &SyntaxNode, out: &mut Vec<Range<usize>>) {
+        match &node.kind {
+            NodeKind::CodeBlock { .. }
+            | NodeKind::InlineCode { .. }
+            | NodeKind::FootnoteReference { .. } => {
+                out.push(node.range.clone());
+            }
+            // Math content uses LaTeX-level escapes (`\$`, `\\`,
+            // `\frac`, …), not CommonMark §2.4 escapes. Treating the
+            // entire `$...$` / `$$...$$` construct as verbatim
+            // prevents the markdown scanner from seeing `\$` and
+            // re-rendering it as a literal `$` (which would then
+            // collide with math-delimiter parsing in subtle ways).
+            NodeKind::InlineMath { .. } | NodeKind::DisplayMath { .. } => {
+                out.push(node.range.clone());
+            }
+            NodeKind::Link {
+                delimiter_ranges, ..
+            } => {
+                // The closing delimiter range covers `](url)`. Everything
+                // from the closing `]` through the trailing `)` is the
+                // destination — escapes / entities apply per spec, but
+                // the bytes are hidden when cursor is outside and we
+                // want to show the raw markdown when inside, so skip
+                // the scanner here. Children of the link (the link
+                // text) still get scanned via tree recursion below.
+                if let Some(closer) = delimiter_ranges.get(1) {
+                    out.push(closer.clone());
+                }
+            }
+            // Raw HTML is literal: an HTML block shows its source as
+            // written, as the website prints it (entities in it stay
+            // spelled out), and a comment hides — a substitution inside
+            // one would draw over the hide, putting `&#83;…` back on the
+            // page as letters.
+            NodeKind::HtmlBlock { .. } | NodeKind::HtmlComment => {
+                out.push(node.range.clone());
+            }
+            // A heading's markers and its `{#id .class}` attribute block
+            // hide; an entity in the attributes would draw over the hide.
+            NodeKind::Heading {
+                delimiter_ranges, ..
+            } => {
+                out.extend(delimiter_ranges.iter().cloned());
+            }
+            NodeKind::Image {
+                delimiter_ranges, ..
+            } => {
+                // Same reasoning as for `Link` — the destination
+                // portion `](url)` is dim-or-hidden depending on the
+                // cursor, never the target of an escape substitution.
+                // The alt-text children get walked by the regular
+                // recursion below.
+                if let Some(closer) = delimiter_ranges.get(1) {
+                    out.push(closer.clone());
+                }
+            }
+            _ => {}
+        }
+        for child in &node.children {
+            walk(child, out);
+        }
+    }
+    for node in tree {
+        walk(node, &mut out);
+    }
+    out.sort_by_key(|r| r.start);
+    // Merge overlaps: `scan` walks these as sorted and disjoint.
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(out.len());
+    for r in out {
+        if let Some(last) = merged.last_mut()
+            && r.start <= last.end
+        {
+            last.end = last.end.max(r.end);
+        } else {
+            merged.push(r);
+        }
+    }
+    merged
 }
 
 #[cfg(test)]

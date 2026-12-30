@@ -371,7 +371,7 @@ pub struct MarkdownEditorState {
     /// concerned. Synced from the element's prop each frame, like `disabled`.
     pub(crate) fragment: Option<Range<usize>>,
     /// Host callback invoked when the user clicks a rendered embed block
-    /// (see [`crate::embed`]) — the wave-2 click-to-navigate seam. Synced
+    /// (see [`crate::embed`]) — the click-to-navigate seam. Synced
     /// from the element's `.on_embed_click(..)` prop each frame; the editor
     /// only reports the ordinal, never interprets it.
     pub(crate) on_embed_click: Option<EmbedClickHandler>,
@@ -2154,7 +2154,7 @@ impl MarkdownEditorState {
         cx: &mut Context<Self>,
     ) {
         // A click on a rendered embed block invokes the host's callback (the
-        // wave-2 click-to-navigate seam). The click still places the caret
+        // click-to-navigate seam). The click still places the caret
         // through the normal path below — the snap machinery resolves it to
         // the marker's edge, since the interior is forbidden.
         if let Some(ordinal) = self.embed_ordinal_at_position(event.position)

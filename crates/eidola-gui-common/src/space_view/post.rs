@@ -293,7 +293,7 @@ impl SpaceView {
                 },
             )
         })
-        // Wave B: the *focused* post row tracks the view's single post
+        // The *focused* post row tracks the view's single post
         // focus handle. `Role::Article` already made the row focusable and
         // gave it the `:focus-visible` ring; tracking the handle is what
         // lets the arrow keys *move* focus here, and what tells gpui to
@@ -365,7 +365,7 @@ impl SpaceView {
         let post = &self.posts[i];
 
         let mut col = v_flex().w(bw).gap_2();
-        // Wave B's focus ring, drawn here rather than by `probe`: the post
+        // The focus ring, drawn here rather than by `probe`: the post
         // *row* is full-bleed, so a ring on its own bounds is two window-wide
         // rules with its sides off-screen. The reading column is what the
         // reader perceives as the post, so that is what the ring frames — same

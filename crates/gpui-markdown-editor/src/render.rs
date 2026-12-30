@@ -49,10 +49,11 @@
 
 use std::ops::Range;
 
+use crate::analysis::EnclosingNode;
 use crate::embed::EmbedMap;
 use crate::render_spec::{
     BlockKind, Container, InlineRun, InlineStyle, ListItemKind, MarkerOverlay, RenderBlock,
-    RenderSpec, Substitution,
+    RenderSpec, Substitution, containers_continuation_prefix,
 };
 use crate::state::{EditorState, Selection};
 use crate::syntax::{Alert, ListKind, NodeKind, SyntaxNode};
@@ -229,7 +230,7 @@ fn render_with_cursor(
     }
     let bytes = state.markdown.as_bytes();
     merge_hard_break_continuations(&mut blocks, bytes);
-    let verbatim = collect_verbatim_ranges(tree);
+    let verbatim = crate::escapes::verbatim_ranges(tree);
     for block in &mut blocks {
         hide_chain_continuation_prefix(block, bytes);
         apply_escapes_and_entities(block, &state.markdown, &verbatim, cursor);
@@ -431,101 +432,6 @@ fn promote_embeds(blocks: &mut [RenderBlock], source: &str, embeds: &EmbedMap) {
     }
 }
 
-/// Collect every byte range in which CommonMark §2.4 backslash escapes
-/// and §2.5 entity references **do not** apply: fenced/indented code
-/// blocks, inline code spans, and link destinations (the URL portion
-/// inside `](url)`). Output is sorted by `start` and non-overlapping
-/// — `escapes::scan` skips past these in a single pass.
-///
-/// Autolinks and raw HTML are also verbatim contexts in the spec; we
-/// don't model them as first-class constructs yet, so they fall through
-/// to the scanner. That's a minor visual issue (e.g. an autolink URL
-/// containing `&copy;` would show `©` instead of `&copy;`), which we
-/// can revisit when those constructs land.
-fn collect_verbatim_ranges(tree: &[SyntaxNode]) -> Vec<Range<usize>> {
-    let mut out = Vec::new();
-    fn walk(node: &SyntaxNode, out: &mut Vec<Range<usize>>) {
-        match &node.kind {
-            NodeKind::CodeBlock { .. } => {
-                out.push(node.range.clone());
-            }
-            NodeKind::InlineCode { .. } => {
-                out.push(node.range.clone());
-            }
-            // Math content uses LaTeX-level escapes (`\$`, `\\`,
-            // `\frac`, …), not CommonMark §2.4 escapes. Treating the
-            // entire `$...$` / `$$...$$` construct as verbatim
-            // prevents the markdown scanner from seeing `\$` and
-            // re-rendering it as a literal `$` (which would then
-            // collide with math-delimiter parsing in subtle ways).
-            NodeKind::InlineMath { .. } | NodeKind::DisplayMath { .. } => {
-                out.push(node.range.clone());
-            }
-            NodeKind::Link {
-                delimiter_ranges, ..
-            } => {
-                // The closing delimiter range covers `](url)`. Everything
-                // from the closing `]` through the trailing `)` is the
-                // destination — escapes / entities apply per spec, but
-                // the bytes are hidden when cursor is outside and we
-                // want to show the raw markdown when inside, so skip
-                // the scanner here. Children of the link (the link
-                // text) still get scanned via tree recursion below.
-                if let Some(closer) = delimiter_ranges.get(1) {
-                    out.push(closer.clone());
-                }
-            }
-            // Raw HTML is literal: an HTML block shows its source as
-            // written, as the website prints it (entities in it stay
-            // spelled out), and a comment hides — a substitution inside
-            // one would draw over the hide, putting `&#83;…` back on the
-            // page as letters.
-            NodeKind::HtmlBlock { .. } | NodeKind::HtmlComment => {
-                out.push(node.range.clone());
-            }
-            // A heading's markers and its `{#id .class}` attribute block
-            // hide; an entity in the attributes would draw over the hide.
-            NodeKind::Heading {
-                delimiter_ranges, ..
-            } => {
-                out.extend(delimiter_ranges.iter().cloned());
-            }
-            NodeKind::Image {
-                delimiter_ranges, ..
-            } => {
-                // Same reasoning as for `Link` — the destination
-                // portion `](url)` is dim-or-hidden depending on the
-                // cursor, never the target of an escape substitution.
-                // The alt-text children get walked by the regular
-                // recursion below.
-                if let Some(closer) = delimiter_ranges.get(1) {
-                    out.push(closer.clone());
-                }
-            }
-            _ => {}
-        }
-        for child in &node.children {
-            walk(child, out);
-        }
-    }
-    for node in tree {
-        walk(node, &mut out);
-    }
-    out.sort_by_key(|r| r.start);
-    // Merge overlaps: `escapes::scan` walks these as sorted and disjoint.
-    let mut merged: Vec<Range<usize>> = Vec::with_capacity(out.len());
-    for r in out {
-        if let Some(last) = merged.last_mut()
-            && r.start <= last.end
-        {
-            last.end = last.end.max(r.end);
-        } else {
-            merged.push(r);
-        }
-    }
-    merged
-}
-
 /// Apply CommonMark §2.4 backslash escapes and §2.5 entity references
 /// to a single rendered block. Each occurrence becomes either:
 ///
@@ -641,7 +547,7 @@ fn should_merge_hard_break_continuation(
     }
     // Build the canonical chain prefix once; each line of `next` must
     // equal it exactly, with no content beyond.
-    let prefix = crate::render_spec::containers_continuation_prefix(&next.containers);
+    let prefix = containers_continuation_prefix(&next.containers);
     let prefix_bytes = prefix.as_bytes();
     if prefix_bytes.is_empty() {
         return false;
@@ -2250,8 +2156,7 @@ fn source_line_end_excl(bytes: &[u8], pos: usize) -> usize {
 /// line (where `prefix.end == bytes.len() == leaf.source_range.end`),
 /// and without this match the deferred-pair logic emits a phantom
 /// empty paragraph at the prefix's range — overlapping the
-/// CodeBlock leaf at the same bytes (see
-/// `bugs.md::render_walker_emits_phantom_paragraph_inside_unterminated_fenced_code`).
+/// CodeBlock leaf at the same bytes.
 /// Detect "prefix lies inside an unterminated verbatim region"
 /// (fenced code or block-level `$$..$$` math) and attach the marker to
 /// the existing leaf instead.
@@ -2820,7 +2725,7 @@ fn inject_empty_paragraphs(
         // `start`, so a synth sitting in a top-level paragraph break
         // *outside* a just-closed container reports an empty chain
         // instead of inheriting the closed container's chain via a
-        // boundary-equality match in `pick_chain_target_for_position`.
+        // boundary-equality match in `pick_chain_target`.
         let probe = (start + 1).min(bytes.len());
         synth.containers = chain_for_position(doc, source, cursor, probe);
         out.push(synth);
@@ -2903,8 +2808,7 @@ fn inject_empty_paragraphs(
         // falls inside any verbatim region (fenced code or block-level
         // `$$..$$` math). The CodeBlock / DisplayMath leaf already
         // covers those bytes — a synth here would emit a phantom
-        // Paragraph leaf overlapping it. See
-        // `bugs.md::render_walker_emits_phantom_…`.
+        // Paragraph leaf overlapping it.
         if doc.in_verbatim(start) {
             continue;
         }
@@ -2914,35 +2818,19 @@ fn inject_empty_paragraphs(
         // sits past a just-closed container reports an empty chain.
         let probe = (start + 1).min(bytes.len());
         synth.containers = chain_for_position(doc, source, cursor, probe);
-        hide_synth_continuation_indent(&mut synth, bytes);
+        hide_chain_continuation_prefix(&mut synth, bytes);
         out.push(synth);
     }
 
     out
 }
 
-/// Hide every byte of the canonical chain continuation prefix on every
-/// line of a synthetic empty-paragraph leaf. The chain prefix
-/// interleaves LI continuation indents with BQ markers (outermost
-/// first); a flat "leading-LI-sum" hide misses the LI indent bytes that
-/// sit *between* BQ markers in alternating chains like
-/// `[LI, BQ, LI, BQ]` — those bytes render as visible text and push
-/// the cursor past the chain's content edge.
+/// Hide the canonical [`containers_continuation_prefix`] byte sequence on
+/// every line of `leaf`'s source range.
 ///
-/// Mirrors the parsed-leaf rendering: the real render walker hides BQ
-/// markers via `attach_marker` and per-LI continuation indents via
-/// `hide_item_continuation_indent`. Synth leaves don't have any of
-/// that scaffolding — they're emitted whole-cloth by
-/// `inject_empty_paragraphs` — so we hide the full
-/// `chain_continuation_prefix` byte sequence directly. See
-/// `bugs.md::trailing_li_continuation_indent_visible_and_eatable` and
-/// `bugs.md::alternating_chain_synth_leaf_visible_indent`.
-fn hide_synth_continuation_indent(leaf: &mut RenderBlock, bytes: &[u8]) {
-    hide_chain_continuation_prefix(leaf, bytes);
-}
-
-/// Hide the canonical [`crate::analysis::chain_continuation_prefix`]
-/// byte sequence on every line of `leaf`'s source range.
+/// A synthetic empty paragraph (`inject_empty_paragraphs`) has none of the
+/// marker hiding the walker gives a parsed leaf, so this is all that keeps its
+/// prefix from showing as text and pushing the caret past the content edge.
 ///
 /// This is the unified continuation-indent hide that subsumes the
 /// per-item `hide_item_continuation_indent` for cases where the chain
@@ -2950,8 +2838,7 @@ fn hide_synth_continuation_indent(leaf: &mut RenderBlock, bytes: &[u8]) {
 /// space runs, so on a line shaped `   > ` + `   ` + content (LI / BQ
 /// / LI prefix) it covers only the first `   ` and misses the trailing
 /// LI indent after the BQ marker. By comparing each line's bytes
-/// against the *full* chain-prefix string built from
-/// `chain_continuation_prefix`, we hide every byte of the prefix —
+/// against the *full* chain-prefix string, we hide every byte of the prefix —
 /// leading LI indent, BQ markers, and the LI indent that sits
 /// *between* / *after* BQ markers — in one pass.
 ///
@@ -2963,30 +2850,7 @@ fn hide_chain_continuation_prefix(leaf: &mut RenderBlock, bytes: &[u8]) {
     if leaf.containers.is_empty() {
         return;
     }
-    // Build the canonical chain prefix once. We use the analysis-side
-    // helper so render-side and source-side prefix shape can never
-    // disagree.
-    let analysis_chain: Vec<crate::analysis::EnclosingContainer> = leaf
-        .containers
-        .iter()
-        .map(|c| match c {
-            Container::BlockQuote { .. } => crate::analysis::EnclosingContainer::BlockQuote {
-                range: 0..0, // range isn't read by chain_continuation_prefix
-            },
-            Container::ListItem {
-                marker_byte_len, ..
-            } => crate::analysis::EnclosingContainer::ListItem(crate::analysis::ListItemContext {
-                list_kind: crate::syntax::ListKind::Unordered,
-                item_index: 0,
-                item_range: 0..0,
-                // Synthesize a marker_range whose width equals
-                // marker_byte_len; only the width matters here.
-                marker_range: 0..*marker_byte_len,
-                task: None,
-            }),
-        })
-        .collect();
-    let prefix = crate::analysis::chain_continuation_prefix(&analysis_chain);
+    let prefix = containers_continuation_prefix(&leaf.containers);
     let prefix_bytes = prefix.as_bytes();
     if prefix_bytes.is_empty() {
         return;
@@ -3037,136 +2901,53 @@ fn hide_chain_continuation_prefix(leaf: &mut RenderBlock, bytes: &[u8]) {
 /// walking" chain. The walking chain misses containers whose ranges
 /// were extended through trailing pair shapes by `effective_node_end`,
 /// which is the exact case synths land in.
-///
-/// Translation from analysis-side `EnclosingContainer` to render-spec
-/// `Container`:
-///   - `BlockQuote { range }` → `Container::BlockQuote { cursor_inside }`
-///     where `cursor_inside = cursor.overlaps(&range)`.
-///   - `ListItem(ctx)` → `Container::ListItem { cursor_inside, kind,
-///     marker_byte_len, list_max_marker_text }`. `kind` and
-///     `list_max_marker_text` need the parent list (sibling count for
-///     ordered, marker char for unordered) — we look up the smallest
-///     `List` node in `tree` that owns this item via its
-///     `marker_range`.
 fn chain_for_position(
     doc: &Doc<'_>,
     source: &str,
     cursor: CursorRange,
     position: usize,
 ) -> Vec<Container> {
-    let chain =
-        crate::analysis::enclosing_containers_at_in_tree(doc.tree, source.as_bytes(), position);
-    translate_enclosing_chain(doc.tree, source, cursor, chain)
-}
-
-fn translate_enclosing_chain(
-    tree: &[SyntaxNode],
-    source: &str,
-    cursor: CursorRange,
-    chain: crate::analysis::EnclosingChain,
-) -> Vec<Container> {
     let bytes = source.as_bytes();
-    chain
+    let cursor_inside = |range: &Range<usize>| {
+        let trimmed_end = crate::analysis::effective_range_end(range, bytes);
+        cursor.overlaps(&(range.start..trimmed_end))
+    };
+    crate::analysis::enclosing_nodes_at(doc.tree, bytes, position)
         .into_iter()
-        .map(|c| match c {
-            crate::analysis::EnclosingContainer::BlockQuote { range } => {
-                let trimmed_end = crate::analysis::effective_range_end(&range, bytes);
-                Container::BlockQuote {
-                    cursor_inside: cursor.overlaps(&(range.start..trimmed_end)),
-                    alert: blockquote_alert_at(tree, range.start),
-                    start: range.start,
-                }
+        .filter_map(|node| match node {
+            EnclosingNode::BlockQuote(quote) => {
+                let NodeKind::BlockQuote { alert, .. } = &quote.kind else {
+                    return None;
+                };
+                Some(Container::BlockQuote {
+                    cursor_inside: cursor_inside(&quote.range),
+                    alert: alert.as_ref().map(|a| a.kind),
+                    start: quote.range.start,
+                })
             }
-            crate::analysis::EnclosingContainer::ListItem(ctx) => {
-                let (max_marker_text, item_kind) = list_context_for_item(tree, source, &ctx);
-                let trimmed_end = crate::analysis::effective_range_end(&ctx.item_range, bytes);
-                Container::ListItem {
-                    cursor_inside: cursor.overlaps(&(ctx.item_range.start..trimmed_end)),
-                    kind: item_kind,
-                    marker_byte_len: ctx.marker_width(),
-                    list_max_marker_text: max_marker_text,
-                }
+            EnclosingNode::ListItem { list, index } => {
+                let item = &list.children[index];
+                let (NodeKind::List { kind }, NodeKind::ListItem { marker_range, task }) =
+                    (&list.kind, &item.kind)
+                else {
+                    return None;
+                };
+                Some(Container::ListItem {
+                    cursor_inside: cursor_inside(&item.range),
+                    kind: match kind {
+                        ListKind::Unordered => {
+                            ListItemKind::Unordered(marker_char(source, marker_range), *task)
+                        }
+                        ListKind::Ordered { start } => ListItemKind::Ordered {
+                            number: start + index as u64,
+                        },
+                    },
+                    marker_byte_len: marker_range.len(),
+                    list_max_marker_text: compute_list_max_marker_text(list, *kind),
+                })
             }
         })
         .collect()
-}
-
-/// The alert kind of the blockquote node starting at `start`, if it is
-/// an alert.
-fn blockquote_alert_at(tree: &[SyntaxNode], start: usize) -> Option<crate::syntax::AlertKind> {
-    for node in tree {
-        if node.range.start > start || node.range.end < start {
-            continue;
-        }
-        if node.range.start == start
-            && let NodeKind::BlockQuote { alert, .. } = &node.kind
-        {
-            return alert.as_ref().map(|a| a.kind);
-        }
-        if let Some(kind) = blockquote_alert_at(&node.children, start) {
-            return Some(kind);
-        }
-    }
-    None
-}
-
-/// Find the smallest `List` in `tree` that contains a `ListItem` whose
-/// `marker_range` matches `ctx.marker_range`, and return its
-/// `list_max_marker_text` plus this item's `ListItemKind`. Falls back
-/// to a single-item synthesis if no match is found (the analysis chain
-/// guarantees the item exists, so this fallback is paranoia).
-fn list_context_for_item(
-    tree: &[SyntaxNode],
-    source: &str,
-    ctx: &crate::analysis::ListItemContext,
-) -> (String, ListItemKind) {
-    if let Some((list, kind, task)) = find_owning_list(tree, &ctx.marker_range) {
-        let max_marker_text = compute_list_max_marker_text(list, kind);
-        let item_kind = match kind {
-            ListKind::Unordered => {
-                ListItemKind::Unordered(marker_char(source, &ctx.marker_range), task)
-            }
-            ListKind::Ordered { start } => ListItemKind::Ordered {
-                number: start + ctx.item_index as u64,
-            },
-        };
-        (max_marker_text, item_kind)
-    } else {
-        let max_marker_text = match ctx.list_kind {
-            ListKind::Unordered => "- ".to_string(),
-            ListKind::Ordered { start } => format!("{}. ", start),
-        };
-        let item_kind = match ctx.list_kind {
-            ListKind::Unordered => {
-                ListItemKind::Unordered(marker_char(source, &ctx.marker_range), None)
-            }
-            ListKind::Ordered { start } => ListItemKind::Ordered {
-                number: start + ctx.item_index as u64,
-            },
-        };
-        (max_marker_text, item_kind)
-    }
-}
-
-fn find_owning_list<'a>(
-    nodes: &'a [SyntaxNode],
-    item_marker_range: &Range<usize>,
-) -> Option<(&'a SyntaxNode, ListKind, Option<bool>)> {
-    for node in nodes {
-        if let NodeKind::List { kind } = &node.kind {
-            for child in &node.children {
-                if let NodeKind::ListItem { marker_range, task } = &child.kind
-                    && marker_range == item_marker_range
-                {
-                    return Some((node, *kind, *task));
-                }
-            }
-        }
-        if let Some(found) = find_owning_list(&node.children, item_marker_range) {
-            return Some(found);
-        }
-    }
-    None
 }
 
 /// Position of the first non-`\n` byte in `range`. (Falls back to the end

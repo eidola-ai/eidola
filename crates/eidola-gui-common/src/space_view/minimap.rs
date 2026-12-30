@@ -214,8 +214,7 @@ enum Piece {
 /// The residual miss cases, stated rather than parsed away: a document mixing
 /// a real `*emphasis*` with an unpaired intraword `2*3` drops that lone
 /// asterisk too (both are "flanking", and pairing them properly is a parser's
-/// job), and link/image syntax is left alone entirely. Wave C exposes post
-/// bodies properly; this is a label heuristic, not a renderer.
+/// job), and link/image syntax is left alone entirely.
 fn strip_inline_markup(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut pieces: Vec<Piece> = Vec::new();

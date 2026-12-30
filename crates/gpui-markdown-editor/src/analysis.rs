@@ -1555,6 +1555,46 @@ impl ListItemContext {
 /// Outermost-first chain of containers enclosing a cursor.
 pub type EnclosingChain = Vec<EnclosingContainer>;
 
+/// One container round a position, as the parse tree holds it: what
+/// [`EnclosingContainer`] is made from, for a caller that asks more of the
+/// tree than the container's shape.
+#[derive(Clone, Copy)]
+pub(crate) enum EnclosingNode<'t> {
+    BlockQuote(&'t crate::syntax::SyntaxNode),
+    /// The item at `index` among `list`'s children.
+    ListItem {
+        list: &'t crate::syntax::SyntaxNode,
+        index: usize,
+    },
+}
+
+impl EnclosingNode<'_> {
+    fn container(self) -> Option<EnclosingContainer> {
+        match self {
+            Self::BlockQuote(node) => Some(EnclosingContainer::BlockQuote {
+                range: node.range.clone(),
+            }),
+            Self::ListItem { list, index } => {
+                let item = &list.children[index];
+                let (
+                    crate::syntax::NodeKind::List { kind },
+                    crate::syntax::NodeKind::ListItem { marker_range, task },
+                ) = (&list.kind, &item.kind)
+                else {
+                    return None;
+                };
+                Some(EnclosingContainer::ListItem(ListItemContext {
+                    list_kind: *kind,
+                    item_index: index,
+                    item_range: item.range.clone(),
+                    marker_range: marker_range.clone(),
+                    task: *task,
+                }))
+            }
+        }
+    }
+}
+
 /// Walk the parse tree once, building the outermost-first chain of
 /// containers that enclose `cursor`.
 ///
@@ -1621,6 +1661,18 @@ pub fn enclosing_containers_at_in_tree(
     bytes: &[u8],
     cursor: usize,
 ) -> EnclosingChain {
+    enclosing_nodes_at(tree, bytes, cursor)
+        .into_iter()
+        .filter_map(EnclosingNode::container)
+        .collect()
+}
+
+/// The nodes [`enclosing_containers_at_in_tree`] describes.
+pub(crate) fn enclosing_nodes_at<'t>(
+    tree: &'t [crate::syntax::SyntaxNode],
+    bytes: &[u8],
+    cursor: usize,
+) -> Vec<EnclosingNode<'t>> {
     let mut chain = Vec::new();
     walk_chain(tree, cursor, bytes, &mut chain);
     chain
@@ -1825,20 +1877,20 @@ fn pick_chain_target<'a>(
     target
 }
 
-fn walk_chain(
-    nodes: &[crate::syntax::SyntaxNode],
+fn walk_chain<'t>(
+    nodes: &'t [crate::syntax::SyntaxNode],
     cursor: usize,
     bytes: &[u8],
-    out: &mut EnclosingChain,
+    out: &mut Vec<EnclosingNode<'t>>,
 ) {
     walk_chain_inner(nodes, cursor, bytes, out, false)
 }
 
-fn walk_chain_inner(
-    nodes: &[crate::syntax::SyntaxNode],
+fn walk_chain_inner<'t>(
+    nodes: &'t [crate::syntax::SyntaxNode],
     cursor: usize,
     bytes: &[u8],
-    out: &mut EnclosingChain,
+    out: &mut Vec<EnclosingNode<'t>>,
     parent_is_list_item: bool,
 ) {
     let Some(node) = pick_chain_target(nodes, cursor, bytes, parent_is_list_item) else {
@@ -1846,12 +1898,10 @@ fn walk_chain_inner(
     };
     match &node.kind {
         crate::syntax::NodeKind::BlockQuote { .. } => {
-            out.push(EnclosingContainer::BlockQuote {
-                range: node.range.clone(),
-            });
+            out.push(EnclosingNode::BlockQuote(node));
             walk_chain_inner(&node.children, cursor, bytes, out, false);
         }
-        crate::syntax::NodeKind::List { kind } => {
+        crate::syntax::NodeKind::List { .. } => {
             // Pick the right item using the same trim + strict-over-
             // boundary preference as the top-level walk. We need the
             // item's positional index in the list (for
@@ -1862,41 +1912,30 @@ fn walk_chain_inner(
             // nesting budget, none are), so a child's position is its
             // item index, and the items that can hold `cursor` are found
             // by bisection as in `pick_chain_target`.
-            let mut item_target: Option<(
-                usize,
-                &crate::syntax::SyntaxNode,
-                Range<usize>,
-                Option<bool>,
-            )> = None;
+            let mut item_target: Option<usize> = None;
             let mut item_is_strict = false;
             let items = &node.children;
             let first = items.partition_point(|n| n.range.end < cursor);
             let last = items.partition_point(|n| n.range.start <= cursor);
             for (idx, child) in items.iter().enumerate().take(last.max(first)).skip(first) {
-                if let crate::syntax::NodeKind::ListItem { marker_range, task } = &child.kind {
+                if matches!(child.kind, crate::syntax::NodeKind::ListItem { .. }) {
                     let effective_end = effective_node_end(child, bytes);
                     if cursor >= child.range.start && cursor <= effective_end {
                         let is_strict = cursor < effective_end;
                         if is_strict || !item_is_strict {
-                            item_target = Some((idx, child, marker_range.clone(), *task));
+                            item_target = Some(idx);
                             item_is_strict = is_strict || item_is_strict;
                         }
                     }
                 }
             }
-            if let Some((item_idx, item, marker_range, task)) = item_target {
-                out.push(EnclosingContainer::ListItem(ListItemContext {
-                    list_kind: *kind,
-                    item_index: item_idx,
-                    item_range: item.range.clone(),
-                    marker_range,
-                    task,
-                }));
+            if let Some(index) = item_target {
+                out.push(EnclosingNode::ListItem { list: node, index });
                 // Descending into a ListItem's content — set the
                 // `parent_is_list_item` flag so a nested List
                 // candidate's boundary-only match is filtered by
                 // content-on-line (see `pick_chain_target`).
-                walk_chain_inner(&item.children, cursor, bytes, out, true);
+                walk_chain_inner(&items[index].children, cursor, bytes, out, true);
             }
         }
         _ => {
@@ -2190,8 +2229,7 @@ pub fn line_chain_prefix_end(markdown: &str, cursor: usize) -> usize {
 ///    Backspace removes the whole shape in one keystroke instead of
 ///    eating one indent space per press.
 ///
-/// Path A in `bugs.md::backspace_on_empty_bq_paragraph_in_li_eats_hidden_chars`
-/// — extending the atomic-pair-delete predicate to be chain-aware
+/// This is done by extending the atomic-pair-delete predicate to be chain-aware
 /// rather than introducing a new BQ-outdent gesture, so a single
 /// Backspace at the end of the trailing pair shape removes all
 /// `2 + chain_prefix * 2` bytes (or `2 + chain_prefix` bytes in the

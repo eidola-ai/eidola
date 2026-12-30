@@ -1094,52 +1094,11 @@ fn protected_inline_walk(markdown: &str, nodes: &[SyntaxNode], out: &mut Vec<Str
 }
 
 fn resolved_span_fingerprint(markdown: &str, tree: &[SyntaxNode]) -> Vec<(String, String)> {
-    let verbatim = formatting_verbatim_ranges(tree);
+    let verbatim = escapes::verbatim_ranges(tree);
     escapes::scan(markdown.as_bytes(), 0..markdown.len(), &verbatim)
         .into_iter()
         .map(|span| (markdown[span.source_range].to_string(), span.display))
         .collect()
-}
-
-fn formatting_verbatim_ranges(tree: &[SyntaxNode]) -> Vec<Range<usize>> {
-    fn walk(nodes: &[SyntaxNode], out: &mut Vec<Range<usize>>) {
-        for node in nodes {
-            match &node.kind {
-                NodeKind::CodeBlock { .. }
-                | NodeKind::InlineCode { .. }
-                | NodeKind::InlineMath { .. }
-                | NodeKind::FootnoteReference { .. }
-                | NodeKind::DisplayMath { .. } => out.push(node.range.clone()),
-                NodeKind::Link {
-                    delimiter_ranges, ..
-                }
-                | NodeKind::Image {
-                    delimiter_ranges, ..
-                } => {
-                    if let Some(destination) = delimiter_ranges.get(1) {
-                        out.push(destination.clone());
-                    }
-                }
-                _ => {}
-            }
-            walk(&node.children, out);
-        }
-    }
-
-    let mut ranges = Vec::new();
-    walk(tree, &mut ranges);
-    ranges.sort_by_key(|range| range.start);
-    let mut merged: Vec<Range<usize>> = Vec::new();
-    for range in ranges {
-        if let Some(last) = merged.last_mut()
-            && range.start <= last.end
-        {
-            last.end = last.end.max(range.end);
-        } else {
-            merged.push(range);
-        }
-    }
-    merged
 }
 
 fn embed_fingerprint(markdown: &str, embeds: &embed::EmbedMap) -> Vec<(u64, String)> {

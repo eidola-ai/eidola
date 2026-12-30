@@ -4326,9 +4326,8 @@ fn tab_on_ordered_item_with_existing_nested_child_does_not_panic(cx: &mut TestAp
 // of each kind.
 //
 // Each test is *self-contained* — its fixture and cursor offset are
-// inline so a single failure has full repro on the screen. Failures
-// found while authoring the corpus are recorded in `bugs.md` and the
-// failing test marked `#[ignore]` with a `known bug:` reason; the
+// inline so a single failure has full repro on the screen. A failure not
+// yet fixed is marked `#[ignore]` with a `known bug:` reason; the
 // expected post-action state is encoded so a later fix flips the test
 // green without further edits.
 // ---------------------------------------------------------------------------
@@ -6687,8 +6686,8 @@ fn probe_left_backspace_on_empty_bq_in_li(cx: &mut TestAppContext) {
 }
 
 // ---------------------------------------------------------------------------
-// Code-block nesting cohort: regression tests for the rules in
-// `bugs.md::code-block nesting cohort`. The session test
+// Code-block nesting cohort: regression tests for editing a fenced block
+// inside quotes and list items. The session test
 // (`tests/session.rs::nested_code_blocks_session`) is the discovery
 // harness — these are the targeted gates.
 // ---------------------------------------------------------------------------
