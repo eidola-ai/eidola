@@ -30,7 +30,8 @@ use eidola_app_core::changes::{Change, ChangeOrigin};
 use eidola_app_core::{AppCore, SpaceMessage};
 use gpui::{AppContext, TestAppContext};
 
-use eidola_gui::stores::proxy::{Landing, ProxyOp, SettingsEdit};
+use eidola_gui::stores::proxy::{ProxyOp, SettingsEdit};
+use eidola_gui::stores::write_queue::Landing;
 use eidola_gui::stores::{self, SpacesStore, Stores};
 
 /// A real `AppCore` over tempdirs with an unreachable base URL. Its async
@@ -4375,7 +4376,7 @@ fn a_refused_proxy_add_stands_under_the_form_and_a_sibling_lands(cx: &mut TestAp
 /// a read on demand at the moment the test needs.
 #[gpui::test]
 fn a_refused_pool_write_is_taken_back_before_a_failing_read(cx: &mut TestAppContext) {
-    use eidola_gui::stores::network::{Landing, NetworkEdit, NetworkOp};
+    use eidola_gui::stores::network::{NetworkEdit, NetworkOp};
     let (stores, _backing) = backed_stores(cx);
     settle_network(&stores, cx);
     let row = |host: &str| eidola_app_core::SocksProxyInfo {
@@ -4424,7 +4425,7 @@ fn a_refused_pool_write_is_taken_back_before_a_failing_read(cx: &mut TestAppCont
 /// that is what comes back, not the row as it was before the chain.
 #[gpui::test]
 fn a_refused_pool_write_restores_its_chains_confirmed_value(cx: &mut TestAppContext) {
-    use eidola_gui::stores::network::{Landing, NetworkEdit, NetworkOp};
+    use eidola_gui::stores::network::{NetworkEdit, NetworkOp};
     let (stores, _backing) = backed_stores(cx);
     settle_network(&stores, cx);
     let with = |user: &str| NetworkEdit::Proxy {
@@ -4471,7 +4472,7 @@ fn a_refused_pool_write_restores_its_chains_confirmed_value(cx: &mut TestAppCont
 #[gpui::test]
 fn a_refused_clear_behind_a_preset_change_brings_its_rows_back(cx: &mut TestAppContext) {
     use eidola_app_core::{SocksPoolInfo, SocksPreset, SocksProvider, SocksProxyInfo};
-    use eidola_gui::stores::network::{Landing, NetworkEdit, NetworkOp};
+    use eidola_gui::stores::network::{NetworkEdit, NetworkOp};
     let (stores, _backing) = backed_stores(cx);
     settle_network(&stores, cx);
     let mullvad = |countries: &[&str]| SocksPreset {
@@ -4570,7 +4571,7 @@ fn a_refused_proxy_add_and_a_clear_of_the_list_leave_each_others_rows_alone(
 ) {
     use eidola_app_core::{SocksPoolInfo, SocksPreset, SocksProvider, SocksProxyInfo};
     use eidola_gui::stores::NetworkStore;
-    use eidola_gui::stores::network::{Landing, NetworkEdit, NetworkOp};
+    use eidola_gui::stores::network::{NetworkEdit, NetworkOp};
     let (stores, _backing) = backed_stores(cx);
     settle_network(&stores, cx);
     let address = endpoint("se-sto-wg-socks5-001.relays.mullvad.net");
@@ -4700,7 +4701,7 @@ fn a_refused_proxy_add_and_a_clear_of_the_list_leave_each_others_rows_alone(
 #[gpui::test]
 fn a_refused_default_is_taken_back_and_reported_under_the_choice(cx: &mut TestAppContext) {
     use eidola_app_core::BackendTransport;
-    use eidola_gui::stores::network::{Landing, NetworkEdit, NetworkOp};
+    use eidola_gui::stores::network::{NetworkEdit, NetworkOp};
     let (stores, _backing) = backed_stores(cx);
     settle_network(&stores, cx);
     stores.network.update(cx, |s, cx| {

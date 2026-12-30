@@ -43,6 +43,7 @@ use eidola_app_core::{
 };
 use gpui::{Context, Task};
 
+use super::write_queue::{Landing, WriteQueue};
 use crate::bridge::bridge;
 use crate::loadable::Loadable;
 
@@ -314,14 +315,6 @@ impl NetworkEdit {
     }
 }
 
-/// Whether a landing write is still the one its slot is waiting for (the
-/// `ProxyStore` meaning).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Landing {
-    Current,
-    Superseded,
-}
-
 pub struct NetworkStore {
     app_core: Option<Arc<AppCore>>,
     /// The profile's default transport.
@@ -340,8 +333,7 @@ pub struct NetworkStore {
     warm_task: Option<Task<()>>,
     /// Why the last warm-up failed, when the status cannot say so itself.
     warm_error: Option<AppError>,
-    /// Keyed write slots, chained per key (see [`Self::start_op`]).
-    op_tasks: HashMap<Slot, (u64, Task<()>)>,
+    writes: WriteQueue<Slot>,
     next_op_gen: u64,
     /// The newest write of each control in each slot still in flight, by
     /// generation: the one whose refusal it reports. Keyed by both, since one
@@ -370,7 +362,7 @@ impl NetworkStore {
             tor_task: None,
             warm_task: None,
             warm_error: None,
-            op_tasks: HashMap::new(),
+            writes: WriteQueue::default(),
             next_op_gen: 0,
             op_gens: HashMap::new(),
             edit_gens: HashMap::new(),
@@ -428,7 +420,7 @@ impl NetworkStore {
     /// Whether any write is still in flight — what the resolving read waits
     /// for, and what a test waiting for a batch to finish asks.
     pub fn writing(&self) -> bool {
-        !self.op_tasks.is_empty()
+        !self.writes.is_empty()
     }
 
     /// Whether the preset's list is being fetched again right now (or is
@@ -494,19 +486,16 @@ impl NetworkStore {
 
     /// Re-read the default and the pool, and Tor's status.
     ///
-    /// **The default and the pool defer to a write in flight**: every write
-    /// emits its own `Change::Backends`, so a read issued while a second write
-    /// is still travelling reads the database between the two and lands after
-    /// it, replacing what the reader last asked for with what they took back.
-    /// The deferral loses nothing, because the last write of a batch takes the
-    /// resolving read on its way out ([`Self::start_op`]). Tor's status is not
+    /// **The default and the pool are not read while a write is in flight**:
+    /// every write emits its own `Change::Backends`, and the last write of a
+    /// batch issues the read (see [`super::write_queue`]). Tor's status is not
     /// optimistic, so it is read regardless.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.refresh_tor(cx);
         let Some(core) = self.app_core.clone() else {
             return;
         };
-        if !self.op_tasks.is_empty() {
+        if !self.writes.is_empty() {
             return;
         }
         self.default = std::mem::take(&mut self.default).to_loading();
@@ -828,89 +817,52 @@ impl NetworkStore {
             cx.notify();
             return;
         };
-        let landed = slot.clone();
-        let carries_edit = edit.is_some();
-        self.start_op(
-            slot,
-            op.clone(),
-            carries_edit,
-            cx,
-            call,
-            move |this, standing, result, cx| {
-                let accepted = result.is_ok();
-                this.settle(landed, op, edit, standing, result, cx);
-                after(this, standing.landing(), accepted, cx);
-            },
-            core,
-        );
-    }
-
-    /// Start a keyed operation, **chained behind any predecessor on that
-    /// slot** (`ProxyStore::start_op`'s rule): the successor owns and awaits
-    /// its predecessor, so last-wins is true by sequencing; only the chain's
-    /// last write removes the slot; the newest write of each control is the
-    /// one that reports ([`Standing`]); and the resolving read is taken once
-    /// no write is left in flight.
-    #[allow(clippy::too_many_arguments)]
-    fn start_op<Fut>(
-        &mut self,
-        slot: Slot,
-        op: NetworkOp,
-        carries_edit: bool,
-        cx: &mut Context<Self>,
-        call: impl FnOnce(Arc<AppCore>) -> Fut + 'static,
-        settle: impl FnOnce(&mut Self, Standing, Result<(), AppError>, &mut Context<Self>) + 'static,
-        core: Arc<AppCore>,
-    ) where
-        Fut: std::future::Future<Output = Result<(), AppError>> + 'static,
-    {
-        // Take over the reads for the duration of the write: one already
-        // travelling would land after this settles with a snapshot from
-        // before it. The debt is discharged by the batch-end read below.
+        // The two reads are the queue's to give back: dropped here, issued
+        // again by the last write to land. A dropped read leaves its cell
+        // `Loading` with no task behind it, so the value it was replacing goes
+        // back.
         self.default_task = None;
         self.pool_task = None;
-        // A cancelled read leaves its cell `Loading` with no task behind it;
-        // put the value it was replacing back, so the edit has something to
-        // advance and nothing spins. The batch-end read resolves it.
         self.default = settle_cancelled(std::mem::take(&mut self.default));
         self.pool = settle_cancelled(std::mem::take(&mut self.pool));
+
+        let control = (slot.clone(), op.clone());
+        let carries_edit = edit.is_some();
         self.next_op_gen += 1;
-        let generation = self.next_op_gen;
-        let op_key = (slot.clone(), op);
-        self.op_gens.insert(op_key.clone(), generation);
+        let number = self.next_op_gen;
+        self.op_gens.insert(control.clone(), number);
         if carries_edit {
-            self.edit_gens.insert(slot.clone(), generation);
+            self.edit_gens.insert(slot.clone(), number);
         }
-        let previous = self.op_tasks.remove(&slot).map(|(_, task)| task);
         let key = slot.clone();
-        let task = cx.spawn(async move |this, cx| {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            let result = call(core).await;
-            let _ = this.update(cx, |this, cx| {
+        self.writes.push(
+            slot,
+            |this| &mut this.writes,
+            cx,
+            async move { call(core).await },
+            move |this, landing, result, cx| {
                 let standing = Standing {
-                    last_in_slot: this.op_tasks.get(&key).map(|(g, _)| *g) == Some(generation),
-                    latest_of_op: this.op_gens.get(&op_key) == Some(&generation),
-                    latest_edit: this.edit_gens.get(&key) == Some(&generation),
+                    last_in_slot: landing == Landing::Current,
+                    latest_of_op: this.op_gens.get(&control) == Some(&number),
+                    latest_edit: this.edit_gens.get(&key) == Some(&number),
                 };
                 if standing.latest_of_op {
-                    this.op_gens.remove(&op_key);
+                    this.op_gens.remove(&control);
                 }
-                if !standing.last_in_slot {
-                    settle(this, standing, result, cx);
-                    return;
+                if standing.last_in_slot {
+                    this.edit_gens.remove(&key);
                 }
-                this.op_tasks.remove(&key);
-                this.edit_gens.remove(&key);
-                settle(this, standing, result, cx);
-                if this.op_tasks.is_empty() {
-                    this.refresh(cx);
+                let accepted = result.is_ok();
+                this.settle(key, op, edit, standing, result, cx);
+                after(this, standing.landing(), accepted, cx);
+                if standing.last_in_slot {
+                    if this.writes.is_empty() {
+                        this.refresh(cx);
+                    }
+                    cx.notify();
                 }
-                cx.notify();
-            });
-        });
-        self.op_tasks.insert(slot, (generation, task));
+            },
+        );
         cx.notify();
     }
 

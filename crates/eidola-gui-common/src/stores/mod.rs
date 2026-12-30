@@ -37,6 +37,7 @@ pub mod templates;
 #[cfg(feature = "desktop")]
 pub mod update;
 pub mod wallet;
+pub mod write_queue;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
