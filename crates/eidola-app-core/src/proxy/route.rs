@@ -342,59 +342,6 @@ impl StreamDelivery {
     }
 }
 
-/// Whether the proxy puts a `traceparent` on the upstream request.
-///
-/// **The default is off, and it is a decision rather than an omission.** The
-/// Eidola server treats an inbound `traceparent` whose sampled flag is set as a
-/// request to record that request at per-request granularity, exporting its
-/// spans instead of only aggregates. Generic client-side OpenTelemetry
-/// instrumentation injects one on *every* outbound call, so a tool with OTel
-/// switched on — pointed at this proxy — would opt every one of its requests
-/// out of the aggregate-only guarantee without anyone deciding to, and would
-/// carry its own trace ids across requests, which is a self-linking primitive
-/// on an otherwise anonymous surface.
-///
-/// Tracing is therefore **the app's** decision about its own traffic, never a
-/// header a downstream tool can set. This build has no such setting — the
-/// control belongs with a Developer settings pane that does not exist yet —
-/// so [`Inner::upstream_tracing`] answers [`TraceUpstream::Off`] and the
-/// enabled arm is reached only by its own tests. *Removal trigger for that
-/// note: a tracing setting landing, at which point exactly one call site
-/// changes.*
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TraceUpstream {
-    /// Send no trace context.
-    Off,
-    /// Send a `traceparent`, minting a **fresh** trace id.
-    On,
-}
-
-/// Mint a W3C `traceparent` for one attempt.
-///
-/// **A fresh id per attempt, retries included.** Reusing the id of a failed
-/// attempt is the obvious implementation and the wrong one: it links the two
-/// requests together for whoever reads the traces, which is the linkage this
-/// whole surface exists to avoid — and a retry is precisely the moment a
-/// client is most likely to be identifiable by the pair.
-fn mint_traceparent() -> String {
-    use rand_core::Rng;
-    let mut trace_id = [0u8; 16];
-    let mut span_id = [0u8; 8];
-    anonymous_credits::OsRng.fill_bytes(&mut trace_id);
-    anonymous_credits::OsRng.fill_bytes(&mut span_id);
-    let hex = |bytes: &[u8]| {
-        use std::fmt::Write;
-        let mut out = String::with_capacity(bytes.len() * 2);
-        for b in bytes {
-            let _ = write!(out, "{b:02x}");
-        }
-        out
-    };
-    // version 00, sampled flag set — an unsampled traceparent asks the server
-    // for nothing, so sending one would be a header with no meaning.
-    format!("00-{}-{}-01", hex(&trace_id), hex(&span_id))
-}
-
 /// The complete set of headers the proxy puts on an upstream request.
 ///
 /// **This is an allowlist, and that is the point.** Denylisting the two
@@ -417,10 +364,13 @@ fn mint_traceparent() -> String {
 ///   `credentials` member ([`build_upstream_request`]). A downstream `Authorization`
 ///   authenticates the tool *to the proxy* and is consumed there; the two
 ///   credentials share a header name and nothing else.
-/// - **`traceparent`** — only when [`TraceUpstream::On`], and then freshly
-///   minted here. See [`TraceUpstream`].
 ///
-/// What is deliberately absent: everything else. `User-Agent`, `X-Request-Id`,
+/// What is deliberately absent: everything else. **`traceparent`** above all:
+/// the Eidola server records a request that carries a sampled one on its own,
+/// instead of only counting it, and a tool's OpenTelemetry instrumentation
+/// puts one on every call, so forwarding it would take the tool's requests out
+/// of the aggregate-only guarantee with nobody having decided to, and link
+/// them by its trace ids. `User-Agent`, `X-Request-Id`,
 /// `Cookie`, `tracestate`, a vendor's own `x-*` — a header the proxy did not
 /// decide to send does not go.
 ///
@@ -439,12 +389,9 @@ pub struct UpstreamHeaders {
     /// (`eidola_common::engine_protocol::WEIGHTS_HEADER`).
     pub weights: Option<String>,
     pub streaming: bool,
-    pub trace: TraceUpstream,
 }
 
-/// The header set actually put on **one attempt's** wire, minted once:
-/// `traceparent` is a new id per attempt, and the request carries the one
-/// minted here (the Record shows the built request's headers).
+/// The header set put on a request's wire.
 ///
 /// **Its secret stays secret past materialization.** One value here is a
 /// secret ([`is_secret_header`]): an external backend's key. One predicate
@@ -492,17 +439,8 @@ impl SentHeaders {
 }
 
 impl UpstreamHeaders {
-    /// Mint this attempt's header set. Call **once per attempt** — that is the
-    /// whole point of [`SentHeaders`].
+    /// The headers, in the order they are set.
     pub fn materialize(&self) -> SentHeaders {
-        SentHeaders(self.to_pairs())
-    }
-
-    /// The headers, in the order they are set. `traceparent` is minted here
-    /// rather than carried on the struct, so each call — each *attempt* — gets
-    /// its own; [`UpstreamHeaders::materialize`] is the one caller, so "each
-    /// call" and "each attempt" cannot come apart.
-    fn to_pairs(&self) -> Vec<(&'static str, String)> {
         let mut pairs = vec![("Content-Type", "application/json".to_string())];
         // **Always named, because otherwise something else names it.** reqwest
         // inserts `Accept: */*` when the request carries none, so leaving the
@@ -526,10 +464,7 @@ impl UpstreamHeaders {
                 weights.clone(),
             ));
         }
-        if self.trace == TraceUpstream::On {
-            pairs.push(("traceparent", mint_traceparent()));
-        }
-        pairs
+        SentHeaders(pairs)
     }
 }
 
@@ -940,17 +875,6 @@ pub enum ProxyStreamEvent {
 }
 
 impl Inner {
-    /// Whether this build traces its own upstream requests.
-    ///
-    /// Always [`TraceUpstream::Off`]: there is no tracing setting in this
-    /// build, and a proxied request must never be traced on a downstream
-    /// tool's say-so (see [`TraceUpstream`]). *Removal trigger: the Developer
-    /// settings pane's "trace my requests" control, which this then reads —
-    /// one call site, covering the app's own requests and proxied ones alike.*
-    fn upstream_tracing(&self) -> TraceUpstream {
-        TraceUpstream::Off
-    }
-
     /// The models the proxy offers, as OpenAI-shaped ids.
     ///
     /// Only exposed backends contribute, and an engine-backed backend
@@ -1610,12 +1534,10 @@ impl Inner {
             // chunk regardless, for its own settlement; the relay passes it on
             // only to a caller that asked, [`Relay::Billed`].)
             stream && request.include_usage,
-            // **No prefix-cache key, ever.** A proxied request has no lineage
-            // — no space, no participant — for an app-minted key to be scoped
-            // to, and `cache_key` is not a body field this proxy reads from a
-            // caller: a value a downstream tool picks and never rotates would
-            // link every request it rides on, which is `traceparent`'s reason
-            // for being stripped too.
+            // The app's own key is not a caller's to choose: a value a tool
+            // picks and never rotates would link every request it rides on. A
+            // keyed route adds the member itself, once the request's lineage
+            // is known ([`RouteCache`]).
             None,
             // A caller's continuation is forwarded as it spelled it, below,
             // like the other members it chose to send.
@@ -2654,14 +2576,10 @@ impl<'a, T> Exchange<'a, T> {
 
     /// Send the request, once, to the head of its answer.
     async fn send(&mut self) -> Result<crate::transport::Response, AppError> {
-        // Materialised **once** for this attempt: the wire and the Record row
-        // then carry the same `traceparent`, which is the whole point of the
-        // set being a value rather than a recipe.
         let headers = UpstreamHeaders {
             authorization: self.auth_value.clone(),
             weights: self.route.engine.as_ref().map(|e| e.sha256.clone()),
             streaming: self.streaming || self.whole.streams(),
-            trace: self.inner.upstream_tracing(),
         }
         .materialize();
 
@@ -3577,12 +3495,11 @@ fn forward_sse_event(event: &[u8], canonical: &str) -> (Vec<u8>, Option<Value>) 
 mod tests {
     use super::*;
 
-    fn headers(auth: Option<&str>, streaming: bool, trace: TraceUpstream) -> UpstreamHeaders {
+    fn headers(auth: Option<&str>, streaming: bool) -> UpstreamHeaders {
         UpstreamHeaders {
             authorization: auth.map(str::to_string),
             weights: None,
             streaming,
-            trace,
         }
     }
 
@@ -3596,63 +3513,20 @@ mod tests {
                 .collect()
         };
         assert_eq!(
-            names(&headers(None, false, TraceUpstream::Off)),
+            names(&headers(None, false)),
             vec!["Content-Type", "Accept"],
             "a local route carries the body's own type and what it will take back"
         );
         assert_eq!(
-            names(&headers(Some("Bearer x"), true, TraceUpstream::Off)),
+            names(&headers(Some("Bearer x"), true)),
             vec!["Content-Type", "Accept", "Authorization"],
-        );
-        assert_eq!(
-            names(&headers(Some("Bearer x"), true, TraceUpstream::On)),
-            vec!["Content-Type", "Accept", "Authorization", "traceparent"],
             "and nothing else is reachable — the set is enumerated, not filtered"
         );
     }
 
     #[test]
-    fn tracing_is_off_and_mints_a_fresh_id_when_it_is_not() {
-        let off = headers(None, false, TraceUpstream::Off);
-        assert!(
-            !off.materialize()
-                .pairs()
-                .iter()
-                .any(|(name, _)| *name == "traceparent"),
-            "a downstream tool cannot ask this app to trace"
-        );
-
-        let on = headers(None, false, TraceUpstream::On);
-        let trace_of = |sent: &SentHeaders| -> String {
-            sent.pairs()
-                .iter()
-                .find(|(name, _)| *name == "traceparent")
-                .expect("traceparent")
-                .1
-                .clone()
-        };
-        let attempt = on.materialize();
-        let first = trace_of(&attempt);
-        let second = trace_of(&on.materialize());
-        assert_ne!(
-            first, second,
-            "each attempt mints its own id — a retry that reused one would link the two"
-        );
-        assert_eq!(
-            trace_of(&attempt),
-            first,
-            "and the set is a value, not a recipe"
-        );
-        assert!(
-            first.starts_with("00-") && first.ends_with("-01"),
-            "{first}"
-        );
-        assert_eq!(first.len(), 55, "version-traceid-spanid-flags");
-    }
-
-    #[test]
     fn the_record_shows_the_headers_as_sent() {
-        let sent = headers(Some("Bearer super-secret"), true, TraceUpstream::Off).materialize();
+        let sent = headers(Some("Bearer super-secret"), true).materialize();
         let request = build_upstream_request(
             &test_route("http://127.0.0.1:9"),
             &serde_json::json!({}),
@@ -3697,7 +3571,7 @@ mod tests {
 
     #[test]
     fn an_external_key_is_sensitive() {
-        let sent = headers(Some("Bearer sk-secret"), false, TraceUpstream::Off).materialize();
+        let sent = headers(Some("Bearer sk-secret"), false).materialize();
         assert!(!format!("{sent:?}").contains("sk-secret"));
         let route = test_route("http://127.0.0.1:9");
         let request = build_upstream_request(&route, &serde_json::json!({}), None, &sent).unwrap();

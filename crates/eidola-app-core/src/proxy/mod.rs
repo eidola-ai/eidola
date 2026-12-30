@@ -39,7 +39,7 @@
 //! header a future tool invents is dropped rather than passed. The rule is
 //! stated as an allowlist rather than a denylist for exactly that reason —
 //! see [`route::UpstreamHeaders`] for the enumerated set and the reasoning on
-//! each member, and [`route::TraceUpstream`] for `traceparent`.
+//! each member.
 //!
 //! Two members are worth naming here because they are the ones a reader will
 //! look for:
