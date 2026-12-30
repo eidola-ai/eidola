@@ -12,21 +12,21 @@ use eidola_engine::kv_cipher::KvNonce;
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::secret::KvKey;
 use eidola_engine::spec::NULL_BLOCK;
-use eidola_engine_cpu::mimo::{CpuExecutor, DenseRun};
+use eidola_engine_cpu::mimo::{MimoCpuExecutor, MimoDenseRun};
 use mimo_common::*;
 
-fn executor() -> CpuExecutor {
+fn executor() -> MimoCpuExecutor {
     let mut cfg = exec_config(16, vec![0, 1]);
     cfg.num_state_slots = 4;
-    CpuExecutor::new(fixture(), cfg)
+    MimoCpuExecutor::new(fixture(), cfg)
 }
 
-fn groups(e: &CpuExecutor) -> u32 {
+fn groups(e: &MimoCpuExecutor) -> u32 {
     e.spec().kv_groups.len() as u32
 }
 
 /// `table[slot][g][index] = block` in every group.
-fn map(e: &CpuExecutor, slot: Slot, index: u32, block: u32) -> Vec<TableUpdate> {
+fn map(e: &MimoCpuExecutor, slot: Slot, index: u32, block: u32) -> Vec<TableUpdate> {
     (0..groups(e))
         .map(|group| TableUpdate {
             slot,
@@ -111,9 +111,9 @@ fn logits(out: &StepOutput, row: usize) -> &Vec<Vec<f32>> {
     &out.logits.as_ref().unwrap()[row]
 }
 
-fn dense(tokens: &[u32]) -> DenseRun {
+fn dense(tokens: &[u32]) -> MimoDenseRun {
     let m = fixture();
-    eidola_engine_cpu::mimo::DenseOracle {
+    eidola_engine_cpu::mimo::MimoDenseOracle {
         model: &m,
         mtp_depths: &[0, 1],
         mtp_hidden: eidola_engine_cpu::mimo::MtpHidden::Normed,
@@ -300,7 +300,7 @@ fn reading_a_zeroed_block_panics() {
 
 /// `Encrypt` or `Decrypt` of `block` in every group, under key index 0, with a nonce per
 /// group.
-fn crypt_all(e: &CpuExecutor, block: u32, encrypt: bool) -> Vec<Maintenance> {
+fn crypt_all(e: &MimoCpuExecutor, block: u32, encrypt: bool) -> Vec<Maintenance> {
     (0..groups(e))
         .map(|group| {
             let nonce = KvNonce::from_words([group, block, 7]);
@@ -488,16 +488,16 @@ fn drafts_at_position_zero_panic() {
 }
 
 /// Eight host blocks (about 0.4 MB locked); the soft memory-lock limit raised first.
-fn tiered_executor() -> CpuExecutor {
+fn tiered_executor() -> MimoCpuExecutor {
     allow_memlock();
     let mut cfg = exec_config(16, vec![0, 1]);
     cfg.num_state_slots = 4;
     cfg.host_blocks = 8;
-    CpuExecutor::new(fixture(), cfg)
+    MimoCpuExecutor::new(fixture(), cfg)
 }
 
 /// `op(group)` in every group.
-fn all_groups(e: &CpuExecutor, op: impl Fn(u32) -> Maintenance) -> Vec<Maintenance> {
+fn all_groups(e: &MimoCpuExecutor, op: impl Fn(u32) -> Maintenance) -> Vec<Maintenance> {
     (0..groups(e)).map(op).collect()
 }
 

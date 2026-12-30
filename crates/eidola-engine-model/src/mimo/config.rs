@@ -14,7 +14,7 @@ use crate::error::{Error, Result, positive_f32};
 
 /// The subset of `config.json` the text model reads. Unknown fields
 /// (vision, audio, processor) are ignored; every field that changes the text
-/// forward is either honoured or rejected in [`ModelConfig::from_raw`].
+/// forward is either honoured or rejected in [`MimoConfig::from_raw`].
 #[derive(Debug, Clone, Deserialize)]
 pub struct RawConfig {
     #[serde(default)]
@@ -217,7 +217,7 @@ pub struct QuantSpec {
 
 /// A validated MiMo-V2 text model.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ModelConfig {
+pub struct MimoConfig {
     pub hidden_size: usize,
     /// Rows of `embed_tokens` / `lm_head`. Checkpoints pad this past the
     /// tokenizer's last real token; logits for padded ids are computed like
@@ -245,7 +245,7 @@ pub struct ModelConfig {
     pub num_key_value_heads: usize,
 }
 
-impl ModelConfig {
+impl MimoConfig {
     pub fn from_file(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path).map_err(|e| Error::io(path, e))?;
         Self::from_json_bytes(&bytes, &path.display().to_string())
@@ -472,7 +472,7 @@ impl ModelConfig {
             .map(|s| positive_f32(s, "attention_value_scale"))
             .transpose()?;
 
-        Ok(ModelConfig {
+        Ok(MimoConfig {
             hidden_size: raw.hidden_size,
             vocab_size: raw.vocab_size,
             rms_norm_eps,
@@ -514,7 +514,7 @@ impl ModelConfig {
                 ..base.clone()
             });
         }
-        Ok(ModelConfig {
+        Ok(MimoConfig {
             layers,
             ..self.clone()
         })

@@ -2,8 +2,8 @@
 //! reference numerics, over paged KV, with drafting and on-"device" sampling, one module
 //! per architecture.
 //!
-//! * [`mimo`] — [`mimo::CpuExecutor`], the executor for MiMo-V2.6 over
-//!   [`eidola_engine_model::mimo::ReferenceModel`], with MTP drafting, and its dense
+//! * [`mimo`] — [`mimo::MimoCpuExecutor`], the executor for MiMo-V2.6 over
+//!   [`eidola_engine_model::mimo::MimoModel`], with MTP drafting, and its dense
 //!   oracle.
 //! * [`deepseek`] — [`deepseek::DsCpuExecutor`], the executor for DeepSeek-V4.1 over
 //!   [`eidola_engine_model::deepseek::DsModel`]: KV paged in the model's packed formats,

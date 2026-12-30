@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
-use crate::mimo::config::{AttentionSpec, FfnKind, ModelConfig};
+use crate::mimo::config::{AttentionSpec, FfnKind, MimoConfig};
 use crate::mimo::dequant::{
     QkvSharding, QkvWeight, deinterleave_qkv, fp8_block_dequant, mxfp4_dequant,
 };
@@ -101,7 +101,7 @@ pub struct MtpWeights {
 }
 
 pub struct ModelWeights {
-    pub config: ModelConfig,
+    pub config: MimoConfig,
     pub embed: Matrix,
     pub final_norm: Vec<f32>,
     pub lm_head: Matrix,
@@ -132,7 +132,7 @@ pub struct ExpertWeights {
 }
 
 impl ModelWeights {
-    pub fn load(store: Arc<WeightSet>, config: ModelConfig, opts: &LoadOptions) -> Result<Self> {
+    pub fn load(store: Arc<WeightSet>, config: MimoConfig, opts: &LoadOptions) -> Result<Self> {
         let qkv_chunks = match opts.qkv_chunks {
             Some(c) => c,
             None => match store.metadata("tp_size") {
@@ -247,7 +247,7 @@ impl ModelWeights {
 
 struct Loader<'a> {
     store: &'a WeightSet,
-    config: &'a ModelConfig,
+    config: &'a MimoConfig,
     qkv_chunks: usize,
 }
 

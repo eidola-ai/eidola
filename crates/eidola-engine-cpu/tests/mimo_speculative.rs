@@ -11,11 +11,11 @@ use std::sync::Arc;
 
 use eidola_engine::engine::CacheScope;
 use eidola_engine::sampling::{self, Logits, SamplingParams};
-use eidola_engine_cpu::mimo::{DenseOracle, MtpHidden};
-use eidola_engine_model::mimo::ReferenceModel;
+use eidola_engine_cpu::mimo::{MimoDenseOracle, MtpHidden};
+use eidola_engine_model::mimo::MimoModel;
 use mimo_common::*;
 
-fn small(vocab: usize) -> Arc<ReferenceModel> {
+fn small(vocab: usize) -> Arc<MimoModel> {
     small_vocab_fixture(vocab, 1.0, &[0, 1])
 }
 
@@ -84,7 +84,7 @@ fn speculative_sampling_draws_from_the_target_distribution() {
     let m = small(4);
     let prompt = vec![1u32, 2, 3, 0, 1];
     let n = 2000u64;
-    let oracle = DenseOracle {
+    let oracle = MimoDenseOracle {
         model: &m,
         mtp_depths: &[0, 1, 0],
         mtp_hidden: MtpHidden::Normed,

@@ -68,9 +68,7 @@ use eidola_engine_chat::{ChatInput, ToolSchemas};
 use eidola_engine_cuda::Gpu;
 use eidola_engine_cuda::KernelDir;
 use eidola_engine_cuda::mimo::{CudaExecutor, CudaExecutorConfig, CudaGraphs, KvBlocks, MtpHidden};
-use eidola_engine_model::mimo::{
-    ForwardOptions, LoadOptions, LogitsAt, ModelWeights, ReferenceModel,
-};
+use eidola_engine_model::mimo::{ForwardOptions, LoadOptions, LogitsAt, MimoModel, ModelWeights};
 use eidola_engine_model::safetensors::WeightSet;
 use serde_json::{Value, json};
 
@@ -380,7 +378,7 @@ fn logprobs(
             load_mtp: false,
             ..LoadOptions::default()
         };
-        let m = ReferenceModel::new(ModelWeights::load(store, config, &opts).unwrap());
+        let m = MimoModel::new(ModelWeights::load(store, config, &opts).unwrap());
         for r in &rows {
             let p = ids(&r["prompt_ids"]);
             let t0 = Instant::now();

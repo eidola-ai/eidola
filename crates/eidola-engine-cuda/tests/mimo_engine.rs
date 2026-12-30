@@ -26,9 +26,7 @@ use eidola_engine::sampling::SamplingParams;
 use eidola_engine::secret::{BootKey, CacheKey, Lineage, SaltDeriver};
 use eidola_engine::spec::Bucket;
 use eidola_engine_cuda::mimo::{CudaExecutor, CudaExecutorConfig, CudaGraphs, KvBlocks, MtpHidden};
-use eidola_engine_model::mimo::{
-    ForwardOptions, LoadOptions, LogitsAt, ModelWeights, ReferenceModel,
-};
+use eidola_engine_model::mimo::{ForwardOptions, LoadOptions, LogitsAt, MimoModel, ModelWeights};
 use eidola_engine_model::safetensors::WeightSet;
 
 const KEEP: [usize; 4] = [0, 1, 2, 5];
@@ -40,7 +38,7 @@ const MARGIN: f32 = 1.5;
 
 struct Env {
     store: Arc<WeightSet>,
-    reference: Arc<ReferenceModel>,
+    reference: Arc<MimoModel>,
     text: Vec<u32>,
 }
 
@@ -72,7 +70,7 @@ fn env() -> Option<&'static Env> {
             load_mtp: false,
             ..LoadOptions::default()
         };
-        let reference = Arc::new(ReferenceModel::new(
+        let reference = Arc::new(MimoModel::new(
             ModelWeights::load(store.clone(), config, &opts).unwrap(),
         ));
         Some(Env {

@@ -16,7 +16,7 @@ use eidola_engine::sampling::SamplingParams;
 use eidola_engine::spec::Bucket;
 use eidola_engine_chat::ChatInput;
 use eidola_engine_chat::mimo::RenderOptions;
-use eidola_engine_cpu::mimo::{CpuExecutor, CpuExecutorConfig, MtpHidden};
+use eidola_engine_cpu::mimo::{MimoCpuExecutor, MimoCpuExecutorConfig, MtpHidden};
 use eidola_server_engine::config::env;
 use serde_json::{Value, json};
 
@@ -190,9 +190,9 @@ fn continued_tokens(body: &Value) -> Vec<u32> {
 /// directly, without the node (greedy output is the same at every draft width).
 fn greedy_tokens(prompt: Vec<u32>, max_tokens: u32) -> Vec<u32> {
     let model = loaded();
-    let exec = CpuExecutor::new(
+    let exec = MimoCpuExecutor::new(
         model.reference().unwrap().clone(),
-        CpuExecutorConfig {
+        MimoCpuExecutorConfig {
             block_size: 16,
             num_blocks: 256,
             host_blocks: 0,

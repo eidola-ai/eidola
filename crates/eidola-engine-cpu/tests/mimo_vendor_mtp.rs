@@ -15,12 +15,12 @@ use std::collections::HashMap;
 use eidola_engine::engine::CacheScope;
 use eidola_engine::sampling::{self, Logits};
 use eidola_engine_model::Matrix;
-use eidola_engine_model::mimo::{ForwardOptions, LogitsAt, ReferenceModel};
+use eidola_engine_model::mimo::{ForwardOptions, LogitsAt, MimoModel};
 use mimo_common::*;
 
 /// Logits of MTP layer `layer`, as draft depth `k`, at every anchor `x` with `t_{x+k+1}`
 /// inside `tokens` (row `x` is anchor `x`).
-fn vendor_logits(model: &ReferenceModel, layer: usize, k: usize, tokens: &[u32]) -> Matrix {
+fn vendor_logits(model: &MimoModel, layer: usize, k: usize, tokens: &[u32]) -> Matrix {
     let fwd = model
         .forward(
             tokens,

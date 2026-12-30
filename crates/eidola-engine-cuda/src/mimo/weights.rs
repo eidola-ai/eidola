@@ -23,7 +23,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use cudarc::driver::CudaSlice;
-use eidola_engine_model::mimo::ModelConfig;
+use eidola_engine_model::mimo::MimoConfig;
 use eidola_engine_model::mimo::config::{AttentionSpec, FfnKind};
 use eidola_engine_model::safetensors::{Dtype, TensorView, WeightSet};
 
@@ -115,7 +115,7 @@ pub struct MtpWeights {
 }
 
 pub struct ModelWeights {
-    pub config: ModelConfig,
+    pub config: MimoConfig,
     /// BF16 `[V, H]`.
     pub embed: CudaSlice<u16>,
     pub lm_head: CudaSlice<u16>,
@@ -148,7 +148,7 @@ fn mtp_layer(name: &str) -> Option<usize> {
 /// where the layer has them) and FFN, and each of the first `mtp_layers`
 /// MTP layers' input norms and projection, attention, dense FFN and final
 /// norm.
-pub fn expected_tensors(config: &ModelConfig, mtp_layers: usize) -> BTreeSet<String> {
+pub fn expected_tensors(config: &MimoConfig, mtp_layers: usize) -> BTreeSet<String> {
     let mut t: BTreeSet<String> = [
         "model.embed_tokens.weight",
         "lm_head.weight",
@@ -222,7 +222,7 @@ pub fn expected_tensors(config: &ModelConfig, mtp_layers: usize) -> BTreeSet<Str
 /// refused before anything is read.
 pub fn check_layout<'a>(
     names: impl Iterator<Item = &'a str>,
-    config: &ModelConfig,
+    config: &MimoConfig,
     mtp_layers: usize,
 ) -> Result<()> {
     let expected = expected_tensors(config, mtp_layers);
@@ -264,7 +264,7 @@ pub fn check_layout<'a>(
 struct Loader<'a> {
     gpu: &'a Gpu,
     store: &'a WeightSet,
-    config: &'a ModelConfig,
+    config: &'a MimoConfig,
     /// Every tensor name read, checked against [`expected_tensors`] at the
     /// end so the layout check and the loader cannot drift apart.
     read: RefCell<BTreeSet<String>>,
@@ -517,7 +517,7 @@ impl ModelWeights {
         gpu: &Gpu,
         _loaded: &Kernels,
         store: Arc<WeightSet>,
-        config: ModelConfig,
+        config: MimoConfig,
         mtp_layers: usize,
     ) -> Result<ModelWeights> {
         check_supported(&config)?;
@@ -605,12 +605,12 @@ impl ModelWeights {
 mod tests {
     use super::*;
 
-    fn flash(keep: &[usize]) -> ModelConfig {
+    fn flash(keep: &[usize]) -> MimoConfig {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../eidola-engine-model/tests/data/flash-mopd.config.json"
         );
-        ModelConfig::from_file(std::path::Path::new(path))
+        MimoConfig::from_file(std::path::Path::new(path))
             .unwrap()
             .truncated(keep)
             .unwrap()
@@ -832,7 +832,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../eidola-engine-model/tests/data/flash-mopd.config.json"
         );
-        let config = ModelConfig::from_file(std::path::Path::new(config_path)).unwrap();
+        let config = MimoConfig::from_file(std::path::Path::new(config_path)).unwrap();
         let l = Loader {
             gpu: &gpu,
             store: &store,

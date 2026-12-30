@@ -122,13 +122,13 @@ pub fn swiglu(x: &Matrix, gate: &Matrix, up: &Matrix, down: &Matrix) -> Matrix {
     linear(&a, down)
 }
 
-pub struct ReferenceModel {
+pub struct MimoModel {
     pub weights: ModelWeights,
 }
 
-impl ReferenceModel {
+impl MimoModel {
     pub fn new(weights: ModelWeights) -> Self {
-        ReferenceModel { weights }
+        MimoModel { weights }
     }
 
     pub fn embed(&self, tokens: &[u32]) -> Result<Matrix> {
@@ -364,7 +364,7 @@ pub struct MtpOutput {
     pub hidden_normed: Matrix,
 }
 
-impl ReferenceModel {
+impl MimoModel {
     /// MTP layer `k` over a sequence of rows. Row `i` combines the embedding
     /// of `tokens[i]` with `prev_hidden` row `i`:
     /// `eh_proj([enorm(embed(tokens[i])) ‖ hnorm(prev_hidden[i])])`, then a

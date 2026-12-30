@@ -1,4 +1,4 @@
-//! [`CpuExecutor`]: the serving core's [`Executor`] over the reference numerics.
+//! [`MimoCpuExecutor`]: the serving core's [`Executor`] over the reference numerics.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use eidola_engine::executor::{Executor, ExecutorError, SeqEntry, Slot, StepInput, StepOutput};
 use eidola_engine::sampling::{self, Logits, SamplingParams};
 use eidola_engine::spec::{AttentionKind, Bucket, KvGroupSpec, KvRole, ModelSpec};
-use eidola_engine_model::mimo::ReferenceModel;
+use eidola_engine_model::mimo::MimoModel;
 use eidola_engine_model::mimo::attention::{apply_rope, attend, rope_cos_sin};
 use eidola_engine_model::mimo::config::{AttentionKind as ModelAttention, AttentionSpec};
 use eidola_engine_model::mimo::weights::{AttentionWeights, FfnWeights};
@@ -31,7 +31,7 @@ pub enum MtpHidden {
 
 /// Executor configuration: memory geometry and drafter choices. The model fixes the rest.
 #[derive(Clone, Debug, PartialEq)]
-pub struct CpuExecutorConfig {
+pub struct MimoCpuExecutorConfig {
     /// Positions per KV block (every group).
     pub block_size: u32,
     /// Physical blocks per group, including the null block 0.
@@ -61,16 +61,16 @@ pub struct CpuExecutorConfig {
     /// kernels they cannot change any real row.
     pub pad_batches: bool,
     /// Testing aid: compute logits at every computed position, keep a [`RowRecord`] of
-    /// every row (see [`CpuExecutor::take_records`]), and log every maintenance operation
-    /// ([`CpuExecutor::zero_log`] and its siblings). Nothing drains the logs, so a
+    /// every row (see [`MimoCpuExecutor::take_records`]), and log every maintenance operation
+    /// ([`MimoCpuExecutor::zero_log`] and its siblings). Nothing drains the logs, so a
     /// serving executor leaves this off.
     pub record: bool,
 }
 
-impl CpuExecutorConfig {
+impl MimoCpuExecutorConfig {
     /// A configuration drafting with every loaded MTP layer, at most three, emitting ids
     /// below `sampleable_vocab_size` (the tokenizer's vocabulary size).
-    pub fn for_model(model: &ReferenceModel, sampleable_vocab_size: u32) -> Self {
+    pub fn for_model(model: &MimoModel, sampleable_vocab_size: u32) -> Self {
         Self {
             block_size: 16,
             num_blocks: 256,
@@ -221,10 +221,10 @@ impl Row {
 }
 
 /// The CPU reference executor. See the crate documentation.
-pub struct CpuExecutor {
-    model: Arc<ReferenceModel>,
+pub struct MimoCpuExecutor {
+    model: Arc<MimoModel>,
     spec: ModelSpec,
-    cfg: CpuExecutorConfig,
+    cfg: MimoCpuExecutorConfig,
     groups: Vec<Group<Pool>>,
     /// Per target layer: `(group, layer within group)`.
     target_kv: Vec<(usize, usize)>,
@@ -237,9 +237,9 @@ pub struct CpuExecutor {
     steps: u64,
 }
 
-impl std::fmt::Debug for CpuExecutor {
+impl std::fmt::Debug for MimoCpuExecutor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CpuExecutor")
+        f.debug_struct("MimoCpuExecutor")
             .field("spec", &self.spec)
             .field("steps", &self.steps)
             .finish_non_exhaustive()
@@ -266,11 +266,11 @@ fn layout_of(spec: &AttentionSpec, num_layers: usize, tap_width: usize) -> Group
     }
 }
 
-impl CpuExecutor {
+impl MimoCpuExecutor {
     /// An executor over `model`. Panics if the configuration does not fit the model (an
     /// MTP depth naming an unloaded layer, target layers of one attention kind with
     /// different KV shapes).
-    pub fn new(model: Arc<ReferenceModel>, cfg: CpuExecutorConfig) -> Self {
+    pub fn new(model: Arc<MimoModel>, cfg: MimoCpuExecutorConfig) -> Self {
         let mc = &model.weights.config;
         for &l in &cfg.mtp_depths {
             assert!(
@@ -393,23 +393,23 @@ impl CpuExecutor {
     /// Bytes one block of every group takes together, for `model` under `cfg` (its
     /// block counts aside): what each block of a host tier costs. Builds a two-block
     /// executor to measure it.
-    pub fn kv_block_bytes(model: &Arc<ReferenceModel>, cfg: &CpuExecutorConfig) -> u64 {
+    pub fn kv_block_bytes(model: &Arc<MimoModel>, cfg: &MimoCpuExecutorConfig) -> u64 {
         let mut probe = cfg.clone();
         probe.num_blocks = 2;
         probe.host_blocks = 0;
         probe.num_state_slots = 1;
         probe.record = false;
-        let e = CpuExecutor::new(model.clone(), probe);
+        let e = MimoCpuExecutor::new(model.clone(), probe);
         (e.groups.iter()).map(|g| g.pool.block_bytes() as u64).sum()
     }
 
     /// The model.
-    pub fn model(&self) -> &Arc<ReferenceModel> {
+    pub fn model(&self) -> &Arc<MimoModel> {
         &self.model
     }
 
     /// The configuration.
-    pub fn config(&self) -> &CpuExecutorConfig {
+    pub fn config(&self) -> &MimoCpuExecutorConfig {
         &self.cfg
     }
 
@@ -428,7 +428,7 @@ impl CpuExecutor {
                 .all(|l| l.len() == hsz && l.iter().all(|x| x.to_bits() == 0))
     }
 
-    /// Records kept since the last call (with [`CpuExecutorConfig::record`]). Takes
+    /// Records kept since the last call (with [`MimoCpuExecutorConfig::record`]). Takes
     /// `&self` so a caller that only borrows the executor (through the engine) can drain
     /// them.
     pub fn take_records(&self) -> Vec<RowRecord> {
@@ -468,7 +468,7 @@ impl CpuExecutor {
 
     /// Attention over paged KV for `x`'s rows: projection, RoPE, KV write through the
     /// tables, attention over KV read through the tables, `o_proj`. Mirrors
-    /// [`ReferenceModel::attention`] operation for operation.
+    /// [`MimoModel::attention`] operation for operation.
     fn paged_attention(
         &mut self,
         group: usize,
@@ -612,7 +612,7 @@ impl CpuExecutor {
     }
 
     /// MTP depth `depth` over `rows`, each continuing from the hidden state in `prev`'s
-    /// matching row. Mirrors [`ReferenceModel::mtp_forward`].
+    /// matching row. Mirrors [`MimoModel::mtp_forward`].
     fn mtp_forward(
         &mut self,
         depth: usize,
@@ -820,7 +820,7 @@ impl CpuExecutor {
     }
 }
 
-impl Maintained for CpuExecutor {
+impl Maintained for MimoCpuExecutor {
     fn group(&self, group: u32) -> &dyn Tiered {
         &self.groups[group as usize]
     }
@@ -841,7 +841,7 @@ impl Maintained for CpuExecutor {
     }
 }
 
-impl Executor for CpuExecutor {
+impl Executor for MimoCpuExecutor {
     fn spec(&self) -> &ModelSpec {
         &self.spec
     }

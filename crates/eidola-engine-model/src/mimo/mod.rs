@@ -23,8 +23,8 @@ pub mod weights;
 use std::path::Path;
 use std::sync::Arc;
 
-pub use config::ModelConfig;
-pub use forward::{ForwardOptions, ForwardOutput, LogitsAt, MtpOutput, ReferenceModel};
+pub use config::MimoConfig;
+pub use forward::{ForwardOptions, ForwardOutput, LogitsAt, MimoModel, MtpOutput};
 pub use weights::{LoadOptions, ModelWeights};
 
 use crate::error::Result;
@@ -32,8 +32,8 @@ use crate::safetensors::WeightSet;
 
 /// The model configuration from the `config.json` a weight set read (and
 /// hashed) in [`WeightSet::open_dir`].
-pub fn config_of(store: &WeightSet) -> Result<ModelConfig> {
-    ModelConfig::from_json_bytes(store.config_json()?, "config.json")
+pub fn config_of(store: &WeightSet) -> Result<MimoConfig> {
+    MimoConfig::from_json_bytes(store.config_json()?, "config.json")
 }
 
 /// Load `config.json` and every safetensors file in `dir`, optionally keeping
@@ -44,7 +44,7 @@ pub fn load_reference(
     keep_layers: Option<&[usize]>,
     opts: &LoadOptions,
     manifest: Option<&std::collections::BTreeMap<String, String>>,
-) -> Result<ReferenceModel> {
+) -> Result<MimoModel> {
     let store = WeightSet::open_dir(dir)?;
     if let Some(m) = manifest {
         store.verify_sha256(m)?;
@@ -54,7 +54,5 @@ pub fn load_reference(
         config = config.truncated(keep)?;
     }
     let store = Arc::new(store);
-    Ok(ReferenceModel::new(ModelWeights::load(
-        store, config, opts,
-    )?))
+    Ok(MimoModel::new(ModelWeights::load(store, config, opts)?))
 }
