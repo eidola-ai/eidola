@@ -397,9 +397,8 @@ async fn record_purchase(
     c: &Transaction<'_>,
     p: &Purchase,
     applied: &mut Applied,
-) -> Result<bool, BillingError> {
+) -> Result<(), BillingError> {
     validate_purchase(p)?;
-    lock_account(c, p.account_id).await?;
     if let Some(existing) = c
         .query_opt("SELECT * FROM billing_purchase WHERE id = $1", &[&p.id])
         .await
@@ -423,7 +422,7 @@ async fn record_purchase(
                 "purchase provenance changed".into(),
             ));
         }
-        return Ok(false);
+        return Ok(());
     }
     let op = Uuid::new_v4();
     c.execute("INSERT INTO billing_operation(id,account_id,kind,reason) VALUES($1,$2,'purchase','verified payment')",
@@ -455,7 +454,7 @@ async fn record_purchase(
                 currency: d.get(3),
                 status: d.get(4),
             },
-            Some(p.account_id),
+            p.account_id,
             applied,
         )
         .await?;
@@ -472,13 +471,13 @@ async fn record_purchase(
         crate::debt::collect_debt(c, &d.get::<_, String>(0)).await?;
     }
     applied.purchases.push(p.clone());
-    Ok(true)
+    Ok(())
 }
 
 async fn observe_refund(
     c: &Transaction<'_>,
     r: &RefundObservation,
-    account: Option<Uuid>,
+    account: Uuid,
     applied: &mut Applied,
 ) -> Result<(), BillingError> {
     let status = match r.status.as_str() {
@@ -512,10 +511,6 @@ async fn observe_refund(
         .map_err(db)?
         .map(row_purchase);
     let Some(p) = purchase else {
-        let account = account.ok_or_else(|| {
-            BillingError::RequiresReview("refund purchase is not yet verified".into())
-        })?;
-        lock_account(c, account).await?;
         unmatched(
             c,
             account,
@@ -541,15 +536,11 @@ async fn observe_refund(
         }
         return Ok(());
     };
-    if account.is_some_and(|a| a != p.account_id)
-        || p.currency != r.currency
-        || r.amount_minor > p.paid_minor
-    {
+    if account != p.account_id || p.currency != r.currency || r.amount_minor > p.paid_minor {
         return Err(BillingError::RequiresReview(
             "refund does not match purchase".into(),
         ));
     }
-    lock_account(c, p.account_id).await?;
     if let Some(old) = c.query_opt("SELECT charge_id,amount_minor,currency,operation_id,account_id FROM billing_refund_observation WHERE id=$1", &[&r.id]).await.map_err(db)?
         && (old.get::<_,String>(0) != r.charge_id || old.get::<_,i64>(1) != r.amount_minor
             || old.get::<_,String>(2) != r.currency || old.get::<_,Uuid>(4)!=p.account_id
@@ -647,7 +638,7 @@ async fn observe_refund(
 async fn observe_dispute(
     c: &Transaction<'_>,
     d: &DisputeObservation,
-    account: Option<Uuid>,
+    account: Uuid,
     applied: &mut Applied,
 ) -> Result<(), BillingError> {
     if d.id.is_empty()
@@ -674,10 +665,6 @@ async fn observe_dispute(
         .map_err(db)?
         .map(row_purchase);
     let Some(p) = purchase else {
-        let account = account.ok_or_else(|| {
-            BillingError::RequiresReview("dispute purchase is not yet verified".into())
-        })?;
-        lock_account(c, account).await?;
         unmatched(
             c,
             account,
@@ -693,15 +680,11 @@ async fn observe_dispute(
         .await?;
         return Ok(());
     };
-    if account.is_some_and(|a| a != p.account_id)
-        || p.currency != d.currency
-        || d.amount_minor > p.paid_minor
-    {
+    if account != p.account_id || p.currency != d.currency || d.amount_minor > p.paid_minor {
         return Err(BillingError::RequiresReview(
             "dispute does not match purchase".into(),
         ));
     }
-    lock_account(c, p.account_id).await?;
     let closing = match d.status.as_str() {
         "won" => Some("won"),
         "lost" => Some("lost"),
@@ -772,32 +755,6 @@ async fn unmatched(
         ));
     }
     Ok(())
-}
-
-async fn apply(
-    c: &Transaction<'_>,
-    account: Uuid,
-    purchases: &[Purchase],
-    refunds: &[RefundObservation],
-    disputes: &[DisputeObservation],
-) -> Result<Applied, BillingError> {
-    let mut applied = Applied::default();
-    lock_account(c, account).await?;
-    for p in purchases {
-        if p.account_id != account {
-            return Err(BillingError::Invalid(
-                "purchase belongs to another account".into(),
-            ));
-        }
-        record_purchase(c, p, &mut applied).await?;
-    }
-    for r in refunds {
-        observe_refund(c, r, Some(account), &mut applied).await?;
-    }
-    for d in disputes {
-        observe_dispute(c, d, Some(account), &mut applied).await?;
-    }
-    Ok(applied)
 }
 
 impl Store {
@@ -887,53 +844,6 @@ impl Store {
             .map_err(db)?
             .map(|r| r.get(0)))
     }
-    pub async fn get_purchase(&self, id: &str) -> Result<Purchase, BillingError> {
-        get_purchase(&self.client().await?, id).await
-    }
-    pub async fn purchase_for_charge(&self, charge: &str) -> Result<Purchase, BillingError> {
-        self.client()
-            .await?
-            .query_opt(
-                "SELECT * FROM billing_purchase WHERE charge_id=$1",
-                &[&charge],
-            )
-            .await
-            .map_err(db)?
-            .map(row_purchase)
-            .ok_or_else(|| BillingError::RequiresReview("payment has no verified purchase".into()))
-    }
-    pub async fn record_purchase(&self, p: &Purchase) -> Result<bool, BillingError> {
-        let mut c = self.client().await?;
-        let tx = c.transaction().await.map_err(db)?;
-        let result = record_purchase(&tx, p, &mut Applied::default()).await?;
-        tx.commit().await.map_err(db)?;
-        Ok(result)
-    }
-    pub async fn apply_observations(
-        &self,
-        account: Uuid,
-        purchases: &[Purchase],
-        refunds: &[RefundObservation],
-        disputes: &[DisputeObservation],
-    ) -> Result<Applied, BillingError> {
-        let mut c = self.client().await?;
-        let tx = c.transaction().await.map_err(db)?;
-        let applied = apply(&tx, account, purchases, refunds, disputes).await?;
-        tx.commit().await.map_err(db)?;
-        Ok(applied)
-    }
-    pub async fn observe_refund(&self, r: &RefundObservation) -> Result<(), BillingError> {
-        let mut c = self.client().await?;
-        let tx = c.transaction().await.map_err(db)?;
-        observe_refund(&tx, r, None, &mut Applied::default()).await?;
-        tx.commit().await.map_err(db)
-    }
-    pub async fn reconcile_dispute(&self, d: &DisputeObservation) -> Result<(), BillingError> {
-        let mut c = self.client().await?;
-        let tx = c.transaction().await.map_err(db)?;
-        observe_dispute(&tx, d, None, &mut Applied::default()).await?;
-        tx.commit().await.map_err(db)
-    }
     pub async fn get_refund(&self, id: Uuid) -> Result<RefundOperation, BillingError> {
         get_refund(&self.client().await?, id).await
     }
@@ -946,245 +856,6 @@ impl Store {
         tx.rollback().await.map_err(db)?;
         Ok(result)
     }
-    pub async fn prepare_refund(&self, r: &RefundRequest) -> Result<RefundOperation, BillingError> {
-        let mut c = self.client().await?;
-        let tx = c.transaction().await.map_err(db)?;
-        lock_account(&tx, r.account_id).await?;
-        if let Some(existing) = find_refund(&tx, r.id).await? {
-            let reason: String = tx
-                .query_one("SELECT reason FROM billing_operation WHERE id=$1", &[&r.id])
-                .await
-                .map_err(db)?
-                .get(0);
-            if existing.account_id != r.account_id
-                || existing.purchase_id != r.purchase_id
-                || !r.amount.matches(&existing)
-                || reason != r.reason
-            {
-                return Err(BillingError::Conflict(
-                    "operation id was used for another request".into(),
-                ));
-            }
-            tx.commit().await.map_err(db)?;
-            return Ok(existing);
-        }
-        let op = quote(&tx, r).await?;
-        tx.execute(
-            "INSERT INTO billing_operation(id,account_id,kind,reason) VALUES($1,$2,'refund',$3)",
-            &[&r.id, &r.account_id, &r.reason],
-        )
-        .await
-        .map_err(db)?;
-        let state = if op.amount_minor == 0 {
-            "succeeded"
-        } else {
-            "prepared"
-        };
-        tx.execute("INSERT INTO billing_refund_operation(id,purchase_id,credits,amount_minor,state) VALUES($1,$2,$3,$4,$5)",
-            &[&r.id,&r.purchase_id,&op.credits,&op.amount_minor,&state]).await.map_err(db)?;
-        if op.amount_minor > 0 {
-            queue_refund_job(&tx, r.id).await?;
-        }
-        if op.credits > 0 {
-            tx.execute("INSERT INTO credit_ledger(account_id,delta,reason,purchase_id,billing_operation_id,expires_at) \
-                SELECT $1,-$2::BIGINT,'refund',id,$3,expires_at FROM billing_purchase WHERE id=$4",
-                &[&r.account_id,&op.credits,&r.id,&r.purchase_id]).await.map_err(db)?;
-        }
-        let result = get_refund(&tx, r.id).await?;
-        tx.commit().await.map_err(db)?;
-        Ok(result)
-    }
-
-    pub async fn mark_submitted(&self, id: Uuid) -> Result<RefundOperation, BillingError> {
-        let mut c = self.client().await?;
-        let tx = c.transaction().await.map_err(db)?;
-        let op = get_refund(&tx, id).await?;
-        lock_account(&tx, op.account_id).await?;
-        let changed=tx.execute("UPDATE billing_refund_operation SET state='submitting',submitted_at=COALESCE(submitted_at,clock_timestamp()) \
-            WHERE id=$1 AND state IN ('prepared','submitting') AND refund_id IS NULL AND amount_minor>0", &[&id]).await.map_err(db)?;
-        if changed != 1 {
-            return Err(BillingError::Conflict(
-                "refund must not be submitted again".into(),
-            ));
-        }
-        let result = get_refund(&tx, id).await?;
-        tx.commit().await.map_err(db)?;
-        Ok(result)
-    }
-    pub async fn mark_refund_rejected(&self, id: Uuid) -> Result<(), BillingError> {
-        let mut c = self.client().await?;
-        let tx = c.transaction().await.map_err(db)?;
-        let op = get_refund(&tx, id).await?;
-        lock_account(&tx, op.account_id).await?;
-        if tx.execute("UPDATE billing_refund_operation SET state='failed' WHERE id=$1 AND state='submitting' AND refund_id IS NULL", &[&id]).await.map_err(db)? != 1 {
-            return Err(BillingError::Conflict("refund rejection does not match submission".into()));
-        }
-        complete_refund_job(&tx, id).await?;
-        tx.commit().await.map_err(db)
-    }
-    pub async fn release_refund(&self, id: Uuid) -> Result<(), BillingError> {
-        let mut c = self.client().await?;
-        let tx = c.transaction().await.map_err(db)?;
-        let first = get_refund(&tx, id).await?;
-        lock_account(&tx, first.account_id).await?;
-        let op = get_refund(&tx, id).await?;
-        if op.state == "released" {
-            return Ok(());
-        }
-        if !matches!(op.state.as_str(), "prepared" | "failed" | "canceled") {
-            return Err(BillingError::Conflict(
-                "refund outcome is not safely releasable".into(),
-            ));
-        }
-        let expired: bool = tx
-            .query_one(
-                "SELECT expires_at<=clock_timestamp() FROM billing_purchase WHERE id=$1",
-                &[&op.purchase_id],
-            )
-            .await
-            .map_err(db)?
-            .get(0);
-        if expired && op.credits > 0 {
-            return Err(BillingError::RequiresReview(
-                "expired refund hold must retain its refund eligibility".into(),
-            ));
-        }
-        if op.credits > 0 {
-            tx.execute("INSERT INTO credit_ledger(account_id,delta,reason,purchase_id,billing_operation_id,expires_at) \
-                SELECT $1,$2,'manual_adjustment',id,$3,expires_at FROM billing_purchase WHERE id=$4",
-                &[&op.account_id,&op.credits,&id,&op.purchase_id]).await.map_err(db)?;
-        }
-        tx.execute(
-            "UPDATE billing_refund_operation SET state='released' WHERE id=$1",
-            &[&id],
-        )
-        .await
-        .map_err(db)?;
-        complete_refund_job(&tx, id).await?;
-        let debts=tx.query("SELECT d.id FROM billing_dispute d JOIN billing_purchase p ON p.id=d.purchase_id WHERE p.account_id=$1 AND d.debt_minor>0", &[&op.account_id]).await.map_err(db)?;
-        for d in debts {
-            crate::debt::collect_debt(&tx, &d.get::<_, String>(0)).await?;
-        }
-        wake_closure(&tx, op.account_id).await?;
-        tx.commit().await.map_err(db)
-    }
-
-    /// A new Stripe attempt owns the existing held entitlement. No release and
-    /// re-reservation, so a processing delay cannot expire its refund value.
-    pub async fn retry_refund(
-        &self,
-        old_id: Uuid,
-        new_id: Uuid,
-        reason: &str,
-    ) -> Result<RefundOperation, BillingError> {
-        if old_id == new_id || reason.trim().is_empty() {
-            return Err(BillingError::Invalid(
-                "retry needs a new id and reason".into(),
-            ));
-        }
-        let mut c = self.client().await?;
-        let tx = c.transaction().await.map_err(db)?;
-        let first = get_refund(&tx, old_id).await?;
-        lock_account(&tx, first.account_id).await?;
-        if let Some(row) = tx
-            .query_opt(
-                "SELECT id FROM billing_refund_operation WHERE replaces=$1",
-                &[&old_id],
-            )
-            .await
-            .map_err(db)?
-        {
-            if row.get::<_, Uuid>(0) != new_id {
-                return Err(BillingError::Conflict(
-                    "refund already has a replacement attempt".into(),
-                ));
-            }
-            let op = get_refund(&tx, new_id).await?;
-            tx.commit().await.map_err(db)?;
-            return Ok(op);
-        }
-        let old = get_refund(&tx, old_id).await?;
-        if !matches!(old.state.as_str(), "failed" | "canceled") {
-            return Err(BillingError::Conflict(
-                "only a definitively failed refund may be retried".into(),
-            ));
-        }
-        tx.execute(
-            "INSERT INTO billing_operation(id,account_id,kind,reason) VALUES($1,$2,'refund',$3)",
-            &[&new_id, &old.account_id, &reason],
-        )
-        .await
-        .map_err(db)?;
-        tx.execute("INSERT INTO billing_refund_operation(id,purchase_id,credits,amount_minor,replaces) VALUES($1,$2,$3,$4,$5)",
-            &[&new_id,&old.purchase_id,&old.credits,&old.amount_minor,&old_id]).await.map_err(db)?;
-        tx.execute(
-            "UPDATE billing_refund_operation SET state='superseded' WHERE id=$1",
-            &[&old_id],
-        )
-        .await
-        .map_err(db)?;
-        queue_refund_job(&tx, new_id).await?;
-        let op = get_refund(&tx, new_id).await?;
-        tx.commit().await.map_err(db)?;
-        Ok(op)
-    }
-
-    /// Explicit operator attestation of an alternate payout. It is never
-    /// inferred from a webhook and cannot coexist with an ambiguous submission.
-    pub async fn confirm_external_refund(
-        &self,
-        id: Uuid,
-        reference: &str,
-    ) -> Result<(), BillingError> {
-        if reference.trim().is_empty() {
-            return Err(BillingError::Invalid(
-                "alternate payout needs its reference".into(),
-            ));
-        }
-        let mut c = self.client().await?;
-        let tx = c.transaction().await.map_err(db)?;
-        let first = get_refund(&tx, id).await?;
-        lock_account(&tx, first.account_id).await?;
-        if let Some(row) = tx
-            .query_opt(
-                "SELECT reference FROM billing_external_refund WHERE operation_id=$1",
-                &[&id],
-            )
-            .await
-            .map_err(db)?
-        {
-            if row.get::<_, String>(0) != reference {
-                return Err(BillingError::Conflict(
-                    "alternate payout reference changed".into(),
-                ));
-            }
-            tx.commit().await.map_err(db)?;
-            return Ok(());
-        }
-        let op = get_refund(&tx, id).await?;
-        if !matches!(op.state.as_str(), "prepared" | "failed" | "canceled") {
-            return Err(BillingError::Conflict(
-                "refund outcome does not permit an alternate payout".into(),
-            ));
-        }
-        tx.execute(
-            "INSERT INTO billing_external_refund(operation_id,reference) VALUES($1,$2)",
-            &[&id, &reference],
-        )
-        .await
-        .map_err(db)?;
-        tx.execute(
-            "UPDATE billing_refund_operation SET state='succeeded' WHERE id=$1",
-            &[&id],
-        )
-        .await
-        .map_err(db)?;
-        complete_refund_job(&tx, id).await?;
-        crate::debt::refresh_charge(&tx, &op.purchase_id).await?;
-        wake_closure(&tx, op.account_id).await?;
-        tx.commit().await.map_err(db)
-    }
-
     pub async fn list_purchases(&self, account: Uuid) -> Result<Vec<Purchase>, BillingError> {
         Ok(self
             .client()
@@ -1233,41 +904,6 @@ impl Store {
             .map(|r| r.get(0))
             .ok_or_else(|| BillingError::NotFound("account not found".into()))
     }
-    /// Whether this call moved the account out of `open`.
-    pub async fn begin_close(&self, account: Uuid) -> Result<bool, BillingError> {
-        self.begin_close_with_reason(account, "account closure requested")
-            .await
-    }
-    pub async fn begin_close_with_reason(
-        &self,
-        account: Uuid,
-        reason: &str,
-    ) -> Result<bool, BillingError> {
-        if reason.trim().is_empty() {
-            return Err(BillingError::Invalid("closure requires a reason".into()));
-        }
-        let mut c = self.client().await?;
-        let tx = c.transaction().await.map_err(db)?;
-        lock_account(&tx, account).await?;
-        let count=tx.execute("UPDATE account SET billing_state='closing',billing_close_requested_at=clock_timestamp() WHERE id=$1 AND billing_state='open'", &[&account]).await.map_err(db)?;
-        if count > 0 {
-            tx.execute(
-                "INSERT INTO billing_operation(account_id,kind,reason) VALUES($1,'closure',$2)",
-                &[&account, &reason],
-            )
-            .await
-            .map_err(db)?;
-        }
-        let job = inbox::Row::close(account);
-        tx.execute(
-            "INSERT INTO billing_event(id,kind,object_id) VALUES($1,$2,$3) ON CONFLICT(id) DO NOTHING",
-            &[&job.id, &job.kind, &job.object_id],
-        )
-        .await
-        .map_err(db)?;
-        tx.commit().await.map_err(db)?;
-        Ok(count > 0)
-    }
     pub async fn list_refundable_purchases(
         &self,
         account: Uuid,
@@ -1289,33 +925,6 @@ impl Store {
         })
         .collect())
     }
-    /// Whether this call moved the account from `closing` to `closed`.
-    pub async fn finalize_close(&self, account: Uuid) -> Result<bool, BillingError> {
-        let mut c = self.client().await?;
-        let tx = c.transaction().await.map_err(db)?;
-        lock_account(&tx, account).await?;
-        let was_closing = tx
-            .query_one("SELECT billing_state FROM account WHERE id=$1", &[&account])
-            .await
-            .map_err(db)?
-            .get::<_, String>(0)
-            == "closing";
-        let unsettled:bool=tx.query_one("SELECT EXISTS(SELECT 1 FROM billing_refund_operation r JOIN billing_operation o ON o.id=r.id \
-            WHERE o.account_id=$1 AND r.state NOT IN ('succeeded','released','superseded')) OR EXISTS(SELECT 1 FROM billing_purchase p \
-            JOIN account a ON a.id=p.account_id JOIN credit_ledger cl ON cl.purchase_id=p.id WHERE p.account_id=$1 \
-            AND (p.expires_at>COALESCE(a.billing_close_requested_at,clock_timestamp()) OR p.purchased_at>=a.billing_close_requested_at) GROUP BY p.id HAVING SUM(cl.delta)>0)", &[&account]).await.map_err(db)?.get(0);
-        if unsettled {
-            return Err(BillingError::Conflict(
-                "account still has unsettled refunds".into(),
-            ));
-        }
-        if tx.execute("UPDATE account SET billing_state='closed' WHERE id=$1 AND billing_state IN ('closing','closed')", &[&account]).await.map_err(db)?!=1 {
-            return Err(BillingError::Conflict("account closure has not started".into()));
-        }
-        tx.commit().await.map_err(db)?;
-        Ok(was_closing)
-    }
-
     pub async fn enqueue_event(
         &self,
         id: &str,
@@ -1455,7 +1064,7 @@ impl Store {
             return Ok(None);
         };
         Ok(Some(EventGuard {
-            client: Some(client),
+            client,
             event: row_pending_event(row),
             _permit: permit,
         }))
@@ -1576,7 +1185,7 @@ impl Store {
         }
         check_protocol(&client, ingress).await?;
         Ok(ReconciliationGuard {
-            client: Some(client),
+            client,
             account,
             _permit: permit,
         })
@@ -1597,7 +1206,7 @@ impl CheckoutGuard {
 /// If the process/connection disappears, another worker can claim the still
 /// pending row. An old guard can never finish through a replacement connection.
 pub struct EventGuard {
-    client: Option<ClientWrapper>,
+    client: ClientWrapper,
     event: PendingEvent,
     _permit: OwnedSemaphorePermit,
 }
@@ -1614,7 +1223,7 @@ impl EventGuard {
             .map(serde_json::to_value)
             .transpose()
             .map_err(|_| BillingError::Parse("repair report serialization failed".into()))?;
-        self.client.as_ref().expect("guard not released").execute(
+        self.client.execute(
             "UPDATE billing_event SET completed_generation=GREATEST(completed_generation,$2), \
              completed_at=CASE WHEN generation=$2 THEN COALESCE(completed_at,clock_timestamp()) ELSE NULL END, \
              report=COALESCE($3::JSONB,report),last_error=NULL,attempts=0,next_attempt_at=clock_timestamp() \
@@ -1638,7 +1247,7 @@ impl EventGuard {
             | "unsupported_protocol" => reason,
             _ => "reconciliation_failed",
         };
-        self.client.as_ref().expect("guard not released").execute(
+        self.client.execute(
             "UPDATE billing_event SET attempts=LEAST(attempts+1,30),last_error=$2, \
              next_attempt_at=clock_timestamp()+make_interval(secs=>LEAST(3600,5*power(2,LEAST(attempts,10)))::DOUBLE PRECISION) \
              WHERE id=$1 AND completed_at IS NULL",
@@ -1648,80 +1257,370 @@ impl EventGuard {
     }
 }
 
+/// An account's reconciliation lock, and the only way to change its refunds,
+/// purchases or closure: each change commits on the connection that holds the
+/// lock, so once that connection is lost nothing more is written under it.
 pub struct ReconciliationGuard {
-    client: Option<ClientWrapper>,
+    client: ClientWrapper,
     account: Uuid,
     _permit: OwnedSemaphorePermit,
+}
+
+/// A refund operation, if it is `account`'s.
+async fn refund_of(
+    c: &impl GenericClient,
+    account: Uuid,
+    id: Uuid,
+) -> Result<RefundOperation, BillingError> {
+    let operation = get_refund(c, id).await?;
+    if operation.account_id != account {
+        return Err(BillingError::NotFound(
+            "refund not found for account".into(),
+        ));
+    }
+    Ok(operation)
 }
 
 impl ReconciliationGuard {
     /// Recheck the actual lock connection immediately before provider writes.
     /// An uncertain provider outcome still uses the durable operation identity.
     pub async fn ensure_compatible(&self) -> Result<(), BillingError> {
-        check_protocol(self.client.as_ref().expect("guard not released"), false).await
+        check_protocol(&self.client, false).await
     }
 
-    pub async fn mark_refund_rejected(&mut self, id: Uuid) -> Result<(), BillingError> {
-        let tx = self
-            .client
-            .as_mut()
-            .expect("guard not released")
-            .transaction()
-            .await
-            .map_err(db)?;
+    /// A transaction holding the account's row, which issuance and the other
+    /// writers of its balance also lock, and the account's ID.
+    async fn begin(&mut self) -> Result<(Transaction<'_>, Uuid), BillingError> {
+        let tx = self.client.transaction().await.map_err(db)?;
         lock_account(&tx, self.account).await?;
-        let op = get_refund(&tx, id).await?;
-        if op.account_id != self.account {
-            return Err(BillingError::NotFound(
-                "refund not found for account".into(),
+        Ok((tx, self.account))
+    }
+
+    /// Reserve a refund before any money moves: its cash, and the credits it
+    /// cancels. The same request again answers with the same reservation.
+    pub async fn prepare_refund(
+        &mut self,
+        r: &RefundRequest,
+    ) -> Result<RefundOperation, BillingError> {
+        let (tx, account) = self.begin().await?;
+        if r.account_id != account {
+            return Err(BillingError::Invalid("refund names another account".into()));
+        }
+        if let Some(existing) = find_refund(&tx, r.id).await? {
+            let reason: String = tx
+                .query_one("SELECT reason FROM billing_operation WHERE id=$1", &[&r.id])
+                .await
+                .map_err(db)?
+                .get(0);
+            if existing.account_id != r.account_id
+                || existing.purchase_id != r.purchase_id
+                || !r.amount.matches(&existing)
+                || reason != r.reason
+            {
+                return Err(BillingError::Conflict(
+                    "operation id was used for another request".into(),
+                ));
+            }
+            tx.commit().await.map_err(db)?;
+            return Ok(existing);
+        }
+        let op = quote(&tx, r).await?;
+        tx.execute(
+            "INSERT INTO billing_operation(id,account_id,kind,reason) VALUES($1,$2,'refund',$3)",
+            &[&r.id, &r.account_id, &r.reason],
+        )
+        .await
+        .map_err(db)?;
+        let state = if op.amount_minor == 0 {
+            "succeeded"
+        } else {
+            "prepared"
+        };
+        tx.execute("INSERT INTO billing_refund_operation(id,purchase_id,credits,amount_minor,state) VALUES($1,$2,$3,$4,$5)",
+            &[&r.id,&r.purchase_id,&op.credits,&op.amount_minor,&state]).await.map_err(db)?;
+        if op.amount_minor > 0 {
+            queue_refund_job(&tx, r.id).await?;
+        }
+        if op.credits > 0 {
+            tx.execute("INSERT INTO credit_ledger(account_id,delta,reason,purchase_id,billing_operation_id,expires_at) \
+                SELECT $1,-$2::BIGINT,'refund',id,$3,expires_at FROM billing_purchase WHERE id=$4",
+                &[&r.account_id,&op.credits,&r.id,&r.purchase_id]).await.map_err(db)?;
+        }
+        let result = get_refund(&tx, r.id).await?;
+        tx.commit().await.map_err(db)?;
+        Ok(result)
+    }
+
+    /// Record that the refund is about to be asked of Stripe.
+    pub async fn mark_submitted(&mut self, id: Uuid) -> Result<RefundOperation, BillingError> {
+        let (tx, account) = self.begin().await?;
+        refund_of(&tx, account, id).await?;
+        let changed=tx.execute("UPDATE billing_refund_operation SET state='submitting',submitted_at=COALESCE(submitted_at,clock_timestamp()) \
+            WHERE id=$1 AND state IN ('prepared','submitting') AND refund_id IS NULL AND amount_minor>0", &[&id]).await.map_err(db)?;
+        if changed != 1 {
+            return Err(BillingError::Conflict(
+                "refund must not be submitted again".into(),
             ));
         }
+        let result = get_refund(&tx, id).await?;
+        tx.commit().await.map_err(db)?;
+        Ok(result)
+    }
+
+    /// Record that Stripe refused the refund's first submission. Its credits
+    /// stay held until the operator chooses a remedy.
+    pub async fn mark_refund_rejected(&mut self, id: Uuid) -> Result<(), BillingError> {
+        let (tx, account) = self.begin().await?;
+        refund_of(&tx, account, id).await?;
         if tx.execute("UPDATE billing_refund_operation SET state='failed' WHERE id=$1 AND state='submitting' AND refund_id IS NULL", &[&id]).await.map_err(db)?!=1 {
             return Err(BillingError::Conflict("refund rejection does not match submission".into()));
         }
         complete_refund_job(&tx, id).await?;
         tx.commit().await.map_err(db)
     }
-    pub async fn observe_refund(&mut self, refund: &RefundObservation) -> Result<(), BillingError> {
-        let tx = self
-            .client
-            .as_mut()
-            .expect("guard not released")
-            .transaction()
+
+    /// Give a refund's credits back, when no money can have moved.
+    pub async fn release_refund(&mut self, id: Uuid) -> Result<(), BillingError> {
+        let (tx, account) = self.begin().await?;
+        let op = refund_of(&tx, account, id).await?;
+        if op.state == "released" {
+            return Ok(());
+        }
+        if !matches!(op.state.as_str(), "prepared" | "failed" | "canceled") {
+            return Err(BillingError::Conflict(
+                "refund outcome is not safely releasable".into(),
+            ));
+        }
+        let expired: bool = tx
+            .query_one(
+                "SELECT expires_at<=clock_timestamp() FROM billing_purchase WHERE id=$1",
+                &[&op.purchase_id],
+            )
             .await
-            .map_err(db)?;
-        observe_refund(&tx, refund, Some(self.account), &mut Applied::default()).await?;
+            .map_err(db)?
+            .get(0);
+        if expired && op.credits > 0 {
+            return Err(BillingError::RequiresReview(
+                "expired refund hold must retain its refund eligibility".into(),
+            ));
+        }
+        if op.credits > 0 {
+            tx.execute("INSERT INTO credit_ledger(account_id,delta,reason,purchase_id,billing_operation_id,expires_at) \
+                SELECT $1,$2,'manual_adjustment',id,$3,expires_at FROM billing_purchase WHERE id=$4",
+                &[&op.account_id,&op.credits,&id,&op.purchase_id]).await.map_err(db)?;
+        }
+        tx.execute(
+            "UPDATE billing_refund_operation SET state='released' WHERE id=$1",
+            &[&id],
+        )
+        .await
+        .map_err(db)?;
+        complete_refund_job(&tx, id).await?;
+        let debts=tx.query("SELECT d.id FROM billing_dispute d JOIN billing_purchase p ON p.id=d.purchase_id WHERE p.account_id=$1 AND d.debt_minor>0", &[&op.account_id]).await.map_err(db)?;
+        for d in debts {
+            crate::debt::collect_debt(&tx, &d.get::<_, String>(0)).await?;
+        }
+        wake_closure(&tx, op.account_id).await?;
         tx.commit().await.map_err(db)
     }
-    /// Commit on the very connection holding the provider-read lock. Losing
-    /// that connection cannot apply an old snapshot through a different one.
+
+    /// A new Stripe attempt owns the existing held entitlement. No release and
+    /// re-reservation, so a processing delay cannot expire its refund value.
+    pub async fn retry_refund(
+        &mut self,
+        old_id: Uuid,
+        new_id: Uuid,
+        reason: &str,
+    ) -> Result<RefundOperation, BillingError> {
+        if old_id == new_id || reason.trim().is_empty() {
+            return Err(BillingError::Invalid(
+                "retry needs a new id and reason".into(),
+            ));
+        }
+        let (tx, account) = self.begin().await?;
+        let old = refund_of(&tx, account, old_id).await?;
+        if let Some(row) = tx
+            .query_opt(
+                "SELECT id FROM billing_refund_operation WHERE replaces=$1",
+                &[&old_id],
+            )
+            .await
+            .map_err(db)?
+        {
+            if row.get::<_, Uuid>(0) != new_id {
+                return Err(BillingError::Conflict(
+                    "refund already has a replacement attempt".into(),
+                ));
+            }
+            let op = get_refund(&tx, new_id).await?;
+            tx.commit().await.map_err(db)?;
+            return Ok(op);
+        }
+        if !matches!(old.state.as_str(), "failed" | "canceled") {
+            return Err(BillingError::Conflict(
+                "only a definitively failed refund may be retried".into(),
+            ));
+        }
+        tx.execute(
+            "INSERT INTO billing_operation(id,account_id,kind,reason) VALUES($1,$2,'refund',$3)",
+            &[&new_id, &old.account_id, &reason],
+        )
+        .await
+        .map_err(db)?;
+        tx.execute("INSERT INTO billing_refund_operation(id,purchase_id,credits,amount_minor,replaces) VALUES($1,$2,$3,$4,$5)",
+            &[&new_id,&old.purchase_id,&old.credits,&old.amount_minor,&old_id]).await.map_err(db)?;
+        tx.execute(
+            "UPDATE billing_refund_operation SET state='superseded' WHERE id=$1",
+            &[&old_id],
+        )
+        .await
+        .map_err(db)?;
+        queue_refund_job(&tx, new_id).await?;
+        let op = get_refund(&tx, new_id).await?;
+        tx.commit().await.map_err(db)?;
+        Ok(op)
+    }
+
+    /// Explicit operator attestation of an alternate payout. It is never
+    /// inferred from a webhook and cannot coexist with an ambiguous submission.
+    pub async fn confirm_external_refund(
+        &mut self,
+        id: Uuid,
+        reference: &str,
+    ) -> Result<(), BillingError> {
+        if reference.trim().is_empty() {
+            return Err(BillingError::Invalid(
+                "alternate payout needs its reference".into(),
+            ));
+        }
+        let (tx, account) = self.begin().await?;
+        let op = refund_of(&tx, account, id).await?;
+        if let Some(row) = tx
+            .query_opt(
+                "SELECT reference FROM billing_external_refund WHERE operation_id=$1",
+                &[&id],
+            )
+            .await
+            .map_err(db)?
+        {
+            if row.get::<_, String>(0) != reference {
+                return Err(BillingError::Conflict(
+                    "alternate payout reference changed".into(),
+                ));
+            }
+            tx.commit().await.map_err(db)?;
+            return Ok(());
+        }
+        if !matches!(op.state.as_str(), "prepared" | "failed" | "canceled") {
+            return Err(BillingError::Conflict(
+                "refund outcome does not permit an alternate payout".into(),
+            ));
+        }
+        tx.execute(
+            "INSERT INTO billing_external_refund(operation_id,reference) VALUES($1,$2)",
+            &[&id, &reference],
+        )
+        .await
+        .map_err(db)?;
+        tx.execute(
+            "UPDATE billing_refund_operation SET state='succeeded' WHERE id=$1",
+            &[&id],
+        )
+        .await
+        .map_err(db)?;
+        complete_refund_job(&tx, id).await?;
+        crate::debt::refresh_charge(&tx, &op.purchase_id).await?;
+        wake_closure(&tx, op.account_id).await?;
+        tx.commit().await.map_err(db)
+    }
+
+    /// Freeze the account's purchases and conversions and queue the work that
+    /// closes it. Whether this call did: a repeated one changes nothing.
+    pub async fn begin_close(&mut self, reason: &str) -> Result<bool, BillingError> {
+        if reason.trim().is_empty() {
+            return Err(BillingError::Invalid("closure requires a reason".into()));
+        }
+        let (tx, account) = self.begin().await?;
+        let count=tx.execute("UPDATE account SET billing_state='closing',billing_close_requested_at=clock_timestamp() WHERE id=$1 AND billing_state='open'", &[&account]).await.map_err(db)?;
+        if count > 0 {
+            tx.execute(
+                "INSERT INTO billing_operation(account_id,kind,reason) VALUES($1,'closure',$2)",
+                &[&account, &reason],
+            )
+            .await
+            .map_err(db)?;
+        }
+        let job = inbox::Row::close(account);
+        tx.execute(
+            "INSERT INTO billing_event(id,kind,object_id) VALUES($1,$2,$3) ON CONFLICT(id) DO NOTHING",
+            &[&job.id, &job.kind, &job.object_id],
+        )
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(count > 0)
+    }
+
+    /// Whether this call moved the account from `closing` to `closed`.
+    pub async fn finalize_close(&mut self) -> Result<bool, BillingError> {
+        let (tx, account) = self.begin().await?;
+        let was_closing = tx
+            .query_one("SELECT billing_state FROM account WHERE id=$1", &[&account])
+            .await
+            .map_err(db)?
+            .get::<_, String>(0)
+            == "closing";
+        let unsettled:bool=tx.query_one("SELECT EXISTS(SELECT 1 FROM billing_refund_operation r JOIN billing_operation o ON o.id=r.id \
+            WHERE o.account_id=$1 AND r.state NOT IN ('succeeded','released','superseded')) OR EXISTS(SELECT 1 FROM billing_purchase p \
+            JOIN account a ON a.id=p.account_id JOIN credit_ledger cl ON cl.purchase_id=p.id WHERE p.account_id=$1 \
+            AND (p.expires_at>COALESCE(a.billing_close_requested_at,clock_timestamp()) OR p.purchased_at>=a.billing_close_requested_at) GROUP BY p.id HAVING SUM(cl.delta)>0)", &[&account]).await.map_err(db)?.get(0);
+        if unsettled {
+            return Err(BillingError::Conflict(
+                "account still has unsettled refunds".into(),
+            ));
+        }
+        if tx.execute("UPDATE account SET billing_state='closed' WHERE id=$1 AND billing_state IN ('closing','closed')", &[&account]).await.map_err(db)?!=1 {
+            return Err(BillingError::Conflict("account closure has not started".into()));
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(was_closing)
+    }
+
+    /// Record what Stripe reported, all of it or none.
     pub async fn apply_observations(
         &mut self,
-        account: Uuid,
         purchases: &[Purchase],
         refunds: &[RefundObservation],
         disputes: &[DisputeObservation],
     ) -> Result<Applied, BillingError> {
-        if account != self.account {
-            return Err(BillingError::Invalid(
-                "reconciliation account changed".into(),
-            ));
+        let (tx, account) = self.begin().await?;
+        let mut applied = Applied::default();
+        for p in purchases {
+            if p.account_id != account {
+                return Err(BillingError::Invalid(
+                    "purchase belongs to another account".into(),
+                ));
+            }
+            record_purchase(&tx, p, &mut applied).await?;
         }
-        let tx = self
-            .client
-            .as_mut()
-            .expect("guard not released")
-            .transaction()
-            .await
-            .map_err(db)?;
-        let applied = apply(&tx, account, purchases, refunds, disputes).await?;
+        for r in refunds {
+            observe_refund(&tx, r, account, &mut applied).await?;
+        }
+        for d in disputes {
+            observe_dispute(&tx, d, account, &mut applied).await?;
+        }
         tx.commit().await.map_err(db)?;
         Ok(applied)
     }
-    pub async fn release(mut self) -> Result<(), BillingError> {
-        if let Some(client) = self.client.take() {
-            client.query_one("SELECT pg_advisory_unlock(hashtext('eidola-billing-reconciliation'),hashtext($1))", &[&self.account.to_string()]).await.map_err(db)?;
-        }
+
+    pub async fn release(self) -> Result<(), BillingError> {
+        self.client
+            .query_one(
+                "SELECT pg_advisory_unlock(hashtext('eidola-billing-reconciliation'),hashtext($1))",
+                &[&self.account.to_string()],
+            )
+            .await
+            .map_err(db)?;
         Ok(())
     }
 }

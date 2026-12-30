@@ -133,7 +133,7 @@ impl BillingService {
         // recognizing its already-known chargeback. Unknown financial graphs
         // fail closed; they must never become a grant with its debit omitted.
         let applied = guard
-            .apply_observations(account_id, &purchases, &refunds, &disputes)
+            .apply_observations(&purchases, &refunds, &disputes)
             .await?;
         crate::metrics::applied(&applied, |id| renewals.contains(id));
         let mut report = ReconcileReport {
@@ -202,7 +202,7 @@ impl BillingService {
         let result = async {
             self.reconcile_locked(request.account_id, &mut guard, false)
                 .await?;
-            let operation = self.store.prepare_refund(request).await?;
+            let operation = guard.prepare_refund(request).await?;
             self.submit_reserved_locked(operation, &mut guard).await
         }
         .await;
@@ -246,12 +246,7 @@ impl BillingService {
         }
         if let Some(refund) = matches.first() {
             let applied = guard
-                .apply_observations(
-                    operation.account_id,
-                    &[],
-                    &[refund_observation(refund)],
-                    &[],
-                )
+                .apply_observations(&[], &[refund_observation(refund)], &[])
                 .await?;
             crate::metrics::applied(&applied, |_| false);
             return self.store.get_refund(operation.id).await;
@@ -269,7 +264,7 @@ impl BillingService {
             ));
         }
         let first_submission = operation.submitted_at.is_none();
-        operation = self.store.mark_submitted(operation.id).await?;
+        operation = guard.mark_submitted(operation.id).await?;
         let key = refund_idempotency_key(operation.id);
         // Capture the monotonic anchor before reading the database clock: a
         // task paused after this point must not start an old-key request when
@@ -302,12 +297,7 @@ impl BillingService {
         match response {
             Ok(refund) => {
                 let applied = guard
-                    .apply_observations(
-                        operation.account_id,
-                        &[],
-                        &[refund_observation(&refund)],
-                        &[],
-                    )
+                    .apply_observations(&[], &[refund_observation(&refund)], &[])
                     .await?;
                 crate::metrics::applied(&applied, |_| false);
                 self.store.get_refund(operation.id).await
@@ -341,7 +331,7 @@ impl BillingService {
             // stale local state. Store also refuses ambiguous or expired holds.
             self.reconcile_locked(operation.account_id, &mut guard, false)
                 .await?;
-            self.store.release_refund(id).await?;
+            guard.release_refund(id).await?;
             self.store.get_refund(id).await
         }
         .await;
@@ -361,7 +351,7 @@ impl BillingService {
         let result = async {
             self.reconcile_locked(operation.account_id, &mut guard, false)
                 .await?;
-            let replacement = self.store.retry_refund(id, new_id, reason).await?;
+            let replacement = guard.retry_refund(id, new_id, reason).await?;
             self.submit_reserved_locked(replacement, &mut guard).await
         }
         .await;
@@ -380,7 +370,7 @@ impl BillingService {
         let result = async {
             self.reconcile_locked(operation.account_id, &mut guard, false)
                 .await?;
-            self.store.confirm_external_refund(id, reference).await?;
+            guard.confirm_external_refund(id, reference).await?;
             self.store.get_refund(id).await
         }
         .await;
@@ -428,11 +418,7 @@ impl BillingService {
         }
         let mut guard = self.store.lock_reconciliation(account_id).await?;
         let result = async {
-            if self
-                .store
-                .begin_close_with_reason(account_id, reason)
-                .await?
-            {
+            if guard.begin_close(reason).await? {
                 crate::metrics::closure("requested");
             }
             self.cancel_subscriptions_locked(account_id, &guard).await?;
@@ -481,7 +467,7 @@ impl BillingService {
                 amount: RefundAmount::Credits(credits),
                 reason: "account closure".into(),
             };
-            let operation = self.store.prepare_refund(&request).await?;
+            let operation = guard.prepare_refund(&request).await?;
             let operation = self.submit_reserved_locked(operation, guard).await?;
             awaiting |= operation.state != "succeeded";
         }
@@ -490,7 +476,7 @@ impl BillingService {
                 object_id: account_id.to_string(),
                 reason: "closure_awaiting_refund_settlement".into(),
             });
-        } else if self.store.finalize_close(account_id).await? {
+        } else if guard.finalize_close().await? {
             crate::metrics::closure("closed");
         }
         Ok(())

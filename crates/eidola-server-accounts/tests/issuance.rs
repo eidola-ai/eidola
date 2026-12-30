@@ -615,9 +615,11 @@ async fn a_debit_takes_unexpired_lots_in_expiry_order_against_their_total() {
     let expired = purchase("expired", 1_000, now - 2 * day, now - day);
     let later = purchase("later", 300, now, now + 2 * day);
     let sooner = purchase("sooner", 200, now, now + day);
-    for p in [&expired, &later, &sooner] {
-        store.record_purchase(p).await.unwrap();
-    }
+    let mut guard = store.lock_reconciliation(account).await.unwrap();
+    guard
+        .apply_observations(&[expired, later.clone(), sooner.clone()], &[], &[])
+        .await
+        .unwrap();
     let issue = |n: u8, credits: i64| {
         let pool = db.pool.clone();
         let key_id = key_id.clone();
@@ -679,10 +681,11 @@ async fn a_debit_takes_unexpired_lots_in_expiry_order_against_their_total() {
         .await
         .unwrap();
     assert_eq!(db.balance(account).await, -100);
-    store
-        .record_purchase(&purchase("fresh", 500, now, now + day))
+    guard
+        .apply_observations(&[purchase("fresh", 500, now, now + day)], &[], &[])
         .await
         .unwrap();
+    guard.release().await.unwrap();
     assert_eq!(db.balance(account).await, 400);
     assert_eq!(issue(3, 500).await, IssuanceRecord::Insufficient);
     assert!(matches!(issue(4, 400).await, IssuanceRecord::Issued { .. }));

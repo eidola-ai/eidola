@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod support;
+
 use axum::extract::{FromRequest, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -17,6 +19,7 @@ use eidola_billing::store::{RefundAmount, RefundRequest, Store};
 use eidola_billing::stripe::StripeClient;
 use eidola_postgres::test_support::TestDatabase;
 use serde_json::{Value, json};
+use support::Locked as _;
 use uuid::Uuid;
 
 #[derive(Default)]
