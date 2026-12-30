@@ -702,7 +702,7 @@ fn delete_removes_files_and_emits() {
 
         // Deleting a loaded model is refused.
         store_model(&core, &models_dir, "held.gguf");
-        core.test_register_loaded_local_model("local", "held", 1, chat_harness::ANY_WEIGHTS);
+        core.test_register_loaded_local_model("held", 1, chat_harness::ANY_WEIGHTS);
         let err = core
             .runtime()
             .block_on(core.delete_local_model("held".into()))
@@ -1025,7 +1025,7 @@ fn pin_state_round_trips_and_requires_a_loaded_engine() {
         let models_dir = _dir.path().join("data").join("models");
         std::fs::create_dir_all(&models_dir).unwrap();
         store_model(&core, &models_dir, "tiny.gguf");
-        core.test_register_loaded_local_model("local", "tiny", 1, chat_harness::ANY_WEIGHTS);
+        core.test_register_loaded_local_model("tiny", 1, chat_harness::ANY_WEIGHTS);
         let mut rx = core.subscribe_changes();
 
         core.runtime()
@@ -1086,8 +1086,8 @@ fn on_demand_load_evicts_lru_idle_but_not_pinned() {
         // (3 GiB). The new model (~1 GiB overhead + tiny file) needs the
         // idle engine's memory; the pinned one must survive despite being
         // the better LRU candidate.
-        core.test_register_engine("local", "pinned-old", 1, 4 * GIB, true, 100);
-        core.test_register_engine("local", "idle-new", 2, 3 * GIB, false, 900);
+        core.test_register_engine("pinned-old", 1, 4 * GIB, true, 100);
+        core.test_register_engine("idle-new", 2, 3 * GIB, false, 900);
 
         let err = core
             .runtime()
@@ -1150,8 +1150,8 @@ fn on_demand_load_refuses_without_evicting_when_pins_hold_the_memory() {
         core.test_set_memory_budget(8 * GIB);
         // 7.5 GiB pinned + idle 0.2 GiB: evicting the idle engine still
         // can't fit the ~1 GiB requirement.
-        core.test_register_engine("local", "pinned-big", 1, 7 * GIB + GIB / 2, true, 100);
-        core.test_register_engine("local", "idle-small", 2, GIB / 5, false, 900);
+        core.test_register_engine("pinned-big", 1, 7 * GIB + GIB / 2, true, 100);
+        core.test_register_engine("idle-small", 2, GIB / 5, false, 900);
 
         let err = core
             .runtime()
@@ -1351,7 +1351,7 @@ fn shutdown_reaches_an_engine_the_model_scan_cannot_see() {
         let models_dir = _dir.path().join("data").join("models");
         std::fs::create_dir_all(&models_dir).unwrap();
         // A loaded engine with no row behind it.
-        core.test_register_engine("local", "ghost", 1, GIB, false, 100);
+        core.test_register_engine("ghost", 1, GIB, false, 100);
 
         let state = core
             .runtime()
@@ -1389,7 +1389,7 @@ fn running_engines_reports_an_engine_the_model_scan_cannot_see() {
         let (core, _dir) = bare_core();
         let models_dir = _dir.path().join("data").join("models");
         std::fs::create_dir_all(&models_dir).unwrap();
-        core.test_register_engine("local", "ghost", 4321, GIB, false, 100);
+        core.test_register_engine("ghost", 4321, GIB, false, 100);
 
         let state = core
             .runtime()
@@ -1425,15 +1425,14 @@ fn running_engines_is_ordered_by_id() {
     run(|| {
         let (core, _dir) = bare_core();
         for slug in ["zeta", "alpha", "mid"] {
-            core.test_register_engine("local", slug, 1, GIB, false, 100);
+            core.test_register_engine(slug, 1, GIB, false, 100);
         }
-        core.test_register_engine("mine", "alpha", 1, GIB, false, 100);
 
         let ids: Vec<String> = core.running_engines().into_iter().map(|e| e.id).collect();
         assert_eq!(
             ids,
-            vec!["alpha@local", "alpha@mine", "mid@local", "zeta@local"],
-            "stable across runs, and the backend disambiguates a shared name"
+            vec!["alpha@local", "mid@local", "zeta@local"],
+            "stable across runs"
         );
     });
 }
@@ -1452,7 +1451,7 @@ fn running_engines_is_ordered_by_id() {
 fn the_shutdown_drain_emits_nothing() {
     run(|| {
         let (core, _dir) = bare_core();
-        core.test_register_engine("local", "loaded", 1, GIB, false, 100);
+        core.test_register_engine("loaded", 1, GIB, false, 100);
         let mut rx = core.subscribe_changes();
 
         assert_eq!(core.shutdown_engines(), 1, "an engine was signalled");
@@ -1919,7 +1918,7 @@ fn accepting_a_change_retires_the_engine_serving_the_model() {
         std::fs::write(models_dir.join("m.gguf"), gguf(b"replaced")).unwrap();
         let _ = core.runtime().block_on(core.verify_local_model(id.clone()));
         // An engine under the old hash, however it came to be registered.
-        core.test_register_loaded_local_model("local", "m", 1, chat_harness::ANY_WEIGHTS);
+        core.test_register_loaded_local_model("m", 1, chat_harness::ANY_WEIGHTS);
         core.runtime()
             .block_on(core.accept_local_model_change(id))
             .expect("accept");
@@ -2364,7 +2363,7 @@ fn a_change_found_stops_the_engine_serving_it() {
         let (core, dir) = detecting_core();
         let models_dir = dir.path().join("data/models");
         let id = store_model(&core, &models_dir, "m.gguf");
-        core.test_register_loaded_local_model("local", "m", 1, chat_harness::ANY_WEIGHTS);
+        core.test_register_loaded_local_model("m", 1, chat_harness::ANY_WEIGHTS);
         std::fs::write(models_dir.join("m.gguf"), gguf(b"replaced")).unwrap();
         let _ = core.runtime().block_on(core.verify_local_model(id));
         assert!(core.running_engines().is_empty(), "the engine was stopped");
@@ -2438,7 +2437,7 @@ fn a_local_answer_records_its_hash_and_an_accepted_change_is_an_update() {
             .runtime()
             .block_on(core.test_add_local_model("tiny"))
             .expect("add");
-        core.test_register_loaded_local_model("local", "tiny", mock.port(), &first);
+        core.test_register_loaded_local_model("tiny", mock.port(), &first);
 
         let result = core
             .runtime()
@@ -2516,7 +2515,7 @@ fn a_local_answer_records_its_hash_and_an_accepted_change_is_an_update() {
 
         // Nothing loaded from the old bytes serves on (the gate's refusal
         // stopped it), so the next answer loads afresh, from the new ones.
-        core.test_register_loaded_local_model("local", "tiny", mock.port(), &second);
+        core.test_register_loaded_local_model("tiny", mock.port(), &second);
         core.runtime()
             .block_on(core.chat("three".into(), "tiny@local".into(), Some(space.clone())))
             .expect("turn after accepting");

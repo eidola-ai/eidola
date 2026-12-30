@@ -597,7 +597,7 @@ pub fn local_engine(core: &AppCore, slug: &str, port: u16) -> String {
         .runtime()
         .block_on(core.test_add_local_model(slug))
         .expect("add the local model");
-    core.test_register_loaded_local_model("local", slug, port, &sha256)
+    core.test_register_loaded_local_model(slug, port, &sha256)
 }
 
 /// The weights a test-registered engine names when its test does not care

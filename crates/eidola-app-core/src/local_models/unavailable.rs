@@ -2,7 +2,7 @@
 //! engines and no files to read. Nothing is ever registered (outside
 //! `test-support`), so a lease finds nothing, a load is refused with
 //! [`AppError::LocalModel`] before anything is touched, the snapshot is
-//! empty, and retiring a backend has nothing to stop. A turn still reads the
+//! empty, and there is nothing to retire. A turn still reads the
 //! model's row, as the desktop's gate does, short of the file.
 
 use super::{LeasedEngine, LocalModelsState, Retirement, engine_model_id, rows};
@@ -16,24 +16,23 @@ pub(crate) struct EngineLease;
 #[derive(Default)]
 pub(crate) struct LocalRuntime {
     /// Engines a test marked loaded (`AppCore::test_register_loaded_local_model`),
-    /// by `(backend_id, slug)`, with their port and the weights hash they
+    /// by slug, with their port and the weights hash they
     /// serve: the shared engine route's own tests run in this build too,
     /// against a mock upstream.
     #[cfg(feature = "test-support")]
     #[allow(clippy::type_complexity)]
-    test_engines: std::sync::Mutex<
-        std::collections::HashMap<(String, String), (u16, String, super::EngineSecret)>,
-    >,
+    test_engines:
+        std::sync::Mutex<std::collections::HashMap<String, (u16, String, super::EngineSecret)>>,
 }
 
 impl LocalRuntime {
-    pub(crate) fn lease_engine(&self, _backend_id: &str, _slug: &str) -> Option<LeasedEngine> {
+    pub(crate) fn lease_engine(&self, _slug: &str) -> Option<LeasedEngine> {
         #[cfg(feature = "test-support")]
         if let Some((port, sha256, secret)) = self
             .test_engines
             .lock()
             .expect("test engines lock")
-            .get(&(_backend_id.to_string(), _slug.to_string()))
+            .get(_slug)
         {
             return Some(LeasedEngine {
                 url: format!("http://127.0.0.1:{port}"),
@@ -47,19 +46,13 @@ impl LocalRuntime {
     }
 
     #[cfg(feature = "test-support")]
-    pub(crate) fn register_for_test(
-        &self,
-        backend_id: &str,
-        slug: &str,
-        port: u16,
-        sha256: &str,
-    ) -> String {
+    pub(crate) fn register_for_test(&self, slug: &str, port: u16, sha256: &str) -> String {
         let secret = super::EngineSecret::generate();
         let key = secret.expose().to_string();
-        self.test_engines.lock().expect("test engines lock").insert(
-            (backend_id.to_string(), slug.to_string()),
-            (port, sha256.to_string(), secret),
-        );
+        self.test_engines
+            .lock()
+            .expect("test engines lock")
+            .insert(slug.to_string(), (port, sha256.to_string(), secret));
         key
     }
 }
@@ -97,7 +90,7 @@ impl Inner {
         Ok(())
     }
 
-    pub(crate) fn retire_backend_engines(&self, _backend_id: &str) -> Retirement {
+    pub(crate) fn retire_local_engines(&self) -> Retirement {
         Retirement::default()
     }
 }

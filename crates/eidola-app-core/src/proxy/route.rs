@@ -897,11 +897,8 @@ impl Inner {
         //
         // **And it lists exactly what the lease would take** — ready, not merely
         // present (`reserve_engine` inserts the entry before the subprocess is
-        // up), and of the incarnation the row below was authorized as
-        // (`LocalRuntime::leasable_engines`, the lease's own predicate). A
-        // snapshot taken by backend id alone, before the authorizing read,
-        // published a retired incarnation's engine across a remove-and-re-add:
-        // a model in the listing that every request for it was refused.
+        // up), and not retired since the row below was authorized
+        // (`LocalRuntime::leasable_engines`, the lease's own predicate).
         // The registry rows first — local reads, and what decides how each
         // backend is treated below.
         //
@@ -918,7 +915,7 @@ impl Inner {
         for backend_id in &settings.backends {
             // Read **before** the row, as the resolve chapter reads it: the
             // epoch must be no newer than the configuration it vouches for.
-            let epoch = self.local.backend_epoch(backend_id);
+            let epoch = self.local.engine_epoch();
             let Some(row) = db::exposed_backend(&conn, backend_id).await? else {
                 continue;
             };
@@ -980,7 +977,7 @@ impl Inner {
                 let Some(selectable) = scanned.as_ref() else {
                     continue;
                 };
-                for (slug, context_tokens) in self.local.leasable_engines(backend_id, *epoch) {
+                for (slug, context_tokens) in self.local.leasable_engines(*epoch) {
                     let id = local_models::engine_model_id(backend_id, &slug);
                     if let Some(model) = selectable.iter().find(|m| m.id == id) {
                         let mut model = model.clone();
@@ -1029,18 +1026,16 @@ impl Inner {
     async fn resolve_proxy_target(
         &self,
         model_ref: &str,
-    ) -> Result<(crate::utility::UtilityTarget, local_models::BackendEpoch), AppError> {
+    ) -> Result<(crate::utility::UtilityTarget, local_models::EngineEpoch), AppError> {
         // The gap this stages is the one the doc above is about: a settings
         // snapshot is already in hand, and the read below is what decides.
         self.pause(Window::ProxyResolve).await;
         let mref = backends::parse_model_ref(model_ref);
-        // Read **before** the row, the ordering `BackendEpoch` requires: the
+        // Read **before** the row, the ordering `EngineEpoch` requires: the
         // epoch has to be no newer than the configuration it vouches for, or a
         // retirement between the two would be vouched for by the value read
-        // after it. This is the third chapter of the exposure story — the
-        // incarnation the load will act on — and it travels with the row it was
-        // read beside.
-        let epoch = self.local.backend_epoch(&mref.backend_id);
+        // after it. It travels with the row it was read beside.
+        let epoch = self.local.engine_epoch();
         let conn = self.db_conn().await?;
         let Some(backend) = db::exposed_backend(&conn, &mref.backend_id).await? else {
             return Err(AppError::ModelUnavailable {
@@ -1059,24 +1054,18 @@ impl Inner {
     async fn open_proxy_route(
         &self,
         target: &crate::utility::UtilityTarget,
-        epoch: local_models::BackendEpoch,
+        epoch: local_models::EngineEpoch,
         request: &ProxyChatRequest,
     ) -> Result<ProxyRoute, AppError> {
         let backend = &target.backend;
         match target.kind {
             backends::BackendKind::Local => {
-                // The gap this stages is the one the load's doc is about: an
-                // authorized row is already in hand, and the id behind it can
-                // be replaced before anything acts on it.
+                // The gap this stages: the backend can be disabled, and enabled
+                // again, after its row authorized this request.
                 self.pause(Window::ProxyAuthorized).await;
-                // **Leased only from the incarnation this request was
-                // authorized against** (`lease_authorized_engine`). A ready
-                // engine under this slug is not evidence it is the exposed
-                // backend's: a remove-and-re-add that loads the same slug
-                // leaves the replacement's engine under this key.
-                let leased = self
-                    .local
-                    .lease_authorized_engine(&backend.id, &target.model, epoch);
+                // Leased only while this request's authorization stands
+                // (`lease_authorized_engine`).
+                let leased = self.local.lease_authorized_engine(&target.model, epoch);
                 let (engine_url, engine_auth, lease) = match leased {
                     // The change gate, as a turn passes it: a model whose file
                     // went missing or changed refuses before anything is sent,
@@ -1122,17 +1111,9 @@ impl Inner {
                                 });
                             }
                         }
-                        // **The row the request was authorized against, not
-                        // a fresh read of its id.** See
-                        // `Inner::load_authorized_engine`: a remove-and-re-add
-                        // in the window this request has already opened puts a
-                        // different models directory and a different engine
-                        // behind the same name, and a load that resolves by id
-                        // would start *that* one and lease it the prompt.
-                        self.load_authorized_engine(backend, &target.model, epoch)
-                            .await?;
+                        self.load_authorized_engine(&target.model, epoch).await?;
                         self.local
-                            .lease_authorized_engine(&backend.id, &target.model, epoch)
+                            .lease_authorized_engine(&target.model, epoch)
                             .map(|leased| (leased.url, leased.secret.bearer(), leased.lease))
                             .ok_or_else(|| AppError::LocalEngine {
                                 failure: crate::LocalModelFailure::EngineLoadStopped {

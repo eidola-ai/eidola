@@ -14,6 +14,7 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::Inner;
+use crate::backends::{EIDOLA_BACKEND_ID, LOCAL_BACKEND_ID};
 use crate::changes::{BroadcastSource, Change};
 use crate::config::Config;
 use crate::error::AppError;
@@ -78,7 +79,7 @@ struct HashEntry {
 /// Identity of one engine **instance** — a single `llama-server` child and
 /// the supervisor task that owns it.
 ///
-/// The engines map is keyed by `(backend_id, slug)`, which is the *name* of
+/// The engines map is keyed by slug, which is the *name* of
 /// a load, not the identity of a process: unload the model and load it again
 /// and the same key names a different child. A supervisor is therefore not
 /// allowed to reason about "the entry under my key" — its own entry may
@@ -102,25 +103,24 @@ impl EngineInstance {
     }
 }
 
-/// A backend's **configuration epoch**: bumped every time that backend's
-/// engines are retired (its row removed, disabled, or repointed at another
-/// models directory).
+/// The engines' **epoch**: bumped every time they are retired, which is when
+/// the `local` backend is disabled.
 ///
 /// [`EngineInstance`] gives an entry an identity a stale actor cannot forge;
-/// this is the same idea one level up, for a load that has no entry yet.
-/// `load_local_model` reads the backend row and then *awaits* — model-file
-/// lookup, engine resolution, port pick, `fs::metadata` — before it reserves,
-/// so a retirement landing in that window sweeps a map the load has not
-/// written to yet, and the load then registers an engine spawned from the
-/// configuration that was just retired. Sweeping an empty map is not the same
-/// as keeping it empty.
+/// this is the same idea for a load that has no entry yet. A load is allowed
+/// by the backend row it read, and then *awaits* — model-file lookup, engine
+/// resolution, port pick — before it reserves, so a disable landing in that
+/// window sweeps a map the load has not written to yet, and the load would
+/// then start an engine for a backend that is off. Sweeping an empty map is
+/// not the same as keeping it empty.
 ///
-/// So a load carries the epoch it read its configuration under, and
-/// [`LocalRuntime::reserve_engine`] refuses if it has moved — the authority
+/// So a load carries the epoch it read **before** its row, and
+/// [`LocalRuntime::reserve_engine`] refuses if it has moved: the authority
 /// read at the *write* point, under the same lock the sweep takes, exactly as
-/// the quit-time shutdown latch is.
+/// the quit-time shutdown latch is. A sweep takes every entry as it bumps the
+/// epoch, so an entry that is present was reserved under the current one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct BackendEpoch(u64);
+pub(crate) struct EngineEpoch(u64);
 
 /// A running (or warming-up) engine subprocess. The supervisor task owns
 /// the child process; this entry is the control handle.
@@ -152,13 +152,6 @@ struct EngineEntry {
     /// Turns currently running against this engine. `Arc` so an
     /// [`EngineLease`]'s decrement survives the entry being removed.
     in_flight: Arc<AtomicU64>,
-    /// The backend's [`BackendEpoch`] when this entry was reserved — **which
-    /// incarnation of the backend this engine belongs to**. A slug is not an
-    /// identity: a remove-and-re-add can load the same slug again under the
-    /// same backend id, and only this tells the replacement's engine from the
-    /// one a caller was authorized against. See
-    /// [`LocalRuntime::lease_authorized_engine`].
-    epoch: u64,
     /// The accepted SHA-256 of the file this engine was loaded from, read by
     /// the change gate under the slug's gate lock and held across the
     /// reservation. Every move of the accepted hash retires the engine, so
@@ -212,7 +205,7 @@ struct ReservationGuard {
     /// The reservation to roll back — **by instance**, so a rollback that
     /// runs after an unload-then-reload cycle cannot take the replacement
     /// down with it.
-    reservation: Option<(EngineKey, EngineInstance)>,
+    reservation: Option<(String, EngineInstance)>,
 }
 
 impl ReservationGuard {
@@ -224,8 +217,8 @@ impl ReservationGuard {
 
 impl Drop for ReservationGuard {
     fn drop(&mut self) {
-        if let Some((key, instance)) = self.reservation.take()
-            && self.local.retire_instance(&key, instance)
+        if let Some((slug, instance)) = self.reservation.take()
+            && self.local.retire_instance(&slug, instance)
         {
             self.bus.emit(Change::LocalModels);
         }
@@ -238,7 +231,7 @@ struct Reserved {
     /// The engines evicted to make room, each with the entry it held, already
     /// out of the registry — see [`LocalRuntime::reserve_engine`]. The load
     /// signals each one.
-    evicted: Vec<(EngineKey, EngineEntry)>,
+    evicted: Vec<(String, EngineEntry)>,
     /// The port the engine is registered on, which the load must start it on:
     /// the one it asked for, unless another engine already holds that.
     port: u16,
@@ -254,18 +247,17 @@ impl std::fmt::Debug for Reserved {
         f.debug_struct("Reserved")
             .field(
                 "evicted",
-                &self.evicted.iter().map(|(key, _)| key).collect::<Vec<_>>(),
+                &self
+                    .evicted
+                    .iter()
+                    .map(|(slug, _)| slug)
+                    .collect::<Vec<_>>(),
             )
             .finish()
     }
 }
 
-/// Engine/failure map key: `(backend_id, slug)`. The backend is always the
-/// `local` singleton today; the key names it so an engine's identity says
-/// whose configuration it was started under ([`BackendEpoch`]).
-pub(crate) type EngineKey = (String, String);
-
-/// A standing failure for one `(backend, slug)` — everything the surface
+/// A standing failure for one slug — everything the surface
 /// showing it needs to offer a way out.
 ///
 /// `source_url` is what makes a retry possible for the case where the failure
@@ -308,18 +300,17 @@ pub(crate) struct LocalRuntime {
     /// accept, forget and delete each hold it across their read and write of
     /// the model's row, so none of them writes over another's finding.
     gate_locks: StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    engines: StdMutex<HashMap<EngineKey, EngineEntry>>,
-    /// Last failure per (backend, slug) — download or load — until retried.
-    failures: StdMutex<HashMap<EngineKey, EngineFailure>>,
+    /// The engines, by slug. The `local` backend is the only one with any.
+    engines: StdMutex<HashMap<String, EngineEntry>>,
+    /// Last failure per slug — download or load — until retried.
+    failures: StdMutex<HashMap<String, EngineFailure>>,
     /// Test override for the machine memory budget ([`memory_budget`]).
     budget_override: StdMutex<Option<u64>>,
-    /// Per-backend configuration epochs ([`BackendEpoch`]). **Only ever
-    /// touched while the `engines` lock is held** — that ordering is what
-    /// makes "bump on retirement" and "validate on reservation" atomic with
-    /// respect to each other; the separate mutex is here only because the
-    /// `engines` lock guards a bare `HashMap` rather than a state struct
-    /// (the same reason [`Self::shutting_down`] is an atomic).
-    backend_epochs: StdMutex<HashMap<String, u64>>,
+    /// The current [`EngineEpoch`]. **Only ever touched while the `engines`
+    /// lock is held** — that ordering is what makes "bump on retirement" and
+    /// "validate on reservation" atomic with respect to each other; it is an
+    /// atomic for the reason [`Self::shutting_down`] is.
+    epoch: AtomicU64,
     /// Test-only home directory detection reads every root from, with no
     /// environment, so a test's detection sees its fixtures and nothing of
     /// the machine it runs on.
@@ -360,122 +351,98 @@ pub(crate) struct LocalRuntime {
 }
 
 impl LocalRuntime {
-    /// The loopback base URL + context window of a ready engine, if that
-    /// backend's slug is loaded. `None` while still warming up.
-    pub(crate) fn ready_engine(&self, backend_id: &str, slug: &str) -> Option<(String, u32)> {
+    /// The loopback base URL + context window of `slug`'s engine, once it is
+    /// ready.
+    pub(crate) fn ready_engine(&self, slug: &str) -> Option<(String, u32)> {
         let engines = self.engines.lock().expect("engines lock");
-        engines
-            .get(&(backend_id.to_string(), slug.to_string()))
-            .and_then(|e| {
-                e.ready
-                    .then(|| (format!("http://127.0.0.1:{}", e.port), e.context_tokens))
-            })
+        engines.get(slug).and_then(|e| {
+            e.ready
+                .then(|| (format!("http://127.0.0.1:{}", e.port), e.context_tokens))
+        })
     }
 
     /// Lease a ready engine for one turn: bumps the LRU clock and the
     /// in-flight count (released when the returned [`EngineLease`] drops).
     /// `None` while absent or still warming up.
-    pub(crate) fn lease_engine(&self, backend_id: &str, slug: &str) -> Option<LeasedEngine> {
+    pub(crate) fn lease_engine(&self, slug: &str) -> Option<LeasedEngine> {
         let mut engines = self.engines.lock().expect("engines lock");
-        let entry = engines.get_mut(&(backend_id.to_string(), slug.to_string()))?;
+        let entry = engines.get_mut(slug)?;
         if !entry.ready {
             return None;
         }
         Some(entry.lease())
     }
 
-    /// Lease a ready engine **only if it belongs to the incarnation the caller
-    /// was authorized against** — the epoch read beside the authorized row,
-    /// compared with the one the entry was reserved under, inside the same
-    /// critical section a retirement's sweep takes.
-    ///
-    /// [`Self::lease_engine`] answers by `(backend, slug)` alone, which is right
-    /// for a caller that resolved the backend a moment ago and wrong for one
-    /// that authorized it earlier: a remove-and-re-add in between, followed by
-    /// the replacement loading the same slug, leaves a ready engine under that
-    /// key that belongs to a backend nobody exposed — and a by-slug lease hands
-    /// it the prompt. "A leased engine is already running" is true and is not
-    /// the question; *whose* engine it is, is. `None` for absent, warming, or
-    /// another incarnation's — the caller's start path then refuses the last of
-    /// those itself ([`Self::engine_joinable`]).
+    /// Lease a ready engine **only while the caller's authorization stands**:
+    /// `epoch` is the one it read beside the backend row that allowed it, and
+    /// a disable since then has moved it, although the backend may have been
+    /// enabled and the same slug loaded again in between. `None` for absent,
+    /// warming, or retired since; the caller's start path then refuses the
+    /// last of those itself ([`Self::engine_joinable`]).
     pub(crate) fn lease_authorized_engine(
         &self,
-        backend_id: &str,
         slug: &str,
-        epoch: BackendEpoch,
+        epoch: EngineEpoch,
     ) -> Option<LeasedEngine> {
         let mut engines = self.engines.lock().expect("engines lock");
-        if self.epoch_locked(backend_id) != epoch.0 {
+        if self.epoch_locked() != epoch {
             return None;
         }
-        let entry = engines.get_mut(&(backend_id.to_string(), slug.to_string()))?;
-        if !entry.ready || entry.epoch != epoch.0 {
-            return None;
-        }
-        Some(entry.lease())
+        engines
+            .get_mut(slug)
+            .filter(|entry| entry.ready)
+            .map(EngineEntry::lease)
     }
 
-    /// The engines [`Self::lease_authorized_engine`] would lease for this
-    /// backend's authorized incarnation — **the listing's question asked with
-    /// the lease's own predicate**, under the same lock, so nothing can be
-    /// advertised that the lease is certain to refuse.
-    ///
-    /// A ready engine under the backend's id is not evidence it is the exposed
-    /// backend's: a remove-and-re-add between the registry snapshot and the
-    /// authorizing read left the retired incarnation's engine in the map, and a
-    /// listing matching by id published its model while every request for it
-    /// was refused. `(slug, context_tokens)` per engine, sorted by slug.
-    pub(crate) fn leasable_engines(
-        &self,
-        backend_id: &str,
-        epoch: BackendEpoch,
-    ) -> Vec<(String, u32)> {
+    /// The engines [`Self::lease_authorized_engine`] would lease under
+    /// `epoch` — **the listing's question asked with the lease's own
+    /// predicate**, under the same lock, so nothing can be advertised that the
+    /// lease is certain to refuse. `(slug, context_tokens)` per engine, sorted
+    /// by slug.
+    pub(crate) fn leasable_engines(&self, epoch: EngineEpoch) -> Vec<(String, u32)> {
         let engines = self.engines.lock().expect("engines lock");
-        if self.epoch_locked(backend_id) != epoch.0 {
+        if self.epoch_locked() != epoch {
             return Vec::new();
         }
         let mut out: Vec<(String, u32)> = engines
             .iter()
-            .filter(|((id, _), entry)| id == backend_id && entry.ready && entry.epoch == epoch.0)
-            .map(|((_, slug), entry)| (slug.clone(), entry.context_tokens))
+            .filter(|(_, entry)| entry.ready)
+            .map(|(slug, entry)| (slug.clone(), entry.context_tokens))
             .collect();
         out.sort();
         out
     }
 
-    /// Whether an existing entry for `key` may be **joined** by a load acting
-    /// for `epoch`: `Ok(true)` to join, `Ok(false)` when there is nothing to
-    /// join, `Err` when the entry belongs to another incarnation of the backend
-    /// (or the authorized one has been retired since). Asked under the engines
-    /// lock, for the warming-engine shortcut's sake — joining a load by slug
-    /// would wait on the replacement's engine and then serve from it.
-    fn engine_joinable(&self, key: &EngineKey, epoch: BackendEpoch) -> Result<bool, LoadRefusal> {
+    /// Whether a load acting for `epoch` may **join** an existing entry for
+    /// `slug`: `Ok(true)` to join, `Ok(false)` when there is nothing to join,
+    /// `Err` when the engines have been retired since `epoch` was read.
+    fn engine_joinable(&self, slug: &str, epoch: EngineEpoch) -> Result<bool, LoadRefusal> {
         let engines = self.engines.lock().expect("engines lock");
-        let current = self.epoch_locked(&key.0);
-        match engines.get(key) {
-            None if current == epoch.0 => Ok(false),
-            Some(entry) if current == epoch.0 && entry.epoch == epoch.0 => Ok(true),
-            _ => Err(LoadRefusal::BackendChanged {
-                backend: key.0.clone(),
-            }),
+        self.check_epoch_locked(epoch)?;
+        Ok(engines.contains_key(slug))
+    }
+
+    /// The current epoch. Caller must hold the `engines` lock.
+    fn epoch_locked(&self) -> EngineEpoch {
+        EngineEpoch(self.epoch.load(Ordering::SeqCst))
+    }
+
+    /// Refuse an `epoch` a retirement has moved past. Caller must hold the
+    /// `engines` lock.
+    fn check_epoch_locked(&self, epoch: EngineEpoch) -> Result<(), LoadRefusal> {
+        if self.epoch_locked() != epoch {
+            return Err(LoadRefusal::BackendChanged {
+                backend: LOCAL_BACKEND_ID.to_string(),
+            });
         }
+        Ok(())
     }
 
-    /// This backend's current epoch. Caller must hold the `engines` lock.
-    fn epoch_locked(&self, backend_id: &str) -> u64 {
-        *self
-            .backend_epochs
-            .lock()
-            .expect("backend epochs lock")
-            .get(backend_id)
-            .unwrap_or(&0)
-    }
-
-    /// The epoch a load reads its backend configuration under, to hand back to
-    /// [`Self::reserve_engine`]. See [`BackendEpoch`].
-    pub(crate) fn backend_epoch(&self, backend_id: &str) -> BackendEpoch {
+    /// The epoch to read before the backend row that allows a load, to hand to
+    /// [`Self::reserve_engine`]. See [`EngineEpoch`].
+    pub(crate) fn engine_epoch(&self) -> EngineEpoch {
         let _engines = self.engines.lock().expect("engines lock");
-        BackendEpoch(self.epoch_locked(backend_id))
+        self.epoch_locked()
     }
 
     /// The lock a check of `slug`'s file holds ([`Self::gate_locks`]).
@@ -488,16 +455,19 @@ impl LocalRuntime {
             .clone()
     }
 
-    /// Whether an entry (ready or warming) exists for this key.
-    fn engine_present(&self, key: &EngineKey) -> bool {
-        self.engines.lock().expect("engines lock").contains_key(key)
+    /// Whether an entry (ready or warming) exists for `slug`.
+    fn engine_present(&self, slug: &str) -> bool {
+        self.engines
+            .lock()
+            .expect("engines lock")
+            .contains_key(slug)
     }
 
     /// Atomically plan evictions for a new engine and insert its warming
     /// entry — one critical section over the engines map, so two concurrent
     /// loads of different models can never both conclude that the same free
     /// memory covers them (each sees the other's reservation in its own
-    /// plan). Returns `Ok(None)` when an entry for `key` already exists
+    /// plan). Returns `Ok(None)` when an entry for `slug` already exists
     /// (join that load) and `Ok(Some((instance, reserved)))` when the
     /// reservation is in place — the instance identity being what the
     /// spawned supervisor must present for every later mutation of the
@@ -512,11 +482,11 @@ impl LocalRuntime {
     /// detached ([`Reserved::evicted`]), and the caller has only to signal it.
     fn reserve_engine(
         &self,
-        key: &EngineKey,
+        slug: &str,
         port: u16,
         footprint: u64,
         shutdown: tokio::sync::oneshot::Sender<()>,
-        epoch: BackendEpoch,
+        epoch: EngineEpoch,
         sha256: &str,
     ) -> Result<Option<(EngineInstance, Reserved)>, LoadRefusal> {
         let mut engines = self.engines.lock().expect("engines lock");
@@ -527,18 +497,11 @@ impl LocalRuntime {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(LoadRefusal::Quitting);
         }
-        // Same shape, different authority: this load resolved its directory
-        // and engine binary from a backend row that has since been removed,
-        // disabled, or repointed, and registering it now would hand later
-        // turns an engine serving the old configuration under the new one's
-        // name. Refused here, inside the critical section the retirement's
-        // own sweep takes.
-        if self.epoch_locked(&key.0) != epoch.0 {
-            return Err(LoadRefusal::BackendChanged {
-                backend: key.0.clone(),
-            });
-        }
-        if engines.contains_key(key) {
+        // Same shape, different authority: the backend row that allowed this
+        // load may have been disabled since. Refused here, inside the critical
+        // section the retirement's own sweep takes.
+        self.check_epoch_locked(epoch)?;
+        if engines.contains_key(slug) {
             return Ok(None);
         }
         // **A port is an engine's from its reservation until its entry goes.**
@@ -559,8 +522,8 @@ impl LocalRuntime {
         }
         let snapshot: Vec<EngineUsage> = engines
             .iter()
-            .map(|(key, e)| EngineUsage {
-                key: key.clone(),
+            .map(|(slug, e)| EngineUsage {
+                slug: slug.clone(),
                 footprint: e.footprint,
                 last_used_ms: e.last_used_ms,
                 pinned: e.pinned,
@@ -577,7 +540,7 @@ impl LocalRuntime {
         let (exited_tx, exited) = tokio::sync::oneshot::channel();
         let secret = EngineSecret::generate();
         engines.insert(
-            key.clone(),
+            slug.to_string(),
             EngineEntry {
                 instance,
                 port,
@@ -589,7 +552,6 @@ impl LocalRuntime {
                 pinned: false,
                 last_used_ms: crate::now_ms(),
                 in_flight: Arc::new(AtomicU64::new(0)),
-                epoch: epoch.0,
                 sha256: sha256.to_string(),
                 secret: secret.clone(),
             },
@@ -606,11 +568,11 @@ impl LocalRuntime {
     }
 
     /// **The gate every instance-scoped effect passes through**: run `f` while
-    /// and only while `instance` still holds `key`, under the `engines` lock.
+    /// and only while `instance` still holds `slug`, under the `engines` lock.
     ///
     /// A supervisor outlives its own registration. Its entry can be taken by
-    /// an unload, an eviction, the quit drain, or its backend being removed,
-    /// disabled or repointed — and the key can be occupied again by a newer
+    /// an unload, an eviction, the quit drain, or its backend being
+    /// disabled — and the key can be occupied again by a newer
     /// load — all while this task sits between two `await`s. So a supervisor
     /// may never name its effect by key alone, and *every* arm has to ask the
     /// same question: is this still mine?
@@ -627,13 +589,13 @@ impl LocalRuntime {
     /// do nothing.
     fn if_still_registered<T>(
         &self,
-        key: &EngineKey,
+        slug: &str,
         instance: EngineInstance,
-        f: impl FnOnce(std::collections::hash_map::OccupiedEntry<'_, EngineKey, EngineEntry>) -> T,
+        f: impl FnOnce(std::collections::hash_map::OccupiedEntry<'_, String, EngineEntry>) -> T,
     ) -> Option<T> {
         use std::collections::hash_map::Entry;
         let mut engines = self.engines.lock().expect("engines lock");
-        match engines.entry(key.clone()) {
+        match engines.entry(slug.to_string()) {
             Entry::Occupied(entry) if entry.get().instance == instance => Some(f(entry)),
             _ => None,
         }
@@ -642,8 +604,8 @@ impl LocalRuntime {
     /// Mark a warming entry ready. Returns whether it did; `false` means this
     /// instance was unloaded (and possibly replaced) while it warmed up, and
     /// its caller owes its child a kill rather than a promotion.
-    fn mark_engine_ready(&self, key: &EngineKey, instance: EngineInstance) -> bool {
-        self.if_still_registered(key, instance, |mut entry| entry.get_mut().ready = true)
+    fn mark_engine_ready(&self, slug: &str, instance: EngineInstance) -> bool {
+        self.if_still_registered(slug, instance, |mut entry| entry.get_mut().ready = true)
             .is_some()
     }
 
@@ -651,8 +613,8 @@ impl LocalRuntime {
     /// engine's life on the engine's own account (a rolled-back reservation, a
     /// supervisor's failure); the user-driven verbs remove by key, because
     /// "unload whatever is loaded under this id" is exactly what they mean.
-    fn retire_instance(&self, key: &EngineKey, instance: EngineInstance) -> bool {
-        self.if_still_registered(key, instance, |entry| {
+    fn retire_instance(&self, slug: &str, instance: EngineInstance) -> bool {
+        self.if_still_registered(slug, instance, |entry| {
             entry.remove();
         })
         .is_some()
@@ -672,74 +634,47 @@ impl LocalRuntime {
     /// gets the message over its own channel (`ready_tx`), and a second caller
     /// that joined the load reads "the engine load was cancelled" from
     /// [`Inner::await_engine_ready`] — which is what actually happened.
-    fn fail_instance(&self, key: &EngineKey, instance: EngineInstance, failure: LocalModelFailure) {
-        self.if_still_registered(key, instance, |entry| {
+    fn fail_instance(&self, slug: &str, instance: EngineInstance, failure: LocalModelFailure) {
+        self.if_still_registered(slug, instance, |entry| {
             entry.remove();
             self.failures
                 .lock()
                 .expect("failures lock")
-                .insert(key.clone(), EngineFailure::load(failure));
+                .insert(slug.to_string(), EngineFailure::load(failure));
         });
     }
 
-    /// Take the entry loaded under `key`, whatever instance it is — the
+    /// Take the entry loaded under `slug`, whatever instance it is — the
     /// user-driven unload. The caller owns the returned shutdown sender.
-    fn take_engine(&self, key: &EngineKey) -> Option<EngineEntry> {
-        self.engines.lock().expect("engines lock").remove(key)
+    fn take_engine(&self, slug: &str) -> Option<EngineEntry> {
+        self.engines.lock().expect("engines lock").remove(slug)
     }
 
-    /// Take every entry belonging to `backend_id`.
+    /// Take every entry and move the [`EngineEpoch`], for the backend being
+    /// disabled. The caller owns the returned shutdown senders.
     ///
-    /// A backend row's models directory (and the engine binary that serves
-    /// it) is what gives `(backend_id, slug)` its meaning, so a row that is
-    /// removed, disabled, or repointed at another directory leaves every
-    /// engine registered under its id describing a configuration that no
-    /// longer exists. Left in place, the next load of the same slug joins the
-    /// old engine and turns run against the previous file while every surface
-    /// describes the new one. The caller owns the returned shutdown senders.
+    /// The reports those engines filed go with them: an engine that could not
+    /// start is nothing to show for a backend that is off. A **download**
+    /// report is not an engine's: it belongs to the file and carries the URL a
+    /// retry needs (see [`EngineFailure`]), so it survives — retiring engines
+    /// is not a reason to forget that a download failed.
     ///
-    /// The reports those engines filed go with them. A standing engine failure
-    /// says "this backend's engine could not start", and a row that is removed
-    /// is only soft-removed — re-adding the id revives it, and the old error
-    /// would come back with it, describing a directory and a binary the
-    /// backend no longer has. A **download** report is not an engine's: it
-    /// belongs to the file and carries the URL a retry needs (see
-    /// [`EngineFailure`]), so it survives — retiring engines is not a reason
-    /// to forget that a download failed.
-    /// Returns the entries (whose shutdown senders the caller owns) alongside
-    /// the number of reports forgotten, because the caller's question is
-    /// "did anything change?" and neither half answers it alone.
-    fn take_backend_engines(&self, backend_id: &str) -> (Vec<EngineEntry>, usize) {
+    /// Returns the entries alongside the number of reports forgotten, because
+    /// the caller's question is "did anything change?" and neither half answers
+    /// it alone.
+    fn take_all_engines(&self) -> (Vec<EngineEntry>, usize) {
         let mut engines = self.engines.lock().expect("engines lock");
         // Bumped under the `engines` lock, so a reservation either happened
         // before this sweep (and is in `engines`, and is taken below) or
         // validates its epoch after it (and is refused). There is no third
         // interleaving — which is the whole point, since a load can be
         // mid-flight with nothing in the map to sweep.
-        *self
-            .backend_epochs
-            .lock()
-            .expect("backend epochs lock")
-            .entry(backend_id.to_string())
-            .or_insert(0) += 1;
-        let mut reports = 0usize;
-        self.failures
-            .lock()
-            .expect("failures lock")
-            .retain(|(b, _), failure| {
-                let keep = b != backend_id || failure.source_url.is_some();
-                if !keep {
-                    reports += 1;
-                }
-                keep
-            });
-        let keys: Vec<EngineKey> = engines
-            .keys()
-            .filter(|(b, _)| b == backend_id)
-            .cloned()
-            .collect();
-        let entries = keys.iter().filter_map(|k| engines.remove(k)).collect();
-        (entries, reports)
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        let mut failures = self.failures.lock().expect("failures lock");
+        let standing = failures.len();
+        failures.retain(|_, failure| failure.source_url.is_some());
+        let reports = standing - failures.len();
+        (engines.drain().map(|(_, entry)| entry).collect(), reports)
     }
 
     /// Run `f` — the one place in this crate that starts a process — only
@@ -749,8 +684,7 @@ impl LocalRuntime {
     /// the single check that enforces it. A load reserves, then hands its
     /// supervisor to `tokio::spawn`, and that task's first poll can land an
     /// arbitrary time later — after a quit drained the registry, after an
-    /// unload or an eviction took the entry, after the backend was removed,
-    /// disabled or repointed. Every one of those removes the entry under the
+    /// unload or an eviction took the entry, after the backend was disabled. Every one of those removes the entry under the
     /// `engines` lock, so asking *under the same lock* whether this instance
     /// still holds its key answers all of them at once, and answers any future
     /// path that ends an engine's life without anyone remembering to add a
@@ -769,15 +703,14 @@ impl LocalRuntime {
     /// `Command::spawn` is synchronous (no `await` under the guard) and
     /// touches nothing in this map. Killing a child a moment after starting it
     /// is not the same as never starting it — a model is mmapped and
-    /// gigabytes are touched on the way up, and on a repointed backend the
-    /// binary may be one the user has just replaced.
+    /// gigabytes are touched on the way up.
     fn spawn_if_still_registered<T>(
         &self,
-        key: &EngineKey,
+        slug: &str,
         instance: EngineInstance,
         f: impl FnOnce() -> T,
     ) -> Result<T, &'static str> {
-        self.if_still_registered(key, instance, |_entry| {
+        self.if_still_registered(slug, instance, |_entry| {
             #[cfg(feature = "test-support")]
             self.engine_spawns.fetch_add(1, Ordering::SeqCst);
             f()
@@ -835,7 +768,7 @@ impl LocalRuntime {
     ///
     /// A load hands over twice, and a retirement (or an unload, or the quit
     /// drain) can land in either gap: between reading the backend's
-    /// configuration and reserving ([`BackendEpoch`]), and between reserving
+    /// configuration and reserving ([`EngineEpoch`]), and between reserving
     /// and its supervisor starting the child
     /// ([`Self::spawn_if_still_registered`]). Both windows are real and
     /// microseconds wide; this widens them so a test can hit one on purpose
@@ -880,23 +813,8 @@ impl LocalRuntime {
     /// API key requests to it carry.
     #[doc(hidden)]
     #[cfg(feature = "test-support")]
-    pub(crate) fn register_for_test(
-        &self,
-        backend_id: &str,
-        slug: &str,
-        port: u16,
-        sha256: &str,
-    ) -> String {
-        self.insert_engine_for_test(
-            backend_id,
-            slug,
-            port,
-            ENGINE_OVERHEAD_BYTES,
-            false,
-            0,
-            true,
-            sha256,
-        )
+    pub(crate) fn register_for_test(&self, slug: &str, port: u16, sha256: &str) -> String {
+        self.insert_engine_for_test(slug, port, ENGINE_OVERHEAD_BYTES, false, 0, true, sha256)
     }
 
     /// Test seam: like [`register_for_test`] but with explicit footprint,
@@ -905,7 +823,6 @@ impl LocalRuntime {
     #[cfg(feature = "test-support")]
     pub(crate) fn register_engine_for_test(
         &self,
-        backend_id: &str,
         slug: &str,
         port: u16,
         footprint: u64,
@@ -913,7 +830,6 @@ impl LocalRuntime {
         last_used_ms: i64,
     ) {
         self.insert_engine_for_test(
-            backend_id,
             slug,
             port,
             footprint,
@@ -929,9 +845,8 @@ impl LocalRuntime {
     /// caller.
     #[doc(hidden)]
     #[cfg(feature = "test-support")]
-    pub(crate) fn register_warming_for_test(&self, backend_id: &str, slug: &str, port: u16) {
+    pub(crate) fn register_warming_for_test(&self, slug: &str, port: u16) {
         self.insert_engine_for_test(
-            backend_id,
             slug,
             port,
             ENGINE_OVERHEAD_BYTES,
@@ -942,13 +857,10 @@ impl LocalRuntime {
         );
     }
 
-    /// Every test registration belongs to the backend's **current**
-    /// incarnation, exactly as a real reservation does.
     #[cfg(feature = "test-support")]
     #[allow(clippy::too_many_arguments)]
     fn insert_engine_for_test(
         &self,
-        backend_id: &str,
         slug: &str,
         port: u16,
         footprint: u64,
@@ -964,9 +876,8 @@ impl LocalRuntime {
         // exit signal: it reads as already exited.
         let (_, exited) = tokio::sync::oneshot::channel();
         let mut engines = self.engines.lock().expect("engines lock");
-        let epoch = self.epoch_locked(backend_id);
         engines.insert(
-            (backend_id.to_string(), slug.to_string()),
+            slug.to_string(),
             EngineEntry {
                 instance: EngineInstance::next(),
                 port,
@@ -978,7 +889,6 @@ impl LocalRuntime {
                 pinned,
                 last_used_ms,
                 in_flight: Arc::new(AtomicU64::new(0)),
-                epoch,
                 sha256: sha256.to_string(),
                 secret,
             },
@@ -1054,7 +964,7 @@ fn total_memory_bytes() -> Option<u64> {
 /// One loaded engine as the eviction planner sees it.
 #[derive(Clone, Debug)]
 struct EngineUsage {
-    key: EngineKey,
+    slug: String,
     footprint: u64,
     last_used_ms: i64,
     pinned: bool,
@@ -1077,7 +987,7 @@ fn plan_evictions(
     required: u64,
     budget: u64,
     engines: &[EngineUsage],
-) -> Result<Vec<EngineKey>, LoadRefusal> {
+) -> Result<Vec<String>, LoadRefusal> {
     if required > budget {
         return Err(LoadRefusal::TooLarge {
             needed: required,
@@ -1102,7 +1012,7 @@ fn plan_evictions(
             break;
         }
         free = free.saturating_add(e.footprint);
-        evict.push(e.key.clone());
+        evict.push(e.slug.clone());
     }
     if free >= required {
         Ok(evict)
@@ -1153,18 +1063,17 @@ pub(crate) fn resolved_entry(path: &Path) -> std::io::Result<PathBuf> {
     Ok(std::fs::canonicalize(dir)?.join(name))
 }
 
-/// Resolve a model-management argument (`<slug>@<backend>`, or a bare slug
-/// as shorthand for the managed local store — the natural spelling for
-/// `eidola model download/load/…`) to its engine key `(backend_id, slug)`.
-pub(crate) fn engine_key_for_id(id: &str) -> EngineKey {
+/// The slug a local-model verb names: `<slug>@local`, or a bare slug (the
+/// natural spelling for `eidola model download/load/…`).
+pub(crate) fn local_slug(id: &str) -> Result<String, AppError> {
     let mref = crate::backends::parse_model_ref(id);
-    if mref.backend_id == crate::backends::EIDOLA_BACKEND_ID {
-        // Bare parses as eidola (the chat sugar); in this module's
-        // management vocabulary a bare slug means the local store.
-        (crate::backends::LOCAL_BACKEND_ID.to_string(), mref.model)
-    } else {
-        (mref.backend_id, mref.model)
+    // Bare parses as `eidola`, the chat sugar.
+    if mref.backend_id != LOCAL_BACKEND_ID && mref.backend_id != EIDOLA_BACKEND_ID {
+        return Err(AppError::LocalModel {
+            message: format!("backend `{}` has no local models", mref.backend_id),
+        });
     }
+    Ok(mref.model)
 }
 
 /// A human display name derived from a file stem when nothing better
@@ -1405,7 +1314,7 @@ impl Inner {
             file_name,
             slug,
         } = resolve_model_download(url)?;
-        let id = engine_model_id(crate::backends::LOCAL_BACKEND_ID, &slug);
+        let id = engine_model_id(LOCAL_BACKEND_ID, &slug);
         let dir = models_dir(&self.data_dir);
 
         let conn = self.db_conn().await?;
@@ -1463,12 +1372,11 @@ impl Inner {
                 return Err(e);
             }
         };
-        let key = (crate::backends::LOCAL_BACKEND_ID.to_string(), slug.clone());
         self.local
             .failures
             .lock()
             .expect("failures lock")
-            .remove(&key);
+            .remove(&slug);
         self.bus.emit(Change::LocalModels);
 
         let client = self.plain_client()?;
@@ -1520,10 +1428,11 @@ impl Inner {
             let mut downloads = local.downloads.lock().expect("downloads lock");
             downloads.remove(&slug_task);
             if let Err(failure) = result {
-                local.failures.lock().expect("failures lock").insert(
-                    (crate::backends::LOCAL_BACKEND_ID.to_string(), slug_task),
-                    failure,
-                );
+                local
+                    .failures
+                    .lock()
+                    .expect("failures lock")
+                    .insert(slug_task, failure);
             }
             drop(downloads);
             bus.emit(Change::LocalModels);
@@ -1535,7 +1444,7 @@ impl Inner {
     /// Cancel an in-flight download. The transfer task removes the partial
     /// file and emits when it notices (within one chunk).
     pub(crate) async fn cancel_local_model_download(&self, id: &str) -> Result<(), AppError> {
-        let (_, slug) = engine_key_for_id(id);
+        let slug = local_slug(id)?;
         let downloads = self.local.downloads.lock().expect("downloads lock");
         match downloads.get(&slug) {
             Some(entry) => {
@@ -1555,18 +1464,12 @@ impl Inner {
     /// leaves the file be. With no row, clears a standing failure (a download
     /// that failed leaves nothing else).
     pub(crate) async fn delete_local_model(&self, id: &str) -> Result<(), AppError> {
-        let key = engine_key_for_id(id);
-        if key.0 != crate::backends::LOCAL_BACKEND_ID {
-            return Err(AppError::LocalModel {
-                message: format!("backend `{}` has no local models", key.0),
-            });
-        }
-        let slug = key.1.clone();
+        let slug = local_slug(id)?;
         let lock = self.local.gate_lock(&slug);
         let _checking = lock.lock().await;
         {
             let engines = self.local.engines.lock().expect("engines lock");
-            if engines.contains_key(&key) {
+            if engines.contains_key(&slug) {
                 return Err(AppError::LocalModel {
                     message: format!("`{slug}` is loaded — unload it before deleting"),
                 });
@@ -1641,7 +1544,7 @@ impl Inner {
             .failures
             .lock()
             .expect("failures lock")
-            .remove(&key);
+            .remove(&slug);
         self.bus.emit(Change::LocalModels);
         if row.is_some() {
             // A local participant's notices read the row it answers from.
@@ -1664,13 +1567,13 @@ impl Inner {
     /// Emits only when something was actually forgotten, so two windows
     /// dismissing the same report raise one invalidation.
     pub(crate) fn dismiss_local_model_failure(&self, id: &str) -> Result<(), AppError> {
-        let key = engine_key_for_id(id);
+        let slug = local_slug(id)?;
         let removed = self
             .local
             .failures
             .lock()
             .expect("failures lock")
-            .remove(&key)
+            .remove(&slug)
             .is_some();
         if removed {
             self.bus.emit(Change::LocalModels);
@@ -1695,54 +1598,33 @@ impl Inner {
     /// supervisor task owns the child and also emits if the engine later
     /// exits unexpectedly.
     pub(crate) async fn load_local_model(&self, id: &str) -> Result<(), AppError> {
-        let key = engine_key_for_id(id);
-        let backend_id = key.0.clone();
+        let slug = local_slug(id)?;
         // The epoch is read **before** the backend row, and handed to the
-        // reservation to validate — see [`BackendEpoch`]. Everything from here
-        // to the reservation is configuration this load is about to act on, and
-        // all of it can be retired while this future awaits.
-        let epoch = self.local.backend_epoch(&backend_id);
-        // The backend row is required for **every** engine backend, the `local`
-        // singleton included: disabling a backend retires its engines, and a
-        // rule that only the chat path enforced would let the explicit verb
-        // (`eidola model load`, the Load button) start another `llama-server`
-        // the moment after the disable stopped one — a disabled backend still
-        // holding gigabytes, which is precisely what disabling it asked for.
-        // Managing *files* (download, delete) stays open: those are not
-        // processes, and a disabled backend's models are still the user's.
+        // reservation to validate — see [`EngineEpoch`].
+        let epoch = self.local.engine_epoch();
+        // Disabling the backend retires its engines, and a rule that only the
+        // chat path enforced would let the explicit verb (`eidola model load`,
+        // the Load button) start another `llama-server` the moment after the
+        // disable stopped one — a disabled backend still holding gigabytes,
+        // which is precisely what disabling it asked for. Managing *files*
+        // (download, delete) stays open: those are not processes, and a
+        // disabled backend's models are still the user's.
         let db_conn = self.db_conn().await?;
-        let row = self.require_backend(&db_conn, &backend_id).await?;
-        self.load_authorized_engine(&row, &key.1, epoch).await
+        self.require_backend(&db_conn, LOCAL_BACKEND_ID).await?;
+        self.load_authorized_engine(&slug, epoch).await
     }
 
-    /// The load itself, acting on **the configuration it was handed** and
-    /// reading no backend row of its own.
+    /// The load itself, for a caller whose authorization `epoch` was read
+    /// beside: the backend's enabled row here, the proxy's exposed one there.
     ///
-    /// **A caller that authorized a backend authorizes an incarnation, and this
-    /// is where that survives to the subprocess.** `load_local_model` resolves
-    /// its row by id at load time, which is right for the explicit verbs (the
-    /// reader just pressed Load) and wrong for anything that decided earlier:
-    /// the proxy authorizes an exposed backend row, then opens a route, and a
-    /// remove-and-re-add landing in that window put a **different** models
-    /// directory and a different `llama-server` behind the same id — so the
-    /// engine started was the replacement's, and the prompt was leased to a
-    /// destination nobody had exposed. Handing the row in makes reading the
-    /// replacement's configuration unrepresentable rather than merely checked.
-    ///
-    /// The `epoch` is the other half and cannot be folded into the row: the
-    /// authorized incarnation may itself have been retired since, and only a
-    /// value validated inside [`LocalRuntime::reserve_engine`]'s critical
-    /// section can say so. Unrepresentable for the replacement, refused for the
-    /// retired original — the two questions the caller cannot answer alone.
+    /// It reads no backend row of its own. Whether the authorization still
+    /// stands is asked inside [`LocalRuntime::reserve_engine`]'s critical
+    /// section, the only place the answer cannot go stale before it is used.
     pub(crate) async fn load_authorized_engine(
         &self,
-        backend: &crate::db::BackendRow,
         slug: &str,
-        epoch: BackendEpoch,
+        epoch: EngineEpoch,
     ) -> Result<(), AppError> {
-        let backend_id = backend.id.clone();
-        let key: EngineKey = (backend_id.clone(), slug.to_string());
-        let slug = slug.to_string();
         let cfg = self.load_config();
         // **The change gate is where a load reads its configuration**: the
         // model's row, its locator followed to the file it names now, and
@@ -1751,33 +1633,22 @@ impl Inner {
         // lock is held until the reservation is in place, so the engine is
         // registered under the hash this check passed: a change recorded or
         // accepted after it finds the reservation and retires it.
-        let (gated, checking) = self.gate_local_model_held(&slug).await?;
+        let (gated, checking) = self.gate_local_model_held(slug).await?;
 
-        // Already present: ready → done; warming → join the in-flight load —
-        // **but only a load of the incarnation this caller acts for**
-        // (`engine_joinable`). Joining by slug alone would wait on, and then
-        // report ready, an engine a remove-and-re-add put under this key for a
-        // backend nobody authorized.
+        // Already present: ready → done; warming → join the in-flight load,
+        // while this caller's authorization stands (`engine_joinable`).
         if self
             .local
-            .engine_joinable(&key, epoch)
+            .engine_joinable(slug, epoch)
             .map_err(|refusal| load_refused(None, refusal))?
         {
             drop(checking);
-            if self.local.ready_engine(&backend_id, &slug).is_some() {
+            if self.local.ready_engine(slug).is_some() {
                 return Ok(());
             }
-            return self.await_engine_ready(&key).await;
+            return self.await_engine_ready(slug).await;
         }
 
-        if backend.kind != crate::backends::BackendKind::Local.as_str() {
-            return Err(load_refused(
-                None,
-                LoadRefusal::WrongBackend {
-                    backend: backend_id,
-                },
-            ));
-        }
         let model_path = gated.parts[0].clone();
         let engine =
             resolve_local_engine(&cfg).ok_or_else(|| load_refused(None, LoadRefusal::NoEngine))?;
@@ -1785,7 +1656,7 @@ impl Inner {
         let port = pick_free_port().map_err(|refusal| load_refused(None, refusal))?;
         // The alias equals the selectable model id, so a chat body's
         // `model` field matches what the engine expects verbatim.
-        let model_id = engine_model_id(&backend_id, &slug);
+        let model_id = engine_model_id(LOCAL_BACKEND_ID, slug);
 
         let footprint = engine_footprint(gated.row.accepted.stat.size_bytes);
 
@@ -1803,7 +1674,7 @@ impl Inner {
         let reserved = self
             .local
             .reserve_engine(
-                &key,
+                slug,
                 port,
                 footprint,
                 shutdown_tx,
@@ -1815,7 +1686,7 @@ impl Inner {
         let Some((instance, reserved)) = reserved else {
             // Raced another load between the presence check and here — join
             // that load instead of double-spawning.
-            return self.await_engine_ready(&key).await;
+            return self.await_engine_ready(slug).await;
         };
         let Reserved {
             evicted,
@@ -1830,13 +1701,13 @@ impl Inner {
         let reservation = ReservationGuard {
             local: self.local.clone(),
             bus: self.bus.clone(),
-            reservation: Some((key.clone(), instance)),
+            reservation: Some((slug.to_string(), instance)),
         };
         self.local
             .failures
             .lock()
             .expect("failures lock")
-            .remove(&key);
+            .remove(slug);
         self.bus.emit(Change::LocalModels);
 
         // The victims are already out of the registry (the reservation took
@@ -1923,10 +1794,10 @@ impl Inner {
         }
     }
 
-    /// Wait for another caller's in-flight load of `key` to settle: ready →
+    /// Wait for another caller's in-flight load of `slug` to settle: ready →
     /// `Ok`, entry gone (load failed / unloaded) → the recorded failure, or
     /// a timeout mirroring the loader's own budget.
-    async fn await_engine_ready(&self, key: &EngineKey) -> Result<(), AppError> {
+    async fn await_engine_ready(&self, slug: &str) -> Result<(), AppError> {
         #[cfg(feature = "test-support")]
         self.local
             .join_window
@@ -1935,7 +1806,7 @@ impl Inner {
         let budget = self.local.ready_timeout();
         let deadline = std::time::Instant::now() + budget;
         loop {
-            if self.local.ready_engine(&key.0, &key.1).is_some() {
+            if self.local.ready_engine(slug).is_some() {
                 #[cfg(feature = "test-support")]
                 self.local
                     .join_window
@@ -1943,13 +1814,13 @@ impl Inner {
                     .await;
                 return Ok(());
             }
-            if !self.local.engine_present(key) {
+            if !self.local.engine_present(slug) {
                 let failure = self
                     .local
                     .failures
                     .lock()
                     .expect("failures lock")
-                    .get(key)
+                    .get(slug)
                     .map(|f| f.failure.clone())
                     .unwrap_or_else(|| load_stopped("the engine load was cancelled"));
                 return Err(AppError::LocalEngine { failure });
@@ -1973,13 +1844,13 @@ impl Inner {
         id: &str,
         pinned: bool,
     ) -> Result<(), AppError> {
-        let key = engine_key_for_id(id);
+        let slug = local_slug(id)?;
         {
             let mut engines = self.local.engines.lock().expect("engines lock");
-            let entry = engines.get_mut(&key).ok_or_else(|| AppError::LocalModel {
+            let entry = engines.get_mut(&slug).ok_or_else(|| AppError::LocalModel {
                 message: format!(
                     "`{}` is not loaded — only loaded models can be pinned",
-                    engine_model_id(&key.0, &key.1)
+                    engine_model_id(LOCAL_BACKEND_ID, &slug)
                 ),
             })?;
             entry.pinned = pinned;
@@ -1990,8 +1861,8 @@ impl Inner {
 
     /// Unload a model: signal its supervisor, which kills the subprocess.
     pub(crate) async fn unload_local_model(&self, id: &str) -> Result<(), AppError> {
-        let key = engine_key_for_id(id);
-        match self.local.take_engine(&key) {
+        let slug = local_slug(id)?;
+        match self.local.take_engine(&slug) {
             Some(e) => {
                 // Supervisor may already be gone (crash path); either way the
                 // map entry is removed, which is the user-visible state.
@@ -2000,7 +1871,10 @@ impl Inner {
                 Ok(())
             }
             None => Err(AppError::LocalModel {
-                message: format!("`{}` is not loaded", engine_model_id(&key.0, &key.1)),
+                message: format!(
+                    "`{}` is not loaded",
+                    engine_model_id(LOCAL_BACKEND_ID, &slug)
+                ),
             }),
         }
     }
@@ -2055,17 +1929,15 @@ impl Inner {
         count
     }
 
-    /// Stop every engine registered under `backend_id` and forget what those
-    /// engines had to say, returning what that came to ([`Retirement`]).
+    /// Stop every engine and forget what they had to say, returning what that
+    /// came to ([`Retirement`]).
     ///
-    /// Called when a backend row stops meaning what it meant — removed,
-    /// disabled, or repointed at another models directory (see
-    /// [`LocalRuntime::take_backend_engines`] for why an engine may not
-    /// outlive that). Like [`Self::unload_local_model`] this *signals*; the
-    /// supervisor task owns the child and does the kill. It does not emit —
-    /// the caller knows what else changed at the same moment.
-    pub(crate) fn retire_backend_engines(&self, backend_id: &str) -> Retirement {
-        let (entries, reports) = self.local.take_backend_engines(backend_id);
+    /// Called when the `local` backend is disabled. Like
+    /// [`Self::unload_local_model`] this *signals*; the supervisor task owns
+    /// the child and does the kill. It does not emit — the caller knows what
+    /// else changed at the same moment.
+    pub(crate) fn retire_local_engines(&self) -> Retirement {
+        let (entries, reports) = self.local.take_all_engines();
         let engines = entries.len();
         for entry in entries {
             // The supervisor may already be gone (crash path); the map
@@ -2092,9 +1964,9 @@ impl Inner {
         let engines = self.local.engines.lock().expect("engines lock");
         let mut out: Vec<RunningEngine> = engines
             .iter()
-            .map(|((backend_id, slug), entry)| RunningEngine {
-                id: engine_model_id(backend_id, slug),
-                backend_id: backend_id.clone(),
+            .map(|(slug, entry)| RunningEngine {
+                id: engine_model_id(LOCAL_BACKEND_ID, slug),
+                backend_id: LOCAL_BACKEND_ID.to_string(),
                 slug: slug.clone(),
                 port: entry.port,
                 context_tokens: entry.context_tokens,
@@ -2318,7 +2190,7 @@ async fn supervise_engine(
     ready_tx: tokio::sync::oneshot::Sender<Result<(), LocalModelFailure>>,
     bus: BroadcastSource,
     local: Arc<LocalRuntime>,
-    key: EngineKey,
+    slug: String,
     instance: EngineInstance,
 ) {
     // Held for this whole function and let go as it returns, on every path:
@@ -2330,7 +2202,7 @@ async fn supervise_engine(
     // supervisor must not mark that replacement ready or delete it while
     // reporting its own child's death. See [`EngineInstance`].
     let fail = |failure: &LocalModelFailure| {
-        local.fail_instance(&key, instance, failure.clone());
+        local.fail_instance(&slug, instance, failure.clone());
     };
 
     // **Every** emission in this supervisor goes through here, and it is
@@ -2363,13 +2235,13 @@ async fn supervise_engine(
     local.pause_at_load_checkpoint().await;
 
     // Anything at all may have landed between our reservation and this task's
-    // first poll — a quit, an unload, an eviction, a backend removed or
-    // disabled or repointed — and each of them took our entry out of the
+    // first poll — a quit, an unload, an eviction, the backend
+    // disabled — and each of them took our entry out of the
     // registry. The registration is what licenses a subprocess, so it is
     // re-read here, under the lock every one of those paths takes, at the one
     // place a process is actually started. Nothing is mutated on refusal: the
     // entry is already gone, and whatever holds the key now is not ours.
-    let spawned = match local.spawn_if_still_registered(&key, instance, || command.spawn()) {
+    let spawned = match local.spawn_if_still_registered(&slug, instance, || command.spawn()) {
         Ok(spawned) => spawned,
         Err(message) => {
             let _ = ready_tx.send(Err(load_stopped(message)));
@@ -2531,7 +2403,7 @@ async fn supervise_engine(
     // case there is nothing of ours to promote and we shut down instead of
     // serving a ghost — or, worse, advertising someone else's warming child
     // as ready. The decision happens under the lock; the kill after it drops.
-    let still_wanted = local.mark_engine_ready(&key, instance);
+    let still_wanted = local.mark_engine_ready(&slug, instance);
     if !still_wanted {
         let _ = child.start_kill();
         let _ = child.wait().await;
@@ -2661,7 +2533,7 @@ mod tests {
         in_flight: u64,
     ) -> EngineUsage {
         EngineUsage {
-            key: ("local".to_string(), name.to_string()),
+            slug: name.to_string(),
             footprint,
             last_used_ms: last_used,
             pinned,
@@ -2675,7 +2547,7 @@ mod tests {
         let loaded = vec![usage("a", 4 * GIB, 1, false, 0)];
         assert_eq!(
             plan_evictions(3 * GIB, 16 * GIB, &loaded).unwrap(),
-            Vec::<EngineKey>::new()
+            Vec::<String>::new()
         );
     }
 
@@ -2689,17 +2561,11 @@ mod tests {
             usage("c", 4 * GIB, 200, false, 0),
         ];
         let plan = plan_evictions(6 * GIB, 16 * GIB, &loaded).unwrap();
-        assert_eq!(plan, vec![("local".to_string(), "b".to_string())]);
+        assert_eq!(plan, vec!["b".to_string()]);
 
         // Needing more takes the next-oldest too (b then c), never a.
         let plan = plan_evictions(10 * GIB, 16 * GIB, &loaded).unwrap();
-        assert_eq!(
-            plan,
-            vec![
-                ("local".to_string(), "b".to_string()),
-                ("local".to_string(), "c".to_string()),
-            ]
-        );
+        assert_eq!(plan, vec!["b".to_string(), "c".to_string(),]);
     }
 
     #[test]
@@ -2712,7 +2578,7 @@ mod tests {
         // Fits after evicting only the idle one — the older pinned/busy
         // engines are skipped despite being better LRU candidates.
         let plan = plan_evictions(4 * GIB, 16 * GIB, &loaded).unwrap();
-        assert_eq!(plan, vec![("local".to_string(), "idle".to_string())]);
+        assert_eq!(plan, vec!["idle".to_string()]);
 
         // Can't fit even after the idle eviction: refuse, naming the hold.
         let err = plan_evictions(8 * GIB, 16 * GIB, &loaded).unwrap_err();
@@ -2743,7 +2609,7 @@ mod tests {
         let runtime = LocalRuntime::default();
         runtime.set_memory_budget_for_test(10 * GIB);
 
-        let key_a = ("local".to_string(), "a".to_string());
+        let key_a = "a".to_string();
         let (tx_a, _rx_a) = tokio::sync::oneshot::channel();
         let (_instance, victims) = runtime
             .reserve_engine(
@@ -2751,14 +2617,14 @@ mod tests {
                 4001,
                 6 * GIB,
                 tx_a,
-                runtime.backend_epoch("local"),
+                runtime.engine_epoch(),
                 UNNAMED_TEST_WEIGHTS,
             )
             .unwrap()
             .expect("the first load fits with no evictions");
         assert!(victims.evicted.is_empty());
 
-        let key_b = ("local".to_string(), "b".to_string());
+        let key_b = "b".to_string();
         let (tx_b, _rx_b) = tokio::sync::oneshot::channel();
         let err = runtime
             .reserve_engine(
@@ -2766,7 +2632,7 @@ mod tests {
                 4002,
                 6 * GIB,
                 tx_b,
-                runtime.backend_epoch("local"),
+                runtime.engine_epoch(),
                 UNNAMED_TEST_WEIGHTS,
             )
             .unwrap_err();
@@ -2785,7 +2651,7 @@ mod tests {
                     4003,
                     6 * GIB,
                     tx_a2,
-                    runtime.backend_epoch("local"),
+                    runtime.engine_epoch(),
                     UNNAMED_TEST_WEIGHTS
                 )
                 .unwrap()
@@ -2802,21 +2668,12 @@ mod tests {
     fn an_evicted_engine_cannot_be_leased_once_the_reservation_is_made() {
         let runtime = LocalRuntime::default();
         runtime.set_memory_budget_for_test(10 * GIB);
-        runtime.insert_engine_for_test(
-            "local",
-            "old",
-            4100,
-            6 * GIB,
-            false,
-            1,
-            true,
-            UNNAMED_TEST_WEIGHTS,
-        );
-        assert!(runtime.lease_engine("local", "old").is_some());
+        runtime.insert_engine_for_test("old", 4100, 6 * GIB, false, 1, true, UNNAMED_TEST_WEIGHTS);
+        assert!(runtime.lease_engine("old").is_some());
         // The lease above ended; the engine is idle again, so it can be
         // evicted.
 
-        let key = ("local".to_string(), "new".to_string());
+        let key = "new".to_string();
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let (_instance, reserved) = runtime
             .reserve_engine(
@@ -2824,18 +2681,18 @@ mod tests {
                 4101,
                 6 * GIB,
                 tx,
-                runtime.backend_epoch("local"),
+                runtime.engine_epoch(),
                 UNNAMED_TEST_WEIGHTS,
             )
             .unwrap()
             .expect("fits once the old engine goes");
-        let evicted: Vec<&EngineKey> = reserved.evicted.iter().map(|(key, _)| key).collect();
-        assert_eq!(evicted, [&("local".to_string(), "old".to_string())]);
+        let evicted: Vec<&String> = reserved.evicted.iter().map(|(key, _)| key).collect();
+        assert_eq!(evicted, [&"old".to_string()]);
         assert!(
-            runtime.lease_engine("local", "old").is_none(),
+            runtime.lease_engine("old").is_none(),
             "a victim is out of the registry the moment it is chosen"
         );
-        assert!(!runtime.engine_present(&("local".to_string(), "old".to_string())));
+        assert!(!runtime.engine_present(&"old".to_string()));
     }
 
     /// **A load starts its engine only once the engines it evicted are
@@ -2871,17 +2728,8 @@ mod tests {
     fn a_port_another_engine_holds_is_picked_again() {
         let runtime = LocalRuntime::default();
         runtime.set_memory_budget_for_test(10 * GIB);
-        runtime.insert_engine_for_test(
-            "local",
-            "first",
-            4300,
-            GIB,
-            false,
-            1,
-            false,
-            UNNAMED_TEST_WEIGHTS,
-        );
-        let key = ("local".to_string(), "second".to_string());
+        runtime.insert_engine_for_test("first", 4300, GIB, false, 1, false, UNNAMED_TEST_WEIGHTS);
+        let key = "second".to_string();
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let (_instance, reserved) = runtime
             .reserve_engine(
@@ -2889,7 +2737,7 @@ mod tests {
                 4300,
                 GIB,
                 tx,
-                runtime.backend_epoch("local"),
+                runtime.engine_epoch(),
                 UNNAMED_TEST_WEIGHTS,
             )
             .unwrap()
@@ -2914,7 +2762,7 @@ mod tests {
         runtime.set_memory_budget_for_test(10 * GIB);
         runtime.shutting_down.store(true, Ordering::SeqCst);
 
-        let key = ("local".to_string(), "late".to_string());
+        let key = "late".to_string();
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let err = runtime
             .reserve_engine(
@@ -2922,7 +2770,7 @@ mod tests {
                 4004,
                 GIB,
                 tx,
-                runtime.backend_epoch("local"),
+                runtime.engine_epoch(),
                 UNNAMED_TEST_WEIGHTS,
             )
             .unwrap_err();
@@ -2938,15 +2786,15 @@ mod tests {
     ///
     /// The reservation and the spawn are separated by a `tokio::spawn` and an
     /// unbounded scheduling delay, and everything that can end an engine's
-    /// life in that gap — the quit drain, an unload, an eviction, a backend
-    /// removed / disabled / repointed — does so by taking the entry out of
+    /// life in that gap — the quit drain, an unload, an eviction, the backend
+    /// disabled — does so by taking the entry out of
     /// this map under this lock. So one question asked here answers all of
     /// them, including whichever path is added next.
     #[test]
     fn only_a_live_registration_may_start_a_process() {
         let runtime = LocalRuntime::default();
         runtime.set_memory_budget_for_test(10 * GIB);
-        let key = ("my-box".to_string(), "tiny".to_string());
+        let key = "tiny".to_string();
 
         let reserve = |port| {
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -2956,7 +2804,7 @@ mod tests {
                     port,
                     GIB,
                     tx,
-                    runtime.backend_epoch("my-box"),
+                    runtime.engine_epoch(),
                     UNNAMED_TEST_WEIGHTS,
                 )
                 .unwrap()
@@ -2972,9 +2820,9 @@ mod tests {
             "an ordinary load starts its engine"
         );
 
-        // Retired between reserving and spawning — the backend's row was
-        // removed, disabled, or repointed while this supervisor was queued.
-        runtime.take_backend_engines("my-box");
+        // Retired between reserving and spawning — the backend was disabled
+        // while this supervisor was queued.
+        runtime.take_all_engines();
         assert_eq!(
             runtime.spawn_if_still_registered(&key, instance, || "spawned"),
             Err("the load was cancelled before the engine started"),
@@ -3026,7 +2874,7 @@ mod tests {
     fn a_stale_supervisor_cannot_touch_the_engine_that_replaced_it() {
         let runtime = LocalRuntime::default();
         runtime.set_memory_budget_for_test(10 * GIB);
-        let key = ("local".to_string(), "tiny".to_string());
+        let key = "tiny".to_string();
 
         let (tx1, _rx1) = tokio::sync::oneshot::channel();
         let (first, _) = runtime
@@ -3035,7 +2883,7 @@ mod tests {
                 5001,
                 GIB,
                 tx1,
-                runtime.backend_epoch("local"),
+                runtime.engine_epoch(),
                 UNNAMED_TEST_WEIGHTS,
             )
             .unwrap()
@@ -3050,7 +2898,7 @@ mod tests {
                 5002,
                 GIB,
                 tx2,
-                runtime.backend_epoch("local"),
+                runtime.engine_epoch(),
                 UNNAMED_TEST_WEIGHTS,
             )
             .unwrap()
@@ -3063,7 +2911,7 @@ mod tests {
             "a stale instance may not promote anything"
         );
         assert!(
-            runtime.ready_engine(&key.0, &key.1).is_none(),
+            runtime.ready_engine(&key).is_none(),
             "the replacement is still warming and must not be advertised"
         );
 
@@ -3101,7 +2949,7 @@ mod tests {
         // The live instance still owns its entry, and its own mutations land.
         assert!(runtime.mark_engine_ready(&key, second));
         assert_eq!(
-            runtime.ready_engine(&key.0, &key.1),
+            runtime.ready_engine(&key),
             Some(("http://127.0.0.1:5002".to_string(), LOCAL_CONTEXT_TOKENS))
         );
         runtime.fail_instance(
@@ -3134,13 +2982,13 @@ mod tests {
     fn a_retirement_invalidates_a_reservation_made_under_the_old_configuration() {
         let runtime = LocalRuntime::default();
         runtime.set_memory_budget_for_test(10 * GIB);
-        let key = ("my-box".to_string(), "tiny".to_string());
+        let key = "tiny".to_string();
 
         // A load reads its configuration...
-        let epoch = runtime.backend_epoch("my-box");
-        // ...the backend is removed (or disabled, or repointed) while it is
-        // still resolving files and ports...
-        assert!(runtime.take_backend_engines("my-box").0.is_empty());
+        let epoch = runtime.engine_epoch();
+        // ...the backend is disabled while it is still resolving files and
+        // ports...
+        assert!(runtime.take_all_engines().0.is_empty());
         // ...and its reservation is refused when it finally arrives.
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let err = runtime
@@ -3162,25 +3010,11 @@ mod tests {
                     6002,
                     GIB,
                     tx,
-                    runtime.backend_epoch("my-box"),
+                    runtime.engine_epoch(),
                     UNNAMED_TEST_WEIGHTS
                 )
                 .unwrap()
                 .is_some()
-        );
-
-        // And the epoch is per backend: retiring one does not invalidate a
-        // load of another.
-        let other = ("local".to_string(), "tiny".to_string());
-        let other_epoch = runtime.backend_epoch("local");
-        runtime.take_backend_engines("my-box");
-        let (tx, _rx) = tokio::sync::oneshot::channel();
-        assert!(
-            runtime
-                .reserve_engine(&other, 6003, GIB, tx, other_epoch, UNNAMED_TEST_WEIGHTS)
-                .unwrap()
-                .is_some(),
-            "another backend's retirement is not this load's business"
         );
     }
 
@@ -3202,7 +3036,7 @@ mod tests {
     fn a_retired_instance_files_no_failure() {
         let runtime = LocalRuntime::default();
         runtime.set_memory_budget_for_test(10 * GIB);
-        let key = ("local".to_string(), "tiny".to_string());
+        let key = "tiny".to_string();
 
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let (instance, _) = runtime
@@ -3211,7 +3045,7 @@ mod tests {
                 9001,
                 GIB,
                 tx,
-                runtime.backend_epoch("local"),
+                runtime.engine_epoch(),
                 UNNAMED_TEST_WEIGHTS,
             )
             .unwrap()
@@ -3244,9 +3078,8 @@ mod tests {
     #[test]
     fn retiring_a_backend_forgets_its_engine_reports_but_not_its_downloads() {
         let runtime = LocalRuntime::default();
-        let engine_failed = ("local".to_string(), "engine".to_string());
-        let download_failed = ("local".to_string(), "download".to_string());
-        let other_backend = ("my-box".to_string(), "engine".to_string());
+        let engine_failed = "engine".to_string();
+        let download_failed = "download".to_string();
         {
             let mut failures = runtime.failures.lock().expect("failures lock");
             failures.insert(
@@ -3263,16 +3096,9 @@ mod tests {
                     source_url: Some("https://example.com/x.gguf".into()),
                 },
             );
-            failures.insert(
-                other_backend.clone(),
-                EngineFailure::load(LocalModelFailure::EngineExited {
-                    status: Some(1),
-                    output: String::new(),
-                }),
-            );
         }
 
-        let (entries, reports) = runtime.take_backend_engines("local");
+        let (entries, reports) = runtime.take_all_engines();
         assert!(entries.is_empty(), "no engine was running");
         assert_eq!(
             reports, 1,
@@ -3289,29 +3115,34 @@ mod tests {
             failures.contains_key(&download_failed),
             "a failed download keeps its report — and the URL a retry needs"
         );
-        assert!(
-            failures.contains_key(&other_backend),
-            "another backend's reports are not this retirement's business"
-        );
     }
 
-    /// Every engine of one backend goes when that backend's row does — and
-    /// nothing else does. See `Inner::retire_backend_engines`.
+    /// Every engine goes when the backend is disabled, and what they were
+    /// leased under with them, a warming one included. See
+    /// `Inner::retire_local_engines`.
     #[test]
-    fn retiring_a_backend_takes_its_engines_and_only_its_engines() {
+    fn a_retirement_takes_every_engine_and_its_authorization() {
         let runtime = LocalRuntime::default();
-        runtime.register_for_test("my-box", "tiny", 5101, UNNAMED_TEST_WEIGHTS);
-        runtime.register_for_test("my-box", "other", 5102, UNNAMED_TEST_WEIGHTS);
-        runtime.register_for_test("local", "tiny", 5103, UNNAMED_TEST_WEIGHTS);
+        runtime.register_for_test("tiny", 5101, UNNAMED_TEST_WEIGHTS);
+        runtime.register_warming_for_test("other", 5102);
+        let epoch = runtime.engine_epoch();
+        assert!(runtime.lease_authorized_engine("tiny", epoch).is_some());
 
-        let (taken, _reports) = runtime.take_backend_engines("my-box");
+        let (taken, _reports) = runtime.take_all_engines();
         assert_eq!(taken.len(), 2);
-        assert!(!runtime.engine_present(&("my-box".into(), "tiny".into())));
-        assert!(runtime.engine_present(&("local".into(), "tiny".into())));
-        assert!(
-            runtime.take_backend_engines("my-box").0.is_empty(),
-            "idempotent"
-        );
+        assert!(!runtime.engine_present("tiny"));
+        assert!(!runtime.engine_present("other"));
+        assert!(runtime.take_all_engines().0.is_empty(), "idempotent");
+
+        // Loaded again since: an engine is there, but not for whoever was
+        // authorized before the disable.
+        runtime.register_for_test("tiny", 5103, UNNAMED_TEST_WEIGHTS);
+        assert!(runtime.lease_authorized_engine("tiny", epoch).is_none());
+        assert!(runtime.leasable_engines(epoch).is_empty());
+        assert!(runtime.engine_joinable("tiny", epoch).is_err());
+        let now = runtime.engine_epoch();
+        assert_eq!(runtime.leasable_engines(now).len(), 1);
+        assert!(runtime.lease_authorized_engine("tiny", now).is_some());
     }
 
     // -- Mach-O architecture gate --------------------------------------
@@ -3457,24 +3288,14 @@ mod tests {
     }
 
     #[test]
-    fn engine_ids_and_keys_round_trip_per_backend() {
-        // Every engine backend uses the uniform qualified form; the alias
-        // equals the selection id.
+    fn a_local_model_verb_names_a_slug_at_the_local_backend() {
         assert_eq!(engine_model_id("local", "tiny"), "tiny@local");
-        assert_eq!(
-            engine_key_for_id("tiny@local"),
-            ("local".to_string(), "tiny".to_string())
-        );
-        assert_eq!(
-            engine_key_for_id("llama3:latest@local"),
-            ("local".to_string(), "llama3:latest".to_string())
-        );
-        // A bare slug is the shorthand for the management
-        // verbs (`eidola model load tiny`).
-        assert_eq!(
-            engine_key_for_id("tiny"),
-            ("local".to_string(), "tiny".to_string())
-        );
+        assert_eq!(local_slug("tiny@local").unwrap(), "tiny");
+        assert_eq!(local_slug("llama3:latest@local").unwrap(), "llama3:latest");
+        // A bare slug is the shorthand for the management verbs
+        // (`eidola model load tiny`).
+        assert_eq!(local_slug("tiny").unwrap(), "tiny");
+        assert!(local_slug("tiny@acme").is_err());
     }
 
     // -- The engine's key -------------------------------------------------
@@ -3487,7 +3308,7 @@ mod tests {
     fn each_reservation_mints_the_key_its_lease_carries() {
         let runtime = LocalRuntime::default();
         runtime.set_memory_budget_for_test(10 * GIB);
-        let key = ("local".to_string(), "a".to_string());
+        let key = "a".to_string();
         let mut minted = Vec::new();
         for port in [4101, 4102] {
             let (tx, _rx) = tokio::sync::oneshot::channel();
@@ -3497,13 +3318,13 @@ mod tests {
                     port,
                     GIB,
                     tx,
-                    runtime.backend_epoch("local"),
+                    runtime.engine_epoch(),
                     UNNAMED_TEST_WEIGHTS,
                 )
                 .unwrap()
                 .expect("reserved");
             assert!(runtime.mark_engine_ready(&key, instance));
-            let leased = runtime.lease_engine("local", "a").expect("ready");
+            let leased = runtime.lease_engine("a").expect("ready");
             assert_eq!(leased.secret.expose(), reserved.secret.expose());
             assert_eq!(leased.secret.expose().len(), 64);
             assert_eq!(
