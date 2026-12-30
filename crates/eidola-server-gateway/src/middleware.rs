@@ -9,7 +9,7 @@
 use std::time::Instant;
 
 use axum::extract::{MatchedPath, Request};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, Method};
 use axum::middleware::Next;
 use axum::response::Response;
 use eidola_telemetry::trace::Traceparent;
@@ -22,7 +22,13 @@ use crate::telemetry::metrics;
 
 /// Axum middleware that opens a request span and records HTTP metrics.
 pub async fn observe(matched_path: Option<MatchedPath>, request: Request, next: Next) -> Response {
-    let method = request.method().to_string();
+    // A caller can send any token as its method, so only the ones routed here
+    // name themselves: the label must not let a scanner mint series.
+    let method = match *request.method() {
+        Method::GET => "GET",
+        Method::POST => "POST",
+        _ => "other",
+    };
     // `MatchedPath` is absent exactly when no route matched — and then the
     // raw URI is caller-authored: labeling with it would let any scanner
     // mint unbounded per-path series (and put attacker-chosen bytes into

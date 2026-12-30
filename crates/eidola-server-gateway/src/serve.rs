@@ -169,11 +169,27 @@ pub async fn run(
     let otel_guard = telemetry::init(&env);
     info!(target: "eidola_server_gateway", "Environment variable prefix: {:?}", env.prefix());
 
-    // Load configuration
-    let config = Config::load(&env).await.map_err(|e| {
-        error!(target: "eidola_server_gateway", "Configuration error: {}", e);
-        e
-    })?;
+    let result = start(&env, engine_setup).await;
+    if let Err(e) = &result {
+        error!(target: "eidola_server_gateway", "gateway stopped: {e}");
+    }
+    // The global subscriber and meter provider hold the exporters until the
+    // process ends, so nothing buffered leaves unless it is flushed here.
+    if let Some(guard) = otel_guard {
+        guard.shutdown();
+    }
+    result
+}
+
+/// Configure and serve until shutdown. A failure is returned, not logged:
+/// [`run`] logs it once, before telemetry is flushed.
+async fn start(
+    env: &Env,
+    engine_setup: Option<EngineSetup>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let config = Config::load(env)
+        .await
+        .map_err(|e| format!("Configuration error: {e}"))?;
 
     info!(target: "eidola_server_gateway", "Starting Eidola server on {}", config.bind_addr);
 
@@ -184,10 +200,7 @@ pub async fn run(
         config.database_ssl_cert.as_deref(),
         config.database_pool_size,
     )
-    .map_err(|e| {
-        error!(target: "eidola_server_gateway", "Database pool error: {}", e);
-        e
-    })?;
+    .map_err(|e| format!("Database pool error: {e}"))?;
     telemetry::metrics::register_db_pool(db_pool.clone());
 
     if config.accounts_base_url.is_none() {
@@ -233,10 +246,7 @@ pub async fn run(
         Some(token) if !eidola_server_gateway::engine_trust::PINNED_MODELS.is_empty() => {
             use eidola_server_gateway::engine_router::{self, placement};
             let token = eidola_server_gateway::engine_trust::protocol::EngineToken::new(token)
-                .map_err(|e| {
-                    error!(target: "eidola_server_gateway", "ENGINE_TOKEN: {e}");
-                    e.to_string()
-                })?;
+                .map_err(|e| format!("ENGINE_TOKEN: {e}"))?;
             let setup = match engine_setup {
                 Some(setup) => setup,
                 None => {
@@ -287,10 +297,7 @@ pub async fn run(
     // an override that names no served model, or does not fit its pricing,
     // refuses the boot rather than being ignored.
     let pricing_overrides = env.var("PRICING_OVERRIDES").filter(|s| !s.is_empty());
-    let catalog = Catalog::new(pricing_overrides.as_deref()).map_err(|e| {
-        error!(target: "eidola_server_gateway", "{e}");
-        e
-    })?;
+    let catalog = Catalog::new(pricing_overrides.as_deref())?;
 
     // Create shared state
     let state = AppState::new(
@@ -319,10 +326,7 @@ pub async fn run(
         eidola_server_gateway::db::MAX_CLOCK_SKEW,
     )
     .await
-    .map_err(|e| {
-        error!(target: "eidola_server_gateway", "Database clock skew check failed: {}", e);
-        e.to_string()
-    })?;
+    .map_err(|e| format!("Database clock skew check failed: {e}"))?;
 
     // Provision issuer keys on boot and start periodic rotation task.
     match credentials::ensure_keys(
@@ -377,11 +381,6 @@ pub async fn run(
     let listener = TcpListener::bind(config.bind_addr).await?;
     info!(target: "eidola_server_gateway", "Listening on http://{}", config.bind_addr);
     eidola_server_gateway::shutdown::serve(listener, app, live_spends, shutdown_signal()).await?;
-
-    // Flush OTel data before exiting.
-    if let Some(guard) = otel_guard {
-        guard.shutdown();
-    }
 
     Ok(())
 }
