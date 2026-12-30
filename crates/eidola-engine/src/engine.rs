@@ -315,8 +315,6 @@ pub struct Engine<E: Executor> {
     last_sweep: Option<Millis>,
     stats: Stats,
     largest: Bucket,
-    /// The executor's chunk grid.
-    grid: Option<u32>,
 }
 
 impl<E: Executor> std::fmt::Debug for Engine<E> {
@@ -340,7 +338,6 @@ impl<E: Executor> Engine<E> {
     pub fn new(exec: E, config: SchedulerConfig) -> Result<Self, ConfigError> {
         let spec = exec.spec().clone();
         spec.validate().map_err(ConfigError::Spec)?;
-        let grid = exec.chunk_grid();
         let largest = *spec.buckets.last().expect("validated: at least one bucket");
         let kv = KvManager::new(&spec, config.cache);
         let engine = Self {
@@ -355,7 +352,6 @@ impl<E: Executor> Engine<E> {
             last_sweep: None,
             stats: Stats::default(),
             largest,
-            grid,
         };
         engine.check_progress()?;
         engine.check_grid()?;
@@ -388,41 +384,18 @@ impl<E: Executor> Engine<E> {
         Ok(())
     }
 
-    /// The chunk grid half of [`Engine::new`]'s validation: a grid needs a recurrent state,
-    /// whole blocks per chunk, no window chain, and room in every step and prefill chunk
-    /// for a whole chunk, since a chunked span is cut only at its grid points.
+    /// The chunk grid half of [`Engine::new`]'s validation: room in every step and prefill
+    /// chunk for a whole chunk, since a chunked span is cut only at its grid points.
     fn check_grid(&self) -> Result<(), ConfigError> {
-        let Some(g) = self.grid else {
+        let Some(g) = self.spec.chunk_grid() else {
             return Ok(());
         };
-        let err = |m: String| Err(ConfigError::Scheduler(m));
-        if self.spec.state.is_none() {
-            return err(format!("a chunk grid ({g}) without a recurrent state"));
-        }
-        if g == 0 || !g.is_multiple_of(self.spec.block_size) {
-            return err(format!(
-                "the chunk grid ({g}) is not a multiple of the block size ({})",
-                self.spec.block_size
-            ));
-        }
-        // With blocks of one position a chunked span can reach the prompt's last position
-        // with one pending and a row there would draft; from two on, a chunked row never
-        // starts at the last position (it starts on the grid or at its span's start).
-        if self.spec.block_size < 2 {
-            return err(format!(
-                "a chunk grid ({g}) over blocks of {} position",
-                self.spec.block_size
-            ));
-        }
-        if self.spec.window_chain.is_some() {
-            return err("a chunk grid with a window chain".into());
-        }
         if self.token_budget() < g || self.config.max_prefill_chunk < g {
-            return err(format!(
+            return Err(ConfigError::Scheduler(format!(
                 "a step holds {} tokens and a prefill chunk {}, but a chunk is {g}",
                 self.token_budget(),
                 self.config.max_prefill_chunk
-            ));
+            )));
         }
         Ok(())
     }
@@ -563,7 +536,8 @@ impl<E: Executor> Engine<E> {
         let tokens = std::mem::take(&mut req.prompt);
         let prompt_len = tokens.len() as u32;
         let methods = self
-            .grid
+            .spec
+            .chunk_grid()
             .map(|g| MethodMap::new(g, self.spec.block_size, prompt_len, &req.generated_spans));
         let awaited = if keyed {
             self.kv.await_snapshot(Prefix {
@@ -721,7 +695,7 @@ impl<E: Executor> Engine<E> {
             // With a chunk grid, a sequence is admitted only into room for a whole chunk:
             // its first row may be one, and one that cannot run would have taken a slot
             // and mapped its hit only to give them back.
-            let least = self.grid.unwrap_or(1);
+            let least = self.spec.chunk_grid().unwrap_or(1);
             while seats > 0 && budget >= least && self.kv.has_free_slot() {
                 let Some((&arrival, &id)) = self.waiting.iter().next() else {
                     break;
@@ -916,7 +890,8 @@ impl<E: Executor> Engine<E> {
         // span end, for a chunked row).
         let unit = match self.chunked_span(id, entry.context_len) {
             Some(span) => self
-                .grid
+                .spec
+                .chunk_grid()
                 .expect("a chunked span has a grid")
                 .min(span.end - entry.context_len),
             None => self.spec.block_size - entry.context_len % self.spec.block_size,
@@ -992,7 +967,7 @@ impl<E: Executor> Engine<E> {
         } else if let Some(span) = self.chunked_span(id, computed) {
             // A chunked row runs to its span's end, or to the last grid point within the
             // step's budget and the prefill chunk; when not even one chunk fits, it waits.
-            let g = self.grid.expect("a chunked span has a grid");
+            let g = (self.spec.chunk_grid()).expect("a chunked span has a grid");
             debug_assert!(
                 computed.is_multiple_of(g),
                 "a chunked row starts on the grid"

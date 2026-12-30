@@ -405,7 +405,7 @@ struct ExerciseStats {
     hybrid_mixed_steps: u64,
 }
 
-/// Thin executor wrapper that forwards `chunk_grid` and counts chunked prompt rows and
+/// Thin executor wrapper that counts chunked prompt rows and
 /// mixed (chunked + serial) steps without altering execution.
 struct ObservedExecutor<E> {
     inner: E,
@@ -424,10 +424,6 @@ impl<E> ObservedExecutor<E> {
 impl<E: Executor> Executor for ObservedExecutor<E> {
     fn spec(&self) -> &ModelSpec {
         self.inner.spec()
-    }
-
-    fn chunk_grid(&self) -> Option<u32> {
-        self.inner.chunk_grid()
     }
 
     fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError> {
@@ -673,7 +669,7 @@ fn serve<E: Executor>(
         // Counts submitted mixed steps with overlap enabled. Only a device trace
         // can show whether the two streams actually overlapped.
         let dn_overlap_eligible_steps = if b.dn_overlap { hybrid_mixed_steps } else { 0 };
-        let chunk_grid = eng.executor().chunk_grid();
+        let chunk_grid = eng.executor().spec().chunk_grid();
         // Hash complete streams in conversation/turn order outside the timed region.
         let mut ordered: Vec<&Live> = done.iter().collect();
         ordered.sort_unstable_by_key(|l| (l.conv, l.turn));
@@ -1579,7 +1575,7 @@ mod tests {
     }
 
     #[test]
-    fn observed_executor_forwards_chunk_grid_and_counts_exercise() {
+    fn observed_executor_counts_exercise() {
         use eidola_engine::mock::{Geometry, MockConfig, MockExecutor, qwen4_like_spec};
 
         let run = |grid: Option<u32>| -> ExerciseStats {
@@ -1597,7 +1593,7 @@ mod tests {
                 mock = mock.with_chunk_grid(g);
             }
             let obs = ObservedExecutor::new(mock);
-            assert_eq!(obs.chunk_grid(), grid);
+            assert_eq!(obs.spec().chunk_grid(), grid);
             let mut eng = Engine::new(
                 obs,
                 SchedulerConfig {

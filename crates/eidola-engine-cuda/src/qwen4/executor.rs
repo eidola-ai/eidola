@@ -57,7 +57,7 @@
 //!
 //! **Chunked spans.** In the fast profile with [`Qwen4CudaExecutorConfig::span_hybrid`],
 //! the executor declares a chunk grid of [`CHUNK`] positions
-//! ([`Executor::chunk_grid`]), and the engine marks the rows of each request's chunked
+//! ([`StateSpec::chunk_grid`]), and the engine marks the rows of each request's chunked
 //! prompt spans. Such a row starts on the grid, from its source with nothing folded,
 //! stores its state only at grid points and its end, and never drafts; per DeltaNet layer
 //! its positions go to the chunked forward ([`super::gdn_chunk`]) as one piece, read
@@ -880,6 +880,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 image_bytes: (data_bytes - dn_bytes) as u64,
             });
         }
+        let fast = dev.profile() == QwenProfile::Fast;
+        check_hybrid(&cfg, &dims, fast)?;
         let spec = ModelSpec {
             vocab_size: dims.vocab,
             sampleable_vocab_size: cfg.sampleable_vocab_size,
@@ -900,6 +902,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 num_buffers: cfg.state_buffers,
                 host_buffers: cfg.host_state_buffers,
                 tail_positions: tail_cap,
+                chunk_grid: cfg.span_hybrid.then_some(CHUNK),
             }),
         };
         spec.validate()
@@ -907,7 +910,6 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let width = spec.max_blocks_per_seq() as usize;
         debug_assert_eq!(dims.groups, n32(width) * bs / dims.group);
         let scratch = Scratch::new(&dev)?;
-        let fast = dev.profile() == QwenProfile::Fast;
         let parts_width = if fast {
             check_fast(&weights, &cfg.bf16_splits)?
         } else {
@@ -921,7 +923,6 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 0
             }
         );
-        check_hybrid(&cfg, &dims, fast)?;
         let need_bound = scratch::need_bound(&dims, &cfg, fast)?;
         let table_words_bound = scratch::step_table_words(&dims, &cfg, &need_bound);
         let ring_bytes = scratch::table_ring_bytes(table_words_bound);
@@ -2504,10 +2505,6 @@ impl<D: Qwen4Device> Drop for Qwen4CudaExecutor<D> {
 impl<D: Qwen4Device> Executor for Qwen4CudaExecutor<D> {
     fn spec(&self) -> &ModelSpec {
         &self.spec
-    }
-
-    fn chunk_grid(&self) -> Option<u32> {
-        self.cfg.span_hybrid.then_some(CHUNK)
     }
 
     fn execute(&mut self, step: &StepInput) -> std::result::Result<StepOutput, ExecutorError> {

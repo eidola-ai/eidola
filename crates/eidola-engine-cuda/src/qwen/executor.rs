@@ -325,6 +325,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
                 num_buffers: cfg.state_buffers,
                 host_buffers: cfg.host_state_buffers,
                 tail_positions: tail_cap,
+                chunk_grid: None,
             }),
         };
         spec.validate()

@@ -150,6 +150,10 @@ pub struct StateSpec {
     /// Positions whose inputs the executor keeps per slot past the slot's base: at least
     /// `block_size - 1 + max_draft_tokens`.
     pub tail_positions: u32,
+    /// The grid of the recurrence when the executor can also run it chunked over prompt
+    /// spans (`crate::executor`, *Chunked spans*); `None` when every position runs
+    /// serially.
+    pub chunk_grid: Option<u32>,
 }
 
 /// A captured step shape: the executor can run any batch with at most `max_seqs`
@@ -306,6 +310,11 @@ impl ModelSpec {
             .min_by_key(|b| (b.max_tokens, b.max_seqs))
     }
 
+    /// The chunk grid of its recurrent state ([`StateSpec::chunk_grid`]).
+    pub fn chunk_grid(&self) -> Option<u32> {
+        self.state.as_ref()?.chunk_grid
+    }
+
     /// Checks internal consistency.
     pub fn validate(&self) -> Result<(), String> {
         if self.block_size == 0 || self.vocab_size == 0 || self.max_model_len == 0 {
@@ -433,6 +442,24 @@ impl ModelSpec {
                  (block_size - 1 + max_draft_tokens), not {}",
                 state.tail_positions
             ));
+        }
+        if let Some(g) = state.chunk_grid {
+            if g == 0 || !g.is_multiple_of(self.block_size) {
+                return Err(format!(
+                    "the chunk grid ({g}) is not a multiple of the block size ({})",
+                    self.block_size
+                ));
+            }
+            // With blocks of one position a chunked span can reach the prompt's last
+            // position with one pending and a row there would draft; from two on, a
+            // chunked row never starts at the last position (it starts on the grid or at
+            // its span's start).
+            if self.block_size < 2 {
+                return Err(format!(
+                    "a chunk grid ({g}) over blocks of {} position",
+                    self.block_size
+                ));
+            }
         }
         // A retained point would need its windows and its state at once; no model needs
         // that, so it is refused rather than half built.

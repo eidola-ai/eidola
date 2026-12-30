@@ -151,7 +151,7 @@ fn span_hybrid_configurations() {
     let ok = hybrid::hybrid_config(&model, &hybrid::Setup::reference());
     let ex = Qwen4CudaExecutor::new(fast(), &model, ok.clone()).expect("the executor");
     assert_eq!(
-        eidola_engine::executor::Executor::chunk_grid(&ex),
+        eidola_engine::executor::Executor::spec(&ex).chunk_grid(),
         Some(hybrid::GRID)
     );
     let plain = eidola_engine_cuda::qwen4::executor::Qwen4CudaExecutorConfig {
@@ -159,7 +159,10 @@ fn span_hybrid_configurations() {
         ..ok.clone()
     };
     let ex = Qwen4CudaExecutor::new(fast(), &model, plain.clone()).expect("the executor");
-    assert_eq!(eidola_engine::executor::Executor::chunk_grid(&ex), None);
+    assert_eq!(
+        eidola_engine::executor::Executor::spec(&ex).chunk_grid(),
+        None
+    );
     let refused = |dev: HostDevice,
                    m: &eidola_engine_model::qwen4::Qwen4Model,
                    cfg: eidola_engine_cuda::qwen4::executor::Qwen4CudaExecutorConfig,
@@ -313,10 +316,6 @@ struct Twin {
 impl eidola_engine::executor::Executor for Twin {
     fn spec(&self) -> &eidola_engine::spec::ModelSpec {
         self.hybrid.spec()
-    }
-
-    fn chunk_grid(&self) -> Option<u32> {
-        self.hybrid.chunk_grid()
     }
 
     fn execute(

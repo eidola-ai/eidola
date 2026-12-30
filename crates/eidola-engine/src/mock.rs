@@ -255,6 +255,7 @@ pub fn qwen_like_spec(geometry: Geometry, state_buffers: u32) -> ModelSpec {
             num_buffers: state_buffers,
             host_buffers: 0,
             tail_positions: geometry.block_size - 1 + geometry.drafts,
+            chunk_grid: None,
         }),
         ..geometry.spec()
     }
@@ -473,8 +474,6 @@ pub struct MockExecutor {
     chunked_used: Vec<Vec<bool>>,
     /// The recurrent state, when the spec has one.
     recurrent: Option<recurrent::Pool>,
-    /// The chunk grid it declares ([`MockExecutor::with_chunk_grid`]).
-    grid: Option<u32>,
 }
 
 impl MockExecutor {
@@ -532,7 +531,6 @@ impl MockExecutor {
             rows_used: Vec::new(),
             chunked_used: Vec::new(),
             recurrent: recurrent::Pool::new(&spec),
-            grid: None,
             spec,
             cfg,
         }
@@ -541,11 +539,10 @@ impl MockExecutor {
     /// The mock declaring chunk grid `grid`: rows marked chunked run their state a chunk
     /// at a time ([`recurrent`]).
     pub fn with_chunk_grid(mut self, grid: u32) -> Self {
-        assert!(
-            self.recurrent.is_some(),
-            "a chunk grid needs a recurrent state"
-        );
-        self.grid = Some(grid);
+        let state = self.spec.state.as_mut();
+        state
+            .expect("a chunk grid is a recurrent state's")
+            .chunk_grid = Some(grid);
         self
     }
 
@@ -1080,10 +1077,6 @@ impl Executor for MockExecutor {
         &self.spec
     }
 
-    fn chunk_grid(&self) -> Option<u32> {
-        self.grid
-    }
-
     fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError> {
         self.steps += 1;
         if step.seqs.len() as u32 > step.bucket.max_seqs
@@ -1093,7 +1086,7 @@ impl Executor for MockExecutor {
         }
         self.buckets_used.push(step.bucket);
         self.rows_used.push(step.seqs.clone());
-        if self.grid.is_some() {
+        if self.spec.chunk_grid().is_some() {
             self.chunked_used.push(step.aux.chunked.clone());
         }
         for m in &step.maintenance {
@@ -1196,7 +1189,7 @@ impl Executor for MockExecutor {
             self.set_table(u.slot, u.group, u.index, u.block);
         }
         self.check_state_step(step)?;
-        let chunked_rows = match self.grid {
+        let chunked_rows = match self.spec.chunk_grid() {
             Some(_) if step.aux.chunked.len() != step.seqs.len() => {
                 return Err(ExecutorError("every row needs its method".into()));
             }
@@ -1260,8 +1253,11 @@ impl Executor for MockExecutor {
                 }
             }
             if chunked
-                && let (Some(pool), Some(rs), Some(g)) =
-                    (self.recurrent.as_mut(), rec.as_mut(), self.grid)
+                && let (Some(pool), Some(rs), Some(g)) = (
+                    self.recurrent.as_mut(),
+                    rec.as_mut(),
+                    self.spec.chunk_grid(),
+                )
             {
                 pool.chunk_row(&self.cfg, rs, toks, g)?;
             }

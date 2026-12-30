@@ -230,6 +230,7 @@ impl<M: RecurrentModel> RecurrentExecutor<M> {
                 num_buffers: cfg.state_buffers,
                 host_buffers: cfg.host_state_buffers,
                 tail_positions,
+                chunk_grid: None,
             }),
         };
         spec.validate().expect("a valid spec");

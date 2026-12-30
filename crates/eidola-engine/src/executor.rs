@@ -268,7 +268,7 @@
 //!
 //! # Chunked spans
 //!
-//! An executor may declare a chunk grid `G` ([`Executor::chunk_grid`], a multiple of a
+//! A model with state may declare a chunk grid `G` ([`crate::spec::StateSpec::chunk_grid`], a multiple of a
 //! block size of at least two positions): it can run a row's recurrence chunked, in chunks of `G` positions, as well
 //! as serially. The two give different bits, so which positions run chunked is part of the
 //! request: its method map ([`crate::span`]), which the host derives from the request
@@ -523,7 +523,7 @@ pub struct StepAux {
     /// has [`crate::spec::ModelSpec::state`].
     pub state_writes: Vec<StateWrite>,
     /// Per row, whether it runs its recurrent state chunked (*Chunked spans* in the module
-    /// docs). Empty unless the executor declares a [`Executor::chunk_grid`].
+    /// docs). Empty unless the executor declares a [`crate::spec::StateSpec::chunk_grid`].
     pub chunked: Vec<bool>,
 }
 
@@ -653,13 +653,6 @@ impl std::error::Error for ExecutorError {}
 pub trait Executor {
     /// The model and memory description. Constant for the executor's lifetime.
     fn spec(&self) -> &ModelSpec;
-
-    /// The chunk grid of a recurrent state it runs chunked over prompt spans (*Chunked
-    /// spans* in the module docs), or `None`: every position serial. Constant for the
-    /// executor's lifetime.
-    fn chunk_grid(&self) -> Option<u32> {
-        None
-    }
 
     /// Executes one step.
     fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError>;

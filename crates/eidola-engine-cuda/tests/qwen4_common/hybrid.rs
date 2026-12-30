@@ -108,10 +108,6 @@ impl<D: Qwen4Device> Executor for Rows<D> {
         self.inner.spec()
     }
 
-    fn chunk_grid(&self) -> Option<u32> {
-        self.inner.chunk_grid()
-    }
-
     fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError> {
         let mut s = step.clone();
         s.return_logits = true;
