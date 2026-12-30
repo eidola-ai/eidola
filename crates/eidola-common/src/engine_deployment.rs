@@ -19,7 +19,9 @@
 //! `EIDOLA_ENV_PREFIX: "ENGINE_"`, and `MODEL_ID` in an unprefixed
 //! development boot.
 
-pub use crate::architecture::{Architecture, HybridDims, Shape, SparseMoeDims};
+pub use crate::architecture::{
+    Architecture, HybridDims, MemoryModel, PooledDims, Shape, SparseMoeDims, WindowedDims,
+};
 use crate::env::Env;
 
 /// The node's environment variables, each read under the environment's
@@ -220,10 +222,9 @@ pub mod caps {
     pub const MAX_REQUESTS: u32 = 4096;
 }
 
-// The numbers a model's shape fixes (KV bytes per position, the sliding
-// window, the drafter's layers, the executor's per-token scratch) are its
-// architecture's: `crate::architecture::Shape`, read through
-// `Architecture::shape`. What follows holds for every architecture.
+// The numbers a model fixes (KV bytes per position, the sliding window, the
+// drafter's layers, the executor's per-token scratch) are its architecture's:
+// `crate::architecture::Shape`, read through `Architecture::devices`.
 
 /// Retention points a keyed sequence may hold per sliding group with the
 /// prefix cache enabled (the node's `cuda::RETENTION_POINTS`).
@@ -303,7 +304,7 @@ pub fn drafter_seat_rows(draft_tokens: u32) -> u64 {
 /// targets, work lists, the drafter's one-position page lists, sampler and
 /// acceptance rows; about 2,400 words a table for three depths), bounded by
 /// 32 KiB. An eager step's arrays per token beyond those (about 30 words for
-/// three depths) are inside [`Shape::step_token_device_bytes`]' rounding.
+/// three depths) are inside [`WindowedDims::step_token_device_bytes`]' rounding.
 pub const DRAFT_TABLE_SEAT_BYTES: u64 = 32 << 10;
 
 /// Query slots a step of decode rows takes when every seat has one:
@@ -339,84 +340,83 @@ pub const DRAFT_TABLE_SEAT_BYTES_PER_CHUNK: u64 = 2 * 2 * 3 * 4;
 
 /// Device memory the CUDA executor takes beside its weights and KV pools,
 /// bounded from above, for a model of shape `shape`:
-/// [`DEVICE_FIXED_RESERVE_BYTES`], plus
-/// [`Shape::step_token_device_bytes`] per `MAX_BATCHED_TOKENS`,
-/// [`Shape::expert_floor_device_bytes`], per `MAX_SEQS` [`sampler_rows`] of
-/// [`Shape::sampler_row_device_bytes`], the device block tables (`MAX_SEQS` ×
-/// ⌈`MAX_MODEL_LEN` / `KV_BLOCK_SIZE`⌉ `i32` entries per KV group,
-/// [`kv_groups`]) and the RoPE tables
-/// ([`Shape::rope_device_bytes_per_position`] per `MAX_MODEL_LEN`), and split
-/// attention's [`split_partial_rows`] of [`Shape::split_partial_row_bytes`]. With
+/// [`DEVICE_FIXED_RESERVE_BYTES`], and by its memory model the step's scratch,
+/// what each seat keeps, the device block tables and the RoPE tables
+/// (`windowed_reserve_bytes`, `pooled_reserve_bytes`, `recurrent_reserve_bytes`,
+/// `sparse_moe_reserve_bytes`). Saturates.
+pub fn cuda_device_reserve_bytes(shape: &Shape, sizing: &Sizing) -> u64 {
+    DEVICE_FIXED_RESERVE_BYTES.saturating_add(match &shape.memory {
+        MemoryModel::Windowed(dims) => windowed_reserve_bytes(dims, sizing),
+        MemoryModel::Pooled(dims) => pooled_reserve_bytes(dims, sizing),
+        MemoryModel::Hybrid(dims) => recurrent_reserve_bytes(dims, sizing),
+        MemoryModel::SparseMoe(dims) => sparse_moe_reserve_bytes(dims, sizing),
+    })
+}
+
+/// Bytes of block tables for every seat, one copy: `MAX_SEQS` ×
+/// ⌈`MAX_MODEL_LEN` / `KV_BLOCK_SIZE`⌉ `i32` entries per KV group
+/// ([`kv_groups`]). Saturates.
+fn block_table_bytes(sizing: &Sizing) -> u64 {
+    u64::from(sizing.max_seqs)
+        .saturating_mul(blocks_per_seq(sizing))
+        .saturating_mul(4 * kv_groups(sizing.draft_tokens))
+}
+
+/// KV blocks one `MAX_MODEL_LEN` sequence takes.
+fn blocks_per_seq(sizing: &Sizing) -> u64 {
+    u64::from(sizing.max_model_len).div_ceil(u64::from(sizing.kv_block_size.max(1)))
+}
+
+/// A windowed model's reserve ([`cuda_device_reserve_bytes`]):
+/// [`WindowedDims::step_token_device_bytes`] per `MAX_BATCHED_TOKENS`,
+/// [`WindowedDims::expert_floor_device_bytes`], per `MAX_SEQS`
+/// [`sampler_rows`] of [`WindowedDims::sampler_row_device_bytes`], the device
+/// block tables, the RoPE tables over `MAX_MODEL_LEN`, and split
+/// attention's [`split_partial_rows`] of
+/// [`WindowedDims::split_partial_row_bytes`]. With
 /// `DRAFT_TOKENS` `k` > 0, per `MAX_SEQS` also [`drafter_seat_rows`] rows of
-/// [`Shape::hidden_row_bytes`], [`DRAFT_TABLE_SEAT_BYTES`], the global page lists of a drafted
+/// [`WindowedDims::hidden_row_bytes`], [`DRAFT_TABLE_SEAT_BYTES`], the global page lists of a drafted
 /// step's table four times over (a graph's and an eager step's, each a row's
 /// pages twice when its verify run is cut at a 64-key boundary, one `i32` per
 /// block of `MAX_MODEL_LEN`), and [`DRAFT_TABLE_SEAT_BYTES_PER_CHUNK`] per
 /// chunk of `MAX_MODEL_LEN`. The MTP layers' own scratch (their
 /// copy lists, 36 bytes a token) and the drafted step's copy of the target's
-/// states (one hidden row a token) are inside [`Shape::step_token_device_bytes`]'
-/// rounding, and their weights inside the pack. Saturates.
-///
-/// A shape with a [`Shape::step_scratch`] (DeepSeek-V4.1's) counts the step's
-/// scratch by that instead of the per-token, expert-floor and sampler fields:
-/// [`DEVICE_FIXED_RESERVE_BYTES`], [`step_scratch_bytes`], the device block
-/// tables and the RoPE tables as above, the per-seat terms its
-/// [`StepScratch`](crate::architecture::StepScratch) names in place of the
-/// drafter's.
-pub fn cuda_device_reserve_bytes(shape: &Shape, sizing: &Sizing) -> u64 {
-    if let Some(dims) = &shape.recurrent {
-        return recurrent_device_reserve_bytes(dims, sizing);
-    }
-    if let Some(dims) = &shape.sparse_moe {
-        return sparse_moe_device_reserve_bytes(dims, sizing);
-    }
-    let blocks_per_seq =
-        u64::from(sizing.max_model_len).div_ceil(u64::from(sizing.kv_block_size.max(1)));
-    if shape.step_scratch.is_some() {
-        return DEVICE_FIXED_RESERVE_BYTES
-            .saturating_add(step_scratch_bytes(shape, sizing))
-            .saturating_add(
-                u64::from(sizing.max_seqs)
-                    .saturating_mul(blocks_per_seq)
-                    .saturating_mul(kv_groups(sizing.draft_tokens) * 4),
-            )
-            .saturating_add(
-                u64::from(sizing.max_model_len)
-                    .saturating_mul(shape.rope_device_bytes_per_position),
-            );
-    }
-    let blocks_per_seq =
-        u64::from(sizing.max_model_len).div_ceil(u64::from(sizing.kv_block_size.max(1)));
-    let seats = u64::from(sizing.max_seqs);
-    let drafting = sizing.draft_tokens > 0;
-    let groups = kv_groups(sizing.draft_tokens);
+/// states (one hidden row a token) are inside
+/// [`WindowedDims::step_token_device_bytes`]' rounding, and their weights
+/// inside the pack. Saturates.
+fn windowed_reserve_bytes(dims: &WindowedDims, sizing: &Sizing) -> u64 {
     let per_seat = sampler_rows(sizing.draft_tokens)
-        .saturating_mul(shape.sampler_row_device_bytes)
+        .saturating_mul(dims.sampler_row_device_bytes)
         .saturating_add(
-            drafter_seat_rows(sizing.draft_tokens).saturating_mul(shape.hidden_row_bytes),
+            drafter_seat_rows(sizing.draft_tokens).saturating_mul(dims.hidden_row_bytes),
         )
-        .saturating_add(if drafting {
+        .saturating_add(if sizing.draft_tokens > 0 {
             let chunks = u64::from(sizing.max_model_len).div_ceil(SPLIT_ATTENTION_KEYS);
             DRAFT_TABLE_SEAT_BYTES
-                .saturating_add(blocks_per_seq.saturating_mul(4 * 4))
+                .saturating_add(blocks_per_seq(sizing).saturating_mul(4 * 4))
                 .saturating_add(chunks.saturating_mul(DRAFT_TABLE_SEAT_BYTES_PER_CHUNK))
         } else {
             0
         });
-    DEVICE_FIXED_RESERVE_BYTES
+    u64::from(sizing.max_batched_tokens)
+        .saturating_mul(dims.step_token_device_bytes)
+        .saturating_add(dims.expert_floor_device_bytes)
+        .saturating_add(u64::from(sizing.max_seqs).saturating_mul(per_seat))
+        .saturating_add(block_table_bytes(sizing))
+        .saturating_add(split_partial_rows(sizing).saturating_mul(dims.split_partial_row_bytes))
         .saturating_add(
-            u64::from(sizing.max_batched_tokens).saturating_mul(shape.step_token_device_bytes),
+            u64::from(sizing.max_model_len).saturating_mul(dims.rope_bytes_per_position),
         )
-        .saturating_add(shape.expert_floor_device_bytes)
-        .saturating_add(seats.saturating_mul(per_seat))
+}
+
+/// A pooled model's reserve ([`cuda_device_reserve_bytes`]):
+/// [`step_scratch_bytes`], the device block tables, and the RoPE tables over
+/// `MAX_MODEL_LEN`. Saturates.
+fn pooled_reserve_bytes(dims: &PooledDims, sizing: &Sizing) -> u64 {
+    step_scratch_bytes(dims, sizing)
+        .saturating_add(block_table_bytes(sizing))
         .saturating_add(
-            seats
-                .saturating_mul(blocks_per_seq)
-                .saturating_mul(groups * 4),
-        )
-        .saturating_add(split_partial_rows(sizing).saturating_mul(shape.split_partial_row_bytes))
-        .saturating_add(
-            u64::from(sizing.max_model_len).saturating_mul(shape.rope_device_bytes_per_position),
+            u64::from(sizing.max_model_len).saturating_mul(dims.rope_bytes_per_position),
         )
 }
 
@@ -582,16 +582,14 @@ pub fn recurrent_step_scratch_bytes(dims: &HybridDims, sizing: &Sizing) -> u64 {
         .saturating_add(RECURRENT_SCRATCH_FIXED_BYTES)
 }
 
-/// [`cuda_device_reserve_bytes`] for a recurrent model: [`DEVICE_FIXED_RESERVE_BYTES`],
+/// A recurrent model's reserve ([`cuda_device_reserve_bytes`]):
 /// [`recurrent_seat_bytes`] for every seat and the padding rows' seat, the RoPE
 /// tables over `MAX_MODEL_LEN + DRAFT_TOKENS + 1` positions, and
 /// [`recurrent_step_scratch_bytes`]. Saturates.
-fn recurrent_device_reserve_bytes(dims: &HybridDims, sizing: &Sizing) -> u64 {
+fn recurrent_reserve_bytes(dims: &HybridDims, sizing: &Sizing) -> u64 {
     let rope_positions = u64::from(sizing.max_model_len) + u64::from(sizing.draft_tokens) + 1;
-    DEVICE_FIXED_RESERVE_BYTES
-        .saturating_add(
-            (u64::from(sizing.max_seqs) + 1).saturating_mul(recurrent_seat_bytes(dims, sizing)),
-        )
+    (u64::from(sizing.max_seqs) + 1)
+        .saturating_mul(recurrent_seat_bytes(dims, sizing))
         .saturating_add(rope_positions.saturating_mul(dims.rope_bytes_per_position()))
         .saturating_add(recurrent_step_scratch_bytes(dims, sizing))
 }
@@ -1054,45 +1052,36 @@ pub fn sparse_moe_step_scratch_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u
         .saturating_add(largest / 2)
 }
 
-/// [`cuda_device_reserve_bytes`] for a sparse-MoE model:
-/// [`DEVICE_FIXED_RESERVE_BYTES`], [`sparse_moe_seat_bytes`] for every seat
-/// and the padding rows' seat, the RoPE tables over `MAX_MODEL_LEN +
-/// DRAFT_TOKENS + 1` positions, and [`sparse_moe_step_scratch_bytes`].
-/// Saturates.
-fn sparse_moe_device_reserve_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u64 {
+/// A sparse-MoE model's reserve ([`cuda_device_reserve_bytes`]):
+/// [`sparse_moe_seat_bytes`] for every seat and the padding rows' seat, the
+/// RoPE tables over `MAX_MODEL_LEN + DRAFT_TOKENS + 1` positions, and
+/// [`sparse_moe_step_scratch_bytes`]. Saturates.
+fn sparse_moe_reserve_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u64 {
     let rope_positions = u64::from(sizing.max_model_len) + u64::from(sizing.draft_tokens) + 1;
-    DEVICE_FIXED_RESERVE_BYTES
-        .saturating_add(
-            (u64::from(sizing.max_seqs) + 1).saturating_mul(sparse_moe_seat_bytes(dims, sizing)),
-        )
+    (u64::from(sizing.max_seqs) + 1)
+        .saturating_mul(sparse_moe_seat_bytes(dims, sizing))
         .saturating_add(rope_positions.saturating_mul(dims.rope_bytes_per_position()))
         .saturating_add(sparse_moe_step_scratch_bytes(dims, sizing))
 }
 
-/// The rows a step's scratch is sized for on a device with a
-/// [`Shape::step_scratch`]: `MAX_BATCHED_TOKENS`, or with drafting every slot
-/// of `MAX_SEQS` drafting rows when that is more. 0 for a shape without one.
-pub fn step_scratch_rows(shape: &Shape, sizing: &Sizing) -> u64 {
-    let Some(s) = shape.step_scratch else {
-        return 0;
-    };
+/// The rows a pooled model's step scratch is sized for: `MAX_BATCHED_TOKENS`,
+/// or with drafting every slot of `MAX_SEQS` drafting rows when that is more.
+pub fn step_scratch_rows(dims: &PooledDims, sizing: &Sizing) -> u64 {
     let pass = if sizing.draft_tokens > 0 {
-        u64::from(sizing.max_seqs).saturating_mul(s.draft_slots)
+        u64::from(sizing.max_seqs).saturating_mul(dims.step_scratch.draft_slots)
     } else {
         0
     };
     u64::from(sizing.max_batched_tokens).max(pass)
 }
 
-/// Bytes one step row's index scores and candidate mask take on a device
-/// with a [`Shape::step_scratch`], for sequences of `MAX_MODEL_LEN`: a 16-bit
+/// Bytes one step row's index scores and candidate mask take on a pooled
+/// model's device, for sequences of `MAX_MODEL_LEN`: a 16-bit
 /// score for every entry the device's indexer can see (`MAX_MODEL_LEN /
 /// index_ratio + 1`), and a 32-bit mask word for every 32 candidate blocks of
-/// those entries. 0 for a shape without one. Saturates.
-pub fn index_scratch_row_bytes(shape: &Shape, sizing: &Sizing) -> u64 {
-    let Some(s) = shape.step_scratch else {
-        return 0;
-    };
+/// those entries. Saturates.
+pub fn index_scratch_row_bytes(dims: &PooledDims, sizing: &Sizing) -> u64 {
+    let s = &dims.step_scratch;
     let entries = u64::from(sizing.max_model_len) / s.index_ratio.max(1) + 1;
     let mask_words = entries.div_ceil(s.candidate_entries.max(1)).div_ceil(32);
     entries
@@ -1100,39 +1089,42 @@ pub fn index_scratch_row_bytes(shape: &Shape, sizing: &Sizing) -> u64 {
         .saturating_add(mask_words.saturating_mul(4))
 }
 
-/// A device's step scratch by its [`Shape::step_scratch`] (0 for a shape
-/// without one): per row of [`step_scratch_rows`] its row bytes and
+/// A pooled model's step scratch on a device ([`PooledDims::step_scratch`]):
+/// per row of [`step_scratch_rows`] its row bytes and
 /// [`index_scratch_row_bytes`], per `MAX_SEQS` its seat bytes, and its fixed
 /// bytes. Saturates.
-pub fn step_scratch_bytes(shape: &Shape, sizing: &Sizing) -> u64 {
-    let Some(s) = shape.step_scratch else {
-        return 0;
-    };
+pub fn step_scratch_bytes(dims: &PooledDims, sizing: &Sizing) -> u64 {
+    let s = &dims.step_scratch;
     let drafting = sizing.draft_tokens > 0;
     let row = s
         .row_bytes
         .saturating_add(if drafting { s.draft_row_bytes } else { 0 })
-        .saturating_add(index_scratch_row_bytes(shape, sizing));
+        .saturating_add(index_scratch_row_bytes(dims, sizing));
     let seat = s
         .seat_bytes
         .saturating_add(u64::from(sizing.draft_tokens).saturating_mul(s.per_draft_seat_bytes))
         .saturating_add(if drafting { s.drafting_seat_bytes } else { 0 });
-    step_scratch_rows(shape, sizing)
+    step_scratch_rows(dims, sizing)
         .saturating_mul(row)
         .saturating_add(u64::from(sizing.max_seqs).saturating_mul(seat))
         .saturating_add(s.fixed_bytes)
 }
 
-/// The weights a device holds as its executor loads them for `sizing`:
-/// [`Shape::weights_bytes`], less [`Shape::drafter_weights_bytes`] when the
-/// executor does not draft. `None` where the shape states no bound.
+/// The weights a device holds as its executor loads them for `sizing`, where
+/// its shape bounds them: [`PooledDims::weights_bytes`], less
+/// [`PooledDims::drafter_weights_bytes`] when the executor does not draft.
+/// `None` for a model whose pack is all its one device holds
+/// ([`artifact_data_bytes`]).
 pub fn device_weights_bytes(shape: &Shape, sizing: &Sizing) -> Option<u64> {
-    let w = shape.weights_bytes?;
-    Some(if sizing.draft_tokens > 0 {
-        w
-    } else {
-        w.saturating_sub(shape.drafter_weights_bytes)
-    })
+    match &shape.memory {
+        MemoryModel::Pooled(dims) => Some(if sizing.draft_tokens > 0 {
+            dims.weights_bytes
+        } else {
+            dims.weights_bytes
+                .saturating_sub(dims.drafter_weights_bytes)
+        }),
+        MemoryModel::Windowed(_) | MemoryModel::Hybrid(_) | MemoryModel::SparseMoe(_) => None,
+    }
 }
 
 /// Bytes a request's parses take per JSON value it holds (object keys
@@ -1326,9 +1318,47 @@ pub fn host_memory_bytes(shape: &Shape, sizing: &Sizing) -> u64 {
 }
 
 /// The fewest bytes of device memory the CUDA executor's KV pools need on a
-/// device of shape `shape`: the node's own derivation (`cuda::derive_kv_blocks` in `eidola-server-engine`)
-/// at its smallest, for a model of shape `shape`. With `B` = `KV_BLOCK_SIZE`,
-/// `R` = ⌈([`Shape::sliding_window`] − 1) / `B`⌉ + 1, and `P` =
+/// device of shape `shape`: the node's own derivation in
+/// `eidola-server-engine`'s `cuda` at its smallest, by its memory model.
+/// Saturates rather than wraps.
+///
+/// - **Windowed** (`cuda::derive_kv_blocks`): `windowed_kv_min_bytes`.
+/// - **Pooled** (`cuda::derive_deepseek_kv_blocks`): every window group of
+///   every device holds [`uniform_kv_window_blocks`] blocks, and every bank
+///   group one count, which must hold one `MAX_MODEL_LEN` sequence and the null
+///   block, so a device needs ⌈`MAX_MODEL_LEN` / `B`⌉ + 1 blocks of
+///   [`uniform_kv_bank_block_bytes`] beside [`uniform_kv_window_blocks`] of
+///   [`uniform_kv_window_block_bytes`]. No pool holds a pad block.
+/// - **Hybrid** (`cuda::derive_qwen_pools`): the state pool holds
+///   [`recurrent_state_buffers`] images of [`HybridDims::state_image_bytes`],
+///   and every KV group one count of blocks, which must hold one
+///   `MAX_MODEL_LEN` sequence and the null block, so the device needs
+///   ⌈`MAX_MODEL_LEN` / `B`⌉ + 1 blocks of [`recurrent_kv_block_bytes`] and
+///   each pool's pad block (where a decode rung's padding rows write) beside
+///   the state pool.
+/// - **Sparse MoE** (`cuda::derive_qwen4_pools`, [`sparse_moe_device_pools`]):
+///   the [`sparse_moe_pools_bytes`] of ⌈`MAX_MODEL_LEN` / `B`⌉ + 1 blocks.
+pub fn cuda_kv_min_bytes(shape: &Shape, sizing: &Sizing, cache: &CacheConfig) -> u64 {
+    let blocks = blocks_per_seq(sizing) + 1;
+    match &shape.memory {
+        MemoryModel::Windowed(dims) => windowed_kv_min_bytes(dims, sizing, cache),
+        MemoryModel::Pooled(dims) => blocks
+            .saturating_mul(uniform_kv_bank_block_bytes(dims, sizing))
+            .saturating_add(
+                uniform_kv_window_blocks(dims, sizing, cache)
+                    .saturating_mul(uniform_kv_window_block_bytes(dims, sizing)),
+            ),
+        MemoryModel::Hybrid(dims) => (blocks + 1)
+            .saturating_mul(recurrent_kv_block_bytes(dims, sizing))
+            .saturating_add(
+                recurrent_state_buffers(sizing, cache).saturating_mul(dims.state_image_bytes()),
+            ),
+        MemoryModel::SparseMoe(dims) => sparse_moe_pools_bytes(dims, sizing, blocks),
+    }
+}
+
+/// [`cuda_kv_min_bytes`] of a windowed model. With `B` = `KV_BLOCK_SIZE`,
+/// `R` = ⌈([`WindowedDims::sliding_window`] − 1) / `B`⌉ + 1, and `P` =
 /// [`RETENTION_POINTS`] with the prefix cache (else 0):
 ///
 /// - the **sliding** pool: 1 + `MAX_SEQS` × ((1 + `P`) × `R` + 1) +
@@ -1340,105 +1370,56 @@ pub fn host_memory_bytes(shape: &Shape, sizing: &Sizing) -> u64 {
 ///   pool;
 ///
 /// each pool one pad block more (where a replayed decode graph's padding rows
-/// write), each block `B` positions of [`Shape::sliding_kv_bytes_per_position`],
-/// [`Shape::global_kv_bytes_per_position`] or `k` ×
-/// [`Shape::drafter_kv_bytes_per_position_per_depth`] plus
-/// [`Shape::drafter_kv_bytes_per_position`], a drafter block also `k` ×
-/// [`Shape::drafter_tap_bytes_per_depth`] of boundary tap. A device that holds
-/// no drafter has drafter bytes of 0. Saturates rather than wraps.
-///
-/// A shape with [`Shape::uniform_kv_groups`] (DeepSeek-V4.1's) follows its
-/// executor's rule instead (`cuda::derive_deepseek_kv_blocks` in
-/// `eidola-server-engine`): every window group of every device holds
-/// [`uniform_kv_window_blocks`] blocks, and every bank group one count, which
-/// must hold one `MAX_MODEL_LEN` sequence and the null block, so a device
-/// needs ⌈`MAX_MODEL_LEN` / `B`⌉ + 1 blocks of [`uniform_kv_bank_block_bytes`]
-/// beside [`uniform_kv_window_blocks`] of [`uniform_kv_window_block_bytes`].
-/// No pool holds a pad block.
-///
-/// A shape with a [`Shape::recurrent`] state (Qwen3.8's) follows its node's
-/// rule (`cuda::derive_qwen_pools` in `eidola-server-engine`): the state pool
-/// holds [`recurrent_state_buffers`] images of
-/// [`HybridDims::state_image_bytes`], and every KV group one count of blocks,
-/// which must hold one `MAX_MODEL_LEN` sequence and the null block, so the
-/// device needs ⌈`MAX_MODEL_LEN` / `B`⌉ + 1 blocks of
-/// [`recurrent_kv_block_bytes`] and each pool's pad block (where a decode
-/// rung's padding rows write) beside the state pool.
-///
-/// A shape with a [`Shape::sparse_moe`] (Qwen4's) follows its node's rule
-/// (`cuda::derive_qwen4_pools`, [`sparse_moe_device_pools`]) the same way:
-/// the [`sparse_moe_pools_bytes`] of ⌈`MAX_MODEL_LEN` / `B`⌉ + 1 blocks.
-pub fn cuda_kv_min_bytes(shape: &Shape, sizing: &Sizing, cache: &CacheConfig) -> u64 {
-    let b = u64::from(sizing.kv_block_size.max(1));
-    if let Some(dims) = &shape.recurrent {
-        return (u64::from(sizing.max_model_len).div_ceil(b) + 2)
-            .saturating_mul(recurrent_kv_block_bytes(dims, sizing))
-            .saturating_add(
-                recurrent_state_buffers(sizing, cache).saturating_mul(dims.state_image_bytes()),
-            );
-    }
-    if let Some(dims) = &shape.sparse_moe {
-        return sparse_moe_pools_bytes(
-            dims,
-            sizing,
-            u64::from(sizing.max_model_len).div_ceil(b) + 1,
-        );
-    }
-    if !shape.uniform_kv_groups.is_empty() {
-        return (u64::from(sizing.max_model_len).div_ceil(b) + 1)
-            .saturating_mul(uniform_kv_bank_block_bytes(shape, sizing))
-            .saturating_add(
-                uniform_kv_window_blocks(shape, sizing, cache)
-                    .saturating_mul(uniform_kv_window_block_bytes(shape, sizing)),
-            );
-    }
-    let global_blocks = u64::from(sizing.max_model_len).div_ceil(b) + 1;
-    global_blocks
-        .saturating_add(1)
-        .saturating_mul(global_block_bytes(shape, sizing))
-        .saturating_add(cuda_windowed_pools_bytes(shape, sizing, cache))
+/// write), each block `B` positions of
+/// [`WindowedDims::sliding_kv_bytes_per_position`],
+/// [`WindowedDims::global_kv_bytes_per_position`] or `k` ×
+/// [`WindowedDims::drafter_kv_bytes_per_position_per_depth`], a drafter block
+/// also `k` × [`WindowedDims::drafter_tap_bytes_per_depth`] of boundary tap.
+fn windowed_kv_min_bytes(dims: &WindowedDims, sizing: &Sizing, cache: &CacheConfig) -> u64 {
+    (blocks_per_seq(sizing) + 2)
+        .saturating_mul(global_block_bytes(dims, sizing))
+        .saturating_add(cuda_windowed_pools_bytes(dims, sizing, cache))
 }
 
-/// Bytes of one block of every group of `shape`'s [`Shape::uniform_kv_groups`]
+/// Bytes of one block of every one of a pooled model's [`PooledDims::kv_groups`]
 /// together, the drafter's only when drafting: per group `layers` ×
 /// (`KV_BLOCK_SIZE` / `ratio`) entries of `entry_bytes`, padded to 16 bytes.
-/// 0 for a shape without uniform groups. Saturates rather than wraps.
-pub fn uniform_kv_block_bytes(shape: &Shape, sizing: &Sizing) -> u64 {
-    uniform_kv_bank_block_bytes(shape, sizing)
-        .saturating_add(uniform_kv_window_block_bytes(shape, sizing))
+/// Saturates rather than wraps.
+pub fn uniform_kv_block_bytes(dims: &PooledDims, sizing: &Sizing) -> u64 {
+    uniform_kv_bank_block_bytes(dims, sizing)
+        .saturating_add(uniform_kv_window_block_bytes(dims, sizing))
 }
 
 /// [`uniform_kv_block_bytes`] of the bank groups alone.
-pub fn uniform_kv_bank_block_bytes(shape: &Shape, sizing: &Sizing) -> u64 {
-    uniform_group_block_bytes(shape, sizing, false)
+pub fn uniform_kv_bank_block_bytes(dims: &PooledDims, sizing: &Sizing) -> u64 {
+    uniform_group_block_bytes(dims, sizing, false)
 }
 
 /// [`uniform_kv_block_bytes`] of the window groups alone.
-pub fn uniform_kv_window_block_bytes(shape: &Shape, sizing: &Sizing) -> u64 {
-    uniform_group_block_bytes(shape, sizing, true)
+pub fn uniform_kv_window_block_bytes(dims: &PooledDims, sizing: &Sizing) -> u64 {
+    uniform_group_block_bytes(dims, sizing, true)
 }
 
-/// Blocks of every window group of a shape with [`Shape::uniform_kv_groups`],
+/// Blocks of every window group of a pooled model,
 /// the null block among them: with `B` = `KV_BLOCK_SIZE`, `W` =
-/// [`Shape::sliding_window`] (the most positions before a row's own that a
+/// [`PooledDims::sliding_window`] (the most positions before a row's own that a
 /// window group holds for it: the drafter's context), `R` = ⌈`W` / `B`⌉ + 1
 /// and `P` = [`RETENTION_POINTS`] with the prefix cache (else 0),
 /// 1 + `MAX_SEQS` × ((1 + `P`) × `R` + 1) + ⌈`MAX_BATCHED_TOKENS` / `B`⌉:
 /// per seat its live window, the block after it and `P` retained windows, and
 /// the positions one step adds. Saturates rather than wraps.
-pub fn uniform_kv_window_blocks(shape: &Shape, sizing: &Sizing, cache: &CacheConfig) -> u64 {
+pub fn uniform_kv_window_blocks(dims: &PooledDims, sizing: &Sizing, cache: &CacheConfig) -> u64 {
     let b = u64::from(sizing.kv_block_size.max(1));
     let points = if cache.enabled { RETENTION_POINTS } else { 0 };
-    let window_blocks = shape.sliding_window.div_ceil(b) + 1;
+    let window_blocks = dims.sliding_window.div_ceil(b) + 1;
     u64::from(sizing.max_seqs)
         .saturating_mul((1 + points).saturating_mul(window_blocks).saturating_add(1))
         .saturating_add(1 + u64::from(sizing.max_batched_tokens).div_ceil(b))
 }
 
-fn uniform_group_block_bytes(shape: &Shape, sizing: &Sizing, window: bool) -> u64 {
+fn uniform_group_block_bytes(dims: &PooledDims, sizing: &Sizing, window: bool) -> u64 {
     let b = u64::from(sizing.kv_block_size);
-    shape
-        .uniform_kv_groups
+    dims.kv_groups
         .iter()
         .filter(|g| g.window == window && (sizing.draft_tokens > 0 || !g.drafter))
         .fold(0u64, |sum, g| {
@@ -1452,110 +1433,111 @@ fn uniform_group_block_bytes(shape: &Shape, sizing: &Sizing, window: bool) -> u6
 
 /// Blocks of the CUDA executor's sliding pool, and of its drafter pool when
 /// drafting (the pad block not among them): [`cuda_kv_min_bytes`]' count.
-fn sliding_pool_blocks(shape: &Shape, sizing: &Sizing, cache: &CacheConfig) -> u64 {
+fn sliding_pool_blocks(dims: &WindowedDims, sizing: &Sizing, cache: &CacheConfig) -> u64 {
     let b = u64::from(sizing.kv_block_size.max(1));
     let points = if cache.enabled { RETENTION_POINTS } else { 0 };
-    let window_blocks = (shape.sliding_window - 1).div_ceil(b) + 1;
+    let window_blocks = (dims.sliding_window - 1).div_ceil(b) + 1;
     u64::from(sizing.max_seqs)
         .saturating_mul((1 + points).saturating_mul(window_blocks).saturating_add(1))
         .saturating_add(1 + u64::from(sizing.max_batched_tokens).div_ceil(b))
 }
 
 /// Bytes of one block of the global pool.
-fn global_block_bytes(shape: &Shape, sizing: &Sizing) -> u64 {
-    u64::from(sizing.kv_block_size.max(1)).saturating_mul(shape.global_kv_bytes_per_position)
+fn global_block_bytes(dims: &WindowedDims, sizing: &Sizing) -> u64 {
+    u64::from(sizing.kv_block_size.max(1)).saturating_mul(dims.global_kv_bytes_per_position)
 }
 
 /// Bytes of one block of the sliding pool.
-fn sliding_block_bytes(shape: &Shape, sizing: &Sizing) -> u64 {
-    u64::from(sizing.kv_block_size.max(1)).saturating_mul(shape.sliding_kv_bytes_per_position)
+fn sliding_block_bytes(dims: &WindowedDims, sizing: &Sizing) -> u64 {
+    u64::from(sizing.kv_block_size.max(1)).saturating_mul(dims.sliding_kv_bytes_per_position)
 }
 
 /// Bytes of one block of the drafter pool (its boundary tap included); 0
 /// without drafting, when there is no such pool.
-fn drafter_block_bytes(shape: &Shape, sizing: &Sizing) -> u64 {
+fn drafter_block_bytes(dims: &WindowedDims, sizing: &Sizing) -> u64 {
     let k = u64::from(sizing.draft_tokens);
-    let fixed = if k > 0 {
-        shape.drafter_kv_bytes_per_position
-    } else {
-        0
-    };
     u64::from(sizing.kv_block_size.max(1))
-        .saturating_mul((k * shape.drafter_kv_bytes_per_position_per_depth).saturating_add(fixed))
-        .saturating_add(k * shape.drafter_tap_bytes_per_depth)
+        .saturating_mul(k * dims.drafter_kv_bytes_per_position_per_depth)
+        .saturating_add(k * dims.drafter_tap_bytes_per_depth)
 }
 
 /// Device bytes of the sliding pool and, when drafting, the drafter pool,
 /// each with its pad block: what the global pool does not get.
-fn cuda_windowed_pools_bytes(shape: &Shape, sizing: &Sizing, cache: &CacheConfig) -> u64 {
-    sliding_pool_blocks(shape, sizing, cache)
+fn cuda_windowed_pools_bytes(dims: &WindowedDims, sizing: &Sizing, cache: &CacheConfig) -> u64 {
+    sliding_pool_blocks(dims, sizing, cache)
         .saturating_add(1)
         .saturating_mul(
-            sliding_block_bytes(shape, sizing).saturating_add(drafter_block_bytes(shape, sizing)),
+            sliding_block_bytes(dims, sizing).saturating_add(drafter_block_bytes(dims, sizing)),
         )
 }
 
 /// The fewest bytes of host memory a non-zero host tier needs with the CUDA
-/// executor: the node's own derivation (`cuda::derive_host_blocks` in
-/// `eidola-server-engine`) at its smallest, for the device pools
-/// `kv_device_bytes` gives (at least [`cuda_kv_min_bytes`]).
+/// executor on a device of shape `shape`, for the device pools
+/// `kv_device_bytes` gives (at least [`cuda_kv_min_bytes`]): the node's own
+/// derivation in `eidola-server-engine`'s `cuda` at its smallest, by its memory
+/// model. Saturates rather than wraps.
 ///
-/// The node scales the device pools' mix to the tier's budget `H`: a pool of
-/// `n` device blocks gets ⌊`n` × `H` / `D`⌋ host blocks, `D` the device
-/// pools' bytes (pad blocks not among them), and every pool needs two (the
-/// null block and one to hold an entry). The device pools are the sliding
-/// pool and, when drafting, the drafter pool at [`cuda_kv_min_bytes`]'
-/// count, and a global pool of what is left of `kv_device_bytes` after them,
-/// less its pad block, at most `i32::MAX` blocks. So the least `H` is
-/// ⌈2 × `D` / the smallest pool's blocks⌉. Saturates rather than wraps.
-///
-/// A shape with [`Shape::uniform_kv_groups`] follows its executor's rule
-/// (`cuda::derive_deepseek_host_blocks`): the tier holds one count of blocks
-/// for every group of every device, at least two, so this device's share of
-/// the least tier is two blocks of [`uniform_kv_block_bytes`], whatever
-/// `kv_device_bytes`; [`check_fits`] sums the devices' shares.
-///
-/// A shape with a [`Shape::recurrent`] state (Qwen3.8's) or a
-/// [`Shape::sparse_moe`] (Qwen4's) splits the tier by conversation instead
-/// ([`hybrid_host_pools`]), whatever `kv_device_bytes`: its least tier is two
-/// KV blocks ([`recurrent_kv_block_bytes`], [`sparse_moe_kv_block_bytes`]) and
-/// their [`hybrid_host_state_buffers`] state images.
+/// - **Windowed** (`cuda::derive_host_blocks`): `windowed_kv_host_min_bytes`.
+/// - **Pooled** (`cuda::derive_deepseek_host_blocks`): the tier holds one count
+///   of blocks for every group of every device, at least two, so this device's
+///   share of the least tier is two blocks of [`uniform_kv_block_bytes`],
+///   whatever `kv_device_bytes`; [`check_fits`] sums the devices' shares.
+/// - **Hybrid** and **sparse MoE**: the tier is split by conversation
+///   ([`hybrid_host_pools`]), whatever `kv_device_bytes`: its least is two KV
+///   blocks ([`recurrent_kv_block_bytes`], [`sparse_moe_kv_block_bytes`]) and
+///   their [`hybrid_host_state_buffers`] state images.
 pub fn cuda_kv_host_min_bytes(
     shape: &Shape,
     sizing: &Sizing,
     cache: &CacheConfig,
     kv_device_bytes: u64,
 ) -> u64 {
-    if !shape.uniform_kv_groups.is_empty() {
-        return uniform_kv_block_bytes(shape, sizing).saturating_mul(2);
-    }
     let hybrid = |block: u64, image: u64| {
         block
             .saturating_mul(2)
             .saturating_add(hybrid_host_state_buffers(sizing, 2).saturating_mul(image))
     };
-    if let Some(dims) = &shape.recurrent {
-        return hybrid(
+    match &shape.memory {
+        MemoryModel::Windowed(dims) => {
+            windowed_kv_host_min_bytes(dims, sizing, cache, kv_device_bytes)
+        }
+        MemoryModel::Pooled(dims) => uniform_kv_block_bytes(dims, sizing).saturating_mul(2),
+        MemoryModel::Hybrid(dims) => hybrid(
             recurrent_kv_block_bytes(dims, sizing),
             dims.state_image_bytes(),
-        );
-    }
-    if let Some(dims) = &shape.sparse_moe {
-        return hybrid(
+        ),
+        MemoryModel::SparseMoe(dims) => hybrid(
             sparse_moe_kv_block_bytes(dims, sizing),
             dims.state_image_bytes(),
-        );
+        ),
     }
-    let windowed = sliding_pool_blocks(shape, sizing, cache);
-    let global_bytes = global_block_bytes(shape, sizing).max(1);
-    let global = (kv_device_bytes.saturating_sub(cuda_windowed_pools_bytes(shape, sizing, cache))
+}
+
+/// [`cuda_kv_host_min_bytes`] of a windowed model. The node scales the device
+/// pools' mix to the tier's budget `H`: a pool of
+/// `n` device blocks gets ⌊`n` × `H` / `D`⌋ host blocks, `D` the device
+/// pools' bytes (pad blocks not among them), and every pool needs two (the
+/// null block and one to hold an entry). The device pools are the sliding
+/// pool and, when drafting, the drafter pool at [`cuda_kv_min_bytes`]'
+/// count, and a global pool of what is left of `kv_device_bytes` after them,
+/// less its pad block, at most `i32::MAX` blocks. So the least `H` is
+/// ⌈2 × `D` / the smallest pool's blocks⌉.
+fn windowed_kv_host_min_bytes(
+    dims: &WindowedDims,
+    sizing: &Sizing,
+    cache: &CacheConfig,
+    kv_device_bytes: u64,
+) -> u64 {
+    let windowed = sliding_pool_blocks(dims, sizing, cache);
+    let global_bytes = global_block_bytes(dims, sizing).max(1);
+    let global = (kv_device_bytes.saturating_sub(cuda_windowed_pools_bytes(dims, sizing, cache))
         / global_bytes)
         .saturating_sub(1)
         .min(i32::MAX as u64);
     let device = u128::from(global) * u128::from(global_bytes)
         + u128::from(windowed)
-            * (u128::from(sliding_block_bytes(shape, sizing))
-                + u128::from(drafter_block_bytes(shape, sizing)));
+            * (u128::from(sliding_block_bytes(dims, sizing))
+                + u128::from(drafter_block_bytes(dims, sizing)));
     let smallest = u128::from(global.min(windowed).max(1));
     u64::try_from((2 * device).div_ceil(smallest)).unwrap_or(u64::MAX)
 }
@@ -1572,42 +1554,59 @@ pub struct Machine {
 /// Host bytes the `cpu` executor holds for one device's layers: `kv_blocks`
 /// blocks of every KV group, and for a model with recurrent layers its state
 /// pool and seats. It keeps K, V and index keys in f32, twice the BF16 the
-/// [`Shape`] counts, except in the packed entries of
-/// [`Shape::uniform_kv_groups`]. The tag it keeps with each row (8 bytes a
+/// dimensions count, except a pooled model's, whose entries are packed. The tag it keeps with each row (8 bytes a
 /// layer and position) is left to [`PROCESS_HEADROOM_BYTES`]. Saturates.
 pub fn cpu_kv_bytes(shape: &Shape, sizing: &Sizing, cache: &CacheConfig, kv_blocks: u32) -> u64 {
     let blocks = u64::from(kv_blocks);
     let k = u64::from(sizing.draft_tokens);
-    let drafter = if k > 0 {
-        shape.drafter_kv_bytes_per_position + k * shape.drafter_kv_bytes_per_position_per_depth
-    } else {
-        0
+    let positions = blocks.saturating_mul(u64::from(sizing.kv_block_size));
+    let drafting = k.min(1);
+    // Every block of f32 rows, twice `row` BF16 bytes a position, and its tap.
+    let f32_blocks = |row: u64, tap: u64| {
+        positions
+            .saturating_mul(2 * row)
+            .saturating_add(blocks.saturating_mul(tap))
     };
-    let kv = blocks
-        .saturating_mul(u64::from(sizing.kv_block_size))
-        .saturating_mul(shape.kv_bytes_per_position() + drafter);
-    if !shape.uniform_kv_groups.is_empty() {
-        return kv;
-    }
-    let (tap, states, seat) = if let Some(dims) = &shape.recurrent {
-        (
-            2 * dims.tap_bytes() * k.min(1),
-            recurrent_state_buffers(sizing, cache).saturating_mul(dims.state_image_bytes()),
+    let states = |buffers: u64, image: u64, seat: u64| {
+        buffers
+            .saturating_mul(image)
+            .saturating_add(u64::from(sizing.max_seqs).saturating_mul(seat))
+    };
+    match &shape.memory {
+        MemoryModel::Windowed(dims) => f32_blocks(
+            dims.global_kv_bytes_per_position
+                + dims.sliding_kv_bytes_per_position
+                + k * dims.drafter_kv_bytes_per_position_per_depth,
+            k * dims.drafter_tap_bytes_per_depth,
+        ),
+        MemoryModel::Pooled(dims) => positions.saturating_mul(
+            dims.kv_groups
+                .iter()
+                .filter(|g| k > 0 || !g.drafter)
+                .map(|g| g.layers * g.entry_bytes / g.ratio)
+                .sum(),
+        ),
+        MemoryModel::Hybrid(dims) => f32_blocks(
+            dims.kv_bytes_per_position() + drafting * dims.drafter_kv_bytes_per_position(),
+            drafting * 2 * dims.tap_bytes(),
+        )
+        .saturating_add(states(
+            recurrent_state_buffers(sizing, cache),
+            dims.state_image_bytes(),
             recurrent_seat_bytes(dims, sizing),
+        )),
+        MemoryModel::SparseMoe(dims) => f32_blocks(
+            // The drafter keeps one layer's rows.
+            dims.row_kv_bytes_per_position() / dims.attention_layers
+                * (dims.attention_layers + drafting),
+            drafting * 2 * dims.tap_bytes(),
         )
-    } else if let Some(dims) = &shape.sparse_moe {
-        (
-            2 * dims.tap_bytes() * k.min(1),
-            sparse_moe_state_buffers(sizing, blocks).saturating_mul(dims.state_image_bytes()),
+        .saturating_add(states(
+            sparse_moe_state_buffers(sizing, blocks),
+            dims.state_image_bytes(),
             sparse_moe_seat_bytes(dims, sizing),
-        )
-    } else {
-        (k * shape.drafter_tap_bytes_per_depth, 0, 0)
-    };
-    kv.saturating_mul(2)
-        .saturating_add(blocks.saturating_mul(tap))
-        .saturating_add(states)
-        .saturating_add(u64::from(sizing.max_seqs).saturating_mul(seat))
+        )),
+    }
 }
 
 /// A sizing aid: whether `machine` holds what a configuration allocates, as
@@ -1630,7 +1629,7 @@ pub fn cpu_kv_bytes(shape: &Shape, sizing: &Sizing, cache: &CacheConfig, kv_bloc
 ///   per device, in device order. Each budget holds at least
 ///   [`cuda_kv_min_bytes`] of its device, and fits the GPU's memory beside the
 ///   device's weights and [`cuda_device_reserve_bytes`].
-/// - A device's weights are bounded by its [`Shape::weights_bytes`], which
+/// - A device's weights are bounded by its [`PooledDims::weights_bytes`], which
 ///   together must cover the pack; or, for a one-device model that states no
 ///   bound, by the whole pack, whether the node loads every file of it or not.
 /// - A non-zero host tier holds at least two host blocks of every pool of
@@ -1701,26 +1700,31 @@ pub fn check_fits(
     for (d, (shape, &budget)) in devices.iter().zip(budgets).enumerate() {
         // What the executor loads leaves out the drafter's weights when it
         // does not draft.
-        let (weights, loaded) = match (shape.weights_bytes, device_weights_bytes(shape, sizing)) {
-            (Some(weights), Some(loaded)) => (weights, loaded),
+        let (weights, loaded) = match &shape.memory {
+            MemoryModel::Pooled(dims) => {
+                // A block of a pooled group holds whole entries (the executor
+                // refuses any other block size).
+                let block = u64::from(sizing.kv_block_size);
+                if let Some(g) = dims
+                    .kv_groups
+                    .iter()
+                    .find(|g| !block.is_multiple_of(g.ratio.max(1)))
+                {
+                    return Err(format!(
+                        "device {d}: {} ({block}) is not a multiple of the pooling ratio {}",
+                        env::KV_BLOCK_SIZE,
+                        g.ratio
+                    ));
+                }
+                (
+                    dims.weights_bytes,
+                    device_weights_bytes(shape, sizing).unwrap_or(dims.weights_bytes),
+                )
+            }
             _ if n == 1 => (pack_bytes, pack_bytes),
             _ => return Err(format!("device {d} states no weights bound")),
         };
         device_weights = device_weights.saturating_add(weights);
-        // A block of a pooled group holds whole entries (the executor refuses
-        // any other block size).
-        if let Some(g) = shape
-            .uniform_kv_groups
-            .iter()
-            .find(|g| !u64::from(sizing.kv_block_size).is_multiple_of(g.ratio.max(1)))
-        {
-            return Err(format!(
-                "device {d}: {} ({}) is not a multiple of the pooling ratio {}",
-                env::KV_BLOCK_SIZE,
-                sizing.kv_block_size,
-                g.ratio
-            ));
-        }
         let needed = cuda_kv_min_bytes(shape, sizing, cache);
         if budget < needed {
             return Err(format!(
@@ -2870,8 +2874,7 @@ mod tests {
             (scale(n), scale(s))
         };
         // Qwen3.8-27B: 64 seats, the whole context, a 115 GiB KV budget.
-        let shape = Architecture::Qwen38Dense27B.shape();
-        let dims = shape.recurrent.unwrap();
+        let dims = crate::architecture::QWEN38_DIMS;
         let sizing = Sizing {
             kv_block_size: 16,
             max_model_len: 262_144,
@@ -2892,8 +2895,7 @@ mod tests {
         assert_eq!((n, s, held(n, s)), (63_326, 312, 123));
         assert_eq!((hn, hs, held(hn, hs)), (83_930, 165, 163));
         // Qwen4-35B-A3B: 128 seats, the whole context, a 96 GiB KV budget.
-        let shape = Architecture::Qwen4Moe35BA3B.shape();
-        let dims = shape.sparse_moe.unwrap();
+        let dims = crate::architecture::QWEN4_35B_A3B_DIMS;
         let sizing = Sizing {
             max_model_len: 1_048_576,
             max_seqs: 128,
@@ -2923,8 +2925,8 @@ mod tests {
     /// host tier fit the 192 GiB VM; a 171 GiB tier would not.
     #[test]
     fn qwen_fits_one_b200_at_its_whole_context() {
-        let shape = Architecture::Qwen38Dense27B.shape();
-        let dims = shape.recurrent.unwrap();
+        let shape = &Architecture::Qwen38Dense27B.devices()[0];
+        let dims = crate::architecture::QWEN38_DIMS;
         let sizing = Sizing {
             kv_block_size: 16,
             max_model_len: 262_144,
@@ -2994,8 +2996,8 @@ mod tests {
     /// headroom); with a 112 GiB host tier that is 147.2 GiB.
     #[test]
     fn qwen4_fits_one_b200_at_128_seats() {
-        let shape = Architecture::Qwen4Moe35BA3B.shape();
-        let dims = shape.sparse_moe.unwrap();
+        let shape = &Architecture::Qwen4Moe35BA3B.devices()[0];
+        let dims = crate::architecture::QWEN4_35B_A3B_DIMS;
         let sizing = Sizing {
             kv_block_size: 16,
             max_model_len: 1_048_576,
@@ -3071,28 +3073,29 @@ mod tests {
             draft_tokens: 0,
             ..sizing
         };
+        let [p0, p1] = &crate::architecture::DEEPSEEK_V41_FLASH_DIMS;
         let bank = |d, s| uniform_kv_bank_block_bytes(d, s);
         let window = |d, s| uniform_kv_window_block_bytes(d, s);
         assert_eq!(
-            (bank(d0, &sizing), window(d0, &sizing)),
+            (bank(p0, &sizing), window(p0, &sizing)),
             (136_704, 2_703_360)
         );
         assert_eq!(
-            (bank(d1, &sizing), window(d1, &sizing)),
+            (bank(p1, &sizing), window(p1, &sizing)),
             (91_136, 3_108_864)
         );
-        assert_eq!(window(d1, &undrafted), 2_703_360);
+        assert_eq!(window(p1, &undrafted), 2_703_360);
         // The host tier still counts a block of every group together.
-        assert_eq!(uniform_kv_block_bytes(d0, &sizing), 2_840_064);
-        assert_eq!(uniform_kv_block_bytes(d1, &sizing), 3_200_000);
-        assert_eq!(uniform_kv_block_bytes(d1, &undrafted), 2_794_496);
+        assert_eq!(uniform_kv_block_bytes(p0, &sizing), 2_840_064);
+        assert_eq!(uniform_kv_block_bytes(p1, &sizing), 3_200_000);
+        assert_eq!(uniform_kv_block_bytes(p1, &undrafted), 2_794_496);
         let no_cache = CacheConfig {
             enabled: false,
             ..DS_CACHE
         };
-        assert_eq!(uniform_kv_window_blocks(d0, &sizing, &DS_CACHE), 609);
-        assert_eq!(uniform_kv_window_blocks(d1, &sizing, &DS_CACHE), 609);
-        assert_eq!(uniform_kv_window_blocks(d1, &sizing, &no_cache), 225);
+        assert_eq!(uniform_kv_window_blocks(p0, &sizing, &DS_CACHE), 609);
+        assert_eq!(uniform_kv_window_blocks(p1, &sizing, &DS_CACHE), 609);
+        assert_eq!(uniform_kv_window_blocks(p1, &sizing, &no_cache), 225);
         // 2^20 positions are 4,096 blocks and the null block; 2^17, 512.
         assert_eq!(
             cuda_kv_min_bytes(d0, &sizing, &DS_CACHE),
@@ -3124,7 +3127,7 @@ mod tests {
             ..short
         };
         assert_eq!(
-            uniform_kv_window_blocks(d1, &crowded, &DS_CACHE),
+            uniform_kv_window_blocks(p1, &crowded, &DS_CACHE),
             1 + 128 * 9 + 32
         );
         assert_eq!(
@@ -3138,10 +3141,10 @@ mod tests {
             kv_block_size: 2,
             ..short
         };
-        assert_eq!(uniform_kv_bank_block_bytes(d0, &tiny), 1_072);
-        assert_eq!(uniform_kv_window_block_bytes(d0, &tiny), 20 * 2 * 528);
+        assert_eq!(uniform_kv_bank_block_bytes(p0, &tiny), 1_072);
+        assert_eq!(uniform_kv_window_block_bytes(p0, &tiny), 20 * 2 * 528);
         assert_eq!(
-            uniform_kv_window_blocks(d0, &tiny, &DS_CACHE),
+            uniform_kv_window_blocks(p0, &tiny, &DS_CACHE),
             1 + 64 * 261 + 4096
         );
         // The host tier's least is two blocks of every group of each device.
@@ -3168,6 +3171,7 @@ mod tests {
     fn deepseek_fits_two_b300s_at_its_whole_window_by_its_step() {
         let devices = Architecture::DeepSeekV41Flash.devices();
         let [d0, d1] = devices else { panic!() };
+        let [p0, p1] = &crate::architecture::DEEPSEEK_V41_FLASH_DIMS;
         let room = |d: &Shape, s: &Sizing| {
             (SUPPORTED_GPU_MEMORY_BYTES as i128)
                 - device_weights_bytes(d, s).unwrap() as i128
@@ -3197,9 +3201,9 @@ mod tests {
                 "{min0} {room0} {min1} {room1}"
             );
             // The banks the room holds beside the windows, on the tighter device.
-            let windows = uniform_kv_window_blocks(d1, &sizing, &DS_CACHE);
-            let banks = (room1 - windows * uniform_kv_window_block_bytes(d1, &sizing))
-                / uniform_kv_bank_block_bytes(d1, &sizing);
+            let windows = uniform_kv_window_blocks(p1, &sizing, &DS_CACHE);
+            let banks = (room1 - windows * uniform_kv_window_block_bytes(p1, &sizing))
+                / uniform_kv_bank_block_bytes(p1, &sizing);
             assert!(banks / 4096 >= 21, "{banks}");
             assert_eq!(check(&sizing, &[room0, room1]), Ok(()));
             assert_eq!(check(&sizing, &[min0, min1]), Ok(()));
@@ -3234,20 +3238,20 @@ mod tests {
         // A step's index scratch is its rows times a row's: 2 bytes a visible
         // entry and a mask word per 32 candidate blocks of 8.
         assert_eq!(
-            index_scratch_row_bytes(d1, &crowded),
+            index_scratch_row_bytes(p1, &crowded),
             2 * 1_048_577 + 4 * 4097
         );
         assert_eq!(
-            index_scratch_row_bytes(d0, &crowded),
+            index_scratch_row_bytes(p0, &crowded),
             2 * 524_289 + 4 * 2049
         );
-        assert_eq!(step_scratch_rows(d1, &crowded), 8192);
+        assert_eq!(step_scratch_rows(p1, &crowded), 8192);
         let few = Sizing {
             max_batched_tokens: 256,
             ..crowded
         };
         // A draft pass computes every slot of every drafting row.
-        assert_eq!(step_scratch_rows(d0, &few), 64 * 5);
+        assert_eq!(step_scratch_rows(p0, &few), 64 * 5);
         // Undrafted, device 1 loads no drafter.
         let undrafted = Sizing {
             draft_tokens: 0,
@@ -3271,13 +3275,14 @@ mod tests {
             ..ds_sizing()
         };
         let [d0, d1] = devices else { panic!() };
+        let [p0, p1] = &crate::architecture::DEEPSEEK_V41_FLASH_DIMS;
         let reserve0 = cuda_device_reserve_bytes(d0, &sizing);
         let reserve1 = cuda_device_reserve_bytes(d1, &sizing);
         // The step's scratch: device 0's indexers score a bank of half the
         // positions, device 1's holds the head's and the drafter's rows.
         assert_eq!((reserve0, reserve1), (10_383_024_128, 12_334_278_528));
-        let room0 = SUPPORTED_GPU_MEMORY_BYTES - d0.weights_bytes.unwrap() - reserve0;
-        let room1 = SUPPORTED_GPU_MEMORY_BYTES - d1.weights_bytes.unwrap() - reserve1;
+        let room0 = SUPPORTED_GPU_MEMORY_BYTES - p0.weights_bytes - reserve0;
+        let room1 = SUPPORTED_GPU_MEMORY_BYTES - p1.weights_bytes - reserve1;
         // About 26 GB of KV on device 0 and 15 GB on device 1.
         assert_eq!(room0 / 1_000_000_000, 26, "{room0}");
         assert_eq!(room1 / 1_000_000_000, 15, "{room1}");
@@ -3337,7 +3342,7 @@ mod tests {
         let err = check(&[room0, room1], 1, DS_PACK_BYTES, 0).unwrap_err();
         assert!(err.contains("runs on 2 GPUs"), "{err}");
         // A pack heavier than the devices' bounds together is not this model.
-        let total = d0.weights_bytes.unwrap() + d1.weights_bytes.unwrap();
+        let total = p0.weights_bytes + p1.weights_bytes;
         assert_eq!(check(&[room0, room1], 2, total, 0), Ok(()));
         let err = check(&[room0, room1], 2, total + 1, 0).unwrap_err();
         assert!(err.contains("weights pack"), "{err}");
@@ -3709,11 +3714,10 @@ mod tests {
         );
         // Qwen4: 21 state buffers (a base a seat, a margin of 16, the zero).
         let qwen4 = Architecture::Qwen4Moe35BA3B;
-        let shape = &qwen4.devices()[0];
         let dims = &crate::architecture::QWEN4_35B_A3B_DIMS;
         assert_eq!(
             kv(qwen4, &sizing, &off),
-            4097 * 16 * 2 * shape.kv_bytes_per_position()
+            4097 * 16 * 2 * dims.row_kv_bytes_per_position()
                 + 21 * dims.state_image_bytes()
                 + 4 * sparse_moe_seat_bytes(dims, &sizing)
         );
@@ -3827,7 +3831,10 @@ mod tests {
         // bytes of RoPE tables.
         let reserve = cuda_device_reserve_bytes(FLASH, &sizing);
         assert_eq!(split_partial_rows(&sizing), 64 * 128);
-        assert_eq!(FLASH.split_partial_row_bytes, 16_640);
+        assert_eq!(
+            crate::architecture::MIMO_V26_FLASH_DIMS.split_partial_row_bytes,
+            16_640
+        );
         assert_eq!(
             reserve,
             (4 << 30)
@@ -3840,7 +3847,11 @@ mod tests {
         );
         assert_eq!(reserve, 16_968_056_832);
         // A sampler row holds an f64 distribution over every id of the head.
-        const { assert!(crate::architecture::MIMO_V26_FLASH.sampler_row_device_bytes >= 152_576 * 8) };
+        const {
+            assert!(
+                crate::architecture::MIMO_V26_FLASH_DIMS.sampler_row_device_bytes >= 152_576 * 8
+            )
+        };
         // Drafting three tokens: per seat 7 sampler rows, 39 rows of 16 KiB
         // (12 of drafter state, 3 + 24 level rows), 32 KiB of step tables,
         // four global page lists of 8,192 entries and 48 bytes of work items
