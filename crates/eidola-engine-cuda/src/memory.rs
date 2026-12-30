@@ -493,12 +493,17 @@ impl HostCounters {
     }
 
     /// The contents of every live allocation (device and host tier alike) holding a byte
-    /// that is not zero, in the order they were made. Called between steps: nothing else
-    /// may be running on the device.
-    pub fn held(&self) -> Vec<Vec<u8>> {
+    /// that is not zero, in the order they were made.
+    ///
+    /// # Safety
+    ///
+    /// Nothing may write the device's memory or its host tier meanwhile: no call of the
+    /// device or of its executor runs on another thread.
+    pub unsafe fn held(&self) -> Vec<Vec<u8>> {
         let live = self.live.lock().expect("the allocations");
         live.values()
-            // SAFETY: a live allocation's own bytes; it leaves the map before it is freed.
+            // SAFETY: a live allocation's own bytes, which leave the map before they are
+            // freed, and which nothing writes meanwhile (the caller's contract).
             .map(|&(addr, bytes)| unsafe {
                 std::slice::from_raw_parts(addr as *const u8, bytes).to_vec()
             })

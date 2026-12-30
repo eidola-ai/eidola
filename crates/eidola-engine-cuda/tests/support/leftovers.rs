@@ -198,13 +198,15 @@ pub fn nothing_is_left<E: Executor>(
         ("the scrub", scrub_all),
     ] {
         let (mut ex, counters) = make();
+        // SAFETY: the executor computes on this thread only, and no call of it is running.
+        let held = || unsafe { counters.held() };
         clear(&mut ex);
-        let new = counters.held();
+        let new = held();
         assert!(!new.is_empty(), "the weights are not zeros");
         used(&mut ex, prompt, other);
-        assert_ne!(counters.held().len(), new.len(), "requests hold memory");
+        assert_ne!(held().len(), new.len(), "requests hold memory");
         clear(&mut ex);
-        let left = counters.held();
+        let left = held();
         assert_eq!(left.len(), new.len(), "after {what}: allocations not zero");
         for (i, (left, new)) in left.iter().zip(&new).enumerate() {
             let at = left.iter().zip(new).position(|(a, b)| a != b);
