@@ -205,8 +205,8 @@ pub fn edit_post(
 }
 
 /// Every post referencing `action_id` **that this reader could follow** — the
-/// reverse index behind source-post highlights, filtered per viewer (task 37's
-/// inbound-exposure decision: "you can see it" and "you can open it" are the
+/// reverse index behind source-post highlights, filtered per viewer
+/// ("you can see it" and "you can open it" are the
 /// same set, so the app never paints a backlink whose click it would refuse).
 /// Same-space backlinks are unaffected, since the reader takes part in the
 /// space they are reading. Pure read.
@@ -220,7 +220,7 @@ pub fn references_to(
     })
 }
 
-/// The agents a reader could grant membership of a space — task 37's grant
+/// The agents a reader could grant membership of a space — the grant
 /// picker. Viewer-scoped in app-core (a space-owned agent is listed only where
 /// the viewer takes part in the space that owns it), so this passes the shared
 /// human, the reader every GUI window acts as. Pure read.
@@ -236,7 +236,7 @@ pub fn list_grantable_agents(
 
 /// Every turn's operational trace in a space — the tool rounds and decline
 /// decisions the post tree collapses out, each anchored to a post the tree
-/// does render (task 34). Pure read.
+/// does render. Pure read.
 pub fn space_traces(
     core: Arc<AppCore>,
     space_id: String,
@@ -251,7 +251,7 @@ pub fn space_traces(
 /// finds the tip that superseded an edited generation in *this* space, its
 /// space opens the window for a genuinely cross-space reference.
 ///
-/// **Membership-gated** (task 37 rule 4): the reader is the shared human, and a
+/// **Membership-gated**: the reader is the shared human, and a
 /// reference into a space they take no part in — an agent's notebook is the one
 /// that exists — refuses with `AppError::NotAParticipant`, which the view
 /// renders as its own notice. The gate lives in app-core, on the read itself,

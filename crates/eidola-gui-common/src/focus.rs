@@ -74,7 +74,7 @@
 //!   `.tab_index(…)` to the element rather than to the tracked handle, where
 //!   gpui reads it, so it is not a tab stop today). The composer is the one
 //!   that matters and it is covered by design rather than by Tab: a space opens
-//!   with it focused, and task 38 routes any printable character to it from
+//!   with it focused, and type-to-compose routes any printable character to it from
 //!   anywhere in the window.
 //!
 //! Fact (2) also governs [`crate::probe::Probe::probe_delegating`], which
@@ -315,7 +315,7 @@ pub fn is_focusable(role: Role) -> bool {
 }
 
 /// Tab-order region indices. Tab order is **explicitly grouped per region**
-/// (Wave A's landmarks are the groups) rather than following paint order:
+/// (the landmarks are the groups) rather than following paint order:
 /// each landmark container declares [`TabRegion::tab_region`], which gives
 /// gpui's tab-stop tree a two-level path — region first, then paint order
 /// within the region. Renumbering a region is one constant here; adding an

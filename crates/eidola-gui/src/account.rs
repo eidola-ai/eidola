@@ -872,7 +872,7 @@ impl Render for AccountView {
                         .id(("account-pool", idx))
                         // Source, amount and humanized expiry are one rendered
                         // line; it is the value, indexed so repeated pools are
-                        // distinguishable by name (S8's repeated-label rule).
+                        // distinguishable by name.
                         .probe_value(
                             format!("settings/account/pool/{idx}"),
                             gpui::Role::Label,

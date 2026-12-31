@@ -1,4 +1,4 @@
-//! The **Agents** settings pane — the shared agent library (task 36).
+//! The **Agents** settings pane — the shared agent library.
 //!
 //! A window-local lens over [`crate::stores::AgentsStore`] (global agents,
 //! refreshed on `Change::Participants`). It is app-level configuration rather

@@ -1,8 +1,8 @@
-//! The inspector's **Participants** section (task 26, wave 26.3) — who is in
+//! The inspector's **Participants** section — who is in
 //! this conversation, and how each of them answers.
 //!
 //! This is where the standalone Participants window went. Per-space
-//! configuration belongs visually inside the space (task 26's decision), and
+//! configuration belongs visually inside the space, and
 //! participants are the per-space setting people actually change, so the roster
 //! sits under [`super::inspector`]'s Space section in the same Settings voice:
 //! quiet section header, ruled rows, label-left/control-right.
@@ -194,7 +194,7 @@ pub(crate) struct ParticipantAdd {
     name_refused: bool,
 }
 
-/// **The sentence a grant has to say** (task 37), for each of the two shapes a
+/// **The sentence a grant has to say**, for each of the two shapes a
 /// candidate comes in.
 ///
 /// A shared agent joins by ordinary membership, and what the reader needs to
@@ -217,7 +217,7 @@ pub(crate) fn grant_statement(
     }
 }
 
-/// The open **"Invite an agent…"** form (task 37's grant): the candidates this
+/// The open **"Invite an agent…"** form: the candidates this
 /// space could give membership to, and — once one is chosen — the sentence that
 /// says what granting it means.
 ///
@@ -322,9 +322,9 @@ impl SpaceView {
     /// Whether this space is some agent's private **notebook** — `None` while
     /// the settings read has not answered.
     ///
-    /// **Flagged, not decided** (task 37): whether an agent may be granted
-    /// observer membership of another agent's notebook is one of the two
-    /// questions the spec leaves to Mike, so this surface takes the
+    /// **Flagged, not decided**: whether an agent may be granted
+    /// observer membership of another agent's notebook is an open
+    /// question, so this surface takes the
     /// conservative reading and offers no *new* door here — app-core's rules
     /// are unchanged either way (`add_global_participant` has never refused a
     /// notebook), so nothing here forecloses the answer. If notebooks turn out
@@ -826,7 +826,7 @@ impl SpaceView {
         cx.notify();
     }
 
-    // -- Sharing (task 36's in-place promotion) ----------------------------
+    // -- Sharing (in-place promotion) ----------------------------
 
     /// Arm the "Share this agent…" confirmation on the open disclosure.
     ///
@@ -1048,7 +1048,7 @@ impl SpaceView {
         cx.notify();
     }
 
-    // -- Inviting an agent (task 37's grant) -------------------------------
+    // -- Inviting an agent (the grant) -------------------------------
 
     /// Open the invite form and start its read. The candidates come from
     /// app-core's viewer-scoped listing, so this surface can only ever offer
@@ -1776,7 +1776,7 @@ impl SpaceView {
         let is_referenced = p.source == ParticipantSource::Referenced;
         let pid = p.id.clone();
         // The reader's name for this participant, never the stored label: the
-        // wire label of the seeded human is `User` (task 64) and this surface's
+        // wire label of the seeded human is `User` and this surface's
         // contract is that display is unchanged. Same rule the post gutter and
         // the footnote rail read, so one window cannot name one person twice.
         let display_name = display_name_for_participant(p.kind, &p.label, cx);

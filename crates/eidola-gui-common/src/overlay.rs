@@ -11,7 +11,7 @@
 //!
 //! Both halves have been forgotten twice, in the same shape: the window's
 //! transparent drag band let a press through to the post scrolled beneath it,
-//! so moving the window dragged out a text selection (task 32); the floating
+//! so moving the window dragged out a text selection; the floating
 //! composer — opaque, and the surface you are *typing into* — let a
 //! drag-select through to the post underneath, which both selected that post
 //! and drove the page's selection-autoscroll, so selecting your own draft

@@ -161,7 +161,7 @@
 //! | `refresh_branch_summaries` — response headers miss the deadline | No checkpoint; the lifecycle reader is released before refund recovery. Failed recovery retains the spend proof for a later sweep | `Wallet` on spend and successful recovery; no summary `Space` emission | `branch_summaries.rs` (`stalled_summary_headers_release_archival_and_a_queued_walk`); `chat_path.rs` (`a_summary_header_timeout_keeps_a_recoverable_spend`) |
 //! | `refresh_branch_summaries` — one **branch summary** committed (the background chore behind a post or a turn; see `summaries`) | A `checkpoint` action authored by the global system participant, carrying the summary text and two `reference` edges (branch root, summarized tip); a regeneration **supersedes** the branch's prior summary within one item | `Space(id)` per committed summary. **No `SpaceIndex`** (nothing was posted); `Record` for the summary's request, attached to no action. A pass that generates nothing — cache hit, no utility model, an unusable answer — emits nothing at all | `branch_summaries.rs` (`a_committed_summary_emits_space`) |
 //!
-//! | `remember` — one **memory block** committed mid-turn (task 35; the turn-scoped tool, see `memory`) | A `memory` action authored by the responding participant in the block's **residence** space, carrying the new contents and (optionally) `reference` edges to the posts it learned from; a revision **supersedes** that block's tip within one item, and a fresh block also inserts its `memory_block` identity row | `Space(residence)` per committed block. **No `SpaceIndex`** (nothing was posted) and **no `Record`** (the tool writes no request row; the round that carried the call writes its own). A refused call — name, size, a name held by a block about another space, or the per-owner block ceiling (which also refuses a hidden block's name at capacity, naming only blocks visible here) — is decided **before any write**: no `memory` action, and nothing emitted beyond the round's own | `agent_memory.rs` (`a_committed_memory_block_emits_space`; the two budget tests pin the zero-trace refusals); `chat_path.rs` (`remember_at_capacity_under_a_hidden_name_is_refused_without_a_trace`) |
+//! | `remember` — one **memory block** committed mid-turn (the turn-scoped tool, see `memory`) | A `memory` action authored by the responding participant in the block's **residence** space, carrying the new contents and (optionally) `reference` edges to the posts it learned from; a revision **supersedes** that block's tip within one item, and a fresh block also inserts its `memory_block` identity row | `Space(residence)` per committed block. **No `SpaceIndex`** (nothing was posted) and **no `Record`** (the tool writes no request row; the round that carried the call writes its own). A refused call — name, size, a name held by a block about another space, or the per-owner block ceiling (which also refuses a hidden block's name at capacity, naming only blocks visible here) — is decided **before any write**: no `memory` action, and nothing emitted beyond the round's own | `agent_memory.rs` (`a_committed_memory_block_emits_space`; the two budget tests pin the zero-trace refusals); `chat_path.rs` (`remember_at_capacity_under_a_hidden_name_is_refused_without_a_trace`) |
 //!
 //! | `spawn_subspace` — an **agent-spawned sub-space minted** (the delegation door; see `subspaces`). One transaction writes the whole room: the `space` row (parent link, the parent's cascade limit and router, born stamped), the owner's `role = 'owner'` membership, each sub-agent's membership with `override_notify_policy = 'all'`, the **brief** as the first post (an agent-authored `brief` action, which is why the space is never pristine), and the capability snapshot | `SpaceIndex` (the Library lists sub-spaces like any other conversation), `Space(sub_id)` (it has a transcript to read) and `Participants` (a roster was written) — one per thing the instantiation wrote, the `create_space` rule. **Nothing about the parent**, which gained nothing. A refusal — a guard, an attenuation check, an ineligible or model-less participant, an anchor the parent does not currently show — rolls back to nothing and emits nothing at all. Every door that acts as the human **on work already in such a room** — `edit_post`, `regenerate`, `respond_stream` — is refused before any write *and before any spend* (`AppError::NotJoined`), so each commits nothing and emits nothing | `subspaces.rs` (`a_spawn_opens_a_titled_room_with_no_human_in_it`; `a_refused_spawn_writes_nothing_at_all` for the zero-trace arm; `a_spawn_cannot_anchor_to_a_superseded_wording` and `subspace_driver.rs`'s `a_spawn_cannot_anchor_to_a_hidden_tip` for the current-post predicate) |
 //! | `post` — the shared human's **first word in a delegated room**, which joins them to it. The membership rides the post's own transaction (`db::PostPlan::join_author`, insert-or-revive on the space's primary key, so a live one is left exactly as it stands) rather than a step in front of it: the roster the models are shown has to be true of the transcript they read, and any gap between the two writes is a window in which a turn can be planned over a post by somebody the roster omits | The post's own writes, plus a `space_participant` row for the human at `role = 'member'` — never `owner`, which is the delegation's structural role | `Space(id)` + `SpaceIndex`? as any post, **plus `Participants` exactly when the membership was written**. A second post into the same room writes no second membership and announces nothing about the roster | `subspaces.rs` (`a_humans_first_post_into_a_subspace_joins_them_to_it`; `the_roster_of_a_delegated_room_names_the_reader_who_joined_it` for the wire bytes the models read) |
@@ -349,7 +349,7 @@
 //! `space_born_with_template_participants` /
 //! `create_space_with_id_emits_space_index_under_the_given_id` tests below.
 //!
-//! **Global agents (task 36).** `promote_participant` is one transaction —
+//! **Global agents.** `promote_participant` is one transaction —
 //! the scope flip (whose pinned `participant_scope` echo cascades onto every
 //! past `action` and `memory_block`), the home space's reference row, and the
 //! agent's notebook space — and emits **`Change::Participants` only**. Not
@@ -359,11 +359,11 @@
 //! (STATE.md's 1:1 variant↔store rule). `add_global_participant` (a shared
 //! agent joining another space) emits `Change::Participants` like the rest of
 //! the membership CRUD — **when the membership changed**: a fresh join, or a
-//! **revive** of one that had left (the join is an insert-or-revive upsert,
-//! task 37 / Codex review PR #280). Re-adding a member that is already live
+//! **revive** of one that had left (the join is an insert-or-revive upsert;
+//! Codex review, PR #280). Re-adding a member that is already live
 //! writes nothing and emits nothing, which is what its idempotence has always
 //! meant; the older wording here claimed the opposite and was never true.
-//! **`grant_space_membership`** (task 37's grant door: give an agent membership
+//! **`grant_space_membership`** (the grant door: give an agent membership
 //! of a space, sharing it first iff the row is still space-owned) is a third
 //! exit point onto the same variant, and the same rule — the promotion branch
 //! emits what `promote_participant` would, the join branch what
@@ -404,7 +404,7 @@
 //! `global_agents.rs`'s `retiring_a_shared_agent_archives_its_notebook_and_keeps_its_trail`
 //! / `retirement_refuses_everything_that_is_not_a_shared_agent`.
 //!
-//! **Orchestration (Participants v1, wave 2).** `submit` = `post` +
+//! **Orchestration (Participants v1).** `submit` = `post` +
 //! `plan_notifications`; `plan_notifications` is a **pure read** (participant +
 //! cascade-depth SELECTs) — **it commits nothing and emits nothing**, so
 //! `submit`'s only emissions are `post`'s (`Space(id)` + `SpaceIndex` on a new
@@ -941,7 +941,7 @@ fn rename_space_no_emit_on_failure() {
 }
 
 // ===========================================================================
-// post() — save a thought without requesting a response (wave 5)
+// post() — save a thought without requesting a response
 //
 // post() is the save side of the save-vs-request split: no credential, no
 // HTTP, so it's exercised directly here rather than through the chat harness.
@@ -1052,9 +1052,9 @@ fn post_requires_no_account_or_credential() {
 }
 
 // ===========================================================================
-// edit_post() — append a generation (human-side collaborative edit, wave 5)
+// edit_post() — append a generation (human-side collaborative edit)
 //
-// Exercises the 5.1 generation machinery end-to-end (supersedes chain +
+// Exercises the generation machinery end-to-end (supersedes chain +
 // item_current resolution): an edit appends a new generation, the default view
 // resolves to it, the prior generation is preserved, and the listing counts the
 // item once (editing does not inflate message_count).
@@ -1167,7 +1167,7 @@ fn edit_post_keeps_tree_position_and_rethreads_replies() {
 }
 
 // ===========================================================================
-// Quoted references (wave 1)
+// Quoted references
 //
 // post_with_references writes ordinal-keyed `relation='reference'` edges
 // (ordinal 0 reserved for the reply edge; references at 1..=N in supplied
@@ -1177,7 +1177,7 @@ fn edit_post_keeps_tree_position_and_rethreads_replies() {
 // ordinals; edit_post_with_removals drops named ordinals (reply not
 // removable). references_to is a pure read (no emissions).
 //
-// Task 37 (cross-space permission model) adds **no exit point**: the
+// The cross-space permission model adds **no exit point**: the
 // membership gate joins the same pre-write validation loop, so a refusal is
 // still a pure error with zero durable trace and no emission, and a permitted
 // reference still rides post's existing emissions. The follow side is a tool
@@ -1194,7 +1194,7 @@ fn post_with_references_writes_ordinal_rows_and_resolves_snippets() {
             .runtime()
             .block_on(core.post("The powerhouse of the cell".into(), None))
             .unwrap();
-        // The seam wave 2 uses: the rendered tree exposes each block's
+        // The seam the GUI's quoting uses: the rendered tree exposes each block's
         // content_block_id, which a ReferenceSpec quotes by byte range.
         let tree = core
             .runtime()

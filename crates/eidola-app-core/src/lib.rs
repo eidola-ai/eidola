@@ -374,7 +374,7 @@ pub struct PromotionOutcome {
     /// from now on.
     pub notebook_space_id: String,
     /// The space the promotion also granted membership of, when the caller
-    /// carried a [`SpaceGrant`] — task 37's "Share this agent **and add it to
+    /// carried a [`SpaceGrant`] — "Share this agent **and add it to
     /// *A* as an observer**". `None` when nothing was granted, and when the
     /// grant named the home space the promotion was joining anyway.
     pub granted_space_id: Option<String>,
@@ -384,7 +384,7 @@ pub struct PromotionOutcome {
 /// pins (`owner` / `member` / `observer`).
 ///
 /// **Descriptive today**: nothing in the turn path, the notify plan, or the
-/// permission model reads it — membership itself is the ACL (task 37), so
+/// permission model reads it — membership itself is the ACL, so
 /// `observer` is what the read-only grant is *called*, not a second gate. It is
 /// spelled as a type anyway so a caller cannot invent a value the CHECK
 /// constraint would refuse at the bottom of a transaction.
@@ -406,9 +406,9 @@ impl MembershipRole {
 }
 
 /// A membership to grant in the **same transaction** as a promotion — the
-/// space-owned half of task 37's blocked-follow → grant → retry loop.
+/// space-owned half of the blocked-follow → grant → retry loop.
 ///
-/// The spec's one-click moment ("Share this agent and add it to *A* as an
+/// The one-click moment ("Share this agent and add it to *A* as an
 /// observer") is two writes, and doing them as two calls is the multi-call
 /// hazard app-core keeps closing: promotion is **one-way**, so a promotion that
 /// lands beside a refused grant leaves the reader with an irreversible change
@@ -419,7 +419,7 @@ pub struct SpaceGrant {
     pub role: MembershipRole,
 }
 
-/// One agent a reader could grant membership of a space (task 37's grant
+/// One agent a reader could grant membership of a space (the grant
 /// picker) — see [`AppCore::list_grantable_agents`].
 #[derive(Clone, Debug)]
 pub struct GrantableAgent {
@@ -436,7 +436,7 @@ pub struct GrantableAgent {
     pub home_space_title: Option<String>,
 }
 
-/// One **global agent** — a shared identity in the agent library (task 36), as
+/// One **global agent** — a shared identity in the agent library, as
 /// the management surface reads it: the agent's own config (there is no
 /// override layer on a global's own row) plus the door to its notebook.
 ///
@@ -514,10 +514,10 @@ pub const DEFAULT_CASCADE_LIMIT: i64 = 4;
 pub struct SpaceSettings {
     /// How many agent replies in a row before `plan_notifications` pauses.
     pub cascade_limit: i64,
-    /// The may-decline router model (task 22); `None` = off, the default.
+    /// The may-decline router model; `None` = off, the default.
     pub router_model: Option<String>,
-    /// The participant this space is the **notebook** of, if it is one (task
-    /// 36). Carried with the space's settings because it is a per-space fact a
+    /// The participant this space is the **notebook** of, if it is one.
+    /// Carried with the space's settings because it is a per-space fact a
     /// surface needs before it can render the roster honestly: that agent's
     /// membership is structural, so no Remove may be offered beside it — an
     /// affordance that could only ever be refused.
@@ -544,7 +544,7 @@ impl Default for SpaceSettings {
 
 /// What a caller believed it was editing when it composed a participant change
 /// — carried into the write so a premise that expired refuses instead of
-/// landing (task 36; Codex review, PR #279).
+/// landing (Codex review, PR #279).
 ///
 /// Liveness is not the whole premise: an editor opened on a **space-owned** row
 /// composes values for that row, and promotion moves the row out from under it.
@@ -558,7 +558,7 @@ pub struct SpaceTemplateInfo {
     pub id: String,
     pub title: String,
     pub cascade_limit: i64,
-    /// The may-decline router model (task 22) copied into every space this
+    /// The may-decline router model copied into every space this
     /// template instantiates. `None` = the feature is off. Set through the
     /// dedicated [`AppCore::set_template_router_model`] rather than
     /// `create_template` / `update_template`, whose signatures stay unchanged.
@@ -1241,8 +1241,8 @@ pub enum ResponseMode {
 /// * `Participant` — an explicit space participant id; its **effective** config
 ///   (COALESCE(override, participant config)) supplies the model and system
 ///   prompt. This is the `submit` → `plan_notifications` → drive path.
-/// * `Model` — a bare/qualified model string (the model-picker compatibility
-///   path the CLI/GUI still use until wave 3): resolved to the space's agent
+/// * `Model` — a bare/qualified model string (what a combined ask, a human's retry and a
+///   regeneration take): resolved to the space's agent
 ///   participant whose effective model matches, **minting** a fresh space-owned
 ///   agent for the model when none matches (documented on
 ///   `Inner::resolve_or_mint_agent_by_model`).
@@ -1290,7 +1290,7 @@ pub enum NotificationPlan {
     /// The turns to drive (possibly empty — nobody's notify policy fired).
     Turns(Vec<PlannedTurn>),
     /// The space's `cascade_limit` was reached at this post: instead of turns,
-    /// a resumable paused marker the wave-3 GUI renders as "cascade limit
+    /// a resumable paused marker the GUI renders as "cascade limit
     /// reached — ask to continue". Explicit asks ([`AppCore::respond_stream`] /
     /// [`AppCore::respond_stream_as`]) bypass this guard entirely.
     Paused { depth: i64, limit: i64 },
@@ -1394,7 +1394,7 @@ pub struct PostBlock {
 /// A non-structural antecedent edge (relation `reference`) of a post: a plain
 /// backlink, an inline quote (carries a `range`), or an embed. The post's
 /// markdown refers to it by ordinal via the `{{ embed N }}` marker (see the
-/// **ordinal convention** on [`ReferenceSpec`]); wave-2 GUI renders these as a
+/// **ordinal convention** on [`ReferenceSpec`]); the GUI renders these as a
 /// footnote-style reference list and builds the editor's embed map from them
 /// via [`PostNode::embed_map`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1552,7 +1552,7 @@ pub(crate) struct AttachedReference {
 }
 
 /// An incoming reference: some current-generation post quoting a range of the
-/// queried action's content. The reverse index behind the wave-2 source-post
+/// queried action's content. The reverse index behind the source-post
 /// highlights ("this passage was quoted") and click-to-navigate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IncomingReference {
@@ -1603,7 +1603,7 @@ pub struct IncomingReference {
     pub space_title: Option<String>,
 }
 
-/// One turn's operational trace, as a space UI discloses it (task 34): the
+/// One turn's operational trace, as a space UI discloses it: the
 /// tool rounds it ran and, when it ended at the agent-side decline checkpoint,
 /// the decision it wrote.
 ///
@@ -1622,7 +1622,7 @@ pub struct PostTrace {
     pub id: String,
     /// The rendered post this trace hangs under:
     /// - a turn that produced an answer → that **inference**'s action id
-    ///   (attribution is the turn's context assembly, per task 33);
+    ///   (attribution is the turn's context assembly);
     /// - a turn that produced none → the **post it answered**, resolved to
     ///   that item's current generation. That is the gap the disclosure exists
     ///   to make visible: a decline, a round-cap exit, a failed loop.
@@ -1655,7 +1655,7 @@ pub enum TraceEntry {
         /// honest rendering of that is "not run", not a blank.
         result: Option<String>,
     },
-    /// The agent declined to respond (task 22's `decision` action).
+    /// The agent declined to respond (a `decision` action).
     Declined {
         action_id: String,
         reason: Option<String>,
@@ -1715,7 +1715,7 @@ fn assemble_post_traces(rows: Vec<db::TraceActionRow>) -> Vec<PostTrace> {
                 // than invent an anchor (it still lives in the Record).
                 let Some(anchor) = anchor else { continue };
                 // The chain root is the turn. A `decision` is not on that chain
-                // (task 22 threads it to the post it declines), so it names its
+                // (it is threaded to the post it declines), so it names its
                 // turn's root explicitly; without that edge it can only be read
                 // as a turn of its own.
                 let key = match row.turn_root.clone() {
@@ -1841,7 +1841,7 @@ pub struct PostNode {
 
 impl PostNode {
     /// The post's embed map — ordinal → quoted markdown — for every reference
-    /// with a resolvable snippet. This is exactly what the wave-2 GUI hands to
+    /// with a resolvable snippet. This is exactly what the GUI hands to
     /// `MarkdownEditorState::set_embeds` so the body's `{{ embed N }}` markers
     /// materialize as quote blocks; references without a snippet (backlinks,
     /// unresolvable ranges) are omitted and their markers degrade to plain
@@ -3076,7 +3076,8 @@ struct Inner {
     /// byte-identical to the pre-tools shape: `prepare_turn` snapshots this
     /// once per turn, and `TurnPrep::request_body` omits the `tools` field
     /// entirely when the snapshot is empty. Consumers register through
-    /// [`AppCore::register_tool`]; tasks 21/22 plug in here.
+    /// [`AppCore::register_tool`]; a turn adds
+    /// its own turn-scoped tools to its snapshot.
     tools: std::sync::RwLock<tools::ToolRegistry>,
     /// Endpoints observed, this process, to reject a request carrying a `tools`
     /// field — see `Inner::model_rejects_tools`.
@@ -6601,7 +6602,7 @@ impl Inner {
 
     /// [`Self::references_to`], filtered to the referring posts
     /// `viewer_participant_id` could actually follow: those in spaces it is a
-    /// member of (task 37's inbound-exposure decision).
+    /// member of.
     ///
     /// Inbound exposure is the reverse direction of rule 3: rule 3 makes a
     /// reference public *within the space that made it*, and says nothing about
@@ -6612,7 +6613,7 @@ impl Inner {
     /// be followed is noise at best.
     ///
     /// Same-space backlinks are unaffected: a viewer is a member of the space
-    /// it is reading, so the wave-2 source highlights see exactly what they saw.
+    /// it is reading, so the source highlights see exactly what they saw.
     async fn references_to_visible_to(
         &self,
         action_id: &str,
@@ -6657,7 +6658,7 @@ impl Inner {
 
     /// Every current-generation post referencing `action_id` (the concrete
     /// generation — references never remap to tips), with the quoted ranges.
-    /// Pure read; the reverse index behind the wave-2 source highlights.
+    /// Pure read; the reverse index behind the source highlights.
     ///
     /// **Unfiltered** — it reports referrers in every space. That is right for
     /// the same-space highlight it was built for; a surface that may show
@@ -6868,7 +6869,7 @@ impl Inner {
     /// for `post(..., references)`. Checks, in order: the antecedent action
     /// exists (any space — references are the schema's cross-space knowledge
     /// mechanism); **`author_participant_id` is a member of the antecedent's
-    /// space** (task 37 rule 1 — you may quote what you can read);
+    /// space** (you may quote what you can read);
     /// range/`content_block_id` pairing (a range requires a block, both range
     /// ends together); the block belongs to the antecedent action; and the byte
     /// range maps honestly onto the block's text ([`quote_snippet`]). Typed
@@ -6886,7 +6887,7 @@ impl Inner {
     /// **A reference may only name a post, and only a post's `text` block**
     /// (PR #261 review). Without that rule the edge is a hole through every
     /// audience boundary the rest of the system maintains: a `tool_call`
-    /// action carries a turn's first-person narration, which task 33 replays
+    /// action carries a turn's first-person narration, which is replayed
     /// to its own author and to nobody else; a `decision`, a `memory` block and
     /// a `checkpoint` summary are likewise not transcript; and a `thinking`
     /// block is a render-side disclosure that both context queries filter out
@@ -7618,7 +7619,7 @@ impl Inner {
     /// "edit this space" for a space-owned row. The complementary "override
     /// here" path (per-membership override, this space only) is the DB
     /// primitive `db::update_space_participant_override` + the COALESCE in
-    /// `db::space_participants`; the GUI affordance for it lands in wave 3.
+    /// `db::space_participants`; the GUI offers it in the space inspector.
     async fn update_space_participant(
         &self,
         participant_id: &str,
@@ -7680,7 +7681,7 @@ impl Inner {
     }
 
     /// Add an existing **global** participant to a space as a member — the
-    /// other half of promotion (task 36), and what makes "one identity, many
+    /// other half of promotion, and what makes "one identity, many
     /// spaces" reachable at all.
     ///
     /// A reference row with NULL overrides, so the agent arrives with exactly
@@ -7688,7 +7689,7 @@ impl Inner {
     /// override surface (`set_space_participant_override`). Idempotent — adding
     /// a member twice is not an error, and re-adding one that left rejoins it.
     ///
-    /// `role` names the membership (task 37's read-only grant is
+    /// `role` names the membership (the read-only grant is
     /// [`MembershipRole::Observer`]); `None` keeps the agent's own default. The
     /// role is descriptive — membership is the ACL, not the role.
     async fn add_global_participant(
@@ -7770,7 +7771,7 @@ impl Inner {
         }
     }
 
-    /// **The grant** (task 37): give `participant_id` membership of `space_id`
+    /// **The grant**: give `participant_id` membership of `space_id`
     /// as `role`, sharing it first if — and only if — it is still space-owned.
     ///
     /// One operation, because "which verb" is a question about a row that
@@ -7867,7 +7868,7 @@ impl Inner {
     }
 
     /// Promote a space-owned agent to a **global** identity — one colleague in
-    /// many conversations (task 36).
+    /// many conversations.
     ///
     /// In place: the same row, the same id, so authorship, provenance and
     /// memory continuity are structural rather than stitched. The mechanics
@@ -7884,7 +7885,7 @@ impl Inner {
     /// that is not a live space-owned agent — so every conceivable "demote"
     /// call is a typed error rather than a partial write.
     ///
-    /// **`persona` promotes what a surface is showing** (task 36; Codex review,
+    /// **`persona` promotes what a surface is showing** (Codex review,
     /// PR #279). The GUI's "Share this agent…" is pressed from inside an open
     /// editor whose fields stay on screen behind the confirmation, so the values
     /// it promotes are the visible ones, not the stored ones. That has to be
@@ -7899,7 +7900,7 @@ impl Inner {
     /// refusal, raced or not, leaves zero trace. Exactly one
     /// `Change::Participants` is emitted either way.
     ///
-    /// **`grant` is task 37's other one-click moment.** The blocked-follow →
+    /// **`grant` is the other one-click moment.** The blocked-follow →
     /// grant → retry loop's middle step, for a space-owned agent, is *promotion
     /// and membership*: "Share this agent and add it to *A* as an observer".
     /// Two calls would be two transactions over a database several windows
@@ -8042,7 +8043,7 @@ impl Inner {
         })
     }
 
-    /// The agents a reader could grant membership of `space_id` — task 37's
+    /// The agents a reader could grant membership of `space_id` — the
     /// grant picker, viewer-scoped like every other read.
     async fn list_grantable_agents(
         &self,
@@ -8089,7 +8090,7 @@ impl Inner {
     }
 
     /// Retire a global agent — the library soft-remove, with its notebook
-    /// archived in the same transaction (task 36).
+    /// archived in the same transaction.
     ///
     /// This is the counterpart to promotion, **not its inverse**: the row keeps
     /// its scope and its id, every past `action` still resolves to it, and its
@@ -8663,7 +8664,7 @@ impl Inner {
     }
 
     /// Save a thought as a `user_input` action **without requesting a
-    /// response** — the save-vs-request split (wave 5). Posting needs no
+    /// response** — the save-vs-request split. Posting needs no
     /// credential and no account; only asking for a response spends.
     ///
     /// Creates the space when `space_id` is `None`, appends the user turn as a
@@ -8732,7 +8733,7 @@ impl Inner {
         // Validate every reference before any write (pure error, no
         // emission). Unlike `reply_to`, a reference may point at an action in
         // ANY space (the schema's cross-space knowledge mechanism) — provided
-        // the author takes part there (task 37 rule 1). The author is the
+        // the author takes part there (you may quote what you can read). The author is the
         // shared "User", which the default template references into every
         // space, so the single-user case is unaffected.
         for spec in references {
@@ -9550,7 +9551,7 @@ impl Inner {
         //
         // Note this gates only the tools *this turn attaches*. A consumer's own
         // `AppCore::register_tool` registrations are untouched — that surface's
-        // wire compatibility is the consumer's call, exactly as task 20 left it.
+        // wire compatibility is the consumer's call.
         // The **map** rides the messages array and is never gated by any of
         // this, so a branched space keeps its whole structural view even where
         // the descend-further affordance is withdrawn.
@@ -9677,7 +9678,7 @@ impl Inner {
             ..
         } = *frame;
 
-        // ---- The turn's participant snapshot (task 64) --------------------
+        // ---- The turn's participant snapshot --------------------
         //
         // Taken **first**, and it is the single authority on what every
         // *current* member of this space is called for the whole turn: the
@@ -9746,7 +9747,7 @@ impl Inner {
             .render_attached_references(conn, &thread, &responder.participant_id, &attached)
             .await?;
 
-        // ---- Thread map (task 21) -----------------------------------------
+        // ---- Thread map -----------------------------------------
         //
         // The spine this turn is being shown: the deduped context action ids,
         // root → the post being answered. Everything hanging off it that the
@@ -9776,12 +9777,10 @@ impl Inner {
         // the backend can carry a `tools` field. A linear space therefore sends
         // no map, no map note and no `tools` field — the affordance appears
         // exactly when there is something to descend into, flips once, and is
-        // byte-stable after. (Task 21 also held that such a turn was
-        // byte-*identical* to pre-task-21; that is history, not an invariant —
-        // see `AGENTS.md` → Thread map.)
+        // byte-stable after.
         let nav_tools = has_map && accepts_tools;
 
-        // ---- Identity and roster (task 64) --------------------------------
+        // ---- Identity and roster --------------------------------
         //
         // A model was never told **which participant it is**, nor who else is
         // in the space: the default charter is "You are a helpful assistant"
@@ -9816,13 +9815,12 @@ impl Inner {
                 .unwrap_or_default(),
         );
         // Gated on the space actually being multi-party: a roster listing two
-        // participants in a linear two-party chat is noise. (Post-task-64 this
-        // is a usefulness judgement, not a byte-identity requirement — see
-        // `AGENTS.md` → "stable-but-larger is fine".)
+        // participants in a linear two-party chat is noise. (This
+        // is a usefulness judgement, not a byte-identity requirement.)
         let roster_block = (has_map || members.len() > 2)
             .then(|| render_roster(&members, &responder.participant_id));
 
-        // ---- Agent memory (task 35) ---------------------------------------
+        // ---- Agent memory ---------------------------------------
         //
         // The whole feature is gated on the process opt-in, so an install that
         // has not enabled it does not even read: no query, no bytes, no
@@ -9843,7 +9841,7 @@ impl Inner {
         };
         let memory_tool = memory_on && accepts_tools;
 
-        // ---- Cross-space discovery (task 36) ------------------------------
+        // ---- Cross-space discovery ------------------------------
         //
         // A **global** agent is one identity in several conversations, and its
         // context is branch-scoped like everyone's — so without this it cannot
@@ -9875,7 +9873,7 @@ impl Inner {
         // line (see `actions_to_upstream_messages`).
         let posts = actions_to_upstream_messages(&context_rows, &responder.participant_id);
 
-        // ---- First-person traces (task 33) --------------------------------
+        // ---- First-person traces --------------------------------
         //
         // A post is the distillation of its trace; the trace is the private
         // record of how the conclusion was reached. So the responder reads its
@@ -9905,8 +9903,8 @@ impl Inner {
         // the server recomputes the identical `chargeable_prompt_tokens` over
         // the identical array and the hold still covers the charge by
         // construction. Neither is persisted as an action — the forensics
-        // doctrine keeps mutable participant config out of the trail (a later
-        // wave may snapshot its hash per turn).
+        // doctrine keeps mutable participant config out of the trail (a hash
+        // of it could still be recorded per turn).
         //
         // The trailing-block notes join the same message, and only when they
         // apply: a two-party linear space carries no trailing message and so
@@ -12472,7 +12470,7 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    /// Drive a **planned auto-response turn** (participant-aware) — the wave-2
+    /// Drive a **planned auto-response turn** (participant-aware) — the
     /// composer path. Streams a response to `target_action_id` **as** the given
     /// `participant_id` (its effective model + system prompt), without posting a
     /// new user turn. This is what a caller runs for each [`PlannedTurn`] a
@@ -12546,7 +12544,7 @@ impl AppCore {
     }
 
     /// The `(item_id, space_id)` a persisted action belongs to (`None` for an
-    /// unknown action). A pure read (no emissions) — the wave-2 GUI resolves a
+    /// unknown action). A pure read (no emissions) — the GUI resolves a
     /// quoted post's location before navigating to it.
     ///
     /// Both halves are load-bearing: references name a **concrete generation**
@@ -12556,7 +12554,7 @@ impl AppCore {
     /// quoted generation instead of mistaking a same-space post for a foreign
     /// one and opening a duplicate window.
     ///
-    /// **This is the human click path of task 37's rule 4, so it is gated like
+    /// **This is the human click path of a follow, so it is gated like
     /// the agent one.** Following a reference is following it whoever does it:
     /// the read answers only for a `viewer_participant_id` that may read the
     /// action's space (`db::may_read_space` — a live member, or any human),
@@ -16316,7 +16314,7 @@ impl AppCore {
 
     /// Every current-generation post referencing `action_id` (the concrete
     /// generation quoted), with the quoted ranges of this action's content —
-    /// the reverse index behind wave-2 source highlights and
+    /// the reverse index behind source highlights and
     /// click-to-navigate. Pure read; emits nothing.
     pub async fn references_to(
         &self,
@@ -16698,8 +16696,8 @@ impl AppCore {
     /// another conversation — the read side of promotion). Idempotent. Emits
     /// [`Change::Participants`].
     ///
-    /// `role` is the membership's name — [`MembershipRole::Observer`] for task
-    /// 37's read-only grant; `None` keeps the agent's own default.
+    /// `role` is the membership's name — [`MembershipRole::Observer`] for the
+    /// read-only grant; `None` keeps the agent's own default.
     pub async fn add_global_participant(
         &self,
         space_id: String,
@@ -16717,7 +16715,7 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    /// **The grant** (task 37): give an agent membership of a space as `role`,
+    /// **The grant**: give an agent membership of a space as `role`,
     /// sharing it first if it is still space-owned — one operation that decides
     /// which from the row it finds, inside its own transaction. This is the
     /// door the invite form uses; see the inner method for why the picker's
@@ -16741,7 +16739,7 @@ impl AppCore {
     }
 
     /// Share a space-owned agent across spaces: promote it to a **global**
-    /// identity, in place (task 36).
+    /// identity, in place.
     ///
     /// The participant keeps its id, its posts, its provenance and its memory
     /// — promotion moves no data. The space it came from keeps it as a member
@@ -16762,7 +16760,7 @@ impl AppCore {
     /// message.
     ///
     /// `grant`, when given, adds the agent to **another** space in the same
-    /// transaction — task 37's "Share this agent and add it to *A* as an
+    /// transaction — "Share this agent and add it to *A* as an
     /// observer", the space-owned arm of the blocked-follow → grant → retry
     /// loop. Promotion is one-way, so the pair may not be two calls: a grant
     /// refused after the promotion committed would leave an irreversible change
@@ -16791,7 +16789,7 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    /// The agents a reader could grant membership of `space_id` — task 37's
+    /// The agents a reader could grant membership of `space_id` — the
     /// grant picker: every live agent that is not already a member, shared ones
     /// (plain membership) and space-owned ones (whose grant is a promotion)
     /// alike.
@@ -16817,7 +16815,7 @@ impl AppCore {
     }
 
     /// The shared **agent library**: every live global agent with its config
-    /// and its notebook space id (task 36). Agents only — the shared human and
+    /// and its notebook space id. Agents only — the shared human and
     /// Eidola-the-system are globals nobody manages. Pure read.
     pub async fn list_global_agents(&self) -> Result<Vec<GlobalAgentInfo>, AppError> {
         let inner = self.inner.clone();
@@ -16971,7 +16969,7 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    // --- may-decline router settings (task 22) --------------------------
+    // --- may-decline router settings --------------------------
 
     /// This space's may-decline router model, or `None` when the feature is
     /// off here (the default).
@@ -17065,8 +17063,8 @@ impl AppCore {
     /// (`None` for empty = off).
     ///
     /// It exists because setting a router is deliberately a *separate* call
-    /// from `create_template` / `update_template` (task 22 keeps their
-    /// signatures free of it), so a caller composing "create, then set the
+    /// from `create_template` / `update_template` (their
+    /// signatures stay free of it), so a caller composing "create, then set the
     /// router" has a window where the create commits and the setter is refused
     /// — a backend disabled or removed while the editor was open. Running this
     /// first turns that into a zero-trace failure, and sharing the real
@@ -20063,7 +20061,7 @@ pub(crate) fn inline_refund(body: &serde_json::Value) -> Option<&serde_json::Val
 /// A turn without tools issues exactly one, so this only ever binds a tool
 /// loop. Eight is deliberately a small fixed constant, not a setting: it caps
 /// the worst-case spend of a single ask at eight holds while leaving ample room
-/// for the multi-hop navigation task 21 has in mind. Reaching it with the model
+/// for the multi-hop navigation the thread-map tools are for. Reaching it with the model
 /// still asking for tools ends the turn with [`AppError::ToolLoop`] — the
 /// rounds that did happen stay persisted, and no half-finished round is passed
 /// off as an answer. The round before the last says so in its results
@@ -21709,12 +21707,13 @@ fn expand_embed_strings(
 /// reached by descending (`read_thread` / `read_post`), which is what the map
 /// is *for*.
 ///
-/// This is the rule the GUI already applies to its own previews
-/// (`space_view::references::strip_embed_blocks`) — "the `{{ embed N }}` marker
-/// is rendered content, never a string a reader should see" — and it degrades
-/// identically: recognition is [`eidola_common::embed::embed_marker_spans`]
-/// narrowed to ordinals that actually resolve, so an unmapped or fence-defused
-/// marker stays the literal text it literally is, on both surfaces.
+/// The GUI applies the same rule where it puts a post into words
+/// (`space_view::spoken::spoken_text`): the `{{ embed N }}` marker is rendered
+/// content, never a string a reader should see. Both degrade identically:
+/// recognition here is [`eidola_common::embed::embed_marker_spans`] narrowed to
+/// ordinals that actually resolve, and the editor's own recognition there is
+/// held to it by a corpus test, so an unmapped or fence-defused marker stays the
+/// literal text it literally is, on both surfaces.
 fn strip_embed_markers(text: &str, embeds: &std::collections::BTreeMap<u64, String>) -> String {
     if embeds.is_empty() {
         return text.to_string();
@@ -21756,7 +21755,7 @@ const HEADER_PROTOCOL_NOTE: &str = "Each message in this conversation begins wit
      reply with your message text only.";
 
 /// Re-name every context row whose author is still a member of the space from
-/// the turn's one participant snapshot (task 64).
+/// the turn's one participant snapshot.
 ///
 /// A turn's reads are not atomic — `get_upstream_context` joins each hop's
 /// effective label at the moment it walks that hop, `db::space_participants` is
@@ -21802,7 +21801,7 @@ fn quoted_label(label: &str) -> String {
     format!("\"{}\"", one_line(label).replace('"', "'"))
 }
 
-/// The identity line (task 64): the one sentence in the system message that
+/// The identity line: the one sentence in the system message that
 /// tells a model **which participant it is**, placed immediately after the
 /// charter and before the notes.
 ///
@@ -21827,7 +21826,7 @@ fn identity_line(label: &str) -> String {
 const ROSTER_INDEPENDENCE_NOTE: &str = "Each participant answers for itself; weigh others' posts \
      on their merits rather than deferring to them.";
 
-/// The roster block (task 64): who is in this conversation, one participant per
+/// The roster block: who is in this conversation, one participant per
 /// line, and which one the reader is.
 ///
 /// Lines carry **label + kind only**. AutoGen's `name: description` shape was
@@ -21837,8 +21836,8 @@ const ROSTER_INDEPENDENCE_NOTE: &str = "Each participant answers for itself; wei
 /// Rendered from the effective participant rows rather than from a labels-only
 /// projection, so the caller's participant **ids** stay reachable at the point
 /// where names are produced — a label is today's only way content refers to a
-/// participant, and it must not become the only way it *can* (task 71's
-/// first-party mentions).
+/// participant, and it must not become the only way it *can* (a first-party
+/// mention would need the id).
 ///
 /// Labels go through [`quoted_label`], the same frame the identity line uses, so
 /// a label carrying a quote cannot blur which bytes are the name.
@@ -21935,7 +21934,7 @@ fn post_byline(item_id: &str, label: &str) -> String {
 /// embedded newline would otherwise inject a second paragraph attributed to
 /// that author.
 ///
-/// **The stamp is absolute, never relative** (task 64). A relative stamp
+/// **The stamp is absolute, never relative**. A relative stamp
 /// ("2 minutes ago") would churn every header on every turn and invalidate the
 /// whole upstream prefix cache each time; an absolute one is written once and
 /// is byte-stable for as long as the post's current generation stands. That is
@@ -23126,7 +23125,7 @@ fn assemble_context_messages(
 /// message per result — byte-for-byte the arrangement
 /// [`TurnPrep::append_tool_round_messages`] built live.
 ///
-/// **First-person traces (task 33).** A trace is the private record of how a
+/// **First-person traces.** A trace is the private record of how a
 /// conclusion was reached, so only the responding participant's own rounds are
 /// ever replayed; the caller supplies exactly its own spine inferences' blocks
 /// (see [`db::assembly_trace_blocks`]).
@@ -23408,7 +23407,7 @@ fn build_post_tree(data: db::SpaceTreeData) -> Vec<PostNode> {
 }
 
 // ---------------------------------------------------------------------------
-// Thread map + navigation snapshot (task 21)
+// Thread map + navigation snapshot
 //
 // `get_upstream_context` scopes a turn to its own branch, so without help the
 // model cannot know that sibling branches exist at all. The thread map is the
@@ -23540,8 +23539,8 @@ struct BranchEntry {
     /// off, unavailable, or has not caught up — the structural entry above is
     /// the always-present fallback, so the map never depends on it.
     summary: Option<String>,
-    /// How many posts in this branch the **responding participant** wrote
-    /// (task 33). `0` renders nothing; anything else adds the
+    /// How many posts in this branch the **responding participant** wrote.
+    /// `0` renders nothing; anything else adds the
     /// `you participated, N posts` segment — the retrieval prompt that tells a
     /// model there is something of its own down there to fetch. Always `0`
     /// when the snapshot has no viewer attached.
@@ -23560,7 +23559,7 @@ struct ForkPoint {
 /// Built once per turn in `prepare_turn` from exactly the same materials the
 /// GUI renders (`db::get_space_tree_data` → [`build_post_tree`]), so there is
 /// one threading path and one rendering path — the navigation tools render
-/// posts through [`with_header`], byte-for-byte the task-19 wire format.
+/// posts through [`with_header`], byte-for-byte the wire format of a post.
 ///
 /// It is also what the navigation tools read: results are a **snapshot** taken
 /// when the turn started (stale-ok, the same contract a file-reading agent
@@ -23652,7 +23651,7 @@ impl ThreadSnapshot {
     }
 
     /// Render this snapshot from one participant's point of view: branch
-    /// entries it posted in say so (task 33). `authors` is post action id →
+    /// entries it posted in say so. `authors` is post action id →
     /// author participant id (`db::post_authors`).
     fn with_viewer(
         mut self,
@@ -23895,8 +23894,8 @@ impl ThreadSnapshot {
             }
             out.push('\n');
             for b in &f.branches {
-                // `you participated, N posts` — the retrieval prompt (task
-                // 33). Off-the-shelf models do not descend unless told there
+                // `you participated, N posts` — the retrieval prompt.
+                // Off-the-shelf models do not descend unless told there
                 // is something of their own to descend to, and the map is the
                 // volatile tail, so a per-participant segment costs no shared
                 // cache.
@@ -23976,8 +23975,8 @@ impl ThreadSnapshot {
     }
 
     /// `read_thread`: a bounded window of the branch rooted at `handle`,
-    /// rendered post-by-post through [`with_header`] — the exact task-19 wire
-    /// format, one rendering path rather than two.
+    /// rendered post-by-post through [`with_header`] — the exact wire
+    /// format of a post, one rendering path rather than two.
     fn render_thread(&self, handle: &str, offset: usize, limit: usize) -> String {
         let Some(&idx) = self.by_handle.get(handle) else {
             return self.unknown_handle(handle);
@@ -26568,8 +26567,7 @@ mod tests {
 
         let core = AppCore::new(config_dir.clone(), data_dir.clone()).unwrap();
         let state = core.config_state();
-        // `auto` (follow the sun) is the shipped default since the
-        // local-inference wave flipped it from `system`.
+        // `auto` (follow the sun) is the shipped default.
         assert_eq!(state.appearance, config::AppearanceSetting::Auto);
         assert_eq!(state.time_of_day_tint, config::TimeOfDayTint::On);
         assert_eq!(state.light_character, config::LightCharacter::Neutral);
@@ -26873,7 +26871,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // Thread map (task 21)
+    // Thread map
     // -----------------------------------------------------------------
 
     /// The creation time every synthetic [`tn`] post carries, so a rendering
@@ -29094,7 +29092,7 @@ mod tests {
         assert_eq!(arguments, [r#"{"limit": 5}"#, "{}", "{}", "{not json"]);
     }
 
-    // --- Trace assembly (task 34) -------------------------------------
+    // --- Trace assembly -------------------------------------
 
     fn trace_row(
         id: &str,
@@ -29206,7 +29204,7 @@ mod tests {
     #[test]
     fn a_replayed_round_stays_with_the_turn_that_ran_it() {
         // A later turn of the same participant replays its own rounds and so
-        // records them in *its* assembly too (task 33). Earliest wins, so the
+        // records them in *its* assembly too. Earliest wins, so the
         // round renders once, under the answer it produced.
         let mut replayed = trace_row(
             "tc1",

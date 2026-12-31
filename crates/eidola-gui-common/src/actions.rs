@@ -43,18 +43,18 @@ actions!(
         /// Library's ⌘L). Singleton, like Settings and Library.
         OpenRecord,
         /// Close the focused window (chat or settings). Bound to ⌘W on
-        /// macOS. Closing the last window does not quit the app, and (since
-        /// task 17 wave 3b) does not even retire it — the Dock icon and menu
+        /// macOS. Closing the last window does not quit the app, and does
+        /// not even retire it — the Dock icon and menu
         /// bar stay, so ⌘N still works.
         CloseWindow,
         /// The app's own ⌘Q. **On macOS with a status item this retires the
         /// app to the background** — every window closes, the Dock indicator
         /// goes, and the process, the status item and the loaded engines keep
-        /// running (task 17 wave 3b). Without a status item, and everywhere
+        /// running. Without a status item, and everywhere
         /// off macOS, it is the full shutdown it has always been. The
         /// decision is `status_item::quit_intent`.
         Quit,
-        /// End the process — the wave-2 teardown, engines included. Raised
+        /// End the process — the full teardown, engines included. Raised
         /// only by the status menu's "Quit Eidola" (which carries its own ⌘Q
         /// key equivalent), because that is the door that means it. Bound to
         /// no keystroke: ⌘Q belongs to [`Quit`].
@@ -78,7 +78,7 @@ actions!(
         /// on the quoted post, so the answer branches where the passage is.
         /// Same registration and greying as [`Quote`].
         QuoteInReply,
-        /// **Quote in Another Conversation…** — the cross-space arm (task 37).
+        /// **Quote in Another Conversation…** — the cross-space arm.
         /// Opens a destination picker over the Library's conversations; the
         /// chosen one is named in a visibility statement the reader confirms,
         /// because quoting *copies* the passage to that audience. Same
@@ -99,7 +99,7 @@ actions!(
         /// Zoom the focused window (macOS Window menu standard).
         Zoom,
         /// Show or hide the focused space window's **inspector** — the
-        /// per-space settings panel that splits the window (task 26). Space
+        /// per-space settings panel that splits the window. Space
         /// menu; ⌥⌘I (the Xcode/Finder convention). Registered per-`SpaceView`
         /// like `CloseWindow`, so macOS greys it when no space window is open;
         /// the space itself carries no visual toggle by design.

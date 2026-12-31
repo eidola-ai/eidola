@@ -284,7 +284,7 @@ impl ParticipantsStore {
         });
     }
 
-    /// **The grant** (task 37): give an agent membership of this space as an
+    /// **The grant**: give an agent membership of this space as an
     /// **observer** — the read-only role the blocked-follow → grant → retry
     /// loop asks for.
     ///
@@ -359,7 +359,7 @@ impl ParticipantsStore {
         });
     }
 
-    /// **Share** a space-owned agent across spaces — task 36's in-place
+    /// **Share** a space-owned agent across spaces — in-place
     /// promotion (`scope: 'space' → 'global'` on the same row), optionally
     /// saving `update` first.
     ///

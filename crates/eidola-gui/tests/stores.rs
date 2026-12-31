@@ -67,7 +67,7 @@ fn backed_stores(cx: &mut TestAppContext) -> (Stores, Backing) {
     (stores, backing)
 }
 
-/// The wave-2 launch-order bug: the first window's model list never loaded
+/// The launch-order bug: the first window's model list never loaded
 /// because a shared `busy` flag let an in-flight startup op (wallet recovery)
 /// drop the model fetch. With one task slot per store and no shared flag, both
 /// start concurrently — neither can starve the other.
@@ -343,7 +343,7 @@ fn wait_for_backends(
 
 /// The space-entity registry's join-existing semantics: two `open` calls for
 /// the same id return the *same* `Space` entity (so two windows on one space
-/// share one transcript + streaming buffer — wave-2 bug 4), while a different
+/// share one transcript + streaming buffer), while a different
 /// id and each `create()` yield distinct entities — two ⌘N windows are two
 /// conversations, each with its own id from birth.
 #[gpui::test]
@@ -574,8 +574,7 @@ fn config_store_circadian_settings_write_through(cx: &mut TestAppContext) {
 
     stores.config.read_with(cx, |c, _| {
         let s = c.state().expect("backed store seeds a snapshot");
-        // `auto` (follow the sun) is the shipped default since the
-        // local-inference wave flipped it from `system`.
+        // `auto` (follow the sun) is the shipped default.
         assert_eq!(s.appearance, AppearanceSetting::Auto, "default");
         assert_eq!(s.time_of_day_tint, TimeOfDayTint::On, "default");
         assert_eq!(s.light_character, LightCharacter::Neutral, "default");
@@ -1407,7 +1406,7 @@ fn a_batch_of_renames_lands_on_a_listing_read_after_all_of_them(cx: &mut TestApp
 }
 
 /// `Change::Participants` fans out to **three** stores, and the agent library
-/// is the third (task 36): a promotion or retirement changes what the library
+/// is the third: a promotion or retirement changes what the library
 /// lists, and an "edit everywhere" changes what a row says. Neither store polls;
 /// the dispatcher is what makes one signal answer for two domains.
 #[gpui::test]

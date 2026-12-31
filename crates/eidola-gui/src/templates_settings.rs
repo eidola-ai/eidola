@@ -17,7 +17,7 @@
 //! space→template projection carries) are listed **read-only**: they belong to
 //! another surface, and no write path here touches them.
 //!
-//! The **router model** (task 22's may-decline router) is a template setting
+//! The **router model** (for the may-decline router) is a template setting
 //! copied into every space the template instantiates. Its default — `None`,
 //! rendered "Off" — is a normal choice, not a degraded one; and because a
 //! remote (`eidola`) router bills an inference on *every* post in those spaces,
@@ -685,7 +685,7 @@ impl TemplatesSettingsView {
         let id_remove = t.id.clone();
         let subject = t.title.clone();
         // Referenced rows carry the *wire* label, and a template references the
-        // seeded human, whose label is `User` (task 64). The reader's name for
+        // seeded human, whose label is `User`. The reader's name for
         // a participant comes from the shared presentation rule, here as
         // everywhere else (Codex review, PR #294).
         let mut names: Vec<String> = t

@@ -92,7 +92,7 @@ impl PostSelection {
     }
 }
 
-/// The open "quote into another conversation" picker (task 37's creation UI).
+/// The open "quote into another conversation" picker.
 ///
 /// It holds the passage, because the reader's selection in the source post is
 /// dropped the moment the quote lands somewhere and because the picker outlives
@@ -133,7 +133,7 @@ const DESTINATION_ROW_H: gpui::Pixels = gpui::px(22.);
 /// list is exactly as tall as its rows.
 const DESTINATION_LIST_MAX_H: gpui::Pixels = gpui::px(220.);
 
-/// **The sentence the creation UI must show** (task 37): what quoting into
+/// **The sentence the creation UI must show**: what quoting into
 /// `title` means, in two facts a reader needs before they do it — who will be
 /// able to read the passage, and that it is a *copy* (references name concrete
 /// generations and are never remapped, so what leaves this conversation is
@@ -958,7 +958,7 @@ impl SpaceView {
     // -- Quote into another conversation ------------------------------------
 
     /// `Edit > Quote in Another Conversation…` — the cross-space arm of the
-    /// quote affordances (task 37's creation UI).
+    /// quote affordances.
     ///
     /// **The mechanism is a destination picker, not a drag**: a quote is a
     /// write into a conversation, so it is chosen from a list of conversations
@@ -1229,7 +1229,7 @@ impl SpaceView {
     /// The destination picker: which conversation to quote into, and — once one
     /// is chosen — **the sentence that says what choosing it means**.
     ///
-    /// The statement is the point of the surface (task 37): references name
+    /// The statement is the point of the surface: references name
     /// concrete generations and are never remapped, so the source space leaks
     /// exactly the bytes deliberately quoted, once — and the person doing the
     /// quoting is the flow-control point. So the destination is named in the
@@ -2322,7 +2322,7 @@ impl SpaceView {
         self.navigate_task = Some(cx.spawn_in(window, async move |this, cx| {
             let located = match rx.await {
                 Ok(Ok(located)) => located,
-                // **The denial the reader is allowed to see** (task 37 rule 4):
+                // **The denial the reader is allowed to see**:
                 // the resolve is membership-gated, so a quote into a
                 // conversation this reader takes no part in refuses here. It is
                 // said in the app's voice and says nothing about that space —
@@ -2414,7 +2414,7 @@ impl SpaceView {
     /// Scroll the page so `node_id` rests near the top of the reading area —
     /// enough to read the quoted passage in place without hunting for it.
     ///
-    /// **Glided, not jumped** (task 46, bug 4): the reader asked to be taken
+    /// **Glided, not jumped**: the reader asked to be taken
     /// somewhere, and the travel is what tells them it is the same conversation
     /// rather than a new page. See [`super::nav::PageGlide`].
     fn scroll_node_into_view(

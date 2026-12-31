@@ -817,8 +817,8 @@ impl RecordView {
     }
 
     /// Open a request's detail from *outside* the window — the deep link a
-    /// space's trace row follows into the raw exchange behind one tool round
-    /// (task 34). Selects the Requests section first, so backing out of the
+    /// space's trace row follows into the raw exchange behind one tool
+    /// round. Selects the Requests section first, so backing out of the
     /// detail lands on the listing the request belongs to.
     pub fn show_request(&mut self, id: String, cx: &mut Context<Self>) {
         self.select_section(RecordSection::Requests, cx);
@@ -1287,7 +1287,7 @@ impl RecordView {
     /// Build the virtualized listing for the current section. The
     /// `uniform_list` closure is a dumb indexer over the precomputed
     /// `display` model: it renders only the visible window of rows, so frame
-    /// work is O(visible) rather than O(loaded) (the wave-2 bug-3 fix).
+    /// work is O(visible) rather than O(loaded).
     /// The current section's roving-focus handle, minted on demand so
     /// `Listing::default()` stays context-free. It is tracked by the **body
     /// wrapper**, the element that carries the `List` role: `uniform_list`

@@ -98,7 +98,7 @@ pub struct Stores {
     /// The space-template registry (the Space Templates settings pane);
     /// refreshed on `Change::Templates`.
     pub templates: Entity<TemplatesStore>,
-    /// The shared **agent library** (the Agents settings pane, task 36) —
+    /// The shared **agent library** (the Agents settings pane) —
     /// global agents with their notebooks; refreshed on `Change::Participants`,
     /// the same signal `participants` answers with a per-space re-list.
     pub agents: Entity<AgentsStore>,

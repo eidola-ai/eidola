@@ -1,11 +1,11 @@
-//! **Agent memory** (task 35) — the second of the three participant layers.
+//! **Agent memory** — the second of the three participant layers.
 //!
 //! 1. **Charter** — who an agent is asked to be: the human's `system_prompt`,
 //!    model and policies. Agents never edit it.
 //! 2. **Memory** — who they have become: agent-owned, self-revised,
 //!    human-inspectable. This module.
 //! 3. **Experience** — what they have lived: the transcript, the traces, the
-//!    Record (task 33's first-person rules).
+//!    Record (replayed to them first-person).
 //!
 //! Keeping the charter and the memory separate is deliberate. The human's
 //! instructions stay authoritative, and the two read as what they are: one is
@@ -15,7 +15,7 @@
 //!
 //! # A block is an item
 //!
-//! Storage mirrors the task-27 branch-summary precedent exactly. A memory block
+//! Storage mirrors the branch-summary precedent exactly. A memory block
 //! is an **item**; each revision is a generation ([`crate::ActionType::Memory`],
 //! superseding the item's tip), so the existing generation machinery supplies
 //! append-only revision history, a diffable trail for the inspector, and —
@@ -35,10 +35,10 @@
 //! owner — the agent — and a scope *label*: `core` (loads wherever the owner
 //! goes) or `space` (loads in its residence only). Scope is addressing, never
 //! co-ownership, which is what makes promoting an agent to a global identity
-//! (task 36) a no-op for its memory. Residence is the space the block is about;
+//! a no-op for its memory. Residence is the space the block is about;
 //! for a space-owned agent that is always the space it is standing in. A
 //! **global** agent's `core` blocks are about no space at all, so they reside
-//! in that agent's private notebook space (task 36) — which is what the
+//! in that agent's private notebook space — which is what the
 //! notebook is for. Residence is decided once, when a block is created, and
 //! never moves: promotion therefore leaves every existing block exactly where
 //! it was, with the label it had.
@@ -61,8 +61,9 @@
 //! # The tool seam
 //!
 //! [`RememberTool`] is **turn-scoped**, attached in `prepare_turn` on top of
-//! the process-registry snapshot — the task-21 navigation-tool precedent rather
-//! than the task-20/22 consumer-registration one. The reason is the same one
+//! the process-registry snapshot — the navigation-tool precedent rather
+//! than the consumer-registration one ([`crate::AppCore::register_tool`]).
+//! The reason is the same one
 //! that reserved those names: a `remember` that is not bound to *this* turn's
 //! responding participant, residence space and thread snapshot is not the tool
 //! the system note promises the model. The process registry's [`Tool`] trait
@@ -420,7 +421,7 @@ pub struct MemoryBlockInfo {
     pub space_id: String,
     pub owner_participant_id: String,
     /// The owner's scope at the time of reading (`global` / `space`) — the
-    /// pinned composite echo, which task 36's promotion carries across every
+    /// pinned composite echo, which promotion carries across every
     /// block via `ON UPDATE CASCADE`. Owner and residence never move; only
     /// this follows.
     pub owner_scope: String,
@@ -593,7 +594,7 @@ impl Inner {
 
         // Where a *new* block lives. A block resides in the space it is about,
         // which for a space-owned agent is always the space it is standing in.
-        // For a **global** agent (task 36) a `core` block is not about any
+        // For a **global** agent a `core` block is not about any
         // space — it travels with the identity — so it resides in that agent's
         // private notebook, which is exactly what the notebook exists for.
         // Everything else, global or not, stays where it was written.

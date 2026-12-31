@@ -595,7 +595,7 @@ impl SpaceView {
     /// Selecting the *target's* path is not enough: an ask on a post that has
     /// already been replied to mints a **new sibling** branch, and the target's
     /// strip stays on the branch it was resting on — the reply then streams
-    /// somewhere the reader can't see (task 46, bug 3). The new leaf does not
+    /// somewhere the reader can't see. The new leaf does not
     /// exist in this frame's tree, so the selection is deferred through
     /// [`SpaceView::pending_select`], which runs after the next frame's
     /// `sync_scrolls` has minted the strip's handle.
@@ -680,8 +680,8 @@ impl SpaceView {
     ///   reader has not been taken anywhere yet, so it settles at the end of
     ///   the branch (`BranchEnd`, which is the end of what was *written* there
     ///   — see [`Self::scroll_to_branch_end`]). Without this the new branch
-    ///   stayed unselected — the very failure the deferral exists to prevent
-    ///   (task 46, bug 3), one frame later. The request's **settle mode is
+    ///   stayed unselected — the very failure the deferral exists to prevent,
+    ///   one frame later. The request's **settle mode is
     ///   kept as it was**: only the node identity forwards, so a request that
     ///   was preserving a parked reader (below) does not become a jump.
     /// - **A reader parked on the leaf** (`selected_turn`, what the last frame
@@ -777,7 +777,7 @@ impl SpaceView {
     /// not the end of the document: by the time a settle runs,
     /// `sync_tail_drafts` may already have docked a fresh composer under the
     /// branch, and its runway is a whole window of speculative space to scroll
-    /// past the last word into (task 46, bug 2 — the same rule tail-following
+    /// past the last word into (the same rule tail-following
     /// obeys, from the same definition).
     pub(crate) fn scroll_to_branch_end(
         &self,

@@ -1,8 +1,8 @@
-//! **Trace visibility** (task 34) — the quiet, subordinate disclosure that
+//! **Trace visibility** — the quiet, subordinate disclosure that
 //! lets a reader audit what a turn actually did without leaving the space.
 //!
-//! Tool rounds ([task 20]), navigation-tool descents (task 21) and decline
-//! decisions (task 22) are persisted as `tool_call` / `tool_result` /
+//! Tool rounds, navigation-tool descents and decline
+//! decisions are persisted as `tool_call` / `tool_result` /
 //! `decision` actions that the post tree deliberately collapses out — they are
 //! not posts. `AppCore::space_traces` is the parallel read that puts them back,
 //! each **anchored to a post the tree already renders**, which is what keeps
@@ -11,7 +11,7 @@
 //! Two anchors, and the difference is the point:
 //!
 //! - a turn that **answered** anchors on its own inference (attribution is the
-//!   turn's context assembly — see task 33), so the disclosure sits under the
+//!   turn's context assembly), so the disclosure sits under the
 //!   post it explains;
 //! - a turn that produced **no post at all** — a decline, a round-cap exit, a
 //!   failed loop — anchors on the post it answered. That is the *gap*: the

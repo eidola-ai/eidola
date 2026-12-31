@@ -1,9 +1,9 @@
-//! **Cross-space discovery** (task 36) — the one thing a global agent needs
+//! **Cross-space discovery** — the one thing a global agent needs
 //! that a space-owned one does not: knowing where else it is.
 //!
 //! A turn's context is branch-scoped and always will be (`get_upstream_context`
-//! sends exactly the thread being answered). Task 21 gave a model the thread
-//! map so it could see the branches of *this* space; promotion makes an agent a
+//! sends exactly the thread being answered). The thread
+//! map lets a model see the branches of *this* space; promotion makes an agent a
 //! colleague in several conversations, and without help it cannot know the
 //! others exist at all. [`ListMySpacesTool`] is the space-level analogue of
 //! `list_branches`: it mirrors the human's Library, bounded by membership.
@@ -15,7 +15,7 @@
 //! nothing else. There is no space id, no filter and no argument a model can
 //! supply to reach a space it is not in; a space it was removed from
 //! (`left_at`) disappears from its view the moment the human removes it. That
-//! is the property task 37 will lean on, so it is enforced by the query rather
+//! is the property cross-space quoting leans on too, so it is enforced by the query rather
 //! than by a check the caller could forget.
 //!
 //! Discovery is deliberately **all** this tool does. It reports what and where,

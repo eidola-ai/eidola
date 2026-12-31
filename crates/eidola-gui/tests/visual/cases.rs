@@ -39,7 +39,7 @@ pub fn register(s: &mut Snapshots) {
 }
 
 // ---------------------------------------------------------------------------
-// Space view — the tree-navigation conversation surface (wave-6)
+// Space view — the tree-navigation conversation surface
 // ---------------------------------------------------------------------------
 
 fn register_space(s: &mut Snapshots) {
@@ -130,7 +130,7 @@ fn register_space(s: &mut Snapshots) {
         },
     );
 
-    // The space inspector (tasks 26.2 + 26.3): the per-space settings panel
+    // The space inspector: the per-space settings panel
     // splitting the window — chrome type beside the paper, with a remote router
     // selected so the mandatory per-call cost copy is in frame, and the
     // Participants section resting below it.
@@ -750,7 +750,7 @@ fn register_updates(s: &mut Snapshots) {
 // Onboarding (chat window empty states)
 // ---------------------------------------------------------------------------
 
-// The standalone onboarding window (wave-6): full-window slides. The first
+// The standalone onboarding window: full-window slides. The first
 // slide (present at rest) shows the prose heading + intro vertically centered in
 // the reading column with the ghost-button CTA at the bottom.
 fn register_onboarding_window(s: &mut Snapshots) {
@@ -1890,7 +1890,7 @@ fn inspector_participants() -> (String, Vec<eidola_app_core::ParticipantInfo>) {
         scope: "global".into(),
         source: eidola_app_core::ParticipantSource::Referenced,
         kind: eidola_app_core::ParticipantKind::Human,
-        // The **wire** label (task 64); the row shows "You".
+        // The **wire** label; the row shows "You".
         label: "User".into(),
         model_ref: None,
         model_notices: Vec::new(),

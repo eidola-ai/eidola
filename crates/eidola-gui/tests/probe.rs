@@ -339,7 +339,7 @@ fn space_window_landmarks_name_conversation_and_map(cx: &mut TestAppContext) {
 // ---------------------------------------------------------------------------
 // Label quality — a probe's label is what a screen reader says, so these
 // assert the *wording*, not just that a probe exists. Every case below is a
-// finding from the task-12a audit (§S8).
+// finding from an accessibility audit.
 // ---------------------------------------------------------------------------
 
 #[gpui::test]
@@ -506,11 +506,11 @@ fn minimap_labels_read_as_prose_not_markdown(cx: &mut TestAppContext) {
 }
 
 // ---------------------------------------------------------------------------
-// Content exposure (wave C) — the tree stops being affordances-only.
+// Content exposure — the tree stops being affordances-only.
 //
 // Everything here asserts the **value** channel as well as the role and name,
 // because the content is the point: a post whose text is absent, a balance
-// nobody can hear, an alert with no message. The audit's §4 rule bounds it —
+// nobody can hear, an alert with no message. One rule bounds it —
 // a value may only be bound to text that has settled.
 // ---------------------------------------------------------------------------
 
@@ -784,7 +784,7 @@ fn a_stale_read_strip_stands_clear_of_the_find_bar(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_streaming_reply_is_not_an_article(cx: &mut TestAppContext) {
-    // The §4 trap: a value bound to streaming text makes assistive technology
+    // The trap: a value bound to streaming text makes assistive technology
     // restart the whole reply on every token. A stream is therefore a
     // group named for its author, with no value, until it settles into a post.
     let _guard = probes_on();
@@ -1588,8 +1588,8 @@ fn assert_probe(
     assert_eq!(entry.label.as_ref(), label, "probe {name:?} label");
 }
 
-/// Assert role, label **and** accessible value — the content channel wave C
-/// added (`aria_value`). A `None` value here means the call site used the plain
+/// Assert role, label **and** accessible value — the content channel
+/// (`aria_value`). A `None` value here means the call site used the plain
 /// `probe`, i.e. the content never reaches assistive technology.
 #[track_caller]
 fn assert_probe_value(
@@ -1893,7 +1893,7 @@ fn space_probes_record_composer_and_band(cx: &mut TestAppContext) {
     probe::set_probes_enabled(false);
 }
 
-/// Task 28: the post context menu is a menu in the a11y tree, and every row
+/// The post context menu is a menu in the a11y tree, and every row
 /// it offers is a probed, driver-clickable `MenuItem`.
 #[gpui::test]
 fn space_context_menu_probes_its_rows(cx: &mut TestAppContext) {
@@ -1958,7 +1958,7 @@ fn space_context_menu_probes_its_rows(cx: &mut TestAppContext) {
     probe::set_probes_enabled(false);
 }
 
-/// Task 29: while a turn waits for its **engine** to warm, the streaming leaf
+/// While a turn waits for its **engine** to warm, the streaming leaf
 /// leads with "Loading model…" — the same quiet line, in the same slot, as
 /// "Thinking…". It is a readout (`Role::Label`), not a control, and it is
 /// keyed on the *correlation*, not on "some model somewhere is loading": the
@@ -5751,7 +5751,7 @@ fn probe_participants() -> (String, Vec<ParticipantInfo>) {
         scope: "global".into(),
         source: eidola_app_core::ParticipantSource::Referenced,
         kind: eidola_app_core::ParticipantKind::Human,
-        // The **wire** label task 64 seeds — every surface that shows this row
+        // The **wire** label the seed writes — every surface that shows this row
         // must map it back to "You" through the shared presentation rule.
         label: "User".into(),
         model_ref: None,
@@ -5791,7 +5791,7 @@ fn probe_participants() -> (String, Vec<ParticipantInfo>) {
 }
 
 /// Open a space window with the inspector open over a space whose membership is
-/// the fixture above — the Participants section's home since wave 26.3.
+/// the fixture above — the Participants section's home.
 fn open_participants_inspector(
     cx: &mut TestAppContext,
 ) -> (AnyWindowHandle, Entity<eidola_gui::space_view::SpaceView>) {
@@ -5906,7 +5906,7 @@ fn space_inspector_a_local_models_updated_notice_names_its_file(cx: &mut TestApp
     cx.update(|cx| eidola_gui::i18n::apply("en", cx));
 }
 
-/// **A notebook's owner carries no Remove** (task 36; Codex review, PR #279).
+/// **A notebook's owner carries no Remove** (Codex review, PR #279).
 ///
 /// A notebook is a real space, so opening one renders its owner as an ordinary
 /// referenced participant. Its membership is structural, though — the space
@@ -6073,10 +6073,10 @@ fn space_inspector_participants_probes_cover_rows_editor_and_add(cx: &mut TestAp
         "a resting row carries no verbs: {names:?}"
     );
 
-    // **The roster names the human the way every other surface does.** Task 64
-    // renamed the seeded human's stored label to `User` so a model is never
+    // **The roster names the human the way every other surface does.** The
+    // seeded human's stored label is `User`, so a model is never
     // told the other participant is "you"; that is a wire representation, and
-    // a surface printing it raw would show the rename to the reader (Codex
+    // a surface printing it raw would show it to the reader (Codex
     // review, PR #294).
     assert_probe(
         &fresh_entries(cx, window),
@@ -6130,7 +6130,7 @@ fn space_inspector_participants_probes_cover_rows_editor_and_add(cx: &mut TestAp
         "space/inspector/participants/editor/system-prompt",
         "space/inspector/participants/editor/notify/human",
         "space/inspector/participants/agent-1/remove",
-        // A space-owned agent is the one that can be shared (task 36).
+        // A space-owned agent is the one that can be shared.
         "space/inspector/participants/agent-1/share",
     ] {
         assert!(
@@ -6249,7 +6249,7 @@ fn probe_templates() -> Vec<SpaceTemplateInfo> {
             referenced: vec![eidola_app_core::TemplateReferencedParticipant {
                 id: eidola_app_core::HUMAN_PARTICIPANT_ID.into(),
                 kind: eidola_app_core::ParticipantKind::Human,
-                // The wire label (task 64); the row must read "You".
+                // The wire label; the row must read "You".
                 label: "User".into(),
                 model_ref: None,
                 system_prompt: Some("Keep me honest.".into()),
@@ -7614,7 +7614,7 @@ fn space_probes_record_footnote_rail_and_highlight_picker(cx: &mut TestAppContex
     );
 }
 
-/// REGRESSION (task 68 + Codex review, PR #292): a footnote row's byline was
+/// REGRESSION (Codex review, PR #292): a footnote row's byline was
 /// resolved *only* against this space's posts, so a cross-space quote — the one
 /// case a reference exists for — lost its author the moment the post persisted.
 /// The draft rail had the name (the picker handed it over), and submitting
@@ -7937,7 +7937,7 @@ fn space_footnote_rail_speaks_a_long_byline_in_full(cx: &mut TestAppContext) {
 
 /// REGRESSION: the Settings window's drag band reserved 44px while every other
 /// window used 36 — purely to fake the top padding the Backends pane lacked.
-/// Once the band began *blocking* the mouse (task 32), that extra strip sat
+/// Once the band began *blocking* the mouse, that extra strip sat
 /// over the pane's first controls and they stopped being clickable. The band
 /// is now the shared `DRAG_BAND_HEIGHT` everywhere and the pane carries its
 /// own title (or, on a detail, its back verb in the title's place), so the
@@ -8169,7 +8169,7 @@ fn space_probes_record_a_disclosure_per_turn(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn keyboard_focus_reveals_a_posts_hover_gated_verbs(cx: &mut TestAppContext) {
-    // Wave B / audit S7. The Edit and Regenerate verbs are hover-gated, and
+    // The Edit and Regenerate verbs are hover-gated, and
     // gpui suppresses hover entirely while the input modality is keyboard — so
     // without a focus-within reveal they are unreachable by exactly the user
     // the keyboard model exists for. Asserted through the probe registry: the
@@ -8636,7 +8636,7 @@ fn entering_compact_affordances_reveals_an_oversized_posts_action(cx: &mut TestA
 
 #[gpui::test]
 fn keyboard_focus_reveals_a_library_rows_verbs(cx: &mut TestAppContext) {
-    // The Library's half of audit S7 — the same rule as a post's action gutter:
+    // The Library's half of the keyboard reveal — the same rule as a post's action gutter:
     // hover-gated verbs must also answer to keyboard focus, because gpui
     // suppresses hover outright while the input modality is keyboard.
     let _guard = probes_on();
@@ -9362,7 +9362,7 @@ fn self_annotating_widgets_opt_out_of_their_own_a11y_nodes() {
 }
 
 // ---------------------------------------------------------------------------
-// The space inspector (task 26.2) — the per-space settings panel. Its rows are
+// The space inspector — the per-space settings panel. Its rows are
 // ordinary probed affordances; the one that has to be exactly right is the
 // router's cost note, which is what discloses per-post billing.
 // ---------------------------------------------------------------------------
@@ -9965,7 +9965,7 @@ fn space_quote_destination_reads_the_index_states_apart(cx: &mut TestAppContext)
     probe::set_probes_enabled(false);
 }
 
-/// The cross-space creation UI and the denied-follow notice (task 37): the
+/// The cross-space creation UI and the denied-follow notice: the
 /// destination picker's rows, the statement the reader must be shown, its two
 /// verbs, and the notice's own dismiss — every one a driver target and an
 /// AccessKit node.
@@ -10192,7 +10192,7 @@ fn space_inspector_invite_list_is_bounded(cx: &mut TestAppContext) {
     probe::set_probes_enabled(false);
 }
 
-/// The grant door (task 37): "Invite an agent…" beside Add, and the form it
+/// The grant door: "Invite an agent…" beside Add, and the form it
 /// opens — whose exit is probed in every state, including the one where the
 /// stub has no backend to list candidates from.
 #[gpui::test]

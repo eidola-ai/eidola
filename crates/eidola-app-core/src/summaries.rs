@@ -1,5 +1,5 @@
 //! **LLM-written branch summaries** — a progressive enhancement over the
-//! structural thread map (task 21's checkpoint 3).
+//! structural thread map.
 //!
 //! The map's structural line (`#handle · author · posts · last activity —
 //! opening line`) is free, deterministic, and **always present**. This module

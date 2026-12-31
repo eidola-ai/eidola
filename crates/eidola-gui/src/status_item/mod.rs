@@ -1,16 +1,14 @@
-//! The macOS status item and the background layer behind it (task 17,
-//! waves 3 and 3b).
+//! The macOS status item and the background layer behind it.
 //!
-//! Wave 2 made the process outlive its windows. Wave 3 gave that process a
-//! face — a menu-bar item that is always there. Wave 3b decided **what the
-//! face is for**, and that decision is the whole of this module's policy.
+//! The process outlives its windows, and this module gives it a
+//! face — a menu-bar item that is always there. **What the
+//! face is for** is the whole of this module's policy.
 //!
 //! ## The model: LM Studio / 1Password, not "menu-bar app"
 //!
-//! Wave 3 flipped `Regular ⇄ Accessory` on the window count: the Dock icon
-//! left when the last window closed. Living with it showed that to be the
-//! wrong call — closing the last window dropped the app out of the Dock *and*
-//! the menu bar, so the reflexive ⌘N landed in whatever app was now
+//! Flipping `Regular ⇄ Accessory` on the window count would be the
+//! wrong call: closing the last window would drop the app out of the Dock *and*
+//! the menu bar, so the reflexive ⌘N would land in whatever app was now
 //! frontmost. So (Mike, 2026-08-03):
 //!
 //! - **While the app is open it is an ordinary macOS app** — `Regular` even
@@ -18,10 +16,10 @@
 //!   menu bar, ⌘N. There is no window-count-driven flip left.
 //! - **⌘Q retires to the background**: close every window, go `Accessory`
 //!   (the Dock indicator goes), and keep the process, the status item, the
-//!   stores, the bus bridge, and — the point of task 17 — the loaded engines
+//!   stores, the bus bridge, and — the point of retiring — the loaded engines
 //!   running. [`retire_to_background`].
 //! - **Full shutdown is the status menu's "Quit Eidola"**, which also carries
-//!   the ⌘Q key equivalent on its own `NSMenuItem`. That is wave 2's
+//!   the ⌘Q key equivalent on its own `NSMenuItem`. That is the full
 //!   teardown path, engines included; it is the only thing that calls
 //!   `cx.quit()`.
 //!
@@ -97,7 +95,7 @@ pub enum QuitIntent {
     /// Close every window and drop to `Accessory`, keeping the process, the
     /// status item, the stores and the loaded engines.
     Retire,
-    /// The wave-2 teardown: engines drained, `cx.quit()`, process gone.
+    /// The full teardown: engines drained, `cx.quit()`, process gone.
     FullShutdown,
 }
 
@@ -268,8 +266,8 @@ impl EngineLine {
 ///   indefinitely — so a `Loaded` row outlives its engine. The registry
 ///   already knows it is gone, so that row is vetoed rather than printed.
 ///
-/// Both are the same scan-versus-registry defect wave 2 fixed on the quit
-/// path, and one rule closes both: membership comes from the registry, names
+/// Both are the same scan-versus-registry defect the quit path has to
+/// avoid, and one rule closes both: membership comes from the registry, names
 /// come from the listing. See [`reconcile`], which also documents why leading
 /// with the registry loses no warming engine.
 ///
@@ -414,10 +412,10 @@ fn listing_lines(state: &LocalModelsState) -> Vec<EngineState> {
 /// Create the status item. Called once at launch, after the action handlers
 /// exist (the menu dispatches them) and before the first window opens.
 ///
-/// A no-op off macOS: Linux tray support is deliberately deferred (see the
-/// task-17 discussion — StatusNotifierItem is fragmented and never
+/// A no-op off macOS: Linux tray support is deliberately deferred
+/// (StatusNotifierItem is fragmented and never
 /// load-bearing there; the long-lived Linux shape is `--windowless` plus the
-/// systemd user unit that wave 2 shipped).
+/// systemd user unit).
 pub fn install(stores: &Stores, opts: &LaunchOptions, cx: &mut App) {
     #[cfg(target_os = "macos")]
     macos::install(stores, opts, cx);

@@ -7,7 +7,7 @@
 //! space is created durably when its window opens. It is created and shared
 //! through [`crate::stores::SpacesStore`]'s registry, so **two windows on the
 //! same space hold the same entity** — a submit/stream in one window appears in the
-//! other, structurally (the wave-2 bug-4 fix).
+//! other, structurally.
 //!
 //! Tasks-as-fields, per the doctrine:
 //!
@@ -153,7 +153,7 @@ pub struct PostBlockSpan {
 /// A single rendered chat row: the persisted post plus the author identity
 /// shown in its gutter, and any reasoning captured for it during streaming.
 ///
-/// The post-tree redesign (wave 5.3) feeds this from [`PostNode`]
+/// The post tree feeds this from [`PostNode`]
 /// (`AppCore::get_space_tree`): the `author` is who the gutter names, and
 /// `action_id` / `item_id` carry the stable post identity the hover
 /// affordances (reply / edit / regenerate) wire to. `message` (role +
@@ -625,7 +625,7 @@ pub struct Space {
     /// so a reload — or the other window on the same space — can't collapse one
     /// under the reader.
     traces_expanded: std::collections::HashSet<String>,
-    /// Quotes handed to this space from **other windows** — task 37's
+    /// Quotes handed to this space from **other windows** — a
     /// cross-space quote creation, in flight.
     ///
     /// A draft is window-local by design (STATE.md: two windows on one space
@@ -1059,7 +1059,7 @@ impl Space {
 
     // -- Cross-space quote handoff -----------------------------------------
 
-    /// Hand this space a quote made in another window (task 37's creation UI),
+    /// Hand this space a quote made in another window,
     /// addressed to the window the sender is presenting (`to`); `None` when the
     /// sender is opening one and there is no window to name yet.
     ///

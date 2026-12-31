@@ -234,10 +234,9 @@ fn fixture_user_post(action_id: &str, text: &str) -> PostNode {
     }
 }
 
-// The persistent participant-indicator system was retired in the wave-5.3
-// post redesign: post identity now lives in each post's own gutter byline
-// (rendered by `post_frame`), not a title-bar band cue. Its two derivation
-// tests were removed with it. Byline content is covered by the post-tree DTO
+// Post identity lives in each post's own gutter byline
+// (rendered by `post_frame`), not a title-bar band cue.
+// Byline content is covered by the post-tree DTO
 // tests (app-core) and the visual snapshots.
 
 #[gpui::test]
@@ -618,7 +617,7 @@ fn library_pencil_begins_rename(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn library_pencil_click_does_not_also_open_row(cx: &mut TestAppContext) {
-    // REGRESSION (wave-4 QA round 2, finding 4): clicking the rename pencil
+    // REGRESSION: clicking the rename pencil
     // sometimes BOTH started the inline rename AND opened the space window — a
     // propagation/phase race. The row records its own pending mouse-down and
     // captures it on the mouse-up *capture* phase (before the button's bubble
@@ -2799,7 +2798,7 @@ fn record_request_detail_exposes_space_link(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn record_frame_work_is_constant_in_loaded_rows(cx: &mut TestAppContext) {
-    // The wave-2 bug-3 fix: with virtualization, the per-frame work (what the
+    // With virtualization, the per-frame work (what the
     // `uniform_list` closure does — render exactly the visible window) must be
     // O(visible), not O(loaded). Load one page, then ten pages, and assert the
     // visible-window render produces the same fixed number of rows in both
@@ -3257,7 +3256,7 @@ fn draw_window(cx: &mut TestAppContext, window: AnyWindowHandle) {
 }
 
 // ---------------------------------------------------------------------------
-// SpaceView — the tree-navigation conversation surface (wave-6).
+// SpaceView — the tree-navigation conversation surface.
 // ---------------------------------------------------------------------------
 
 fn open_space(
@@ -3768,7 +3767,7 @@ fn space_blank_composer_does_not_scroll(cx: &mut TestAppContext) {
     // titlebar, and the composer's slot used to claim a *whole* window under
     // it, so the total came to window + reserve.
     //
-    // The reserve itself is now unconditional (task 40 — a composer-only
+    // The reserve itself is now unconditional (a composer-only
     // notebook needs the same headroom its first post will get, or posting
     // moves the words; see `space_composer_text_sits_where_its_post_will_land`).
     // What keeps this invariant is `standalone_slot_h`: a slot that stands
@@ -3904,7 +3903,7 @@ fn an_inactive_tail_draft_does_not_borrow_an_off_branch_composers_height(cx: &mu
 
 #[gpui::test]
 fn space_composer_text_sits_where_its_post_will_land(cx: &mut TestAppContext) {
-    // REGRESSION (task 40): the composer *becomes* the post, so the words in it
+    // REGRESSION: the composer *becomes* the post, so the words in it
     // must already sit where the post will render them — submitting must not
     // move the text the user just typed.
     //
@@ -3984,8 +3983,8 @@ fn space_composer_text_sits_where_its_post_will_land(cx: &mut TestAppContext) {
 #[gpui::test]
 fn space_reply_draft_text_sits_where_its_post_will_land(cx: &mut TestAppContext) {
     // The same continuity, one post in: a draft replying to an existing post
-    // lays its text out where that reply will render. This one held before task
-    // 40 (a space with posts always had its top reserve) — it is here because
+    // lays its text out where that reply will render. A space
+    // with posts always has its top reserve — this is here because
     // the *rule* is what matters: a docked composer's editor starts
     // `POST_PAD_Y` below its slot top, exactly where a post's body starts below
     // its own, so wherever the slot sits the words don't move when they're
@@ -4624,7 +4623,7 @@ fn space_window_is_named_after_its_space(cx: &mut TestAppContext) {
 }
 
 // ---------------------------------------------------------------------------
-// Separators — the band's Reply-or-Ask menu, and explicit asks (wave 3b).
+// Separators — the band's Reply-or-Ask menu, and explicit asks.
 //
 // The composer's model picker + request panel are gone: who answers (and with
 // what model) is Participants configuration, and explicit asks live on the
@@ -4759,7 +4758,7 @@ fn space_ask_selects_the_new_branch_the_reply_will_stream_in(cx: &mut TestAppCon
     // branch: the streaming leaf is a second child of the target, and the
     // target's strip is resting on the first. Selecting the target's path
     // alone left the strip where it was, so the reply streamed on a branch the
-    // reader never saw (task 46, bug 3) — the ask must select the branch its
+    // reader never saw — the ask must select the branch its
     // own turn lands on.
     let stores = stub_stores_with_agents(cx, "s");
     let (window, view) = open_space(cx, &stores, Some("s".into()));
@@ -4822,7 +4821,7 @@ fn space_ask_selects_the_reply_when_the_turn_lands_before_the_next_render(cx: &m
     // fast (a decline, an immediate refusal, a cached answer) removes its
     // streaming entry and puts the persisted response in its place *before*
     // any frame runs. A selection deferred by streaming-leaf id then names a
-    // node that no longer exists and is dropped: bug 3 again, one frame later.
+    // node that no longer exists and is dropped: the reply unseen again, one frame later.
     // Modelled by doing both in one update — gpui flushes effects, and only
     // then draws, when the outermost update unwinds.
     let stores = stub_stores_with_agents(cx, "s");
@@ -4879,8 +4878,9 @@ fn space_ask_that_lands_pre_render_settles_at_the_end_of_the_answer(cx: &mut Tes
     // that completed before the render is followed onto its *post*, and by the
     // time the request is consumed `sync_tail_drafts` has already docked a
     // fresh composer under it. Settling at the document end then scrolls
-    // straight past the answer into the draft's window of runway: bug 2's
-    // overshoot, reached through bug 3's path. "The end" has one definition —
+    // straight past the answer into the draft's window of runway: the
+    // overshoot a following reader is kept from, reached through an ask.
+    // "The end" has one definition —
     // the end of what was written.
     let stores = stub_stores_with_agents(cx, "s");
     let (window, view) = open_space(cx, &stores, Some("s".into()));
@@ -6867,7 +6867,7 @@ fn space_following_reader_stops_at_the_end_of_the_streamed_content(cx: &mut Test
     // When the stream ends, the finished exchange grows a fresh tail draft — a
     // whole window of empty runway. A reader who was following the tail must
     // come to rest at the end of what was *written*, not be carried down into
-    // the speculative reply below it (task 46, bug 2). The window is real: the
+    // the speculative reply below it. The window is real: the
     // turn runner reloads the tree and re-plans the cascade after its stream
     // entry is gone, so the space is still busy (and the reader still pinned)
     // while `sync_tail_drafts` docks the new composer.
@@ -8920,7 +8920,7 @@ fn space_readonly_selection_sticks_on_noncanonical_post(cx: &mut TestAppContext)
     });
 }
 
-/// REGRESSION (task 32): a press on the transparent title band — the gesture
+/// REGRESSION: a press on the transparent title band — the gesture
 /// that drags the *window* — must not also land in the post scrolled under it.
 /// It did: gpui's hit test reports every hitbox under the cursor, and the band
 /// neither blocked the mouse nor painted after the page, so the press reached
@@ -9059,7 +9059,7 @@ fn participant_labels(stores: &Stores, space: &str, cx: &mut TestAppContext) -> 
 }
 
 /// Open a space window on a real space with the inspector already open — the
-/// Participants section's live surface (wave 26.3).
+/// Participants section's live surface.
 fn open_participants_inspector(
     cx: &mut TestAppContext,
     stores: &Stores,
@@ -9805,7 +9805,7 @@ fn an_empty_name_override_saves_and_a_blank_own_name_is_refused(cx: &mut TestApp
     assert_eq!(reference.base_label, agent.label);
 }
 
-/// The **promote affordance** (task 36): "Share this agent…" on a space-owned
+/// The **promote affordance**: "Share this agent…" on a space-owned
 /// agent's disclosure turns it into a shared identity *in place*.
 ///
 /// Two things are asserted because both are the feature: the verb asks first
@@ -10392,7 +10392,7 @@ fn share_the_seeded_agent(cx: &mut TestAppContext, stores: &Stores, space: &str)
     agent
 }
 
-/// The **Agents pane** end to end (task 36): a shared agent appears in the
+/// The **Agents pane** end to end: a shared agent appears in the
 /// library with its notebook, its editor writes the agent's *own* config (the
 /// edit-everywhere half, which the space it came from then follows), and its
 /// notebook opens as an ordinary space window.
@@ -11338,7 +11338,7 @@ fn spaces_store_create_from_template_surfaces_error(cx: &mut TestAppContext) {
 #[gpui::test]
 fn space_post_fans_out_one_turn_per_planned_responder(cx: &mut TestAppContext) {
     // The composer's Post drives app-core's notification plan: one concurrent
-    // streaming turn per planned responder (wave 3b). Two agents with notify
+    // streaming turn per planned responder. Two agents with notify
     // "to people" → a human post starts two turns at once, each in its own
     // keyed runner. With no account configured every turn fails (typed) — and
     // each failure completes *independently*, leaving the saved post intact
@@ -11414,7 +11414,7 @@ fn space_post_fans_out_one_turn_per_planned_responder(cx: &mut TestAppContext) {
 }
 
 // ---------------------------------------------------------------------------
-// Quoted references (wave 2) — quote creation, the footnote rail, removals,
+// Quoted references — quote creation, the footnote rail, removals,
 // and the source-post highlights.
 // ---------------------------------------------------------------------------
 
@@ -12254,7 +12254,7 @@ fn space_multiple_referencers_open_a_picker(cx: &mut TestAppContext) {
 fn space_navigation_glides_to_its_destination_instead_of_jumping(cx: &mut TestAppContext) {
     // "See in context", a footnote row, a highlight's referencer: every
     // navigation that takes the reader somewhere in *this* space animates the
-    // travel (task 46, bug 4). A jump gives no sense of where you were taken
+    // travel. A jump gives no sense of where you were taken
     // from; the glide carries the intervening page past you. The landing is
     // still exact.
     let stores = stub_stores_with_agents(cx, "s");
@@ -12587,7 +12587,7 @@ fn space_quote_survives_the_round_trip_into_the_ask_path(cx: &mut TestAppContext
     // `reference` edge at ordinal 1 whose snippet resolves — and the post body
     // must carry the matching `{{ embed 1 }}` marker.
     //
-    // That pair is the whole contract the ask path rides on: wave 1's
+    // That pair is the whole contract the ask path rides on: app-core's
     // `prepare_turn` expands exactly the structurally-recognized markers whose
     // ordinals the edges supply, so a marker+edge that agree here is a quote
     // the model will read (upstream expansion itself is pinned in app-core's
@@ -12865,7 +12865,7 @@ fn space_docked_composer_keeps_its_footnote_rail_on_screen(cx: &mut TestAppConte
 }
 
 // ---------------------------------------------------------------------------
-// Post context menus (task 28) — the pointer route to the verbs that already
+// Post context menus — the pointer route to the verbs that already
 // exist on the keyboard and in the Edit menu.
 // ---------------------------------------------------------------------------
 
@@ -13408,7 +13408,7 @@ fn space_composer_drag_is_contained_and_does_not_scroll_the_page(cx: &mut TestAp
     });
 }
 
-// --- Trace visibility (task 34) -----------------------------------------
+// --- Trace visibility -----------------------------------------
 
 /// One turn's tool round, as `AppCore::space_traces` reports it.
 fn trace_tool(name: &str, args: &str, result: Option<&str>, request: Option<&str>) -> TraceEntry {
@@ -13612,7 +13612,7 @@ fn space_change_invalidates_the_trace_index(cx: &mut TestAppContext) {
 }
 
 // ---------------------------------------------------------------------------
-// Wave B — focus and keyboard (task 12)
+// Focus and keyboard
 // ---------------------------------------------------------------------------
 
 /// A fork at `a1`: two branches (`a2`, the spine, and `a3`), the second of
@@ -13921,7 +13921,7 @@ fn space_enter_descends_into_the_posts_affordances_and_escape_climbs_out(cx: &mu
 
     vcx.simulate_keystrokes("down");
     vcx.run_until_parked();
-    // A hover-gated verb is revealed by focus alone (audit S7): gpui suppresses
+    // A hover-gated verb is revealed by focus alone: gpui suppresses
     // hover entirely under keyboard modality, so this is the only way a
     // keyboard user ever sees Edit / Regenerate.
     view.read_with(&vcx, |v, _| {
@@ -14027,7 +14027,7 @@ fn space_escape_yields_to_the_context_menu_before_the_focus_levels(cx: &mut Test
 
 #[gpui::test]
 fn space_typing_jumps_to_the_trailing_draft_without_moving_the_page(cx: &mut TestAppContext) {
-    // Task 38. A printable character with nothing composing starts the tail
+    // Type to compose. A printable character with nothing composing starts the tail
     // draft, applies the character at the end of whatever it already held, and
     // leaves the space's scroll position exactly where the reader put it.
     let stores = stub_stores_with_config(cx);
@@ -14382,8 +14382,9 @@ fn space_typing_consumes_the_press_so_the_platform_cannot_retype_it(cx: &mut Tes
 #[gpui::test]
 fn space_typing_reseeds_the_composers_accessible_value(cx: &mut TestAppContext) {
     // `activate_draft` seeds the accessible value from the draft *as it stood*
-    // — before the character that started the session. The §4 freeze rule
-    // means nothing refreshes a focused composer's value, so a pre-keystroke
+    // — before the character that started the session. A value is
+    // bound only to settled text: nothing refreshes a focused composer's value,
+    // so a pre-keystroke
     // seed sticks until focus leaves.
     let stores = stub_stores_with_config(cx);
     let (window, view) = open_space(cx, &stores, Some("s".into()));
@@ -15428,7 +15429,7 @@ fn space_an_overlay_that_hands_off_focus_does_not_get_it_back(cx: &mut TestAppCo
     });
 }
 
-// App lifecycle — the app outlives its windows (task 17, wave 2).
+// App lifecycle — the app outlives its windows.
 //
 // The quit *policy* is the pure `lifecycle::quit_mode`, unit-tested in the
 // module. What is machine-verifiable here is the window-registry half: with
@@ -15481,7 +15482,7 @@ fn reactivating_with_no_windows_opens_the_door(cx: &mut TestAppContext) {
     assert_eq!(opened.get(), 1, "no window: reactivation opens one");
 }
 
-// Status item + retire-to-the-background (task 17, waves 3 and 3b).
+// Status item + retire-to-the-background.
 //
 // The quit decision itself is the pure `status_item::quit_intent`, unit-tested
 // in the module. What only a real gpui app can answer is what retiring does to
@@ -15807,7 +15808,7 @@ fn reactivating_with_a_window_focuses_it_instead(cx: &mut TestAppContext) {
 }
 
 // ---------------------------------------------------------------------------
-// The space inspector (task 26.2) — the per-space settings panel that splits
+// The space inspector — the per-space settings panel that splits
 // the space window. Its doors are the Space menu item and ⌥⌘I only; the space
 // itself carries no visual toggle.
 // ---------------------------------------------------------------------------
@@ -15977,7 +15978,7 @@ fn space_inspector_title_field_renames_the_space(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn space_inspector_typing_in_a_field_does_not_jump_to_the_composer(cx: &mut TestAppContext) {
-    // Type-to-compose (task 38) treats any printable in the window as "start
+    // Type-to-compose treats any printable in the window as "start
     // the trailing draft" — and it *consumes* the press, so without a guard a
     // character typed into the inspector's title field would land in the
     // composer instead. The scene is one where the jump really would fire: a
@@ -16793,7 +16794,7 @@ fn space_inspector_repaints_when_a_model_catalog_lands(cx: &mut TestAppContext) 
 }
 
 // ---------------------------------------------------------------------------
-// Cross-space references (task 37) — creation, handoff, denied follow
+// Cross-space references — creation, handoff, denied follow
 // ---------------------------------------------------------------------------
 
 #[gpui::test]
@@ -17595,7 +17596,7 @@ fn space_a_denied_follow_says_so_without_naming_the_conversation(cx: &mut TestAp
 fn inspector_inviting_an_agent_from_another_space_shares_it_and_adds_it_here(
     cx: &mut TestAppContext,
 ) {
-    // Task 37's grant, from the surface a reader would use it from: the space
+    // The grant, from the surface a reader would use it from: the space
     // whose privacy the decision is about. The candidate here is a **space-
     // owned** agent from another conversation, so the grant is a share *and* a
     // membership — one core call, so the irreversible half can never land
@@ -18149,7 +18150,7 @@ fn space_arming_a_quote_destination_keeps_the_keyboard_on_the_picker(cx: &mut Te
 fn inspector_a_notebook_offers_no_grant_door(cx: &mut TestAppContext) {
     // A notebook is an agent's private space, and whether an agent may be
     // *granted* observer membership of another agent's notebook is a decision
-    // task 37 deliberately leaves open. Until it is made, the panel offers no
+    // deliberately left open. Until it is made, the panel offers no
     // new door there — app-core's rules are untouched, so nothing is
     // foreclosed either way.
     let (stores, core, _backing, space) = participants_scene(cx);
@@ -18311,7 +18312,7 @@ fn inspector_withholds_the_grant_door_until_the_settings_say_what_this_space_is(
     // question is a **settings read**, and a cell that has not answered is not
     // an answer of "ordinary" — folding the two offered the grant in the window
     // before the read landed, and confirming it succeeds, because app-core
-    // deliberately does not refuse a notebook grant (task 37 left that decision
+    // deliberately does not refuse a notebook grant (that decision is
     // open, which is exactly why the GUI's withholding is the only thing
     // standing between the reader and a notebook's whole history). Codex
     // review, PR #280.

@@ -1,4 +1,4 @@
-//! Agent memory (task 35) on the in-process mock-upstream harness
+//! Agent memory on the in-process mock-upstream harness
 //! (`chat_harness`). The `remember` calls are scripted through
 //! `ChatBehavior::ToolScript`, so every test drives the real turn loop: the
 //! model asks for the tool, the harness executes it, and the next turn reads
@@ -44,7 +44,7 @@ use eidola_app_core::memory::{MAX_MEMORY_BLOCK_BYTES, MAX_MEMORY_BLOCKS, MEMORY_
 const MODEL: &str = "qwen3-8b@ext";
 
 /// The label the minted agent for [`MODEL`] carries (`db::default_agent_label`)
-/// — the subject of the task-64 identity line in every request below.
+/// — the subject of the identity line in every request below.
 const AGENT_LABEL: &str = "Qwen3 8b";
 
 fn run<F>(f: F)
@@ -138,7 +138,7 @@ fn drain(rx: &mut tokio::sync::broadcast::Receiver<ChangeEvent>) -> Vec<Change> 
 }
 
 /// The whole feature is opt-in: with memory off, a turn sends exactly what it
-/// sent before task 35 — no `tools` field, no memory note, no `<memory>`
+/// would without the feature — no `tools` field, no memory note, no `<memory>`
 /// section, not even a read. This is the pin that keeps every existing
 /// pinned-bytes expectation true.
 #[test]
@@ -264,7 +264,7 @@ fn a_second_write_of_a_name_supersedes_rather_than_accumulating() {
 
         // The revision's receipt says so, and the next turn loads one entry.
         // The second turn's follow-up round replays the first turn's round
-        // (traces are first-person, task 33) and then its own receipt.
+        // (traces are first-person) and then its own receipt.
         let bodies = mock.chat_bodies();
         assert_eq!(
             tool_results(&bodies[3]),
