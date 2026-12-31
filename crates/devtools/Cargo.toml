@@ -23,7 +23,7 @@ path = "src/lib.rs"
 
 [dependencies]
 rumdl = "=0.3.4"
-just = "=1.59.0"
+just = "=1.60.0"
 cargo-deny = "=0.22.3"
 
 [workspace]
