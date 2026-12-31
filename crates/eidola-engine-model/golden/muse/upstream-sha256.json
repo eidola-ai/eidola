@@ -1,0 +1,250 @@
+{
+  "nvfp4": {
+    "repository": "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+    "revision": "10be8b0abc62ea899ac715f7d9ad29517b203604",
+    "files": {
+      ".gitattributes": {
+        "size": 1570,
+        "git_sha1": "52373fe24473b1aa44333d318f578ae6bf04b49b",
+        "sha256": "34448b82c17d60fec9b65b1f093c115ddbaadc04beb1b0140b6bfed2e012a930"
+      },
+      "LICENSE": {
+        "size": 11358,
+        "git_sha1": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      },
+      "README.md": {
+        "size": 17607,
+        "git_sha1": "553446c702e16dbd120bed09dcbf1b17202ef9ea",
+        "sha256": "341fc6ee5b4c0e707aac3893b02a668926624e358d8ae3fb81488993ab64b6bf"
+      },
+      "USAGE_POLICY.md": {
+        "size": 5238,
+        "git_sha1": "10bbe6ff834157c48f0edfefa68ce29a50a95e88",
+        "sha256": "d04f6dc1bba1bdef906c089b0e1b773dbdcc2189165f8ee776ba8f54081056af"
+      },
+      "chat_template.jinja": {
+        "size": 17034,
+        "git_sha1": "57cf3bfd886ecc129d2a8e529c76fb7c83942915",
+        "sha256": "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3"
+      },
+      "config.json": {
+        "size": 93229,
+        "git_sha1": "c6965ca6d5fac6c1e44ba7e3eb01ab6fcb0dcd67",
+        "sha256": "9d3946613433099a0ef754071e75d04ffec69cc844d839bd2c91602bc9fa869e"
+      },
+      "generation_config.json": {
+        "size": 178,
+        "git_sha1": "6ab3d6ecf5717aa6b54ba392fdbf2b3cba78ea3f",
+        "sha256": "2d4f50d0d337945659503d0f6398e624cb38b7d43f9efb61272dac9851c6cff9"
+      },
+      "hf_quant_config.json": {
+        "size": 88082,
+        "git_sha1": "5c248eee95dbc7308ec579fdb46bc6dc9cbe91f0",
+        "sha256": "40ee23b2b9371dd31100261f0e070316a8b95f3e7675224fc7716bebe1fc87d8"
+      },
+      "model-00001-of-00005.safetensors": {
+        "size": 4453729620,
+        "sha256": "577b775ce43d7b3d25bc5e4ee0e7d816ec7ad5c0c9228e1381c6c8bb4c426ebc"
+      },
+      "model-00002-of-00005.safetensors": {
+        "size": 4486716256,
+        "sha256": "902df414111bb503977d1f9b37543d4bd4e97790344dfe4729e61f0952cb383d"
+      },
+      "model-00003-of-00005.safetensors": {
+        "size": 4486716240,
+        "sha256": "e7f1b594a42bf44e5777fd34736b5825ce87b7625dbc70d1577d95623d8dfddd"
+      },
+      "model-00004-of-00005.safetensors": {
+        "size": 2243357852,
+        "sha256": "8d18a0b35eaf0d2d4a0cb6d1bc4a5b5642e4659ae7e1e5b275006110d1aa8b4b"
+      },
+      "model-00005-of-00005.safetensors": {
+        "size": 1730909928,
+        "sha256": "331a47e37b049a1bc10e1c37bcc30ae8558046618ec048a491d5fac7f3fad32b"
+      },
+      "model.safetensors.index.json": {
+        "size": 269062,
+        "git_sha1": "4b39a6e059c32f6d79683f84ad928664c9f6bb96",
+        "sha256": "a2fa2095e1b2ee844f0f03075c9672191a03893433689fe7b1b77197707e309a"
+      },
+      "processor_config.json": {
+        "size": 1119,
+        "git_sha1": "07d1d8f85c3e7c4539bf8b4ac2f410a68aeaf48c",
+        "sha256": "784f0c92dc2a04ba1656d5b7f76be180d3d53a28eb20be83d1b11f8bee6849f8"
+      },
+      "qat_quantization_spec.json": {
+        "size": 4126,
+        "git_sha1": "c3c1c395009a20115ce8f4868058bd8264751d07",
+        "sha256": "aac15dad631f6ffce224498f9621789baa22209c10be31049cac835bb39d32bf"
+      },
+      "tokenizer.json": {
+        "size": 28129897,
+        "sha256": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d"
+      },
+      "tokenizer_config.json": {
+        "size": 79967,
+        "git_sha1": "1423a32f774322ffa8d7158c45783a7f3c2bc66a",
+        "sha256": "69a5398d64dd4b539c8dda2cd66a36397950241d6846acd3e24c75ef3586137f"
+      }
+    }
+  },
+  "drafter": {
+    "repository": "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
+    "revision": "29586efd3008f8df8f0c6fd573ec283e3cd85e43",
+    "files": {
+      ".gitattributes": {
+        "size": 1519,
+        "git_sha1": "a6344aac8c09253b3b630fb776ae94478aa0275b",
+        "sha256": "11ad7efa24975ee4b0c3c3a38ed18737f0658a5f75a0a96787b576a78a023361"
+      },
+      "LICENSE": {
+        "size": 11358,
+        "git_sha1": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      },
+      "README.md": {
+        "size": 17584,
+        "git_sha1": "88862d6aebffc65630666e161fd7dcdcf2dd159e",
+        "sha256": "98fd0b062bd5634243d4f2cdd85ef9665f120e8cccc30e0795f36114a1fedddd"
+      },
+      "USAGE_POLICY.md": {
+        "size": 5238,
+        "git_sha1": "10bbe6ff834157c48f0edfefa68ce29a50a95e88",
+        "sha256": "d04f6dc1bba1bdef906c089b0e1b773dbdcc2189165f8ee776ba8f54081056af"
+      },
+      "config.json": {
+        "size": 1473,
+        "git_sha1": "7661cf79ca49ff3ffb973c0d9027e5bad9f75601",
+        "sha256": "f9fc7c8777e92da5c9802b34b0940f57500080cb78f413ac59a867b2c6e45b53"
+      },
+      "hf_quant_config.json": {
+        "size": 333,
+        "git_sha1": "2d7e1a2a31aad8745891337fcd314782b3398ff3",
+        "sha256": "fcb7a7553b54ad019a26b22b97ec0adac44c7144d0504f1f1ff124e17acfb397"
+      },
+      "model.safetensors": {
+        "size": 1870223840,
+        "sha256": "afc273ea55477d3a64e32082ad3b06f4b55004146d4f7e96e4f990eef0a07cfe"
+      },
+      "model.safetensors.index.json": {
+        "size": 9831,
+        "git_sha1": "bc0f1857be5f092c8401b8ca1c2acdaefb37b6e1",
+        "sha256": "0d7703c703be551e4c570f26189fc97e44ab3d14f13a5d4ec10f80feb0c37bc2"
+      }
+    }
+  },
+  "bf16": {
+    "repository": "meta-models/Muse-Glimmer-1.5-30B",
+    "revision": "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+    "files": {
+      ".gitattributes": {
+        "size": 1570,
+        "git_sha1": "52373fe24473b1aa44333d318f578ae6bf04b49b",
+        "sha256": "34448b82c17d60fec9b65b1f093c115ddbaadc04beb1b0140b6bfed2e012a930"
+      },
+      "GETTING_STARTED.md": {
+        "size": 7707,
+        "git_sha1": "ce716bde177fd002d98aec5babc882dafa51464c",
+        "sha256": "72dd5157704a9face1ceb07de48c77264b283911b7d73aed3705e9391d5cf278"
+      },
+      "LICENSE": {
+        "size": 11358,
+        "git_sha1": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      },
+      "README.md": {
+        "size": 17412,
+        "git_sha1": "44bba839d119cfc38d32f2668877636af826da8c",
+        "sha256": "3b95f2f4f54dddb7096d71d6218dcf711b7c1f815610d5baa50c3ec329ca42d6"
+      },
+      "USAGE_POLICY.md": {
+        "size": 5238,
+        "git_sha1": "10bbe6ff834157c48f0edfefa68ce29a50a95e88",
+        "sha256": "d04f6dc1bba1bdef906c089b0e1b773dbdcc2189165f8ee776ba8f54081056af"
+      },
+      "chat_template.jinja": {
+        "size": 17034,
+        "git_sha1": "57cf3bfd886ecc129d2a8e529c76fb7c83942915",
+        "sha256": "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3"
+      },
+      "config.json": {
+        "size": 5179,
+        "git_sha1": "1115488af63bc63522559286f82e36655ed01cbb",
+        "sha256": "31b40c168a3f00c9ad4c4c480733b3329a11223fdd50b95d286350b3098cb30e"
+      },
+      "generation_config.json": {
+        "size": 178,
+        "git_sha1": "6ab3d6ecf5717aa6b54ba392fdbf2b3cba78ea3f",
+        "sha256": "2d4f50d0d337945659503d0f6398e624cb38b7d43f9efb61272dac9851c6cff9"
+      },
+      "model-00001-of-00012.safetensors": {
+        "size": 2689663104,
+        "sha256": "92cbecd24438599fc8600ded73eb185ed89abc1dc4fb92d8613cbc9ae98bdcb9"
+      },
+      "model-00002-of-00012.safetensors": {
+        "size": 5157085800,
+        "sha256": "ad167f48c44a5a82a9e4202f9ec31aa5f6f8a98c8a786f660bfc99e717a2b044"
+      },
+      "model-00003-of-00012.safetensors": {
+        "size": 5275714584,
+        "sha256": "5adc0fc5668e126c84e222d1b317d7a1a4000bc1c25a2b5d70a96d51574a5cdf"
+      },
+      "model-00004-of-00012.safetensors": {
+        "size": 5105266576,
+        "sha256": "eacf17a529b17c5ebfd9b5c7b9811970406bb9b7aace5cc0527de08dbca06223"
+      },
+      "model-00005-of-00012.safetensors": {
+        "size": 5105266600,
+        "sha256": "d8b455f4ab64a11e553226bdfd093a595c17c7c882a02e2de98601aa6d152e39"
+      },
+      "model-00006-of-00012.safetensors": {
+        "size": 5275714656,
+        "sha256": "c3e1a6c1c05831d0a19ecf19bac071d87937295b3c6cd0cdb46a283ca809d5e8"
+      },
+      "model-00007-of-00012.safetensors": {
+        "size": 5105266600,
+        "sha256": "cb1b66d828c1e299b1726532997c6b18efcb9aeeb449c58ad6e1560559a48ee8"
+      },
+      "model-00008-of-00012.safetensors": {
+        "size": 5105266600,
+        "sha256": "6439f7f1a08e990aeecea3b52ae5e90d6ee3e3d55a97d46f0a10272dfa904fdf"
+      },
+      "model-00009-of-00012.safetensors": {
+        "size": 5275714656,
+        "sha256": "33a78917ab1bc81f583bf663fb4f2c70f05b0159f75134b27c43bf3dd75bbdd7"
+      },
+      "model-00010-of-00012.safetensors": {
+        "size": 5105266600,
+        "sha256": "e894e20ca66d8c5af47f05e52884ce558fae2b165b73d3b7734a72794e78af34"
+      },
+      "model-00011-of-00012.safetensors": {
+        "size": 5105266600,
+        "sha256": "97d7399778057b6d313c45b1603c43e6ca27cdc3259c0496c136d56f56557105"
+      },
+      "model-00012-of-00012.safetensors": {
+        "size": 5247940376,
+        "sha256": "afabe749552c201b438c6a9a8d2fddfb5a7cddee03195f4907df1b6ed2eeb43a"
+      },
+      "model.safetensors.index.json": {
+        "size": 132636,
+        "git_sha1": "c705e74bf742efe7c4f610056b7311da20cbc2bf",
+        "sha256": "4f2dfe74a36e18dc6ce8f2a45e9c44eb4bd513d689a37c0c17c0385add651780"
+      },
+      "processor_config.json": {
+        "size": 1119,
+        "git_sha1": "07d1d8f85c3e7c4539bf8b4ac2f410a68aeaf48c",
+        "sha256": "784f0c92dc2a04ba1656d5b7f76be180d3d53a28eb20be83d1b11f8bee6849f8"
+      },
+      "tokenizer.json": {
+        "size": 28129897,
+        "sha256": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d"
+      },
+      "tokenizer_config.json": {
+        "size": 79967,
+        "git_sha1": "1423a32f774322ffa8d7158c45783a7f3c2bc66a",
+        "sha256": "69a5398d64dd4b539c8dda2cd66a36397950241d6846acd3e24c75ef3586137f"
+      }
+    }
+  }
+}
