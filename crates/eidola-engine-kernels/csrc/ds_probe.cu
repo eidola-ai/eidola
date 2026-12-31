@@ -55,11 +55,9 @@ extern "C" __global__ void __launch_bounds__(kThreads)
     case DS_PROBE_SILU32:
       out[0] = w32(ds::silu32(f(in[0])));
       break;
-    case DS_PROBE_SOFTPLUS32: {
-      const float x = f(in[0]);
-      out[0] = w32(ds::is_nan(x) ? x : ds::softplus32(x));
+    case DS_PROBE_SOFTPLUS32:
+      out[0] = w32(ds::softplus32(f(in[0])));
       break;
-    }
     case DS_PROBE_RSQRT32:
       out[0] = w32(ds::rsqrt32(f(in[0])));
       break;

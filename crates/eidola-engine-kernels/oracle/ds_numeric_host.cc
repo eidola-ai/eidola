@@ -78,8 +78,7 @@ const std::map<std::string, float (*)(float)> kUnary = {
     {"exp32", [](float x) { return ds::exp32(x); }},
     {"sigmoid32", [](float x) { return ds::sigmoid32(x); }},
     {"silu32", [](float x) { return ds::silu32(x); }},
-    // The reference refuses a NaN here; the vectors record a NaN.
-    {"softplus32", [](float x) { return ds::is_nan(x) ? x : ds::softplus32(x); }},
+    {"softplus32", [](float x) { return ds::softplus32(x); }},
     {"rsqrt32", [](float x) { return ds::rsqrt32(x); }},
 };
 

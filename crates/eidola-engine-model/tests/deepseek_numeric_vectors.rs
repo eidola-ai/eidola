@@ -137,15 +137,9 @@ const UNARY: [Unary; 8] = [
     ("exp32", exp32),
     ("sigmoid32", sigmoid32),
     ("silu32", silu32),
-    ("softplus32", softplus32_or_nan),
+    ("softplus32", softplus32),
     ("rsqrt32", rsqrt32),
 ];
-
-/// `softplus32` of a NaN is a NaN of unspecified sign and payload; the
-/// vectors record the input NaN there.
-fn softplus32_or_nan(x: f32) -> f32 {
-    if x.is_nan() { x } else { softplus32(x) }
-}
 
 fn fp8_weight(rows: usize, cols: usize, codes: &[u8], scales: &[u8]) -> Fp8Linear {
     Fp8Linear::from_bytes(rows, cols, codes, scales)
@@ -767,6 +761,24 @@ fn generate() -> String {
         0.1,
     ] {
         case(&mut out, "det_ln", &[x.to_bits()]);
+    }
+    // Outside the positive normals: subnormals, zeros, infinities, negatives and NaNs.
+    for bits in [
+        1u64,
+        0x0008_0000_0000_0000,
+        0x000f_ffff_ffff_ffff,
+        0,
+        0x8000_0000_0000_0000,
+        0x8000_0000_0000_0001,
+        0x7ff0_0000_0000_0000,
+        0xfff0_0000_0000_0000,
+        0x7ff0_0000_0000_0001,
+        0x7ff8_0000_0000_0000,
+        0xfff8_0000_0000_1234,
+        (-1.0f64).to_bits(),
+        f64::MIN.to_bits(),
+    ] {
+        case(&mut out, "det_ln", &[bits]);
     }
     for d in [-1i64, 0, 1] {
         for edge in [sqrt2, sqrt2 / 2.0, 1.0] {

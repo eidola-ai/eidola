@@ -13,8 +13,8 @@
 //
 // Values outside what the forward produces keep the reference's behaviour
 // where it is defined (infinite inputs, signed zeros, a NaN cast to a code);
-// `det_ln` and `det_sin_cos` have the reference's preconditions. A NaN result
-// is a NaN of unspecified sign and payload, here as in the reference.
+// `det_sin_cos` has the reference's precondition. A NaN result is a NaN of
+// unspecified sign and payload, here as in the reference.
 #pragma once
 
 #include <cmath>
@@ -412,12 +412,24 @@ DS_FN double det_exp(double x) {
   return p * pow2_f64(ni);
 }
 
-// `numeric::det_ln` of a positive normal f64: `x = m·2^e` with `m` in
-// `(sqrt ½, sqrt 2]`, `s = (m - 1) / (m + 1)`,
-// `ln m = 2s·(1 + s²/3 + … + s²²/23)`, `ln x = e·ln2_hi + (ln m + e·ln2_lo)`.
+// `numeric::det_ln`: `x = m·2^e` with `m` in `(sqrt ½, sqrt 2]`,
+// `s = (m - 1) / (m + 1)`, `ln m = 2s·(1 + s²/3 + … + s²²/23)`,
+// `ln x = e·ln2_hi + (ln m + e·ln2_lo)`. A subnormal is first scaled by 2^54,
+// exactly, and `e` taken back by 54. Outside the domain the result is IEEE's:
+// a NaN for a NaN or a negative, -∞ at zero, +∞ at +∞.
 DS_FN double det_ln(double x) {
-  const uint64_t bits = f64_bits(x);
-  int64_t ei = static_cast<int64_t>((bits >> 52) & 0x7ffu) - 1023;
+  const uint64_t inf = 0x7ff0000000000000ull;
+  uint64_t bits = f64_bits(x);
+  if ((bits << 1) == 0) return f64_from_bits(0xfff0000000000000ull);
+  if (bits == inf) return x;
+  // A NaN of either sign, or a negative.
+  if (bits > inf) return f64_from_bits(0x7ff8000000000000ull);
+  int64_t ei = -1023;
+  if (bits < 0x0010000000000000ull) {
+    bits = f64_bits(x * f64_from_bits(0x4350000000000000ull) /* 2^54 */);
+    ei -= 54;
+  }
+  ei += static_cast<int64_t>((bits >> 52) & 0x7ffu);
   double m = f64_from_bits((bits & 0x000fffffffffffffull) | 0x3ff0000000000000ull);
   if (m > f64_from_bits(0x3ff6a09e667f3bcdull) /* sqrt 2 */) {
     m = m * 0.5;
