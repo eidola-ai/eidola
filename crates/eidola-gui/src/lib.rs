@@ -84,37 +84,69 @@ use crate::stores::Stores;
 use crate::updates::UpdatesView;
 use crate::window_input::WindowInput;
 
+/// The windows there is at most one of.
+#[derive(Clone, Copy)]
+enum Utility {
+    About,
+    Settings,
+    Library,
+    Updates,
+    Record,
+    Onboarding,
+}
+
+impl Utility {
+    const ALL: [Utility; 6] = [
+        Utility::About,
+        Utility::Settings,
+        Utility::Library,
+        Utility::Updates,
+        Utility::Record,
+        Utility::Onboarding,
+    ];
+
+    /// The OS window title, in the active locale.
+    fn title(self, cx: &App) -> gpui::SharedString {
+        match self {
+            Utility::About => i18n::msg::about_window_title(cx),
+            Utility::Settings => i18n::msg::window_title_settings(cx),
+            Utility::Library => i18n::msg::window_title_library(cx),
+            Utility::Updates => i18n::msg::window_title_updates(cx),
+            Utility::Record => i18n::msg::window_title_record(cx),
+            Utility::Onboarding => i18n::msg::onboarding_window_title(cx),
+        }
+    }
+
+    /// What the list of windows to reopen calls it, when a launch brings it
+    /// back.
+    fn restorable(self) -> Option<WindowContent> {
+        match self {
+            Utility::Settings => Some(WindowContent::Settings),
+            Utility::Library => Some(WindowContent::Library),
+            Utility::Record => Some(WindowContent::Record),
+            Utility::About | Utility::Updates | Utility::Onboarding => None,
+        }
+    }
+}
+
 /// Application-scoped state. Stored as a gpui global so action handlers
 /// (which only get `&mut App`) can reach it.
 struct AppGlobal {
     stores: Stores,
-    /// The single About window. Same singleton discipline as
-    /// `settings_window`.
-    about_window: Singleton,
-    /// The single Settings window. Used to enforce the macOS-typical
-    /// singleton: re-invoking `OpenSettings` raises the existing window
-    /// instead of opening another. We don't actively clear this on close —
-    /// `try_focus_existing_singleton` checks the cached id against
-    /// `cx.windows()` each time and self-heals a stale handle.
-    settings_window: Singleton,
+    /// Each [`Utility`] window, at its own place in [`Utility::ALL`]. Asking
+    /// for one that is open raises it instead of opening another
+    /// ([`try_focus_existing`]). A window that closes leaves its handle here;
+    /// the next ask finds it stale and clears it.
+    utilities: [Singleton; Utility::ALL.len()],
     /// The open Settings window's view, weakly, for the same reason as
     /// `record_view`: [`open_account_settings`] has to reach the pane.
     settings_view: Option<gpui::WeakEntity<SettingsView>>,
     /// The gateway whose account [`open_account_settings`] was asked for while
     /// the Settings window was still opening; its opening shows it.
     settings_request: Option<String>,
-    /// The single Library window. Same singleton discipline as
-    /// `settings_window`.
-    library_window: Singleton,
-    /// The single Updates window. Same singleton discipline as
-    /// `settings_window`.
-    updates_window: Singleton,
-    /// The single Record window. Same singleton discipline as
-    /// `settings_window`.
-    record_window: Singleton,
     /// The open Record window's view, weakly. Held beside the handle because
     /// every window's root is a `gpui_component::Root` (see
-    /// [`try_focus_existing_singleton`]), so the view can't be recovered by
+    /// [`try_focus_existing`]), so the view can't be recovered by
     /// downcasting the handle — and a deep link into a *specific* raw exchange
     /// (a space's trace row, task 34) has to reach the view, not just the
     /// window.
@@ -122,9 +154,6 @@ struct AppGlobal {
     /// The raw exchange a deep link asked the Record window for while that
     /// window was still opening; shown as soon as it is open.
     record_request: Option<String>,
-    /// The single onboarding ("Get Started") window. Same singleton
-    /// discipline as `settings_window`.
-    onboarding_window: Singleton,
 }
 
 impl gpui::Global for AppGlobal {}
@@ -174,30 +203,18 @@ impl Singleton {
 }
 
 impl AppGlobal {
-    fn singletons(&mut self) -> [&mut Singleton; 6] {
-        [
-            &mut self.about_window,
-            &mut self.settings_window,
-            &mut self.library_window,
-            &mut self.updates_window,
-            &mut self.record_window,
-            &mut self.onboarding_window,
-        ]
+    fn utility(&mut self, window: Utility) -> &mut Singleton {
+        &mut self.utilities[window as usize]
     }
 
     fn new(stores: Stores) -> Self {
         Self {
             stores,
-            about_window: Singleton::Closed,
-            settings_window: Singleton::Closed,
-            library_window: Singleton::Closed,
-            updates_window: Singleton::Closed,
-            record_window: Singleton::Closed,
+            utilities: Default::default(),
             settings_view: None,
             settings_request: None,
             record_view: None,
             record_request: None,
-            onboarding_window: Singleton::Closed,
         }
     }
 }
@@ -224,7 +241,7 @@ pub fn abandon_window_opens(cx: &mut App) {
     let mut singletons = Vec::new();
     if cx.has_global::<AppGlobal>() {
         let global = cx.global_mut::<AppGlobal>();
-        for slot in global.singletons() {
+        for slot in &mut global.utilities {
             if let Singleton::Opening { .. } = slot {
                 singletons.push(std::mem::take(slot));
             }
@@ -258,16 +275,9 @@ fn windows_opening(cx: &App) -> bool {
     cx.try_global::<Openings>()
         .is_some_and(|o| !o.tasks.is_empty())
         || cx.try_global::<AppGlobal>().is_some_and(|g| {
-            [
-                &g.about_window,
-                &g.settings_window,
-                &g.library_window,
-                &g.updates_window,
-                &g.record_window,
-                &g.onboarding_window,
-            ]
-            .into_iter()
-            .any(|slot| matches!(slot, Singleton::Opening { .. }))
+            g.utilities
+                .iter()
+                .any(|slot| matches!(slot, Singleton::Opening { .. }))
         })
 }
 
@@ -905,7 +915,7 @@ fn install_action_handlers(cx: &mut App) {
 
     cx.on_action(|_: &About, cx: &mut App| {
         // Singleton: raise the existing About window if alive.
-        if try_focus_existing_about(cx) {
+        if try_focus_existing(cx, Utility::About) {
             return;
         }
         open_about_window(cx);
@@ -918,7 +928,7 @@ fn install_action_handlers(cx: &mut App) {
         // we used `cx.spawn` for this and a fast second click could fire
         // the next handler before the spawned task had stored the handle,
         // producing two windows.
-        if try_focus_existing_settings(cx) {
+        if try_focus_existing(cx, Utility::Settings) {
             return;
         }
         open_settings_window(cx, None);
@@ -929,7 +939,7 @@ fn install_action_handlers(cx: &mut App) {
         // the manual-check gesture: the view triggers a fresh check on
         // construction, and raising an existing window re-checks here so
         // the user always gets a live answer.
-        if try_focus_existing_updates(cx) {
+        if try_focus_existing(cx, Utility::Updates) {
             let update = cx.global::<AppGlobal>().stores.update.clone();
             update.update(cx, |s, cx| s.check_now(cx));
             return;
@@ -958,7 +968,7 @@ fn install_action_handlers(cx: &mut App) {
     cx.on_action(|_: &GetStarted, cx: &mut App| {
         // Singleton, like Settings: raise the existing onboarding window if
         // it's still alive, otherwise open a fresh one.
-        if try_focus_existing_onboarding(cx) {
+        if try_focus_existing(cx, Utility::Onboarding) {
             return;
         }
         open_onboarding_window(cx);
@@ -972,7 +982,7 @@ fn install_action_handlers(cx: &mut App) {
         let spaces = cx.global::<AppGlobal>().stores.spaces.clone();
         spaces.update(cx, |s, cx| s.refresh(cx));
 
-        if try_focus_existing_library(cx) {
+        if try_focus_existing(cx, Utility::Library) {
             return;
         }
         open_library_window(cx, None);
@@ -998,7 +1008,7 @@ fn install_action_handlers(cx: &mut App) {
         // Singleton like Settings/Library. The view re-queries the local
         // database on construction and exposes its own Refresh affordance,
         // so raising the existing window needs no extra fetch here.
-        if try_focus_existing_record(cx) {
+        if try_focus_existing(cx, Utility::Record) {
             return;
         }
         open_record_window(cx, None);
@@ -1082,8 +1092,7 @@ fn install_action_handlers(cx: &mut App) {
     // the menu when no window is open, which is the correct behavior.
 }
 
-/// Try to bring an existing singleton window (Settings, Library) forward.
-/// Returns `true` if a live window was raised, `false` otherwise.
+/// Bring an open utility window forward.
 ///
 /// The liveness check matches the cached id against `cx.windows()` — the
 /// authoritative list of live windows. (We can't use the cleaner Zed-style
@@ -1095,15 +1104,11 @@ fn install_action_handlers(cx: &mut App) {
 /// cache.
 ///
 /// A window still opening counts as existing: it comes up key on its own.
-fn try_focus_existing_singleton(
-    cx: &mut App,
-    kind: Option<WindowContent>,
-    slot: impl Fn(&mut AppGlobal) -> &mut Singleton,
-) -> bool {
+fn try_focus_existing(cx: &mut App, utility: Utility) -> bool {
     // Coming back from the background brings every window back, and the one
     // asked for may be among them: it comes back in front.
-    open_windows::restore_with_in_front(cx, kind.as_ref());
-    let handle = match slot(cx.global_mut::<AppGlobal>()) {
+    open_windows::restore_with_in_front(cx, utility.restorable().as_ref());
+    let handle = match cx.global_mut::<AppGlobal>().utility(utility) {
         Singleton::Closed => return false,
         Singleton::Opening { .. } => return true,
         Singleton::Open(handle) => *handle,
@@ -1113,39 +1118,13 @@ fn try_focus_existing_singleton(
         .iter()
         .any(|w| w.window_id() == handle.window_id());
     if !alive {
-        *slot(cx.global_mut::<AppGlobal>()) = Singleton::Closed;
+        *cx.global_mut::<AppGlobal>().utility(utility) = Singleton::Closed;
         return false;
     }
     handle
         .update(cx, |_, window, _| window.activate_window())
         .ok();
     true
-}
-
-fn try_focus_existing_about(cx: &mut App) -> bool {
-    try_focus_existing_singleton(cx, None, |g| &mut g.about_window)
-}
-
-fn try_focus_existing_settings(cx: &mut App) -> bool {
-    try_focus_existing_singleton(cx, Some(WindowContent::Settings), |g| {
-        &mut g.settings_window
-    })
-}
-
-fn try_focus_existing_library(cx: &mut App) -> bool {
-    try_focus_existing_singleton(cx, Some(WindowContent::Library), |g| &mut g.library_window)
-}
-
-fn try_focus_existing_updates(cx: &mut App) -> bool {
-    try_focus_existing_singleton(cx, None, |g| &mut g.updates_window)
-}
-
-fn try_focus_existing_record(cx: &mut App) -> bool {
-    try_focus_existing_singleton(cx, Some(WindowContent::Record), |g| &mut g.record_window)
-}
-
-fn try_focus_existing_onboarding(cx: &mut App) -> bool {
-    try_focus_existing_singleton(cx, None, |g| &mut g.onboarding_window)
 }
 
 /// Edge-to-edge titlebar: macOS extends the content view under the
@@ -1248,38 +1227,15 @@ fn retitle_windows(cx: &mut App) {
     let Some(global) = cx.try_global::<AppGlobal>() else {
         return;
     };
-    let titles = [
-        (
-            global.about_window.handle(),
-            i18n::msg::about_window_title(cx),
-        ),
-        (
-            global.onboarding_window.handle(),
-            i18n::msg::onboarding_window_title(cx),
-        ),
-        (
-            global.library_window.handle(),
-            i18n::msg::window_title_library(cx),
-        ),
-        (
-            global.record_window.handle(),
-            i18n::msg::window_title_record(cx),
-        ),
-        (
-            global.settings_window.handle(),
-            i18n::msg::window_title_settings(cx),
-        ),
-        (
-            global.updates_window.handle(),
-            i18n::msg::window_title_updates(cx),
-        ),
-    ];
-    for (handle, title) in titles {
-        if let Some(handle) = handle {
-            handle
-                .update(cx, |_, window, _| window.set_window_title(&title))
-                .ok();
-        }
+    let open: Vec<_> = Utility::ALL
+        .into_iter()
+        .filter_map(|utility| Some((utility, global.utilities[utility as usize].handle()?)))
+        .collect();
+    for (utility, handle) in open {
+        let title = utility.title(cx);
+        handle
+            .update(cx, |_, window, _| window.set_window_title(&title))
+            .ok();
     }
 }
 
@@ -1292,11 +1248,11 @@ fn open_about_window(cx: &mut App) {
 
     open_singleton(
         cx,
-        |g| &mut g.about_window,
+        Utility::About,
         opts,
         |window, cx| {
             theme::observe_window_appearance(window);
-            window.set_window_title(&i18n::msg::about_window_title(cx));
+            window.set_window_title(&Utility::About.title(cx));
             let view = cx.new(|cx| AboutView::new(window, cx));
             let view = chrome::ChromeRoot::wrap(view.into(), cx);
             cx.new(|cx| chrome::themed_root(view, window, cx))
@@ -1347,12 +1303,11 @@ fn open_then(
     }
 }
 
-/// Open one of [`AppGlobal`]'s singleton windows into its `slot`, which holds
-/// the opening until the window exists. `failed` runs after the slot is
+/// Open a utility window into its slot, which holds the opening until the window exists. `failed` runs after the slot is
 /// emptied.
 fn open_singleton(
     cx: &mut App,
-    slot: fn(&mut AppGlobal) -> &mut Singleton,
+    utility: Utility,
     options: WindowOptions,
     build: impl FnOnce(&mut gpui::Window, &mut App) -> gpui::Entity<Root> + 'static,
     opened: impl FnOnce(WindowHandle<Root>, &mut App) + 'static,
@@ -1363,15 +1318,15 @@ fn open_singleton(
         options,
         build,
         move |handle, cx| {
-            *slot(cx.global_mut::<AppGlobal>()) = Singleton::Open(handle);
+            *cx.global_mut::<AppGlobal>().utility(utility) = Singleton::Open(handle);
             opened(handle, cx);
         },
         move |cx| {
-            *slot(cx.global_mut::<AppGlobal>()) = Singleton::Closed;
+            *cx.global_mut::<AppGlobal>().utility(utility) = Singleton::Closed;
             failed(cx);
         },
     );
-    *slot(cx.global_mut::<AppGlobal>()) = Singleton::Opening { _opening: opening };
+    *cx.global_mut::<AppGlobal>().utility(utility) = Singleton::Opening { _opening: opening };
 }
 
 fn open_main_window(cx: &mut App) {
@@ -1542,12 +1497,12 @@ fn open_library_window(cx: &mut App, saved: Option<&open_windows::Reopen>) {
 
     open_singleton(
         cx,
-        |g| &mut g.library_window,
+        Utility::Library,
         opts,
         move |window, cx| {
             theme::observe_window_appearance(window);
             open_windows::track(WindowContent::Library, None, reopen, window, cx);
-            window.set_window_title(&i18n::msg::window_title_library(cx));
+            window.set_window_title(&Utility::Library.title(cx));
             let view = cx.new(|cx| LibraryView::new(stores, window, cx));
             let view = chrome::ChromeRoot::wrap(view.into(), cx);
             cx.new(|cx| chrome::themed_root(view, window, cx))
@@ -1566,11 +1521,11 @@ fn open_updates_window(cx: &mut App) {
 
     open_singleton(
         cx,
-        |g| &mut g.updates_window,
+        Utility::Updates,
         opts,
         move |window, cx| {
             theme::observe_window_appearance(window);
-            window.set_window_title(&i18n::msg::window_title_updates(cx));
+            window.set_window_title(&Utility::Updates.title(cx));
             let view = cx.new(|cx| UpdatesView::new(stores, window, cx));
             let view = chrome::ChromeRoot::wrap(view.into(), cx);
             cx.new(|cx| chrome::themed_root(view, window, cx))
@@ -1600,12 +1555,12 @@ fn open_record_window(cx: &mut App, saved: Option<&open_windows::Reopen>) {
     let sink = captured.clone();
     open_singleton(
         cx,
-        |g| &mut g.record_window,
+        Utility::Record,
         opts,
         move |window, cx| {
             theme::observe_window_appearance(window);
             open_windows::track(WindowContent::Record, None, reopen, window, cx);
-            window.set_window_title(&i18n::msg::window_title_record(cx));
+            window.set_window_title(&Utility::Record.title(cx));
             let view = cx.new(|cx| RecordView::new(stores, window, cx));
             *sink.borrow_mut() = Some(view.downgrade());
             let view = chrome::ChromeRoot::wrap(view.into(), cx);
@@ -1636,11 +1591,11 @@ pub fn open_record_request(cx: &mut App, request_id: String) {
     if !cx.has_global::<AppGlobal>() {
         return;
     }
-    if !try_focus_existing_record(cx) {
+    if !try_focus_existing(cx, Utility::Record) {
         open_record_window(cx, None);
     }
     let global = cx.global_mut::<AppGlobal>();
-    if let Singleton::Opening { .. } = global.record_window {
+    if let Singleton::Opening { .. } = global.utility(Utility::Record) {
         // Shown by the window as it opens.
         global.record_request = Some(request_id);
         return;
@@ -1662,11 +1617,11 @@ fn open_onboarding_window(cx: &mut App) {
 
     open_singleton(
         cx,
-        |g| &mut g.onboarding_window,
+        Utility::Onboarding,
         opts,
         move |window, cx| {
             theme::observe_window_appearance(window);
-            window.set_window_title(&i18n::msg::onboarding_window_title(cx));
+            window.set_window_title(&Utility::Onboarding.title(cx));
             let view = cx.new(|cx| OnboardingView::new(stores, window, cx));
             let view = chrome::ChromeRoot::wrap(view.into(), cx);
             cx.new(|cx| chrome::themed_root(view, window, cx))
@@ -1693,12 +1648,12 @@ fn open_settings_window(cx: &mut App, saved: Option<&open_windows::Reopen>) {
     let sink = captured.clone();
     open_singleton(
         cx,
-        |g| &mut g.settings_window,
+        Utility::Settings,
         opts,
         move |window, cx| {
             theme::observe_window_appearance(window);
             open_windows::track(WindowContent::Settings, None, reopen, window, cx);
-            window.set_window_title(&i18n::msg::window_title_settings(cx));
+            window.set_window_title(&Utility::Settings.title(cx));
             let view = cx.new(|cx| SettingsView::new(stores, window, cx));
             *sink.borrow_mut() = Some(view.downgrade());
             let view = chrome::ChromeRoot::wrap(view.into(), cx);
@@ -1723,11 +1678,11 @@ pub fn open_account_settings(cx: &mut App, gateway: &str) {
     if !cx.has_global::<AppGlobal>() {
         return;
     }
-    if !try_focus_existing_settings(cx) {
+    if !try_focus_existing(cx, Utility::Settings) {
         open_settings_window(cx, None);
     }
     let global = cx.global_mut::<AppGlobal>();
-    if let Singleton::Opening { .. } = global.settings_window {
+    if let Singleton::Opening { .. } = global.utility(Utility::Settings) {
         // Shown by the window as it opens.
         global.settings_request = Some(gateway.to_string());
         return;
