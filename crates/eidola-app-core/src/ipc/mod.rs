@@ -56,15 +56,20 @@
 //! There is **no raw-database verb, and there never will be**. The surface is a
 //! capability surface: each verb is a typed wrapper over the same [`AppCore`]
 //! method an in-process caller would use, so what has no verb cannot be
-//! reached. Trust-bundle mutation (base URL, hardware roots, trusted
-//! measurements) is deliberately absent — it is the one surface that rewrites
-//! what the client will believe about an enclave, and it stays a same-process
-//! operation until there is a per-client consent layer to gate it. A
-//! backend's transport (`backend.set_transport`), the profile's
-//! (`transport.set_default`) and the SOCKS pool (`socks.*`) are not part of
-//! that bundle: they change the path a request takes, never what is believed
-//! about the enclave at its end, so they are verbs like
-//! `backend.set_enabled`.
+//! reached.
+//!
+//! ## Trust, destinations and secrets
+//!
+//! The verbs reach the trust bundle (`backend.configure_trust`), where prompts
+//! may go (`backend.add`) and the account's secret (`account.credentials`,
+//! `account.export`). The peer is always the profile's own user
+//! ([`listener::admit`]), and any process of that user can already read the
+//! database file, or change it with `eidola` while nothing holds it: these
+//! verbs give it nothing it lacks. A secret crosses only in the [`Secret`] of
+//! the verb that is about it, never in an error, and prints redacted.
+//!
+//! **A socket reachable by anyone else must not serve them**: they are what a
+//! peer check weaker than [`listener::admit`]'s would give away.
 //!
 //! [`AppCore`]: crate::AppCore
 //! [`AppError::DatabaseInUse`]: crate::error::AppError::DatabaseInUse
@@ -299,6 +304,141 @@ pub struct SpacesListResult {
 pub struct AccountFingerprintResult {
     /// `None` when the backend holds no account.
     pub fingerprint: Option<String>,
+}
+
+/// A secret on its way across: an account's, a backend's key or token. It is
+/// plain text in the frame and redacted in `Debug`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(secret: impl Into<String>) -> Self {
+        Self(secret.into())
+    }
+
+    /// The secret itself.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(<redacted>)")
+    }
+}
+
+/// The `end` payload of `profile.defaults`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProfileDefaultsResult {
+    pub template: String,
+    pub model: String,
+}
+
+/// The `end` payload of `account.terms`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AccountTermsResult {
+    /// Empty when the server has no acceptance gate.
+    pub documents: Vec<crate::TermsDocument>,
+}
+
+/// [`crate::TermsAcceptance`] as it travels: where an account stands with the
+/// terms gate, read back from the server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "standing", rename_all = "snake_case")]
+pub enum TermsStanding {
+    Complete,
+    Outstanding {
+        documents: Vec<String>,
+    },
+    /// The server could not be read back; `error` is the failure, rendered.
+    Unknown {
+        error: String,
+    },
+}
+
+impl From<crate::TermsAcceptance> for TermsStanding {
+    fn from(standing: crate::TermsAcceptance) -> Self {
+        match standing {
+            crate::TermsAcceptance::Complete => Self::Complete,
+            crate::TermsAcceptance::Outstanding { documents } => Self::Outstanding { documents },
+            crate::TermsAcceptance::Unknown { error } => Self::Unknown {
+                error: error.to_string(),
+            },
+        }
+    }
+}
+
+/// The `end` payload of `account.enter_setup`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AccountEnterSetupResult {
+    /// Whether a disabled backend was turned on for the setup.
+    pub turned_on: bool,
+}
+
+/// The `end` payload of `account.create`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum AccountCreateOutcome {
+    Created {
+        id: String,
+        created_at: i64,
+        terms: TermsStanding,
+    },
+    /// The server created the account and the profile could not keep it
+    /// ([`AppError::AccountNotSaved`]). An outcome rather than an error
+    /// because the caller must be handed the secret: nothing else holds it.
+    NotSaved {
+        id: String,
+        secret: Secret,
+        terms: TermsStanding,
+        /// Where it was also written, for showing.
+        recovery_file: Option<String>,
+        reason: String,
+    },
+}
+
+impl AccountCreateOutcome {
+    /// What [`crate::AppCore::account_create`] answered.
+    fn of(created: Result<crate::AccountCreateResult, AppError>) -> Result<Self, AppError> {
+        match created {
+            Ok(created) => Ok(Self::Created {
+                id: created.id,
+                created_at: created.created_at,
+                terms: created.terms.into(),
+            }),
+            Err(AppError::AccountNotSaved { account, reason }) => Ok(Self::NotSaved {
+                id: account.account_id,
+                secret: Secret::new(account.secret.expose()),
+                terms: account.terms.into(),
+                recovery_file: account.recovery_file.map(|p| p.display().to_string()),
+                reason,
+            }),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// The `end` payload of `account.credentials`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountCredentialsResult {
+    pub id: String,
+    pub secret: Secret,
+}
+
+/// The `end` payload of `account.export`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AccountExportResult {
+    /// Where it was written, for showing.
+    pub path: String,
+}
+
+/// The `end` payload of `backend.remove`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BackendRemoveResult {
+    /// With `keep_account`, what stays in the profile out of reach.
+    pub kept: Option<crate::backends::BackendHoldings>,
 }
 
 /// The `end` payload of `transport.default`.
@@ -777,9 +917,8 @@ travelling! {
             "UnsupportedRequest",
             serde_json::json!({ "param": refusal.param }),
         ),
-        // The secret never goes on the wire: no IPC door creates an account,
-        // and a socket is not where the only copy of a credential should
-        // travel. `message` names the account.
+        // No error carries a secret. `account.create` hands this one over in
+        // its own answer (`AccountCreateOutcome::NotSaved`).
         AppError::AccountNotSaved { account, reason } => (
             "AccountNotSaved",
             serde_json::json!({
@@ -1564,6 +1703,77 @@ mod tests {
                 }),
             }),
             Call::from(verb::SocksRefresh {}),
+            Call::from(verb::ProfileDefaults {}),
+            Call::from(verb::BackendTrust { id: "b".into() }),
+            Call::from(verb::BackendEngineTrust { id: "b".into() }),
+            Call::from(verb::BackendConfigureTrust {
+                id: "b".into(),
+                update: crate::TrustUpdate {
+                    base_url: Some(crate::Override::Set("https://b".into())),
+                    domain_separator: Some(crate::Override::Clear),
+                    ..Default::default()
+                },
+            }),
+            Call::from(verb::BackendAdd {
+                id: "b".into(),
+                kind: crate::BackendKind::OpenAi,
+                display_name: "B".into(),
+                base_url: Some("https://b".into()),
+                api_key: Some(Secret::new("k")),
+                model_overrides: Some(vec!["m".into()]),
+            }),
+            Call::from(verb::BackendAddEngine {
+                id: "b".into(),
+                display_name: "B".into(),
+                base_url: "https://b".into(),
+            }),
+            Call::from(verb::BackendRemove {
+                id: "b".into(),
+                keep_account: true,
+            }),
+            Call::from(verb::BackendRestore { id: "b".into() }),
+            Call::from(verb::BackendSetToken {
+                id: "b".into(),
+                token: Some(Secret::new("t")),
+            }),
+            Call::from(verb::AccountTerms { backend: None }),
+            Call::from(verb::AccountAcceptTerms {
+                documents: vec![crate::TermsDocument {
+                    document: "t".into(),
+                    version: 1,
+                    url: "u".into(),
+                    sha256: "h".into(),
+                }],
+                backend: None,
+            }),
+            Call::from(verb::AccountEnterSetup {
+                backend: Some("b".into()),
+            }),
+            Call::from(verb::AccountLeaveSetup { backend: None }),
+            Call::from(verb::AccountCreate {
+                documents: vec![crate::TermsDocument {
+                    document: "t".into(),
+                    version: 1,
+                    url: "u".into(),
+                    sha256: "h".into(),
+                }],
+                backend: None,
+            }),
+            Call::from(verb::AccountLink {
+                id: "a".into(),
+                secret: Secret::new("s"),
+                backend: None,
+            }),
+            Call::from(verb::AccountReset { backend: None }),
+            Call::from(verb::AccountCredentials { backend: None }),
+            Call::from(verb::AccountExport {
+                path: Some("/f".into()),
+                backend: None,
+            }),
+            Call::from(verb::AccountAllocate {
+                credits: 1,
+                backend: None,
+            }),
         ];
         let cleared = Call::from(verb::SocksSetPreset { preset: None });
         let req = Request::new(1, &cleared);
@@ -2260,5 +2470,34 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].as_ref().unwrap(), b"12345678");
         assert!(got[1].is_err(), "the next one is one byte over");
+    }
+
+    /// An account the profile could not keep is answered with its secret,
+    /// which nothing else holds, and neither `Debug` nor the error's own
+    /// frame shows it.
+    #[test]
+    fn an_unsaved_accounts_secret_reaches_the_caller_and_no_log() {
+        let unsaved = || AppError::AccountNotSaved {
+            account: Box::new(crate::error::UnsavedAccount {
+                account_id: "acct".into(),
+                secret: crate::error::AccountSecret::new("only-copy".into()),
+                terms: crate::TermsAcceptance::Complete,
+                recovery_file: None,
+            }),
+            reason: "the disk is full".into(),
+        };
+        let outcome = AccountCreateOutcome::of(Err(unsaved())).expect("an outcome");
+        let frame = serde_json::to_string(&outcome).expect("encodes");
+        let read: AccountCreateOutcome = serde_json::from_str(&frame).expect("decodes");
+        assert_eq!(read, outcome);
+        match &read {
+            AccountCreateOutcome::NotSaved { id, secret, .. } => {
+                assert_eq!((id.as_str(), secret.expose()), ("acct", "only-copy"));
+            }
+            other => panic!("not handed over: {other:?}"),
+        }
+        assert!(!format!("{read:?}").contains("only-copy"));
+        let error = serde_json::to_string(&WireError::from_app_error(&unsaved())).unwrap();
+        assert!(!error.contains("only-copy"), "{error}");
     }
 }

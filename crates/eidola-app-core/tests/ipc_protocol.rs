@@ -31,10 +31,11 @@ use std::sync::Arc;
 
 use chat_harness::{ChatBehavior, MODEL, MockConfig, core_for, with_account};
 use eidola_app_core::AppCore;
+use eidola_app_core::error::AppError;
 use eidola_app_core::ipc::{
     Call, HelloResult, MAX_FRAME_BYTES, ModelListResult, NO_REQUEST, PROTOCOL_VERSION,
-    ProtocolError, RemoteError, Request, Response, ResponseBody, Shutdown, Verb, decode_response,
-    encode_line, serve_connection, serve_connection_with_shutdown, verb,
+    ProtocolError, RemoteError, Request, Response, ResponseBody, Secret, Shutdown, Verb,
+    decode_response, encode_line, serve_connection, serve_connection_with_shutdown, verb,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
@@ -532,6 +533,149 @@ fn the_backend_registry_answers_and_takes_a_choice() {
                 .find(|b| b.id == "eidola")
                 .expect("the seeded row");
             assert!(!eidola.enabled, "the choice took, and the listing shows it");
+        });
+    });
+}
+
+/// A gateway's life over the socket: added, its account linked and read back,
+/// kept through a removal that says what stays, restored, and unlinked.
+#[test]
+fn a_gateway_and_its_account_are_administered_over_the_connection() {
+    run(|| {
+        let (_mock, core, dir) = served(MockConfig::default());
+        core.runtime().block_on(async {
+            let mut client = Client::connect(&core);
+            client.hello().await;
+            let backend = || Some("gw-2".to_string());
+            client
+                .ok(verb::BackendAdd {
+                    id: "gw-2".into(),
+                    kind: eidola_app_core::BackendKind::Eidola,
+                    display_name: String::new(),
+                    base_url: Some("https://gw.example".into()),
+                    api_key: None,
+                    model_overrides: None,
+                })
+                .await;
+            let link = verb::AccountLink {
+                id: "acct".into(),
+                secret: Secret::new("s3cret"),
+                backend: backend(),
+            };
+            assert!(!format!("{link:?}").contains("s3cret"));
+            client.ok(link).await;
+            let held = client
+                .ok(verb::AccountCredentials { backend: backend() })
+                .await;
+            assert_eq!((held.id.as_str(), held.secret.expose()), ("acct", "s3cret"));
+
+            // Relative to this process, which is not where the caller is.
+            let relative = verb::AccountExport {
+                path: Some("kept.toml".into()),
+                backend: backend(),
+            };
+            match client.call(&relative.into()).await {
+                (_, Outcome::Err(RemoteError::App(AppError::Config { .. }))) => {}
+                other => panic!("a relative path was taken: {other:?}"),
+            }
+            let file = dir.path().join("kept.toml");
+            client
+                .ok(verb::AccountExport {
+                    path: Some(file.clone()),
+                    backend: backend(),
+                })
+                .await;
+            assert!(std::fs::read_to_string(&file).unwrap().contains("s3cret"));
+
+            let remove = |keep_account| verb::BackendRemove {
+                id: "gw-2".into(),
+                keep_account,
+            };
+            match client.call(&remove(false).into()).await {
+                (_, Outcome::Err(RemoteError::App(AppError::BackendHeld { .. }))) => {}
+                other => panic!("removed over its account: {other:?}"),
+            }
+            let kept = client.ok(remove(true)).await.kept.expect("holdings");
+            assert!(kept.account);
+            let restore = verb::BackendRestore { id: "gw-2".into() };
+            assert_eq!(client.ok(restore).await.id, "gw-2");
+            client.ok(verb::AccountReset { backend: backend() }).await;
+            let gone = verb::AccountCredentials { backend: backend() };
+            match client.call(&gone.into()).await {
+                (_, Outcome::Err(RemoteError::App(AppError::NotConfigured { .. }))) => {}
+                other => panic!("the account outlived its reset: {other:?}"),
+            }
+        });
+    });
+}
+
+/// A trust change is written whole or not at all, and says what it found.
+#[test]
+fn a_trust_change_with_one_bad_part_writes_none_of_it() {
+    use eidola_app_core::{Override, TrustUpdate};
+    run(|| {
+        let (_mock, core, _dir) = served(MockConfig::default());
+        core.runtime().block_on(async {
+            let mut client = Client::connect(&core);
+            client.hello().await;
+            let trust = || verb::BackendTrust {
+                id: "eidola".into(),
+            };
+            let configure = |update| verb::BackendConfigureTrust {
+                id: "eidola".into(),
+                update,
+            };
+            let before = client.ok(trust()).await.base_url;
+            let moved = || TrustUpdate {
+                base_url: Some(Override::Set("https://moved.example".into())),
+                ..Default::default()
+            };
+            for bad in [
+                TrustUpdate {
+                    domain_separator: Some(Override::Set("bad".into())),
+                    ..moved()
+                },
+                TrustUpdate {
+                    trust_measurement: Some("aa:bb:cc".into()),
+                    ..moved()
+                },
+                // Blank would clear the override, never set one.
+                TrustUpdate {
+                    hardware_root_ca: Some(Override::Set(" ".into())),
+                    ..moved()
+                },
+                // A gateway takes no whole pin.
+                TrustUpdate {
+                    trust_pin: Some("{}".into()),
+                    ..moved()
+                },
+            ] {
+                match client.call(&configure(bad.clone()).into()).await {
+                    (_, Outcome::Err(RemoteError::App(AppError::Config { .. }))) => {}
+                    other => panic!("{bad:?} was taken: {other:?}"),
+                }
+                assert_eq!(client.ok(trust()).await.base_url, before);
+            }
+
+            let spec = format!("{}:{}:0x30133", "a".repeat(96), "b".repeat(64));
+            let update = TrustUpdate {
+                trust_measurement: Some(spec),
+                ..moved()
+            };
+            let found = client.ok(configure(update.clone())).await;
+            assert_eq!(found.measurement_added, Some(true));
+            let again = client.ok(configure(update)).await;
+            assert_eq!(again.measurement_added, Some(false));
+            assert_eq!(client.ok(trust()).await.base_url, "https://moved.example");
+            client
+                .ok(configure(TrustUpdate {
+                    base_url: Some(Override::Clear),
+                    clear_trusted_measurements: true,
+                    ..Default::default()
+                }))
+                .await;
+            let reverted = client.ok(trust()).await;
+            assert!(!reverted.base_url_is_override && !reverted.trusted_measurements_are_override);
         });
     });
 }
