@@ -28,6 +28,7 @@ are what the forward takes them for, and refuses to run on a mismatch.
 
 from __future__ import annotations
 
+import functools
 import importlib.util
 import itertools
 import math
@@ -178,17 +179,33 @@ def _float_out(v: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
     return v.to(F32).to(like.dtype)
 
 
+def _in_parts(f):
+    """An element-wise function a part at a time: over the logits of a long
+    sequence, the f64 intermediates would not fit in memory."""
+
+    @functools.wraps(f)
+    def whole(x, *args, **kwargs):
+        flat = x.reshape(-1)
+        parts = [f(part, *args, **kwargs) for part in flat.split(1 << 23)]
+        return torch.cat(parts).view(x.shape) if len(parts) > 1 else f(x, *args, **kwargs)
+
+    return whole
+
+
+@_in_parts
 def sigmoid(self):
     d = 1.0 + det_exp(-self.to(F64))
     return _float_out(torch.ones_like(d) / d, self)
 
 
+@_in_parts
 def silu(x, inplace=False):
     assert not inplace
     x64 = x.to(F64)
     return _float_out(x64 / (1.0 + det_exp(-x64)), x)
 
 
+@_in_parts
 def tanh(x):
     """`(1 - e) / (1 + e)` with `e = exp(-2|x|)`, and `x`'s sign."""
     x64 = x.to(F64)

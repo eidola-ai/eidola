@@ -48,4 +48,3 @@ EIDOLA_MUSE_LAYERS=52 cargo test --release -p eidola-engine-model --test muse_re
 - **`real_golden.py`** runs the passage through the pinned reference and writes the most likely token at every position, the last 32 positions' logits and every layer's stream there, and at full depth one drafted block of 15 and the context it reads.
 - **`tests/muse_health.rs`** holds our forward to facts outside this tooling: next-token accuracy of at least 0.99 over the passage's first 1,024 tokens, over all of it and past the window; a visible reply beginning "Paris"; and a drafter whose drafts are kept.
 - **`tests/muse_real.rs`** asserts exact equality with `real_golden.py`'s output, as one call and in calls of assorted lengths.
-

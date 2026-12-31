@@ -2,7 +2,7 @@
 
 `meta-models/Muse-Glimmer-1.5-30B-NVFP4`, text only, on one Blackwell GPU, with the DFlash-2 drafter of `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`.
 
-**Status: the architecture is described here; no code yet.** `eidola_common::architecture::Architecture` has no variant for it: a variant names its prompt format, and the chat layer has none for this model.
+**Status: the reference forward and the drafter are exact against the pinned released code on synthetic fixtures.** No executor yet. `eidola_common::architecture::Architecture` has no variant for it: a variant names its prompt format, and the chat layer has none for this model.
 
 ## The model
 
@@ -29,3 +29,28 @@ As for the other architectures, each level is held to the one before it:
 1. **The reference forward** (`eidola-engine-model`): an f32 forward with the released model's rounding points, exact against the released modelling code (Transformers' `muse_glimmer`, and vLLM's for NVFP4 arithmetic and the drafter) with its unspecified operations pinned, and a health check on the real checkpoint (a known one-word answer and a next-token accuracy floor over a fixed passage).
 2. **The CPU executor** (`eidola-engine-cpu`) equal to that forward bit for bit through the real scheduler: chunkings, interleavings, prefix hits, contexts past the window, and drafts accepted and rejected.
 3. **The CUDA executor** (`eidola-engine-cuda`): held to measured bounds against the CPU executor, and reproducible (greedy and seeded sampled tokens) whatever the batch, the chunking, a cache hit or the draft width.
+
+## The reference forward
+
+`eidola-engine-model`'s `muse` module reads the released `config.json` files (unknown keys and unsupported values refused) and runs the text model and the drafter from either release, NVFP4 or BF16, in f32 with the released code's BF16 rounding points, over any contiguous range of positions with carried state. Where that code leaves the arithmetic open the forward fixes it: sums in the crate's pinned order, deterministic transcendentals, correctly rounded reciprocals in the FP4 activation quantiser, attention weights kept in f32, and ties to the lower token id.
+
+Verified (`golden/muse/README.md`): on synthetic fixtures in both formats, with head ties, soft-capped logits, zero and saturated activation blocks and sequences past the window planted, the forward equals the pinned Transformers reference bit for bit (logits, every layer's stream and cache) as one call, one token per call, in chunks, and resumed from saved state; the drafter equals the rebuilt vLLM one (context, candidates, selector scores, drafts).
+
+## Where the code will live
+
+| Crate | Muse code |
+|---|---|
+| `eidola-common` | `architecture.rs` (the variant and its `Shape`), `engine_deployment` (sizing, draft caps), `weights_manifest` (required files) |
+| `eidola-engine` | no architecture code: `Sliding { window }` and global KV groups; the seam for a block drafter |
+| `eidola-engine-model` | `src/muse/`; `tests/muse_*`; `tests/fixtures/muse_tiny/`, `tests/fixtures/muse_tiny_bf16/`; `tests/data/muse-glimmer-1.5-30b*.config.json`; `golden/muse/` |
+| `eidola-engine-chat` | `src/muse/`; `tests/muse_*`; `tests/fixtures/muse/` |
+| `eidola-engine-cpu` | `src/muse/`; `tests/muse_*` |
+| `eidola-engine-kernels`, `eidola-engine-cuda` | `csrc/muse_*`; `src/muse/`, `tests/muse_*`, `examples/muse_*`, `scripts/muse_*` |
+| `eidola-server-engine` | the Muse arms of `lib.rs`, `cuda.rs`, `model.rs`, `pipeline.rs` |
+| `models/`, `deploy/engine/` | a catalog row and a deployment |
+
+## Outstanding work
+
+- The variant, with the chat layer's prompt format.
+- The CPU executor. The seam's drafting assumes at most `caps::DRAFT_TOKENS` (8) tokens on the CPU and `CUDA_DRAFT_TOKENS` (3) on CUDA; this drafter was trained to draft 15 in one pass, and reads five residual streams of every position.
+- The CUDA executor, and a comparison with a GPU serving stack on the released checkpoint.
