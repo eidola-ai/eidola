@@ -37,6 +37,7 @@ pub mod templates;
 #[cfg(feature = "desktop")]
 pub mod update;
 pub mod wallet;
+pub mod write_queue;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -427,17 +428,6 @@ pub struct StoresStub {
     pub model_catalog: &'static [eidola_app_core::model_catalog::CatalogRow],
 }
 
-/// Install the single app-lifetime bus bridge: a task on `AppCore`'s tokio
-/// runtime forwards every [`Change`] through an `mpsc` channel into one gpui
-/// main-thread loop, which dispatches to the stores. This is the *only* place
-/// tokio receivers touch gpui.
-///
-/// On `RecvError::Lagged` (a slow consumer fell behind the broadcast capacity)
-/// the bridge refreshes *everything* — the doctrine's prescribed response to a
-/// dropped change.
-///
-/// No-op when there is no backend (stub mode).
-///
 /// Whether **any write this client has issued about `space_id` is still
 /// outstanding** — the question the disposal of an untouched space has to ask
 /// before it fires (see [`SpacesStore::window_closed`]).
@@ -465,6 +455,17 @@ pub fn space_writes_in_flight(stores: &Stores, space_id: &str, cx: &App) -> bool
         || stores.participants.read(cx).writes_in_flight(space_id)
 }
 
+/// Install the single app-lifetime bus bridge: a task on `AppCore`'s tokio
+/// runtime forwards every [`Change`] through an `mpsc` channel into one gpui
+/// main-thread loop, which dispatches to the stores. This is the *only* place
+/// tokio receivers touch gpui.
+///
+/// On `RecvError::Lagged` (a slow consumer fell behind the broadcast capacity)
+/// the bridge refreshes *everything* — the doctrine's prescribed response to a
+/// dropped change.
+///
+/// No-op when there is no backend (stub mode).
+///
 /// Returns a [`BusBridge`] handle so the quit path can **stop the dispatch
 /// loop** before anything else — see [`BusBridge::quiesce`].
 pub fn install_bus_bridge(stores: &Stores, cx: &mut App) -> BusBridge {
@@ -612,6 +613,7 @@ fn dispatch_change(stores: &Stores, change: Change, origin: ChangeOrigin, seq: u
     match change {
         Change::Config => {
             stores.config.update(cx, |s, cx| s.refresh(cx));
+            stores.account.update(cx, |s, cx| s.on_config_changed(cx));
             // A base-URL flip invalidates the model list (different upstream).
             stores.models.update(cx, |s, cx| s.refresh(cx));
         }
@@ -638,10 +640,6 @@ fn dispatch_change(stores: &Stores, change: Change, origin: ChangeOrigin, seq: u
                 s.notify_space_index_changed(cx);
             });
         }
-        // A per-space message change (e.g. a CLI write to the same space, in
-        // process) is routed to the live registered `Space` entity, which
-        // refreshes its own transcript. The listing-level signal is
-        // `SpaceIndex` (above).
         // A per-space message change (e.g. a CLI write to the same space, in
         // process) is routed to the live registered `Space` entity, which
         // refreshes its own transcript. The same signal carries a space's own
@@ -769,9 +767,10 @@ fn refresh_everything(stores: &Stores, cx: &mut App) {
     // and a lag is no gateway's event — reading every gateway's balance at
     // once would line their accounts up. A surface showing one reads it when
     // it is shown, and offers its own Refresh. The wallets are local reads.
-    stores
-        .account
-        .update(cx, |s, cx| s.refresh_account_terms(cx));
+    stores.account.update(cx, |s, cx| {
+        s.on_config_changed(cx);
+        s.refresh_account_terms(cx);
+    });
     stores.wallet.update(cx, |s, cx| s.refresh_all(cx));
     // The index *and* the live conversations. A store refresh re-reads only
     // the Library listing, so before this a lag that swallowed a rename left

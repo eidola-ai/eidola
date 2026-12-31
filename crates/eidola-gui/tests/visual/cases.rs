@@ -25,6 +25,7 @@ use gpui::{App, AppContext, px, size};
 
 use super::fixtures::{fixture_post, kitchen_sink_posts};
 use super::harness::Snapshots;
+use super::support::{agent_participant, network_backends_fixture};
 
 pub fn register(s: &mut Snapshots) {
     register_space(s);
@@ -1032,52 +1033,6 @@ fn settings_stores(cx: &mut App) -> Stores {
     })
 }
 
-/// `settings_stores` plus a populated backend registry and local-model
-/// state, so the Backends pane's three tabs render with content.
-/// The registry the Network scenes share: the Eidola service following the
-/// default, one OpenAI-compatible server reached directly, and the on-device
-/// engine (which offers no choice).
-fn network_backends_fixture() -> Vec<eidola_app_core::BackendInfo> {
-    use eidola_app_core::{BackendInfo, BackendKind, BackendTransport, TransportSetting};
-    let row = |id: &str, kind, name: &str, url: Option<&str>, transport| BackendInfo {
-        id: id.into(),
-        kind,
-        role: (kind == eidola_app_core::BackendKind::Eidola)
-            .then_some(eidola_app_core::EidolaRole::Gateway),
-        display_name: name.into(),
-        enabled: true,
-        base_url: url.map(Into::into),
-        has_api_key: false,
-        model_overrides: None,
-        transport,
-        resolved_transport: BackendTransport::Direct,
-        created_at: 0,
-    };
-    vec![
-        row(
-            "eidola",
-            BackendKind::Eidola,
-            "Eidola",
-            None,
-            TransportSetting::Default,
-        ),
-        row(
-            "local",
-            BackendKind::Local,
-            "Local",
-            None,
-            TransportSetting::DIRECT,
-        ),
-        row(
-            "my-server",
-            BackendKind::OpenAi,
-            "My server",
-            Some("https://llm.example.com/v1"),
-            TransportSetting::DIRECT,
-        ),
-    ]
-}
-
 /// The registry the Backends and Proxy scenes share: the two singletons plus
 /// one user-owned llama.cpp install.
 fn settings_backends_fixture() -> Vec<eidola_app_core::BackendInfo> {
@@ -1576,7 +1531,7 @@ fn register_settings(s: &mut Snapshots) {
         |window, cx| {
             let stores = settings_stores(cx);
             stores.account.update(cx, |s, cx| {
-                s.set_balances("eidola", balances_with_upcoming_terms(), cx);
+                s.set_balances_for_test("eidola", balances_with_upcoming_terms(), cx);
                 let document = |document: &str, version| eidola_app_core::TermsDocument {
                     document: document.into(),
                     version,
@@ -1926,26 +1881,6 @@ fn stub_stores(cx: &mut App, setup: impl FnOnce(&mut StoresStub)) -> Stores {
 
 fn stub_stores_with_config(cx: &mut App) -> Stores {
     stub_stores(cx, |s| s.config_state = Some(stub_config_state(true)))
-}
-
-/// A stub space-owned agent participant (the separator Ask menus, streaming
-/// bylines, and the cascade notice read the space's agent set).
-fn agent_participant(id: &str, label: &str) -> eidola_app_core::ParticipantInfo {
-    eidola_app_core::ParticipantInfo {
-        id: id.into(),
-        scope: "space".into(),
-        source: "owned".into(),
-        kind: "agent".into(),
-        label: label.into(),
-        model_ref: Some("kimi-k2-6".into()),
-        model_notices: Vec::new(),
-        system_prompt: None,
-        notify_policy: "human".into(),
-        role: "member".into(),
-        seed: None,
-        reference: None,
-        reasoning_effort: None,
-    }
 }
 
 /// The membership the inspector's Participants section renders: the shared

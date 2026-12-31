@@ -4,7 +4,6 @@ app-start-failed-detail = { $reason }
 
 nav-back = 返回
 nav-copy = 复制
-nav-copy-label = 复制{ $label }
 app-confirm-failed = 包裹本应用的外壳没有确认这个版本，因此你现在所做的一切都不会保留。{ $reason }
 nav-copied = 已复制
 nav-labelled = { $label }：{ $value }

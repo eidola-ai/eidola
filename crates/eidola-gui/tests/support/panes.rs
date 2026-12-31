@@ -4,12 +4,12 @@
 #![allow(dead_code)] // each test binary uses its own part of this
 
 pub(crate) use super::a11y;
+pub(crate) use super::fixtures::stub_stores;
 
 use std::sync::{Mutex, MutexGuard};
 
 use eidola_gui::i18n;
 use eidola_gui::probe::{self, ProbeEntry};
-use eidola_gui::stores::{Stores, StoresStub};
 use gpui::{
     AnyWindowHandle, AppContext as _, Entity, Modifiers, Role, TestAppContext, VisualTestContext,
 };
@@ -23,14 +23,6 @@ pub fn probes_on() -> MutexGuard<'static, ()> {
     let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     probe::set_probes_enabled(true);
     guard
-}
-
-pub fn stub_stores(cx: &mut TestAppContext, setup: impl FnOnce(&mut StoresStub)) -> Stores {
-    cx.update(|cx| {
-        let mut fixture = StoresStub::default();
-        setup(&mut fixture);
-        Stores::stub_with(fixture, cx)
-    })
 }
 
 pub fn open_view<V: gpui::Render + 'static>(

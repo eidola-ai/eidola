@@ -1,17 +1,8 @@
-# Updates (Traditional Chinese). See the English source for what each message is.
-updates-title = 更新
-updates-checking = 正在檢查更新…
-updates-checking-short = 正在檢查…
 updates-check = 立即檢查
-updates-up-to-date = Eidola 已是最新版本。
-updates-latest = 最新發布版本：v{ $version }
-updates-no-latest = 尚無任何版本被標記為最新版本。
 updates-available = Eidola v{ $version } 可供安裝。
 updates-verified = 已根據本應用程式內建的信任根完成驗證。
 updates-attested-by = 由 { $names } 證明 · 資訊清單由發布流程簽署 · Rekor { $logs }
 updates-unaffirmed = { $name } 未確認一項必要聲明。
-updates-signed-note = 已簽署的說明
-updates-no-note = 未提供說明。
 updates-insufficient = 已阻止自行更新。完整證明數量不足：需要 { $required } 份，目前有 { $complete } 份。
 updates-attested-by-none = 沒有任何本應用程式按名稱信任的人為其提供證明。
 updates-released = 發布時間
@@ -26,12 +17,10 @@ updates-claims-changed-note = 該版本的簽名是真實的，但它所證明�
 updates-claims-matching = 資訊清單中 { $total } 項預期聲明有 { $matching } 項一致。
 updates-claim-expected = 預期：{ $value }
 updates-claim-attested = 所證明：{ $value }
-updates-claim-absent = 無
 updates-accept-claims = 視為更新
 updates-claims-accepted = 其聲明與本應用程式的預期不同；你選擇了將其視為更新。
 updates-unverifiable = 安全性警告：無法驗證被標記為最新的版本。
 updates-unverifiable-note = 這可能是偽造的版本，或更新管道已遭入侵。Eidola 不會提供它。
-updates-check-failed = 無法檢查更新（離線？）。
 updates-section-running = 正在執行
 updates-app-version = 本應用程式
 updates-serving = 正在執行的套件（據外殼回報）
@@ -47,7 +36,4 @@ updates-revert-note = 應用程式隨時可以回到其內建的版本，並以�
 updates-reverting = 正在還原…
 updates-revert-failed = 無法還原。{ $reason }
 
-# Every verified intermediate release is listed, oldest first.
-updates-skipped-versions = 已驗證並略過的版本：{ $versions }
-updates-checkpoint = 請先安裝此版本，再繼續更新至較新的版本。
 updates-check-detail = 詳細資訊：「{ $reason }」

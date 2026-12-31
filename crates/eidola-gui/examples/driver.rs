@@ -1518,7 +1518,7 @@ mod driver {
                     stores.config.update(cx, |c, _| {
                         c.set_engine_error_for_test(
                             "my-node",
-                            eidola_gui::stores::config::EngineControl::Token,
+                            eidola_gui::stores::config::TrustControl::Token,
                             eidola_gui::stores::config::EngineWriteError::TokenShape,
                         )
                     });

@@ -1415,7 +1415,7 @@ pub fn load_error_panel(
         ))
 }
 
-pub fn error_banner(message: &str, cx: &gpui::App) -> impl IntoElement {
+pub fn error_banner(message: impl Into<SharedString>, cx: &gpui::App) -> impl IntoElement {
     let theme = cx.theme();
     h_flex()
         .gap_2()
@@ -1424,5 +1424,5 @@ pub fn error_banner(message: &str, cx: &gpui::App) -> impl IntoElement {
         .rounded_md()
         .bg(theme.danger.opacity(0.08))
         .text_color(theme.danger)
-        .child(Label::new(SharedString::from(message.to_string())))
+        .child(Label::new(message))
 }

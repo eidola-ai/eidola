@@ -1,7 +1,7 @@
 //! Appearance: the desktop's Settings ▸ General appearance axes that apply on
 //! a phone — day and night, the time-of-day light, a fixed light, and the
 //! text size — and the app's language, each written to the profile's config and applied live through
-//! the bus (`Change::Config` → `theme::set_settings`).
+//! the bus (`Change::Config` → `theme::wire_config`).
 //!
 //! **One difference, said on the screen**: a webview cannot read the
 //! timezone's coordinates, so "Auto" and the time-of-day light follow a fixed
@@ -26,7 +26,7 @@ use gpui::{
 use gpui_component::{ActiveTheme as _, Icon};
 use gpui_kit_assets::IconName;
 
-use super::i18n::{fmt, msg};
+use super::i18n::{fmt, msg, shared};
 use super::nav::NavEvent;
 use super::stores::Stores;
 use super::widgets::{error_note, header, keep_keyboard, note, section};
@@ -44,7 +44,8 @@ impl EventEmitter<NavEvent> for AppearanceView {}
 
 impl AppearanceView {
     pub fn new(stores: Stores, cx: &mut Context<Self>) -> Self {
-        cx.observe(&stores.account, |_, _, cx| cx.notify()).detach();
+        cx.observe(&stores.shared.config, |_, _, cx| cx.notify())
+            .detach();
         Self {
             stores,
             scroll: ScrollHandle::new(),
@@ -136,7 +137,7 @@ impl AppearanceView {
             LanguagePreference::Fixed(tag) => Some(tag),
         };
         let theme = cx.theme().clone();
-        let rows = std::iter::once((None, msg::appearance_language_system(cx))).chain(
+        let rows = std::iter::once((None, shared::general_language_system(cx))).chain(
             LANGUAGES
                 .iter()
                 .map(|&(tag, name)| (Some(tag), SharedString::from(name))),
@@ -177,7 +178,7 @@ impl AppearanceView {
             .probe(
                 "appearance/language",
                 Role::RadioGroup,
-                msg::appearance_language(cx),
+                shared::general_language(cx),
             )
             .flex()
             .flex_col()
@@ -187,22 +188,41 @@ impl AppearanceView {
 
 impl Render for AppearanceView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let config = self.stores.account.read(cx).config().clone();
+        let config = self
+            .stores
+            .shared
+            .config
+            .read(cx)
+            .state()
+            .cloned()
+            .unwrap_or_else(|| self.stores.core.config_state());
         let back = Box::new(cx.listener(|_, _, _, cx| cx.emit(NavEvent::Back)));
 
         let day_night: Vec<gpui::AnyElement> = [
             (
                 AppearanceSetting::System,
                 "system",
-                msg::appearance_system(cx),
+                shared::general_day_night_system(cx),
             ),
-            (AppearanceSetting::Auto, "auto", msg::appearance_auto(cx)),
-            (AppearanceSetting::Day, "day", msg::appearance_day(cx)),
-            (AppearanceSetting::Night, "night", msg::appearance_night(cx)),
+            (
+                AppearanceSetting::Auto,
+                "auto",
+                shared::general_day_night_auto(cx),
+            ),
+            (
+                AppearanceSetting::Day,
+                "day",
+                shared::general_day_night_day(cx),
+            ),
+            (
+                AppearanceSetting::Night,
+                "night",
+                shared::general_day_night_night(cx),
+            ),
         ]
         .into_iter()
         .map(|(value, key, label)| {
-            let accessible = msg::appearance_day_night_choice(cx, label.to_string());
+            let accessible = shared::general_day_night_choice(cx, label.to_string());
             chip(
                 format!("appearance/day-night/{key}"),
                 label,
@@ -219,12 +239,12 @@ impl Render for AppearanceView {
         .collect();
 
         let tint: Vec<gpui::AnyElement> = [
-            (TimeOfDayTint::On, "on", msg::appearance_on(cx)),
-            (TimeOfDayTint::Off, "off", msg::appearance_off(cx)),
+            (TimeOfDayTint::On, "on", shared::general_on(cx)),
+            (TimeOfDayTint::Off, "off", shared::general_off(cx)),
         ]
         .into_iter()
         .map(|(value, key, label)| {
-            let accessible = msg::appearance_time_of_day_choice(cx, label.to_string());
+            let accessible = shared::general_time_of_day_choice(cx, label.to_string());
             chip(
                 format!("appearance/time-of-day/{key}"),
                 label,
@@ -241,17 +261,17 @@ impl Render for AppearanceView {
         .collect();
 
         let light: Vec<gpui::AnyElement> = [
-            (LightCharacter::Cool, "cool", msg::appearance_light_cool(cx)),
+            (LightCharacter::Cool, "cool", shared::general_light_cool(cx)),
             (
                 LightCharacter::Neutral,
                 "neutral",
-                msg::appearance_light_neutral(cx),
+                shared::general_light_neutral(cx),
             ),
-            (LightCharacter::Warm, "warm", msg::appearance_light_warm(cx)),
+            (LightCharacter::Warm, "warm", shared::general_light_warm(cx)),
         ]
         .into_iter()
         .map(|(value, key, label)| {
-            let accessible = msg::appearance_light_choice(cx, label.to_string());
+            let accessible = shared::general_light_choice(cx, label.to_string());
             chip(
                 format!("appearance/light/{key}"),
                 label,
@@ -307,7 +327,7 @@ impl Render for AppearanceView {
             .child(step(
                 "appearance/text-size/smaller",
                 IconName::Minus,
-                msg::appearance_text_smaller(cx, percent.clone()),
+                shared::general_text_size_smaller_name(cx, percent.clone()),
                 !at_min,
                 font_scale_step_down(scale),
                 cx,
@@ -326,7 +346,7 @@ impl Render for AppearanceView {
             .child(step(
                 "appearance/text-size/larger",
                 IconName::Plus,
-                msg::appearance_text_larger(cx, percent.clone()),
+                shared::general_text_size_larger_name(cx, percent.clone()),
                 !at_max,
                 font_scale_step_up(scale),
                 cx,
@@ -337,7 +357,7 @@ impl Render for AppearanceView {
                     .probe(
                         "appearance/text-size/reset",
                         Role::Button,
-                        msg::appearance_text_reset_name(cx),
+                        shared::general_text_size_reset_name(cx),
                     )
                     .min_h(TOUCH)
                     .min_w(TOUCH)
@@ -352,7 +372,7 @@ impl Render for AppearanceView {
                         let r = this.stores.core.set_font_scale(FONT_SCALE_DEFAULT);
                         this.write(r, cx)
                     }))
-                    .child(msg::appearance_text_reset(cx)),
+                    .child(shared::general_text_size_reset(cx)),
             );
 
         let mut body =
@@ -363,38 +383,38 @@ impl Render for AppearanceView {
                 .overflow_y_scroll()
                 .track_scroll(&self.scroll)
                 .pb(px(32.))
-                .child(section(msg::appearance_day_night(cx), cx))
+                .child(section(shared::general_day_night(cx), cx))
                 .child(chips(
                     "appearance/day-night",
-                    msg::appearance_day_night(cx),
+                    shared::general_day_night(cx),
                     day_night,
                     cx,
                 ))
                 .child(note(msg::appearance_day_night_note(cx), cx))
-                .child(section(msg::appearance_time_of_day(cx), cx))
+                .child(section(shared::general_time_of_day(cx), cx))
                 .child(chips(
                     "appearance/time-of-day",
-                    msg::appearance_time_of_day(cx),
+                    shared::general_time_of_day(cx),
                     tint,
                     cx,
                 ))
                 .child(note(msg::appearance_time_of_day_note(cx), cx));
         if config.time_of_day_tint == TimeOfDayTint::Off {
             body = body
-                .child(section(msg::appearance_light(cx), cx))
+                .child(section(shared::general_light(cx), cx))
                 .child(chips(
                     "appearance/light",
-                    msg::appearance_light(cx),
+                    shared::general_light(cx),
                     light,
                     cx,
                 ))
-                .child(note(msg::appearance_light_note(cx), cx));
+                .child(note(shared::general_light_note(cx), cx));
         }
         body = body
-            .child(section(msg::appearance_text_size(cx), cx))
+            .child(section(shared::general_text_size(cx), cx))
             .child(size_row)
             .child(note(msg::appearance_text_size_note(cx), cx))
-            .child(section(msg::appearance_language(cx), cx))
+            .child(section(shared::general_language(cx), cx))
             .child(self.render_languages(config.language.as_deref(), cx))
             .child(note(msg::appearance_language_note(cx), cx));
         if let Some(error) = &self.error {
@@ -413,7 +433,7 @@ impl Render for AppearanceView {
             .flex_col()
             .child(header(
                 "appearance",
-                msg::appearance_title(cx),
+                shared::general_appearance(cx),
                 Some(back),
                 None,
                 cx,

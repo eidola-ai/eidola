@@ -1,9 +1,7 @@
 # About (Simplified Chinese). See the English source for what each message is.
 about-title = 关于
 about-name = Eidola
-about-purpose-lead = 一个与机器一同思考的安静页面——隐私源于架构，而非源于承诺。
 about-purpose-attestation = 每一次请求都在密封的、经硬件证明的飞地中运行，本应用会在任何内容离开你的手机之前验证其密码学证据。
-about-app-version = 版本
 about-section-shell = 外壳
 about-shell-reports = 包裹本应用的原生外壳负责提供它，并说明提供的是哪个包。以下是外壳的说法，而非本应用的。
 about-shell = 外壳

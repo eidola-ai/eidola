@@ -55,7 +55,7 @@ impl BackendsSettingsView {
         cx: &mut Context<Self>,
         verb: impl FnOnce(&mut LocalModelsStore, String, &mut Context<LocalModelsStore>),
     ) {
-        let held = self.row_focus(id, cx).contains_focused(window, cx);
+        let held = self.row_focus.holds_focus(id, window, cx);
         let id = id.to_string();
         self.local_models.update(cx, |s, cx| verb(s, id, cx));
         self.hand_back_focus(held, window, cx);
@@ -94,7 +94,7 @@ impl BackendsSettingsView {
         if !offers_retry {
             return;
         }
-        let held = self.row_focus(id, cx).contains_focused(window, cx);
+        let held = self.row_focus.holds_focus(id, window, cx);
         self.local_models.update(cx, |s, cx| s.download(url, cx));
         self.hand_back_focus(held, window, cx);
         cx.notify();
@@ -108,11 +108,11 @@ impl BackendsSettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let held = self.row_focus(id, cx).contains_focused(window, cx);
+        let held = self.row_focus.holds_focus(id, window, cx);
         self.local_models
             .update(cx, |s, cx| s.dismiss_failure(id.to_string(), cx));
         // The row is gone; nothing should keep a handle for it alive.
-        self.row_focus.borrow_mut().remove(id);
+        self.row_focus.remove(id);
         self.hand_back_focus(held, window, cx);
     }
 
@@ -139,7 +139,7 @@ impl BackendsSettingsView {
     /// Look again from a door that unmounts itself (the verb becomes
     /// "Looking…", a failure's retry goes with the failure).
     fn find_from(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let held = self.row_focus(key, cx).contains_focused(window, cx);
+        let held = self.row_focus.holds_focus(key, window, cx);
         self.find_local_models(cx);
         self.hand_back_focus(held, window, cx);
     }
@@ -152,7 +152,7 @@ impl BackendsSettingsView {
         cx: &mut Context<Self>,
     ) {
         let key = found_key(&spec);
-        let held = self.row_focus(&key, cx).contains_focused(window, cx);
+        let held = self.row_focus.holds_focus(&key, window, cx);
         self.local_models.update(cx, |s, cx| s.add(spec, cx));
         self.hand_back_focus(held, window, cx);
         cx.notify();
@@ -181,7 +181,7 @@ impl BackendsSettingsView {
     /// Test seam: the handle the folders' Add verb tracks, once painted.
     #[doc(hidden)]
     pub fn folder_add_focus_for_test(&self) -> Option<gpui::FocusHandle> {
-        self.row_focus.borrow().get(FOLDER_ADD_KEY).cloned()
+        self.row_focus.get(FOLDER_ADD_KEY)
     }
 
     /// Test seam: the folder path field.
@@ -193,7 +193,7 @@ impl BackendsSettingsView {
     /// Stop detection looking in one folder. Its row goes with it.
     pub fn remove_folder(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         let key = folder_key(&path);
-        let held = self.row_focus(&key, cx).contains_focused(window, cx);
+        let held = self.row_focus.holds_focus(&key, window, cx);
         self.local_models
             .update(cx, |s, cx| s.remove_folder(path, cx));
         self.hand_back_focus(held, window, cx);
@@ -209,7 +209,8 @@ impl BackendsSettingsView {
         cx: &mut Context<Self>,
     ) {
         let held = self
-            .row_focus(&local_band_key(op), cx)
+            .row_focus
+            .slot(&local_band_key(op), cx)
             .contains_focused(window, cx);
         self.local_models
             .update(cx, |s, cx| s.clear_op_error(op, cx));
@@ -220,7 +221,8 @@ impl BackendsSettingsView {
     /// Read the local models again, from a failure panel or a stale strip.
     pub fn retry_local_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let held = self
-            .row_focus(STATE_RETRY_KEY, cx)
+            .row_focus
+            .slot(STATE_RETRY_KEY, cx)
             .contains_focused(window, cx);
         self.local_models.update(cx, |s, cx| s.refresh(cx));
         self.hand_back_focus(held, window, cx);
@@ -256,7 +258,7 @@ impl BackendsSettingsView {
                 out.push(
                     div()
                         .w_full()
-                        .track_focus(&self.row_focus(STATE_RETRY_KEY, cx).tab_stop(false))
+                        .track_focus(&self.row_focus.slot(STATE_RETRY_KEY, cx).tab_stop(false))
                         .child(crate::participants::load_error_panel(
                             "settings/backends/local/retry",
                             msg::backends_local_load_failed(cx),
@@ -533,7 +535,7 @@ impl BackendsSettingsView {
         let mut row = v_flex()
             // The row is the subtree a verb's handback asks about: its verbs
             // are the only tab stops in it. Tracked (focusable), never a stop.
-            .track_focus(&self.row_focus(&id, cx))
+            .track_focus(&self.row_focus.slot(&id, cx))
             .w_full()
             .py_2()
             .gap_0p5()
@@ -702,7 +704,7 @@ impl BackendsSettingsView {
                         .into_any_element()
                 } else {
                     div()
-                        .track_focus(&self.row_focus("local-find", cx))
+                        .track_focus(&self.row_focus.slot("local-find", cx))
                         .child(
                             quiet_verb(
                                 "models-find",
@@ -794,7 +796,7 @@ impl BackendsSettingsView {
             .w_full()
             .gap_3()
             .items_baseline()
-            .track_focus(&self.row_focus(DETECT_RETRY_KEY, cx))
+            .track_focus(&self.row_focus.slot(DETECT_RETRY_KEY, cx))
             .child(
                 div()
                     .id("local-detect-error")
@@ -878,7 +880,7 @@ impl BackendsSettingsView {
         };
         facts.push(found.path.clone());
         let mut row = v_flex()
-            .track_focus(&self.row_focus(&key, cx))
+            .track_focus(&self.row_focus.slot(&key, cx))
             .w_full()
             .py_1p5()
             .gap_0p5()
@@ -948,7 +950,7 @@ impl BackendsSettingsView {
                 let p = path.clone();
                 list = list.child(
                     h_flex()
-                        .track_focus(&self.row_focus(&folder_key(path), cx))
+                        .track_focus(&self.row_focus.slot(&folder_key(path), cx))
                         .w_full()
                         .py_1()
                         .gap_4()
@@ -1008,7 +1010,7 @@ impl BackendsSettingsView {
                         .into_any_element()
                 } else {
                     div()
-                        .track_focus(&self.row_focus(FOLDER_ADD_KEY, cx))
+                        .track_focus(&self.row_focus.slot(FOLDER_ADD_KEY, cx))
                         .child(
                             quiet_verb("folder-add", msg::backends_local_folder_add(cx), cx)
                                 .on_click(

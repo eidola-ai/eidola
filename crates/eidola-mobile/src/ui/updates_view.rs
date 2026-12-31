@@ -21,7 +21,7 @@ use gpui::{
 };
 use gpui_component::ActiveTheme as _;
 
-use super::i18n::{fmt, msg};
+use super::i18n::{fmt, msg, shared};
 use super::nav::NavEvent;
 use super::shell_copy;
 use super::stores::Stores;
@@ -35,8 +35,8 @@ use eidola_gui_common::probe::Probe as _;
 
 fn note_text(note: Option<&str>, cx: &gpui::App) -> String {
     match note {
-        Some(text) => format!("{}\n{text}", msg::updates_signed_note(cx)),
-        None => msg::updates_no_note(cx).to_string(),
+        Some(text) => format!("{}\n{text}", shared::updates_signed_note(cx)),
+        None => shared::updates_no_note(cx).to_string(),
     }
 }
 
@@ -167,7 +167,7 @@ impl UpdatesView {
         let version = offer.summary.version.clone();
         let mut col = div().flex().flex_col();
         if !offer.summary.skipped_versions.is_empty() {
-            let text = msg::updates_skipped_versions(
+            let text = shared::updates_skipped_versions(
                 cx,
                 fmt::enumeration(cx, &offer.summary.skipped_versions),
             );
@@ -176,7 +176,7 @@ impl UpdatesView {
         if offer.summary.checkpoint {
             col = col.child(status_note(
                 "updates/checkpoint",
-                msg::updates_checkpoint(cx),
+                shared::updates_checkpoint(cx),
                 cx,
             ));
         }
@@ -214,11 +214,11 @@ impl UpdatesView {
                 let expected = delta
                     .expected
                     .clone()
-                    .unwrap_or_else(|| msg::updates_claim_absent(cx).to_string());
+                    .unwrap_or_else(|| shared::updates_difference_absent(cx).to_string());
                 let attested = delta
                     .attested
                     .clone()
-                    .unwrap_or_else(|| msg::updates_claim_absent(cx).to_string());
+                    .unwrap_or_else(|| shared::updates_difference_absent(cx).to_string());
                 col = col.child(
                     div()
                         .id(("updates-delta", ix))
@@ -349,18 +349,18 @@ impl Render for UpdatesView {
 
         let check: gpui::AnyElement = match &display {
             UpdateDisplay::NotChecked | UpdateDisplay::Checking => {
-                status("updates/checking", msg::updates_checking(cx), cx).into_any_element()
+                status("updates/checking", shared::updates_checking(cx), cx).into_any_element()
             }
             UpdateDisplay::UpToDate { latest_version } => div()
                 .child(status(
                     "updates/up-to-date",
-                    msg::updates_up_to_date(cx),
+                    shared::updates_up_to_date(cx),
                     cx,
                 ))
                 .child(note(
                     match latest_version {
-                        Some(v) => msg::updates_latest(cx, v.clone()),
-                        None => msg::updates_no_latest(cx),
+                        Some(v) => shared::updates_latest_release(cx, v.clone()),
+                        None => shared::updates_latest_none(cx),
                     },
                     cx,
                 ))
@@ -412,7 +412,7 @@ impl Render for UpdatesView {
             UpdateDisplay::CheckFailed { cause, reason } => div()
                 .child(status(
                     "updates/check-failed",
-                    msg::updates_check_failed(cx),
+                    shared::updates_check_failed(cx),
                     cx,
                 ))
                 .children(
@@ -533,7 +533,7 @@ impl Render for UpdatesView {
             .flex_col()
             .child(header(
                 "updates",
-                msg::updates_title(cx),
+                shared::window_title_updates(cx),
                 Some(back),
                 None,
                 cx,
@@ -551,7 +551,7 @@ impl Render for UpdatesView {
                     .child(div().px(GUTTER).pt(px(10.)).child(pill(
                         "updates/check",
                         if checking {
-                            msg::updates_checking_short(cx)
+                            shared::updates_check_running(cx)
                         } else {
                             msg::updates_check(cx)
                         },
@@ -565,7 +565,7 @@ impl Render for UpdatesView {
                     // A check over a standing result shows only in the button.
                     .children(
                         (checking && !matches!(display, UpdateDisplay::Checking)).then(|| {
-                            spoken_status("updates/rechecking", msg::updates_checking(cx))
+                            spoken_status("updates/rechecking", shared::updates_checking(cx))
                         }),
                     )
                     .child(section(msg::updates_section_running(cx), cx))

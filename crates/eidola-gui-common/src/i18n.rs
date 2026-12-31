@@ -33,12 +33,17 @@
 //! **Figures, dates, relative times and lists go through [`fmt`]**, never
 //! `format!`: how a number is grouped or a day is written is the locale's.
 //!
-//! **The active locale is a gpui [`Global`]** (per `STATE.md`), installed by
+//! **The active locale is one gpui [`Global`]** (per `STATE.md`), installed by
 //! [`install`] and pointed at the user's real preference by [`wire_config`].
 //! Without that global — a bare test `App`, a visual-snapshot context, the
 //! driver before a `locale` command — every lookup answers from the English
 //! source, so wording assertions are locale-independent by construction and no
 //! test has to pin anything.
+//!
+//! **A crate with messages of its own holds them in a [`Catalog`]**: this one
+//! ([`msg`]) and the phone app's. Every catalogue formats in the one active
+//! locale. What both apps say belongs here; the phone's catalogue is for what
+//! only the phone says.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -46,6 +51,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use eidola_app_core::ConfigState;
+use eidola_i18n::runtime::Locales;
 use fluent_bundle::{FluentBundle, FluentResource};
 use gpui::{App, Entity, Global, SharedString};
 
@@ -75,82 +81,81 @@ fn shipped(tag: &str) -> Option<&'static str> {
 }
 
 // ---------------------------------------------------------------------------
-// The active locale
+// Catalogues and the active locale
 // ---------------------------------------------------------------------------
 
-/// The active locale and the single bundle it formats through. Held in a
-/// [`Global`] so any render pass can format a message with only an `&App` in
-/// hand.
+/// The active locale's tag, held in a [`Global`] so any render pass can format
+/// a message with only an `&App` in hand, and observers hear of a change.
 pub struct Localization {
     tag: &'static str,
-    /// **One** bundle, built as the English resource *overridden by* the active
-    /// locale's. Fallback is a property of the bundle's contents rather than of
-    /// a lookup order — see [`bundle_for`].
-    bundle: FluentBundle<Arc<FluentResource>>,
 }
 
 impl Global for Localization {}
 
-impl Localization {
-    /// Build the bundle for `tag`, which must be a shipped locale.
-    fn for_locale(tag: &'static str) -> Self {
-        BUNDLES_BUILT.with(|n| n.set(n.get() + 1));
-        Self {
-            tag,
-            bundle: bundle_for(tag),
-        }
+/// **One** bundle per locale, built as the English resource *overridden by* the
+/// locale's own. Fallback is a property of the bundle's contents rather than of
+/// a lookup order: see [`eidola_i18n::runtime::bundle_for`].
+type Bundle = FluentBundle<Arc<FluentResource>>;
+
+thread_local! {
+    /// Every bundle this thread has formatted from, by catalogue (its table's
+    /// address) and locale, built on first use and **never invalidated**: the
+    /// resources are constants embedded in the binary.
+    ///
+    /// Thread-local rather than a process-wide lock because gpui renders on one
+    /// thread and each test worker owns its own `App`.
+    static BUNDLES: RefCell<HashMap<(usize, &'static str), Rc<Bundle>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// One crate's embedded messages. The accessors its build generates format
+/// through it.
+pub struct Catalog {
+    locales: Locales,
+}
+
+impl Catalog {
+    pub const fn new(locales: Locales) -> Self {
+        Self { locales }
     }
 
-    /// The active locale's tag.
-    pub fn tag(&self) -> &'static str {
-        self.tag
+    /// Format a message in the active locale; in the source locale where none
+    /// is installed.
+    pub fn format(&self, cx: &App, id: &str, args: Option<&Args>) -> SharedString {
+        self.format_in(active_locale(cx), id, args)
     }
 
-    fn format(&self, id: &str, args: Option<&Args>) -> SharedString {
+    /// Format a message in a locale named explicitly. A tag this build does not
+    /// ship answers in the source locale.
+    pub fn format_in(&self, tag: &str, id: &str, args: Option<&Args>) -> SharedString {
+        let tag = eidola_i18n::runtime::shipped(self.locales, tag).unwrap_or(SOURCE_LOCALE);
         SharedString::from(eidola_i18n::runtime::format(
-            &self.bundle,
-            self.tag,
+            &self.bundle(tag),
+            tag,
             id,
             args,
         ))
     }
+
+    /// The bundle for a shipped tag. Building one parses the source locale and
+    /// the requested one whole, so it is built once per thread.
+    fn bundle(&self, tag: &'static str) -> Rc<Bundle> {
+        BUNDLES.with(|bundles| {
+            Rc::clone(
+                bundles
+                    .borrow_mut()
+                    .entry((self.locales.as_ptr() as usize, tag))
+                    .or_insert_with(|| {
+                        BUNDLES_BUILT.with(|n| n.set(n.get() + 1));
+                        Rc::new(eidola_i18n::runtime::bundle_for(self.locales, tag))
+                    }),
+            )
+        })
+    }
 }
 
-/// Build one locale's bundle: the English resource, then the locale's own
-/// overriding it — the fallback is structural, see
-/// [`eidola_i18n::runtime::bundle_for`].
-fn bundle_for(tag: &'static str) -> FluentBundle<Arc<FluentResource>> {
-    eidola_i18n::runtime::bundle_for(LOCALES, tag)
-}
-
-thread_local! {
-    /// One bundle per locale named explicitly, built on first use and **never
-    /// invalidated** — every resource it parses is a compile-time constant
-    /// embedded in this binary, so a built bundle can never go stale.
-    ///
-    /// Thread-local rather than a process-wide lock because gpui renders on one
-    /// thread and each test worker owns its own `App`; a shared map would add
-    /// contention for a value that is identical everywhere and cheap to have
-    /// twice.
-    static BUNDLES: RefCell<HashMap<&'static str, Rc<Localization>>> =
-        RefCell::new(HashMap::new());
-}
-
-/// The bundle for a shipped tag, built once per thread.
-///
-/// **Building one is not cheap**: it re-parses the whole embedded FTL for the
-/// source locale *and* the requested one. A rendered surface that names its
-/// locale explicitly (`network_copy`) asks once per message per frame.
-fn cached(tag: &'static str) -> Rc<Localization> {
-    BUNDLES.with(|bundles| {
-        Rc::clone(
-            bundles
-                .borrow_mut()
-                .entry(tag)
-                .or_insert_with(|| Rc::new(Localization::for_locale(tag))),
-        )
-    })
-}
+/// The messages both apps can say.
+static CATALOG: Catalog = Catalog::new(LOCALES);
 
 /// Format a message in a locale named explicitly, with **no `App`** — the entry
 /// the generated `msg_in` accessors call.
@@ -162,29 +167,15 @@ fn cached(tag: &'static str) -> Rc<Localization> {
 /// Resolving the tag is pure — [`resolve`] over
 /// [`system_preferred`] and the stored preference — so the whole path is
 /// available that early either way.
-///
-/// A tag this build does not ship answers in the source locale, exactly as
-/// [`apply`] refuses one.
 pub fn format_in(tag: &str, id: &str, args: Option<&Args>) -> SharedString {
-    cached(shipped(tag).unwrap_or(SOURCE_LOCALE)).format(id, args)
+    CATALOG.format_in(tag, id, args)
 }
 
 /// Format a message in the active locale. The generated accessors are the only
 /// intended callers — reaching for this directly gives up the compile-time id
 /// and argument checking that is the point of the codegen.
-///
-/// **The installed global is the one bundle a rendered surface should reach**,
-/// which is why a component whose host wants the reader's language asks through
-/// here rather than naming the tag: one builder for the common path, and
-/// nothing to keep in step with it.
 pub fn format(cx: &App, id: &str, args: Option<&Args>) -> SharedString {
-    match cx.try_global::<Localization>() {
-        Some(l10n) => l10n.format(id, args),
-        // No global installed — a bare test `App`, the visual harness, the
-        // driver before a `locale` command. The source locale, through the same
-        // cache, so this costs one parse per thread rather than one per lookup.
-        None => cached(SOURCE_LOCALE).format(id, args),
-    }
+    CATALOG.format(cx, id, args)
 }
 
 thread_local! {
@@ -206,7 +197,7 @@ pub fn bundles_built_for_test() -> usize {
 /// The active locale's tag — the source locale when nothing was installed.
 pub fn active_locale(cx: &App) -> &'static str {
     cx.try_global::<Localization>()
-        .map(Localization::tag)
+        .map(|l| l.tag)
         .unwrap_or(SOURCE_LOCALE)
 }
 
@@ -308,7 +299,7 @@ pub fn preference_of(state: &ConfigState) -> LanguagePreference {
 /// Make `tag` the active locale, for our messages and for the component
 /// library's own.
 fn activate(tag: &'static str, cx: &mut App) {
-    cx.set_global(Localization::for_locale(tag));
+    cx.set_global(Localization { tag });
     component::follow(tag);
 }
 
@@ -374,7 +365,7 @@ mod tests {
         // would silently answer in English (or, for a reference, not at all),
         // which the build-time checks cannot see.
         for tag in available_locales() {
-            let bundle = bundle_for(tag);
+            let bundle = CATALOG.bundle(tag);
             for id in MESSAGE_IDS {
                 assert!(
                     bundle.get_message(id).is_some(),
