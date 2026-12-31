@@ -28,7 +28,6 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::backends::BackendKind;
 use crate::error::AppError;
 use crate::peer_read::{self, BoundedBody};
 
@@ -87,25 +86,6 @@ pub(crate) struct AnswerFailure {
 }
 
 impl WholeAnswer {
-    pub(crate) fn for_backend(kind: BackendKind) -> Self {
-        match kind {
-            BackendKind::Eidola => WholeAnswer::Assembled,
-            BackendKind::Local | BackendKind::OpenAi => WholeAnswer::Body,
-        }
-    }
-
-    /// [`Self::for_backend`], for a route that is a direct engine when it
-    /// has one.
-    pub(crate) fn for_route(
-        kind: BackendKind,
-        engine: Option<&crate::direct_engine::EngineRoute>,
-    ) -> Self {
-        match engine {
-            Some(route) => WholeAnswer::Node(route.liveness.idle),
-            None => Self::for_backend(kind),
-        }
-    }
-
     /// The request's `stream` member.
     pub(crate) fn streams(self) -> bool {
         self != WholeAnswer::Body

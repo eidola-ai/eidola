@@ -54,7 +54,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::changes::{BroadcastSource, ChangeSource};
-use crate::prefix_cache::{CacheScope, Claim, KeyIdentity, decide};
+use crate::prefix_cache::{CacheKey, CacheScope, Claim, ClaimOutcome, KeyIdentity, decide};
 use crate::{CacheClock, db};
 
 /// How much longer than its client's connection budget a pooled client's key
@@ -325,6 +325,45 @@ impl ClientPool {
 
     fn entries(&self) -> std::sync::MutexGuard<'_, Entries> {
         self.entries.lock().expect("client pool lock poisoned")
+    }
+
+    /// The key a request being written on `client` carries, given what its
+    /// claim answered: `carrying` is the key the client carried when the claim
+    /// was made, and `outcome` is `None` when the claim itself failed.
+    ///
+    /// **The claim is what binds a client to a key.** A client carrying none
+    /// is bound to the key it was handed ([`Binding`], from `binding`) and
+    /// kept for the lineage's later requests. A client already bound is only
+    /// ever handed that key, and is retired once the key has moved or the
+    /// lineage can no longer send, so the next key is claimed on a fresh one.
+    ///
+    /// A request handed no key of the lineage's carries a fresh random one,
+    /// stored nowhere and used once: as unlinkable as none, and the same
+    /// length. An error only if the OS supplies no randomness at all.
+    pub(crate) fn key_to_send(
+        self: &Arc<Self>,
+        client: &Arc<TurnClient>,
+        carrying: Option<KeyIdentity>,
+        outcome: Option<ClaimOutcome>,
+        claimed: &Mutex<Option<KeyIdentity>>,
+        binding: impl FnOnce(KeyIdentity) -> Binding,
+    ) -> Result<CacheKey, std::io::Error> {
+        match outcome {
+            Some(ClaimOutcome::Claimed(key, identity)) => {
+                *claimed.lock().expect("claimed key lock poisoned") = Some(identity);
+                if carrying.is_none() && client.bind(binding(identity)) {
+                    self.adopt(client);
+                }
+                return Ok(key);
+            }
+            Some(ClaimOutcome::Unsendable | ClaimOutcome::Moved) if carrying.is_some() => {
+                self.evict(client);
+            }
+            Some(ClaimOutcome::Unsendable | ClaimOutcome::Moved) | None => {}
+        }
+        crate::prefix_cache::mint()
+            .map(|bytes| CacheKey::from_bytes(&bytes))
+            .ok_or_else(|| std::io::Error::other("the operating system supplied no randomness"))
     }
 
     /// Whether `client` may carry the next request of `lineage` keyed under

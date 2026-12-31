@@ -440,7 +440,7 @@ impl Inner {
                 .commit_branch_summary(
                     &conn,
                     space_id,
-                    &target.canonical,
+                    &target.to.canonical,
                     &key,
                     stored.get(&key.root_item_id),
                     &summary,

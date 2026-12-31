@@ -17,7 +17,7 @@
 //!   to the gateway, and there is no other path for such a request to fall
 //!   back to. With a host's dialer every other request goes this way too;
 //!   over Tor or the SOCKS pool so do the updater's ([`update_client`]) and
-//!   an external backend's ([`external_dialed_client`]).
+//!   an external backend's ([`dialed_client`]).
 //! - **native** (`reqwest`): the plain client for engines, model downloads
 //!   and external backends reached directly, and the updater's while the
 //!   profile's transport is direct, over rustls with the OS trust store, on
@@ -446,69 +446,84 @@ pub(crate) fn account_service_client(transport: &Transport, via: Via) -> Result<
     Ok(client.on(transport))
 }
 
-/// A plain (non-attesting) HTTPS-capable client, for local engines and
-/// external backends (`local_models::plain_http_client` and its siblings).
-pub(crate) fn plain_client(
-    transport: &Transport,
-    user_agent: Option<&'static str>,
-    redirects: Redirects,
-) -> Result<Client, AppError> {
-    let client = match &transport.host {
-        Some(host) => Ok(Client::pipe(pipe::PipeClient::plain(
-            host, user_agent, redirects, None,
-        ))),
-        #[cfg(not(target_family = "wasm"))]
-        None => native::plain_client(user_agent)
-            .map(|client| Client::native(client).following(redirects))
-            .map_err(|e| AppError::LocalModel {
-                message: format!("constructing HTTP client: {e}"),
-            }),
-        #[cfg(target_family = "wasm")]
-        None => Err(AppError::NoTransport),
-    };
-    client.map(|client| client.on(transport))
+/// What a plain (non-attesting) client is for: the `User-Agent` it identifies
+/// itself with and whether it follows a redirect, the same over every
+/// transport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    /// A `GET` for public bytes: a model download, an external backend's
+    /// catalog, a SOCKS provider's proxy list. **Follows redirects**: nothing
+    /// of the reader's is in the request, a download's integrity is checked
+    /// afterwards, and every large-file host redirects to a CDN.
+    Fetch,
+    /// A chat turn's or a chore's completion, to a local engine or an
+    /// external OpenAI-compatible backend.
+    ///
+    /// **No redirects.** The body is the conversation, and a `307`/`308` asks
+    /// for it to be sent again to whatever origin the `Location` names — one
+    /// the reader never configured, while the Record goes on naming the
+    /// backend they did. A redirect is handed back as the answer it is, and
+    /// the turn fails on the upstream's own status. The attested client
+    /// refuses them for the same reason (`tinfoil_verifier::attesting_client`).
+    Completion,
+    /// A request the **local inference proxy** makes for a downstream tool.
+    ///
+    /// No redirects, for [`Purpose::Completion`]'s reason, and **no
+    /// `User-Agent`**: the proxy's upstream header set is an enumerated
+    /// allowlist whose "and nothing else" is a claim the Record repeats back to
+    /// the reader (`proxy::route::UpstreamHeaders`), so a header the *builder*
+    /// adds would travel on every proxied completion — a version fingerprint on
+    /// an external backend's wire — while the row said it did not.
+    #[cfg(feature = "desktop")]
+    Proxy,
+    /// The updater's release checks, downloads and signature fetches. Follows
+    /// redirects (release assets are served from a CDN), with a bounded
+    /// handshake.
+    Update,
 }
 
-/// The updater's client (`updater::build_http_client`): follows redirects
-/// (release assets are served from a CDN), with a bounded handshake. Over
-/// `via`: **the profile's transport**, so with Tor or the SOCKS pool on every
-/// release check, download and signature fetch goes that way too, through
-/// the one dialer `via` carries (an isolation group of the updater's own),
-/// its handshake bounded for its route, and to `https` URLs only, every
-/// redirect hop included ([`Route::is_relay`]); and otherwise as every other
-/// plain client.
-pub(crate) fn update_client(transport: &Transport, via: Via) -> Result<Client, AppError> {
-    #[cfg(not(target_family = "wasm"))]
-    let dialed = match via {
-        Via::Tor(dialer) => Some((dialer, Route::Tor)),
-        Via::Socks(dialer) => Some((dialer, Route::Socks)),
-        Via::Native => None,
-    };
-    #[cfg(not(target_family = "wasm"))]
-    if let Some((dialer, route)) = dialed {
-        return dialed_plain_client(
-            transport,
-            dialer,
-            route,
-            Some(USER_AGENT),
-            Redirects::Follow,
-            DialedFor::Updater,
-        );
+impl Purpose {
+    fn user_agent(self) -> Option<&'static str> {
+        match self {
+            Purpose::Fetch | Purpose::Completion | Purpose::Update => Some(USER_AGENT),
+            #[cfg(feature = "desktop")]
+            Purpose::Proxy => None,
+        }
     }
-    #[cfg(target_family = "wasm")]
-    let Via::Native = via;
+
+    fn redirects(self) -> Redirects {
+        match self {
+            Purpose::Fetch | Purpose::Update => Redirects::Follow,
+            Purpose::Completion => Redirects::Refuse,
+            #[cfg(feature = "desktop")]
+            Purpose::Proxy => Redirects::Refuse,
+        }
+    }
+
+    fn connect_timeout(self) -> Option<Duration> {
+        (self == Purpose::Update).then_some(UPDATE_CONNECT_TIMEOUT)
+    }
+}
+
+/// A plain (non-attesting) HTTPS-capable client over the machine's own
+/// network, trusting its roots.
+pub(crate) fn plain_client(transport: &Transport, purpose: Purpose) -> Result<Client, AppError> {
     let client = match &transport.host {
         Some(host) => Ok(Client::pipe(pipe::PipeClient::plain(
             host,
-            Some(USER_AGENT),
-            Redirects::Follow,
-            Some(UPDATE_CONNECT_TIMEOUT),
+            purpose.user_agent(),
+            purpose.redirects(),
+            purpose.connect_timeout(),
         ))),
         #[cfg(not(target_family = "wasm"))]
-        None => native::update_client()
-            .map(|client| Client::native(client).following(Redirects::Follow))
-            .map_err(|e| AppError::Update {
-                message: format!("constructing HTTPS client: {e}"),
+        None => native::plain_client(purpose)
+            .map(|client| Client::native(client).following(purpose.redirects()))
+            .map_err(|e| {
+                let message = format!("constructing HTTP client: {e}");
+                match purpose {
+                    Purpose::Update => AppError::Update { message },
+                    _ => AppError::Network { message },
+                }
             }),
         #[cfg(target_family = "wasm")]
         None => Err(AppError::NoTransport),
@@ -516,69 +531,40 @@ pub(crate) fn update_client(transport: &Transport, via: Via) -> Result<Client, A
     client.map(|client| client.on(transport))
 }
 
-/// The plain client of an external backend reached over Tor or the SOCKS
-/// pool (`Inner::external_client`): TLS to the platform's roots over
-/// `dialer`, the backend's own isolation group, with the purpose's
-/// `User-Agent` and redirect rule, and `route`'s connection bounds. Nothing
-/// about it can reach the backend except through `dialer`, and every
-/// redirect hop it follows is held to the backend's own rule
-/// ([`crate::backends::check_external_target`]): `https`, on a public host.
-#[cfg(not(target_family = "wasm"))]
-pub(crate) fn external_dialed_client(
-    transport: &Transport,
-    dialer: Arc<dyn Dialer>,
-    route: Route,
-    user_agent: Option<&'static str>,
-    redirects: Redirects,
-) -> Result<Client, AppError> {
-    dialed_plain_client(
-        transport,
-        dialer,
-        route,
-        user_agent,
-        redirects,
-        DialedFor::ExternalBackend,
-    )
-}
-
-/// Whose dialed plain client one is, which sets its bounds and its host rule.
-#[cfg(not(target_family = "wasm"))]
-#[derive(Clone, Copy)]
-enum DialedFor {
-    /// The updater's: its handshake given at least the updater's own bound,
-    /// and no request timeout to extend (each read is bounded instead).
-    Updater,
-    /// An external backend's: the route's bounds, its request timeouts
-    /// extended as the Eidola backend's are, and every local host refused.
-    ExternalBackend,
+/// The updater's client (`updater::build_http_client`), over `via`: **the
+/// profile's transport**, so with Tor or the SOCKS pool on every release
+/// check, download and signature fetch goes that way too, through the one
+/// dialer `via` carries (an isolation group of the updater's own), and to
+/// `https` URLs only, every redirect hop included ([`Route::is_relay`]); and
+/// otherwise as every other plain client.
+pub(crate) fn update_client(transport: &Transport, via: Via) -> Result<Client, AppError> {
+    match via {
+        #[cfg(not(target_family = "wasm"))]
+        Via::Tor(dialer) => dialed_client(transport, dialer, Route::Tor, Purpose::Update),
+        #[cfg(not(target_family = "wasm"))]
+        Via::Socks(dialer) => dialed_client(transport, dialer, Route::Socks, Purpose::Update),
+        Via::Native => plain_client(transport, Purpose::Update),
+    }
 }
 
 /// A plain (unattested) client whose every connection `dialer` opens, over
 /// Tor or a proxy of the SOCKS pool (`route`), with TLS to the platform's
-/// roots: the updater's and an external backend's on either ([`DialedFor`]),
-/// the second refusing every local host (`public_hosts_only`). Refused on a
+/// roots: the updater's, or that of an external backend
+/// (`Inner::external_client`) over its own isolation group. Refused on a
 /// host's network, which carries neither.
+///
+/// The updater's handshake is given at least its own bound, and it has no
+/// request timeout to extend (each read is bounded instead). A backend's takes
+/// the route's bounds, its request timeouts extended as the Eidola backend's
+/// are, and every redirect hop it follows is held to the backend's own rule
+/// ([`crate::backends::check_external_target`]): `https`, on a public host.
 #[cfg(not(target_family = "wasm"))]
-fn dialed_plain_client(
+pub(crate) fn dialed_client(
     transport: &Transport,
     dialer: Arc<dyn Dialer>,
     route: Route,
-    user_agent: Option<&'static str>,
-    redirects: Redirects,
-    purpose: DialedFor,
+    purpose: Purpose,
 ) -> Result<Client, AppError> {
-    let (connect_timeout, timeout_extension, public_hosts_only) = match purpose {
-        DialedFor::Updater => (
-            route.attested_connect_timeout().max(UPDATE_CONNECT_TIMEOUT),
-            Duration::ZERO,
-            false,
-        ),
-        DialedFor::ExternalBackend => (
-            route.attested_connect_timeout(),
-            route.timeout_extension(),
-            true,
-        ),
-    };
     if transport.host.is_some() {
         return Err(AppError::TransportUnsupported {
             transport: match route {
@@ -587,19 +573,27 @@ fn dialed_plain_client(
             },
         });
     }
+    let backend = purpose != Purpose::Update;
+    let connect_timeout = route
+        .attested_connect_timeout()
+        .max(purpose.connect_timeout().unwrap_or_default());
     let client = Client::pipe(pipe::PipeClient {
         dialer,
         tls: pipe::PipeTls::Plain(tinfoil_verifier::pipe::TlsPipe::new(
             transport.native_roots(),
         )),
-        user_agent,
-        redirects,
+        user_agent: purpose.user_agent(),
+        redirects: purpose.redirects(),
         connect_timeout: Some(connect_timeout),
         attestation_deadline: route.attestation_deadline(),
-        timeout_extension,
+        timeout_extension: if backend {
+            route.timeout_extension()
+        } else {
+            Duration::ZERO
+        },
         route,
         idle: None,
-        public_hosts_only,
+        public_hosts_only: backend,
     });
     Ok(client.on(transport))
 }
@@ -655,13 +649,13 @@ fn roots_with(host: &HostNetwork) -> rustls::RootCertStore {
 
 #[cfg(not(target_family = "wasm"))]
 mod native {
-    use super::{UPDATE_CONNECT_TIMEOUT, USER_AGENT};
+    use super::Purpose;
 
     /// reqwest follows no redirect: the facade does ([`super::send`]), so
     /// that every hop is recorded.
-    pub(super) fn plain_client(
-        user_agent: Option<&'static str>,
-    ) -> reqwest::Result<reqwest::Client> {
+    pub(super) fn plain_client(purpose: Purpose) -> reqwest::Result<reqwest::Client> {
+        // Idempotent: `AppCore::new` normally installs this, and an updater
+        // run outside a core has not.
         let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let tls_config = rustls::ClientConfig::builder()
             .with_root_certificates(root_store())
@@ -669,25 +663,13 @@ mod native {
         let mut builder = reqwest::Client::builder()
             .tls_backend_preconfigured(tls_config)
             .redirect(reqwest::redirect::Policy::none());
-        if let Some(agent) = user_agent {
+        if let Some(agent) = purpose.user_agent() {
             builder = builder.user_agent(agent);
         }
+        if let Some(bound) = purpose.connect_timeout() {
+            builder = builder.connect_timeout(bound);
+        }
         builder.build()
-    }
-
-    pub(super) fn update_client() -> reqwest::Result<reqwest::Client> {
-        // Idempotent — AppCore::new normally installs this; for standalone
-        // updater callers (tests, future binaries) this is the safety net.
-        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
-        let tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store())
-            .with_no_client_auth();
-        reqwest::Client::builder()
-            .tls_backend_preconfigured(tls_config)
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(USER_AGENT)
-            .connect_timeout(UPDATE_CONNECT_TIMEOUT)
-            .build()
     }
 
     pub(super) fn root_store() -> rustls::RootCertStore {

@@ -26,11 +26,9 @@
 //! The proxy's whole contract is the opposite. A request a tool made through
 //! Eidola has to be as visible in the Record as one the app made, or the
 //! Record stops being the place a person can go to see what left this machine.
-//! So the *resolution* half is shared verbatim
-//! ([`crate::Inner::resolve_utility_target`] — cheap, no engine start, no
-//! network) and the *opening* half is this module's own, with the attestation
-//! observer, the provider and connection rows, and the request row the chore
-//! runner deliberately skips. See [`route`].
+//! So the route is opened as every completion's is ([`crate::route`]), from a
+//! row read together with its permission, and what is kept of the exchange is
+//! this module's own. See [`route`].
 //!
 //! ## Headers: an allowlist, never a forward
 //!
@@ -39,7 +37,7 @@
 //! header a future tool invents is dropped rather than passed. The rule is
 //! stated as an allowlist rather than a denylist for exactly that reason —
 //! see [`route::UpstreamHeaders`] for the enumerated set and the reasoning on
-//! each member, and [`route::TraceUpstream`] for `traceparent`.
+//! each member.
 //!
 //! Two members are worth naming here because they are the ones a reader will
 //! look for:

@@ -138,7 +138,7 @@ async fn body_text(response: Response) -> Result<String, Error> {
 async fn both_transports_write_the_same_request() {
     let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let (port, seen) = server(vec![ok("{}")]).await;
-    let native = Client::native(native::plain_client(Some(USER_AGENT)).unwrap());
+    let native = Client::native(native::plain_client(Purpose::Fetch).unwrap());
     for client in [native, pipe_client(Redirects::Refuse)] {
         let response = client
             .post(format!("http://127.0.0.1:{port}/v1/account?x=1"))
@@ -240,7 +240,7 @@ fn following_clients() -> Vec<(&'static str, Client)> {
     vec![
         (
             "native",
-            Client::native(native::plain_client(Some(USER_AGENT)).unwrap())
+            Client::native(native::plain_client(Purpose::Fetch).unwrap())
                 .following(Redirects::Follow),
         ),
         ("pipe", pipe_client(Redirects::Follow)),
@@ -409,7 +409,7 @@ async fn url_credentials_are_sent_as_reqwest_sends_them() {
 
     let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let (port, seen) = server(vec![ok("{}")]).await;
-    let native = Client::native(native::plain_client(Some(USER_AGENT)).unwrap());
+    let native = Client::native(native::plain_client(Purpose::Fetch).unwrap());
     for client in [native, pipe_client(Redirects::Refuse)] {
         let response = client
             .get(format!(
@@ -489,12 +489,13 @@ async fn a_followed_redirect_carries_no_referer() {
     let clients: Vec<(&str, Client)> = vec![
         (
             "native",
-            Client::native(native::plain_client(Some(USER_AGENT)).unwrap())
+            Client::native(native::plain_client(Purpose::Fetch).unwrap())
                 .following(Redirects::Follow),
         ),
         (
             "update",
-            Client::native(native::update_client().unwrap()).following(Redirects::Follow),
+            Client::native(native::plain_client(Purpose::Update).unwrap())
+                .following(Redirects::Follow),
         ),
         ("pipe", pipe_client(Redirects::Follow)),
     ];

@@ -864,7 +864,7 @@ impl Inner {
     /// statement plus a synchronous sweep of two in-memory maps, it touches no
     /// filesystem and no subprocess, and the gate is per backend. Loads do not
     /// take it at all — a load that read a stale row is a different axis,
-    /// closed by [`crate::local_models::BackendEpoch`].
+    /// closed by [`crate::local_models::EngineEpoch`].
     pub(crate) async fn lock_backend_config(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let gate = {
             let mut gates = self
@@ -1134,10 +1134,12 @@ impl Inner {
             });
         }
         if !enabled {
-            // A disabled backend cannot serve a turn, so nothing may keep
-            // running under its id — and no client kept for one of its
-            // lineages may stay open.
-            self.retire_engines_for(id).await;
+            // A disabled backend cannot serve a turn, so none of its engines
+            // may keep running, and no client kept for one of its lineages
+            // may stay open.
+            if id == LOCAL_BACKEND_ID {
+                self.retire_engines().await;
+            }
             self.client_pool.retire_backend(id);
         }
         self.announce_backend_write(&conn).await;
@@ -1417,8 +1419,8 @@ impl Inner {
     ///
     /// The removal takes with it, in its transaction, the backend's proxy
     /// exposure and every prefix-cache key it held (overwritten, the log
-    /// emptied after); after it, its engines, pooled clients and proxy
-    /// lineages and its kept dialers are retired. Emits [`Change::Backends`]
+    /// emptied after); after it, its pooled clients and proxy lineages and
+    /// its kept dialers are retired. Emits [`Change::Backends`]
     /// ([`Change::Participants`] too for a gateway the catalog described,
     /// [`Self::announce_backend_write`]) and [`Change::Proxy`].
     pub(crate) async fn remove_backend(&self, id: &str, held: Removal) -> Result<(), AppError> {
@@ -1443,7 +1445,6 @@ impl Inner {
                 });
             }
         };
-        self.retire_engines_for(id).await;
         // Its lineages' clients and the proxy's lineages for it: nothing is
         // sent to a removed backend, and a restore starts each afresh.
         self.client_pool.retire_backend(id);
@@ -1505,18 +1506,16 @@ impl Inner {
         BackendInfo::from_row(&row, &transport_default(&conn).await?)
     }
 
-    /// Stop every engine registered under `backend_id` and forget its engines'
-    /// standing reports — the row that gave both their meaning has gone or
-    /// changed, and neither may outlive its configuration
-    /// (`Inner::retire_backend_engines`).
+    /// Stop every engine and forget their standing reports, the `local`
+    /// backend having been disabled (`Inner::retire_local_engines`).
     ///
     /// Emits [`Change::LocalModels`] when *either* of those happened, since
-    /// either changes what the snapshot renders — a backend whose engine had
-    /// already failed has no engine to stop and a report to forget, and that
-    /// is precisely the case a count of engines could not see. A retirement
-    /// that finds nothing stays silent: an invalidation nobody needs would
-    /// redraw every subscriber on every disable.
-    async fn retire_engines_for(&self, backend_id: &str) {
+    /// either changes what the snapshot renders — an engine that had already
+    /// failed is not there to stop and left a report to forget, and that is
+    /// precisely the case a count of engines could not see. A retirement that
+    /// finds nothing stays silent: an invalidation nobody needs would redraw
+    /// every subscriber on every disable.
+    async fn retire_engines(&self) {
         // Test seam only: widen the window between the configuration write
         // above and this cleanup. Compiled out of production builds.
         #[cfg(feature = "test-support")]
@@ -1530,7 +1529,7 @@ impl Inner {
                 crate::rt::sleep(pause).await;
             }
         }
-        if self.retire_backend_engines(backend_id).changed() {
+        if self.retire_local_engines().changed() {
             self.bus.emit(Change::LocalModels);
         }
     }
@@ -1660,7 +1659,7 @@ impl Inner {
                     message: format!("backend `{id}` has no base URL"),
                 })?;
                 let client = self
-                    .external_client(row, crate::ExternalPurpose::Catalog)
+                    .external_client(row, crate::transport::Purpose::Fetch)
                     .await?;
                 let mut req = client.get(format!("{base_url}/v1/models"));
                 if let Some(key) = &row.api_key {

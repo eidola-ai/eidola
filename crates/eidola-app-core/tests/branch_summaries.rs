@@ -1115,6 +1115,33 @@ fn a_remote_utility_model_summarizes_and_spends() {
     });
 }
 
+/// **A chore names the weights it was priced against.** The gateway resolves
+/// an unpinned tag again when the request arrives, so a release moving the tag
+/// after the catalog read would answer the chore with other weights.
+#[test]
+fn a_remote_utility_model_is_pinned_to_the_weights_the_catalog_names() {
+    run(|| {
+        let sha256 = "a".repeat(64);
+        let config = MockConfig {
+            chat: ChatBehavior::OkStreaming,
+            ..MockConfig::default()
+        };
+        *config.published_sha256.lock().unwrap() = Some(sha256.clone());
+        let (mock, core, _dir) = chat_harness::core_for(config);
+        with_account(&core);
+        let fx = branched_space(&core);
+        core.runtime()
+            .block_on(core.set_space_router_model(fx.space.clone(), Some(MODEL.into())))
+            .expect("set remote utility model");
+
+        summarize(&core, &fx.space);
+
+        let calls = summary_calls(&mock);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["model"], format!("{MODEL}@sha256:{sha256}"));
+    });
+}
+
 /// **A reasoning model is given room to think before it answers.** A chore's
 /// own ceiling is sized for its answer — one or two sentences — and a model
 /// that thinks first spends that on thinking and answers nothing, so the call

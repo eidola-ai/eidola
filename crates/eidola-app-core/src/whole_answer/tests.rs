@@ -477,16 +477,11 @@ async fn error_documents_and_other_backends_are_read_as_bodies() {
         .ok()
         .expect("read whole");
     assert_eq!(answer.body.bytes, body);
-    for kind in [BackendKind::Local, BackendKind::OpenAi] {
-        let whole = WholeAnswer::for_backend(kind);
-        assert!(!whole.streams());
-        let response = serving_once(200, "application/json", body.clone(), false).await;
-        let answer = whole
-            .read(response, peer_read::MAX_RESPONSE_BYTES, "other")
-            .await
-            .ok()
-            .expect("read whole");
-        assert_eq!(answer.body.bytes, body);
-    }
-    assert!(WholeAnswer::for_backend(BackendKind::Eidola).streams());
+    let response = serving_once(200, "application/json", body.clone(), false).await;
+    let answer = WholeAnswer::Body
+        .read(response, peer_read::MAX_RESPONSE_BYTES, "other")
+        .await
+        .ok()
+        .expect("read whole");
+    assert_eq!(answer.body.bytes, body);
 }
