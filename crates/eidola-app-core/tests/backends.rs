@@ -571,8 +571,9 @@ fn openai_backend_models_come_from_listing_when_not_pinned() {
             vec!["gemma4-31b@ext", "router-remote@ext"],
             "every listed model is qualified with the backend id"
         );
-        // Generic listings publish no pricing — honest zeros.
-        assert_eq!(models[0].context_length, 0);
+        // The window the listing publishes is kept; a price is not guessed.
+        assert_eq!(models[0].context_length, 8192);
+        assert_eq!(models[0].max_output_tokens, None);
         assert!(models[0].request_credits.is_none());
     });
 }

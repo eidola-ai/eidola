@@ -33,6 +33,12 @@ Coding agents and similar tools resend a long, growing conversation on every req
 
 Requests under one key can be linked to each other by the server that answers them, just as one conversation's turns can ([Privacy guarantees](../privacy-guarantees.md)).
 
+### Model limits
+
+`GET /v1/models` and `GET /v1/models/{id}` give each model's context window as `context_length` and its longest answer as `max_output_tokens`, both in tokens, so a tool can shorten a conversation before it stops fitting. A limit Eidola does not know is left out: an external server's when it publishes none or you pinned its model list, an on-device model's context window until the model is loaded, and an on-device model's longest answer always.
+
+`eidola launch opencode` reads the chosen model's limits from the proxy and gives them to OpenCode, so the proxy must be running first.
+
 ### Requests a hosted model cannot answer
 
 Each of Eidola's hosted models renders a conversation in its own prompt format, and refuses one its format cannot express. The proxy checks a request against the same rules the model's server uses before it spends credits or sends anything, and refuses one the model would refuse with a `400` error naming the field in `param`. For example:

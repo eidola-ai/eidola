@@ -20,11 +20,22 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BINARY = Path(__file__).resolve().parents[1] / "target/debug/eidola"
 MARKER = "read-the-local-fixture-7305"
+CONTEXT, OUTPUT = 123_456, 7_890
 
 
 class Upstream(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
+
+    def do_GET(self):
+        assert self.path == "/v1/models"
+        body = json.dumps({"object": "list", "data": [
+            {"id": "fixture", "context_length": CONTEXT, "max_output_tokens": OUTPUT}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -98,7 +109,7 @@ def main():
             return subprocess.run([BINARY, *args], cwd=workspace, env=env, check=check,
                                   stdout=subprocess.PIPE, text=True, timeout=timeout)
 
-        cli("backend", "add", "openai", "mock", "--models", "fixture", "--url",
+        cli("backend", "add", "openai", "mock", "--url",
             f"http://127.0.0.1:{upstream.server_port}")
         with subprocess.Popen([BINARY, "serve"], cwd=workspace, env=env) as owner:
             try:
@@ -123,12 +134,15 @@ def main():
                 keys = {body.get("prompt_cache_key") for body in turns}
                 assert len(turns) >= 2 and len(keys) == 1 and all(keys), \
                     f"one session, one cache key: {keys}"
+                ceilings = {body.get("max_tokens", body.get("max_completion_tokens"))
+                            for body in turns}
+                assert ceilings == {OUTPUT}, f"the model's own output limit: {ceilings}"
             finally:
                 owner.terminate()
                 owner.wait(timeout=10)
                 upstream.shutdown()
                 relay.shutdown()
-    print("Streamed read call, tool result, final response and cache key verified.")
+    print("Streamed read call, tool result, final response, cache key and output limit verified.")
 
 
 if __name__ == "__main__":

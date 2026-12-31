@@ -390,6 +390,77 @@ fn only_the_backends_the_reader_ticked_are_offered() {
     });
 }
 
+/// **A model's limits are published where its backend publishes them, and are
+/// absent where it does not**, in the listing and in a single model's entry
+/// alike, for Eidola's models and an external server's.
+#[test]
+fn a_models_known_limits_are_published_and_unknown_ones_are_absent() {
+    run(|| {
+        for (output, pinned) in [(Some(4_096), false), (None, false), (Some(4_096), true)] {
+            let (mock, core, _dir) = core_for(MockConfig {
+                declared_max_output: output,
+                ..MockConfig::default()
+            });
+            armed(&core);
+            let key = external_key(&core, &mock);
+            if pinned {
+                core.runtime().block_on(async {
+                    core.add_backend(eidola_app_core::NewBackend {
+                        id: "pinned".into(),
+                        kind: eidola_app_core::BackendKind::OpenAi,
+                        display_name: "Pinned".into(),
+                        base_url: Some(mock.base_url.clone()),
+                        api_key: None,
+                        model_overrides: Some(vec![MODEL.into()]),
+                    })
+                    .await
+                    .expect("add");
+                    core.set_proxy_backend_exposed("pinned".into(), true)
+                        .await
+                        .expect("expose");
+                });
+            }
+            let core = Arc::new(core);
+            let ask = |path: &str| -> serde_json::Value {
+                let (status, body) = core
+                    .runtime()
+                    .block_on(exchange(&core, &get(path, Some(&key))));
+                assert_eq!(status, 200, "{body}");
+                serde_json::from_str(&body).expect("json")
+            };
+            let listing = ask("/v1/models");
+            let mut expected = vec![
+                (MODEL.to_string(), Some(8_192), output),
+                (format!("{MODEL}@acme"), Some(8_192), output),
+            ];
+            if pinned {
+                expected.push((format!("{MODEL}@pinned"), None, None));
+            }
+            for (id, context, output) in expected {
+                let listed = listing["data"]
+                    .as_array()
+                    .expect("a list")
+                    .iter()
+                    .find(|m| m["id"] == *id)
+                    .unwrap_or_else(|| panic!("{id} is offered: {listing}"))
+                    .clone();
+                let single = ask(&format!("/v1/models/{id}"));
+                for entry in [listed, single] {
+                    for (name, tokens) in
+                        [("context_length", context), ("max_output_tokens", output)]
+                    {
+                        assert_eq!(
+                            entry.get(name).cloned(),
+                            tokens.map(serde_json::Value::from),
+                            "{name} of {id}: {entry}"
+                        );
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// **A model its gateway lists with nothing serving it is neither offered nor
 /// sent.** The proxy's listing leaves it out, as it leaves out an engine that
 /// is not running, and a tool that names it anyway is refused `503` before

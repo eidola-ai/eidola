@@ -1704,7 +1704,11 @@ impl Inner {
                 Ok(parsed
                     .data
                     .into_iter()
-                    .map(|m| plain_model_info(qualified_model_id(&m.id, &row.id)))
+                    .map(|m| ModelInfo {
+                        context_length: m.context_length().unwrap_or(0),
+                        max_output_tokens: m.max_output_tokens(),
+                        ..plain_model_info(qualified_model_id(&m.id, &row.id))
+                    })
                     .collect())
             }
             BackendKind::Local => {
@@ -1758,9 +1762,7 @@ impl Inner {
     }
 }
 
-/// A model whose backend publishes no pricing, context or capability
-/// metadata — the honest shape for generic OpenAI-compatible listings, where
-/// `data[].id` is the only field anything agrees on.
+/// A model known by its id alone: no pricing, limits or capabilities.
 pub(crate) fn plain_model_info(id: String) -> ModelInfo {
     ModelInfo {
         id,
@@ -1779,8 +1781,9 @@ pub(crate) fn plain_model_info(id: String) -> ModelInfo {
     }
 }
 
-/// The subset of `GET /v1/models` both OpenAI and the self-hosted stacks
-/// agree on: `data[].id`. Everything else varies too much to rely on.
+/// An OpenAI-compatible server's `GET /v1/models`. Every one names its
+/// models' ids; the token limits some also publish are read where they are
+/// spelled as a known server spells them ([`OpenAiModelEntry`]).
 #[derive(Deserialize)]
 struct OpenAiModelList {
     #[serde(default)]
@@ -1790,11 +1793,119 @@ struct OpenAiModelList {
 #[derive(Deserialize)]
 struct OpenAiModelEntry {
     id: String,
+    #[serde(flatten)]
+    rest: serde_json::Map<String, serde_json::Value>,
+}
+
+impl OpenAiModelEntry {
+    /// The first of `paths` that holds a positive integer. A member of any
+    /// other shape says nothing, and never makes the listing unreadable.
+    fn tokens(&self, paths: &[&[&str]]) -> Option<u64> {
+        paths.iter().find_map(|path| {
+            let (first, inner) = path.split_first()?;
+            inner
+                .iter()
+                .try_fold(self.rest.get(*first)?, |value, name| value.get(name))?
+                .as_u64()
+                .filter(|tokens| *tokens > 0)
+        })
+    }
+
+    /// The context window the server serves the model with: OpenRouter's (the
+    /// provider it routes to, then the model), Groq's, Mistral's, vLLM's and
+    /// llama.cpp's spellings. llama.cpp's `n_ctx_train` is what the model was
+    /// trained for and not what is served, so it is not read.
+    fn context_length(&self) -> Option<u64> {
+        self.tokens(&[
+            &["top_provider", "context_length"],
+            &["context_length"],
+            &["context_window"],
+            &["max_context_length"],
+            &["max_model_len"],
+            &["meta", "n_ctx"],
+        ])
+    }
+
+    /// The largest completion the server says the model may be asked for.
+    fn max_output_tokens(&self) -> Option<u64> {
+        self.tokens(&[
+            &["top_provider", "max_completion_tokens"],
+            &["max_output_tokens"],
+            &["max_completion_tokens"],
+        ])
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A listing's limits are read in each spelling a known server uses, and
+    /// what is no positive integer is no limit.
+    #[test]
+    fn a_listed_models_limits_are_read_where_a_server_publishes_them() {
+        for (row, context, output) in [
+            (serde_json::json!({}), None, None),
+            (
+                serde_json::json!({"context_length": 200_000, "max_output_tokens": 64_000}),
+                Some(200_000),
+                Some(64_000),
+            ),
+            (
+                serde_json::json!({"context_length": 200_000, "top_provider":
+                    {"context_length": 128_000, "max_completion_tokens": 8_192}}),
+                Some(128_000),
+                Some(8_192),
+            ),
+            (
+                serde_json::json!({"context_length": 200_000, "top_provider":
+                    {"context_length": null, "max_completion_tokens": null}}),
+                Some(200_000),
+                None,
+            ),
+            (
+                serde_json::json!({"context_window": 131_072, "max_completion_tokens": 32_768}),
+                Some(131_072),
+                Some(32_768),
+            ),
+            (
+                serde_json::json!({"max_context_length": 32_000}),
+                Some(32_000),
+                None,
+            ),
+            (
+                serde_json::json!({"max_model_len": 40_960}),
+                Some(40_960),
+                None,
+            ),
+            (
+                serde_json::json!({"meta": {"n_ctx": 8_192, "n_ctx_train": 262_144}}),
+                Some(8_192),
+                None,
+            ),
+            (
+                serde_json::json!({"meta": {"n_ctx_train": 262_144}}),
+                None,
+                None,
+            ),
+            (
+                serde_json::json!({"context_length": 0, "max_output_tokens": -1}),
+                None,
+                None,
+            ),
+            (
+                serde_json::json!({"context_length": "8192", "top_provider": "x", "meta": []}),
+                None,
+                None,
+            ),
+        ] {
+            let mut listed = row.clone();
+            listed["id"] = "m".into();
+            let entry: OpenAiModelEntry = serde_json::from_value(listed).expect("an entry");
+            assert_eq!(entry.context_length(), context, "{row}");
+            assert_eq!(entry.max_output_tokens(), output, "{row}");
+        }
+    }
 
     /// **A setting resolves to its own transport, or the profile's**, and
     /// every spelling round-trips through the row and the wire.

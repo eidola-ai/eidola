@@ -3112,6 +3112,9 @@ version = "0.1.1"
 dependencies = [
  "clap",
  "eidola-app-core",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "open",
  "rustix 1.1.6",
  "serde",

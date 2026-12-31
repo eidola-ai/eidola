@@ -570,13 +570,26 @@ async fn models_response(core: &AppCore, one: Option<String>) -> Response<ProxyB
 /// same model name can be served by an on-device engine for free and by the
 /// hosted service for money, and the qualified id already says which — this
 /// puts it somewhere a listing UI will actually show.
+///
+/// `context_length` and `max_output_tokens` are the names Eidola's gateway
+/// lists its models with, and ones OpenAI-compatible clients read. Each is
+/// left out where it is not known: a client told `0` takes it for a limit.
 fn model_entry(model: &crate::ModelInfo) -> Value {
-    json!({
+    let mut entry = json!({
         "id": model.id,
         "object": "model",
         "created": 0,
         "owned_by": backend_of(&model.id),
-    })
+    });
+    for (name, tokens) in [
+        ("context_length", Some(model.context_length)),
+        ("max_output_tokens", model.max_output_tokens),
+    ] {
+        if let Some(tokens) = tokens.filter(|tokens| *tokens > 0) {
+            entry[name] = json!(tokens);
+        }
+    }
+    entry
 }
 
 fn backend_of(id: &str) -> String {
@@ -1214,7 +1227,7 @@ mod tests {
 
     #[test]
     fn a_models_entry_names_the_backend_it_is_reached_through() {
-        let entry = model_entry(&crate::ModelInfo {
+        let mut model = crate::ModelInfo {
             id: "gemma@local".into(),
             sha256: None,
             tags: Vec::new(),
@@ -1228,10 +1241,23 @@ mod tests {
             request_credits: None,
             availability: crate::ModelAvailability::Available,
             architecture: None,
-        });
+        };
+        let entry = model_entry(&model);
         assert_eq!(entry["id"], "gemma@local");
         assert_eq!(entry["object"], "model");
         assert_eq!(entry["owned_by"], "local");
+        // A limit that is not known is not there at all.
+        for zero in [None, Some(0)] {
+            model.max_output_tokens = zero;
+            let entry = model_entry(&model);
+            assert_eq!(entry.get("context_length"), None);
+            assert_eq!(entry.get("max_output_tokens"), None);
+        }
+        model.context_length = 8_192;
+        model.max_output_tokens = Some(1_024);
+        let entry = model_entry(&model);
+        assert_eq!(entry["context_length"], 8_192);
+        assert_eq!(entry["max_output_tokens"], 1_024);
     }
 
     #[test]
