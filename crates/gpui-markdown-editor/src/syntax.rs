@@ -67,6 +67,10 @@ pub enum NodeKind {
         content_range: ByteRange,
         delimiter_ranges: Vec<ByteRange>,
         info_string_range: Option<ByteRange>,
+        /// The document's front matter (a `---` or `+++` block at its very
+        /// start): metadata, edited and shown as the code block it is
+        /// shaped like.
+        front_matter: bool,
     },
     /// Blockquote container. Each entry in `prefix_ranges` is the `> `
     /// (or `>`) marker that introduces *this* blockquote level on a

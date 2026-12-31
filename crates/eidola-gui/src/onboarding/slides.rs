@@ -36,7 +36,7 @@ use eidola_app_core::{PriceInfo, TermsDocument};
 use super::{CheckoutFailure, Slide, VerifyFailure};
 use crate::plans::{self, format_credits};
 use crate::probe::Probe as _;
-use crate::space_view::minimap::spoken_text;
+use crate::space_view::spoken::spoken_text;
 use crate::space_view::{TITLE_BAR_RESERVE, prose_style};
 
 /// External links referenced by the slides.
@@ -703,7 +703,7 @@ pub(super) fn slide_body(slide: Slide, cx: &App) -> SharedString {
 /// A slide's own heading, as plain text: the first line of its body.
 pub(super) fn slide_title(slide: Slide, cx: &App) -> String {
     let body = slide_body(slide, cx);
-    spoken_text(body.lines().next().unwrap_or_default(), &[])
+    spoken_text(body.lines().next().unwrap_or_default(), &Default::default())
 }
 
 // -- Shared layout + primitives ------------------------------------------------

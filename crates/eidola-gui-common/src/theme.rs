@@ -66,13 +66,6 @@ pub fn install(host: ThemeHost, cx: &mut App) -> gpui::Result<()> {
     if let Some(faces) = host.faces {
         set_prose_monospace(faces.mono.into(), cx);
     }
-    // Every post body, a model's reply included, is a `MarkdownEditor`, so
-    // `![alt](url)` in text the reader did not write would otherwise choose a
-    // fetch from any host or a read of any local path. Only the app's own
-    // assets resolve; everything else shows its markdown. Set here because
-    // every context runs `install`. A host that renders files the reader
-    // opened (the notepad) sets `Any` after this call.
-    cx.set_global(gpui_markdown_editor::image::ImageSources::EmbeddedOnly);
     if !cx.has_global::<ThemeState>() {
         cx.set_global(ThemeState {
             host,
@@ -390,19 +383,6 @@ mod tests {
             now: |_, _| (12. * 60., DayPhases::Clock),
             faces: None,
         }
-    }
-
-    /// Every post body renders text the reader did not write, so the theme
-    /// every host installs must leave only the app's own assets resolvable as
-    /// images.
-    #[gpui::test]
-    fn install_admits_only_the_apps_own_images(cx: &mut gpui::TestAppContext) {
-        use gpui_markdown_editor::image::ImageSources;
-        cx.update(|cx| {
-            gpui_component::init(cx);
-            install(host(), cx).unwrap();
-            assert_eq!(*cx.global::<ImageSources>(), ImageSources::EmbeddedOnly);
-        });
     }
 
     #[gpui::test]

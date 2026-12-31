@@ -14,6 +14,7 @@ use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::edits::{Bias, SourceEdit, map_offset, splice};
 use crate::embed;
 use crate::escapes;
 use crate::parser::parse;
@@ -101,12 +102,6 @@ struct Island {
     formats: Vec<FormatNode>,
 }
 
-#[derive(Debug, Clone)]
-struct Edit {
-    range: Range<usize>,
-    replacement: &'static str,
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct InlineStyles {
     strong: bool,
@@ -172,7 +167,7 @@ pub(crate) fn toggle(
         return state;
     }
 
-    let markdown = apply_edits(&state.markdown, &edits);
+    let markdown = splice(&state.markdown, &edits);
     let selection = remap_selection(state.selection, &edits);
     let candidate = crate::update::enforce_invariants(EditorState {
         markdown: markdown.clone(),
@@ -708,7 +703,7 @@ fn plan_island(
     selected: Range<usize>,
     remove: bool,
     format: InlineFormat,
-    edits: &mut Vec<Edit>,
+    edits: &mut Vec<SourceEdit>,
     expectations: &mut Vec<StyleExpectation>,
 ) {
     let mut component = selected.clone();
@@ -754,20 +749,20 @@ fn plan_island(
 
     for index in &members {
         for delimiter in &island.formats[*index].delimiters {
-            edits.push(Edit {
+            edits.push(SourceEdit {
                 range: delimiter.clone(),
-                replacement: "",
+                replacement: String::new(),
             });
         }
     }
     for range in &desired {
-        edits.push(Edit {
+        edits.push(SourceEdit {
             range: range.start..range.start,
-            replacement: format.delimiter(),
+            replacement: format.delimiter().to_string(),
         });
-        edits.push(Edit {
+        edits.push(SourceEdit {
             range: range.end..range.end,
-            replacement: format.delimiter(),
+            replacement: format.delimiter().to_string(),
         });
     }
 
@@ -890,30 +885,14 @@ fn subtract_ranges(ranges: &[Range<usize>], removed: &Range<usize>) -> Vec<Range
     out
 }
 
-fn apply_edits(markdown: &str, edits: &[Edit]) -> String {
-    let delta: isize = edits
-        .iter()
-        .map(|edit| edit.replacement.len() as isize - (edit.range.end - edit.range.start) as isize)
-        .sum();
-    let mut out = String::with_capacity((markdown.len() as isize + delta).max(0) as usize);
-    let mut last = 0;
-    for edit in edits {
-        out.push_str(&markdown[last..edit.range.start]);
-        out.push_str(edit.replacement);
-        last = edit.range.end;
-    }
-    out.push_str(&markdown[last..]);
-    out
-}
-
-fn remap_selection(selection: Selection, edits: &[Edit]) -> Selection {
+fn remap_selection(selection: Selection, edits: &[SourceEdit]) -> Selection {
     match selection {
-        Selection::Cursor(offset) => Selection::Cursor(map_offset(offset, edits, true)),
+        Selection::Cursor(offset) => Selection::Cursor(map_offset(edits, offset, Bias::After)),
         Selection::Range { anchor, head } => {
             let lo = anchor.min(head);
             let hi = anchor.max(head);
-            let mapped_lo = map_offset(lo, edits, true);
-            let mapped_hi = map_offset(hi, edits, false);
+            let mapped_lo = map_offset(edits, lo, Bias::After);
+            let mapped_hi = map_offset(edits, hi, Bias::Before);
             if anchor <= head {
                 Selection::Range {
                     anchor: mapped_lo,
@@ -929,29 +908,11 @@ fn remap_selection(selection: Selection, edits: &[Edit]) -> Selection {
     }
 }
 
-fn map_offset(offset: usize, edits: &[Edit], after_insertions: bool) -> usize {
-    let mut shift = 0isize;
-    for edit in edits {
-        let insertion_here = edit.range.is_empty() && edit.range.start == offset;
-        if edit.range.end < offset
-            || (edit.range.end == offset && (!insertion_here || after_insertions))
-        {
-            shift += edit.replacement.len() as isize - (edit.range.end - edit.range.start) as isize;
-        } else if edit.range.start < offset && offset < edit.range.end {
-            return ((edit.range.start as isize + shift) + edit.replacement.len() as isize).max(0)
-                as usize;
-        } else {
-            break;
-        }
-    }
-    ((offset as isize) + shift).max(0) as usize
-}
-
 fn opposite_styles_hold(
     markdown: &str,
     original: &[SyntaxNode],
     candidate: &[SyntaxNode],
-    edits: &[Edit],
+    edits: &[SourceEdit],
     target: InlineFormat,
 ) -> bool {
     fn visit(
@@ -959,7 +920,7 @@ fn opposite_styles_hold(
         nodes: &[SyntaxNode],
         original: &[SyntaxNode],
         candidate: &[SyntaxNode],
-        edits: &[Edit],
+        edits: &[SourceEdit],
         target: InlineFormat,
     ) -> bool {
         for node in nodes {
@@ -978,7 +939,7 @@ fn opposite_styles_hold(
                     else {
                         return false;
                     };
-                    let mapped = map_offset(offset, edits, true);
+                    let mapped = map_offset(edits, offset, Bias::After);
                     let Some(after) = inline_styles_at(candidate, mapped, InlineStyles::default())
                     else {
                         return false;
@@ -1003,11 +964,11 @@ fn opposite_styles_hold(
 
 fn expectations_hold(
     tree: &[SyntaxNode],
-    edits: &[Edit],
+    edits: &[SourceEdit],
     expectations: &[StyleExpectation],
 ) -> bool {
     expectations.iter().all(|expectation| {
-        let mapped = map_offset(expectation.offset, edits, true);
+        let mapped = map_offset(edits, expectation.offset, Bias::After);
         inline_styles_at(tree, mapped, InlineStyles::default()) == Some(expectation.styles)
     })
 }
@@ -1094,52 +1055,11 @@ fn protected_inline_walk(markdown: &str, nodes: &[SyntaxNode], out: &mut Vec<Str
 }
 
 fn resolved_span_fingerprint(markdown: &str, tree: &[SyntaxNode]) -> Vec<(String, String)> {
-    let verbatim = formatting_verbatim_ranges(tree);
+    let verbatim = escapes::verbatim_ranges(tree);
     escapes::scan(markdown.as_bytes(), 0..markdown.len(), &verbatim)
         .into_iter()
         .map(|span| (markdown[span.source_range].to_string(), span.display))
         .collect()
-}
-
-fn formatting_verbatim_ranges(tree: &[SyntaxNode]) -> Vec<Range<usize>> {
-    fn walk(nodes: &[SyntaxNode], out: &mut Vec<Range<usize>>) {
-        for node in nodes {
-            match &node.kind {
-                NodeKind::CodeBlock { .. }
-                | NodeKind::InlineCode { .. }
-                | NodeKind::InlineMath { .. }
-                | NodeKind::FootnoteReference { .. }
-                | NodeKind::DisplayMath { .. } => out.push(node.range.clone()),
-                NodeKind::Link {
-                    delimiter_ranges, ..
-                }
-                | NodeKind::Image {
-                    delimiter_ranges, ..
-                } => {
-                    if let Some(destination) = delimiter_ranges.get(1) {
-                        out.push(destination.clone());
-                    }
-                }
-                _ => {}
-            }
-            walk(&node.children, out);
-        }
-    }
-
-    let mut ranges = Vec::new();
-    walk(tree, &mut ranges);
-    ranges.sort_by_key(|range| range.start);
-    let mut merged: Vec<Range<usize>> = Vec::new();
-    for range in ranges {
-        if let Some(last) = merged.last_mut()
-            && range.start <= last.end
-        {
-            last.end = last.end.max(range.end);
-        } else {
-            merged.push(range);
-        }
-    }
-    merged
 }
 
 fn embed_fingerprint(markdown: &str, embeds: &embed::EmbedMap) -> Vec<(u64, String)> {

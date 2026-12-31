@@ -52,6 +52,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_component::{ActiveTheme, h_flex};
+use gpui_markdown_editor::visible::{Segment, Visible};
 use gpui_markdown_editor::{EmbedMap, Selection};
 
 use super::layout::{GutterPlacement, compact_gutter_occupancy, page_layout};
@@ -119,9 +120,8 @@ pub(crate) fn searchable_projection(
         // A read post leaves its front matter out (`hide_frontmatter`), so
         // its projection does too: nothing the reader cannot see matches.
         None => {
-            let mut spec = gpui_markdown_editor::render::render_readonly(&state, &tree, embeds);
-            gpui_markdown_editor::render::hide_frontmatter(&mut spec, &state.markdown);
-            spec
+            let hidden = gpui_markdown_editor::render::FrontMatter::Hide;
+            gpui_markdown_editor::render::render_readonly(&state, &tree, embeds, hidden)
         }
     };
 
@@ -148,21 +148,13 @@ pub(crate) fn searchable_projection(
         {
             builder.copy(prev + offset..prev + offset + 1);
         }
-        append_block(&mut builder, content, block, block_range.clone());
+        append_block(&mut builder, content, block);
         prev_end = Some(block_range.end.max(prev_end.unwrap_or(0)));
     }
     NodeProjection {
         projection: builder.finish(),
         blocks,
     }
-}
-
-/// What the walk over one block's source finds at a given byte.
-enum Mark<'a> {
-    /// Bytes the render replaces with display text of its own.
-    Substitute(&'a str),
-    /// Bytes the render shows nothing for.
-    Skip,
 }
 
 /// What source bytes project as when they stand between two things the reader
@@ -191,302 +183,37 @@ enum Mark<'a> {
 /// can ever match *into* it, so the atom-coverage semantics never come up.)
 const BARRIER: &str = "\n";
 
+/// Append what `block` shows. Whether an image loads is not a function of the
+/// post, so a broken one counts as drawn and its markup is not searchable; a
+/// formula that cannot be typeset is on the page as its source, and is.
 fn append_block(
     builder: &mut ProjectionBuilder<'_>,
     content: &str,
     block: &gpui_markdown_editor::RenderBlock,
-    block_range: Range<usize>,
 ) {
-    // **A sole-image paragraph is the promoted block form, and it hides
-    // itself one layer further down than every other hide.** The render
-    // layer emits `BlockKind::Image` with no `hidden_ranges` and no overlay
-    // at all; the element layer pushes the hide over the whole block once the
-    // image is loading or loaded — every case that paints a picture. Reading
-    // the render spec alone therefore found nothing to exclude and copied the
-    // entire `![alt](url)`, reporting matches on an alt text and a URL that
-    // stand behind the image rather than on the page.
-    //
-    // **Load state is deliberately not consulted**, which is the one place
-    // this differs from the math rule beside it. A failed load is the single
-    // case that leaves the markup shaped, but whether an image loads is not a
-    // function of the post's source: it is asynchronous, external, and can
-    // change with no edit behind it. Consulting it would put an input in the
-    // projection cache's validity key that no `ProjectionSeed` could honestly
-    // carry, and would need a `Window` the projection does not have. So both
-    // image forms take the same verdict the inline overlay already took, and
-    // the admitted cost is that a broken image's visible markup is not
-    // searchable.
-    if matches!(
-        block.kind,
-        gpui_markdown_editor::BlockKind::Image {
-            edit_mode: false,
-            ..
+    for segment in Visible::new(content, block).segments(block.source_range.clone()) {
+        match segment {
+            Segment::Text(range) => builder.copy(range),
+            // The page shows `don’t` where the post says `don't`, and a reader
+            // types the straight quote.
+            Segment::Replaced {
+                source,
+                typographic: true,
+                ..
+            } => {
+                let typed = &content[source.clone()];
+                builder.substitute(source, typed);
+            }
+            Segment::Replaced { source, shown, .. } => builder.substitute(source, shown),
+            Segment::Drawn { source, .. } | Segment::Grid(source) => {
+                builder.substitute(source, BARRIER);
+            }
         }
-    ) {
-        return;
-    }
-
-    let mut marks: Vec<(Range<usize>, Mark<'_>)> = Vec::new();
-    // Every substitution's start, in order — the boundaries a hidden range
-    // has to be interrupted at. See [`push_hide`].
-    let mut sub_starts: Vec<usize> = Vec::new();
-    for sub in &block.substitutions {
-        let r = clamp(&sub.source_range, content.len());
-        if r.start < r.end {
-            sub_starts.push(r.start);
-            // **Smart punctuation projects as its source.** The page shows
-            // `don’t` where the post says `don't`, and a reader types the
-            // straight quote into a search field: projecting the curled one
-            // would make every apostrophe unmatchable. The highlight still
-            // lands on the glyph, which maps back to the same bytes.
-            let source = &content[r.clone()];
-            let display = if gpui_markdown_editor::is_typographic_substitution(source, &sub.display)
-            {
-                source
-            } else {
-                sub.display.as_str()
-            };
-            marks.push((r, Mark::Substitute(display)));
-        }
-    }
-    sub_starts.sort_unstable();
-    // **Which hidden bytes are a barrier rather than a deletion**, decided by
-    // where they fall rather than by re-deriving the render's own chrome
-    // arithmetic: a table's cell content ranges come out of the same
-    // `geometry` the render laid the grid from, so a hidden byte *inside* a
-    // cell is inline markup (a link's brackets, an emphasis run) and one
-    // outside every cell is the grid itself — the leading `| `, each ` | `,
-    // the trailing ` |`, the whole delimiter row. Non-table blocks have no
-    // cells and take the ordinary path unchanged.
-    //
-    // **Per byte, not per range**, because a hidden range can straddle a cell
-    // edge: `merge_hidden_ranges` joins an entity's own hidden bytes to the
-    // chrome beside them, and one verdict over the whole of that either drops
-    // the `&` the reader sees or drops the boundary between two cells.
-    // Splitting at the cell edges is what makes the two questions independent
-    // again, and it is the same rule stated at the granularity it is true at.
-    let cells = table_cells(block);
-    for hidden in &block.hidden_ranges {
-        let r = clamp(hidden, content.len());
-        if r.start >= r.end {
-            continue;
-        }
-        if cells.is_empty() {
-            push_hide(r, &sub_starts, &mut marks);
-            continue;
-        }
-        split_at_cell_edges(r, &cells, &sub_starts, &mut marks);
-    }
-    // **Inline math and inline images carry no hidden range of their own.**
-    // The render layer deliberately leaves suppressing their source bytes to
-    // the element layer, which does it differently per typeset outcome — so a
-    // projection reading `hidden_ranges` alone would make a URL, an alt text
-    // and a `\frac` matchable. Only the *promoted block* forms (a sole-image
-    // paragraph, a `$$…$$` block) hide themselves.
-    //
-    // **Math is skipped only where math is what the reader gets.** The
-    // element layer substitutes a width-matched pad run and paints typeset
-    // math over it *when the LaTeX typesets*; when it does not, the raw
-    // `$…$` shapes as itself — dim delimiters, mono content — and the reader
-    // is looking at the source bytes. Skipping those would report no match
-    // and paint no highlight on text plainly on screen, so the overlay is
-    // excluded only when [`gpui_markdown_editor::math_overlay_typesets`]
-    // agrees the math exists. Leaving a failed one unmarked is all the
-    // projection has to do: its bytes are the visible glyphs, so the walk
-    // copies them like any other run and the source-range rule holds without
-    // a substitution.
-    //
-    // **And what the element layer puts in an overlay's place is an atom, not
-    // a deletion.** An overlay it really replaces occupies width on the page,
-    // so the text either side of it is two things the reader sees apart:
-    // `left$x$right` reads as `left`, a formula, `right`. Excluding the span
-    // zero-width projected `leftright`, and counted — and painted — a match on
-    // a phrase that is nowhere on the page. That is the grid chrome's mistake
-    // reached by a third door, so these spans project as the same [`BARRIER`],
-    // substituted for their own source bytes.
-    for math in &block.math_overlays {
-        let r = clamp(&math.source_range, content.len());
-        if r.start < r.end && gpui_markdown_editor::math_overlay_typesets(block, content, math) {
-            marks.push((r, Mark::Substitute(BARRIER)));
-        }
-    }
-    for image in &block.image_overlays {
-        let r = clamp(&image.source_range, content.len());
-        if r.start < r.end {
-            marks.push((r, Mark::Substitute(BARRIER)));
-        }
-    }
-    // Substitutions before skips at the same start: an escape or an entity is
-    // recorded as both (hidden bytes, displayed replacement), and the
-    // replacement is what the reader sees.
-    marks.sort_by_key(|(r, mark)| (r.start, matches!(mark, Mark::Skip), r.end));
-
-    let mut pos = block_range.start;
-    let mut next = 0usize;
-    while pos < block_range.end {
-        // Drop marks the walk has already passed.
-        while next < marks.len() && marks[next].0.end <= pos {
-            next += 1;
-        }
-        let Some((range, mark)) = marks.get(next) else {
-            builder.copy(pos..block_range.end);
-            break;
-        };
-        if range.start >= block_range.end {
-            builder.copy(pos..block_range.end);
-            break;
-        }
-        if range.start > pos {
-            builder.copy(pos..range.start);
-            pos = range.start;
-            continue;
-        }
-        // The mark covers `pos`. A substitution is appended whole (its source
-        // span is one atom); a hidden span contributes nothing at all.
-        if let Mark::Substitute(display) = mark
-            && range.start == pos
-        {
-            builder.substitute(range.clone(), display);
-        }
-        pos = range.end.min(block_range.end).max(pos);
-        next += 1;
     }
 }
 
 fn clamp(range: &Range<usize>, len: usize) -> Range<usize> {
     range.start.min(len)..range.end.min(len)
-}
-
-/// Push one hidden range as [`Mark::Skip`], split at every substitution that
-/// begins strictly inside it so that substitution still gets its turn.
-///
-/// **This is the display walker's rule, not a new one.** `build_display_line`
-/// clamps a covering hide's jump to the earliest in-span substitution start,
-/// so the reader of `**&amp;**` sees `&` even though `merge_hidden_ranges`
-/// coalesced the emphasis delimiters and the entity into a single hide
-/// starting at byte 0. The walk below applies a substitution only where it
-/// lands on the start exactly, so an un-split covering hide consumed the whole
-/// span first and that `&` projected as nothing — invisible to a search over
-/// text plainly on the page. Splitting at the start is enough: the piece that
-/// begins there sorts after the substitution, which takes the byte and hands
-/// the rest of the hide back.
-///
-/// Splitting rather than teaching the walk a special case keeps the per-byte
-/// philosophy the cell-edge rule already states — each piece of a merged hide
-/// carries the verdict its own bytes earn — and it composes with that rule
-/// instead of racing it, since a cell-edge piece is pushed through here too.
-///
-/// This says nothing about the *overlay* skips, and must not: a math or image
-/// overlay is replaced wholesale by the element layer, so a substitution
-/// inside one (an entity in an image's alt text) never reaches the page and
-/// must stay unsearchable.
-fn push_hide<'a>(
-    range: Range<usize>,
-    sub_starts: &[usize],
-    out: &mut Vec<(Range<usize>, Mark<'a>)>,
-) {
-    let mut pos = range.start;
-    for &start in sub_starts {
-        if start > pos && start < range.end {
-            out.push((pos..start, Mark::Skip));
-            pos = start;
-        }
-    }
-    out.push((pos..range.end, Mark::Skip));
-}
-
-/// Split one hidden range of a table block at the cell edges it crosses,
-/// pushing each piece with the verdict its own bytes earn: inside a cell it is
-/// inline markup and contributes nothing, outside every cell it is grid chrome
-/// and contributes a barrier.
-///
-/// `cells` is in source order and non-overlapping (the render's own geometry —
-/// [`table_cells`] asserts it), and every edge is a character boundary of the
-/// source, so each piece is a range [`ProjectionBuilder`] will accept.
-fn split_at_cell_edges<'a>(
-    range: Range<usize>,
-    cells: &[Range<usize>],
-    sub_starts: &[usize],
-    out: &mut Vec<(Range<usize>, Mark<'a>)>,
-) {
-    let mut pos = range.start;
-    while pos < range.end {
-        match cell_at(cells, pos) {
-            // Inside a cell — inline markup, up to that cell's end.
-            CellAt::Inside(end) => {
-                let end = end.min(range.end);
-                push_hide(pos..end, sub_starts, out);
-                pos = end;
-            }
-            // Between cells — the grid, up to wherever the next cell begins.
-            CellAt::Between(next) => {
-                let end = next.unwrap_or(range.end).min(range.end);
-                out.push((pos..end, Mark::Substitute(BARRIER)));
-                pos = end;
-            }
-        }
-    }
-}
-
-/// Where one byte of a table block falls, relative to the grid's cells.
-#[derive(Debug, PartialEq, Eq)]
-enum CellAt {
-    /// Inside a cell, whose content ends here.
-    Inside(usize),
-    /// Outside every cell — grid chrome — running until the next cell begins,
-    /// or to the end of the block where none does.
-    Between(Option<usize>),
-}
-
-/// Which cell (if any) a byte falls in, by **binary search** rather than a scan.
-///
-/// `append_block` calls `split_at_cell_edges` once per hidden range, and a table
-/// has one hidden chrome range per cell edge — so a linear `find` over the cell
-/// list, plus the second linear scan the between-cells arm took for the next
-/// cell start, made opening the bar on a large generated table quadratic in its
-/// cells and froze the window synchronously. The cells are already in source
-/// order and non-overlapping (the render laid the grid), so the position is a
-/// question a `partition_point` answers, and one call answers both arms: the
-/// cell before the partition is the only one that can contain `pos`, and the
-/// cell at it is the next one to begin.
-///
-/// **A lookup, not a rule.** The verdict this feeds — inside a cell is inline
-/// markup, outside is a barrier — is unchanged, which is what keeps the
-/// cell-edge and merged-hide semantics exactly as they were.
-fn cell_at(cells: &[Range<usize>], pos: usize) -> CellAt {
-    let next = cells.partition_point(|c| c.start <= pos);
-    if let Some(cell) = next.checked_sub(1).map(|i| &cells[i])
-        && pos < cell.end
-    {
-        return CellAt::Inside(cell.end);
-    }
-    CellAt::Between(cells.get(next).map(|c| c.start))
-}
-
-/// The content ranges of every cell a table block carries, or an empty vec for
-/// any other block. The delimiter row has no cells to name — the render hides
-/// its whole line, which is then outside every cell and so a barrier like the
-/// rest of the grid.
-///
-/// Rows come out of the geometry in source order and a row's cells in column
-/// order, so the result is sorted and non-overlapping — the premise
-/// [`cell_at`]'s binary search rests on, asserted here where it is established
-/// rather than assumed where it is used.
-fn table_cells(block: &gpui_markdown_editor::RenderBlock) -> Vec<Range<usize>> {
-    let gpui_markdown_editor::BlockKind::Table { geometry, .. } = &block.kind else {
-        return Vec::new();
-    };
-    let cells: Vec<Range<usize>> = geometry
-        .rows
-        .iter()
-        .filter(|row| row.kind != gpui_markdown_editor::table::RowKind::Delimiter)
-        .flat_map(|row| row.cells.iter().cloned())
-        .collect();
-    debug_assert!(
-        cells.windows(2).all(|w| w[0].end <= w[1].start),
-        "the render's grid is in source order and non-overlapping: {cells:?}"
-    );
-    cells
 }
 
 /// One match: where it is, and the identity that lets the current-match anchor
@@ -1280,7 +1007,7 @@ fn live_scope_nodes(scope: &[ScopeNode]) -> HashSet<SharedString> {
 /// An input to the projection rather than a detail of it — a marker is hidden
 /// wholesale only when its ordinal is *mapped*, and ordinary literal text when
 /// it is not — so both passes that project a post build it the same way.
-fn post_embed_map(post: &super::model::PostData) -> EmbedMap {
+pub(crate) fn post_embed_map(post: &super::model::PostData) -> EmbedMap {
     EmbedMap::new(post.references.iter().filter_map(|r| {
         Some((
             u64::try_from(r.ordinal).ok().filter(|o| *o > 0)?,
@@ -2606,13 +2333,12 @@ impl SpaceView {
             .max(0.0);
         let scroll_max = (natural - body_h).max(0.0);
         let cur = self.composer_scroll.offset().y.as_f32();
-        let next = super::composer::caret_scroll_offset(
-            top,
-            bottom,
+        let next = gpui_markdown_editor::scroll::reveal(
+            top..bottom,
             body_h,
             cur,
             scroll_max,
-            FIND_REVEAL_MARGIN,
+            (FIND_REVEAL_MARGIN, FIND_REVEAL_MARGIN),
         );
         if (next - cur).abs() > 0.5 {
             let off = self.composer_scroll.offset();
@@ -3373,8 +3099,12 @@ mod tests {
     fn overlay_count(source: &str) -> usize {
         let state = gpui_markdown_editor::EditorState::with_markdown(source);
         let tree = gpui_markdown_editor::parse(&state.markdown);
-        let spec =
-            gpui_markdown_editor::render::render_readonly(&state, &tree, &EmbedMap::default());
+        let spec = gpui_markdown_editor::render::render_readonly(
+            &state,
+            &tree,
+            &EmbedMap::default(),
+            gpui_markdown_editor::render::FrontMatter::Show,
+        );
         spec.blocks.iter().map(|b| b.math_overlays.len()).sum()
     }
 
@@ -3505,32 +3235,6 @@ mod tests {
         let inline = "look ![a red kite](https://example/kite.png) here";
         assert_eq!(find(inline, "look"), vec!["look".to_string()]);
         assert!(find(inline, "kite").is_empty());
-    }
-
-    #[test]
-    fn the_cell_lookup_answers_what_a_scan_would() {
-        // `cell_at` replaced two linear scans per hidden range — which made a
-        // table quadratic in its cells — with one `partition_point`. Only the
-        // cost moved, so the lookup is pinned against the scan it stands in
-        // for, over every byte of a grid with gaps at both ends, between every
-        // pair of cells, and one cell butting straight onto the next.
-        let cells = vec![2..5, 5..9, 12..14, 20..20, 21..30];
-        for pos in 0..34 {
-            let inside = cells.iter().find(|c| c.start <= pos && pos < c.end);
-            let expected = match inside {
-                Some(cell) => CellAt::Inside(cell.end),
-                None => CellAt::Between(
-                    cells
-                        .iter()
-                        .map(|c| c.start)
-                        .filter(|start| *start > pos)
-                        .min(),
-                ),
-            };
-            assert_eq!(cell_at(&cells, pos), expected, "at byte {pos}");
-        }
-        // A block with no grid at all takes the between-cells arm to its end.
-        assert_eq!(cell_at(&[], 7), CellAt::Between(None));
     }
 
     #[test]

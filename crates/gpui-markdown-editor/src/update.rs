@@ -62,6 +62,7 @@ use crate::analysis::{
     self, RangeIndex, count_line_markers, is_soft_break, line_depth_ending_at, pair_at_end,
     pair_at_start,
 };
+use crate::edits::{Bias, Change, SourceEdit, SourceEditList, map_offset, splice};
 use crate::embed::EmbedMap;
 use crate::event::EditorEvent;
 use crate::state::{EditorState, Selection};
@@ -332,7 +333,7 @@ fn enforce_invariants_impl(state: EditorState, protect_caret_block: bool) -> Edi
 /// and cheap on already-canonical tables. See `crate::table` for the
 /// v1 top-level-only gate.
 fn normalize_tables(state: EditorState, cache: &mut ParseCache) -> EditorState {
-    let edits: Vec<analysis::SourceEdit> = {
+    let edits: Vec<SourceEdit> = {
         let tree = cache.tree(&state.markdown);
         let head = state.selection.head();
         let mut all = Vec::new();
@@ -352,23 +353,10 @@ fn normalize_tables(state: EditorState, cache: &mut ParseCache) -> EditorState {
     apply_edits(state, &edits)
 }
 
-/// Apply a computed [`table::TableEdit`]: splice its source edits and
-/// take its explicit post-edit caret / selection (structural table
-/// ops know exactly where the caret should land — e.g. the first
-/// cell of a freshly-inserted row — which the generic remap can't
-/// infer).
-fn apply_table_edit(state: EditorState, te: table::TableEdit) -> EditorState {
-    let state = apply_edits(state, &te.edits);
-    let selection = match te.anchor {
-        Some(a) if a != te.cursor => Selection::Range {
-            anchor: a,
-            head: te.cursor,
-        },
-        _ => Selection::Cursor(te.cursor),
-    };
+fn apply_change(state: &EditorState, change: Change) -> EditorState {
     EditorState {
-        markdown: state.markdown,
-        selection,
+        markdown: splice(&state.markdown, &change.edits),
+        selection: change.selection,
     }
 }
 
@@ -703,9 +691,7 @@ impl ParseCache {
 ///
 /// This pass deletes the orphan opener line so the construct ends
 /// cleanly. Without it, every Backspace through the orphan triggers
-/// missing-prefix-repair against an ever-deepening BQ chain (see
-/// `bugs.md::backspace_oscillates_inside_corrupted_chain_in_fenced_code`),
-/// because pulldown counts each `>` on the orphan-rich tail as opening
+/// missing-prefix-repair against an ever-deepening BQ chain, because pulldown counts each `>` on the orphan-rich tail as opening
 /// another BQ scope.
 ///
 /// Restricted to the *exact* shape:
@@ -724,8 +710,7 @@ impl ParseCache {
 ///   is allowed to differ — `enforce_invariants`'s normalize passes
 ///   sometimes rewrite an auto-close orphan's prefix to a shallower
 ///   chain depth than the user's manually-typed closer, so a
-///   byte-for-byte match misses the deeper-chain case (see
-///   `bugs.md::auto_close_fence_orphan_after_user_typed_closer`).
+///   byte-for-byte match misses the deeper-chain case.
 fn dedupe_orphan_fence_closer(state: EditorState, cache: &mut ParseCache) -> EditorState {
     let bytes = state.markdown.as_bytes();
     // Walk pulldown's parse tree (not the byte scanner) so we see fences
@@ -887,60 +872,9 @@ fn collapse_consecutive_hard_breaks(state: EditorState) -> EditorState {
     apply_edits(state, &edits)
 }
 
-fn apply_edits(state: EditorState, edits: &[analysis::SourceEdit]) -> EditorState {
-    // Caller-supplied invariant: edits are ordered by `range.start`
-    // ascending, with insertions (zero-length ranges) preceding
-    // replacements at the same start. The walker below relies on
-    // this — `last` only ever moves forward — and a producer that
-    // skips the sort would panic the slice operation below with
-    // an unhelpful "begin <= end" message. Catch it here instead.
-    // Invariant: edits are non-overlapping and ordered such that
-    // each edit's range.end <= the next's range.start. Equality is
-    // allowed (an insertion at position N can immediately precede a
-    // replacement starting at N).
-    debug_assert!(
-        edits
-            .windows(2)
-            .all(|w| { w[0].range.end <= w[1].range.start }),
-        "edits passed to apply_edits must be non-overlapping and \
-         sorted such that each edit's range.end <= the next's range.start; got {:?}",
-        edits,
-    );
-
-    // Edits are sorted by range.start. Rebuild the buffer
-    // interleaving original slices with replacements; the cursor
-    // remap walks the same edit sequence and accumulates the byte
-    // delta past every prior splice.
-    let total_delta: isize = edits
-        .iter()
-        .map(|e| e.replacement.len() as isize - (e.range.end - e.range.start) as isize)
-        .sum();
-    let new_len = (state.markdown.len() as isize + total_delta).max(0) as usize;
-    let mut new_md = String::with_capacity(new_len);
-    let mut last = 0;
-    for e in edits {
-        new_md.push_str(&state.markdown[last..e.range.start]);
-        new_md.push_str(&e.replacement);
-        last = e.range.end;
-    }
-    new_md.push_str(&state.markdown[last..]);
-
-    let map = |off: usize| -> usize {
-        let mut shift: isize = 0;
-        for e in edits {
-            if e.range.end <= off {
-                shift += e.replacement.len() as isize - (e.range.end - e.range.start) as isize;
-            } else if e.range.start < off && off < e.range.end {
-                // Cursor was inside the spliced range — pin to the
-                // end of the replacement.
-                let new_pos = (e.range.start as isize + shift) + e.replacement.len() as isize;
-                return new_pos.max(0) as usize;
-            } else {
-                break;
-            }
-        }
-        ((off as isize) + shift).max(0) as usize
-    };
+/// Make `edits`, leaving each end of the selection on the text it was on.
+fn apply_edits(state: EditorState, edits: &[SourceEdit]) -> EditorState {
+    let map = |offset| map_offset(edits, offset, Bias::After);
     let new_sel = match state.selection {
         Selection::Cursor(p) => Selection::Cursor(map(p)),
         Selection::Range { anchor, head } => {
@@ -954,19 +888,15 @@ fn apply_edits(state: EditorState, edits: &[analysis::SourceEdit]) -> EditorStat
         }
     };
     EditorState {
-        markdown: new_md,
+        markdown: splice(&state.markdown, edits),
         selection: new_sel,
     }
 }
 
 /// Defensive cap on the chain depth at which `promote_soft_breaks`'s
-/// missing-prefix-repair fires. With refactor A's tree-based fence
-/// detection in place, the repair only fires when pulldown classifies
-/// the line as fence body — so the runaway divergence the cap was
-/// originally protecting against (byte scanner missing fences and
-/// counting their `>`s as BQ markers, growing the chain on each
-/// re-parse) can no longer produce ever-deeper chains. The cap stays
-/// as defense-in-depth: 16 `>` markers around a paragraph is well
+/// missing-prefix-repair fires. The repair fires only where pulldown
+/// classifies the line as fence body, so it should not grow a chain on
+/// each re-parse; the cap is defense-in-depth: 16 `>` markers around a paragraph is well
 /// past any human nesting, so capping there is a no-op for legit
 /// docs and a guardrail for genuinely corrupted buffers.
 const MAX_REPAIR_DEPTH: usize = 16;
@@ -1150,9 +1080,8 @@ fn promote_soft_breaks(
             //    on a prefix-only continuation line the user is
             //    *deleting* the prefix when they Backspace.
             //    Re-injecting the markers undoes their keystroke and
-            //    traps the buffer in the trailing-prefix oscillation
-            //    documented in
-            //    `bugs.md::backspace_oscillates_inside_corrupted_chain_in_fenced_code`.
+            //    traps the buffer in an oscillation: every Backspace
+            //    is repaired straight back.
             //
             // The guard is conservative: we only skip when the next
             // line carries *no* content past the partial prefix. A
@@ -1416,7 +1345,7 @@ fn insert_newline(state: EditorState, embeds: &EmbedMap) -> EditorState {
     if let Some(geo) = table_context(&state.markdown, cursor)
         && let Some(te) = table::enter_edit(&geo, &state.markdown, cursor)
     {
-        return apply_table_edit(state, te);
+        return apply_change(&state, te);
     }
     // The scaffold: Enter at the end of a pipe-shaped paragraph line
     // (`| a | b |` — starts and ends with a pipe, at least one
@@ -1430,20 +1359,20 @@ fn insert_newline(state: EditorState, embeds: &EmbedMap) -> EditorState {
         && !analysis::is_in_verbatim_region(&state.markdown, cursor)
         && analysis::enclosing_containers_at(&state.markdown, cursor).is_empty()
     {
-        return apply_table_edit(state, te);
+        return apply_change(&state, te);
     }
     // Empty-item Enter decreases the item's nesting depth by one
     // (analogous to blockquote outdent). This subsumes the
     // "double-Enter exits a list" UX without a dedicated state flag.
     if let Some(edit) = analysis::empty_item_exit_edit(&state.markdown, cursor) {
-        return apply_replace(&state, edit);
+        return apply_change(&state, edit);
     }
     // Empty-BQ-paragraph Enter is the analog for blockquotes — drops
     // the innermost BQ scope on the trailing row. Without this, every
     // Enter on an empty `> ` row just adds another empty `> ` pair,
     // and the user has no Enter-only gesture to leave a BQ.
     if let Some(edit) = analysis::empty_bq_paragraph_exit_edit(&state.markdown, cursor) {
-        return apply_replace(&state, edit);
+        return apply_change(&state, edit);
     }
     // Auto-close-fence: any Enter inside an unterminated fenced code
     // block injects a matching closer below the cursor, with the
@@ -1452,7 +1381,7 @@ fn insert_newline(state: EditorState, embeds: &EmbedMap) -> EditorState {
     // continuation, BQ-prefix normalize, soft-break exemption) have a
     // single unambiguous truth to read off `is_in_fenced_code`.
     if let Some(edit) = analysis::auto_close_fence_edit(&state.markdown, cursor) {
-        return apply_replace(&state, edit);
+        return apply_change(&state, edit);
     }
     // Auto-close-math: same shape as auto-close-fence but for an
     // unterminated block-level `$$..$$` construct. Fires on the first
@@ -1461,7 +1390,7 @@ fn insert_newline(state: EditorState, embeds: &EmbedMap) -> EditorState {
     // can rely on the math block being terminated and verbatim from
     // here on.
     if let Some(edit) = analysis::auto_close_math_edit(&state.markdown, cursor) {
-        return apply_replace(&state, edit);
+        return apply_change(&state, edit);
     }
     let insertion = analysis::enter_insertion(&state.markdown, cursor);
     insert_text(state, &insertion, embeds)
@@ -1480,7 +1409,7 @@ fn increase_list_depth(state: EditorState, embeds: &EmbedMap) -> EditorState {
     // deliberate no-op (the row is skipped in the navigation order).
     if let Some(geo) = table_context(&state.markdown, cursor) {
         if let Some(te) = table::tab_move(&geo, cursor, true) {
-            return apply_table_edit(state, te);
+            return apply_change(&state, te);
         }
         return state;
     }
@@ -1503,7 +1432,7 @@ fn decrease_list_depth(state: EditorState) -> EditorState {
     // Table Shift-Tab: previous cell (no-op at the very first cell).
     if let Some(geo) = table_context(&state.markdown, cursor) {
         if let Some(te) = table::tab_move(&geo, cursor, false) {
-            return apply_table_edit(state, te);
+            return apply_change(&state, te);
         }
         return state;
     }
@@ -1511,20 +1440,6 @@ fn decrease_list_depth(state: EditorState) -> EditorState {
         return state;
     };
     apply_edits(state, &edits)
-}
-
-fn apply_replace(state: &EditorState, edit: analysis::DepthDecreaseEdit) -> EditorState {
-    let markdown = &state.markdown;
-    let mut buf = String::with_capacity(
-        markdown.len() - (edit.range.end - edit.range.start) + edit.replacement.len(),
-    );
-    buf.push_str(&markdown[..edit.range.start]);
-    buf.push_str(&edit.replacement);
-    buf.push_str(&markdown[edit.range.end..]);
-    EditorState {
-        markdown: buf,
-        selection: Selection::Cursor(edit.cursor),
-    }
 }
 
 fn clamp(pos: usize, len: usize) -> usize {
@@ -1624,7 +1539,7 @@ fn insert_text(state: EditorState, text: &str, embeds: &EmbedMap) -> EditorState
                 && let Some(geo) = table_context(&state.markdown, cursor)
                 && let Some(te) = table::pipe_insert_edit(&geo, &state.markdown, cursor)
             {
-                return apply_table_edit(state, te);
+                return apply_change(&state, te);
             }
         } else {
             // Typing `|` over a selection that lives inside one table
@@ -1654,7 +1569,7 @@ fn insert_text(state: EditorState, text: &str, embeds: &EmbedMap) -> EditorState
                     && let Some(geo) = table_context(&mid.markdown, cursor)
                     && let Some(te) = table::pipe_insert_edit(&geo, &mid.markdown, cursor)
                 {
-                    return apply_table_edit(mid, te);
+                    return apply_change(&mid, te);
                 }
                 return insert_text(mid, text, embeds);
             }
@@ -1811,23 +1726,23 @@ fn verbatim_paste(state: EditorState, cursor: usize, text: &str) -> EditorState 
     let chain_prefix = analysis::chain_continuation_prefix(&chain);
     let insertion = inject_chain_prefix_on_newlines(text, &chain_prefix);
 
-    let mut edits = analysis::SourceEditList::new();
+    let mut edits = SourceEditList::new();
     if let Some(fence) = analysis::fence_with_delimiters_at(&state.markdown, cursor)
         && let Some(new_len) = fence_widen_target(&fence, &insertion, &chain_prefix)
     {
         let widened: String = std::iter::repeat_n(fence.fence_char as char, new_len).collect();
-        edits.push(analysis::SourceEdit {
+        edits.push(SourceEdit {
             range: fence.opener_range,
             replacement: widened.clone(),
         });
         if let Some(closer_range) = fence.closer_range {
-            edits.push(analysis::SourceEdit {
+            edits.push(SourceEdit {
                 range: closer_range,
                 replacement: widened,
             });
         }
     }
-    edits.push(analysis::SourceEdit {
+    edits.push(SourceEdit {
         range: cursor..cursor,
         replacement: insertion,
     });
@@ -2109,20 +2024,20 @@ fn canonicalize_paste_markdown(text: &str) -> String {
     let text = fenced.as_str();
     let tree = crate::parser::parse(text);
     let bytes = text.as_bytes();
-    let mut edits = analysis::SourceEditList::new();
+    let mut edits = SourceEditList::new();
     collect_soft_break_edits(&tree, bytes, text, &mut edits);
     let edits = edits.finish();
     if edits.is_empty() {
         return text.to_string();
     }
-    apply_text_edits(text, &edits)
+    splice(text, &edits)
 }
 
 fn collect_soft_break_edits(
     nodes: &[crate::syntax::SyntaxNode],
     bytes: &[u8],
     text: &str,
-    edits: &mut analysis::SourceEditList,
+    edits: &mut SourceEditList,
 ) {
     for node in nodes {
         if matches!(node.kind, crate::syntax::NodeKind::SoftBreak) {
@@ -2136,30 +2051,13 @@ fn collect_soft_break_edits(
             {
                 end += prefix_bytes.len();
             }
-            edits.push(analysis::SourceEdit {
+            edits.push(SourceEdit {
                 range: node.range.start..end,
                 replacement: " ".to_string(),
             });
         }
         collect_soft_break_edits(&node.children, bytes, text, edits);
     }
-}
-
-fn apply_text_edits(text: &str, edits: &[analysis::SourceEdit]) -> String {
-    let total_delta: isize = edits
-        .iter()
-        .map(|e| e.replacement.len() as isize - (e.range.end - e.range.start) as isize)
-        .sum();
-    let new_len = (text.len() as isize + total_delta).max(0) as usize;
-    let mut out = String::with_capacity(new_len);
-    let mut last = 0;
-    for e in edits {
-        out.push_str(&text[last..e.range.start]);
-        out.push_str(&e.replacement);
-        last = e.range.end;
-    }
-    out.push_str(&text[last..]);
-    out
 }
 
 /// Padding bytes to prepend to a canonical paste when its first
@@ -2274,7 +2172,7 @@ fn delete_backward(state: EditorState, embeds: &EmbedMap) -> EditorState {
     // atomic (its interior is caret-forbidden), so the edge is the only place
     // a delete can address it. Word-delete takes the same one-unit rule.
     if let Some(block) = crate::embed::embed_ending_at(&state.markdown, embeds, cursor) {
-        return splice(&state, cursor, block.range.start, block.range.end);
+        return delete(&state, cursor, block.range.start, block.range.end);
     }
 
     // Table Backspace at a structural point: an empty body row is
@@ -2288,7 +2186,7 @@ fn delete_backward(state: EditorState, embeds: &EmbedMap) -> EditorState {
     // table into the preceding block stays an honest, ordinary edit.
     if let Some(geo) = table_context(&state.markdown, cursor) {
         if let Some(te) = table::backspace_edit(&geo, &state.markdown, cursor) {
-            return apply_table_edit(state, te);
+            return apply_change(&state, te);
         }
         // Delimiter dash floor: deleting the last hyphen of a
         // delimiter cell would silently dissolve the whole table —
@@ -2351,8 +2249,8 @@ fn delete_backward(state: EditorState, embeds: &EmbedMap) -> EditorState {
         if let Some((above, below)) = analysis::bq_paragraph_outdent(bytes, snapped) {
             // Apply right-to-left so the earlier range's offsets
             // don't need to be remapped.
-            let after_below = splice(&state, cursor, below.start, below.end);
-            return splice(
+            let after_below = delete(&state, cursor, below.start, below.end);
+            return delete(
                 &after_below,
                 after_below.selection.head(),
                 above.start,
@@ -2363,7 +2261,7 @@ fn delete_backward(state: EditorState, embeds: &EmbedMap) -> EditorState {
         // top-level `\n\n` paragraph break, Backspace removes the
         // whole pair in one step, merging the two paragraphs.
         if let Some(pair_start) = pair_at_end(bytes, snapped) {
-            return splice(&state, cursor, pair_start, snapped);
+            return delete(&state, cursor, pair_start, snapped);
         }
         // Chain-aware BQ outdent: the BQ-only walker above
         // (`bq_paragraph_outdent`) doesn't see pairs whose prefix
@@ -2390,8 +2288,7 @@ fn delete_backward(state: EditorState, embeds: &EmbedMap) -> EditorState {
         //   list-item scopes.
         // - New chain has no BQ (pure LI or empty) → `\n\n[content]`
         //   (top-level paragraph break, LI continuation indent on
-        //   the new row only — Path B from
-        //   `bugs.md::backspace_on_empty_bq_paragraph_in_li_eats_hidden_chars`).
+        //   the new row only).
         let chain = analysis::enclosing_containers_at(&state.markdown, snapped);
         if matches!(
             chain.last(),
@@ -2425,7 +2322,7 @@ fn delete_backward(state: EditorState, embeds: &EmbedMap) -> EditorState {
             Some(analysis::EnclosingContainer::ListItem(_))
         ) && let Some(pair_start) = analysis::pair_at_end_for_chain(bytes, snapped, &chain)
         {
-            return splice(&state, cursor, pair_start, snapped);
+            return delete(&state, cursor, pair_start, snapped);
         }
     }
 
@@ -2459,7 +2356,7 @@ fn delete_backward(state: EditorState, embeds: &EmbedMap) -> EditorState {
             prev_line_start -= 1;
         }
         if is_prefix_only_line(bytes, prev_line_start, cursor_line_end) {
-            return splice(&state, cursor, prev_line_start, cursor);
+            return delete(&state, cursor, prev_line_start, cursor);
         }
     }
 
@@ -2471,9 +2368,7 @@ fn delete_backward(state: EditorState, embeds: &EmbedMap) -> EditorState {
     // indent — with no content; Backspace removes the entire line
     // including its leading `\n`. Without this, the user has to press
     // Backspace once per byte of hidden prefix to remove an empty
-    // body row that to them looks like one keystroke worth of content
-    // (the user-reported "deleting invisible, forbidden characters"
-    // case in `bugs.md`).
+    // body row that to them looks like one keystroke worth of content.
     if analysis::is_in_verbatim_region(&state.markdown, cursor) && cursor > 0 {
         let mut line_start = cursor;
         while line_start > 0 && bytes[line_start - 1] != b'\n' {
@@ -2487,12 +2382,12 @@ fn delete_backward(state: EditorState, embeds: &EmbedMap) -> EditorState {
             && line_start < line_end
             && is_prefix_only_line(bytes, line_start, line_end)
         {
-            return splice(&state, cursor, line_start - 1, cursor);
+            return delete(&state, cursor, line_start - 1, cursor);
         }
     }
 
     let prev = prev_grapheme_offset(&state.markdown, cursor);
-    splice(&state, cursor, prev, cursor)
+    delete(&state, cursor, prev, cursor)
 }
 
 /// `true` when the byte range `[start, end)` consists only of BQ
@@ -2524,7 +2419,7 @@ fn delete_forward(state: EditorState, embeds: &EmbedMap) -> EditorState {
     }
     // Embed delete-as-unit (forward twin — see delete_backward).
     if let Some(block) = crate::embed::embed_starting_at(&state.markdown, embeds, cursor) {
-        return splice(&state, cursor, block.range.start, block.range.end);
+        return delete(&state, cursor, block.range.start, block.range.end);
     }
 
     // Table delete-forward at a cell's content end hops to the next
@@ -2534,7 +2429,7 @@ fn delete_forward(state: EditorState, embeds: &EmbedMap) -> EditorState {
     // floor (see `delete_backward`).
     if let Some(geo) = table_context(&state.markdown, cursor) {
         if let Some(te) = table::delete_forward_hop(&geo, cursor) {
-            return apply_table_edit(state, te);
+            return apply_change(&state, te);
         }
         let del_end = next_grapheme_offset(&state.markdown, cursor);
         if table::delimiter_dash_floor(&geo, &state.markdown, &(cursor..del_end)) {
@@ -2546,7 +2441,7 @@ fn delete_forward(state: EditorState, embeds: &EmbedMap) -> EditorState {
     if !analysis::is_in_verbatim_region(&state.markdown, cursor) {
         let snapped = analysis::prev_allowed_position_with(&state.markdown, embeds, cursor);
         if let Some(pair_end) = pair_at_start(bytes, snapped) {
-            return splice(&state, cursor, snapped, pair_end);
+            return delete(&state, cursor, snapped, pair_end);
         }
         // Chain-aware atomic pair delete (forward analog of the
         // backward path in `delete_backward`). See the comment there
@@ -2556,12 +2451,12 @@ fn delete_forward(state: EditorState, embeds: &EmbedMap) -> EditorState {
         if !chain.is_empty()
             && let Some(pair_end) = analysis::pair_at_start_for_chain(bytes, snapped, &chain)
         {
-            return splice(&state, cursor, snapped, pair_end);
+            return delete(&state, cursor, snapped, pair_end);
         }
     }
 
     let next = next_grapheme_offset(&state.markdown, cursor);
-    splice(&state, cursor, cursor, next)
+    delete(&state, cursor, cursor, next)
 }
 
 /// Delete from the start of the previous word through the cursor.
@@ -2597,7 +2492,7 @@ fn delete_word_backward(state: EditorState, embeds: &EmbedMap) -> EditorState {
     // atomic (its interior is caret-forbidden), so the edge is the only place
     // a delete can address it. Word-delete takes the same one-unit rule.
     if let Some(block) = crate::embed::embed_ending_at(&state.markdown, embeds, cursor) {
-        return splice(&state, cursor, block.range.start, block.range.end);
+        return delete(&state, cursor, block.range.start, block.range.end);
     }
     let mut target = prev_word_offset(&state.markdown, cursor);
     let prefix_end = analysis::line_chain_prefix_end(&state.markdown, cursor);
@@ -2623,7 +2518,7 @@ fn delete_word_backward(state: EditorState, embeds: &EmbedMap) -> EditorState {
     if target >= cursor {
         return state;
     }
-    splice(&state, cursor, target, cursor)
+    delete(&state, cursor, target, cursor)
 }
 
 /// Forward analog of [`delete_word_backward`] — delete from the cursor
@@ -2649,7 +2544,7 @@ fn delete_word_forward(state: EditorState, embeds: &EmbedMap) -> EditorState {
     }
     // Embed delete-as-unit (forward twin — see delete_backward).
     if let Some(block) = crate::embed::embed_starting_at(&state.markdown, embeds, cursor) {
-        return splice(&state, cursor, block.range.start, block.range.end);
+        return delete(&state, cursor, block.range.start, block.range.end);
     }
     let mut target = next_word_offset(&state.markdown, cursor);
     let cursor_line_end = line_end_offset(&state.markdown, cursor);
@@ -2679,7 +2574,7 @@ fn delete_word_forward(state: EditorState, embeds: &EmbedMap) -> EditorState {
     if target <= cursor {
         return state;
     }
-    splice(&state, cursor, cursor, target)
+    delete(&state, cursor, cursor, target)
 }
 
 /// Delete from the cursor back to the *visible content edge* of the
@@ -2708,7 +2603,7 @@ fn delete_to_line_start(state: EditorState) -> EditorState {
     if prefix_end >= cursor {
         return state;
     }
-    splice(&state, cursor, prefix_end, cursor)
+    delete(&state, cursor, prefix_end, cursor)
 }
 
 /// Delete from the cursor forward to the end of the current line
@@ -2731,29 +2626,19 @@ fn delete_to_line_end(state: EditorState) -> EditorState {
     if target <= cursor {
         return state;
     }
-    splice(&state, cursor, cursor, target)
+    delete(&state, cursor, cursor, target)
 }
 
-/// Splice out `[del_start, del_end)` from `markdown` and re-anchor the
-/// cursor relative to the deletion. Caller-supplied `cursor` is the
-/// current head; the returned state collapses any range selection to a
-/// cursor (which is fine for our delete callers — they all operate on
-/// collapsed selections after the range-delete-and-return early exit).
-fn splice(state: &EditorState, cursor: usize, del_start: usize, del_end: usize) -> EditorState {
-    let markdown = &state.markdown;
-    let mut buf = String::with_capacity(markdown.len() - (del_end - del_start));
-    buf.push_str(&markdown[..del_start]);
-    buf.push_str(&markdown[del_end..]);
-    let new_cursor = if cursor <= del_start {
-        cursor
-    } else if cursor < del_end {
-        del_start
-    } else {
-        cursor - (del_end - del_start)
-    };
+/// The state without `[start, end)`, and `cursor` as a caret where that leaves
+/// it.
+fn delete(state: &EditorState, cursor: usize, start: usize, end: usize) -> EditorState {
+    let edits = [SourceEdit {
+        range: start..end,
+        replacement: String::new(),
+    }];
     EditorState {
-        markdown: buf,
-        selection: Selection::Cursor(new_cursor),
+        markdown: splice(&state.markdown, &edits),
+        selection: Selection::Cursor(map_offset(&edits, cursor, Bias::After)),
     }
 }
 

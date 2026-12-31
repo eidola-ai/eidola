@@ -42,6 +42,7 @@ pub mod post;
 pub mod references;
 pub mod shared_drafts;
 mod shared_edits;
+pub mod spoken;
 pub mod traces;
 
 pub(crate) use crate::stores::drafts::PendingReference;
@@ -967,6 +968,7 @@ pub struct SpaceView {
     /// pass needs to know that the snapshot moved without comparing a thousand
     /// posts to find out. A counter, because identity is all that is asked.
     pub(crate) posts_generation: u64,
+    pub(crate) spoken: std::cell::RefCell<spoken::SpokenPosts>,
     /// How many searchable projections this window has ever built.
     ///
     /// A test seam, in the class of [`Self::docked_caret_slot_offset`]: the
@@ -1357,6 +1359,7 @@ impl SpaceView {
             marks_seen: HashSet::new(),
             find: None,
             posts_generation: 0,
+            spoken: Default::default(),
             projections_built: Cell::new(0),
             scans_run: Cell::new(0),
             draft_seeds_built: Cell::new(0),
@@ -1506,7 +1509,7 @@ impl SpaceView {
 
     /// Whether an edit has armed the composer's caret scroll-into-view (the
     /// `caret_into_view` canvas consumes this on the next paint). The geometry
-    /// itself is unit-tested via `caret_scroll_offset` in `composer.rs`.
+    /// itself is unit-tested as `gpui_markdown_editor::scroll::reveal`.
     #[doc(hidden)]
     pub fn caret_scroll_pending_for_test(&self) -> bool {
         self.composer_caret_scroll_pending.get()
@@ -2469,6 +2472,7 @@ impl SpaceView {
             return;
         }
         let live: HashSet<SharedString> = next.iter().filter_map(|p| p.action_id.clone()).collect();
+        self.spoken.get_mut().retain(|id| live.contains(id));
 
         // Seeing a mark's generation once is what turns "pending" into
         // "prunable" — the evidence a later snapshot's silence then means
@@ -3041,30 +3045,6 @@ impl SpaceView {
     }
 }
 
-/// The per-frame page-scroll delta (px) for a selection drag whose pointer is
-/// at window-y `my` in a viewport `h` tall. Zero in the neutral middle; near
-/// the top margin returns a positive delta (scroll the page toward its start —
-/// a less-negative offset); near the bottom a negative one (toward the end).
-/// The magnitude ramps linearly from zero at a margin's inner edge to
-/// `max_speed` at the viewport edge (and holds `max_speed` past the edge, where
-/// a drag pushed off-window sits). Pure so the direction/ramp/clamp is tested
-/// without a window.
-pub(crate) fn selection_autoscroll_delta(my: f32, h: f32, margin: f32, max_speed: f32) -> f32 {
-    if margin <= 0.0 || h <= 0.0 {
-        return 0.0;
-    }
-    if my < margin {
-        // Depth into the top band; past the top edge (`my < 0`) holds full speed.
-        let depth = ((margin - my) / margin).clamp(0.0, 1.0);
-        depth * max_speed
-    } else if my > h - margin {
-        let depth = ((my - (h - margin)) / margin).clamp(0.0, 1.0);
-        -depth * max_speed
-    } else {
-        0.0
-    }
-}
-
 /// Whether the new snapshot differs in a way anything derived from **post
 /// text** has to be recomputed for — today the find bar's whole-space count
 /// (`find::CountKey`), which is an answer about the transcript it was taken on.
@@ -3495,8 +3475,7 @@ impl Render for SpaceView {
                             // The window's main landmark. Named here rather
                             // than on the scroll container so the probe's
                             // absolute canvas can't reach into the scrollable
-                            // extent. What it *contains* is Wave C's job —
-                            // today it is the branch dots, bands and asks.
+                            // extent.
                             .probe(
                                 "space/conversation",
                                 gpui::Role::Main,
@@ -3919,9 +3898,9 @@ impl SpaceView {
             return;
         };
         let mouse = window.mouse_position();
-        let dy = selection_autoscroll_delta(
+        let dy = gpui_markdown_editor::scroll::drag_step(
             mouse.y.as_f32(),
-            window_h.as_f32(),
+            0.0..window_h.as_f32(),
             SELECTION_AUTOSCROLL_MARGIN,
             SELECTION_AUTOSCROLL_MAX_SPEED,
         );
@@ -4971,52 +4950,4 @@ pub(crate) fn record_bounds(
     )
     .absolute()
     .size_full()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::selection_autoscroll_delta;
-
-    #[test]
-    fn autoscroll_is_neutral_in_the_middle() {
-        // Pointer well inside the viewport — no autoscroll.
-        assert_eq!(selection_autoscroll_delta(340.0, 680.0, 56.0, 32.0), 0.0);
-        assert_eq!(selection_autoscroll_delta(56.0, 680.0, 56.0, 32.0), 0.0);
-        assert_eq!(
-            selection_autoscroll_delta(680.0 - 56.0, 680.0, 56.0, 32.0),
-            0.0
-        );
-    }
-
-    #[test]
-    fn autoscroll_scrolls_toward_the_pressed_edge() {
-        // Near the top → positive delta (scroll toward the document start).
-        assert!(selection_autoscroll_delta(20.0, 680.0, 56.0, 32.0) > 0.0);
-        // Near the bottom → negative delta (scroll toward the end).
-        assert!(selection_autoscroll_delta(660.0, 680.0, 56.0, 32.0) < 0.0);
-    }
-
-    #[test]
-    fn autoscroll_ramps_and_caps_at_the_edge() {
-        let margin = 56.0;
-        let h = 680.0;
-        let max = 32.0;
-        // At the very top edge the up-speed is the full max…
-        assert!((selection_autoscroll_delta(0.0, h, margin, max) - max).abs() < 1e-4);
-        // …and past the edge (pointer dragged above the window) it holds max.
-        assert!((selection_autoscroll_delta(-500.0, h, margin, max) - max).abs() < 1e-4);
-        // Bottom edge: full negative speed, holding past the edge.
-        assert!((selection_autoscroll_delta(h, h, margin, max) + max).abs() < 1e-4);
-        assert!((selection_autoscroll_delta(h + 500.0, h, margin, max) + max).abs() < 1e-4);
-        // Halfway into the top band → about half speed.
-        let half = selection_autoscroll_delta(margin / 2.0, h, margin, max);
-        assert!((half - max / 2.0).abs() < 1e-3, "half-depth ramp: {half}");
-    }
-
-    #[test]
-    fn autoscroll_degrades_safely() {
-        // A zero/negative margin or viewport never scrolls (guards div-by-zero).
-        assert_eq!(selection_autoscroll_delta(10.0, 680.0, 0.0, 32.0), 0.0);
-        assert_eq!(selection_autoscroll_delta(10.0, 0.0, 56.0, 32.0), 0.0);
-    }
 }

@@ -142,12 +142,7 @@ impl SpaceView {
                         i,
                         article_label(&post.byline, post.byline_backend.as_deref(), &post.time),
                         // The body's editor says the text itself.
-                        (!self.bodies.contains_key(&node.id)).then(|| {
-                            SharedString::from(super::minimap::spoken_text(
-                                &post.content,
-                                &post.references,
-                            ))
-                        }),
+                        (!self.bodies.contains_key(&node.id)).then(|| self.spoken_post(post)),
                     ));
                     (
                         post.byline.clone(),
@@ -294,7 +289,7 @@ impl SpaceView {
                 },
             )
         })
-        // Wave B: the *focused* post row tracks the view's single post
+        // The *focused* post row tracks the view's single post
         // focus handle. `Role::Article` already made the row focusable and
         // gave it the `:focus-visible` ring; tracking the handle is what
         // lets the arrow keys *move* focus here, and what tells gpui to
@@ -366,7 +361,7 @@ impl SpaceView {
         let post = &self.posts[i];
 
         let mut col = v_flex().w(bw).gap_2();
-        // Wave B's focus ring, drawn here rather than by `probe`: the post
+        // The focus ring, drawn here rather than by `probe`: the post
         // *row* is full-bleed, so a ring on its own bounds is two window-wide
         // rules with its sides off-screen. The reading column is what the
         // reader perceives as the post, so that is what the ring frames — same
@@ -1255,8 +1250,7 @@ impl SpaceView {
             // that alone; its quotes are read in the rail below them.
             {
                 let embeds = gpui_markdown_editor::EmbedMap::new(draft.embed_map());
-                let text = super::references::strip_embeds(editor.read(cx).value(), &embeds);
-                let text = super::minimap::spoken_text(&text, &[]);
+                let text = super::spoken::spoken_text(editor.read(cx).value(), &embeds);
                 if text.is_empty() {
                     msg::chat_draft_open(cx)
                 } else {

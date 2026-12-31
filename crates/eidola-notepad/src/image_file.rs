@@ -1,4 +1,4 @@
-//! Image files a note names, read for the editor (`ImageFiles`).
+//! Which images a note may load, and the reading of the files it names.
 //!
 //! An image destination is chosen by whoever wrote the note, and a note can
 //! come from anyone. The editor resolves a path and hands it here; this
@@ -10,12 +10,20 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gpui::{App, Asset, AssetLogger, ImageCacheError, ImageFormat, RenderImage, Window};
-use gpui_markdown_editor::image::{ImageFiles, LoadedImage};
+use gpui_markdown_editor::image::{ImagePolicy, LoadedImage};
 
-/// The reader the notepad installs: [`read_image_file`] off the main
-/// thread through gpui's asset cache, then gpui's decoder.
-pub const IMAGE_FILES: ImageFiles = ImageFiles(load);
+/// The policy for the note at `path` (`None` before its first save). A note
+/// is a file the reader chose to open, so its images load wherever they are,
+/// relative ones from beside it.
+pub fn policy(path: Option<&Path>) -> ImagePolicy {
+    ImagePolicy::Open {
+        base_dir: path.and_then(crate::document::parent_dir),
+        read_file: load,
+    }
+}
 
+/// [`read_image_file`] off the main thread through gpui's asset cache, then
+/// gpui's decoder.
 fn load(path: &Arc<Path>, window: &mut Window, cx: &mut App) -> LoadedImage {
     match window.use_asset::<AssetLogger<FileImageLoader>>(path, cx) {
         Some(Ok(image)) => LoadedImage::Loaded(image),
@@ -202,13 +210,12 @@ mod tests {
         .unwrap();
         std::fs::write(dir.join("fig.png"), png).unwrap();
 
-        cx.update(|cx| cx.set_global(IMAGE_FILES));
         let cx = cx.add_empty_window();
         let state = std::rc::Rc::new(std::cell::RefCell::new(None));
         let draw = |cx: &mut gpui::VisualTestContext| {
             let probe = LoadProbe {
                 url: "fig.png".into(),
-                base_dir: dir.clone(),
+                policy: policy(Some(&dir.join("a.md"))),
                 loaded: state.clone(),
             };
             cx.draw(
@@ -247,7 +254,7 @@ mod tests {
 
     struct LoadProbe {
         url: String,
-        base_dir: PathBuf,
+        policy: ImagePolicy,
         loaded: std::rc::Rc<std::cell::RefCell<Option<LoadedImage>>>,
     }
 
@@ -257,8 +264,7 @@ mod tests {
             window: &mut Window,
             cx: &mut gpui::Context<Self>,
         ) -> impl gpui::IntoElement {
-            let loaded =
-                gpui_markdown_editor::image::load(&self.url, Some(&self.base_dir), window, cx);
+            let loaded = gpui_markdown_editor::image::load(&self.url, &self.policy, window, cx);
             *self.loaded.borrow_mut() = Some(loaded);
             gpui::div()
         }
