@@ -113,6 +113,11 @@ verbs! {
     /// Open the connection: state the protocol and the app version.
     Hello {} = "hello" -> HelloResult;
 
+    /// What a new conversation starts from: `AppCore::config_state`'s default
+    /// template, and `AppCore::default_model`.
+    #[serde(deny_unknown_fields)]
+    ProfileDefaults {} = "profile.defaults" -> ProfileDefaultsResult;
+
     /// `AppCore::list_spaces`.
     SpacesList {
         #[serde(default)]
@@ -166,6 +171,89 @@ verbs! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         backend: Option<String>,
     } = "account.fingerprint" -> AccountFingerprintResult;
+
+    /// `AppCore::current_terms` — the documents an account is asked to
+    /// accept, for the caller to show before it submits them.
+    #[serde(deny_unknown_fields)]
+    AccountTerms {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend: Option<String>,
+    } = "account.terms" -> AccountTermsResult;
+
+    /// `AppCore::accept_terms`: exactly the documents the caller showed.
+    #[serde(deny_unknown_fields)]
+    AccountAcceptTerms {
+        documents: Vec<crate::TermsDocument>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend: Option<String>,
+    } = "account.accept_terms" -> TermsStanding;
+
+    /// `AppCore::enter_account_setup` — before the terms are read for an
+    /// account to be created or linked, since a disabled backend is sent
+    /// nothing.
+    #[serde(deny_unknown_fields)]
+    AccountEnterSetup {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend: Option<String>,
+    } = "account.enter_setup" -> AccountEnterSetupResult;
+
+    /// `AppCore::leave_account_setup`.
+    #[serde(deny_unknown_fields)]
+    AccountLeaveSetup {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend: Option<String>,
+    } = "account.leave_setup" -> Done;
+
+    /// `AppCore::account_create`, accepting exactly the documents the caller
+    /// showed.
+    #[serde(deny_unknown_fields)]
+    AccountCreate {
+        documents: Vec<crate::TermsDocument>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend: Option<String>,
+    } = "account.create" -> AccountCreateOutcome;
+
+    /// `AppCore::set_account_credentials`.
+    #[serde(deny_unknown_fields)]
+    AccountLink {
+        id: String,
+        secret: Secret,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend: Option<String>,
+    } = "account.link" -> Done;
+
+    /// `AppCore::reset_account`.
+    #[serde(deny_unknown_fields)]
+    AccountReset {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend: Option<String>,
+    } = "account.reset" -> Done;
+
+    /// `AppCore::account_state`'s credential pair — the one answer that holds
+    /// a linked account's secret.
+    #[serde(deny_unknown_fields)]
+    AccountCredentials {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend: Option<String>,
+    } = "account.credentials" -> AccountCredentialsResult;
+
+    /// `AppCore::export_account`. The answering process writes the file, so a
+    /// path is absolute; `None` puts it beside the config.
+    #[serde(deny_unknown_fields)]
+    AccountExport {
+        #[serde(default)]
+        path: Option<std::path::PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend: Option<String>,
+    } = "account.export" -> AccountExportResult;
+
+    /// `AppCore::account_allocate`.
+    #[serde(deny_unknown_fields)]
+    AccountAllocate {
+        credits: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend: Option<String>,
+    } = "account.allocate" -> crate::AllocateResult;
 
     /// `AppCore::wallet_spending_credentials`.
     #[serde(deny_unknown_fields)]
@@ -256,6 +344,56 @@ verbs! {
     /// setting, not part of the trust bundle: it changes the path a request
     /// takes, never what the client believes about the enclave.
     BackendSetTransport { id: String, transport: crate::backends::TransportSetting } = "backend.set_transport" -> Done;
+
+    /// `AppCore::eidola_trust` — a gateway's URL and trust bundle.
+    #[serde(deny_unknown_fields)]
+    BackendTrust { id: String } = "backend.trust" -> crate::EidolaTrust;
+
+    /// `AppCore::engine_trust` — a direct engine's. Whether its token is set,
+    /// never the token.
+    #[serde(deny_unknown_fields)]
+    BackendEngineTrust { id: String } = "backend.engine_trust" -> crate::EngineTrust;
+
+    /// `AppCore::configure_trust`.
+    #[serde(deny_unknown_fields)]
+    BackendConfigureTrust { id: String, update: crate::TrustUpdate } = "backend.configure_trust" -> crate::TrustUpdated;
+
+    /// `AppCore::add_backend`.
+    #[serde(deny_unknown_fields)]
+    BackendAdd {
+        id: String,
+        kind: crate::BackendKind,
+        #[serde(default)]
+        display_name: String,
+        #[serde(default)]
+        base_url: Option<String>,
+        #[serde(default)]
+        api_key: Option<Secret>,
+        #[serde(default)]
+        model_overrides: Option<Vec<String>>,
+    } = "backend.add" -> crate::backends::BackendInfo;
+
+    /// `AppCore::add_engine_backend`.
+    #[serde(deny_unknown_fields)]
+    BackendAddEngine {
+        id: String,
+        #[serde(default)]
+        display_name: String,
+        base_url: String,
+    } = "backend.add_engine" -> crate::backends::BackendInfo;
+
+    /// `AppCore::remove_backend`, or with `keep_account`
+    /// `AppCore::remove_backend_keeping_holdings`.
+    #[serde(deny_unknown_fields)]
+    BackendRemove { id: String, keep_account: bool } = "backend.remove" -> BackendRemoveResult;
+
+    /// `AppCore::restore_backend`.
+    #[serde(deny_unknown_fields)]
+    BackendRestore { id: String } = "backend.restore" -> crate::backends::BackendInfo;
+
+    /// `AppCore::set_engine_token`, or (`None`) `AppCore::clear_engine_token`.
+    #[serde(deny_unknown_fields)]
+    BackendSetToken { id: String, token: Option<Secret> } = "backend.set_token" -> Done;
 
     /// `AppCore::transport_default` — the profile's transport.
     TransportDefault {} = "transport.default" -> TransportDefaultResult;

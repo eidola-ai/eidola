@@ -146,7 +146,7 @@ impl EidolaRole {
 }
 
 /// A direct engine's bearer token. Secret: printed redacted, scrubbed when
-/// dropped, stored beside the backend row (never on it) and never carried
+/// dropped, stored beside the backend row (never on it) and never read back
 /// over the control socket.
 #[derive(Clone)]
 pub struct EngineToken(zeroize::Zeroizing<String>);

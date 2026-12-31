@@ -60,7 +60,7 @@ Shared Rust core for GUI, CLI, and wasm32 mobile (no FFI).
 
 ## Local proxy and IPC (`desktop`)
 
-- GUI owns DB lock and proxy/IPC listeners; CLI dials IPC and falls back to `new_for_command`.
+- GUI owns DB lock and proxy/IPC listeners; CLI dials IPC, and with nobody listening opens `new_for_command` and serves the same verbs to itself. The verbs reach trust, destinations and account secrets because the socket's peer is the profile's own user (`ipc` module docs): never serve them to a weaker peer check.
 - IPC: typed verbs only (no raw-DB, trust-bundle, or engine-token verbs); reject id `0`/dups.
 - Proxy: space-free turn (bills + forensic rows only); header/body allowlists; no redirects. An Eidola route's body is held to the gateway's request type before any spend (`proxy::contract`); a key drops or refuses unknown members (`strict_fields`), and a member no route honors is refused unless neutral.
 - Proxy strips `refunds`, settles in-band refunds across all four arms before recovery, keeps `ProxyLineage` in RAM.

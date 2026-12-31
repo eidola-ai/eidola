@@ -7,7 +7,7 @@ CLI over `eidola-app-core`. Bundled in GUI payloads and shipped as static musl L
 - `main.rs` parses argv first (`--help`/`--version`/usage work while locked); `service` and `model show` also run pre-session.
 - Startup and command errors route through one `report(&err)` renderer with actionable hints.
 - `serve` owns the profile in the foreground. The desktop GUI runs the same workers, proxy and same-user IPC server.
-- Ordinary profile operations require a connected owner: never silently take the DB lock when the socket is absent. Check both profile roots in `hello` before dispatch.
+- Every profile command is written once, as control-protocol verbs on a `Session`: the running owner answers, or with none this process does (`Profile::asked`). Never add a second, in-process path, and never start `start_profile_host` in a command. `chat` stays `By::Resident`: a short-lived process converts credits as it spends them, which pairs the two by time (`docs/anonymous-credits.md`). Check both profile roots in `hello` before dispatch.
 - Account identity, trust and consent administration remain offline (`Profile::held`; everything else is `Profile::asked`); proxy administration, including key grants and revocation, is live over same-user IPC only. Never expose it through inference HTTP.
 
 ## Command invariants

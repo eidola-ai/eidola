@@ -725,7 +725,8 @@ pub(crate) fn read_trusted_measurements(
 
 /// What a server launch identity names: which image, and which deployment of
 /// it. The digests are lowercase hex.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LaunchIdentity {
     SevSnp {
         /// The launch digest (96 hex).

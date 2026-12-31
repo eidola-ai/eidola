@@ -2,8 +2,8 @@
 //! backend registry for its synchronous readers.
 //!
 //! **An account belongs to one Eidola backend** and lives in the database
-//! beside that backend's row (`backend_account`), never on it: the row
-//! travels over the control socket and the secret never does. Every read
+//! beside that backend's row (`backend_account`), never on it: a listing of
+//! backends never carries a secret. Every read
 //! that signs a request with an account reads it from the database
 //! ([`Inner::require_credentials`]); every write goes through one door here
 //! and refreshes the in-memory copy in the same step, under the one lock
@@ -31,8 +31,7 @@ use crate::{Inner, config, now_ms};
 /// One Eidola backend's account, as a trusted in-process surface shows it:
 /// the account id and secret it is linked with (the secret prints redacted),
 /// the domain separator its issuer keys are checked under, and the
-/// credentials' fingerprint ([`config::fingerprint_of`]). In-process only:
-/// no control-protocol verb carries it.
+/// credentials' fingerprint ([`config::fingerprint_of`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountState {
     pub backend_id: String,

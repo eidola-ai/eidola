@@ -43,6 +43,7 @@ pub mod tools;
 pub mod tor;
 pub mod transport;
 pub mod trust_root;
+pub mod trust_update;
 pub mod updater;
 pub mod updates;
 pub mod utility;
@@ -108,6 +109,7 @@ pub use subspaces::{
     SpawnRefusal, SpawnedSubspace, SubspaceInfo,
 };
 pub use tor::{TorBlockReason, TorFailure, TorState};
+pub use trust_update::{Override, TrustUpdate, TrustUpdated};
 use utility::clip_middle;
 
 // ============================================================================
@@ -171,7 +173,10 @@ pub struct ConfigState {
 /// trust-root pin when the row's column is NULL. Overriding the trust root
 /// is security-relevant state, so UIs render override state + revert-to-pin
 /// explicitly.
-#[derive(Clone, Debug)]
+///
+/// **Serialized by the local control protocol** (`crate::ipc`): a field
+/// rename here is a wire change.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct EidolaTrust {
     /// The resolved server URL (row override, else the pin).
     pub base_url: String,
@@ -205,7 +210,10 @@ pub struct EidolaTrust {
 /// handshakes are verified against — the engine pins compiled into this build
 /// unless the row overrides them — and its hardware-CA overrides. Whether a
 /// token is set, never the token.
-#[derive(Clone, Debug)]
+///
+/// **Serialized by the local control protocol** (`crate::ipc`): a field
+/// rename here is a wire change.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct EngineTrust {
     pub base_url: String,
     pub has_token: bool,
@@ -227,7 +235,7 @@ pub struct EngineTrust {
 /// One pin of a direct engine: its launch identity, the GPUs it requires
 /// evidence of, the whole pin as the JSON `AppCore::trust_engine_pin` reads,
 /// and (for a compiled pin) the weights hash it is bound to.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct EnginePinInfo {
     pub measurement: LaunchIdentity,
     pub expected_gpus: Option<u32>,
@@ -1015,7 +1023,9 @@ pub struct InFlightCredentialInfo {
     pub spend_amount: i64,
 }
 
-#[derive(Clone, Debug)]
+/// **Serialized by the local control protocol** (`crate::ipc`): a field
+/// rename here is a wire change.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AllocateResult {
     pub nonce: String,
     pub credits: i64,
@@ -1040,7 +1050,10 @@ pub struct IssuanceRecovery {
 /// repository's CLA uses. `version` is the document's monotonically
 /// increasing version number; accepting version N satisfies any server
 /// requirement ≤ N.
-#[derive(Clone, Debug)]
+///
+/// **Serialized by the local control protocol** (`crate::ipc`): a field
+/// rename here is a wire change.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TermsDocument {
     /// `terms_of_service` or `privacy_policy`.
     pub document: String,
@@ -12234,8 +12247,9 @@ pub struct AppCore {
 
 impl AppCore {
     /// Validate the profile before starting either resident-only worker.
-    /// Both desktop and headless owners must do this; offline administration
-    /// must not start jobs that could spend or mint during a short command.
+    /// Both desktop and headless owners must do this; an `eidola` command that
+    /// opens the profile itself must not start jobs that could spend or mint
+    /// during a short command.
     #[cfg(feature = "desktop")]
     pub fn start_profile_host(&self) -> Result<(), AppError> {
         self.runtime().block_on(self.open_database())?;
@@ -13835,8 +13849,7 @@ impl AppCore {
     }
 
     /// Set (or clear, with `None`, back to the compiled-in one) the domain
-    /// separator `backend`'s issuer keys are checked under. Not part of the
-    /// control protocol: it decides which keys this client accepts. Emits
+    /// separator `backend`'s issuer keys are checked under. Emits
     /// [`Change::Config`].
     pub async fn set_domain_separator(
         &self,
@@ -13859,8 +13872,7 @@ impl AppCore {
     /// a path that exists (nothing is overwritten), and for a folder that
     /// gives new files an access control list (nothing is written: see
     /// `config::export_private_file`). Returns where it was written.
-    /// In-process and on the filesystem only — no control-protocol
-    /// verb reaches it. Writes nothing to the database and emits nothing.
+    /// Writes nothing to the database and emits nothing.
     #[cfg(not(target_family = "wasm"))]
     pub async fn export_account(
         &self,
@@ -13895,7 +13907,6 @@ impl AppCore {
 
     /// `backend`'s account, read from the database: its credentials (the
     /// secret prints redacted), its domain separator and their fingerprint.
-    /// In-process only — no control-protocol verb returns it.
     pub async fn account_state(&self, backend: &str) -> Result<AccountState, AppError> {
         let inner = self.inner.clone();
         let backend = backend.to_string();
@@ -14761,7 +14772,7 @@ impl AppCore {
     }
 
     /// Set direct engine `backend`'s bearer token: kept beside its row, never
-    /// on it, never shown and never carried over the control socket. Refused
+    /// on it, never shown and never read back over the control socket. Refused
     /// for a token outside the shape an engine boots with (16 to 1024 visible
     /// ASCII characters), without echoing it. Emits [`Change::Backends`].
     pub async fn set_engine_token(&self, backend: &str, token: String) -> Result<(), AppError> {

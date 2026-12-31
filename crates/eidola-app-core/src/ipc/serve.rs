@@ -713,6 +713,13 @@ async fn answer(
             // its own and a lossy rendering would not survive that.
             config_dir: Some(path_bytes(core.config_dir())),
         })),
+        Call::ProfileDefaults(_) => {
+            let model = core.default_model().await;
+            reply::<verb::ProfileDefaults>(model.map(|model| ProfileDefaultsResult {
+                template: core.config_state().default_template,
+                model,
+            }))
+        }
         Call::SpacesList(v) => {
             let spaces = core.list_spaces(v.include_archived).await;
             reply::<verb::SpacesList>(spaces.map(|spaces| SpacesListResult { spaces }))
@@ -751,6 +758,83 @@ async fn answer(
         Call::AccountFingerprint(v) => {
             let fingerprint = core.account_fingerprint(backend_or_default(v.backend.as_deref()));
             reply::<verb::AccountFingerprint>(Ok(AccountFingerprintResult { fingerprint }))
+        }
+        Call::AccountTerms(v) => {
+            let documents = core
+                .current_terms(backend_or_default(v.backend.as_deref()))
+                .await;
+            reply::<verb::AccountTerms>(documents.map(|documents| AccountTermsResult { documents }))
+        }
+        Call::AccountAcceptTerms(v) => {
+            let standing = core
+                .accept_terms(backend_or_default(v.backend.as_deref()), v.documents)
+                .await;
+            reply::<verb::AccountAcceptTerms>(standing.map(TermsStanding::from))
+        }
+        Call::AccountEnterSetup(v) => {
+            let backend = backend_or_default(v.backend.as_deref());
+            let ticket = core.account_setup_ticket();
+            let turned_on = core.enter_account_setup(backend, ticket).await;
+            reply::<verb::AccountEnterSetup>(
+                turned_on.map(|turned_on| AccountEnterSetupResult { turned_on }),
+            )
+        }
+        Call::AccountLeaveSetup(v) => {
+            let backend = backend_or_default(v.backend.as_deref());
+            let ticket = core.account_setup_ticket();
+            let done = core.leave_account_setup(backend, ticket).await;
+            reply::<verb::AccountLeaveSetup>(done.map(|()| Done {}))
+        }
+        Call::AccountCreate(v) => {
+            let backend = backend_or_default(v.backend.as_deref());
+            let created = core.account_create(backend, v.documents).await;
+            reply::<verb::AccountCreate>(AccountCreateOutcome::of(created))
+        }
+        Call::AccountLink(v) => {
+            let backend = backend_or_default(v.backend.as_deref());
+            let secret = v.secret.expose().to_string();
+            let done = core.set_account_credentials(backend, v.id, secret).await;
+            reply::<verb::AccountLink>(done.map(|()| Done {}))
+        }
+        Call::AccountReset(v) => {
+            let done = core
+                .reset_account(backend_or_default(v.backend.as_deref()))
+                .await;
+            reply::<verb::AccountReset>(done.map(|()| Done {}))
+        }
+        Call::AccountCredentials(v) => {
+            let backend = backend_or_default(v.backend.as_deref());
+            let account = core.account_state(backend).await;
+            reply::<verb::AccountCredentials>(account.and_then(|account| {
+                match (account.account_id, account.account_secret) {
+                    (Some(id), Some(secret)) => Ok(AccountCredentialsResult {
+                        id,
+                        secret: Secret::new(secret.expose()),
+                    }),
+                    _ => Err(AppError::NotConfigured {
+                        message: format!("backend `{backend}` has no account linked"),
+                    }),
+                }
+            }))
+        }
+        Call::AccountExport(v) => {
+            // This process's working directory is not the caller's.
+            let written = match v.path {
+                Some(path) if !path.is_absolute() => Err(AppError::Config {
+                    message: format!("{} is not an absolute path", path.display()),
+                }),
+                path => {
+                    core.export_account(backend_or_default(v.backend.as_deref()), path)
+                        .await
+                }
+            };
+            reply::<verb::AccountExport>(written.map(|path| AccountExportResult {
+                path: path.display().to_string(),
+            }))
+        }
+        Call::AccountAllocate(v) => {
+            let backend = backend_or_default(v.backend.as_deref());
+            reply::<verb::AccountAllocate>(core.account_allocate(backend, v.credits).await)
         }
         Call::WalletSpending(v) => {
             let credentials = core
@@ -825,6 +909,57 @@ async fn answer(
         Call::BackendSetTransport(v) => {
             let done = core.set_backend_transport(v.id, v.transport).await;
             reply::<verb::BackendSetTransport>(done.map(|_| Done {}))
+        }
+        Call::BackendTrust(v) => reply::<verb::BackendTrust>(core.eidola_trust(&v.id).await),
+        Call::BackendEngineTrust(v) => {
+            reply::<verb::BackendEngineTrust>(core.engine_trust(&v.id).await)
+        }
+        Call::BackendConfigureTrust(v) => {
+            reply::<verb::BackendConfigureTrust>(core.configure_trust(&v.id, v.update).await)
+        }
+        Call::BackendAdd(v) => {
+            let new = crate::backends::NewBackend {
+                id: v.id,
+                kind: v.kind,
+                display_name: v.display_name,
+                base_url: v.base_url,
+                api_key: v.api_key.map(|key| key.expose().to_string()),
+                model_overrides: v.model_overrides,
+            };
+            reply::<verb::BackendAdd>(core.add_backend(new).await)
+        }
+        Call::BackendAddEngine(v) => {
+            let new = crate::backends::NewEngineBackend {
+                id: v.id,
+                display_name: v.display_name,
+                base_url: v.base_url,
+            };
+            reply::<verb::BackendAddEngine>(core.add_engine_backend(new).await)
+        }
+        Call::BackendRemove(v) => {
+            let removed = if v.keep_account {
+                match core.backend_holdings(v.id.clone()).await {
+                    Ok(kept) => core
+                        .remove_backend_keeping_holdings(v.id)
+                        .await
+                        .map(|()| Some(kept)),
+                    Err(e) => Err(e),
+                }
+            } else {
+                core.remove_backend(v.id).await.map(|()| None)
+            };
+            reply::<verb::BackendRemove>(removed.map(|kept| BackendRemoveResult { kept }))
+        }
+        Call::BackendRestore(v) => reply::<verb::BackendRestore>(core.restore_backend(v.id).await),
+        Call::BackendSetToken(v) => {
+            let done = match v.token {
+                Some(token) => {
+                    core.set_engine_token(&v.id, token.expose().to_string())
+                        .await
+                }
+                None => core.clear_engine_token(&v.id).await,
+            };
+            reply::<verb::BackendSetToken>(done.map(|()| Done {}))
         }
         Call::TransportDefault(_) => {
             let transport = core.transport_default().await;
