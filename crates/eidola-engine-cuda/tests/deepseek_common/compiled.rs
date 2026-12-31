@@ -10,17 +10,15 @@
 #[path = "../support/host_bodies.rs"]
 mod host_bodies;
 
-use std::any::Any;
 use std::sync::Arc;
 
-use eidola_engine::kv_cipher::KvNonce;
-use eidola_engine::secret::KvKey;
 use eidola_engine_cuda::deepseek::abi::*;
 use eidola_engine_cuda::deepseek::gemm::GemmForm;
 use eidola_engine_cuda::deepseek::half::{AcceptArgs, Device, SampleArgs};
 use eidola_engine_cuda::deepseek::host::HostDevice;
 use eidola_engine_cuda::deepseek::kernels::DsKernels;
 use eidola_engine_cuda::deepseek::{attention, gemm_ref, head, index, ops};
+use eidola_engine_cuda::memory::DeviceMemory;
 use eidola_engine_cuda::{CudaError, Result};
 
 /// The compiled bodies, or `None` (after saying why) without a C++ compiler.
@@ -38,7 +36,7 @@ impl CompiledDevice {
     pub fn new(lib: Arc<libloading::Library>) -> CompiledDevice {
         CompiledDevice {
             lib,
-            host: HostDevice,
+            host: HostDevice::default(),
         }
     }
 
@@ -115,6 +113,10 @@ families! {
 }
 
 impl Device for CompiledDevice {
+    fn memory(&self) -> &dyn DeviceMemory {
+        self.host.memory()
+    }
+
     /// The reference bodies: the exact form, and the banded form, whose outputs are
     /// the reference's bit for bit.
     fn select_gemm(&mut self, form: GemmForm) -> Result<()> {
@@ -124,42 +126,12 @@ impl Device for CompiledDevice {
         }
     }
 
-    fn alloc(&self, bytes: usize) -> Result<(u64, Box<dyn Any>)> {
-        self.host.alloc(bytes)
-    }
-    unsafe fn zero(&self, addr: u64, bytes: usize) -> Result<()> {
-        // SAFETY: the caller's, for this and every method below.
-        unsafe { self.host.zero(addr, bytes) }
-    }
-    unsafe fn upload(&self, addr: u64, src: &[u8]) -> Result<()> {
-        unsafe { self.host.upload(addr, src) }
-    }
-    unsafe fn download(&self, addr: u64, dst: &mut [u8]) -> Result<()> {
-        unsafe { self.host.download(addr, dst) }
-    }
-    unsafe fn copy(&self, dst: u64, src: u64, bytes: usize) -> Result<()> {
-        unsafe { self.host.copy(dst, src, bytes) }
-    }
-    unsafe fn cipher(&self, addr: u64, words: u32, key: &KvKey, nonce: &KvNonce) -> Result<()> {
-        unsafe { self.host.cipher(addr, words, key, nonce) }
-    }
     unsafe fn sample(&self, a: &SampleArgs<'_>) -> Result<()> {
+        // SAFETY: the caller's, here and below.
         unsafe { self.host.sample(a) }
     }
     unsafe fn accept(&self, a: &AcceptArgs) -> Result<()> {
         unsafe { self.host.accept(a) }
-    }
-    fn alloc_host(&self, bytes: usize) -> Result<(*mut u8, Box<dyn Any>)> {
-        self.host.alloc_host(bytes)
-    }
-    unsafe fn copy_to_host(&self, dst: *mut u8, src: u64, bytes: usize) -> Result<()> {
-        unsafe { self.host.copy_to_host(dst, src, bytes) }
-    }
-    unsafe fn copy_from_host(&self, dst: u64, src: *const u8, bytes: usize) -> Result<()> {
-        unsafe { self.host.copy_from_host(dst, src, bytes) }
-    }
-    fn synchronize(&self) -> Result<()> {
-        Ok(())
     }
     fn kernels(&self) -> &dyn DsKernels {
         self

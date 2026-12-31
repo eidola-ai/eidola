@@ -393,7 +393,7 @@ impl Paired {
             let c = &m.config;
             let bytes = c.vocab_size * c.drafter.as_ref().unwrap().markov_rank * 2;
             // SAFETY: the Markov head's own allocation, `[vocab, rank]` BF16.
-            unsafe { n.dev.zero(w.markov_head, bytes) }.unwrap();
+            unsafe { n.dev.memory().zero(w.markov_head, bytes) }.unwrap();
         }
         let cpu = DsCpuExecutor::new(
             match how.markov {

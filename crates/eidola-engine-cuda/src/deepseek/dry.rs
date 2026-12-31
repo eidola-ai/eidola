@@ -19,32 +19,41 @@ use super::gemm::GemmForm;
 use super::half::{AcceptArgs, Device, SampleArgs};
 use super::kernels::DsKernels;
 use super::{attention, gemm, gemm_ref, head, index, ops};
+use crate::memory::DeviceMemory;
 use crate::{CudaError, Result};
 
-/// The dry device. Addresses start well above zero and are 256-byte aligned, as a
+/// The dry device's memory. Addresses start well above zero and are 256-byte aligned, as a
 /// device's allocations are.
 #[derive(Debug)]
-pub struct DryDevice {
+struct DryMemory {
     next: Cell<u64>,
     allocated: Cell<u64>,
-    launches: Cell<u64>,
     capacity: Option<usize>,
+}
+
+/// The dry device.
+#[derive(Debug)]
+pub struct DryDevice {
+    memory: DryMemory,
+    launches: Cell<u64>,
 }
 
 impl DryDevice {
     /// A device that refuses to allocate past `capacity` bytes, when given.
     pub fn new(capacity: Option<usize>) -> DryDevice {
         DryDevice {
-            next: Cell::new(1 << 32),
-            allocated: Cell::new(0),
+            memory: DryMemory {
+                next: Cell::new(1 << 32),
+                allocated: Cell::new(0),
+                capacity,
+            },
             launches: Cell::new(0),
-            capacity,
         }
     }
 
     /// Bytes allocated so far (each allocation rounded up to 256).
     pub fn allocated(&self) -> u64 {
-        self.allocated.get()
+        self.memory.allocated.get()
     }
 
     /// Launches accepted so far.
@@ -53,12 +62,7 @@ impl DryDevice {
     }
 }
 
-impl Device for DryDevice {
-    /// Every form: its launches are checked against every form's grid.
-    fn select_gemm(&mut self, _form: GemmForm) -> Result<()> {
-        Ok(())
-    }
-
+impl DeviceMemory for DryMemory {
     fn alloc(&self, bytes: usize) -> Result<(u64, Box<dyn Any>)> {
         let size = (bytes as u64).next_multiple_of(256);
         let total = self.allocated.get() + size;
@@ -91,15 +95,7 @@ impl Device for DryDevice {
         Ok(())
     }
 
-    unsafe fn cipher(&self, _: u64, _: u32, _: &KvKey, _: &KvNonce) -> Result<()> {
-        Ok(())
-    }
-
-    unsafe fn sample(&self, _: &SampleArgs<'_>) -> Result<()> {
-        Ok(())
-    }
-
-    unsafe fn accept(&self, _: &AcceptArgs) -> Result<()> {
+    unsafe fn cipher(&self, _: u64, _: u32, _: u32, _: &KvKey, _: &KvNonce) -> Result<()> {
         Ok(())
     }
 
@@ -115,14 +111,33 @@ impl Device for DryDevice {
         Ok(())
     }
 
+    fn synchronize(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl Device for DryDevice {
+    fn memory(&self) -> &dyn DeviceMemory {
+        &self.memory
+    }
+
+    /// Every form: its launches are checked against every form's grid.
+    fn select_gemm(&mut self, _form: GemmForm) -> Result<()> {
+        Ok(())
+    }
+
+    unsafe fn sample(&self, _: &SampleArgs<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    unsafe fn accept(&self, _: &AcceptArgs) -> Result<()> {
+        Ok(())
+    }
+
     unsafe fn zero_host(&self, _: *mut u8, _: usize) {}
 
     unsafe fn read_host(&self, _: *const u8, dst: &mut [u8]) {
         dst.fill(0);
-    }
-
-    fn synchronize(&self) -> Result<()> {
-        Ok(())
     }
 
     fn kernels(&self) -> &dyn DsKernels {
@@ -130,7 +145,7 @@ impl Device for DryDevice {
     }
 
     fn capacity(&self) -> Option<usize> {
-        self.capacity
+        self.memory.capacity
     }
 }
 

@@ -1468,8 +1468,8 @@ impl DsCudaExecutor {
         self.maintain(step)?;
         let mut stats = StepStats::default();
         if self.record {
-            self.encoder.dev.synchronize()?;
-            self.decoder.dev.synchronize()?;
+            self.encoder.dev.memory().synchronize()?;
+            self.decoder.dev.memory().synchronize()?;
         }
         stats.maintenance_ms = ms(started);
 
@@ -1485,7 +1485,7 @@ impl DsCudaExecutor {
             if std::mem::take(&mut self.had_rows) {
                 for n in [&self.encoder, &self.decoder] {
                     n.scrub_scratch()?;
-                    n.dev.synchronize()?;
+                    n.dev.memory().synchronize()?;
                 }
                 self.idle_scrubs += 1;
             }
@@ -1668,7 +1668,6 @@ mod tests {
     use eidola_engine_model::deepseek::config_of;
 
     use super::super::host::HostDevice;
-    use super::super::kernels::DsKernels;
     use super::super::support::tests::fixture_dir;
     use super::super::weights::{Form, weight_bytes};
     use super::*;
@@ -1699,7 +1698,11 @@ mod tests {
     }
 
     fn executor_with(change: impl FnOnce(&mut DsCudaExecutorConfig)) -> DsCudaExecutor {
-        executor_on(Box::new(HostDevice), Box::new(HostDevice), change)
+        executor_on(
+            Box::new(HostDevice::default()),
+            Box::new(HostDevice::default()),
+            change,
+        )
     }
 
     fn executor_on(
@@ -2266,102 +2269,15 @@ mod tests {
         }
     }
 
-    /// The host device, every memory call and wait of it failing while `failed` is set,
-    /// as on a CUDA context that has failed; host memory the caller writes itself is
-    /// untouched.
-    struct Failing {
-        inner: HostDevice,
-        failed: Arc<std::sync::atomic::AtomicBool>,
-    }
-
-    impl Failing {
-        fn live(&self) -> Result<()> {
-            if self.failed.load(std::sync::atomic::Ordering::Relaxed) {
-                Err(CudaError::new("the device is failed"))
-            } else {
-                Ok(())
-            }
-        }
-    }
-
-    // SAFETY (every unsafe method): the caller's, passed on unchanged.
-    impl Device for Failing {
-        fn select_gemm(&mut self, form: GemmForm) -> Result<()> {
-            self.inner.select_gemm(form)
-        }
-        fn alloc(&self, bytes: usize) -> Result<(u64, Box<dyn std::any::Any>)> {
-            self.inner.alloc(bytes)
-        }
-        unsafe fn zero(&self, addr: u64, bytes: usize) -> Result<()> {
-            self.live()?;
-            unsafe { self.inner.zero(addr, bytes) }
-        }
-        unsafe fn upload(&self, addr: u64, src: &[u8]) -> Result<()> {
-            self.live()?;
-            unsafe { self.inner.upload(addr, src) }
-        }
-        unsafe fn download(&self, addr: u64, dst: &mut [u8]) -> Result<()> {
-            self.live()?;
-            unsafe { self.inner.download(addr, dst) }
-        }
-        unsafe fn copy(&self, dst: u64, src: u64, bytes: usize) -> Result<()> {
-            self.live()?;
-            unsafe { self.inner.copy(dst, src, bytes) }
-        }
-        unsafe fn cipher(
-            &self,
-            addr: u64,
-            words: u32,
-            key: &eidola_engine::secret::KvKey,
-            nonce: &eidola_engine::kv_cipher::KvNonce,
-        ) -> Result<()> {
-            self.live()?;
-            unsafe { self.inner.cipher(addr, words, key, nonce) }
-        }
-        unsafe fn sample(&self, a: &SampleArgs<'_>) -> Result<()> {
-            self.live()?;
-            unsafe { self.inner.sample(a) }
-        }
-        unsafe fn accept(&self, a: &AcceptArgs) -> Result<()> {
-            self.live()?;
-            unsafe { self.inner.accept(a) }
-        }
-        fn alloc_host(&self, bytes: usize) -> Result<(*mut u8, Box<dyn std::any::Any>)> {
-            self.inner.alloc_host(bytes)
-        }
-        unsafe fn copy_to_host(&self, dst: *mut u8, src: u64, bytes: usize) -> Result<()> {
-            self.live()?;
-            unsafe { self.inner.copy_to_host(dst, src, bytes) }
-        }
-        unsafe fn copy_from_host(&self, dst: u64, src: *const u8, bytes: usize) -> Result<()> {
-            self.live()?;
-            unsafe { self.inner.copy_from_host(dst, src, bytes) }
-        }
-        fn synchronize(&self) -> Result<()> {
-            self.live()?;
-            self.inner.synchronize()
-        }
-        fn kernels(&self) -> &dyn DsKernels {
-            self.inner.kernels()
-        }
-        fn capacity(&self) -> Option<usize> {
-            self.inner.capacity()
-        }
-    }
-
     /// On a failed device the scrub still zeroes the host tier, whose memory nothing else
     /// zeroes before it is freed, and reports the device's error. The device's own
     /// memory is left as it was, which is what shows the device calls failed.
     #[test]
     fn a_failed_device_still_has_its_host_tier_zeroed() {
-        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let device = || -> Box<dyn Device> {
-            Box::new(Failing {
-                inner: HostDevice,
-                failed: failed.clone(),
-            })
-        };
-        let mut x = executor_on(device(), device(), |c| c.host_blocks = 4);
+        let (encoder, decoder) = (HostDevice::default(), HostDevice::default());
+        let counters = [encoder.counters(), decoder.counters()];
+        let set_failed = |failed| counters.iter().for_each(|c| c.set_failed(failed));
+        let mut x = executor_on(Box::new(encoder), Box::new(decoder), |c| c.host_blocks = 4);
         let mut s = first_row(&x, 1, 3, &[5, 6, 7]);
         x.execute(&s).unwrap();
         s = step(&x);
@@ -2389,11 +2305,11 @@ mod tests {
                     .any(|b| *b != 0)
             );
         }
-        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+        set_failed(true);
         for n in [&mut x.encoder, &mut x.decoder] {
             assert!(n.scrub_all().is_err(), "the device's error is reported");
         }
-        failed.store(false, std::sync::atomic::Ordering::Relaxed);
+        set_failed(false);
         for group in 0..4 {
             assert!(
                 !x.block_is_zero(group, 3).unwrap(),

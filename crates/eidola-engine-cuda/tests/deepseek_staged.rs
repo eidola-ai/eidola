@@ -28,7 +28,7 @@ use eidola_engine_cuda::deepseek::staged::HostMode;
 use eidola_engine_cuda::{Gpu, KernelDir};
 
 fn host() -> Box<dyn Device> {
-    Box::new(HostDevice)
+    Box::new(HostDevice::default())
 }
 
 /// Runs `scenario` over the fixture (or its wide configuration) with caches of
