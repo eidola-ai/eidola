@@ -251,6 +251,18 @@ precedence = "closest"
 SPDX-FileCopyrightText = ["© Eidola, Inc. and contributors", "© 2026 Alibaba Cloud"]
 SPDX-License-Identifier = "AGPL-3.0-only AND Apache-2.0"
 
+# Verbatim config.json files from the Muse Glimmer 1.5 30B model releases (Hugging
+# Face meta-models/Muse-Glimmer-1.5-30B*, declared Apache-2.0), kept as test data.
+[[annotations]]
+path = [
+    "crates/eidola-engine-model/tests/data/muse-glimmer-1.5-30b.config.json",
+    "crates/eidola-engine-model/tests/data/muse-glimmer-1.5-30b-nvfp4.config.json",
+    "crates/eidola-engine-model/tests/data/muse-glimmer-1.5-30b-nvfp4-dflash2.config.json",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "© 2026 Meta Platforms, Inc."
+SPDX-License-Identifier = "Apache-2.0"
+
 # Verbatim files from the Qwen3.5-2B, -0.8B, -4B and -9B model releases (Hugging
 # Face Qwen/Qwen3.5-*, declared Apache-2.0), kept as test fixtures and test data.
 [[annotations]]

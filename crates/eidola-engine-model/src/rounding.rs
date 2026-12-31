@@ -57,6 +57,15 @@ pub(crate) fn round_to_codes(v: f32, table: &[f32]) -> f32 {
     table[if pick_hi { hi } else { lo }].copysign(v)
 }
 
+/// The 8 non-negative E2M1 values, in code order.
+const E2M1_POSITIVE: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+
+/// f32 → FP4 E2M1 → f32: saturating at ±6, nearest, ties to the even code.
+#[inline]
+pub fn round_e2m1(v: f32) -> f32 {
+    round_to_codes(v.clamp(-6.0, 6.0), &E2M1_POSITIVE)
+}
+
 /// f32 → FP8 E4M3 → f32: saturating at ±448, nearest, ties to the even code.
 #[inline]
 pub fn round_e4m3(v: f32) -> f32 {
@@ -224,6 +233,15 @@ pub fn silu32(x: f32) -> f32 {
     (x / (1.0 + det_exp(-x))) as f32
 }
 
+/// `tanh x` as `(1 - e) / (1 + e)` with `e = e^(-2|x|)` and `x`'s sign,
+/// evaluated in f64 and rounded to f32.
+#[inline]
+pub fn tanh32(x: f32) -> f32 {
+    let x = x as f64;
+    let e = det_exp(-2.0 * x.abs());
+    ((1.0 - e) / (1.0 + e)).copysign(x) as f32
+}
+
 /// `ln(1 + e^x)`, or `x` itself above 20 (the reference's softplus threshold).
 /// While `e^x < 2^-20` the log is taken as `e - e²/2`.
 #[inline]
@@ -317,6 +335,44 @@ mod tests {
         // A NaN of either sign and any payload casts to +0.
         for bits in [0x7fc0_0000u32, 0xffc0_0000, 0x7f80_0001, 0xffa1_2345] {
             assert_eq!(round_e4m3(f32::from_bits(bits)).to_bits(), 0);
+        }
+    }
+
+    #[test]
+    fn e2m1_rounding_is_nearest_even_and_saturating() {
+        for (v, want) in [
+            (0.25, 0.0),
+            (0.26, 0.5),
+            (0.75, 1.0),
+            (1.25, 1.0),
+            (1.75, 2.0),
+            (2.5, 2.0),
+            (3.5, 4.0),
+            (5.0, 4.0),
+            (5.01, 6.0),
+            (1e9, 6.0),
+        ] {
+            assert_eq!(round_e2m1(v), want, "{v}");
+            assert_eq!(round_e2m1(-v).to_bits(), (-want).to_bits(), "-{v}");
+        }
+        assert_eq!(round_e2m1(f32::NAN).to_bits(), 0);
+    }
+
+    #[test]
+    fn tanh_is_odd_and_close() {
+        assert_eq!(tanh32(0.0).to_bits(), 0);
+        assert_eq!(tanh32(-0.0).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(tanh32(40.0), 1.0);
+        assert_eq!(tanh32(f32::NEG_INFINITY), -1.0);
+        assert!(tanh32(f32::NAN).is_nan());
+        // The bits are the contract.
+        for (x, bits) in [(0.5f32, 0x3eec_9a9fu32), (-1.25, 0xbf59_291e)] {
+            assert_eq!(tanh32(x).to_bits(), bits, "{:08x}", tanh32(x).to_bits());
+        }
+        for i in 0..4000 {
+            let x = i as f32 * 0.005;
+            assert_eq!(tanh32(-x), -tanh32(x));
+            assert!((tanh32(x) as f64 - (x as f64).tanh()).abs() < 1e-7, "{x}");
         }
     }
 

@@ -323,7 +323,7 @@ pub fn fp8_row_dot(a: &[f64], sa: &[f32], w: &[f64], sw: &[f32]) -> f32 {
 const ROW_BLOCK: usize = 64;
 
 /// Decode each weight row once and compute its outputs for all tokens.
-fn by_output_row<B>(
+pub(crate) fn by_output_row<B>(
     tokens: usize,
     out_rows: usize,
     make: impl Fn() -> B + Sync,
