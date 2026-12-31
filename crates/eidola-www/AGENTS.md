@@ -11,7 +11,7 @@ Pure-Rust SSG (`pulldown-cmark`, `merman`, RaTeX) for `www.eidola.ai`. Renders `
 - **Mermaid (`src/diagram.rs`):** flowcharts only, compiled to themed SVG. Build fails without `accTitle:`/`accDescr:`, valid `click` targets, or **a heading matching every labelled line**. Use `class`, never `linkStyle`.
 - **CSP & rendering:** `style-src 'self'` forbids inline `style` attributes (use CSS classes). Raw HTML renders as text (comments dropped).
 - **Math & media:** `src/math.rs` compiles math via RaTeX; relative images publish under `/media/<repo path>` (missing images fail the build).
-- **Theme:** `src/circadian.rs` mirrors `crates/eidola-gui/src/theme.rs` — update when the app palette changes.
+- **Theme:** `src/circadian.rs` repeats the app palette in `crates/eidola-theme/src/lib.rs`; that crate's tests fail when the two differ.
 - **Brand:** `www/static/favicon.svg` and `www/static/apple-touch-icon.png` come from `just update-brand` (`brand/AGENTS.md`); never hand-edit. Header `Eidola` wordmark stays text.
 
 ## Build and serve

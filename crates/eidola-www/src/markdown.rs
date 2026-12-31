@@ -16,7 +16,8 @@
 use std::ops::Range;
 
 use pulldown_cmark::{
-    CodeBlockKind, CowStr, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd, html,
+    Alignment, CodeBlockKind, CowStr, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd,
+    html,
 };
 
 use crate::content::{Heading, docs_route};
@@ -77,18 +78,7 @@ pub fn resolve(dest: &str, source_dir: &str) -> Target {
         Some((p, f)) => (p, format!("#{f}")),
         None => (dest, String::new()),
     };
-    // Resolve `path` against `source_dir`, normalizing `.` and `..`.
-    let mut parts: Vec<&str> = source_dir.split('/').filter(|s| !s.is_empty()).collect();
-    for seg in path.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            _ => parts.push(seg),
-        }
-    }
-    let repo_path = parts.join("/");
+    let repo_path = join_path(source_dir, path);
     if repo_path.ends_with(".md")
         && let Some(rel) = repo_path.strip_prefix("docs/")
         && !rel.starts_with("contributing/")
@@ -102,6 +92,22 @@ pub fn resolve(dest: &str, source_dir: &str) -> Target {
         path: repo_path,
         fragment,
     }
+}
+
+/// `path` as written in a file of the directory `dir`, from the repository's
+/// root: `.` and `..` resolved, escapes left alone.
+fn join_path(dir: &str, path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in dir.split('/').chain(path.split('/')) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(seg),
+        }
+    }
+    parts.join("/")
 }
 
 /// The GitHub page for a repository file the site does not host.
@@ -266,21 +272,8 @@ pub fn image_path(dest: &str, source_dir: &str) -> Option<String> {
     if dest.starts_with('/') || dest.contains("://") || dest.starts_with("data:") {
         return None;
     }
-    let mut parts: Vec<String> = source_dir
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
-    for seg in dest.split(['#', '?']).next().unwrap_or("").split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            _ => parts.push(percent_decode(seg)),
-        }
-    }
-    Some(parts.join("/"))
+    let path = dest.split(['#', '?']).next().unwrap_or("");
+    Some(percent_decode(&join_path(source_dir, path)))
 }
 
 /// The site URL of the image a destination names, from the repo path
@@ -765,13 +758,33 @@ fn frame_code_blocks(events: &mut Vec<Event>) {
     }
 }
 
-/// pulldown-cmark aligns a table column with a `style` attribute on each
-/// cell, which the page's content security policy refuses, so no column
-/// was ever aligned; a class `site.css` styles does the same work.
-fn align_cells_by_class(html: &str) -> String {
-    html.replace(" style=\"text-align: left\"", " class=\"align-left\"")
-        .replace(" style=\"text-align: center\"", " class=\"align-center\"")
-        .replace(" style=\"text-align: right\"", " class=\"align-right\"")
+/// Give each cell of an aligned column a class `site.css` styles.
+/// pulldown-cmark writes the alignment as a `style` attribute, which the
+/// page's content security policy refuses.
+fn align_cells_by_class(events: &mut [Event]) {
+    let mut columns: Vec<Alignment> = Vec::new();
+    let mut tag = "td";
+    let mut column = 0;
+    for event in events {
+        match event {
+            Event::Start(Tag::Table(alignments)) => columns = alignments.clone(),
+            Event::Start(Tag::TableHead) => (tag, column) = ("th", 0),
+            Event::Start(Tag::TableRow) => (tag, column) = ("td", 0),
+            Event::Start(Tag::TableCell) => {
+                let class = match columns.get(column) {
+                    Some(Alignment::Left) => Some("align-left"),
+                    Some(Alignment::Center) => Some("align-center"),
+                    Some(Alignment::Right) => Some("align-right"),
+                    Some(Alignment::None) | None => None,
+                };
+                if let Some(class) = class {
+                    *event = Event::Html(CowStr::from(format!("<{tag} class=\"{class}\">")));
+                }
+                column += 1;
+            }
+            _ => {}
+        }
+    }
 }
 
 fn plain_text(events: &[Event]) -> String {
@@ -917,10 +930,10 @@ pub fn render(body: &str, source_dir: &str) -> Result<Rendered, String> {
     typeset_math(&mut events);
     number_footnotes(&mut events);
     frame_code_blocks(&mut events);
+    align_cells_by_class(&mut events);
 
     let mut out = String::new();
     html::push_html(&mut out, events.into_iter());
-    let out = align_cells_by_class(&out);
     Ok(Rendered {
         html: out,
         first_heading,
@@ -1096,6 +1109,9 @@ mod tests {
         );
         assert!(r.html.contains("<td class=\"align-center\">2</td>"));
         assert!(r.html.contains("<th class=\"align-right\">c</th>"));
+        // Only a cell's own markup: prose that quotes the attribute keeps it.
+        let r = render("Write `<td style=\"text-align: left\">`.\n", "").unwrap();
+        assert!(r.html.contains("style=\"text-align: left\""), "{}", r.html);
     }
 
     #[test]
