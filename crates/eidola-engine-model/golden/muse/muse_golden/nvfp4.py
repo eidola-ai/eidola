@@ -19,10 +19,13 @@ is `code * weight_scale * weight_scale_2`.
 
 from __future__ import annotations
 
+import os
+from concurrent.futures import ThreadPoolExecutor
+
 import torch
 from torch import nn
 
-from .pinned_ops import BF16, F32, F64, _pinned, pinned_dot
+from .pinned_ops import BF16, F32, F64
 
 BLOCK = 16
 E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0])
@@ -76,34 +79,80 @@ def quantise_input(x: torch.Tensor, input_scale: torch.Tensor) -> tuple[torch.Te
     return round_e2m1(z * inverse[..., None]), scale
 
 
-# Values held at once by a product's largest intermediate.
-_WORKING_SET = 1 << 26
+# One tile of a product: input rows by output columns. Tiles only divide the
+# work: every output is its own pinned-order sum.
+_TILE_ROWS, _TILE_COLS = 32, 1024
+
+
+def _pinned_first(d: int, shape: tuple[int, int], terms) -> torch.Tensor:
+    """`pinned_ops._pinned` with the summed dimension first, so the additions
+    run along contiguous outputs. `terms(lo, hi)` is [hi - lo, *shape]."""
+    acc = torch.zeros(16, *shape, dtype=F32)
+    full = d // 16 * 16
+    for lo in range(0, full, 16):
+        acc.add_(terms(lo, lo + 16))
+    w = 8
+    while w:
+        acc = acc[:w] + acc[w : 2 * w]
+        w //= 2
+    tail = torch.zeros(shape, dtype=F32)
+    if full < d:
+        for row in terms(full, d):
+            tail = tail + row
+    return acc[0] + tail
+
+
+def _tiled(rows: int, cols: int, column, tile) -> torch.Tensor:
+    """[rows, cols] f32, `tile(row slice, column(column slice))` at a time,
+    over a thread for each core."""
+    out = torch.empty(rows, cols, dtype=F32)
+
+    def run(lo: int) -> None:
+        torch.set_num_threads(1)
+        c = slice(lo, min(lo + _TILE_COLS, cols))
+        held = column(c)
+        for r in range(0, rows, _TILE_ROWS):
+            r = slice(r, min(r + _TILE_ROWS, rows))
+            out[r, c] = tile(r, held)
+
+    threads = torch.get_num_threads()
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        list(pool.map(run, range(0, cols, _TILE_COLS)))
+    torch.set_num_threads(threads)
+    return out
 
 
 def w4a4(x: torch.Tensor, codes: torch.Tensor, sw: torch.Tensor, alpha: torch.Tensor, input_scale: torch.Tensor):
     """`codes` [N, K / 16, 16], `sw` [N, K / 16]; x [M, K] BF16; out [M, N] BF16."""
     qa, sa = quantise_input(x, input_scale)
-    n, blocks = sw.shape
-    out = torch.empty(x.size(0), n, dtype=F32)
-    a = qa.transpose(0, 1).contiguous()  # [blocks, M, 16]
-    step = max(1, _WORKING_SET // (blocks * x.size(0)))
-    for lo in range(0, n, step):
-        w = codes[lo : lo + step].permute(1, 2, 0).contiguous()  # [blocks, 16, n']
+    a, sa = qa.transpose(0, 1).contiguous(), sa.t().contiguous()  # [blocks, M, 16], [blocks, M]
+
+    def column(c):
+        return codes[c].permute(1, 2, 0).contiguous(), sw[c].t().contiguous()
+
+    def tile(r, held):
+        w, s = held
         # Every partial sum is a multiple of 1/4 below 2^10: exact in any order.
-        dot = torch.bmm(a, w).permute(1, 2, 0)  # [M, n', blocks]
-        s = sa[:, None, :] * sw[None, lo : lo + step, :]
-        terms = dot * s
-        out[:, lo : lo + step] = _pinned(blocks, terms.shape[:-1], lambda i, j: terms[..., i:j])
-    return (out * alpha).to(BF16)
+        terms = torch.bmm(a[:, r], w).mul_(sa[:, r, None] * s[:, None, :])
+        return _pinned_first(terms.size(0), terms.shape[1:], lambda lo, hi: terms[lo:hi])
+
+    return (_tiled(x.size(0), codes.size(0), column, tile) * alpha).to(BF16)
 
 
-def w4a16(x: torch.Tensor, values: torch.Tensor, alpha: torch.Tensor):
-    """`values` [N, K], `code * block scale`; x [M, K] BF16; out [M, N] BF16."""
-    out = torch.empty(x.size(0), values.size(0), dtype=F32)
-    xf = x.float()
-    step = max(1, (_WORKING_SET >> 2) // values.size(0))
-    for lo in range(0, x.size(0), step):
-        out[lo : lo + step] = pinned_dot(xf[lo : lo + step, None, :], values[None, :, :])
+def w4a16(x: torch.Tensor, values, n: int, alpha: torch.Tensor):
+    """`values(rows)` [.., K], `code * block scale` of some of the N rows; x
+    [M, K] BF16; out [M, N] BF16."""
+    xf = x.float().t().contiguous()
+
+    def tile(r, w):
+        a = xf[:, r]
+        shape = (a.size(1), w.size(1))
+        buf = torch.empty(16, *shape, dtype=F32)
+        return _pinned_first(
+            a.size(0), shape, lambda lo, hi: torch.mul(a[lo:hi, :, None], w[lo:hi, None, :], out=buf[: hi - lo])
+        )
+
+    out = _tiled(x.size(0), n, lambda c: values(c).t().contiguous(), tile)
     return (out * alpha).to(BF16)
 
 
@@ -138,7 +187,7 @@ class Nvfp4Linear(Nvfp4Weight):
         assert x.dtype == BF16
         flat = x.reshape(-1, x.size(-1))
         if self.input_scale is None:
-            y = w4a16(flat, self.values(), self.weight_scale_2)
+            y = w4a16(flat, self.values, self.weight.size(0), self.weight_scale_2)
         else:
             codes = unpack(self.weight).unflatten(-1, (-1, BLOCK))
             alpha = self.input_scale * self.weight_scale_2

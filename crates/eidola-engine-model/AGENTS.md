@@ -4,8 +4,8 @@ Config parsing, mmapped safetensors loader with SHA-256 manifest, exact dequanti
 
 ## Layout and numerics contract
 
-- **Shared root:** `safetensors.rs` (`WeightSet` hashes semantic files once, rejects non-UTF-8 names), `numeric.rs`, `tensor.rs`, `compare.rs` (`NonFinite` on NaN/Inf); `rounding.rs` (every BF16 forward's bits, DeepSeek's included), `linear.rs`, `deltanet.rs`, `attention.rs` (Qwen3.8's kernels, shared with Qwen4). A change to any of them must leave every user's suite unchanged.
-- **Sibling architectures:** `src/mimo/`, `src/deepseek/`, `src/qwen/`, `src/qwen4/` (independent).
+- **Shared root:** `safetensors.rs` (`WeightSet` hashes semantic files once, rejects non-UTF-8 names), `numeric.rs`, `tensor.rs`, `compare.rs` (`NonFinite` on NaN/Inf); `rounding.rs` (every BF16 forward's bits, DeepSeek's included), `linear.rs`, `deltanet.rs`, `attention.rs` (Qwen3.8's kernels, shared with Qwen4 and Muse). A change to any of them must leave every user's suite unchanged.
+- **Sibling architectures:** `src/mimo/`, `src/deepseek/`, `src/qwen/`, `src/qwen4/`, `src/muse/` (independent).
 - Fixed reduction order (`tensor::dot` 16-lane → halving tree → tail; ascending position/expert sums) and deterministic f64 transcendentals (`det_exp`, `det_ln`, `det_sin_cos` — never libm).
 - CPU executors call public kernels directly; MiMo is f32, DeepSeek/Qwen match BF16/FP8/FP4 rounding (nearest-even, saturating; NaN → `+0` on cast, `-inf` in top-k).
 
@@ -52,6 +52,13 @@ Config parsing, mmapped safetensors loader with SHA-256 manifest, exact dequanti
 - Routed-expert outputs: `bf16(y · w)` summed in f32 in router-rank order, one rounding (not Transformers' expert-id loop).
 - Indexer: group key from the BF16 mean of four raw keys, rotated at the group's first position; dense while complete groups ≤ budget; the open group always attends.
 
+### Muse Glimmer 1.5 (`src/muse/`)
+
+- NVFP4 packs `2i` low nibble; only MLP inputs are FP4 (stored `input_scale`).
+- Layer norms are zero-centred (`post_norm_eps` after a block), the final norm and the drafter's plain, the embedding's weightless and skipped by the drafter.
+- Global layers have no RoPE; `qk_scale` multiplies normed queries only.
+- Soft-capped logits tie often at the top (lower id wins); the drafter reads the head uncapped.
+
 ## Verification and goldens
 
 ```sh
@@ -62,6 +69,8 @@ cargo test --release -p eidola-engine-model --test qwen_real -- --ignored
 cargo test --release -p eidola-engine-model --test qwen_health -- --ignored
 cargo test --release -p eidola-engine-model --test qwen4_real -- --ignored
 cargo test --release -p eidola-engine-model --test qwen4_health -- --ignored
+cargo test --release -p eidola-engine-model --test muse_real -- --ignored
+cargo test --release -p eidola-engine-model --test muse_health -- --ignored
 ```
 
-- **Agreement is not health:** real-weights tests check `golden/*/upstream*-sha256.json` first and enforce health floors; regenerate goldens via dev-only Python under `golden/{mimo,deepseek,qwen,qwen4}/`.
+- **Agreement is not health:** real-weights tests check `golden/*/upstream*-sha256.json` first and enforce health floors; regenerate goldens via dev-only Python under `golden/{mimo,deepseek,qwen,qwen4,muse}/`.
