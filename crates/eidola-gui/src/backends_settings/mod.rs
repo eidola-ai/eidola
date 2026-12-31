@@ -22,8 +22,8 @@
 //!   were found), the folders detection also looks in, and a paste-a-URL
 //!   download. Detection runs when the detail opens or the reader asks, never
 //!   in the background.
-//! - **OpenAI-compatible** (`openai.rs`) — the server's URL, key state and
-//!   pinned models.
+//! - **OpenAI-compatible** (`openai.rs`) — the server's URL and whether a key
+//!   is set (never the key), edited together, and its pinned models.
 //! - **A direct engine** (`engine.rs`) — the reader's own Eidola inference
 //!   node: its address, whether its token is set (never the token), the model
 //!   it serves (asked only by its Check verb), the measurements it is checked
@@ -207,6 +207,9 @@ pub struct BackendsSettingsView {
     /// A direct engine's token field (masked; emptied on every reveal and
     /// every submit, so a token stands in no field once handed over).
     token_state: Entity<InputState>,
+    /// An OpenAI-compatible server's API key field (masked; emptied on every
+    /// reveal, on cancel and once a key is saved).
+    key_state: Entity<InputState>,
     /// Whether the engine detail's token row is showing its field.
     editing_token: bool,
     /// A direct engine's paste-a-pin field (a whole JSON pin).
@@ -266,6 +269,7 @@ impl BackendsSettingsView {
                 .placeholder("-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----")
         });
         let token_state = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let key_state = cx.new(|cx| InputState::new(window, cx).masked(true));
         let pin_state = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(4, 16)
@@ -292,6 +296,17 @@ impl BackendsSettingsView {
                 |this, _, event: &InputEvent, window, cx| {
                     if matches!(event, InputEvent::PressEnter { .. }) {
                         this.save_engine_token(window, cx);
+                    }
+                },
+            ),
+            // Enter in the API key field saves the connection, mirroring the
+            // verb.
+            cx.subscribe_in(
+                &key_state,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.save_connection(window, cx);
                     }
                 },
             ),
@@ -345,6 +360,7 @@ impl BackendsSettingsView {
             root_ca_state,
             intermediate_ca_state,
             token_state,
+            key_state,
             editing_token: false,
             pin_state,
             adding_pin: false,
@@ -1344,13 +1360,8 @@ impl BackendsSettingsView {
                     .text_color(theme.muted_foreground)
                     .child(readable(subtitle)),
             );
-        for op in [
-            BackendOp::Enable(backend.id.clone()),
-            BackendOp::Update(backend.id.clone()),
-        ] {
-            if let Some(band) = self.backend_band(&op, backend, cx) {
-                col = col.child(div().pt_1().child(band));
-            }
+        if let Some(band) = self.backend_band(&BackendOp::Enable(backend.id.clone()), backend, cx) {
+            col = col.child(div().pt_1().child(band));
         }
         col.into_any_element()
     }
@@ -2100,8 +2111,8 @@ fn labeled_input(
     row
 }
 
-/// A labelled masked input row for the add form: a secret, which the field
-/// hides and hands to assistive technology as a password.
+/// A labelled masked input row: a secret, which the field hides and hands to
+/// assistive technology as a password.
 fn labeled_secret_input(
     label: SharedString,
     probe_name: &str,

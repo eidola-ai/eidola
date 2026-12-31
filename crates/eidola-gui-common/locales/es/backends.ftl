@@ -124,9 +124,16 @@ backends-eidola-domain-separator = Separador de dominio
 
 ## Un servidor compatible con OpenAI
 
-backends-openai-subtitle = Servidor compatible con OpenAI en { $url }. Sus modelos se nombran como <model>@{ $backend }.
-backends-openai-subtitle-key = Servidor compatible con OpenAI en { $url }, con una clave de API. Sus modelos se nombran como <model>@{ $backend }.
+backends-openai-subtitle = Servidor compatible con OpenAI. Sus modelos se nombran como <model>@{ $backend }.
 backends-openai-no-url = sin URL
+backends-openai-key-set = Hay una clave de API establecida. Se envía como token de portador.
+backends-openai-key-unset = No hay ninguna clave de API establecida.
+backends-openai-change-name = Cambiar la URL base o la clave de API
+backends-openai-key-clear = Borrar clave
+backends-openai-key-clear-name = Olvidar la clave de API de este servidor
+backends-openai-key-keep-hint = Déjalo vacío para conservar la clave ya establecida, que se enviará a esta URL base.
+backends-openai-save-name = Guardar la URL base y la clave de API
+backends-openai-cancel-name = Cancelar el cambio de la URL base y la clave de API
 backends-openai-pinned = Modelos fijados: { $models }
 
 ## El backend local

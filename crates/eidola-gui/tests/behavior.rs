@@ -28643,6 +28643,139 @@ fn an_address_saved_back_during_a_write_is_the_one_kept(cx: &mut TestAppContext)
     assert_eq!(shown(cx), Some(Some(FIRST.into())));
 }
 
+/// **An OpenAI-compatible server's address and key are edited together.** A
+/// refused address keeps the editor and what was typed; an accepted one closes
+/// it and empties the key field; an empty key field keeps the key; Clear key
+/// forgets it. The key is never painted.
+#[gpui::test]
+fn an_openai_servers_url_and_key_are_edited_together(cx: &mut TestAppContext) {
+    use eidola_gui::stores::BackendOp;
+
+    const KEY: &str = "sk-second-0123456789";
+    cx.executor().allow_parking();
+    let (core, dir) = engine_test_core();
+    core.runtime()
+        .block_on(core.add_backend(eidola_app_core::NewBackend {
+            id: "my-box".into(),
+            kind: eidola_app_core::BackendKind::OpenAi,
+            display_name: String::new(),
+            base_url: Some("http://127.0.0.1:1".into()),
+            api_key: None,
+            model_overrides: Some(vec!["m".into()]),
+        }))
+        .unwrap();
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let _backing = Backing::with_app(core.clone(), dir, cx);
+    load_the_registry(cx, &stores);
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    let pane = view.read_with(cx, |v, _| v.backends_pane());
+    let _probes = probes_on();
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+        pane.update(cx, |p, cx| {
+            p.open_backend("my-box", cx);
+            p.begin_edit_connection(window, cx);
+            assert_eq!(
+                p.base_url_input_for_test().read(cx).value(),
+                "http://127.0.0.1:1"
+            );
+        });
+    })
+    .unwrap();
+    let save = |cx: &mut TestAppContext, url: &str, key: &str| {
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |p, cx| {
+                p.base_url_input_for_test()
+                    .update(cx, |s, cx| s.set_value(url, window, cx));
+                p.key_input_for_test()
+                    .update(cx, |s, cx| s.set_value(key, window, cx));
+                p.save_connection(window, cx);
+            });
+        })
+        .unwrap();
+    };
+    let row = || {
+        let listed = core.runtime().block_on(core.list_backends()).unwrap();
+        let row = listed.into_iter().find(|b| b.id == "my-box").unwrap();
+        (row.base_url.unwrap_or_default(), row.has_api_key)
+    };
+
+    // Refused: the editor stands, with what was typed.
+    save(cx, "127.0.0.1:2", KEY);
+    let update = BackendOp::Update("my-box".into());
+    wait_until(cx, "the refusal lands", |cx| {
+        stores
+            .backends
+            .read_with(cx, |b, _| b.op_error(&update).is_some())
+    });
+    cx.run_until_parked();
+    pane.read_with(cx, |p, cx| {
+        assert!(p.editing_base_url());
+        assert_eq!(p.base_url_input_for_test().read(cx).value(), "127.0.0.1:2");
+        assert_eq!(p.key_input_for_test().read(cx).value(), KEY);
+    });
+    assert_eq!(row(), ("http://127.0.0.1:1".into(), false));
+    let text = painted_text(cx, window);
+    for painted in [
+        "settings/backends/openai/url",
+        "settings/backends/openai/key",
+        "settings/backends/openai/connection/save",
+        "settings/backends/openai/connection/cancel",
+        "settings/backends/my-box/update/error",
+    ] {
+        assert!(text.contains(painted), "{painted}: {text}");
+    }
+    assert!(!text.contains(KEY), "{text}");
+
+    // Accepted: both are written, the editor closes and the key is let go.
+    save(cx, "http://127.0.0.1:2", KEY);
+    wait_until(cx, "the editor closes", |cx| {
+        pane.read_with(cx, |p, _| !p.editing_base_url())
+    });
+    assert_eq!(row(), ("http://127.0.0.1:2".into(), true));
+    pane.read_with(cx, |p, cx| {
+        assert_eq!(p.key_input_for_test().read(cx).value(), "")
+    });
+    stores.backends.read_with(cx, |b, _| {
+        assert!(b.op_error(&update).is_none(), "the refusal is answered")
+    });
+
+    // An empty key field keeps the key.
+    let refresh = |cx: &mut TestAppContext, key: bool| {
+        stores.backends.update(cx, |b, cx| b.refresh(cx));
+        wait_until(cx, "the registry is read again", |cx| {
+            stores.backends.read_with(cx, |b, _| {
+                !b.state().is_loading() && b.get("my-box").is_some_and(|b| b.has_api_key == key)
+            })
+        });
+    };
+    refresh(cx, true);
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.begin_edit_connection(window, cx))
+    })
+    .unwrap();
+    save(cx, "http://127.0.0.1:3", "");
+    wait_until(cx, "the editor closes again", |cx| {
+        pane.read_with(cx, |p, _| !p.editing_base_url())
+    });
+    assert_eq!(row(), ("http://127.0.0.1:3".into(), true));
+
+    // Clear key forgets it, and goes with it.
+    let clear = "settings/backends/openai/key/clear";
+    assert!(painted_text(cx, window).contains(clear));
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.clear_api_key(window, cx))
+    })
+    .unwrap();
+    wait_until(cx, "the key is forgotten", |_| !row().1);
+    refresh(cx, false);
+    let text = painted_text(cx, window);
+    assert!(!text.contains(clear) && !text.contains(KEY), "{text}");
+    assert_eq!(row(), ("http://127.0.0.1:3".into(), false));
+}
+
 /// Every probe the window painted, as one searchable text: names, labels and
 /// values.
 fn painted_text(cx: &mut TestAppContext, window: AnyWindowHandle) -> String {
