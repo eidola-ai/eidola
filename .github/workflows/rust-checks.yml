@@ -28,14 +28,12 @@ on:
     branches:
       - next
       - main
-      - qwen4-35b
     tags:
       - "v*"
   pull_request:
     branches:
       - main
       - next
-      - qwen4-35b
 
 # Cancel superseded PR runs; let pushes to main and tag releases finish.
 concurrency:
@@ -120,11 +118,6 @@ jobs:
             exit 1
           fi
 
-      - name: Test check scope planner
-        run: |
-          python3 -I .github/scripts/test-rust-check-scope.py
-          python3 -I .github/scripts/test-run-workspace-tests.py
-
   workspace:
     name: Rust checks (workspace)
     needs: scope
@@ -144,9 +137,7 @@ jobs:
     # alone about 55). Only a run that finishes saves the cache, so this
     # limit must leave a cold run room to reach the save. A run that
     # restores an older key's cache rebuilds only what the change touched.
-    # The `qwen4-35b` integration branch carries a fifth engine
-    # architecture's suites, so its runs get 240.
-    timeout-minutes: ${{ (github.ref == 'refs/heads/qwen4-35b' || github.base_ref == 'qwen4-35b') && 240 || 180 }}
+    timeout-minutes: 180
     env:
       # Nothing here is debugged interactively, and full debuginfo for every
       # gpui-linked test binary overflows the runner's disk at link time.
@@ -184,137 +175,11 @@ jobs:
             done
           fi
 
-      - name: Check artifact-manifest determinism
-        # The invariant (no key-dependent value reaches artifact-manifest.json)
-        # can be broken by workflow, manifest and script changes alike.
-        # The run includes the check's own bad fixtures, so a check that
-        # stopped catching anything fails here too.
-        run: ./scripts/check-manifest-determinism.sh
-
-      - name: Check the Rust toolchain is StageX's
-        # A drift between the toolchain, StageX pin and its record means
-        # the cargo gates lint and test on a compiler the
-        # release images are not built with. The test runs the check's own
-        # mismatches, so a check that stopped catching anything fails here.
-        run: |
-          ./scripts/check-rust-toolchain.sh
-          ./scripts/test-check-rust-toolchain.sh
-
-      - name: Check Containerfile fetches, base image names and shells
-        # A URL ADD without a checksum is unpinned, and one without the
-        # ${FETCH} prefix bypasses the mirror that release builds read from
-        # (docs/contributing/build-input-mirror.md). An unqualified base image,
-        # or a StageX pallet stage that does not restate its login shell, builds
-        # differently or not at all outside BuildKit. The self-test runs the check's own
-        # bad fixtures, so a check that stopped catching anything fails here.
-        run: |
-          python3 -I scripts/check-containerfile-fetch.py
-          python3 -I scripts/check-containerfile-fetch.py --self-test
-
-      - name: Check no server image links the release version
-        # A server crate inheriting the workspace version moves every
-        # server pin on each client
-        # release. `cargo metadata --no-deps` only reads the manifests.
-        run: python3 -I scripts/check-server-crate-versions.py
-
-      - name: Test the needs gate of required jobs
-        # Deliberately ungated: the script decides whether a required
-        # check may pass — this workflow's `Rust checks` and the `main`
-        # chain's artifacts check — so every case it decides is driven here.
-        # Python 3 only.
-        run: ./scripts/test-require-needs-success.sh
-
-      - name: Test the cargo build cache pruning
-        # Deliberately ungated: the pruning runs only on trunk pushes, where
-        # a mistake in it either empties the cache every PR restores or keeps
-        # what no build uses. Bash and python3, no toolchain.
-        run: .github/scripts/test-prune-cargo-target.sh
-
-      - name: Test the OCI stub rehearsal
-        run: python3 -I scripts/test-check-oci-stub-workspace.py
-
-      - name: Check artifact-manifest completeness
-        # The committed manifest must carry exactly the artifact set the
-        # emitted schema requires. A schema change that forgets a row is
-        # caught here rather than at release time — or, worse, by every
-        # installed client's claims dialog.
-        run: ./scripts/artifact-manifest.sh check-complete
-
-      - name: Test macOS shipping-zip recipe
-        # Info-ZIP flags only (no Nix, no toolchain): the symlink and
-        # determinism regressions behind flake.nix's mkShippingZip.
-        run: ./scripts/test-shipping-zip.sh
-
-      - name: Test release-asset verification
-        # Deliberately ungated, like the determinism check above: this is
-        # the gate between the signed manifest and the files a tagged
-        # release attaches, and it otherwise runs only on a real `v*` tag.
-        # Bash + python3, no toolchain.
-        run: ./scripts/test-release-assets.sh
-
-      - name: Test the next manifest schema's emit side
-        # Deliberately ungated, like the two above: what
-        # MANIFEST_SCHEMA_VERSION turns on otherwise runs only on a build
-        # that measures real artifacts. Bash, jq and python3; builds
-        # nothing.
-        run: ./scripts/test-manifest-schema-flip.sh
-
-      - name: Test manifest client concurrency
-        # Fake builds exercise ordering, failure propagation and cancellation.
-        run: python3 -I scripts/test-manifest-client-jobs.py
-
-      - name: Test Nix build store pruning
-        # The exclusion between builds and collections, with a stub docker.
-        run: ./scripts/test-nix-build-store.sh
-
-      - name: Test the release signing-identity guard
-        # Deliberately ungated: the guard runs only on a real `v*` tag,
-        # where a mistake in it either signs a release the previous
-        # release's clients reject or stops a correct one. Bash, git and
-        # python3, no toolchain.
-        run: ./scripts/test-check-signing-identity.sh
-
-      - name: Test the release tag-version guard
-        # Deliberately ungated, like the signing-identity guard: it runs
-        # only on a real `v*` tag. Bash and python3, no toolchain.
-        run: ./scripts/test-check-tag-version.sh
-
-      - name: Test the release notes asset and GitHub body
-        run: python3 -I scripts/test-release-notes.py
-
-      - name: Test the promotion review and public acknowledgment
-        run: python3 -I .github/scripts/test-promotion-review.py
-
-      - name: Test the workspace version reader
-        # What every build that stamps a release version outside Cargo reads
-        # (macOS Info.plists, the mobile shells). Bash and python3, no
-        # toolchain.
-        run: ./scripts/test-workspace-version.sh
-
-      - name: Test the weights-hash recompute script
-        # Deliberately ungated: scripts/weights-hash.py is what a user runs
-        # to check a model's weights hash without our code. It must
-        # reach the hash the gateway's tests hold the catalog fixture's
-        # weights directory to, and refuse each way a directory can be
-        # wrong. python3 (3.11+) stdlib, no toolchain.
-        run: ./scripts/test-weights-hash.sh
-
-      - name: Test Rekor discovery against offline fixtures
-        run: python3 -I scripts/test-monitor-rekor.py
-
-      - name: Test the platform endorsements drift script
-        # Deliberately ungated: scripts/platform-endorsements-drift.py runs
-        # only on a schedule against the default branch, so a change to it
-        # is otherwise first exercised by a scheduled run. python3 stdlib, no
-        # toolchain.
-        run: ./scripts/test-platform-endorsements-drift.sh
-
-      - name: Test CVM release discovery, comparison and updates
-        run: python3 -I scripts/rebuild-platform-image/test_cvm.py
-
-      - name: Test the legal document guard
-        # Bash and git, no toolchain.
-        run: ./scripts/test-check-legal-doc-versions.sh
+      - name: Run the script checks
+        # The one list, shared with `just check`. Deliberately ungated: these
+        # guard manifests, tags, signing and CI's own gates, most of which
+        # otherwise run only on a promotion or a real `v*` tag. No toolchain.
+        run: ./scripts/check-scripts.sh
 
       - name: Check legal document versioning
         # The published legal documents (www/pages/terms.md, privacy.md)
@@ -403,7 +268,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-targets: false
-          save-if: ${{ github.ref == 'refs/heads/next' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/qwen4-35b' || github.base_ref == 'qwen4-35b' }}
+          save-if: ${{ github.ref == 'refs/heads/next' || github.ref == 'refs/heads/main' }}
           cache-on-failure: true
           # Both workspaces, so the registry keeps the dev tools' crates too.
           workspaces: |
@@ -765,7 +630,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-targets: false
-          save-if: ${{ github.ref == 'refs/heads/next' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/qwen4-35b' || github.base_ref == 'qwen4-35b' }}
+          save-if: ${{ github.ref == 'refs/heads/next' || github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
       - name: Restore the cargo build cache

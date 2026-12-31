@@ -64,7 +64,7 @@ echo "weights-hash script: agrees with the gateway's hash, and refuses what it s
 
 # Qwen3.5 has no generation_config.json; DeepSeek can also omit the template.
 # Retry a partial download over a fake HTTP reader, preserving verified files.
-python3 - "$script" "$tmp" <<'PY'
+python3 -I - "$script" "$tmp" <<'PY'
 import importlib.util, io, json, pathlib, sys
 spec = importlib.util.spec_from_file_location("weights_hash", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
@@ -105,7 +105,7 @@ PY
 
 # A tiktoken directory (Qwen4's): no tokenizer.json; tokenizer_config.json is
 # covered beside tiktoken.model, and only there.
-python3 - "$script" "$tmp" <<'PY'
+python3 -I - "$script" "$tmp" <<'PY'
 import importlib.util, pathlib, sys
 spec = importlib.util.spec_from_file_location("weights_hash", sys.argv[1])
 module = importlib.util.module_from_spec(spec)

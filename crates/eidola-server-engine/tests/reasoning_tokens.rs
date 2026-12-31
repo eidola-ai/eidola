@@ -349,31 +349,37 @@ fn a_stop_sequence_ends_the_count_where_it_matches() {
     }
 }
 
-/// A continued MiMo message counts as a new one would from where its prompt left off:
-/// inside the reasoning (no opening tag to write), or in the answer (none of it).
+/// A continued MiMo or DeepSeek message counts as a new one would from where its prompt
+/// left off: inside the reasoning (no opening tag to write), or in the answer (none of
+/// it).
 #[test]
 fn a_continued_message_counts_from_where_it_resumes() {
-    let model = loaded();
-    let count = |field: &'static str, pieces: &[Piece]| {
-        let (tokens, expected) = output(Format::Mimo, pieces, End::Eos);
-        let mut d = Decoder::new(
-            model.clone(),
-            OutputConfig::new(None, None).continuing_in(Some(field)),
-            Vec::new(),
-            "c".into(),
+    for format in [Format::Mimo, Format::DeepSeek] {
+        let model = format.model();
+        let count = |field: &'static str, pieces: &[Piece]| {
+            let (tokens, expected) = output(format, pieces, End::Eos);
+            let config = match format {
+                Format::Mimo => OutputConfig::new(None, None).continuing_in(Some(field)),
+                Format::DeepSeek => {
+                    OutputConfig::deepseek_v4_1(true, None).continuing_in(Some(field))
+                }
+                _ => unreachable!(),
+            };
+            let mut d = Decoder::new(model.clone(), config, Vec::new(), "c".into());
+            d.push(&tokens, Some(EngineFinish::Stop)).unwrap();
+            assert_eq!(d.reasoning_tokens(), expected, "{format:?} {field}");
+        };
+        count(
+            "reasoning_content",
+            &[
+                ("more thought", true),
+                ("</think>", true),
+                ("answer", false),
+            ],
         );
-        d.push(&tokens, Some(EngineFinish::Stop)).unwrap();
-        assert_eq!(d.reasoning_tokens(), expected, "{field}");
-    };
-    count(
-        "reasoning_content",
-        &[
-            ("more thought", true),
-            ("</think>", true),
-            ("answer", false),
-        ],
-    );
-    count("content", &[("rest of the answer", false)]);
+        count("content", &[("rest of the answer", false)]);
+        count("content", &[("answer with </think> literal", false)]);
+    }
 }
 
 /// Text that only spells a delimiter with ordinary tokens is read as the text parsers

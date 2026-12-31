@@ -2,8 +2,8 @@
 //! DeepSeek-V4.1 configuration: both JSON shapes, the per-layer table of the
 //! released model, truncation, and refusals.
 //!
-//! The values below are those of `deepseek-ai/DeepSeek-V4.1-Flash-1017` at
-//! revision `08c8657f02291e11b6f6b63e0e16014f8e748518` (`config.json` and
+//! The values below are those of `deepseek-ai/DeepSeek-V4.1-Flash-1214` at
+//! revision `1589ebaad349c28fa53ee02584ff0b48c1728522` (`config.json` and
 //! `inference/config.json`).
 
 use eidola_engine_model::deepseek::DsConfig;

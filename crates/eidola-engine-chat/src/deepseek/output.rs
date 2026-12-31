@@ -106,8 +106,15 @@ impl ReasoningSplitter {
         }
     }
 
+    /// Whether the text pushed so far ends inside the reasoning.
     pub fn in_reasoning(&self) -> bool {
         self.in_reasoning
+    }
+
+    /// Whether the text pushed so far is past the reasoning (or never had
+    /// any): everything pushed next is content.
+    pub fn in_content(&self) -> bool {
+        !self.in_reasoning
     }
 
     /// How far into the text fed the reasoning reaches (a calls block that

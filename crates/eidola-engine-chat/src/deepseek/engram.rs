@@ -4,7 +4,7 @@
 //!
 //! The reference derives it from the tokenizer:
 //! `build_compressed_token_map` in `inference/engram.py` of
-//! `deepseek-ai/DeepSeek-V4.1-Flash-1017` (MIT). For each id in order, the id
+//! `deepseek-ai/DeepSeek-V4.1-Flash-1214` (MIT). For each id in order, the id
 //! decoded alone (raw, special tokens kept) is the key, normalised by the
 //! `tokenizers` sequence NFKC → NFD → StripAccents → Lowercase →
 //! Replace(`[ \t\r\n]+` → ` `) → Replace(`^ $` → U+E000) → Strip →

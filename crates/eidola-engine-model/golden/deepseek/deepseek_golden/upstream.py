@@ -8,8 +8,9 @@ The list holds, for the pinned revision of the repository:
   small file's was computed from bytes whose Git blob id equals the listing's.
 - `truncations`: the SHA-256 of every re-packed file of each truncation in
   `truncated.py`. A re-pack is a function of the upstream shard and the
-  truncation alone, and these were recorded from re-packs whose every tensor
-  equals the same tensor of shards matching `files`.
+  truncation alone, and these are recorded only from re-packs whose every
+  tensor equals the same tensor of shards matching `files`. A truncation with
+  no recorded re-packs (an empty table) is refused until they are recorded.
 
 A size that matches says nothing about the bytes: a resumed or multi-part
 download can leave a file of the right length and the wrong contents.
@@ -44,6 +45,12 @@ def expected(name: str, truncation: str | None = None) -> str:
     that truncation's re-pack of the shard (small files are never re-packed)."""
     if truncation is not None and name.endswith(".safetensors"):
         table = LIST["truncations"][truncation]
+        if not table:
+            raise Mismatch(
+                f"{name}: no re-pack of the {truncation} truncation is recorded for {LIST['repository']}@{LIST['revision']}; "
+                "record them from re-packs checked tensor by tensor against whole shards matching the recorded upstream hashes "
+                "(README.md, Recorded hashes)"
+            )
         if name not in table:
             raise Mismatch(f"{name}: the {truncation} truncation has no such file")
         return table[name]

@@ -1,6 +1,7 @@
 //! Byte-exact comparison of the DeepSeek-V4.1 prompt encoder against the
-//! model repository's reference (`encoding/encoding.py`), and of the
-//! tokenizer against Python `tokenizers`.
+//! model repository's reference (`encoding/encoding.py`), of the tokenizer
+//! against Python `tokenizers`, and of served prompt ids against the
+//! reference's `tokenize_prompt`.
 //!
 //! The expected prompts and token ids in `fixtures/deepseek/` were
 //! produced by the reference (see `dev/deepseek_gen_fixtures.py`).
@@ -48,6 +49,7 @@ fn options(case: &serde_json::Value) -> EncodeOptions {
         thinking: case["thinking"].as_bool().unwrap(),
         reasoning_effort,
         drop_thinking: case["drop_thinking"].as_bool().unwrap(),
+        continue_final_message: None,
     }
 }
 
@@ -89,7 +91,7 @@ fn encodes_every_fixture_byte_exactly() {
     let corpus = corpus("encoding_cases.json");
     assert_eq!(
         corpus["meta"]["repository"],
-        "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214"
     );
     assert_eq!(corpus["meta"]["revision"].as_str().unwrap().len(), 40);
     let mut failures = Vec::new();
@@ -146,6 +148,7 @@ fn encodes_every_fixture_byte_exactly() {
         "tool_results",
         "content",
         "text",
+        "grounding",
         "random",
     ] {
         assert!(rendered[category] >= 20, "{category}");
@@ -174,8 +177,12 @@ fn prompts_and_strings_encode_like_python_tokenizers() {
         fixtures["meta"]["tokenizer_sha256"].as_str(),
         Some(tokenizer.sha256())
     );
+    let grounding: Vec<u32> = deepseek::GROUNDING_MARKERS
+        .iter()
+        .map(|marker| tokenizer.token_to_id(marker).unwrap())
+        .collect();
     let mut failures = Vec::new();
-    let (mut checked, mut same, mut spelled) = (0, 0, 0);
+    let (mut checked, mut same, mut spelled, mut grounded) = (0, 0, 0, 0);
     for case in cases["cases"].as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
         let Some(expected) = fixtures["token_ids"].get(name) else {
@@ -189,8 +196,23 @@ fn prompts_and_strings_encode_like_python_tokenizers() {
         checked += 1;
 
         // As serving encodes it: the same bytes, no added token on request
-        // data, and Python's ids wherever the data spells none.
+        // data, and the reference's `tokenize_prompt` ids, with the grounding
+        // markers it keeps in assistant history read as text.
         let served = tokenizer.encode_prompt(&prompt).unwrap();
+        let reference = ids(&fixtures["prompt_ids"][name]);
+        match fixtures["text_only_prompt_ids"].get(name) {
+            Some(text_only) => {
+                assert_eq!(case["category"], "grounding", "{name}");
+                assert!(reference.iter().any(|id| grounding.contains(id)), "{name}");
+                if served != ids(text_only) {
+                    failures.push(format!("{name}: text-only prompt ids"));
+                }
+                grounded += 1;
+            }
+            None if served != reference => failures.push(format!("{name}: prompt ids")),
+            None => {}
+        }
+        assert!(!served.iter().any(|id| grounding.contains(id)), "{name}");
         let spans = token_spans(&tokenizer, &served);
         let bytes: Vec<u8> = served
             .iter()
@@ -228,6 +250,7 @@ fn prompts_and_strings_encode_like_python_tokenizers() {
     // Most prompts' data spells no added token and keeps Python's ids; the
     // ones that differ are the cases written to spell one.
     assert!(same > 500 && spelled > 20, "{same} {spelled}");
+    assert!(grounded >= 10, "{grounded}");
 }
 
 /// Appends `token` to every string a request supplies, leaving alone the
@@ -275,6 +298,8 @@ fn request_data_spells_no_added_token() {
         "</think>",
         "<｜end▁of▁sentence｜>",
         "｜DSML｜",
+        "<｜ref｜>",
+        "<｜/box｜>",
     ] {
         let id = tokenizer.token_to_id(token).unwrap();
         assert!(tokenizer.is_added(id));
@@ -306,7 +331,25 @@ fn request_data_spells_no_added_token() {
             checked += 1;
         }
     }
-    assert!(checked > 3000, "{checked}");
+    assert!(checked > 4000, "{checked}");
+}
+
+/// The vision grounding markers are added tokens past the image placeholder,
+/// so outside the sampleable vocabulary: a text-only model never generates
+/// them, and [`request_data_spells_no_added_token`] holds them to text.
+#[test]
+fn grounding_markers_lie_past_the_sampleable_vocabulary() {
+    let tokenizer = tokenizer();
+    let config = corpus("config.json");
+    let image = u32::try_from(config["image_token_id"].as_u64().unwrap()).unwrap();
+    assert_eq!(
+        tokenizer.token_to_id(deepseek::IMAGE_PLACEHOLDER),
+        Some(image)
+    );
+    for marker in deepseek::GROUNDING_MARKERS {
+        let id = tokenizer.token_to_id(marker).unwrap();
+        assert!(tokenizer.is_added(id) && id > image, "{marker}: {id}");
+    }
 }
 
 /// The format writes `<` or `/` before each `｜DSML｜` of its own, so request

@@ -11754,13 +11754,13 @@ fn a_turn_on_another_backend_is_neither_laddered_nor_continued() {
 // ---------------------------------------------------------------------------
 // A model whose prompt format cannot continue a message
 //
-// Only MiMo-V2.6's format continues a message
+// Only MiMo-V2.6's and DeepSeek-V4.1's formats continue a message
 // (`eidola_common::prompt_rules::PromptFormat::continues_messages`): every
 // other format's node refuses a continuation and never reports an answer
 // continuable. A turn on such a model asks for the whole declared limit at
 // once, fitted under one denomination by the ladder's own rule, and is never
-// continued by itself; a row naming MiMo's format, or none this build knows,
-// keeps the ladder.
+// continued by itself; a row naming MiMo's or DeepSeek's format, or none this
+// build knows, keeps the ladder.
 // ---------------------------------------------------------------------------
 
 const QWEN_MODELS: [&str; 2] = ["qwen3.8-27b", "qwen4-35b-a3b"];
@@ -11897,12 +11897,12 @@ fn a_format_that_cannot_continue_asks_for_its_whole_limit_and_is_never_continued
     }
 }
 
-/// **A row naming MiMo's format, or none this build knows, keeps the
-/// ladder**: the same shipped row and the same answer, its format the only
-/// difference, starts on the first rung and is continued at once.
+/// **A row naming MiMo's or DeepSeek's format, or none this build knows,
+/// keeps the ladder**: the same shipped row and the same answer, its format
+/// the only difference, starts on the first rung and is continued at once.
 #[test]
 fn a_format_that_can_continue_or_is_unknown_keeps_the_ladder() {
-    for architecture in [Some("MimoV26Flash"), None] {
+    for architecture in [Some("MimoV26Flash"), Some("DeepSeekV41Flash"), None] {
         run(move || {
             let (mock, core, _dir) = setup(MockConfig {
                 declared_architecture: architecture,
@@ -12163,47 +12163,57 @@ fn a_turn_on_another_backend_is_sent_no_reasoning_setting() {
 }
 
 /// **An answer longer than its ceiling is continued under the setting it
-/// began under**: every round of the turn carries it.
+/// began under**: every round of the turn carries it. On DeepSeek-V4.1 the
+/// setting renders on a continuation too (it picks the generation header the
+/// continued message follows), so only the same setting extends the prompt
+/// the answer began with.
 #[test]
 fn every_round_of_a_continued_answer_carries_its_reasoning_setting() {
-    run(|| {
-        let (mock, core, _dir) = setup(MockConfig {
-            declared_architecture: Some("MimoV26Flash"),
-            ..ladder_config(
-                ChatBehavior::LongAnswer {
-                    requests: 3,
-                    fail_at: None,
-                },
-                131_072,
-            )
+    for architecture in ["MimoV26Flash", "DeepSeekV41Flash"] {
+        run(move || {
+            let (mock, core, _dir) = setup(MockConfig {
+                declared_architecture: Some(architecture),
+                ..ladder_config(
+                    ChatBehavior::LongAnswer {
+                        requests: 3,
+                        fail_at: None,
+                    },
+                    131_072,
+                )
+            });
+            with_account(&core);
+            let space = core
+                .runtime()
+                .block_on(core.post_reply("Set up.".into(), None, None))
+                .expect("post")
+                .space_id;
+            let agent = add_model_agent(&core, &space, "Ada", "explicit");
+            set_reasoning(
+                &core,
+                &space,
+                &agent,
+                Some(eidola_app_core::ReasoningEffort::High),
+            );
+            core.runtime()
+                .block_on(answer_as(&core, &space, &agent, "Tell me everything."));
+            let bodies = mock.chat_bodies();
+            assert_eq!(
+                bodies.len(),
+                3,
+                "{architecture}: the answer took three rounds"
+            );
+            for body in &bodies {
+                assert_eq!(body["reasoning_effort"], "high", "{architecture}");
+            }
+            assert!(
+                bodies[1..]
+                    .iter()
+                    .all(|b| b.get("continue_final_message").is_some()),
+                "{architecture}: the later rounds continue the answer"
+            );
+            assert_eq!(mock.hold_mismatches(), 0, "{architecture}");
         });
-        with_account(&core);
-        let space = core
-            .runtime()
-            .block_on(core.post_reply("Set up.".into(), None, None))
-            .expect("post")
-            .space_id;
-        let agent = add_model_agent(&core, &space, "Ada", "explicit");
-        set_reasoning(
-            &core,
-            &space,
-            &agent,
-            Some(eidola_app_core::ReasoningEffort::High),
-        );
-        core.runtime()
-            .block_on(answer_as(&core, &space, &agent, "Tell me everything."));
-        let bodies = mock.chat_bodies();
-        assert_eq!(bodies.len(), 3, "the answer took three rounds");
-        for body in &bodies {
-            assert_eq!(body["reasoning_effort"], "high");
-        }
-        assert!(
-            bodies[1..]
-                .iter()
-                .all(|b| b.get("continue_final_message").is_some()),
-            "the later rounds continue the answer"
-        );
-    });
+    }
 }
 
 /// **Continuing an answer by hand sends the setting too**, except `none`
@@ -12213,22 +12223,44 @@ fn every_round_of_a_continued_answer_carries_its_reasoning_setting() {
 #[test]
 fn a_continuation_sends_the_setting_unless_it_would_turn_off_the_reasoning_it_continues() {
     run(|| {
-        for (cut, effort, sent) in [
+        for (architecture, cut, effort, sent) in [
             (
+                "MimoV26Flash",
                 Cut::Reasoning,
                 eidola_app_core::ReasoningEffort::Medium,
                 Some("medium"),
             ),
             (
+                "MimoV26Flash",
                 Cut::Answer,
                 eidola_app_core::ReasoningEffort::None,
                 Some("none"),
             ),
-            (Cut::Reasoning, eidola_app_core::ReasoningEffort::None, None),
+            (
+                "MimoV26Flash",
+                Cut::Reasoning,
+                eidola_app_core::ReasoningEffort::None,
+                None,
+            ),
+            // DeepSeek renders the setting on a continuation: the reasoning is
+            // continued in thinking mode at the level it began at, and an
+            // answer begun in chat mode is continued in chat mode.
+            (
+                "DeepSeekV41Flash",
+                Cut::Reasoning,
+                eidola_app_core::ReasoningEffort::Medium,
+                Some("medium"),
+            ),
+            (
+                "DeepSeekV41Flash",
+                Cut::Answer,
+                eidola_app_core::ReasoningEffort::None,
+                Some("none"),
+            ),
         ] {
             let (mock, core, _dir) = setup(MockConfig {
                 chat: ChatBehavior::ContinueAfterLength { cut, again: false },
-                declared_architecture: Some("MimoV26Flash"),
+                declared_architecture: Some(architecture),
                 ..MockConfig::default()
             });
             with_account(&core);
@@ -12258,10 +12290,219 @@ fn a_continuation_sends_the_setting_unless_it_would_turn_off_the_reasoning_it_co
             assert_eq!(
                 bodies[1].get("reasoning_effort").and_then(|v| v.as_str()),
                 sent,
-                "{cut:?} under {effort:?}"
+                "{architecture} {cut:?} under {effort:?}"
             );
         }
     });
+}
+
+/// **An answer cut on a DeepSeek-V4.1 row is continued by hand**, on both
+/// doors: its format continues a message, so the door's preflight passes the
+/// continuation (the reasoning before any answer, the answer once there is
+/// one) and sends exactly the request the answer was written to, extended by
+/// it.
+#[test]
+fn a_deepseek_answer_cut_at_its_ceiling_is_continued_by_hand() {
+    for (cut, streaming) in [(Cut::Answer, false), (Cut::Reasoning, true)] {
+        run(move || {
+            let (mock, core, _dir) = setup(MockConfig {
+                chat: ChatBehavior::ContinueAfterLength { cut, again: false },
+                declared_architecture: Some("DeepSeekV41Flash"),
+                ..MockConfig::default()
+            });
+            with_account(&core);
+            let first = core
+                .runtime()
+                .block_on(core.chat("How do tides work?".into(), MODEL.into(), None))
+                .expect("the cut-off turn");
+            assert!(first.truncated, "{cut:?}");
+            assert!(first.continuable, "{cut:?}: DeepSeek's format continues it");
+            let cut_id = first.response_action_id.clone().unwrap();
+            let res = if streaming {
+                continue_streaming(&core, &cut_id).0
+            } else {
+                core.runtime().block_on(core.continue_answer(cut_id))
+            }
+            .unwrap_or_else(|e| panic!("{cut:?}: {e:?}"));
+            assert!(!res.truncated, "{cut:?}");
+            let bodies = mock.chat_bodies();
+            assert_eq!(bodies.len(), 2, "{cut:?}");
+            let field = match cut {
+                Cut::Reasoning => "reasoning_content",
+                _ => "content",
+            };
+            assert_continues(&bodies[0], &bodies[1], field);
+            assert!(spending_credentials(&core).is_empty(), "{cut:?}");
+        });
+    }
+}
+
+/// The current generation of the last item in `space`'s tree: the answer just
+/// written.
+fn last_answer(core: &AppCore, space: &str) -> String {
+    core.runtime()
+        .block_on(core.get_space_tree(space.to_string()))
+        .expect("tree")
+        .pop()
+        .expect("the cut-off answer")
+        .action_id
+}
+
+/// Continue `action_id` on the blocking or the streaming door.
+fn continue_on(
+    core: &AppCore,
+    action_id: &str,
+    streaming: bool,
+) -> Result<eidola_app_core::ChatResult, AppError> {
+    if streaming {
+        continue_streaming(core, action_id).0
+    } else {
+        core.runtime()
+            .block_on(core.continue_answer(action_id.to_string()))
+    }
+}
+
+/// **A continuation by hand restores the reasoning setting its answer began
+/// under**, not the author's setting now, on both doors: the request it extends
+/// is read from the Record, its `reasoning_effort` with it. On DeepSeek-V4.1
+/// the setting renders on a continuation (it picks the generation header and
+/// keeps or drops the reasoning), so a setting changed since — switched to
+/// `none`, cleared, set where none was, or moved to another level — would have
+/// the model continue a prompt that no longer extends the one it was writing
+/// to. The turn after the continuation is an ordinary one, under the setting
+/// the author has now.
+#[test]
+fn a_continuation_restores_the_reasoning_setting_its_answer_began_under() {
+    use eidola_app_core::ReasoningEffort as E;
+    for architecture in ["DeepSeekV41Flash", "MimoV26Flash"] {
+        for (cut, began, now) in [
+            (Cut::Answer, Some(E::High), Some(E::None)),
+            (Cut::Reasoning, Some(E::High), Some(E::None)),
+            (Cut::Answer, Some(E::Low), None),
+            (Cut::Reasoning, Some(E::Medium), Some(E::Xhigh)),
+            (Cut::Answer, None, Some(E::High)),
+            (Cut::Reasoning, None, Some(E::None)),
+            (Cut::Answer, Some(E::None), Some(E::High)),
+        ] {
+            for streaming in [false, true] {
+                run(move || {
+                    let label = format!(
+                        "{architecture} {cut:?}: began under {began:?}, now {now:?} \
+                         (streaming: {streaming})"
+                    );
+                    let (mock, core, _dir) = setup(MockConfig {
+                        chat: ChatBehavior::ContinueAfterLength { cut, again: false },
+                        declared_architecture: Some(architecture),
+                        ..MockConfig::default()
+                    });
+                    with_account(&core);
+                    let space = core
+                        .runtime()
+                        .block_on(core.post_reply("Set up.".into(), None, None))
+                        .expect("post")
+                        .space_id;
+                    let agent = add_model_agent(&core, &space, "Ada", "explicit");
+                    set_reasoning(&core, &space, &agent, began);
+                    core.runtime()
+                        .block_on(answer_as(&core, &space, &agent, "How do tides work?"));
+                    let cut_id = last_answer(&core, &space);
+                    set_reasoning(&core, &space, &agent, now);
+                    let res = continue_on(&core, &cut_id, streaming)
+                        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+                    assert!(!res.truncated, "{label}");
+
+                    let bodies = mock.chat_bodies();
+                    assert_eq!(bodies.len(), 2, "{label}");
+                    let effort = |body: &serde_json::Value| {
+                        body.get("reasoning_effort")
+                            .map(|v| v.as_str().expect("a level").to_string())
+                    };
+                    let began_str = began.map(|e| e.as_str().to_string());
+                    assert_eq!(effort(&bodies[0]), began_str, "{label}: the answer");
+                    assert_eq!(effort(&bodies[1]), began_str, "{label}: its continuation");
+                    let field = match cut {
+                        Cut::Reasoning => "reasoning_content",
+                        _ => "content",
+                    };
+                    // Otherwise the request the answer was written to, extended
+                    // by it.
+                    let [original, continued] = [&bodies[0], &bodies[1]].map(|body| {
+                        let mut body = body.clone();
+                        body.as_object_mut().unwrap().remove("reasoning_effort");
+                        body
+                    });
+                    assert_continues(&original, &continued, field);
+
+                    // The next turn is asked under the setting the author has now.
+                    core.runtime()
+                        .block_on(answer_as(&core, &space, &agent, "And the moon?"));
+                    let bodies = mock.chat_bodies();
+                    assert_eq!(bodies.len(), 3, "{label}");
+                    assert_eq!(
+                        effort(&bodies[2]),
+                        now.map(|e| e.as_str().to_string()),
+                        "{label}: the next turn"
+                    );
+                    assert!(bodies[2].get("continue_final_message").is_none());
+                });
+            }
+        }
+    }
+}
+
+/// **A continuation under a setting changed since still declares its anchor**:
+/// it sends the setting the anchor was sent with, so its prompt digests as an
+/// extension of the anchor's and the client declares the cached prefix, on both
+/// doors. Under the author's new setting it would digest as another prompt and
+/// be sent undeclared, at the full prompt rate.
+#[test]
+fn a_continuation_under_a_changed_setting_still_declares_its_anchor() {
+    use eidola_app_core::ReasoningEffort as E;
+    for (began, now) in [
+        (Some(E::High), Some(E::None)),
+        (Some(E::High), None),
+        (None, Some(E::Low)),
+    ] {
+        for streaming in [false, true] {
+            run(move || {
+                let label = format!("began under {began:?}, now {now:?} (streaming: {streaming})");
+                let (mock, core, _dir) = setup(MockConfig {
+                    declared_architecture: Some("DeepSeekV41Flash"),
+                    ..declaring_config(ChatBehavior::ContinueAfterLength {
+                        cut: Cut::Answer,
+                        again: false,
+                    })
+                });
+                with_account(&core);
+                let space = core
+                    .runtime()
+                    .block_on(core.post_reply("Set up.".into(), None, None))
+                    .expect("post")
+                    .space_id;
+                let agent = add_model_agent(&core, &space, "Ada", "explicit");
+                set_reasoning(&core, &space, &agent, began);
+                core.runtime()
+                    .block_on(answer_as(&core, &space, &agent, &long_prompt("tides")));
+                let cut_id = last_answer(&core, &space);
+                set_reasoning(&core, &space, &agent, now);
+                continue_on(&core, &cut_id, streaming).unwrap_or_else(|e| panic!("{label}: {e:?}"));
+
+                let bodies = mock.chat_bodies();
+                assert_eq!(bodies.len(), 2, "{label}");
+                assert!(
+                    declared_prefix(&bodies[1]).is_some(),
+                    "{label}: the anchor is declared"
+                );
+                assert_eq!(
+                    bodies[1].get("reasoning_effort"),
+                    bodies[0].get("reasoning_effort"),
+                    "{label}"
+                );
+                assert_declarations_exact(&mock);
+                assert_eq!(mock.declared_refusals(), 0, "{label}");
+            });
+        }
+    }
 }
 
 // ===========================================================================

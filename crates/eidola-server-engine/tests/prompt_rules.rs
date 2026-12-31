@@ -530,12 +530,15 @@ fn verdicts(
     // A window no generated prompt fills: the length of a prompt is not its format's
     // to refuse.
     let rendered = match pipeline::prepare_checked(model, salts, 1 << 24, 1, req) {
-        // What a renderer can do at all: only MiMo's template takes a continuation
-        // (its options name the field). A prompt rendered without what the request asks
-        // for is not the request's. Every decoding ends at a stop sequence: the prepared
-        // request carries the request's, for the decoder.
+        // What a renderer can do at all: only MiMo's template and DeepSeek's encoder
+        // take a continuation (their options name the field). A prompt rendered without
+        // what the request asks for is not the request's. Every decoding ends at a stop
+        // sequence: the prepared request carries the request's, for the decoder.
         Ok(prepared) => {
-            let continued = matches!(model.served(), Served::Mimo { .. });
+            let continued = matches!(
+                model.served(),
+                Served::Mimo { .. } | Served::DeepSeek { .. }
+            );
             if continues && !continued {
                 Err(ApiError::invalid("the renderer cannot do what is asked"))
             } else {
@@ -915,6 +918,76 @@ fn a_continuation_renders_the_same_prompt_whatever_its_setting() {
         } else {
             let refusal = off.unwrap_err();
             assert!(refusal.contains("cannot turn reasoning off"), "{refusal}");
+        }
+    }
+}
+
+/// On DeepSeek-V4.1 a continuation's thinking setting renders: it picks the generation
+/// header the continued message follows (`<think>` or `</think>`) and the effort written
+/// at the prompt's start. So a continuation's prompt is the new turn's prompt under the
+/// same setting followed by the message, the settings that agree with the field
+/// continued are each taken, and turning reasoning off for a continuation of the
+/// reasoning is refused.
+#[test]
+fn a_deepseek_continuation_extends_the_new_turn_under_its_own_setting() {
+    let model = common::deepseek_loaded();
+    let salts = SaltDeriver::new();
+    let body = |last: Option<&Value>, field: Option<Value>, effort: Option<&str>| {
+        let mut messages = vec![json!({"role": "user", "content": "hi"})];
+        messages.extend(last.cloned());
+        let mut body = json!({
+            "model": "m",
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "messages": messages,
+        });
+        if let Some(field) = field {
+            body["continue_final_message"] = field;
+            body["add_generation_prompt"] = false.into();
+        }
+        if let Some(effort) = effort {
+            body["reasoning_effort"] = json!(effort);
+        }
+        body
+    };
+    let tokens = |text: &str| model.tokenizer().encode(text).unwrap();
+    for (field, last, tail) in [
+        (
+            json!(true),
+            json!({"role": "assistant", "reasoning_content": "r", "content": "a"}),
+            "r</think>a",
+        ),
+        (
+            json!("reasoning_content"),
+            json!({"role": "assistant", "reasoning_content": "r"}),
+            "r",
+        ),
+    ] {
+        let mut prompts = Vec::new();
+        for effort in [None, Some("high"), Some("low"), Some("none")] {
+            let continued = node_tokens(
+                &model,
+                &salts,
+                &body(Some(&last), Some(field.clone()), effort),
+            );
+            let new_turn = node_tokens(&model, &salts, &body(None, None, effort)).unwrap();
+            if effort == Some("none") && field != json!(true) {
+                let refusal = continued.unwrap_err();
+                assert!(refusal.contains("cannot turn reasoning off"), "{refusal}");
+                continue;
+            }
+            // Chat mode writes the answer alone after its `</think>` header.
+            let tail = if effort == Some("none") { "a" } else { tail };
+            let expected = [new_turn, tokens(tail)].concat();
+            let continued = continued.unwrap();
+            assert_eq!(continued, expected, "{field} at {effort:?}");
+            prompts.push(continued);
+        }
+        // Absent and `high` are the same setting; `low` and `none` are others.
+        assert_eq!(prompts[0], prompts[1]);
+        assert_ne!(prompts[0], prompts[2]);
+        if prompts.len() == 4 {
+            assert_ne!(prompts[0], prompts[3]);
         }
     }
 }

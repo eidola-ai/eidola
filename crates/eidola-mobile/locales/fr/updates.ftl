@@ -1,6 +1,4 @@
 updates-check = Vérifier maintenant
-updates-unbundled = Eidola v{ $version } est sorti, mais sans l’application pour téléphones.
-updates-unbundled-note = Cette application reste à sa version jusqu’à ce qu’une version l’inclue.
 updates-available = Eidola v{ $version } est disponible.
 updates-verified = Vérifiée par rapport à la racine de confiance intégrée à cette application.
 updates-attested-by = Attestée par { $names } · Manifeste signé par le flux de publication · Rekor { $logs }

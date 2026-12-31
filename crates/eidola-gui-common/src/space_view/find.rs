@@ -102,7 +102,6 @@ pub(crate) fn searchable_projection(
     cursor: Option<Selection>,
 ) -> NodeProjection {
     let mut state = gpui_markdown_editor::EditorState::with_markdown(content);
-    state.embeds = embeds.clone();
     let tree = gpui_markdown_editor::parse(&state.markdown);
     // **The render mode is the node's, not a constant.** A node the reader is
     // *editing* — an inline edit, any draft — keeps an enabled editor, and an
@@ -115,12 +114,12 @@ pub(crate) fn searchable_projection(
     let spec = match cursor {
         Some(selection) => {
             state.selection = selection;
-            gpui_markdown_editor::render::render(&state, &tree)
+            gpui_markdown_editor::render::render(&state, &tree, embeds)
         }
         // A read post leaves its front matter out (`hide_frontmatter`), so
         // its projection does too: nothing the reader cannot see matches.
         None => {
-            let mut spec = gpui_markdown_editor::render::render_readonly(&state, &tree);
+            let mut spec = gpui_markdown_editor::render::render_readonly(&state, &tree, embeds);
             gpui_markdown_editor::render::hide_frontmatter(&mut spec, &state.markdown);
             spec
         }
@@ -3374,7 +3373,8 @@ mod tests {
     fn overlay_count(source: &str) -> usize {
         let state = gpui_markdown_editor::EditorState::with_markdown(source);
         let tree = gpui_markdown_editor::parse(&state.markdown);
-        let spec = gpui_markdown_editor::render::render_readonly(&state, &tree);
+        let spec =
+            gpui_markdown_editor::render::render_readonly(&state, &tree, &EmbedMap::default());
         spec.blocks.iter().map(|b| b.math_overlays.len()).sum()
     }
 

@@ -1,6 +1,6 @@
 # DeepSeek-V4.1-Flash
 
-`deepseek-ai/DeepSeek-V4.1-Flash-1017`, text only, on two Blackwell GPUs. The architecture is `eidola_common::architecture::Architecture::DeepSeekV41Flash`.
+`deepseek-ai/DeepSeek-V4.1-Flash-1214` (revision `1589ebaad349c28fa53ee02584ff0b48c1728522`), text only, on two Blackwell GPUs. The architecture is `eidola_common::architecture::Architecture::DeepSeekV41Flash`.
 
 **Status: implemented and verified for correctness; not deployed, not in the catalog, and not tuned for speed.** The engine computes the released model exactly, on the CPU and on two B300s, and its quality is that of the reference serving stacks. It is 25–70× slower than vLLM on the same hardware. Speed work is deferred until demand justifies it; the work it needs is listed under [Outstanding work](#outstanding-work). If the architecture is still unused when that decision is taken, the [Where the code lives](#where-the-code-lives) list is also the list to prune.
 
@@ -13,12 +13,13 @@
 - **MoE.** 384 routed FP4 experts and one shared expert.
 - **Drafter.** DSpark: three blocks and five draft slots.
 - **Precision.** BF16 activations with runtime FP8/FP4 activation quantisation.
-- **Size.** The checkpoint is 510 GB. Its weights hash, by this repository's manifest, is `dc8555f4d34008c1301e0ffb943b68196ef2a4e4ec8ed04fdfa6ad45d733d4d5`.
+- **Size.** The checkpoint is 510 GB. Its weights hash, by this repository's manifest, is `63038ac20da834e40819660ca59db8201dba9620ad1ecda2758944ef563d6c46`.
 - **Device split.** Device 0 holds the embedding, layers 0–19, the layer-1 Engram table and a layer-20 stub (about 251 GB). Device 1 holds layers 20–39, the head, the layer-14 Engram table and the drafter (about 260 GB).
 
 **Decisions that differ from the reference stacks:**
 
 - **Exact triangular decoder replay.** On a prefix-cache hit, decoder layer `20 + j` recomputes positions `t − 128 − (19 − j)·127 … t`. That is bit-identical to the full forward, so cached and uncached requests give the same output. Shipped stacks replay a 128–140-token rectangle instead and say it is approximate.
+- **Exact continuation.** The reference encoder has no `continue_final_message`. Eidola's encoder adds one: it writes the continued reasoning or answer verbatim after the generation header and leaves the turn open. The node reports a `length` ending continuable only where continuing it reproduces the same text and control tokens, and never where the output spells the image placeholder (which no message sent back may), so the client continues bounded output as it does on MiMo-V2.6.
 - **Deterministic rules where the reference leaves the result unspecified:** exact 32-wide block dot products rounded once, total-order top-k (score, then lower index), and one canonical attention slot layout.
 - **Agreement with the reference** is judged three ways:
   - exact against the reference with those operations pinned;
@@ -28,6 +29,8 @@
   The reference's own execution paths agree on the top token only about 94 % of the time at full depth, so a fixed 99.9 % bar is not attainable even by the reference.
 
 ## How it is verified
+
+The levels below on real weights were verified on the previous checkpoint, `deepseek-ai/DeepSeek-V4.1-Flash-1017` (revision `08c8657f02291e11b6f6b63e0e16014f8e748518`). 1214 publishes byte-identical model code (`inference/model.py`, `engram.py`, `kernel.py`), `config.json` and `tokenizer.json`, so the code-only levels carry over unchanged. Its weight shards, shard index and chat template differ. The prompt encoder and tokenizer are verified against 1214's own reference encoder. Verifying the released 1214 weights on GPUs, and recording the truncations' re-pack hashes, are pending a GPU run (`eidola-engine-model/golden/deepseek/README.md`).
 
 Each level is held bit for bit to the one before it:
 
@@ -81,8 +84,7 @@ Also outstanding:
   - choose a price and a maximum output length;
   - build and measure the node image;
   - cover two GPUs in confidential mode (encrypted NVLink or host staging, and attestation of both GPUs).
-- **Decisions open for a product:**
-  - answers are never continuable, while the client continues bounded output;
-  - draft ids and boundary activations cross devices through the VM's host memory.
+- **Decision open for a product:** draft ids and boundary activations cross devices through the VM's host memory.
 - **Not exercised on rented hardware:** the executor's memory scenarios on two physical GPUs (the containers' memory-lock limit was 8 MiB).
-- **Not implemented:** vision.
+- **1214 on real weights:** the GPU levels of [How it is verified](#how-it-is-verified), the truncation re-pack hashes and the health figures, all measured on 1017, are to be repeated on 1214. No reply is publicly reported for 1214 to replace 1017's `hello` check.
+- **Not implemented:** vision. The vision grounding markers are encoded as text (`eidola-engine-chat`'s `src/deepseek/mod.rs`).

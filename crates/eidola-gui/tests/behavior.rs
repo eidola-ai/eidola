@@ -11733,6 +11733,89 @@ fn space_removing_a_draft_quote_drops_its_marker_and_compacts_on_post(cx: &mut T
     });
 }
 
+/// A space whose draft quotes "alpha" and "beta" at ordinals 1 and 2: the
+/// view's window, the draft's id and its editor.
+fn draft_with_two_quotes(
+    cx: &mut TestAppContext,
+) -> (
+    AnyWindowHandle,
+    Entity<SpaceView>,
+    gpui::SharedString,
+    Entity<gpui_markdown_editor::MarkdownEditorState>,
+) {
+    let stores = stub_stores_with_config(cx);
+    let (window, view) = open_space(cx, &stores, Some("s".into()));
+    seed_quotable_space(
+        &view,
+        window,
+        cx,
+        vec![fixture_post_with_block("a1", "b1", "alpha beta gamma")],
+    );
+    for range in [0..5usize, 6..10] {
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.select_in_post_for_test("a1", range, cx);
+            });
+            view.update(cx, |v, cx| v.quote(&eidola_gui::actions::Quote, window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+    let (id, editor) = view.read_with(cx, |v, _| {
+        (
+            v.active_draft_id_for_test().expect("a draft").into(),
+            v.composer_state_for_test().expect("its editor"),
+        )
+    });
+    (window, view, id, editor)
+}
+
+/// The passages a posted body's markers show, in body order.
+fn posted_quotes(space: &Entity<eidola_gui::space::Space>, cx: &mut TestAppContext) -> Vec<String> {
+    space.read_with(cx, |s, _| {
+        let body = &s.messages().last().expect("the post").message.content;
+        let source = "alpha beta gamma";
+        let refs = s.last_submitted_references();
+        eidola_common::embed::embed_marker_spans(body)
+            .into_iter()
+            .filter_map(|m| refs.get(usize::try_from(m.ordinal).ok()?.checked_sub(1)?))
+            .map(|r| {
+                source[r.range_start.unwrap() as usize..r.range_end.unwrap() as usize].to_string()
+            })
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn space_undoing_a_quote_removal_restores_the_quote(cx: &mut TestAppContext) {
+    // Undo gives the marker back, so the reference it names has to come back
+    // with it: posted without it, the marker would take the ordinal the other
+    // quote is compacted onto and show that one's words.
+    let (window, view, id, editor) = draft_with_two_quotes(cx);
+    let space = view.read_with(cx, |v, _| v.space().clone());
+
+    cx.update_window(window, |_, _, cx| {
+        view.update(cx, |v, cx| v.remove_draft_reference(&id, 1, cx));
+    })
+    .unwrap();
+    view.read_with(cx, |v, _| {
+        assert_eq!(
+            v.active_draft_references_for_test(),
+            vec![(2, "beta".to_string())]
+        );
+    });
+
+    cx.dispatch_action(window, gpui_markdown_editor::Undo);
+    cx.run_until_parked();
+    editor.read_with(cx, |e, _| {
+        assert!(e.value().contains("{{ embed 1 }}"), "{:?}", e.value());
+        assert_eq!(e.embeds().get(1), Some("alpha"));
+    });
+
+    dispatch_space_action(&view, window, cx, Send);
+    assert_eq!(posted_quotes(&space, cx), ["alpha", "beta"]);
+}
+
 #[gpui::test]
 fn space_draft_footnote_can_re_embed_its_quote(cx: &mut TestAppContext) {
     // A reference and its marker are separable — deleting the quote block in

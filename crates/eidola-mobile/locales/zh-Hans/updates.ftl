@@ -1,6 +1,4 @@
 updates-check = 立即检查
-updates-unbundled = Eidola v{ $version } 已发布，但不包含手机应用。
-updates-unbundled-note = 在某个版本包含手机应用之前，本应用保持当前版本。
 updates-available = Eidola v{ $version } 可供安装。
 updates-verified = 已根据本应用内置的信任根完成验证。
 updates-attested-by = 由 { $names } 证明 · 清单由发布流程签名 · Rekor { $logs }

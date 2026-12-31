@@ -15,7 +15,7 @@
 //!   furthest a genuine release gets is that refusal, which the bundle
 //!   reader makes only after `verify_release` has passed.
 //! - **Staging** starts from `PendingBundleUpdate::from_evidence` given a
-//!   synthetic schema-6 manifest as verified evidence, the way the desktop
+//!   synthetic schema-7 manifest as verified evidence, the way the desktop
 //!   install tests start from an `InstallPlan`: a manifest carrying a bundle
 //!   row cannot be CI-signed outside a release.
 
@@ -389,7 +389,7 @@ fn manifest(schema: u64, row: Option<serde_json::Value>) -> Vec<u8> {
 fn release(server: &MockServer, indexed: bool) -> ReleaseIndex {
     let base = format!("{}/download/{TAG}", server.uri());
     let mut index = serde_json::json!({
-        "schema_version": 2,
+        "schema_version": 6,
         "version": TAG.trim_start_matches('v'),
         "git_commit": "9c3a000000000000000000000000000000000009",
         "git_tag": TAG,
@@ -432,7 +432,7 @@ fn evidence(manifest_bytes: Vec<u8>) -> ReleaseEvidence {
 }
 
 fn pending(release: &ReleaseIndex, manifest_bytes: Vec<u8>) -> PendingBundleUpdate {
-    match PendingBundleUpdate::from_evidence(release, evidence(manifest_bytes)).unwrap() {
+    match from_evidence(release, evidence(manifest_bytes)).unwrap() {
         BundleUpdate::Available(pending) => *pending,
         other => panic!("expected a bundle, got {other:?}"),
     }
@@ -464,7 +464,7 @@ async fn release_serving(
 ) -> (MockServer, PendingBundleUpdate) {
     let server = MockServer::start().await;
     let container = write_ustar(&borrowed(packed)).unwrap();
-    let manifest = manifest(6, Some(bundle_row(listed, &container)));
+    let manifest = manifest(7, Some(bundle_row(listed, &container)));
     serve_container(&server, container).await;
     let pending = pending(&release(&server, true), manifest);
     (server, pending)
@@ -609,7 +609,7 @@ async fn a_tampered_container_is_refused_before_anything_is_staged() {
     let files = bundle_files();
     let server = MockServer::start().await;
     let container = write_ustar(&borrowed(&files)).unwrap();
-    let manifest = manifest(6, Some(bundle_row(&files, &container)));
+    let manifest = manifest(7, Some(bundle_row(&files, &container)));
     let mut tampered = container.clone();
     // A byte of the wasm, well inside the container.
     tampered[6 * 512] ^= 1;
@@ -629,7 +629,7 @@ async fn a_container_with_the_right_files_but_other_bytes_is_refused() {
     let files = bundle_files();
     let server = MockServer::start().await;
     let container = write_ustar(&borrowed(&files)).unwrap();
-    let manifest = manifest(6, Some(bundle_row(&files, &container)));
+    let manifest = manifest(7, Some(bundle_row(&files, &container)));
     let mut reordered = files.clone();
     reordered.reverse();
     serve_container(&server, write_ustar(&borrowed(&reordered)).unwrap()).await;
@@ -704,7 +704,7 @@ async fn a_container_that_is_not_ustar_is_refused_before_anything_is_staged() {
     let files = bundle_files();
     let server = MockServer::start().await;
     let junk = vec![0x42u8; 4096];
-    let manifest = manifest(6, Some(bundle_row(&files, &junk)));
+    let manifest = manifest(7, Some(bundle_row(&files, &junk)));
     serve_container(&server, junk).await;
     let err = refused_before_staging(pending(&release(&server, true), manifest)).await;
     assert!(matches!(err, BundleInstallError::Container(_)), "{err}");
@@ -715,7 +715,7 @@ async fn a_container_that_cannot_be_downloaded_stages_nothing() {
     let files = bundle_files();
     let server = MockServer::start().await;
     let container = write_ustar(&borrowed(&files)).unwrap();
-    let manifest = manifest(6, Some(bundle_row(&files, &container)));
+    let manifest = manifest(7, Some(bundle_row(&files, &container)));
     // Nothing served: a 404.
     let err = refused_before_staging(pending(&release(&server, true), manifest)).await;
     assert!(matches!(err, BundleInstallError::Download { .. }), "{err}");
@@ -796,7 +796,8 @@ fn from_evidence(
     release: &ReleaseIndex,
     evidence: ReleaseEvidence,
 ) -> Result<BundleUpdate, String> {
-    PendingBundleUpdate::from_evidence(release, evidence).map_err(|e| match e {
+    let claims = evidence.compare_claims(&eidola_app_core::updates::expected_claims())?;
+    PendingBundleUpdate::from_evidence(release, evidence, claims).map_err(|e| match e {
         ReleaseCheckError::Rejected(m) => m,
         other => panic!("expected a rejection, got {other:?}"),
     })
@@ -807,7 +808,7 @@ async fn a_manifest_the_attestations_do_not_name_is_refused() {
     let server = MockServer::start().await;
     let files = bundle_files();
     let container = write_ustar(&borrowed(&files)).unwrap();
-    let mut evidence = evidence(manifest(6, Some(bundle_row(&files, &container))));
+    let mut evidence = evidence(manifest(7, Some(bundle_row(&files, &container))));
     // The bytes read are not the bytes the attestations swore to.
     evidence.manifest_sha256 = hex(b"another manifest");
     let err = from_evidence(&release(&server, true), evidence).unwrap_err();
@@ -819,7 +820,7 @@ async fn evidence_for_another_release_is_refused() {
     let server = MockServer::start().await;
     let files = bundle_files();
     let container = write_ustar(&borrowed(&files)).unwrap();
-    let mut evidence = evidence(manifest(6, Some(bundle_row(&files, &container))));
+    let mut evidence = evidence(manifest(7, Some(bundle_row(&files, &container))));
     evidence.summary.git_tag = "v0.0.8".into();
     let err = from_evidence(&release(&server, true), evidence).unwrap_err();
     assert!(err.contains("not for the release"), "{err}");
@@ -832,25 +833,12 @@ async fn the_manifest_is_held_to_the_schema_it_declares() {
     let container = write_ustar(&borrowed(&files)).unwrap();
     let row = bundle_row(&files, &container);
 
-    // Older than the bundle: a real release this app has nothing to take
-    // from.
-    assert!(matches!(
-        from_evidence(&release(&server, true), evidence(manifest(5, None))),
-        Ok(BundleUpdate::Unbundled { .. })
-    ));
     // The schema promises a bundle and the manifest has none.
-    let err = from_evidence(&release(&server, true), evidence(manifest(6, None))).unwrap_err();
+    let err = from_evidence(&release(&server, true), evidence(manifest(7, None))).unwrap_err();
     assert!(err.contains("records no"), "{err}");
-    // A bundle under a schema that does not record one.
-    let err = from_evidence(
-        &release(&server, true),
-        evidence(manifest(5, Some(row.clone()))),
-    )
-    .unwrap_err();
-    assert!(err.contains("does not have it"), "{err}");
     // A schema this build does not accept: refused, never read, whether or
     // not a row that looks right is there; and one with no schema at all.
-    for schema in [1, 8, 99] {
+    for schema in [1, 6, 8, 99] {
         let err = from_evidence(
             &release(&server, true),
             evidence(manifest(schema, Some(row.clone()))),
@@ -859,7 +847,7 @@ async fn the_manifest_is_held_to_the_schema_it_declares() {
         assert!(err.contains("does not accept"), "schema {schema}: {err}");
     }
     let mut unversioned: serde_json::Value =
-        serde_json::from_slice(&manifest(6, Some(row.clone()))).unwrap();
+        serde_json::from_slice(&manifest(7, Some(row.clone()))).unwrap();
     unversioned
         .as_object_mut()
         .unwrap()
@@ -873,11 +861,11 @@ async fn the_manifest_is_held_to_the_schema_it_declares() {
     // A bundle row that is not well formed.
     let mut bad = row.clone();
     bad["digest"] = format!("sha256:{}", "0".repeat(64)).into();
-    let err = from_evidence(&release(&server, true), evidence(manifest(6, Some(bad)))).unwrap_err();
+    let err = from_evidence(&release(&server, true), evidence(manifest(7, Some(bad)))).unwrap_err();
     assert!(err.contains("digest"), "{err}");
     // A bundle the release offers no download for.
     let err =
-        from_evidence(&release(&server, false), evidence(manifest(6, Some(row)))).unwrap_err();
+        from_evidence(&release(&server, false), evidence(manifest(7, Some(row)))).unwrap_err();
     assert!(err.contains("indexes no download"), "{err}");
 }
 
@@ -885,8 +873,7 @@ async fn the_manifest_is_held_to_the_schema_it_declares() {
 // prepare: the desktop's verification, for real
 // ---------------------------------------------------------------------------
 
-const FIXTURE_MANIFEST: &[u8] = include_bytes!("fixtures/v0.0.8/artifact-manifest.json");
-const FIXTURE_ATTESTATION: &[u8] = include_bytes!("fixtures/v0.0.8/attestation-throwaway.json");
+use release_chain::{fixture_attestation, fixture_manifest};
 const FIXTURE_CI_IDENTITY_PATTERN: &str =
     "https://github.com/eidola-ai/eidola/.github/workflows/tinfoil-build.yml@refs/tags/v*";
 
@@ -904,7 +891,6 @@ async fn serve_v0_0_8(manifest: &[u8]) -> MockServer {
     let server = MockServer::start().await;
     let base = format!("{}/download/v0.0.8", server.uri());
     let mut index = serde_json::json!({
-        "schema_version": 1,
         "version": "0.0.8",
         "git_commit": "bb7773fafbaa90d40e7c7634ff7f690b54dd9be9",
         "git_tag": "v0.0.8",
@@ -925,22 +911,23 @@ async fn serve_v0_0_8(manifest: &[u8]) -> MockServer {
     });
     release_chain::upgrade(
         &mut index,
-        FIXTURE_MANIFEST,
+        fixture_manifest(),
+        &[("throwaway", fixture_attestation())],
         format!("{base}/release.bundle.json"),
         format!("{base}/release.ml-dsa-87.sig"),
     );
     let signature = release_chain::sign(&index);
-    let attestation = release_chain::attest(FIXTURE_ATTESTATION);
+    let attestation = release_chain::attest(fixture_attestation());
     Mock::given(method("GET"))
         .and(path("/latest/download/release.json"))
         .respond_with(ResponseTemplate::new(200).set_body_json(index))
         .mount(&server)
         .await;
-    let ci_bundle = release_chain::ci_sign(FIXTURE_MANIFEST, "v0.0.8");
+    let ci_bundle = release_chain::ci_sign(fixture_manifest(), "v0.0.8");
     for (name, bytes) in [
         ("artifact-manifest.json", manifest),
         ("artifact-manifest.json.sigstore", ci_bundle.as_slice()),
-        ("attestation-throwaway.json", FIXTURE_ATTESTATION),
+        ("attestation-throwaway.json", fixture_attestation()),
         (
             "attestation-throwaway.bundle.json",
             attestation.bundle.as_slice(),
@@ -963,7 +950,7 @@ async fn serve_v0_0_8(manifest: &[u8]) -> MockServer {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn prepare_verifies_a_real_release_before_reading_its_bundle() {
-    let server = serve_v0_0_8(FIXTURE_MANIFEST).await;
+    let server = serve_v0_0_8(fixture_manifest()).await;
     let err = mobile::prepare(&fetcher(), &server.uri(), "0.0.6", &fixture_pins())
         .await
         .unwrap_err();
@@ -981,7 +968,7 @@ async fn prepare_verifies_a_real_release_before_reading_its_bundle() {
 #[tokio::test(flavor = "multi_thread")]
 async fn prepare_refuses_a_manifest_its_signatures_do_not_cover() {
     // A manifest that is not the one CI signed and the attestation names.
-    let mut tampered = FIXTURE_MANIFEST.to_vec();
+    let mut tampered = fixture_manifest().to_vec();
     let at = tampered.iter().position(|b| *b == b'{').unwrap() + 1;
     tampered.insert(at, b' ');
     let server = serve_v0_0_8(&tampered).await;
@@ -993,7 +980,7 @@ async fn prepare_refuses_a_manifest_its_signatures_do_not_cover() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn prepare_refuses_a_release_attested_by_nobody_it_trusts() {
-    let server = serve_v0_0_8(FIXTURE_MANIFEST).await;
+    let server = serve_v0_0_8(fixture_manifest()).await;
     let mut pins = fixture_pins();
     pins.trusted_attestants = vec![];
     let err = mobile::prepare(&fetcher(), &server.uri(), "0.0.6", &pins)
@@ -1004,7 +991,7 @@ async fn prepare_refuses_a_release_attested_by_nobody_it_trusts() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn prepare_offers_nothing_when_the_bundle_is_current() {
-    let server = serve_v0_0_8(FIXTURE_MANIFEST).await;
+    let server = serve_v0_0_8(fixture_manifest()).await;
     let prepared = mobile::prepare(&fetcher(), &server.uri(), "0.0.8", &fixture_pins())
         .await
         .unwrap();

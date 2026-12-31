@@ -34,7 +34,7 @@ dev-test:
 
 # Check local orchestration, checkpoint verification and Compose without starting services.
 test-dev:
-    python3 scripts/test-dev.py
+    python3 -I scripts/test-dev.py
     ./scripts/test-weights-hash.sh
     docker compose --profile '*' config --quiet
 
@@ -69,11 +69,8 @@ engine-direct:
     measurement=$(printf '31%.0s' $(seq 48))
     host_data=$(printf '42%.0s' $(seq 32))
     cargo build -q -p eidola-server-engine -p tinfoil-shim-mock
-    MODEL_ID="$hash" WEIGHTS_DIR="$dir" WEIGHTS_SHA256="$hash" WEIGHTS_STORAGE=dev-writable \
-    GATEWAY_TOKEN=dev-gateway-token EXECUTOR=cpu BIND_ADDR=127.0.0.1:8090 KV_BLOCK_SIZE=16 \
-    KV_BLOCKS=1024 MAX_MODEL_LEN=4096 MAX_SEQS=8 MAX_BATCHED_TOKENS=512 MAX_PREFILL_CHUNK=512 \
-    DRAFT_TOKENS=2 MAX_REQUESTS=32 PREFIX_CACHE=true CACHE_IDLE_TTL_SECS=900 \
-    CACHE_MAX_AGE_SECS=7200 KV_HOST_BYTES=0 \
+    set -a; . scripts/dev-engine.env; set +a
+    MODEL_ID="$hash" WEIGHTS_DIR="$dir" WEIGHTS_SHA256="$hash" \
       target/debug/eidola-server-engine &
     node=$!
     UPSTREAM_URL=http://127.0.0.1:8090 LISTEN_ADDR=127.0.0.1:8453 CERT_DIR=.dev-certs \
@@ -321,25 +318,8 @@ run system *args:
         fi
         hash=$(cargo run -q -p eidola-server-engine --example dev_model -- ${family:+"$family"} "$dir")
         echo "weights hash: $hash"
-        MODEL_ID="$id" \
-        WEIGHTS_DIR="$dir" \
-        WEIGHTS_SHA256="$hash" \
-        WEIGHTS_STORAGE=dev-writable \
-        GATEWAY_TOKEN=dev-gateway-token \
-        EXECUTOR=cpu \
-        BIND_ADDR=127.0.0.1:8090 \
-        KV_BLOCK_SIZE=16 \
-        KV_BLOCKS=1024 \
-        MAX_MODEL_LEN=4096 \
-        MAX_SEQS=8 \
-        MAX_BATCHED_TOKENS=512 \
-        MAX_PREFILL_CHUNK=512 \
-        DRAFT_TOKENS=2 \
-        MAX_REQUESTS=32 \
-        PREFIX_CACHE=true \
-        CACHE_IDLE_TTL_SECS=900 \
-        CACHE_MAX_AGE_SECS=7200 \
-        KV_HOST_BYTES=0 \
+        set -a; . scripts/dev-engine.env; set +a
+        MODEL_ID="$id" WEIGHTS_DIR="$dir" WEIGHTS_SHA256="$hash" \
           cargo run -p eidola-server-engine -- "$@"
         ;;
       *)
@@ -357,24 +337,7 @@ check:
     rumdl check .
     cargo-deny check licenses bans sources
     cargo-deny --manifest-path crates/devtools/Cargo.toml check licenses sources
-    ./scripts/check-manifest-determinism.sh
-    python3 -I scripts/check-server-crate-versions.py
-    ./scripts/test-workspace-version.sh
-    ./scripts/check-rust-toolchain.sh
-    ./scripts/test-check-rust-toolchain.sh
-    python3 -I scripts/check-containerfile-fetch.py
-    python3 -I scripts/check-containerfile-fetch.py --self-test
-    ./scripts/test-require-needs-success.sh
-    ./scripts/artifact-manifest.sh check-complete
-    ./scripts/test-release-assets.sh
-    python3 -I scripts/test-release-notes.py
-    python3 -I .github/scripts/test-promotion-review.py
-    ./scripts/test-manifest-schema-flip.sh
-    python3 -I scripts/test-manifest-client-jobs.py
-    ./scripts/test-check-signing-identity.sh
-    ./scripts/test-weights-hash.sh
-    python3 -I scripts/test-monitor-rekor.py
-    ./scripts/test-platform-endorsements-drift.sh
+    ./scripts/check-scripts.sh
 
 # Apply auto-fixable markdown formatting via rumdl
 format:
@@ -471,7 +434,7 @@ update-openapi:
 # the .icns needs iconutil; Assets.car needs actool + ictool). See
 # brand/AGENTS.md.
 update-brand:
-    python3 brand/generate.py
+    python3 -I brand/generate.py
 
 # Re-run the Apple detached-signature round-trip checks (macOS only) against
 # a built universal .app: ad-hoc signing determinism, detach -> apply byte
@@ -549,12 +512,11 @@ release-sign-macos tag *args:
 
 # --- CI / Release ---
 
-# Assert no key-dependent value can reach artifact-manifest.json: the
-# per-type field allow-list, the signing-material key deny-list, and the
-# job-graph rule that keeps signing out of the manifest's inputs. Runs the
-# bad fixtures too, so the check is proven to still bite.
+# Hold artifact-manifest.json to values anyone can regenerate without a key:
+# the per-type field allow-list and the signing-material key deny-list. Runs
+# its fixtures too, so the check is proven to still bite.
 check-manifest-determinism:
-    ./scripts/check-manifest-determinism.sh
+    python3 -I scripts/check-manifest-determinism.py
 
 # Pack a directory tree into the macOS shipping container, byte for byte —
 # the re-zip half of forward verification, for the tree `just verify-apple`
@@ -576,10 +538,10 @@ test-release-assets:
     ./scripts/test-release-assets.sh
     ./scripts/test-weights-hash.sh
 
-# Run the next manifest schema's emit side over fixtures, with the emitted
-# schema flipped in a copy of the script; --update rewrites its fixture.
-test-manifest-schema-flip *args:
-    ./scripts/test-manifest-schema-flip.sh {{args}}
+# Compose a manifest from fixtures with the generator's own producers;
+# --update rewrites the committed result.
+test-manifest-composition *args:
+    ./scripts/test-manifest-composition.sh {{args}}
 
 # Compute enclave measurements from deploy/gateway/tinfoil-config.yml and CVM artifacts
 measure:
@@ -622,6 +584,50 @@ release-provenance-enrich *args:
 release-provenance-check *args:
     cargo run -q -p release-tool -- provenance check {{ args }}
 
+# Confirm this clean checkout is the tag GitHub has, and print its commit.
+[private]
+release-checkout tag:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tag='{{ tag }}'
+    commit="$(git rev-parse --verify "refs/tags/$tag^{commit}")"
+    remote="$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" | sort -k2 | tail -n1 | cut -f1)"
+    if [ "$remote" != "$commit" ]; then
+      echo "error: tag $tag is ${remote:-missing} on origin but $commit here; fetch the pushed tag (git fetch origin --tags --force)" >&2
+      exit 1
+    fi
+    if [ "$(git rev-parse HEAD)" != "$commit" ]; then
+      echo "error: HEAD is not $tag; check it out (git checkout $tag)" >&2
+      exit 1
+    fi
+    if [ -n "$(git status --porcelain)" ]; then
+      echo "error: the working tree has changes; use a clean checkout of $tag (git status)" >&2
+      exit 1
+    fi
+    echo "$commit"
+
+# Reproduce a release: rebuild everything `tag`'s manifest records from a
+# clean checkout of it, require the result to equal the committed manifest,
+# and print the commit and the manifest SHA-256 that `release-attest` asks
+# for. Runs on any Mac the attestant exclusively controls; it needs no
+# signing key and need not be the machine that attests. Only the number of
+# concurrent Docker builds can be set: the manifest script's other options
+# can redirect what the comparison below reads, or change what is built.
+release-reproduce tag docker_jobs='2':
+    #!/usr/bin/env bash
+    set -euo pipefail
+    commit="$({{ just_executable() }} release-checkout '{{ tag }}')"
+    ./scripts/artifact-manifest.sh update --ensure-builder --complete --docker-jobs '{{ docker_jobs }}'
+    if [ -n "$(git status --porcelain)" ]; then
+      git status --short >&2
+      echo "error: this build does not reproduce {{ tag }}; do not attest it. The files above differ from the tag (git diff)" >&2
+      exit 1
+    fi
+    echo
+    echo "Reproduced {{ tag }}"
+    echo "Git commit:       $commit"
+    echo "Manifest SHA-256: $(shasum -a 256 artifact-manifest.json | cut -d' ' -f1)"
+
 # The release tool that attests and publishes `tag`, built from the release
 # its manifest names as `previous_release`. The first release and the
 # pinned break after v0.1.1 use `tag` itself (releases/README.md).
@@ -635,20 +641,7 @@ release-tool-for tag:
     set -euo pipefail
     tag='{{ tag }}'
     root="$(git rev-parse --show-toplevel)"
-    commit="$(git rev-parse --verify "refs/tags/$tag^{commit}")"
-    remote="$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" | sort -k2 | tail -n1 | cut -f1)"
-    if [ "$remote" != "$commit" ]; then
-      echo "error: tag $tag is ${remote:-missing} on origin but $commit here; fetch the pushed tag (git fetch origin --tags --force)" >&2
-      exit 1
-    fi
-    if [ "$(git rev-parse HEAD)" != "$commit" ]; then
-      echo "error: HEAD is not $tag; check it out (git checkout $tag) and regenerate its manifest here" >&2
-      exit 1
-    fi
-    if [ -n "$(git status --porcelain)" ]; then
-      echo "error: the working tree has changes; the regenerated manifest must be the tagged one (git status)" >&2
-      exit 1
-    fi
+    commit="$({{ just_executable() }} release-checkout "$tag")"
     previous="$(git show "$commit:artifact-manifest.json" | jq -rs '
       if length == 1 and (.[0] | has("previous_release")) then .[0].previous_release
       else error("the manifest records no previous_release") end
@@ -686,9 +679,10 @@ release-tool-for tag:
     echo "$dir/target/debug/release-tool"
 
 # Check a tag CI has already built and signed, with the release tool that
-# will attest it: CI's signature on the manifest, the manifest regenerated
-# here against it byte for byte, and the release chain. Then the diff to
-# review against the previous release. Run before `release-attest`.
+# will attest it: CI's signature on the manifest, the manifest committed at
+# the tag against it byte for byte, and the release chain. Then the diff to
+# review against the previous release. Rebuilds nothing (release-reproduce
+# does). Run before `release-attest`.
 release-verify tag:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -706,7 +700,8 @@ release-verify tag:
     fi
 
 # Interactive, with the release tool that attests the tag (see
-# release-tool-for): render each claim, prompt to type 'yes' to affirm, sign
+# release-tool-for): ask for the manifest SHA-256 the attestant's own build
+# produced (release-reproduce), render each claim, prompt to type 'yes' to affirm, sign
 # with cosign v3 (local PEM, PKCS#11 URI for a YubiKey/SmartCard, or any
 # cosign-supported KMS URI) and the ML-DSA-87 key file, and upload the
 # attestation and release-statement signatures; `release-publish` then

@@ -18,8 +18,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-REPO = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
-REVISION = "08c8657f02291e11b6f6b63e0e16014f8e748518"
+REPO = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+REVISION = "1589ebaad349c28fa53ee02584ff0b48c1728522"
 BASE = f"https://huggingface.co/{REPO}/resolve/{REVISION}"
 
 

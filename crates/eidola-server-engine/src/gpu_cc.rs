@@ -90,9 +90,7 @@ pub fn check(state: &CcState) -> Result<(), String> {
 /// `needed` GPUs (`reported`, `nvmlDeviceGetCount_v2`), so every GPU it opens is one the
 /// driver counts under that state. A GPU NVML does not report cannot have been reported
 /// in confidential-computing mode, so a shortfall is refused before any device opens.
-/// The CC state is system-wide, so one state covers every device. The one-device
-/// executor's boot runs [`check`] alone; a multi-device executor runs this, over
-/// [`query_devices`].
+/// The CC state is system-wide, so one state covers every device.
 pub fn check_devices(state: &CcState, reported: u32, needed: u32) -> Result<(), String> {
     check(state)?;
     if needed == 0 || reported < needed {
@@ -103,17 +101,11 @@ pub fn check_devices(state: &CcState, reported: u32, needed: u32) -> Result<(), 
     Ok(())
 }
 
-/// Queries the driver through NVML (`cuda` feature).
-#[cfg(feature = "cuda")]
-pub fn query() -> Result<CcState, String> {
-    nvml::query(false).map(|(state, _)| state)
-}
-
 /// Queries the driver through NVML (`cuda` feature): the system state, and how many GPUs
 /// it reports (`nvmlDeviceGetCount_v2`), for [`check_devices`].
 #[cfg(feature = "cuda")]
 pub fn query_devices() -> Result<(CcState, u32), String> {
-    nvml::query(true).map(|(state, count)| (state, count.expect("asked for")))
+    nvml::query()
 }
 
 #[cfg(feature = "cuda")]
@@ -148,14 +140,14 @@ mod nvml {
     type GetReadyState = unsafe extern "C" fn(*mut c_uint) -> c_int;
     type GetCount = unsafe extern "C" fn(*mut c_uint) -> c_int;
 
-    /// The system state and, with `count`, the GPUs NVML reports.
-    pub(super) fn query(count: bool) -> Result<(CcState, Option<u32>), String> {
+    /// The system state and how many GPUs NVML reports.
+    pub(super) fn query() -> Result<(CcState, u32), String> {
         // SAFETY: loading the driver's NVML runs its initialisers; it is the vendor's
         // library for this purpose, loaded by its documented soname.
         let lib = unsafe { libloading::Library::new(LIBRARY) }
             .map_err(|e| format!("cannot load the NVIDIA management library ({LIBRARY}): {e}"))?;
         // SAFETY: each symbol is resolved with the signature `nvml.h` declares for it.
-        let (init, shutdown, error_string, get_state, get_ready) = unsafe {
+        let (init, shutdown, error_string, get_state, get_ready, get_count) = unsafe {
             let sym = |name: &str| format!("{LIBRARY} has no {name}");
             (
                 *lib.get::<Init>("nvmlInit_v2")
@@ -168,16 +160,9 @@ mod nvml {
                     .map_err(|_| sym("nvmlSystemGetConfComputeState"))?,
                 *lib.get::<GetReadyState>("nvmlSystemGetConfComputeGpusReadyState")
                     .map_err(|_| sym("nvmlSystemGetConfComputeGpusReadyState"))?,
-            )
-        };
-        // SAFETY: resolved with the signature `nvml.h` declares for it.
-        let get_count = if count {
-            Some(unsafe {
                 *lib.get::<GetCount>("nvmlDeviceGetCount_v2")
-                    .map_err(|_| format!("{LIBRARY} has no nvmlDeviceGetCount_v2"))?
-            })
-        } else {
-            None
+                    .map_err(|_| sym("nvmlDeviceGetCount_v2"))?,
+            )
         };
         let failed = |call: &str, code: c_int| {
             // SAFETY: `nvmlErrorString` returns a static, NUL-terminated string for any
@@ -206,7 +191,7 @@ mod nvml {
         let result = unsafe {
             match get_state(&mut state) {
                 SUCCESS => match get_ready(&mut ready) {
-                    SUCCESS => match get_count.map_or(SUCCESS, |f| f(&mut devices)) {
+                    SUCCESS => match get_count(&mut devices) {
                         SUCCESS => Ok(()),
                         code => Err(failed("nvmlDeviceGetCount_v2", code)),
                     },
@@ -225,7 +210,7 @@ mod nvml {
                 devtools_mode: state.dev_tools_mode,
                 ready_state: ready,
             },
-            count.then_some(devices),
+            devices,
         ))
     }
 }

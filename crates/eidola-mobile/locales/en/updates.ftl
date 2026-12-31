@@ -2,8 +2,6 @@
 # the approval that installs an update on the phone.
 
 updates-check = Check now
-updates-unbundled = Eidola v{ $version } is out, but it carries no app for phones.
-updates-unbundled-note = This app stays on its version until a release carries one.
 updates-available = Eidola v{ $version } is available.
 updates-verified = Verified against this app’s embedded trust root.
 # $names lists who attested the release; $logs their transparency-log entries.

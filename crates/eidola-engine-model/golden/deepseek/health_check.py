@@ -10,14 +10,17 @@ half, and it fails loudly:
 
 - every checkpoint file is first checked against the recorded upstream hashes
   (`upstream-sha256.json`);
-- the `hello` request of `deepseek_golden/health.py` must be answered, token for
-  token, with the publicly reported reply: at every position of it the most
-  likely token is the reply's, except at the one position the report gives as
-  a near three-way tie, where it must be one of the three reported;
 - next-token accuracy over the story as a chat reply must reach its floor.
 
+`--sequences hello,story` also measures the `hello` request of
+`deepseek_golden/health.py` against the reply publicly reported for
+DeepSeek-V4.1-Flash-1017: whether at every position of it the most likely
+token is the reply's, except at the one position the report gives as a near
+three-way tie, where it should be one of the three reported. That is logged and
+written, never asserted: no reply is reported for the pinned revision.
+
 `--encoding-dir` holds the repository's `encoding/encoding.py`, the published
-prompt format, unmodified. The model runs one half at a time
+prompt format, unmodified; its `tokenize_prompt` tokenizes each request. The model runs one half at a time
 (`deepseek_golden/halves.py`), both halves loaded once for all sequences.
 
 Writes `<dir>/golden/health.safetensors` for `tests/deepseek_real_full.rs`:
@@ -66,7 +69,7 @@ def sequences(encoding, tokenizer: Tokenizer, bos: int) -> dict[str, tuple[list[
 
     def chat(messages, reply):
         prompt = encoding.encode_messages([{"role": r, "content": c} for r, c in messages], thinking_mode="chat")
-        head = tokenizer.encode(prompt, add_special_tokens=False).ids
+        head = encoding.tokenize_prompt(prompt, TokenizerShim(tokenizer))
         assert head[0] == bos and head.count(bos) == 1, "the rendered prompt starts with one beginning-of-sequence token"
         return head + tokenizer.encode(reply, add_special_tokens=False).ids, len(head)
 
@@ -82,7 +85,7 @@ def main() -> None:
     parser.add_argument("--device", default=None, help="default: cuda with the real kernels, else cpu")
     parser.add_argument("--native-arithmetic", action="store_true", help="leave PyTorch's own arithmetic and top-k as they are")
     parser.add_argument("--split", type=int, default=20, help="the first decoder layer; must be the KV source the later layers read")
-    parser.add_argument("--sequences", default="hello,story")
+    parser.add_argument("--sequences", default="story", help="comma-separated; `hello` is opt-in and only measured")
     parser.add_argument("--first-layers", type=int, default=0, help="treat the first N layers as the whole model; asserts nothing about the model")
     parser.add_argument("--json", type=Path, help="write the measurements here")
     parser.add_argument("--out", type=Path, help="write the golden here instead of <dir>/golden/health.safetensors")
@@ -187,14 +190,13 @@ def main() -> None:
             reported = [ids[0] for ids in reported]
             golden[f"{name}.fork"] = st.entry(torch.tensor([fork], dtype=torch.int32))
             golden[f"{name}.fork_tokens"] = st.entry(torch.tensor(reported, dtype=torch.int32))
+            # Measured, not asserted: the reply is DeepSeek-V4.1-Flash-1017's.
             wrong = [i for i in range(start - 1, len(tokens) - 1) if i != fork and int(argmax[i]) != tokens[i + 1]]
-            if wrong:
-                failures.append(f"hello: {len(wrong)} tokens of the reported reply are not the most likely token (first at position {wrong[0]})")
             top3 = [int(t) for t in lp[fork].topk(3).indices]
+            report[name]["reply_positions_not_most_likely"] = len(wrong)
             report[name]["after_how_can"] = {backend.decode([t]): round(float(lp[fork, t]), 3) for t in top3}
-            if top3[0] not in reported:
-                failures.append(f"hello: the most likely token after {health.HELLO_FORK!r} is {backend.decode([top3[0]])!r}, not one of the reported {list(health.HELLO_FORK_TOP3)}")
-            log(f"   after {health.HELLO_FORK!r}: {report[name]['after_how_can']}; reported {list(health.HELLO_FORK_TOP3)} at about -2.4 each")
+            log(f"   {len(wrong)} tokens of the reply reported for DeepSeek-V4.1-Flash-1017 are not the most likely token (not asserted)")
+            log(f"   after {health.HELLO_FORK!r}: {report[name]['after_how_can']}; reported for 1017 {list(health.HELLO_FORK_TOP3)} at about -2.4 each")
         if name == "story" and accuracy < health.STORY_FLOOR:
             failures.append(f"story: next-token accuracy {accuracy:.3f} is under the floor of {health.STORY_FLOOR}")
     if opts.json:
@@ -207,7 +209,7 @@ def main() -> None:
     elif failures:
         sys.exit("UNHEALTHY: this is not the released model.\n  " + "\n  ".join(failures))
     else:
-        log("healthy: the reported reply is reproduced and the accuracy floor is met")
+        log("healthy: the accuracy floor is met")
 
 
 if __name__ == "__main__":

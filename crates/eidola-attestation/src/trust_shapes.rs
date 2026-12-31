@@ -172,7 +172,8 @@ pub struct ReleaseTransition {
     pub artifact_manifest_sha256: String,
     pub required_policy_sha256: String,
     pub installed_policy_sha256: String,
-    /// Mandatory from schema 6. Omitted in schema 5 to preserve the signed bytes.
+    /// Every release this build reads carries it
+    /// (`update_policy::release_statement`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contents: Option<ReleaseContents>,
 }

@@ -17,8 +17,7 @@
 //! does not attest the machine's size, so a pin rule about it would assure
 //! nothing, and a node sized wrongly refuses to boot or serves less, which is
 //! a matter of liveness. The sizing aids beside this module
-//! ([`super::check_resources`], [`super::check_device_resources`]) say whether
-//! a sizing fits, for whoever writes one.
+//! ([`super::check_fits`]) say whether a sizing fits, for whoever writes one.
 //!
 //! Behind this crate's `deployment` feature, which adds `serde_yaml` only to
 //! the consumers that enable it.
@@ -1131,6 +1130,7 @@ fn is_repo(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::DeviceBudgets;
     use super::*;
 
     const CONFIG: &str = "\
@@ -1331,22 +1331,25 @@ shim:
             check_deployment("config", unsized_config.as_bytes(), "sidecar", MIMO_SIDECAR).unwrap();
         assert_eq!(d.measured.executor.kv_device_budgets(), [1, 1]);
         let fits = |kv: u64, memory_mib: u64| {
-            super::super::check_resources(
-                Architecture::MimoV26Flash.shape(),
-                &d.measured.sizing,
-                &d.measured.cache,
-                &ExecutorSettings::Cuda {
+            let measured = MeasuredConfig {
+                executor: ExecutorSettings::Cuda {
                     kernels_dir: "/opt/eidola/kernels".into(),
-                    kv_device_bytes: kv,
-                    further_kv_device_bytes: Vec::new(),
+                    kv_device_bytes: DeviceBudgets::new(vec![kv]).unwrap(),
                     graphs: super::super::CudaGraphs::On,
                     gpu_cc: GpuCc::Required,
                 },
-                64 << 30,
+                kv_host_bytes: 64 << 30,
+                ..d.measured.clone()
+            };
+            super::super::check_fits(
+                Architecture::MimoV26Flash.devices(),
+                &measured,
+                &super::super::Machine {
+                    memory_mib,
+                    gpus: 1,
+                    gpu: super::super::SupportedGpu::B300,
+                },
                 177_765_052_416,
-                memory_mib,
-                1,
-                &super::super::SupportedGpu::B300,
             )
         };
         assert!(fits(1, 196_608).unwrap_err().contains("smallest"));
@@ -1389,8 +1392,7 @@ shim:
             m.executor,
             ExecutorSettings::Cuda {
                 kernels_dir: "/opt/eidola/kernels".into(),
-                kv_device_bytes: 85_899_345_920,
-                further_kv_device_bytes: Vec::new(),
+                kv_device_bytes: DeviceBudgets::new(vec![85_899_345_920]).unwrap(),
                 graphs: super::super::CudaGraphs::On,
                 gpu_cc: GpuCc::Required,
             }
@@ -1491,7 +1493,7 @@ shim:
             )
             .replace(
                 "XiaomiMiMo/MiMo-V2.6-Flash-MOPD@2479e2d0029eca9a34cc7e7f55a121925f81908e",
-                "deepseek-ai/DeepSeek-V4.1-Flash-1017@08c8657f02291e11b6f6b63e0e16014f8e748518",
+                "deepseek-ai/DeepSeek-V4.1-Flash-1214@1589ebaad349c28fa53ee02584ff0b48c1728522",
             )
             .replace("_177765052416_", "_510300000000_");
         let sidecar = std::str::from_utf8(MIMO_SIDECAR)
@@ -1499,11 +1501,11 @@ shim:
             .replace("MimoV26Flash", "DeepSeekV41Flash")
             .replace(
                 "XiaomiMiMo/MiMo-V2.6-Flash-MOPD",
-                "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                "deepseek-ai/DeepSeek-V4.1-Flash-1214",
             )
             .replace(
                 "2479e2d0029eca9a34cc7e7f55a121925f81908e",
-                "08c8657f02291e11b6f6b63e0e16014f8e748518",
+                "1589ebaad349c28fa53ee02584ff0b48c1728522",
             )
             .replace(
                 "\"expected_gpus\": 1",
@@ -1520,16 +1522,15 @@ shim:
             let (config, sidecar) = deepseek_stepped(kv, gpus, max_model_len, step);
             let d = check_deployment("config", config.as_bytes(), "sidecar", sidecar.as_bytes())
                 .expect("sizing is not pinned");
-            super::super::check_device_resources(
+            super::super::check_fits(
                 d.architecture.devices(),
-                &d.measured.sizing,
-                &d.measured.cache,
-                &d.measured.executor,
-                d.measured.kv_host_bytes,
+                &d.measured,
+                &super::super::Machine {
+                    memory_mib: 196_608,
+                    gpus,
+                    gpu: super::super::SupportedGpu::B300,
+                },
                 510_300_000_000,
-                196_608,
-                gpus,
-                &super::super::SupportedGpu::B300,
             )
             .map(|()| d)
         };

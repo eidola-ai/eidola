@@ -1,4 +1,4 @@
-//! The whole DeepSeek-V4.1-Flash-1017 model, all 40 layers and every routed
+//! The whole DeepSeek-V4.1-Flash-1214 model, all 40 layers and every routed
 //! expert, against the reference run one half at a time
 //! (`golden/deepseek/full_halves.py`). Ignored: needs the whole
 //! checkpoint (about 510 GB) and goldens made on a machine that can run it;
@@ -20,9 +20,12 @@
 //! - next-token accuracy over the goldens' passage reaches its floor, for our
 //!   forward and for every golden;
 //! - with `golden/health.safetensors` (`health_check.py`), our forward
-//!   answers the `hello` request with the publicly reported reply, token for
-//!   token (at the one position reported as a near three-way tie: with one of
-//!   the three), and reaches the floor over the story as a chat reply.
+//!   reaches the floor over the story as a chat reply.
+//!
+//! A health golden made with the opt-in `hello` sequence is compared and
+//! reported, not asserted: its reply was publicly reported for
+//! DeepSeek-V4.1-Flash-1017, and none is established for this revision
+//! (`golden/deepseek/deepseek_golden/health.py`).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -251,6 +254,10 @@ fn whole_model_against_the_reference_run_in_halves() {
     let health_path = golden_dir.join("health.safetensors");
     if whole && health_path.exists() {
         let set = open(&health_path);
+        // The story's floor is the health golden's assertion.
+        if !set.contains("story.tokens") {
+            unhealthy.push("golden/health.safetensors holds no story sequence".to_owned());
+        }
         for name in ["hello", "story"] {
             if !set.contains(&format!("{name}.tokens")) {
                 continue;
@@ -277,9 +284,10 @@ fn whole_model_against_the_reference_run_in_halves() {
                 mine.len()
             );
             if name == "hello" {
-                // The publicly reported reply: every token of it must be our
-                // most likely one, except at the position the report gives as
-                // a near three-way tie, where ours must be one of the three.
+                // The reply reported for DeepSeek-V4.1-Flash-1017: every token
+                // of it our most likely one, except at the position the report
+                // gives as a near three-way tie, where ours is one of the
+                // three. Reported, not asserted, of this revision.
                 let fork = ints(&set, "hello.fork")[0] as usize;
                 let tied = ints(&set, "hello.fork_tokens");
                 let wrong = (start - 1..sequence.len() - 1)
@@ -289,14 +297,9 @@ fn whole_model_against_the_reference_run_in_halves() {
                     })
                     .count();
                 println!(
-                    "hello: {wrong} positions of the reported reply are not answered as reported; at the tie our most likely token is {} (reported: {tied:?}, the reply's first)",
+                    "hello (DeepSeek-V4.1-Flash-1017's reported reply, not asserted): {wrong} positions are not answered as reported; at the tie our most likely token is {} (reported: {tied:?}, the reply's first)",
                     mine[fork]
                 );
-                if wrong != 0 {
-                    unhealthy.push(format!(
-                        "hello: {wrong} positions of the reported reply are not answered as reported"
-                    ));
-                }
             } else {
                 health(
                     &mut unhealthy,
@@ -307,9 +310,7 @@ fn whole_model_against_the_reference_run_in_halves() {
             }
         }
     } else if whole {
-        println!(
-            "no golden/health.safetensors (health_check.py): the reported reply and the chat floor were not checked"
-        );
+        println!("no golden/health.safetensors (health_check.py): the chat floor was not checked");
     }
 
     let mut failures = Vec::new();

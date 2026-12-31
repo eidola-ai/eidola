@@ -6,7 +6,8 @@
 //! format refuses some conversations the wire subset
 //! ([`crate::engine_protocol`]) lets through: a system message after the
 //! first, a conversation with no user query, a replayed tool call whose
-//! `arguments` it cannot read, a continuation of an answer it trims. A node
+//! `arguments` it cannot read, a continuation of an answer it trims or of a
+//! message that does not follow its generation header. A node
 //! that finds that out while rendering has already been paid for the request,
 //! so the rule is stated once, here, and read twice:
 //!
@@ -45,9 +46,9 @@ use crate::py_json::{self, Json};
 /// models.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PromptFormat {
-    /// MiMo-V2.6's chat template: the only format that continues a message.
+    /// MiMo-V2.6's chat template, which continues a message.
     MimoV26,
-    /// DeepSeek-V4.1's prompt encoder.
+    /// DeepSeek-V4.1's prompt encoder, which continues a message.
     DeepSeekV41,
     /// Qwen3.8's chat template.
     Qwen38,
@@ -68,12 +69,13 @@ impl PromptFormat {
     ];
 
     /// Whether a request may continue a final message in this format
-    /// (`continue_final_message`): only MiMo-V2.6's template renders one
-    /// exactly. [`check`] refuses a continuation in every other format, and a
+    /// (`continue_final_message`): MiMo-V2.6's template and DeepSeek-V4.1's
+    /// encoder render one exactly as the model wrote it; the Qwen formats trim
+    /// it. [`check`] refuses a continuation in every other format, and a
     /// client reads the same capability to decide whether an answer cut at
     /// its ceiling could be continued at all.
     pub const fn continues_messages(self) -> bool {
-        matches!(self, PromptFormat::MimoV26)
+        matches!(self, PromptFormat::MimoV26 | PromptFormat::DeepSeekV41)
     }
 }
 
@@ -274,6 +276,9 @@ const DEEPSEEK_IMAGE: &str = "this model is served text only: its image placehol
 const DEEPSEEK_NULL_CONTENT: &str = "this model takes no null content for a user or tool message";
 const DEEPSEEK_ENDING: &str = "this model answers a user, tool or mid-conversation system \
                                message: the last message must be one";
+const DEEPSEEK_CONTINUED: &str = "this model continues an assistant message only where it \
+                                  answers a user, tool or mid-conversation system message: the \
+                                  message before the continued one must be one";
 const DEEPSEEK_STRING: &str = "this member must be a string";
 const DEEPSEEK_NAMESPACE: &str = "a tool's namespace must be a string, or an object with a name";
 const DEEPSEEK_NAME_PARTS: &str =
@@ -593,15 +598,28 @@ fn deepseek<J: JsonView>(request: &Conversation<'_, J>) -> Result<(), Refusal> {
             deepseek_tool(tool, &format!("tools[{t}]"))?;
         }
     }
-    // The prompt ends with a new assistant turn only after a user turn (tool
+    // The encoder opens a new assistant turn only after a user turn (tool
     // results join one) or a system message after the first. Request tools
     // add a system message first only where there is none, so a lone system
-    // message stays the first.
+    // message stays the first, and a system message after another message
+    // is never the first. A new turn's prompt ends with that opening; a
+    // continuation's ends inside the assistant message right after it.
+    let opens_a_turn = |at: usize| match request.messages.get(at).and_then(role) {
+        Some("user" | "tool") => true,
+        Some("system") => at > 0,
+        _ => false,
+    };
+    let count = request.messages.len();
     let last = request.messages.last().and_then(role);
-    if last == Some("assistant") || (request.messages.len() == 1 && last == Some("system")) {
-        return Err(Refusal::new("messages", DEEPSEEK_ENDING));
+    match request.continuation {
+        None if last == Some("assistant") || (count == 1 && last == Some("system")) => {
+            Err(Refusal::new("messages", DEEPSEEK_ENDING))
+        }
+        Some(_) if last != Some("assistant") || count < 2 || !opens_a_turn(count - 2) => {
+            Err(Refusal::new("messages", DEEPSEEK_CONTINUED))
+        }
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// A member that must be a string when present and not `null`.
@@ -945,10 +963,14 @@ fn level(format: PromptFormat, effort: ReasoningEffort) -> Option<&'static str> 
 ///
 /// Refused: `enable_thinking` `false` beside a level other than `none`, or
 /// `true` beside `none` (one of the two would not apply), and turning
-/// reasoning off for a continuation of the reasoning. On a continuation the
-/// setting renders nothing (the prompt ends inside the final message, after
-/// the template's generation header), so it is accepted only where it agrees
-/// with the field continued.
+/// reasoning off for a continuation of the reasoning. On MiMo-V2.6 a
+/// continuation renders no setting (the prompt ends inside the final message,
+/// after the template's generation header). On DeepSeek-V4.1 the setting still
+/// picks the generation header the continued message follows (`<think>` or
+/// `</think>`) and the effort written at the prompt's start, so a continuation
+/// repeats the prompt it extends only under the setting the answer began
+/// with. On either, a setting is accepted only where it agrees with the field
+/// continued.
 pub fn thinking(format: PromptFormat, thinking: Thinking) -> Result<Option<Thinks>, Refusal> {
     let effort_says = thinking
         .reasoning_effort
@@ -1059,7 +1081,7 @@ mod tests {
     }
 
     #[test]
-    fn only_mimo_continues() {
+    fn only_mimo_and_deepseek_continue() {
         for format in PromptFormat::ALL {
             let continued = verdict_with(
                 format,
@@ -1069,7 +1091,7 @@ mod tests {
             );
             assert_eq!(
                 continued.is_ok(),
-                format == PromptFormat::MimoV26,
+                matches!(format, PromptFormat::MimoV26 | PromptFormat::DeepSeekV41),
                 "{format:?}"
             );
             assert_eq!(format.continues_messages(), continued.is_ok(), "{format:?}");
@@ -1166,6 +1188,40 @@ mod tests {
         assert!(!d(json!([user("<\u{ff5c}deepseek_image\u{ff5c}>")])));
     }
 
+    /// A continued message must be the assistant message the encoder's
+    /// generation header opens: right after a user turn (tool results join
+    /// one) or a system message after the first, with or without request
+    /// tools (which put a system message first only where there is none).
+    #[test]
+    fn deepseek_continues_only_a_message_that_follows_its_generation_header() {
+        let d = |messages: Value, tools: Option<Value>, field| {
+            verdict_with(PromptFormat::DeepSeekV41, messages, tools, Some(field))
+        };
+        let system = json!({"role": "system", "content": "s"});
+        let partial = json!({"role": "assistant", "reasoning_content": "r", "content": "a"});
+        let tool = json!({"role": "tool", "tool_call_id": "c", "content": "r"});
+        let tools = Some(json!([{"type": "function", "function": {"name": "f"}}]));
+        for field in [ContinueField::Content, ContinueField::ReasoningContent] {
+            for tools in [None, tools.clone()] {
+                let ok = |messages: Value| d(messages, tools.clone(), field).is_ok();
+                assert!(ok(json!([user("hi"), partial])));
+                assert!(ok(json!([system, user("hi"), partial])));
+                assert!(ok(json!([user("hi"), system, partial])));
+                assert!(ok(json!([user("hi"), call(json!({})), tool, partial])));
+                assert!(ok(json!([tool, partial])));
+                assert!(ok(json!([user("a"), partial, user("b"), partial])));
+                assert!(!ok(json!([partial])));
+                assert!(!ok(json!([system, partial])));
+                assert!(!ok(json!([user("hi"), partial, partial])));
+                assert!(!ok(json!([user("hi")])));
+                assert!(!ok(json!([user("hi"), system])));
+                let refused = d(json!([system, partial]), tools.clone(), field).unwrap_err();
+                assert_eq!(refused.param, "messages");
+                assert_eq!(refused.reason, DEEPSEEK_CONTINUED);
+            }
+        }
+    }
+
     #[test]
     fn deepseek_decodes_string_arguments_twice_and_refuses_what_it_cannot_hold() {
         let d = |arguments| {
@@ -1258,22 +1314,25 @@ mod tests {
 
     #[test]
     fn a_continuation_of_the_reasoning_keeps_it_on() {
-        let t = |enable_thinking, reasoning_effort, continuation| {
-            thinking(
-                PromptFormat::MimoV26,
-                Thinking {
-                    enable_thinking,
-                    reasoning_effort,
-                    continuation,
-                },
-            )
-            .is_ok()
-        };
-        let reasoning = Some(ContinueField::ReasoningContent);
-        assert!(!t(Some(false), None, reasoning));
-        assert!(!t(None, Some(ReasoningEffort::None), reasoning));
-        assert!(t(None, Some(ReasoningEffort::Low), reasoning));
-        assert!(t(Some(false), None, Some(ContinueField::Content)));
+        for format in [PromptFormat::MimoV26, PromptFormat::DeepSeekV41] {
+            let t = |enable_thinking, reasoning_effort, continuation| {
+                thinking(
+                    format,
+                    Thinking {
+                        enable_thinking,
+                        reasoning_effort,
+                        continuation,
+                    },
+                )
+                .is_ok()
+            };
+            let reasoning = Some(ContinueField::ReasoningContent);
+            assert!(!t(Some(false), None, reasoning), "{format:?}");
+            assert!(!t(None, Some(ReasoningEffort::None), reasoning));
+            assert!(t(None, Some(ReasoningEffort::Low), reasoning));
+            assert!(t(None, None, reasoning));
+            assert!(t(Some(false), None, Some(ContinueField::Content)));
+        }
     }
 
     #[test]

@@ -24,19 +24,14 @@ def positive_int(value):
     return number
 
 
-def client_jobs(host_os, linux_arm64, mobile):
+def client_jobs(host_os):
     # Start the long Linux builds first. Native Nix has its own slot and
     # does not consume the Docker VM's memory budget.
     if host_os == "Darwin":
-        jobs = [("macos", "native"), ("linux-amd64", "docker")]
-        if linux_arm64:
-            jobs.append(("linux-arm64", "docker"))
+        jobs = [("macos", "native"), ("linux-amd64", "docker"), ("linux-arm64", "docker")]
     else:
         jobs = [("linux", "native")]
-    jobs.append(("cli", "docker"))
-    if mobile:
-        jobs.append(("mobile", "docker"))
-    return jobs
+    return jobs + [("cli", "docker"), ("mobile", "docker")]
 
 
 def stop_jobs(running, work_dir):
@@ -140,8 +135,6 @@ def main():
     parser.add_argument("--work-dir", required=True, type=Path)
     parser.add_argument("--docker-jobs", type=positive_int, default=2)
     parser.add_argument("--host-os", choices=["Darwin", "Linux"], required=True)
-    parser.add_argument("--linux-arm64", action="store_true")
-    parser.add_argument("--mobile", action="store_true")
     parser.add_argument("worker_args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     worker_args = args.worker_args
@@ -149,7 +142,7 @@ def main():
         worker_args = worker_args[1:]
     script = Path(__file__).resolve().with_name("artifact-manifest.sh")
     try:
-        run_jobs(script, client_jobs(args.host_os, args.linux_arm64, args.mobile), args.work_dir.resolve(), args.docker_jobs, worker_args)
+        run_jobs(script, client_jobs(args.host_os), args.work_dir.resolve(), args.docker_jobs, worker_args)
     except (RuntimeError, OSError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

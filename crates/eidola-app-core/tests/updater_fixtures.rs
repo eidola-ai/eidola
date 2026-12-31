@@ -24,7 +24,8 @@ use eidola_app_core::updater::{self, Fetcher, VerifyOptions};
 /// same fixtures dir (so the URL→filename mapping is exercised).
 fn write_minimal_fixture(dir: &Path) {
     let release_json = r#"{
-        "schema_version": 1,
+        "schema_version": 6,
+        "release_notes": "Notes.",
         "version": "9.9.9",
         "git_commit": "9c3a000000000000000000000000000000000001",
         "git_tag": "v9.9.9",
@@ -40,14 +41,13 @@ fn write_minimal_fixture(dir: &Path) {
         }]
     }"#;
     let mut index: serde_json::Value = serde_json::from_str(release_json).unwrap();
-    index["schema_version"] = 5.into();
     index["human_attestations"][0]["ml_dsa_87_signature_url"] =
         "https://example.com/v9.9.9/attestation-test-attestant.ml-dsa-87.sig".into();
     index["artifacts"] = serde_json::json!({});
     index["release_signatures"] = serde_json::json!([]);
     index["previous_release"] = serde_json::json!({"version":"0.0.1", "git_commit":"a".repeat(40)});
     let policy = updater::ReleasePins::embedded().update_policy_sha256;
-    index["transition"] = serde_json::json!({"artifact_manifest_sha256":"a".repeat(64), "required_policy_sha256":policy, "installed_policy_sha256":policy});
+    index["transition"] = serde_json::json!({"artifact_manifest_sha256":"a".repeat(64), "required_policy_sha256":policy, "installed_policy_sha256":policy, "contents": eidola_attestation::trust_shapes::ReleaseContents::new("Notes.").unwrap()});
     std::fs::write(
         dir.join("release.json"),
         serde_json::to_vec(&index).unwrap(),
@@ -74,7 +74,7 @@ async fn fixtures_fetcher_reaches_verify_ci_with_local_bytes() {
     let opts = VerifyOptions { verbose: false };
 
     // The index names the installed version as its predecessor.
-    let result = updater::check_for_update_with(&fetcher, opts, "0.0.1").await;
+    let result = updater::check_for_update(&fetcher, opts, "0.0.1").await;
 
     let err = result.expect_err("expected verifier to fail at verify-ci with garbage bundle");
     let msg = format!("{err}");
@@ -96,7 +96,7 @@ async fn fixtures_fetcher_no_update_when_version_not_newer() {
 
     // Same version as the fixture ⇒ no update; verifier returns Ok(None)
     // *before* touching any of the bogus manifest/bundle bytes.
-    let summary = updater::check_for_update_with(&fetcher, opts, "9.9.9")
+    let summary = updater::check_for_update(&fetcher, opts, "9.9.9")
         .await
         .expect("same-version path should be Ok(None)");
     assert!(summary.is_none());
@@ -111,7 +111,7 @@ async fn fixtures_fetcher_finds_no_update_when_release_json_missing() {
     let fetcher = Fetcher::fixtures(dir.path());
     let opts = VerifyOptions::default();
 
-    let summary = updater::check_for_update_with(&fetcher, opts, "0.0.1")
+    let summary = updater::check_for_update(&fetcher, opts, "0.0.1")
         .await
         .expect("a missing release.json is no release, not a failure");
     assert!(summary.is_none());

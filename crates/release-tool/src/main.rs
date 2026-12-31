@@ -6,12 +6,13 @@
 //!
 //! 1. `release-tool verify <tag>` identifies the release from its CI-signed
 //!    `artifact-manifest.json`, checks CI's signature against this build's
-//!    pin, requires the manifest regenerated in the release checkout to
-//!    equal it byte for byte, and checks this build is the one to attest
-//!    it.
+//!    pin, requires it to equal the manifest committed at the tag byte
+//!    for byte, and checks this build is the one to attest it.
 //!
-//! 2. `release-tool attest <tag>` does the same, then walks every claim in
-//!    the templates this build carries. Each claim requires typing `yes`.
+//! 2. `release-tool attest <tag>` asks for the SHA-256 of the manifest the
+//!    attestant's own build produced, does the same checks, refuses a hash
+//!    other than the published manifest's, then walks every claim in the
+//!    templates this build carries. Each claim requires typing `yes`.
 //!    On full affirmation it signs the attestation with both attestant
 //!    keys: the ECDSA P-384 key through `cosign sign-blob --key <ref>` (a
 //!    local PEM, a PKCS#11 URI for a YubiKey/SmartCard, or a KMS URI),
@@ -70,9 +71,9 @@ struct Cli {
     #[arg(long, global = true, env = "EIDOLA_RELEASE_REPO")]
     repo: Option<String>,
 
-    /// The checkout of the release's tag, holding the
-    /// `artifact-manifest.json` regenerated from it (default: the current
-    /// directory). Read by `verify` and `attest`.
+    /// The checkout of the release's tag, holding its committed
+    /// `artifact-manifest.json` (default: the current directory). Read by
+    /// `verify` and `attest`.
     #[arg(long, global = true)]
     release_checkout: Option<PathBuf>,
 

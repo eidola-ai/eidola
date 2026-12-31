@@ -44,7 +44,7 @@ cp "$EXECUTABLE" "$APP_DIR/Contents/MacOS/EidolaNotepad"
 # The Info.plist, with the workspace version in place of its 0.0.0
 # placeholder.
 PLIST="$REPO_ROOT/crates/eidola-notepad/Support/Info.plist"
-VERSION="$(python3 "$REPO_ROOT/scripts/workspace-version.py")"
+VERSION="$(python3 -I "$REPO_ROOT/scripts/workspace-version.py")"
 grep -q '<string>0.0.0</string>' "$PLIST" || { echo "error: $PLIST has no 0.0.0 placeholder" >&2; exit 1; }
 sed "s|<string>0\.0\.0</string>|<string>$VERSION</string>|g" "$PLIST" >"$APP_DIR/Contents/Info.plist"
 

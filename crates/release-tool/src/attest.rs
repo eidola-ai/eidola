@@ -14,6 +14,12 @@
 //! signature in Rekor and writes a Sigstore Bundle v0.3, and with its
 //! ML-DSA-87 key file in process, as a detached signature.
 //!
+//! The attestant first enters the SHA-256 of the manifest their own build
+//! produced, before the tool has shown the published one, and the two must
+//! match. The build can have run on another machine, so the tool takes the
+//! attestant's word for where the hash came from: the signed claim is that
+//! statement. Without a hash, `manifest_reproduced` can only be skipped.
+//!
 //! Before any claim is shown, both keys must be the two halves of one
 //! attestant the clients checking this release pin, and the ML-DSA key
 //! must unseal. Every signature is checked against the pinned keys before
@@ -38,8 +44,8 @@ mod signing;
 
 pub struct Args {
     /// The attestant's checkout of the release's tag. The tool reads only
-    /// the `artifact-manifest.json` regenerated there, and writes a dry
-    /// run under its `target/`.
+    /// the `artifact-manifest.json` committed there, and writes a dry run
+    /// under its `target/`.
     pub release_checkout: PathBuf,
     pub repo: String,
     pub tag: String,
@@ -85,6 +91,16 @@ pub fn run(args: Args) -> Result<()> {
         println!();
         println!("DRY RUN: nothing will be affirmed, signed or uploaded.");
     }
+    // Ask before anything below prints the published hash. A resumed run
+    // has its claims signed already.
+    let reproduced = if args.resume {
+        None
+    } else if args.dry_run {
+        println!("The SHA-256 of the manifest your own build produced would be asked for here.");
+        None
+    } else {
+        ask_reproduced_manifest(&mut io::stdin().lock(), &args.tag)?
+    };
     let release = crate::release::identify(
         &args.repo,
         &args.tag,
@@ -93,6 +109,10 @@ pub fn run(args: Args) -> Result<()> {
     let git_commit = &release.git_commit;
     let previous = &release.fields.previous_release;
     let artifact_manifest_sha256 = &release.manifest_sha256;
+    if let Some(reproduced) = &reproduced {
+        check_reproduced_manifest(reproduced, artifact_manifest_sha256)?;
+        println!("  ✓ The manifest hash you entered matches the published manifest");
+    }
     if !args.resume {
         println!("  Check both commits against `release-verify` before affirming the claims.");
     }
@@ -210,7 +230,14 @@ pub fn run(args: Args) -> Result<()> {
             if seen.contains(&signer.attestant.ecdsa_p384_fingerprint()) {
                 bail!("this key already attested under a different id");
             }
-            let paths = attest_claims(&args, &release, index.clone(), &signer, tmp.path())?;
+            let paths = attest_claims(
+                &args,
+                &release,
+                index.clone(),
+                &signer,
+                reproduced.is_some() || args.dry_run,
+                tmp.path(),
+            )?;
             contents.record(&args.attestant_id, &fs::read(&paths[0])?)?;
             if !args.dry_run {
                 println!("\n== Uploading the attestation and signatures ==");
@@ -459,6 +486,7 @@ fn open_signer(args: &Args) -> Result<Signer<'_>> {
 }
 
 const NON_WEAKENING: &str = "privacy_guarantees_not_weakened";
+const REPRODUCED: &str = "manifest_reproduced";
 
 /// A previously uploaded document must be held to the same decision as
 /// the prompt. Otherwise resumption or direct publication could bypass it.
@@ -485,6 +513,7 @@ fn attest_claims(
     release: &crate::release::Release,
     mut index: eidola_attestation::ReleaseIndex,
     signer: &Signer<'_>,
+    reproduced: bool,
     dir: &Path,
 ) -> Result<[PathBuf; 3]> {
     let release_version = &index.version;
@@ -577,14 +606,17 @@ If you are uncertain whether you can attest truthfully or whether you are permit
         );
         let bootstrap_break = release.fields.is_bootstrap() && claim_id == NON_WEAKENING;
         let depends_on_skipped = skipped.contains_key("diff_reviewed") && depends_on_review;
-        if bootstrap_break {
+        let not_reproduced = claim_id == REPRODUCED && !reproduced;
+        if not_reproduced {
+            println!("You did not enter the manifest hash your own build produced.");
+        } else if bootstrap_break {
             println!(
                 "The review and disclosure guarantees are weaker than in v0.1.1. The release notes must disclose the change."
             );
         } else if depends_on_skipped {
             println!("This claim depends on the review you skipped.");
         }
-        let must_skip = bootstrap_break || depends_on_skipped;
+        let must_skip = not_reproduced || bootstrap_break || depends_on_skipped;
         let answer = if args.dry_run {
             if must_skip {
                 ClaimAnswer::Skip(None)
@@ -809,6 +841,44 @@ fn print_quoted(s: &str) {
     }
 }
 
+/// The SHA-256 of the manifest the attestant's own build produced, or
+/// `None` when they skip it. Anything else aborts.
+fn ask_reproduced_manifest(reader: &mut impl BufRead, tag: &str) -> Result<Option<String>> {
+    println!("\n== Your reproduction ==");
+    println!(
+        "Enter the SHA-256 of the artifact-manifest.json your own build of {tag}'s source produced."
+    );
+    println!("To build it, on this machine or another you exclusively control, run");
+    println!("  just release-reproduce {tag}");
+    println!("A hash that only CI has produced is not a reproduction.");
+    print!("> Manifest SHA-256, or 'skip' to leave `{REPRODUCED}` out: ");
+    io::stdout().flush()?;
+    let mut input = String::new();
+    reader.read_line(&mut input)?;
+    if !input.ends_with('\n') {
+        bail!("attestation aborted");
+    }
+    let input = input.trim().to_ascii_lowercase();
+    if input == "skip" {
+        return Ok(None);
+    }
+    if input.len() != 64 || !input.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("expected a SHA-256 of 64 hex characters or 'skip'. Nothing was signed.");
+    }
+    Ok(Some(input))
+}
+
+fn check_reproduced_manifest(reproduced: &str, published: &str) -> Result<()> {
+    if reproduced != published {
+        bail!(
+            "your build's manifest is sha256 {reproduced}, but the published one is {published}. \
+             Check that you built the source this tag names. If you did, the release does not \
+             reproduce: do not attest it. Nothing was signed."
+        );
+    }
+    Ok(())
+}
+
 #[derive(Debug, PartialEq)]
 enum ClaimAnswer {
     Affirm,
@@ -928,6 +998,30 @@ fn skipping_requires_two_explicit_answers_even_for_a_dependent_claim() {
     let fallback = omission_detail(None);
     assert_eq!(fallback, "No note provided.");
     assert_ne!(omission_detail(Some(&fallback)), fallback);
+}
+
+#[test]
+fn a_reproduction_is_a_hash_or_an_explicit_skip() {
+    let ask = |input: &str| ask_reproduced_manifest(&mut input.as_bytes(), "v0.1.2");
+    let hash = "0123456789abcdef".repeat(4);
+    assert_eq!(ask(&format!("{hash}\n")).unwrap(), Some(hash.clone()));
+    assert_eq!(
+        ask(&format!("  {}\n", hash.to_uppercase())).unwrap(),
+        Some(hash.clone())
+    );
+    assert_eq!(ask("skip\n").unwrap(), None);
+    for input in ["", "\n", "yes\n", "abort\n", "skip", &hash, &hash[1..]] {
+        assert!(ask(input).is_err(), "{input:?}");
+    }
+    assert!(ask(&format!("{}\n", &hash[1..])).is_err());
+    assert!(ask(&format!("g{}\n", &hash[1..])).is_err());
+
+    check_reproduced_manifest(&hash, &hash).unwrap();
+    assert!(check_reproduced_manifest(&hash, &"0".repeat(64)).is_err());
+    // The claim the skip withholds is one the templates carry.
+    let templates =
+        eidola_attestation::load_from_str(trust_root::ATTESTATION_TEMPLATES_JSON).unwrap();
+    assert!(templates.claims.contains_key(REPRODUCED));
 }
 
 #[test]

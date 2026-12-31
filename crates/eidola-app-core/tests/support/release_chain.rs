@@ -13,8 +13,39 @@ use eidola_app_core::updater::{ReleaseIndex, ReleasePins};
 use eidola_attestation::attestant_keys::{
     ATTESTATION_CONTEXT, AttestantKeys, RELEASE_STATEMENT_CONTEXT,
 };
+use eidola_attestation::trust_shapes::ReleaseContents;
+use eidola_attestation::update_policy::{ATTESTATION_SCHEMA, RELEASE_SCHEMA};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256, Sha384};
+use std::sync::LazyLock;
+
+/// The captured v0.0.8 manifest and an attestation of it by the local
+/// attestant, in the shape clients read: the manifest also names the
+/// privacy document the attestation speaks of.
+static V0_0_8: LazyLock<(Vec<u8>, Vec<u8>)> = LazyLock::new(|| {
+    let captured = include_bytes!("../fixtures/v0.0.8/artifact-manifest.json");
+    let attestation = include_str!("../fixtures/v0.0.8/attestation-throwaway.json");
+    let mut manifest: Value = serde_json::from_slice(captured).unwrap();
+    let document: Value = serde_json::from_str(attestation).unwrap();
+    manifest["privacy_guarantees_sha256"] = document["privacy_guarantees_doc_sha256"].clone();
+    let manifest = serde_json::to_vec_pretty(&manifest).unwrap();
+    let attestation = attestation.replace(
+        &hex::encode(Sha256::digest(captured)),
+        &hex::encode(Sha256::digest(&manifest)),
+    );
+    assert_eq!(document["schema_version"], ATTESTATION_SCHEMA);
+    (manifest, attestation.into_bytes())
+});
+
+pub fn fixture_manifest() -> &'static [u8] {
+    &V0_0_8.0
+}
+
+/// An attestation of the v0.0.8 release, naming the sha256 of
+/// [`fixture_manifest`] and the local attestant's P-384 key.
+pub fn fixture_attestation() -> &'static [u8] {
+    &V0_0_8.1
+}
 
 /// One signed statement: the Sigstore bundle of the P-384 signature, and
 /// the detached ML-DSA-87 signature.
@@ -92,24 +123,31 @@ pub fn pin(pins: &mut ReleasePins) {
     pins.test_fulcio_root = Some(fulcio_root_der());
 }
 
-/// Raise a release index to the current schema: an artifacts index, a
-/// transition, release signatures at `signature_url` and
+/// Raise a release index to the current schema: notes, an artifacts index, a
+/// transition whose inventory is `attestations`, release signatures at `signature_url` and
 /// `ml_dsa_signature_url`, and each attestation's ML-DSA-87 signature
 /// beside its bundle (`….bundle.json` → `….ml-dsa-87.sig`).
 pub fn upgrade(
     index: &mut Value,
     manifest: &[u8],
+    attestations: &[(&str, &[u8])],
     signature_url: String,
     ml_dsa_signature_url: String,
 ) {
     let policy = ReleasePins::embedded().update_policy_sha256;
-    // These fixtures predate the signed notes and inventory.
-    index["schema_version"] = 5.into();
+    let notes = "Fixture release.\n";
+    let mut contents = ReleaseContents::new(notes).unwrap();
+    for (id, document) in attestations {
+        contents.record(id, document).unwrap();
+    }
+    index["schema_version"] = RELEASE_SCHEMA.into();
+    index["release_notes"] = notes.into();
     index["artifacts"] = json!({});
     index["transition"] = json!({
         "artifact_manifest_sha256": hex::encode(Sha256::digest(manifest)),
         "required_policy_sha256": policy,
         "installed_policy_sha256": policy,
+        "contents": contents,
     });
     index["release_signatures"] = json!([{
         "url": signature_url,

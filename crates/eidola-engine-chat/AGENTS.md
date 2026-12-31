@@ -22,7 +22,7 @@ Prompt rendering, tokenization, and streaming output parsing (`reasoning_content
 - Pure-Rust `tokenizers` (`fancy-regex`, no Oniguruma) built with **`without_word_cache`** so BPE merges never retain prompt words in heap memory (`tests/tokenizer_memory.rs`).
 - Hole-free `vocab_size()` (MiMo 151,675; DeepSeek 129,280; Qwen3.8 248,077; Qwen3.5 248,070) is `sampleable_vocab_size`; IDs past it return `ChatError::UnknownToken`.
 - **MiMo:** call `ChatInput::normalize_tool_call_arguments` before render.
-- **DeepSeek-V4.1:** code encoder (`src/deepseek/encoding.rs`), attaches `tools` to leading system turn, refuses images (`UnsupportedContent`), allows `｜DSML｜` self-overlap only, builds 99,092-class Engram map (`compressed_vocab`).
+- **DeepSeek-V4.1:** code encoder (`src/deepseek/encoding.rs`), attaches `tools` to leading system turn, refuses images (`UnsupportedContent`), encodes the vision grounding markers as text even in assistant history (the reference's `tokenize_prompt` keeps them there), allows `｜DSML｜` self-overlap only, builds 99,092-class Engram map (`compressed_vocab`).
 - **Qwen3.8:** thinks unless `enable_thinking: false`; keeps reasoning unless `preserve_thinking: false`.
 - **Qwen3.5:** thinks **only** when `enable_thinking: true`; refuses `reasoning_effort`, `preserve_thinking`, `arguments: ""`; drops pre-last-user reasoning; reads inline `</think>`; formats scalars via Python `str()`.
 - **Qwen4:** not a `ChatFormat`; ports `encoding_qwen4.py` (not the compat Jinja) to segments, each tokenized alone (`Qwen4Tokenizer::encode_prompt`: specials only in scaffolding), on a `tiktoken`-exact BPE (`tiktoken.model`, no normalizer; 248,320 ids, all defined). Efforts `xhigh`/`high`/`low`/`off` only; refuses media and array/object tool-call ids. Its `OutputParser` splits at control-token **ids** (never re-encodes text).
@@ -31,8 +31,9 @@ Prompt rendering, tokenization, and streaming output parsing (`reasoning_content
 
 - Parsers never panic, scan linearly, bound recursion (JSON 256, Python 200), are split-invariant, and emit strict JSON `arguments`; unclosed/undeclared tool blocks stay in `content`.
 - `src/args.rs` inverts the template (`parse(render(args)) == args`) for byte-exact KV history; SGLang's lossy rule (`ArgumentTyping::Sglang`) is test-only.
-- **Continuation:** MiMo only (`continue_final_message`), gated by `OutputParser::resumes_exactly_as_tokens`. DeepSeek-V4.1, Qwen3.8, and Qwen3.5 are never continuable (`resumes_exactly` is `false`); nor is Qwen4.
+- **Continuation:** MiMo (template `continue_final_message`) and DeepSeek-V4.1 (`EncodeOptions::continue_final_message`: the continued message verbatim after the generation header, never `</think>` after continued reasoning, never the EOS), gated by `OutputParser::resumes_exactly_as_tokens`, which must also refuse output the format refuses in a message sent back (DeepSeek's image placeholder). `prompt_rules::check` and the encoder must agree on which messages continue (`tests/prompt_rules.rs` in `eidola-server-engine`). Qwen3.8 and Qwen3.5 are never continuable (`resumes_exactly` is `false`); nor is Qwen4.
 - **Qwen4 prefix rule:** the turn-extension rule and snapshot points are in `src/qwen4/mod.rs`, held by `tests/qwen4_prefix.rs`.
+- **DeepSeek-V4.1 prefix rule:** with the reference's `drop_thinking` (no tools, thinking mode) a new user turn extends the last prompt **but its final id** (`<think>` becomes `</think>`), never into the output; tools or chat mode extend prompt and output. Declared prefixes stop below an anchor's last id, so both are served (`tests/deepseek_prefix.rs`).
 
 ## Verification and fixtures
 

@@ -21,10 +21,17 @@ use gpui::{
     TestAppContext, VisualTestContext, point, px, size,
 };
 use gpui_component::Root;
-use gpui_markdown_editor::update::{update, update_readonly};
 use gpui_markdown_editor::{
-    EditorEvent, EditorState, MarkdownEditor, MarkdownEditorState, Selection,
+    EditorEvent, EditorState, EmbedMap, MarkdownEditor, MarkdownEditorState, Selection,
 };
+
+fn update(state: EditorState, event: EditorEvent) -> EditorState {
+    gpui_markdown_editor::update::update(state, event, &EmbedMap::default())
+}
+
+fn update_readonly(state: EditorState, event: EditorEvent) -> EditorState {
+    gpui_markdown_editor::update::update_readonly(state, event, &EmbedMap::default())
+}
 
 /// Markdown a model plausibly produces that the editable pipeline would
 /// rewrite on the very first event: a table (lone `\n` between pipe rows), a
@@ -187,7 +194,6 @@ fn update_readonly_preserves_the_buffer_where_update_normalizes() {
     let state = EditorState {
         markdown: raw.to_string(),
         selection: Selection::Cursor(0),
-        ..Default::default()
     };
     let editable = update(
         state.clone(),
@@ -215,7 +221,6 @@ fn editable_pipeline_no_longer_rewrites_tables() {
     let state = EditorState {
         markdown: raw.to_string(),
         selection: Selection::Cursor(0),
-        ..Default::default()
     };
     let editable = update(
         state.clone(),
@@ -233,7 +238,6 @@ fn update_readonly_refuses_document_mutations_wholesale() {
     let state = EditorState {
         markdown: raw.to_string(),
         selection: Selection::Range { anchor: 0, head: 4 },
-        ..Default::default()
     };
     let next = update_readonly(state, EditorEvent::DeleteBackward);
     assert_eq!(next.markdown, raw);
@@ -541,7 +545,7 @@ fn a_loose_task_item_is_a_task() {
         .collect();
     assert_eq!(tasks, vec![Some(false), Some(true)]);
     // …and its `[ ] ` bytes are the checkbox, not text.
-    let spec = gpui_markdown_editor::render::render_readonly(&state, &tree);
+    let spec = gpui_markdown_editor::render::render_readonly(&state, &tree, &EmbedMap::default());
     let one = markdown.find("one").unwrap();
     let block = spec
         .blocks

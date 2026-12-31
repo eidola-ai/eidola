@@ -1492,21 +1492,6 @@ pub struct ReferenceSpec {
     pub annotation: Option<String>,
 }
 
-/// A reference the **turn machinery** attaches to a turn, rather than one a
-/// model asked for: the passage is rendered into that turn's context, and the
-/// same spec becomes a `relation='reference'` edge on the `inference` the turn
-/// persists.
-///
-/// The two halves are one thing on purpose. A model cannot be asked to report
-/// on a passage it was never shown, and a report whose passage is not attached
-/// leaves the next reader — human or model — with prose about material they
-/// cannot reach. Attaching it *mechanically* is also what keeps the edge
-/// honest: it names a concrete generation the driver read, never one the model
-/// guessed at, and the model has no way to write an edge at all.
-///
-/// Ordinals are positional — `1..=N` in supplied order, ordinal 0 being the
-/// reply edge's reserved slot — exactly as they are for
-/// [`AppCore::post_with_references`].
 /// What the turn machinery is imposing on a turn, beyond the ordinary contract
 /// a consumer's ask gets. Empty for every turn a consumer asked for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1548,6 +1533,21 @@ pub(crate) enum AttachmentOrigin {
     Replicated,
 }
 
+/// A reference the **turn machinery** attaches to a turn, rather than one a
+/// model asked for: the passage is rendered into that turn's context, and the
+/// same spec becomes a `relation='reference'` edge on the `inference` the turn
+/// persists.
+///
+/// The two halves are one thing on purpose. A model cannot be asked to report
+/// on a passage it was never shown, and a report whose passage is not attached
+/// leaves the next reader — human or model — with prose about material they
+/// cannot reach. Attaching it *mechanically* is also what keeps the edge
+/// honest: it names a concrete generation the driver read, never one the model
+/// guessed at, and the model has no way to write an edge at all.
+///
+/// Ordinals are positional — `1..=N` in supplied order, ordinal 0 being the
+/// reply edge's reserved slot — exactly as they are for
+/// [`AppCore::post_with_references`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AttachedReference {
     /// The edge's ordinal within the answering post — the shared key
@@ -3017,9 +3017,6 @@ struct Inner {
     /// test can drive a second configuration write into that window.
     #[cfg(feature = "test-support")]
     backend_config_pause: Mutex<Option<std::time::Duration>>,
-    /// Serializes background branch-summary passes (see [`summaries`]). One
-    /// pass at a time, and each re-reads the cache inside the gate, so a burst
-    /// of posts collapses into one generation per branch.
     /// Whether this process drives agent-spawned sub-spaces (see
     /// [`AppCore::start_subspace_driver`]). **Off by default**, like every
     /// other agentic capability here: a room with no window still takes real,
@@ -3171,6 +3168,9 @@ struct Inner {
     /// [`AppCore::test_fail_next_anchor_lookups`].
     #[cfg(feature = "test-support")]
     anchor_lookup_faults: std::sync::atomic::AtomicU32,
+    /// Serializes background branch-summary passes (see [`summaries`]). One
+    /// pass at a time, and each re-reads the cache inside the gate, so a burst
+    /// of posts collapses into one generation per branch.
     summary_gate: tokio::sync::Mutex<()>,
     /// Orders archival against summary request startup and walk claims. Readers
     /// recheck the row under this gate; archival holds the writer through commit
@@ -7013,20 +7013,6 @@ impl Inner {
         Ok(())
     }
 
-    /// Resolve the agent participant an inference should be recorded against
-    /// **from a model string** — the model-picker **compatibility path** for
-    /// `TurnSelector::Model` (the CLI/GUI flow until the wave-3 GUI selects
-    /// participants directly). Reuses the space's existing agent (a space-owned
-    /// instance from the template, or a referenced global) whose **effective**
-    /// `model_ref` matches the (canonicalized) selection, returning its
-    /// `(id, scope, effective system_prompt)`; if no member matches the picked
-    /// model, mints a fresh **space-owned** agent for it (scope `'space'`,
-    /// `owner_space_id` = this space; ownership implies membership, so no
-    /// reference row) with no system prompt and returns it.
-    ///
-    /// This is what keeps a plain model pick working while turns are
-    /// participant-aware: an explicit participant never routes here (its config
-    /// is read directly in `prepare_turn`); only `TurnSelector::Model` does.
     /// The space's agent answering with `canonical_model`, without minting
     /// one: the half of [`Self::resolve_or_mint_agent_by_model`] that only
     /// reads.
@@ -7053,6 +7039,19 @@ impl Inner {
         Ok(None)
     }
 
+    /// Resolve the agent participant an inference should be recorded against
+    /// **from a model string** — the model-picker **compatibility path** for
+    /// `TurnSelector::Model`. Reuses the space's existing agent (a space-owned
+    /// instance from the template, or a referenced global) whose **effective**
+    /// `model_ref` matches the (canonicalized) selection, returning its
+    /// `(id, scope, effective system_prompt)`; if no member matches the picked
+    /// model, mints a fresh **space-owned** agent for it (scope `'space'`,
+    /// `owner_space_id` = this space; ownership implies membership, so no
+    /// reference row) with no system prompt and returns it.
+    ///
+    /// This is what keeps a plain model pick working while turns are
+    /// participant-aware: an explicit participant never routes here (its config
+    /// is read directly in `prepare_turn`); only `TurnSelector::Model` does.
     async fn resolve_or_mint_agent_by_model(
         &self,
         conn: &turso::Connection,
@@ -9712,13 +9711,6 @@ impl Inner {
         Ok(())
     }
 
-    /// Drive an agent response *turn* against an already-persisted space — the
-    /// request side of the save-vs-request split. The user turn must already
-    /// exist (via `post`); `run_turn` provisions a credential, assembles context
-    /// from the space's current generations, calls the model, persists the
-    /// inference + request rows, and reconciles the refund.
-    ///
-    /// `target_action_id` + `mode` decide how the response attaches:
     /// The shared preparation of a turn — everything before the HTTP request
     /// fires, identical for the blocking and streaming transports: attested
     /// client + model catalog, space/participant validation, the thread
@@ -10197,13 +10189,16 @@ impl Inner {
             .and_then(|p| p.seed);
         let space_id = space_id.to_string();
         // The responding participant's reasoning setting, on a route that
-        // takes one; it rides every request of the turn, continuations
-        // included, so a continued answer keeps the setting it began under.
-        let reasoning_effort = match route_architecture {
-            Some(_) => db::get_participant(&db_conn, &model_participant_id)
+        // takes one; it rides every request of the turn. **A continuation
+        // carries the setting its answer began under instead** — the one the
+        // request it extends sent, from the Record (`continuation_basis`) — so
+        // a setting changed since cannot re-render the prompt it continues.
+        let reasoning_effort = match (&continuation_basis, route_architecture) {
+            (Some(basis), _) => basis.reasoning_effort,
+            (None, Some(_)) => db::get_participant(&db_conn, &model_participant_id)
                 .await?
                 .and_then(|p| p.reasoning_effort),
-            None => None,
+            (None, None) => None,
         };
 
         // ---- The turn's participant snapshot (task 64) --------------------
@@ -11419,6 +11414,13 @@ impl Inner {
             && rejects_tools_field(err)
     }
 
+    /// Drive an agent response *turn* against an already-persisted space — the
+    /// request side of the save-vs-request split. The user turn must already
+    /// exist (via `post`); `run_turn` provisions a credential, assembles context
+    /// from the space's current generations, calls the model, persists the
+    /// inference + request rows, and reconciles the refund.
+    ///
+    /// `target_action_id` + `mode` decide how the response attaches:
     /// `Reply` → a new child item replying to the target; `Revise` → a new
     /// generation of the target's item (regenerate / agent edit).
     ///
@@ -19139,16 +19141,6 @@ struct Exchange {
     record_id: Option<String>,
 }
 
-// ============================================================================
-// Refund processing helpers
-// ============================================================================
-
-/// Extract a refund token from a JSON object and store the resulting credential.
-///
-/// `refund_obj` is the one element of a server response's `refunds` (either a chat
-/// completion or the recovery endpoint). Returns `true` if the credential was
-/// successfully stored.
-#[allow(clippy::too_many_arguments)]
 /// The shared preparation of a turn, built by [`Inner::prepare_turn`]:
 /// the attested client, the thread attach plan, the assembled upstream
 /// context, and the in-flight spend (proof + pending refund). The blocking
@@ -19225,7 +19217,8 @@ struct TurnPrep {
     prompt_format: Option<eidola_common::prompt_rules::PromptFormat>,
     /// The responding participant's `reasoning_effort`, sent on every request
     /// of the turn; `None` where it set none, or the route's model names no
-    /// prompt format.
+    /// prompt format. A continuation's is the one the request it extends sent
+    /// ([`ContinuationBasis::reasoning_effort`]).
     reasoning_effort: Option<ReasoningEffort>,
     /// The ceiling on the current request. Paid turns recalculate it each
     /// round using [`ladder_ceiling`] or [`whole_limit_ceiling`]. Other routes
@@ -20090,13 +20083,16 @@ impl TurnPrep {
         body
     }
 
-    /// The `reasoning_effort` this round's request carries: the responding
-    /// participant's, except where it cannot apply.
+    /// The `reasoning_effort` this round's request carries: the turn's
+    /// ([`Self::reasoning_effort`]), except where it cannot apply.
     fn sent_reasoning_effort(&self) -> Option<serde_json::Value> {
-        // A continuation renders no setting (its prompt ends inside the final
-        // message), and its node refuses one that turns reasoning off while
-        // the reasoning is what is continued: an answer begun under another
-        // setting is continued without it.
+        // A continuation carries the setting its answer began under: MiMo's
+        // template renders none on a continuation (its prompt ends inside the
+        // final message), while DeepSeek's encoder still picks the generation
+        // header by it. Either node refuses one that turns reasoning off while
+        // the reasoning is what is continued. An answer begun with reasoning
+        // off should have none to continue; where a server gave some anyway,
+        // its continuation is sent without a setting.
         let continues_reasoning = self.continuation.as_ref().map(|c| c.field)
             == Some(eidola_common::engine_protocol::ContinueField::ReasoningContent);
         self.reasoning_effort
@@ -20256,12 +20252,6 @@ impl TurnPrep {
         })
     }
 
-    /// The text a round writes: its reasoning and answer, or — for the round
-    /// that answers a continuation — the continued answer, the target's text
-    /// followed by the round's. Taking the continuation is what makes it this
-    /// round's alone: its partial message leaves `messages` with it, so a tool
-    /// round that follows replays its call with this text as its narration, as
-    /// any tool round does, and the round after that is an ordinary request.
     /// Whether this round's request continues an answer already begun (rather
     /// than reasoning, or nothing), so its content is the rest of that answer.
     fn continues_an_answer(&self) -> bool {
@@ -20270,6 +20260,12 @@ impl TurnPrep {
             .is_some_and(|c| c.field == ContinueField::Content)
     }
 
+    /// The text a round writes: its reasoning and answer, or — for the round
+    /// that answers a continuation — the continued answer, the target's text
+    /// followed by the round's. Taking the continuation is what makes it this
+    /// round's alone: its partial message leaves `messages` with it, so a tool
+    /// round that follows replays its call with this text as its narration, as
+    /// any tool round does, and the round after that is an ordinary request.
     fn round_text(&mut self, reasoning: &str, content: &str) -> (String, String) {
         match self.continuation.take() {
             None => (reasoning.to_string(), content.to_string()),
@@ -20650,25 +20646,6 @@ impl TurnPrep {
         }
     }
 
-    /// Persist one **tool round**: the model's tool-requesting output as a
-    /// `tool_call` action (with its raw request row) and, when the loop goes on
-    /// to execute them, the harness's answers as a `tool_result` action.
-    ///
-    /// Threading: both hang off `trace_reply_to` — the post the turn answers
-    /// for the first round, then the previous round's `tool_result`. They are
-    /// deliberately *not* children of the inference (which may never exist:
-    /// the round cap and the budget gate both end turns without one), and
-    /// because `get_space_tree` keeps only post-bearing action types the whole
-    /// chain collapses out of the rendered thread for free while staying fully
-    /// resolvable in the Record.
-    ///
-    /// Content blocks, in reading order: the round's `thinking` and `text`
-    /// output when the model produced any alongside its calls, then one
-    /// `tool_use` block per call (`tool_name` + `tool_call_id` + the call's
-    /// arguments text in `data`, [`canonical_arguments`]).
-    /// One transaction, like every other multi-statement action writer (the
-    /// `persist_turn` rationale): the intermediate states are then not
-    /// something any reader — or a crash — can keep.
     /// Record the weights hash the turn resolved to on `action_id`, inside the
     /// action's own transaction (`db::set_action_model_sha256`), and note
     /// when it **moves** the participant's last recorded hash in this space
@@ -20717,6 +20694,25 @@ impl TurnPrep {
         }
     }
 
+    /// Persist one **tool round**: the model's tool-requesting output as a
+    /// `tool_call` action (with its raw request row) and, when the loop goes on
+    /// to execute them, the harness's answers as a `tool_result` action.
+    ///
+    /// Threading: both hang off `trace_reply_to` — the post the turn answers
+    /// for the first round, then the previous round's `tool_result`. They are
+    /// deliberately *not* children of the inference (which may never exist:
+    /// the round cap and the budget gate both end turns without one), and
+    /// because `get_space_tree` keeps only post-bearing action types the whole
+    /// chain collapses out of the rendered thread for free while staying fully
+    /// resolvable in the Record.
+    ///
+    /// Content blocks, in reading order: the round's `thinking` and `text`
+    /// output when the model produced any alongside its calls, then one
+    /// `tool_use` block per call (`tool_name` + `tool_call_id` + the call's
+    /// arguments text in `data`, [`canonical_arguments`]).
+    /// One transaction, like every other multi-statement action writer (the
+    /// `persist_turn` rationale): the intermediate states are then not
+    /// something any reader — or a crash — can keep.
     #[allow(clippy::too_many_arguments)]
     async fn persist_tool_call_action(
         &mut self,
@@ -21338,6 +21334,10 @@ impl TurnPrep {
         Ok(Some(inference_action_id))
     }
 }
+
+// ============================================================================
+// Refund processing helpers
+// ============================================================================
 
 /// Apply a refund object to one pending input: decode + verify the refund
 /// against the input's spend proof and write the successor credential,
@@ -23043,27 +23043,6 @@ fn reference_block(
     out
 }
 
-/// Every reference edge of `action_id`, keyed by ordinal, rendered for a reader
-/// holding `thread` — the turn's snapshot, which is what its navigation tools
-/// answer from and therefore the one authority on which references may be named
-/// by handle. That holds even when the post being rendered was followed into
-/// another space: only this snapshot's handles resolve.
-///
-/// The edge row answers the rest: what the edge carries, by the quotable rule
-/// ([`db::ReferenceEdgeRow::is_quotable`]) plus whether it named a range at
-/// all, and — for an unaddressable target only — the author's label as the
-/// source space writes it. The quotable rule is **re-applied** rather than
-/// assumed: this path needs no tool call and no membership, so whatever it
-/// resolves goes straight into the next reader's context.
-///
-/// **The edges themselves stay a database read on purpose.** A snapshot node
-/// carries its own references, so reading them from `thread` would look like
-/// one fewer round trip — but the question here is what *this exact
-/// generation* quotes, and a context row naming a generation the snapshot no
-/// longer has (an edit landing between the two reads) would then contribute no
-/// references at all. Splitting it this way degrades in the safe direction
-/// instead: the passages always travel, and only their naming falls back to
-/// "elsewhere".
 /// Batch-expand `{{ embed N }}` markers and unembedded reference footnote
 /// blocks across upstream context rows.
 async fn expand_context_embeds_rows(
@@ -23120,6 +23099,27 @@ async fn expand_context_embeds_rows(
     Ok(rows)
 }
 
+/// Every reference edge of `action_id`, keyed by ordinal, rendered for a reader
+/// holding `thread` — the turn's snapshot, which is what its navigation tools
+/// answer from and therefore the one authority on which references may be named
+/// by handle. That holds even when the post being rendered was followed into
+/// another space: only this snapshot's handles resolve.
+///
+/// The edge row answers the rest: what the edge carries, by the quotable rule
+/// ([`db::ReferenceEdgeRow::is_quotable`]) plus whether it named a range at
+/// all, and — for an unaddressable target only — the author's label as the
+/// source space writes it. The quotable rule is **re-applied** rather than
+/// assumed: this path needs no tool call and no membership, so whatever it
+/// resolves goes straight into the next reader's context.
+///
+/// **The edges themselves stay a database read on purpose.** A snapshot node
+/// carries its own references, so reading them from `thread` would look like
+/// one fewer round trip — but the question here is what *this exact
+/// generation* quotes, and a context row naming a generation the snapshot no
+/// longer has (an edit landing between the two reads) would then contribute no
+/// references at all. Splitting it this way degrades in the safe direction
+/// instead: the passages always travel, and only their naming falls back to
+/// "elsewhere".
 pub(crate) async fn reference_entries(
     conn: &turso::Connection,
     thread: &ThreadSnapshot,
@@ -23876,6 +23876,13 @@ struct ContinuationBasis {
     /// continuation.
     messages: Vec<serde_json::Value>,
     tools: Vec<serde_json::Value>,
+    /// The `reasoning_effort` that request carried, `None` where it carried
+    /// none. A format may render the setting even on a continuation
+    /// (DeepSeek-V4.1's encoder picks the generation header and keeps or drops
+    /// the reasoning by it), so the continuation sends this one, not the
+    /// author's setting now: its prompt must extend the one the answer was
+    /// written to.
+    reasoning_effort: Option<ReasoningEffort>,
     /// The actions that request's context assembly was fed, in order.
     context_action_ids: Vec<String>,
 }
@@ -23895,9 +23902,13 @@ struct ContinuationBasis {
 /// generation as a partial message. Rebuilt from the conversation as it stands
 /// now instead, an edit to a post the answer was written to, or to the
 /// author's charter, would have the model continue an answer to one prompt
-/// while reading another, and lose the prefix the engine cached for it. A body
-/// the Record kept only part of (past its retention cap) does not parse, and
-/// that generation is not continuable.
+/// while reading another, and lose the prefix the engine cached for it. The
+/// same holds for its thinking setting: the request's own `reasoning_effort`
+/// is restored, not the author's current one. A body the Record kept only part
+/// of (past its retention cap) does not parse, and one whose thinking setting
+/// this client would not send again (an `enable_thinking`, which it never
+/// writes, or an effort it does not know) cannot be restored: that generation
+/// is not continuable.
 async fn continuation_basis(
     conn: &turso::Connection,
     space_id: &str,
@@ -23951,6 +23962,9 @@ async fn continuation_basis(
         .and_then(|t| t.as_array())
         .cloned()
         .unwrap_or_default();
+    let Some(reasoning_effort) = recorded_reasoning_effort(&sent) else {
+        return Ok(None);
+    };
     let context_action_ids = db::context_assembly_actions(conn, action_id).await?;
     Ok(Some(ContinuationBasis {
         participant_id: source.participant_id,
@@ -23959,13 +23973,65 @@ async fn continuation_basis(
         text: source.text,
         messages,
         tools,
+        reasoning_effort,
         context_action_ids,
     }))
+}
+
+/// The `reasoning_effort` a recorded request body carried, `Some(None)` where
+/// it carried none — read as the prefix cache reads a body's settings, a
+/// `null` member being one left out — or `None` where its thinking setting is
+/// not one this client would send again: an `enable_thinking` (which it never
+/// writes) or an effort it does not know.
+fn recorded_reasoning_effort(sent: &serde_json::Value) -> Option<Option<ReasoningEffort>> {
+    let settings = prefix_cache::PromptSettings::of(sent);
+    if settings.enable_thinking.is_some() {
+        return None;
+    }
+    match settings.reasoning_effort {
+        None => Some(None),
+        Some(effort) => effort.as_str().and_then(ReasoningEffort::parse).map(Some),
+    }
 }
 
 #[cfg(test)]
 mod ceiling_and_continuation_tests {
     use super::*;
+
+    /// A continuation restores the setting its request was sent with, and only
+    /// one this client can send again.
+    #[test]
+    fn a_recorded_reasoning_setting_is_restored_only_where_it_can_be_sent_again() {
+        use serde_json::json;
+        for effort in ReasoningEffort::ALL {
+            assert_eq!(
+                recorded_reasoning_effort(&json!({"reasoning_effort": effort.as_str()})),
+                Some(Some(effort))
+            );
+        }
+        assert_eq!(recorded_reasoning_effort(&json!({})), Some(None));
+        assert_eq!(
+            recorded_reasoning_effort(&json!({"reasoning_effort": null})),
+            Some(None)
+        );
+        assert_eq!(
+            recorded_reasoning_effort(&json!({"enable_thinking": null})),
+            Some(None)
+        );
+        for unrestorable in [
+            json!({"reasoning_effort": "extreme"}),
+            json!({"reasoning_effort": "HIGH"}),
+            json!({"reasoning_effort": 3}),
+            json!({"enable_thinking": true}),
+            json!({"enable_thinking": false, "reasoning_effort": "none"}),
+        ] {
+            assert_eq!(
+                recorded_reasoning_effort(&unrestorable),
+                None,
+                "{unrestorable}"
+            );
+        }
+    }
 
     #[test]
     fn the_ceiling_is_the_declared_output_limit_within_the_window() {
@@ -28325,11 +28391,11 @@ mod tests {
     // Thread map (task 21)
     // -----------------------------------------------------------------
 
-    /// A `PostNode` fixture: only the fields the snapshot reads.
     /// The creation time every synthetic [`tn`] post carries, so a rendering
     /// pinned here can name the stamp it expects: `2026-08-11T14:02:33Z`.
     const TEST_AT: i64 = 1_786_456_953_000;
 
+    /// A `PostNode` fixture: only the fields the snapshot reads.
     fn tn(action: &str, item: &str, parent: Option<&str>, label: &str, text: &str) -> PostNode {
         PostNode {
             action_id: action.to_string(),
@@ -29837,9 +29903,9 @@ mod tests {
             );
         }
 
-        // Continuation: accepted on MiMo-V2.6, refused on all other formats;
-        // turning off reasoning while continuing reasoning_content is refused
-        // even on MiMo-V2.6.
+        // Continuation: accepted on MiMo-V2.6 and DeepSeek-V4.1, refused on
+        // the Qwen formats; turning off reasoning while continuing
+        // reasoning_content is refused on both that accept one.
         let continued = build(
             &[
                 json!({"role": "user", "content": "hi"}),
@@ -29848,25 +29914,45 @@ mod tests {
             &[],
             Some(ContinueField::ReasoningContent),
         );
-        assert!(preflight_eidola_prompt(PromptFormat::MimoV26, &continued).is_ok());
+        for format in [PromptFormat::MimoV26, PromptFormat::DeepSeekV41] {
+            assert!(
+                preflight_eidola_prompt(format, &continued).is_ok(),
+                "{format:?}"
+            );
+            let mut continued_off = continued.clone();
+            continued_off["reasoning_effort"] = json!("none");
+            let err = preflight_eidola_prompt(format, &continued_off)
+                .expect_err("cannot disable reasoning while continuing reasoning_content");
+            assert!(
+                err.to_string().contains("reasoning_effort"),
+                "{format:?}: {err}"
+            );
+        }
         for format in [
             PromptFormat::Qwen35,
             PromptFormat::Qwen38,
             PromptFormat::Qwen4,
-            PromptFormat::DeepSeekV41,
         ] {
-            let err = preflight_eidola_prompt(format, &continued)
-                .expect_err("non-MiMo refuses continuation");
+            let err =
+                preflight_eidola_prompt(format, &continued).expect_err("Qwen refuses continuation");
             assert!(
                 err.to_string().contains("continue_final_message"),
                 "{format:?}: {err}"
             );
         }
-        let mut continued_off = continued.clone();
-        continued_off["reasoning_effort"] = json!("none");
-        let err = preflight_eidola_prompt(PromptFormat::MimoV26, &continued_off)
-            .expect_err("cannot disable reasoning while continuing reasoning_content");
-        assert!(err.to_string().contains("reasoning_effort"), "{err}");
+        // DeepSeek continues only a message right after the turn it opens.
+        let not_after_a_user = build(
+            &[
+                json!({"role": "system", "content": "sys"}),
+                json!({"role": "assistant", "reasoning_content": "thought", "content": ""}),
+            ],
+            &[],
+            Some(ContinueField::ReasoningContent),
+        );
+        assert!(preflight_eidola_prompt(PromptFormat::MimoV26, &not_after_a_user).is_ok());
+        let err = preflight_eidola_prompt(PromptFormat::DeepSeekV41, &not_after_a_user)
+            .expect_err("DeepSeek opens no turn after a leading system message");
+        assert!(err.to_string().contains("messages"), "{err}");
 
         // Effective tools and privacy-safe diagnostics: a secret in content,
         // tool name, or malformed tool arguments must never appear in the

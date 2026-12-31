@@ -14,7 +14,7 @@
 //!
 //! An architecture is **implemented** when the engine can serve it: its
 //! shapes are known here and the engine crates load and run it. A variant
-//! that is not implemented is a deliberate stub: [`Architecture::shape`]
+//! that is not implemented is a deliberate stub: [`Architecture::devices`]
 //! panics for it, and the gateway's build refuses any catalog row or engine
 //! deployment that names it, so a stub can be written down before its engine
 //! work lands without anything being able to serve it.
@@ -22,11 +22,12 @@
 //! Adding a model family:
 //!
 //! 1. add the variant, with its [`name`](Architecture::name) (the spelling
-//!    the catalog and `deployment.json` use) and a stub `shape` arm;
+//!    the catalog and `deployment.json` use) and a stub `devices` arm;
 //! 2. implement it in the engine crates (`eidola-engine-model`'s config and
 //!    loader, the CUDA executor's support check and kernels);
 //! 3. replace the stub with its devices' [`Shape`]s, derived from the
-//!    engine's own layouts, and return `true` from [`is_implemented`]
+//!    engine's own layouts (a [`MemoryModel`] of its own when none of these
+//!    is how its executors lay memory out), and return `true` from [`is_implemented`]
 //!    (Architecture::is_implemented).
 
 /// A model architecture, as the catalog and deployments name it.
@@ -127,20 +128,6 @@ impl Architecture {
         }
     }
 
-    /// The numbers a one-device architecture fixes: its only device's
-    /// [`Shape`].
-    ///
-    /// # Panics
-    ///
-    /// For an architecture that is not [implemented](Self::is_implemented), or
-    /// one split across several devices (read [`Self::devices`] for those).
-    pub fn shape(self) -> &'static Shape {
-        match self.devices() {
-            [shape] => shape,
-            _ => panic!("{self} runs on several devices; read `Architecture::devices`"),
-        }
-    }
-
     /// The widest draft the CUDA executor can run for this architecture: the
     /// most [`Shape::mtp_layers`] any of its devices holds.
     pub fn mtp_layers(self) -> u32 {
@@ -159,63 +146,14 @@ impl core::fmt::Display for Architecture {
 }
 
 /// The numbers an architecture fixes for what a deployment allocates on one
-/// device (`engine_deployment::check_resources`,
-/// `engine_deployment::check_device_resources` and the bounds they are built
-/// from).
+/// device (`engine_deployment::check_fits` and the bounds it is built from).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shape {
-    /// KV-cache bytes per position of the global attention layers.
-    pub global_kv_bytes_per_position: u64,
-    /// KV-cache bytes per position of the sliding attention layers.
-    pub sliding_kv_bytes_per_position: u64,
-    /// Positions a sliding layer sees.
-    pub sliding_window: u64,
     /// The widest draft the CUDA executor can run: the MTP layers the
     /// checkpoint ships where each serves one draft depth (MiMo-V2.6's), or
     /// the grammar's cuda cap for a drafter that runs any depth
     /// (DeepSeek-V4.1's slots, Qwen3.8's one layer run on its own output).
     pub mtp_layers: u32,
-    /// Drafter KV bytes per position for each draft depth (one MTP layer).
-    pub drafter_kv_bytes_per_position_per_depth: u64,
-    /// Drafter boundary-tap bytes per block for each draft depth: one chain
-    /// level of the hidden size, in f32.
-    pub drafter_tap_bytes_per_depth: u64,
-    /// Drafter KV bytes per position whatever the draft width, for a drafter
-    /// whose every block runs at any width (0 where the drafter's KV grows
-    /// with the depth instead).
-    pub drafter_kv_bytes_per_position: u64,
-    /// Bytes of one row of the hidden size in f32 (the drafter's per-seat
-    /// state rows).
-    pub hidden_row_bytes: u64,
-    /// Device scratch per token a step may hold (`MAX_BATCHED_TOKENS`).
-    pub step_token_device_bytes: u64,
-    /// The expert scratch held whatever the step.
-    pub expert_floor_device_bytes: u64,
-    /// Device memory per sampler row.
-    pub sampler_row_device_bytes: u64,
-    /// Device bytes of one split-attention partial row.
-    pub split_partial_row_bytes: u64,
-    /// RoPE table bytes per position (`MAX_MODEL_LEN`).
-    pub rope_device_bytes_per_position: u64,
-    /// The weights this device holds, bounded from above, for an
-    /// architecture split across devices; `None` for one on a single device,
-    /// whose weights are bounded by the whole pack
-    /// (`engine_deployment::artifact_data_bytes`).
-    pub weights_bytes: Option<u64>,
-    /// For an executor that gives every bank group of every device one block
-    /// count and every window group another (DeepSeek-V4.1's), this device's
-    /// groups, in the executor's block layout; empty for one that sizes each
-    /// group's pool by its own rule (MiMo-V2.6's), whose bounds read the
-    /// per-position fields above.
-    pub uniform_kv_groups: &'static [UniformKvGroup],
-    /// Of [`Shape::weights_bytes`], the drafter's, which an executor that does
-    /// not draft never loads (bounded from below, so the weights without it
-    /// stay bounded from above); 0 where the drafter is elsewhere or none.
-    pub drafter_weights_bytes: u64,
-    /// For an executor whose step scratch this crate counts allocation by
-    /// allocation (DeepSeek-V4.1's), that count; `None` for one whose reserve
-    /// reads the per-token fields above (MiMo-V2.6's).
-    pub step_scratch: Option<StepScratch>,
     /// The most host bytes a live response's output keeps per token of output:
     /// its reading (`eidola-server-engine`'s `pipeline::Decoder` over this
     /// architecture's chat format and tokenizer: a tool call's text until the
@@ -228,16 +166,71 @@ pub struct Shape {
     /// worst is a closed call of its 128-byte token, 896.9 bytes a token, and
     /// 992 leaves over 10% margin.
     pub output_bytes_per_token: u64,
-    /// For a hybrid model whose linear-attention layers keep a recurrent state
-    /// (Qwen3.8's), its dimensions, from which this crate counts the state
-    /// pool, each seat's state and the executor's step scratch
-    /// ([`HybridDims`]); `None` for a model with no recurrent state.
-    pub recurrent: Option<HybridDims>,
-    /// For a hybrid of Gated DeltaNet and sparse-attention layers with a
-    /// mixture of experts, several residual streams and a hashed n-gram
-    /// embedding (Qwen4's), its dimensions, from which this crate counts its
-    /// pools, seats and step scratch ([`SparseMoeDims`]); `None` otherwise.
-    pub sparse_moe: Option<SparseMoeDims>,
+    /// How its executors lay memory out, and the dimensions they count from.
+    pub memory: MemoryModel,
+}
+
+/// How an architecture's executors lay out a device's KV, states and scratch.
+/// Each has its own rules in `engine_deployment`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryModel {
+    /// A global and a sliding KV pool, each sized by its own rule (MiMo-V2.6).
+    Windowed(WindowedDims),
+    /// One block count for every bank group and one for every window group
+    /// (DeepSeek-V4.1).
+    Pooled(PooledDims),
+    /// Full-attention KV beside a pool of DeltaNet states (Qwen3.8, Qwen3.5).
+    Hybrid(HybridDims),
+    /// Sparse-attention KV beside a pool of DeltaNet states (Qwen4).
+    SparseMoe(SparseMoeDims),
+}
+
+/// The sizes of a model with global and sliding attention layers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowedDims {
+    /// KV-cache bytes per position of the global attention layers.
+    pub global_kv_bytes_per_position: u64,
+    /// KV-cache bytes per position of the sliding attention layers.
+    pub sliding_kv_bytes_per_position: u64,
+    /// Positions a sliding layer sees.
+    pub sliding_window: u64,
+    /// Drafter KV bytes per position for each draft depth (one MTP layer).
+    pub drafter_kv_bytes_per_position_per_depth: u64,
+    /// Drafter boundary-tap bytes per block for each draft depth: one chain
+    /// level of the hidden size, in f32.
+    pub drafter_tap_bytes_per_depth: u64,
+    /// Bytes of one row of the hidden size in f32 (the drafter's per-seat
+    /// state rows).
+    pub hidden_row_bytes: u64,
+    /// Device scratch per token a step may hold (`MAX_BATCHED_TOKENS`).
+    pub step_token_device_bytes: u64,
+    /// The expert scratch held whatever the step.
+    pub expert_floor_device_bytes: u64,
+    /// Device memory per sampler row.
+    pub sampler_row_device_bytes: u64,
+    /// Device bytes of one split-attention partial row.
+    pub split_partial_row_bytes: u64,
+    /// RoPE table bytes per position (`MAX_MODEL_LEN`).
+    pub rope_bytes_per_position: u64,
+}
+
+/// The sizes of one device of a model whose executor gives every bank group of
+/// every device one block count and every window group another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PooledDims {
+    /// This device's groups, in the executor's block layout.
+    pub kv_groups: &'static [UniformKvGroup],
+    /// The most positions before a row's own that a window group holds for it.
+    pub sliding_window: u64,
+    pub step_scratch: StepScratch,
+    /// RoPE table bytes per position (`MAX_MODEL_LEN`).
+    pub rope_bytes_per_position: u64,
+    /// The weights this device holds, bounded from above.
+    pub weights_bytes: u64,
+    /// Of [`PooledDims::weights_bytes`], the drafter's, which an executor that
+    /// does not draft never loads (bounded from below, so the weights without
+    /// it stay bounded from above); 0 where the drafter is elsewhere.
+    pub drafter_weights_bytes: u64,
 }
 
 /// f32 values a row of a recurrent model's split FP8 GEMMs' partial sums takes at
@@ -433,7 +426,7 @@ const fn lcm(a: u64, b: u64) -> u64 {
 /// A device's step scratch, as an executor sizes it beside its weights and KV
 /// (`eidola-engine-cuda`'s `deepseek::model::Scratch` and `DraftScratch`, the
 /// pooled sources' open entries): `engine_deployment::cuda_device_reserve_bytes`
-/// reads it for a shape that has it. The byte counts are the executor's own,
+/// reads it. The byte counts are the executor's own,
 /// held to its allocations by `eidola-server-engine`'s `cuda::tests`.
 ///
 /// A step's **rows** are `MAX_BATCHED_TOKENS`, or with drafting
@@ -467,7 +460,7 @@ pub struct StepScratch {
 
 /// One KV group of an executor whose bank groups all hold one number of
 /// blocks and whose window groups all hold another
-/// (`Shape::uniform_kv_groups`). A block of it is `layers` layers of
+/// ([`PooledDims::kv_groups`]). A block of it is `layers` layers of
 /// `KV_BLOCK_SIZE / ratio` entries of `entry_bytes` each, padded to 16 bytes
 /// (`eidola-engine-cuda`'s `deepseek::kv::GroupGeometry::block_bytes`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -488,30 +481,20 @@ pub struct UniformKvGroup {
     pub drafter: bool,
 }
 
-impl Shape {
-    /// KV-cache bytes per position, every layer.
-    pub const fn kv_bytes_per_position(&self) -> u64 {
-        self.global_kv_bytes_per_position + self.sliding_kv_bytes_per_position
-    }
-}
-
-/// MiMo-V2.6-Flash's numbers (`eidola-engine-cuda` `support`, `kv`,
+/// MiMo-V2.6-Flash's sizes (`eidola-engine-cuda` `support`, `kv`,
 /// `model::ScratchSizes`, `attention`, the sampler).
-pub const MIMO_V26_FLASH: Shape = Shape {
+pub const MIMO_V26_FLASH_DIMS: WindowedDims = WindowedDims {
     // 9 global layers of 4 KV heads, each head 192 K + 128 V dims, bf16.
     global_kv_bytes_per_position: 9 * 4 * (192 + 128) * 2,
     // 39 sliding layers of 8 KV heads, each head 192 K + 128 V dims, bf16.
     sliding_kv_bytes_per_position: 39 * 8 * (192 + 128) * 2,
     // `support::WINDOW`.
     sliding_window: 128,
-    // `num_nextn_predict_layers`, `support::MTP_LAYERS`.
-    mtp_layers: 3,
     // One MTP layer: 8 KV heads of 192 K + 128 V dims, bf16
     // (`kv::GroupGeometry`, planar layout).
     drafter_kv_bytes_per_position_per_depth: 8 * (192 + 128) * 2,
     // One chain level of the hidden size (4,096) in f32.
     drafter_tap_bytes_per_depth: 4096 * 4,
-    drafter_kv_bytes_per_position: 0,
     hidden_row_bytes: 4096 * 4,
     // The f32 logits row (152,576 × 4 bytes), the residual stream and its
     // projections, the quantized activations, Q, K, V and attention output,
@@ -529,14 +512,15 @@ pub const MIMO_V26_FLASH: Shape = Shape {
     // (`attention::PARTIAL_BYTES_PER_HEAD`).
     split_partial_row_bytes: 64 * (128 * 2 + 4),
     // 64 f32 for each distinct θ, at most three.
-    rope_device_bytes_per_position: 3 * 64 * 4,
-    weights_bytes: None,
-    uniform_kv_groups: &[],
-    drafter_weights_bytes: 0,
+    rope_bytes_per_position: 3 * 64 * 4,
+};
+
+/// MiMo-V2.6-Flash's numbers on its one GPU.
+pub const MIMO_V26_FLASH: Shape = Shape {
+    // `num_nextn_predict_layers`, `support::MTP_LAYERS`.
+    mtp_layers: 3,
     output_bytes_per_token: 992,
-    step_scratch: None,
-    recurrent: None,
-    sparse_moe: None,
+    memory: MemoryModel::Windowed(MIMO_V26_FLASH_DIMS),
 };
 
 /// Qwen3.8-27B's dimensions (the released `config.json`'s `text_config`):
@@ -558,36 +542,20 @@ pub const QWEN38_DIMS: HybridDims = HybridDims {
     v_dim: 128,
 };
 
-/// Qwen3.8-27B's numbers on its one GPU. Its KV is full attention only: the
-/// target's 16 layers (64 KiB a position) and, drafting, the drafter's one
-/// layer and a boundary tap per block. Its pools, seats and step scratch are
-/// counted from [`QWEN38_DIMS`] (`engine_deployment`'s recurrent rules), not
-/// from the per-token fields, which are 0.
-pub const QWEN38_DENSE_27B: Shape = Shape {
-    global_kv_bytes_per_position: QWEN38_DIMS.kv_bytes_per_position(),
-    sliding_kv_bytes_per_position: 0,
-    sliding_window: 0,
-    // One MTP layer, run again on its own output for each further depth: the
-    // executor drafts at any width, and the grammar holds a CUDA draft to
-    // `caps::CUDA_DRAFT_TOKENS`.
-    mtp_layers: 3,
-    drafter_kv_bytes_per_position_per_depth: 0,
-    drafter_tap_bytes_per_depth: 0,
-    drafter_kv_bytes_per_position: QWEN38_DIMS.drafter_kv_bytes_per_position(),
-    hidden_row_bytes: 0,
-    step_token_device_bytes: 0,
-    expert_floor_device_bytes: 0,
-    sampler_row_device_bytes: 0,
-    split_partial_row_bytes: 0,
-    rope_device_bytes_per_position: QWEN38_DIMS.rope_bytes_per_position(),
-    weights_bytes: None,
-    uniform_kv_groups: &[],
-    drafter_weights_bytes: 0,
-    output_bytes_per_token: 992,
-    step_scratch: None,
-    recurrent: Some(QWEN38_DIMS),
-    sparse_moe: None,
-};
+/// Qwen3.8-27B's numbers on its one GPU.
+pub const QWEN38_DENSE_27B: Shape = hybrid_shape(QWEN38_DIMS);
+
+/// A hybrid model's numbers on one device.
+const fn hybrid_shape(dims: HybridDims) -> Shape {
+    Shape {
+        // One MTP layer, run again on its own output for each further depth: the
+        // executor drafts at any width, and the grammar holds a CUDA draft to
+        // `caps::CUDA_DRAFT_TOKENS`.
+        mtp_layers: 3,
+        output_bytes_per_token: 992,
+        memory: MemoryModel::Hybrid(dims),
+    }
+}
 
 /// Qwen3.5-2B's dimensions (the released `config.json`'s `text_config`): 24
 /// layers, every fourth gated full attention, Qwen3.8-27B's heads but 8 query
@@ -617,26 +585,14 @@ pub const QWEN35_08B_DIMS: HybridDims = HybridDims {
     ..QWEN35_2B_DIMS
 };
 
-/// A Qwen3.5 model's numbers on one device, laid out as Qwen3.8-27B's are
-/// ([`QWEN38_DENSE_27B`]) from its dimensions. Its BF16 weights and tied head
+/// Qwen3.5-2B's numbers on one device. Qwen3.5's BF16 weights and tied head
 /// have no CUDA executor (`eidola-server-engine` refuses a `cuda` node on
 /// them before opening a device); the shape is what the shared deployment
 /// rules read for the architecture.
-const fn qwen35_shape(dims: HybridDims) -> Shape {
-    Shape {
-        global_kv_bytes_per_position: dims.kv_bytes_per_position(),
-        drafter_kv_bytes_per_position: dims.drafter_kv_bytes_per_position(),
-        rope_device_bytes_per_position: dims.rope_bytes_per_position(),
-        recurrent: Some(dims),
-        ..QWEN38_DENSE_27B
-    }
-}
+pub const QWEN35_DENSE_2B: Shape = hybrid_shape(QWEN35_2B_DIMS);
 
-/// Qwen3.5-2B's numbers on one device.
-pub const QWEN35_DENSE_2B: Shape = qwen35_shape(QWEN35_2B_DIMS);
-
-/// Qwen3.5-0.8B's numbers on one device.
-pub const QWEN35_DENSE_08B: Shape = qwen35_shape(QWEN35_08B_DIMS);
+/// Qwen3.5-0.8B's numbers on one device, as Qwen3.5-2B's.
+pub const QWEN35_DENSE_08B: Shape = hybrid_shape(QWEN35_08B_DIMS);
 
 /// The dimensions of a hybrid of Gated DeltaNet and sparse-attention layers
 /// with a mixture of experts, several residual streams and a hashed n-gram
@@ -815,36 +771,14 @@ pub const QWEN4_35B_A3B_DIMS: SparseMoeDims = SparseMoeDims {
     projection: 12_352,
 };
 
-/// Qwen4-35B-A3B's numbers on its one GPU. Its pools, seats and step scratch
-/// are counted from [`QWEN4_35B_A3B_DIMS`] (`engine_deployment`'s sparse-MoE
-/// rules), not from the per-token fields, which are 0. The per-position KV
-/// fields are the CPU executor's rows (K, V and indexer keys of the 10
-/// attention layers, and the drafter's one layer), which bound the device's.
+/// Qwen4-35B-A3B's numbers on its one GPU.
 pub const QWEN4_MOE_35B_A3B: Shape = Shape {
-    global_kv_bytes_per_position: QWEN4_35B_A3B_DIMS.row_kv_bytes_per_position(),
-    sliding_kv_bytes_per_position: 0,
-    sliding_window: 0,
     // One MTP layer, run again on its own output for each further depth: the
     // executor drafts at any width, and the grammar holds a CUDA draft to
     // `caps::CUDA_DRAFT_TOKENS`.
     mtp_layers: 3,
-    drafter_kv_bytes_per_position_per_depth: 0,
-    drafter_tap_bytes_per_depth: 0,
-    drafter_kv_bytes_per_position: QWEN4_35B_A3B_DIMS.row_kv_bytes_per_position()
-        / QWEN4_35B_A3B_DIMS.attention_layers,
-    hidden_row_bytes: 0,
-    step_token_device_bytes: 0,
-    expert_floor_device_bytes: 0,
-    sampler_row_device_bytes: 0,
-    split_partial_row_bytes: 0,
-    rope_device_bytes_per_position: QWEN4_35B_A3B_DIMS.rope_bytes_per_position(),
-    weights_bytes: None,
-    uniform_kv_groups: &[],
-    drafter_weights_bytes: 0,
     output_bytes_per_token: 992,
-    step_scratch: None,
-    recurrent: None,
-    sparse_moe: Some(QWEN4_35B_A3B_DIMS),
+    memory: MemoryModel::SparseMoe(QWEN4_35B_A3B_DIMS),
 };
 
 /// One window-KV cell of DeepSeek-V4.1: 512 FP8 codes and an E8M0 scale per
@@ -862,43 +796,40 @@ const DS_LAYERS_PER_DEVICE: u64 = 20;
 /// `eidola-engine-cpu`'s DeepSeek executor, whose packed forms are the bytes
 /// a device executor holds).
 ///
-/// The executor's step scratch is its own count ([`StepScratch`]): the
-/// device reserve reads that, not the per-token, expert-floor and sampler
-/// fields, and `eidola-server-engine`'s `cuda::tests` hold it to the
+/// The executor's step scratch is its own count ([`StepScratch`]):
+/// `eidola-server-engine`'s `cuda::tests` hold it to the
 /// executor's allocations (the index scratch exactly, the rest within its
 /// `fixed_bytes`) and lay the released model out wherever the shared check
 /// admits it. The KV groups are that executor's (its block layouts, which
 /// the same tests hold these equal to).
 pub const DEEPSEEK_V41_FLASH: [Shape; 2] = [
+    // The drafter is on device 1.
+    Shape {
+        mtp_layers: 0,
+        output_bytes_per_token: 992,
+        memory: MemoryModel::Pooled(DEEPSEEK_V41_FLASH_DIMS[0]),
+    },
+    // `num_nextn_predict_layers`; the drafter has five slots, and the
+    // grammar holds a CUDA draft to `caps::CUDA_DRAFT_TOKENS`.
+    Shape {
+        mtp_layers: 3,
+        output_bytes_per_token: 992,
+        memory: MemoryModel::Pooled(DEEPSEEK_V41_FLASH_DIMS[1]),
+    },
+];
+
+/// [`DEEPSEEK_V41_FLASH`]'s sizes on each device.
+pub const DEEPSEEK_V41_FLASH_DIMS: [PooledDims; 2] = [
     // Device 0: the embedding, layers 0-19 with the first Engram table, and
     // layer 20's bank stub.
-    Shape {
-        // Three pooled KV sources (layers 2, 8, 14) at ratio 2: one entry
-        // per two positions each.
-        global_kv_bytes_per_position: 3 * DS_GLOBAL_CELL / 2,
-        // Layers 0-19's window KV, one cell per layer.
-        sliding_kv_bytes_per_position: DS_LAYERS_PER_DEVICE * DS_WINDOW_CELL,
+    PooledDims {
         // `sliding_window`.
         sliding_window: 128,
-        // The drafter is on device 1.
-        mtp_layers: 0,
-        drafter_kv_bytes_per_position_per_depth: 0,
-        drafter_tap_bytes_per_depth: 0,
-        drafter_kv_bytes_per_position: 0,
-        // The drafter keeps no per-seat state.
-        hidden_row_bytes: 0,
-        step_token_device_bytes: DS_STEP_TOKEN_DEVICE_BYTES,
-        expert_floor_device_bytes: DS_EXPERT_FLOOR_DEVICE_BYTES,
-        sampler_row_device_bytes: DS_SAMPLER_ROW_DEVICE_BYTES,
-        // Attention reads at most the window and 512 selected entries per
-        // query, never a whole context: no split partial rows.
-        split_partial_row_bytes: 0,
-        rope_device_bytes_per_position: DS_ROPE_DEVICE_BYTES_PER_POSITION,
+        rope_bytes_per_position: DS_ROPE_BYTES_PER_POSITION,
         // 250.86 GB in the released checkpoint's headers, rounded up.
-        weights_bytes: Some(250_870_000_000),
+        weights_bytes: 250_870_000_000,
         drafter_weights_bytes: 0,
-        output_bytes_per_token: 992,
-        step_scratch: Some(StepScratch {
+        step_scratch: StepScratch {
             row_bytes: 602_248,
             draft_row_bytes: 0,
             // The encoder's indexers score the pooled bank.
@@ -911,12 +842,11 @@ pub const DEEPSEEK_V41_FLASH: [Shape; 2] = [
             drafting_seat_bytes: 0,
             draft_slots: 5,
             fixed_bytes: DS_SCRATCH_FIXED_BYTES,
-        }),
-        recurrent: None,
-        sparse_moe: None,
-        // The executor's encoder groups: the three pooled sources' bank, and
-        // layers 0-19's window.
-        uniform_kv_groups: &[
+        },
+        // The executor's encoder groups: the bank of the three pooled sources
+        // (layers 2, 8, 14), one entry per two positions, and layers 0-19's
+        // window.
+        kv_groups: &[
             UniformKvGroup {
                 layers: 3,
                 ratio: 2,
@@ -935,33 +865,15 @@ pub const DEEPSEEK_V41_FLASH: [Shape; 2] = [
     },
     // Device 1: layers 20-39, the norm and head, the second Engram table
     // (layer 14's), and the drafter with its own embedding copy.
-    Shape {
-        // Layer 20's per-position KV source.
-        global_kv_bytes_per_position: DS_GLOBAL_CELL,
-        // Layers 20-39's window KV.
-        sliding_kv_bytes_per_position: DS_LAYERS_PER_DEVICE * DS_WINDOW_CELL,
+    PooledDims {
         sliding_window: 128,
-        // `num_nextn_predict_layers`; the drafter has five slots, and the
-        // grammar holds a CUDA draft to `caps::CUDA_DRAFT_TOKENS`.
-        mtp_layers: 3,
-        drafter_kv_bytes_per_position_per_depth: 0,
-        drafter_tap_bytes_per_depth: 0,
-        // Every one of the drafter's three blocks keeps window KV at any
-        // draft width.
-        drafter_kv_bytes_per_position: 3 * DS_WINDOW_CELL,
-        hidden_row_bytes: 0,
-        step_token_device_bytes: DS_STEP_TOKEN_DEVICE_BYTES,
-        expert_floor_device_bytes: DS_EXPERT_FLOOR_DEVICE_BYTES,
-        sampler_row_device_bytes: DS_SAMPLER_ROW_DEVICE_BYTES,
-        split_partial_row_bytes: 0,
-        rope_device_bytes_per_position: DS_ROPE_DEVICE_BYTES_PER_POSITION,
+        rope_bytes_per_position: DS_ROPE_BYTES_PER_POSITION,
         // 259.78 GB in the released checkpoint's headers, rounded up.
-        weights_bytes: Some(259_790_000_000),
+        weights_bytes: 259_790_000_000,
         // The drafter with its own embedding copy: 9,257,832,840 bytes on
         // the device, rounded down.
         drafter_weights_bytes: 9_257_000_000,
-        output_bytes_per_token: 992,
-        step_scratch: Some(StepScratch {
+        step_scratch: StepScratch {
             row_bytes: 538_964,
             // The draft pass's taps and the main model's rows.
             draft_row_bytes: 56_804,
@@ -978,12 +890,10 @@ pub const DEEPSEEK_V41_FLASH: [Shape; 2] = [
             drafting_seat_bytes: 8_278_158,
             draft_slots: 5,
             fixed_bytes: DS_SCRATCH_FIXED_BYTES,
-        }),
-        recurrent: None,
-        sparse_moe: None,
+        },
         // The executor's decoder groups: layer 20's bank, layers 20-39's
         // window, and when drafting the drafter's three blocks' window.
-        uniform_kv_groups: &[
+        kv_groups: &[
             UniformKvGroup {
                 layers: 1,
                 ratio: 1,
@@ -1015,18 +925,8 @@ pub const DEEPSEEK_V41_FLASH: [Shape; 2] = [
 /// configuration's sizings, rounded up to 40 KiB.
 const DS_SCRATCH_FIXED_BYTES: u64 = 40 << 10;
 
-/// The f32 logits row (129,280 × 4 bytes), the four residual copies of the
-/// 5,120-wide stream, the 64 query heads of 512 and the six experts' rows:
-/// under 1 MB, rounded up to 1.25 MiB.
-const DS_STEP_TOKEN_DEVICE_BYTES: u64 = 5 << 18;
-/// The expert layout's padding, bounded as MiMo's is: 65,536 rows of at most
-/// 24 KiB.
-const DS_EXPERT_FLOOR_DEVICE_BYTES: u64 = 65_536 * (24 << 10);
-/// The f64 distribution over the head's 129,280 ids (1,034,240 bytes) and
-/// the row's buffers, rounded up to 1.25 MiB.
-const DS_SAMPLER_ROW_DEVICE_BYTES: u64 = 5 << 18;
 /// 64 f32 for each of the two θ (the plain table and the compressed one).
-const DS_ROPE_DEVICE_BYTES_PER_POSITION: u64 = 2 * 64 * 4;
+const DS_ROPE_BYTES_PER_POSITION: u64 = 2 * 64 * 4;
 
 #[cfg(test)]
 mod tests {
@@ -1044,12 +944,13 @@ mod tests {
     #[test]
     fn flash_is_the_implemented_architecture() {
         assert!(Architecture::MimoV26Flash.is_implemented());
-        let flash = Architecture::MimoV26Flash.shape();
+        assert_eq!(Architecture::MimoV26Flash.devices(), [MIMO_V26_FLASH]);
+        let dims = MIMO_V26_FLASH_DIMS;
         assert_eq!(
-            flash.kv_bytes_per_position(),
+            dims.global_kv_bytes_per_position + dims.sliding_kv_bytes_per_position,
             (9 * 4 + 39 * 8) * (192 + 128) * 2
         );
-        assert_eq!(flash.mtp_layers, 3);
+        assert_eq!(Architecture::MimoV26Flash.mtp_layers(), 3);
     }
 
     #[test]
@@ -1071,14 +972,23 @@ mod tests {
             panic!("two devices")
         };
         assert_eq!((DS_WINDOW_CELL, DS_GLOBAL_CELL), (528, 356));
-        assert_eq!(d0.global_kv_bytes_per_position, 534);
-        assert_eq!(d1.global_kv_bytes_per_position, 356);
-        assert_eq!(d0.sliding_kv_bytes_per_position, 20 * 528);
-        assert_eq!(d1.sliding_kv_bytes_per_position, 20 * 528);
         assert_eq!((d0.mtp_layers, d1.mtp_layers, ds.mtp_layers()), (0, 3, 3));
-        assert_eq!(d1.drafter_kv_bytes_per_position, 3 * 528);
-        assert_eq!(d0.weights_bytes, Some(250_870_000_000));
-        assert_eq!(d1.weights_bytes, Some(259_790_000_000));
+        // Bytes a position of a device's bank, window and drafter groups.
+        let per_position = |dims: PooledDims| {
+            let of = |window, drafter| {
+                dims.kv_groups
+                    .iter()
+                    .filter(|g| (g.window, g.drafter) == (window, drafter))
+                    .map(|g| g.layers * g.entry_bytes / g.ratio)
+                    .sum::<u64>()
+            };
+            (of(false, false), of(true, false), of(true, true))
+        };
+        let [d0, d1] = DEEPSEEK_V41_FLASH_DIMS;
+        assert_eq!(per_position(d0), (534, 20 * 528, 0));
+        assert_eq!(per_position(d1), (356, 20 * 528, 3 * 528));
+        assert_eq!(d0.weights_bytes, 250_870_000_000);
+        assert_eq!(d1.weights_bytes, 259_790_000_000);
         // Every split device states its weights; a one-device architecture
         // leaves them to its pack.
         for arch in Architecture::ALL.into_iter().filter(|a| a.is_implemented()) {
@@ -1086,16 +996,10 @@ mod tests {
             assert!(
                 devices
                     .iter()
-                    .all(|d| d.weights_bytes.is_some() == (devices.len() > 1)),
+                    .all(|d| matches!(d.memory, MemoryModel::Pooled(_)) == (devices.len() > 1)),
                 "{arch}"
             );
         }
-    }
-
-    #[test]
-    #[should_panic(expected = "runs on several devices")]
-    fn a_split_architecture_has_no_one_device_shape() {
-        let _ = Architecture::DeepSeekV41Flash.shape();
     }
 
     /// The stub stays a stub until its engine work lands: asking for its
@@ -1104,7 +1008,7 @@ mod tests {
     #[should_panic(expected = "MiMo-V2.6-Pro")]
     fn the_pro_stub_has_no_shape() {
         assert!(!Architecture::MimoV26Pro.is_implemented());
-        let _ = Architecture::MimoV26Pro.shape();
+        let _ = Architecture::MimoV26Pro.devices();
     }
 
     /// Qwen4-35B-A3B on one device, at the released configuration's sizes:
@@ -1117,14 +1021,15 @@ mod tests {
     fn qwen4_is_one_device_with_a_recurrent_state() {
         let qwen4 = Architecture::Qwen4Moe35BA3B;
         assert!(qwen4.is_implemented());
-        assert_eq!(qwen4.devices().len(), 1);
-        let shape = qwen4.shape();
-        assert!(shape.recurrent.is_none());
-        let dims = shape.sparse_moe.expect("a sparse-MoE shape");
+        let [shape] = qwen4.devices() else {
+            panic!("one device")
+        };
+        let MemoryModel::SparseMoe(dims) = shape.memory else {
+            panic!("a sparse-MoE model")
+        };
         assert_eq!(dims.kv_bytes_per_position(), 20_480);
         assert_eq!(dims.index_block_bytes(10, 16), 16 * 3_200);
-        assert_eq!(shape.kv_bytes_per_position(), 25_600);
-        assert_eq!(shape.drafter_kv_bytes_per_position, 2_560);
+        assert_eq!(dims.row_kv_bytes_per_position(), 25_600);
         assert_eq!(dims.tap_bytes(), 16_384);
         // 30 × (3 × 8,192 + 32 × 128 × 128) f32, 9 × 8,192 f32 and a tag, to
         // whole rows of 32,768 bytes.
@@ -1133,7 +1038,6 @@ mod tests {
         assert_eq!(dims.tail_bytes_per_position(), 30 * 8_256 * 4 + 8_192 * 4);
         assert_eq!(dims.rope_bytes_per_position(), 512);
         assert_eq!(dims.selection_positions(), 2_052);
-        assert_eq!(shape.weights_bytes, None);
         assert_eq!(qwen4.mtp_layers(), 3);
     }
 
@@ -1146,18 +1050,17 @@ mod tests {
     fn qwen_is_one_device_with_a_recurrent_state() {
         let qwen = Architecture::Qwen38Dense27B;
         assert!(qwen.is_implemented());
-        let shape = qwen.shape();
-        assert_eq!(qwen.devices().len(), 1);
-        let dims = shape.recurrent.expect("a recurrent state");
-        assert_eq!(shape.kv_bytes_per_position(), 65_536);
-        assert_eq!(shape.drafter_kv_bytes_per_position, 4096);
+        assert_eq!(qwen.devices(), [QWEN38_DENSE_27B]);
+        let dims = QWEN38_DIMS;
+        assert_eq!(QWEN38_DENSE_27B.memory, MemoryModel::Hybrid(dims));
+        assert_eq!(dims.kv_bytes_per_position(), 65_536);
+        assert_eq!(dims.drafter_kv_bytes_per_position(), 4096);
         assert_eq!(dims.tap_bytes(), 10_240);
         // 48 × (3 × 10,240 + 48 × 128 × 128) f32 and a tag, to whole conv rows of
         // 40,960 bytes.
         assert_eq!(dims.state_image_bytes(), 156_917_760);
         assert_eq!(dims.tail_bytes_per_position(), 48 * 10_336 * 4);
         assert_eq!(dims.rope_bytes_per_position(), 512);
-        assert_eq!(shape.weights_bytes, None);
         assert_eq!(qwen.mtp_layers(), 3);
     }
 
@@ -1172,15 +1075,17 @@ mod tests {
             (Architecture::Qwen35Dense08B, 1024),
         ] {
             assert!(arch.is_implemented());
-            assert_eq!(arch.devices().len(), 1);
-            let shape = arch.shape();
-            let dims = shape.recurrent.expect("a recurrent state");
+            let [shape] = arch.devices() else {
+                panic!("one device")
+            };
+            let MemoryModel::Hybrid(dims) = shape.memory else {
+                panic!("a hybrid model")
+            };
             assert_eq!(dims.hidden, hidden);
-            assert_eq!(shape.kv_bytes_per_position(), 6 * 2 * 512 * 2);
-            assert_eq!(shape.drafter_kv_bytes_per_position, 2048);
+            assert_eq!(dims.kv_bytes_per_position(), 6 * 2 * 512 * 2);
+            assert_eq!(dims.drafter_kv_bytes_per_position(), 2048);
             assert_eq!(dims.tap_bytes(), hidden * 2);
             assert_eq!(dims.tail_bytes_per_position(), 18 * (6144 + 32) * 4);
-            assert_eq!(shape.weights_bytes, None);
             assert_eq!(arch.mtp_layers(), 3);
         }
     }
