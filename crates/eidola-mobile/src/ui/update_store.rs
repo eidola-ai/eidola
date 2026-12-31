@@ -43,11 +43,6 @@ pub enum UpdateDisplay {
     UpToDate {
         latest_version: Option<String>,
     },
-    /// A newer release verified, but it records no app bundle: a real
-    /// release this app cannot take.
-    Unbundled {
-        version: String,
-    },
     /// A newer release verified and records a bundle: waiting for the user.
     Available(Rc<Offer>),
     /// The bytes arrived and did not verify: possibly a fake release or a
@@ -271,9 +266,6 @@ impl UpdateStore {
             Ok(BundleUpdate::UpToDate { latest_version }) => {
                 UpdateDisplay::UpToDate { latest_version }
             }
-            Ok(BundleUpdate::Unbundled { summary }) => UpdateDisplay::Unbundled {
-                version: summary.version,
-            },
             Ok(BundleUpdate::Available(pending)) => {
                 let offer = Rc::new(Offer::of(&pending));
                 self.pending = Some(*pending);

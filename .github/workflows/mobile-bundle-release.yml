@@ -42,6 +42,7 @@ on:
       - ".dockerignore"
       - "mobile/build-bundle-release.sh"
       - "mobile/tools/bundle_digest.py"
+      - ".github/actions/image-builder/action.yml"
       - ".github/actions/input-mirror/action.yml"
       - ".github/workflows/mobile-bundle-release.yml"
   pull_request:
@@ -62,6 +63,7 @@ on:
       - ".dockerignore"
       - "mobile/build-bundle-release.sh"
       - "mobile/tools/bundle_digest.py"
+      - ".github/actions/image-builder/action.yml"
       - ".github/actions/input-mirror/action.yml"
       - ".github/workflows/mobile-bundle-release.yml"
 
@@ -118,27 +120,13 @@ jobs:
           INPUT_MIRROR_MODE: read-through
         run: .github/scripts/input-mirror.sh start
 
-      - name: Set up Docker Buildx
+      - name: Set up the image builder
         # The pinned buildx and BuildKit the artifact chain builds with, for
         # the first environment; the second builds with the Docker engine's
         # own (the `default` builder). No layer cache of any kind: the point
         # is a build from scratch.
         if: matrix.builder == ''
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        with:
-          version: v0.31.1
-          platforms: linux/amd64
-          cache-binary: false
-          driver-opts: |
-            image=moby/buildkit:v0.28.0@sha256:37539dd4d60fc70968d164d3850d903a2c56f6402214a1953fbf9fcb81ada731
-            network=host
-          # docker.io pulls go to the input mirror proxy first; the Docker
-          # engine's own builder fetches the ADD through it alone.
-          buildkitd-config-inline: |
-            [registry."docker.io"]
-              mirrors = ["127.0.0.1:5055"]
-            [registry."127.0.0.1:5055"]
-              http = true
+        uses: $/.github/actions/image-builder
 
       - name: Build the release bundle
         env:

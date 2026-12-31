@@ -8,8 +8,6 @@ updates-check = Check now
 updates-up-to-date = Eidola is up to date.
 updates-latest = Latest release: v{ $version }
 updates-no-latest = No release is marked latest yet.
-updates-unbundled = Eidola v{ $version } is out, but it carries no app for phones.
-updates-unbundled-note = This app stays on its version until a release carries one.
 updates-available = Eidola v{ $version } is available.
 updates-verified = Verified against this app’s embedded trust root.
 # $names lists who attested the release; $logs their transparency-log entries.

@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "release_version": "0.0.8",
   "git_commit": "bb7773fafbaa90d40e7c7634ff7f690b54dd9be9",
   "previous_release_git_commit": "7ba323817820a04948ffc70e78955201c96c733f",

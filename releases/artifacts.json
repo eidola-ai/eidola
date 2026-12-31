@@ -1,0 +1,17 @@
+[
+  {"key": "eidola-billing-worker", "type": "oci", "platform": "linux/amd64", "bake_target": "billing-worker", "published_as": null},
+  {"key": "eidola-cli", "type": "oci", "platform": "linux/amd64", "bake_target": "cli", "published_as": null},
+  {"key": "eidola-cli-linux-static-amd64", "type": "file", "platform": "linux/amd64", "published_as": "eidola-cli-linux-static-amd64"},
+  {"key": "eidola-cli-linux-static-arm64", "type": "file", "platform": "linux/arm64", "published_as": "eidola-cli-linux-static-arm64"},
+  {"key": "eidola-gui-linux-deb-amd64", "type": "file", "platform": "linux/amd64", "published_as": "eidola-gui-linux-deb-amd64.deb"},
+  {"key": "eidola-gui-linux-deb-arm64", "type": "file", "platform": "linux/arm64", "published_as": "eidola-gui-linux-deb-arm64.deb"},
+  {"key": "eidola-gui-linux-nix-amd64", "type": "nix", "platform": "linux/amd64", "published_as": "eidola-gui-linux-nix-amd64.tar.gz"},
+  {"key": "eidola-gui-macos-universal", "type": "nix", "platform": "darwin/universal", "published_as": "eidola-gui-macos-universal.tar.gz"},
+  {"key": "eidola-gui-macos-universal-zip", "type": "file", "platform": "darwin/universal", "published_as": "eidola-gui-macos-universal-unsigned.zip"},
+  {"key": "eidola-mobile-android-apk", "type": "file", "platform": "android/universal", "published_as": null},
+  {"key": "eidola-mobile-bundle", "type": "bundle", "platform": "webview/wasm32", "published_as": "eidola-mobile-bundle.tar"},
+  {"key": "eidola-postgres", "type": "oci", "platform": "linux/amd64", "bake_target": "postgres", "published_as": null},
+  {"key": "eidola-server", "type": "oci", "platform": "linux/amd64", "bake_target": "server", "published_as": null},
+  {"key": "eidola-server-accounts", "type": "oci", "platform": "linux/amd64", "bake_target": "server-accounts", "published_as": null},
+  {"key": "eidola-server-engine", "type": "oci", "platform": "linux/amd64", "bake_target": "server-engine", "published_as": null}
+]

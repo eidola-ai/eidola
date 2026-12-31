@@ -30,7 +30,7 @@ mode = os.environ.get("MODE", "success")
 if mode in ("fail", "cancel"):
     if name == "linux-arm64":
         # A descendant that refuses TERM must not survive cancellation.
-        child = subprocess.Popen([sys.executable, "-c", "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"])
+        child = subprocess.Popen([sys.executable, "-I", "-c", "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"])
         Path(os.environ["CHILD_PID"]).write_text(str(child.pid))
         Path(os.environ["EIDOLA_MANIFEST_JOB_DIR"], "linux-arm64.cid").write_text("a" * 64)
     if mode == "fail" and name == "linux-amd64":
@@ -215,6 +215,8 @@ class Coordinator(unittest.TestCase):
         # composition is held to the artifact set that schema requires.
         emitted = re.search(r"^MANIFEST_SCHEMA_VERSION=(\d+)$", source, re.M).group(1)
         shutil.copy(fixtures / f"manifest-determinism/good-schema-{emitted}-emitted.json", self.root / "expected.json")
+        (self.root / "releases").mkdir(exist_ok=True)
+        shutil.copy(ROOT / "releases/artifacts.json", self.root / "releases")
         shutil.copy(fixtures / "manifest-composition/release-fields.json", self.root / "release-fields.json")
         shutil.copy(fixtures / "manifest-composition/server-enclave.json", self.root / "enclave.json")
         shutil.copy(self.root / "expected.json", self.root / "artifact-manifest.json")

@@ -365,14 +365,6 @@ impl Render for UpdatesView {
                     cx,
                 ))
                 .into_any_element(),
-            UpdateDisplay::Unbundled { version } => div()
-                .child(status(
-                    "updates/unbundled",
-                    msg::updates_unbundled(cx, version.clone()),
-                    cx,
-                ))
-                .child(note(msg::updates_unbundled_note(cx), cx))
-                .into_any_element(),
             UpdateDisplay::Available(offer) => self.render_offer(offer, false, cx),
             UpdateDisplay::Installing(offer) => self.render_offer(offer, true, cx),
             UpdateDisplay::Activated { version } => status(

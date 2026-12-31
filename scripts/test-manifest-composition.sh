@@ -13,7 +13,7 @@
 #     artifact set, and requires it to equal the committed
 #     `good-schema-<N>-emitted.json`, byte for byte, where N is the schema
 #     the script emits;
-#   * that manifest passes `scripts/check-manifest-determinism.sh`, and
+#   * that manifest passes `scripts/check-manifest-determinism.py`, and
 #     `scripts/release-assets.sh` publishes the bundle container the
 #     producer wrote, under the name its row has.
 #
@@ -99,10 +99,10 @@ if [[ "$UPDATE" -eq 0 ]] && ! cmp -s "$TMP_ROOT/composed.json" "$EMITTED"; then
 fi
 
 echo "── the emitted manifest passes the determinism gate ──"
-if ! "$REPO_ROOT/scripts/check-manifest-determinism.sh" --manifest "$TMP_ROOT/composed.json" \
-  --workflow "$REPO_ROOT/.github/workflows/artifacts.yml" > "$TMP_ROOT/determinism.out" 2>&1; then
+if ! python3 -I "$REPO_ROOT/scripts/check-manifest-determinism.py" \
+  --manifest "$TMP_ROOT/composed.json" > "$TMP_ROOT/determinism.out" 2>&1; then
   cat "$TMP_ROOT/determinism.out" >&2
-  fail "check-manifest-determinism.sh refused the composition"
+  fail "check-manifest-determinism.py refused the composition"
 fi
 
 echo "── the bundle container the producer wrote is the asset its row publishes ──"
