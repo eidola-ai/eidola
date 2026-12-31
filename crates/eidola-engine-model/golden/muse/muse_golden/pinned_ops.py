@@ -29,8 +29,11 @@ are what the forward takes them for, and refuses to run on a mismatch.
 from __future__ import annotations
 
 import importlib.util
+import itertools
 import math
+import os
 import struct
+from concurrent.futures import ThreadPoolExecutor
 
 import torch
 import torch.nn.functional as F
@@ -285,25 +288,105 @@ def eager_attention_forward(module, query, key, value, attention_mask, scaling, 
     return out.transpose(1, 2).contiguous(), None
 
 
+# One tile of a product: input rows by output columns. Tiles only divide the
+# work: every output is its own pinned-order sum.
+_TILE_ROWS, _TILE_COLS = 8, 256
+
+
+@torch.jit.script
+def _reduce(acc: torch.Tensor, tail: torch.Tensor) -> torch.Tensor:
+    """The halving tree over 16 partial sums, plus the tail."""
+    w = 8
+    while w > 0:
+        acc = acc[:w] + acc[w : 2 * w]
+        w = w // 2
+    return acc[0] + tail
+
+
+# The kernels are TorchScript so that threads run them without Python's lock.
+@torch.jit.script
+def sum_blocks(terms: torch.Tensor) -> torch.Tensor:
+    """`pinned_sum` over the first dimension of [d, M, N]."""
+    d, m, n = terms.shape
+    acc, tail = torch.zeros(16, m, n), torch.zeros(m, n)
+    full = d // 16 * 16
+    for lo in range(0, full, 16):
+        acc.add_(terms[lo : lo + 16])
+    for j in range(full, d):
+        tail.add_(terms[j])
+    return _reduce(acc, tail)
+
+
+@torch.jit.script
+def dot_columns(a: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """`pinned_dot` over the first dimension of [K, M] and [K, N]."""
+    k, m, n = a.size(0), a.size(1), w.size(1)
+    assert k % 16 == 0
+    acc, buf = torch.zeros(16, m, n), torch.empty(16, m, n)
+    for lo in range(0, k, 16):
+        torch.mul(a[lo : lo + 16].unsqueeze(2), w[lo : lo + 16].unsqueeze(1), out=buf)
+        acc.add_(buf)
+    return _reduce(acc, torch.zeros(m, n))
+
+
+def _threaded(f, items) -> None:
+    """`f` of every item, over a thread for each core, each PyTorch call on
+    its own thread alone."""
+    threads = torch.get_num_threads()
+    with ThreadPoolExecutor(os.cpu_count(), initializer=torch.set_num_threads, initargs=(1,)) as pool:
+        list(pool.map(f, items))
+    torch.set_num_threads(threads)
+
+
+def tiled(rows: int, cols: int, column, tile) -> torch.Tensor:
+    """[rows, cols] f32, `tile(row slice, column(column slice))` at a time,
+    over a thread for each core."""
+    out = torch.empty(rows, cols, dtype=F32)
+
+    def run(lo: int) -> None:
+        c = slice(lo, min(lo + _TILE_COLS, cols))
+        held = column(c)
+        for r in range(0, rows, _TILE_ROWS):
+            r = slice(r, min(r + _TILE_ROWS, rows))
+            out[r, c] = tile(r, held)
+
+    _threaded(run, range(0, cols, _TILE_COLS))
+    return out
+
+
+@torch.jit.script
+def _weighted_sum(e: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """`sum_j (e_j / sum e) * v_j` over `e` [Lk, Lq] and `v` [Lk, D], in
+    ascending `j`: [Lq, D]."""
+    lk, lq = e.shape
+    den = torch.zeros(lq)
+    for j in range(lk):
+        den.add_(e[j])
+    acc = torch.zeros(lq, v.size(1))
+    for j in range(lk):
+        acc.add_((e[j] / den).unsqueeze(1) * v[j].unsqueeze(0))
+    return acc
+
+
 def attention_core(q, k, v, allowed, scaling):
     """[..., Lq, D] over [..., Lk, D] under a boolean mask [..., Lq, Lk]."""
-    lq, lk = q.size(-2), k.size(-2)
-    qf, kf, vf = q.float(), k.float(), v.float()
     scale = torch.tensor(scaling, dtype=F32)
-    s = torch.empty(*q.shape[:-1], lk, dtype=F32)
-    for i in range(lq):
-        s[..., i, :] = pinned_dot(qf[..., i, None, :], kf) * scale
-    s = torch.where(allowed, s, torch.full_like(s, -torch.inf))
-    e = exp32(s - s.amax(-1, keepdim=True))
-    # Hidden keys are skipped, not added as zeros.
-    den = torch.zeros(q.shape[:-1], dtype=F32)
-    for j in range(lk):
-        den = torch.where(allowed[..., j], den + e[..., j], den)
-    acc = torch.zeros(q.shape, dtype=F32)
-    for j in range(lk):
-        p = e[..., j] / den
-        acc = torch.where(allowed[..., j, None], acc + p[..., None] * vf[..., j, None, :], acc)
-    return acc.to(q.dtype)
+    out = torch.empty(q.shape, dtype=q.dtype)
+    lead = list(itertools.product(*map(range, q.shape[:-2])))
+    rows = range(0, q.size(-2), 128)
+
+    def run(item) -> None:
+        h, lo = item
+        r = slice(lo, lo + 128)
+        qf, kf = (t.float().t().contiguous() for t in (q[h][r], k[h]))
+        s = torch.cat([dot_columns(qf[:, i : i + 8].contiguous(), kf) for i in range(0, qf.size(1), 8)]) * scale
+        # A hidden key's weight is +0, and adding its zeros changes no sum.
+        s = torch.where(allowed[h][r], s, torch.full_like(s, -torch.inf))
+        e = exp32(s - s.amax(-1, keepdim=True)).t().contiguous()
+        out[h][r] = _weighted_sum(e, v[h].float()).to(q.dtype)
+
+    _threaded(run, list(itertools.product(lead, rows)))
+    return out
 
 
 def _f32(v: float) -> float:

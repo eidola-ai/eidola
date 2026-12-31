@@ -383,12 +383,34 @@ mod tests {
         }
     }
 
+    /// Blocks sum in the pinned order: blocks 0 and 16 share a partial sum and
+    /// cancel before a block 2^29 times smaller joins them.
+    #[test]
+    fn blocks_sum_in_the_pinned_order() {
+        let cols = 32 * BLOCK;
+        let mut w = matrix(1, cols, Some(2.0 / 2688.0));
+        let mut codes = vec![0u8; cols / 2];
+        let mut scales = vec![0x38u8; cols / BLOCK];
+        // 1, 1 and -1 at the first column of blocks 0, 1 and 16; E4M3's
+        // largest scale, 448, around its least, 2^-9.
+        (codes[0], codes[8], codes[128]) = (0x2, 0x2, 0xa);
+        (scales[0], scales[1], scales[16]) = (0x7e, 0x01, 0x7e);
+        w.codes = Stored::Owned(Arc::new(codes));
+        w.scales = Stored::Owned(Arc::new(scales));
+        let mut x = Matrix::zeros(1, cols);
+        (x.data[0], x.data[16], x.data[256]) = (2.0, 2.0 / 4096.0, 2.0);
+        let y = linear_nvfp4_rows(&x, &w).data[0];
+        assert!(y > 0.0, "the small block is lost: {y}");
+    }
+
     /// A quantised input stays within half a code step of the real one, a
     /// block over the calibrated range saturates, and a zero block is zero.
     #[test]
     fn inputs_quantise_to_their_blocks() {
         let mut x = input(1, 64).data;
         x[16..32].fill(-0.0);
+        // Too small for the least block scale.
+        x[20] = 1e-12;
         x[40] = 100.0;
         let s = 3.0f32 / 2688.0;
         let (mut c, mut b) = (vec![1.0; 64], vec![1.0; 4]);
