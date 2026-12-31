@@ -312,14 +312,29 @@ impl BackendsStore {
         });
     }
 
-    /// Update an external backend's configuration.
-    pub fn update_config(&mut self, id: String, update: BackendUpdate, cx: &mut Context<Self>) {
+    /// Update an external backend's configuration. The answer is whether it
+    /// was accepted; a refusal stands under [`BackendOp::Update`]. A stub
+    /// accepts everything.
+    pub fn update_config(
+        &mut self,
+        id: String,
+        update: BackendUpdate,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<bool> {
+        let (answer, answered) = oneshot::channel();
+        if self.app_core.is_none() {
+            let _ = answer.send(true);
+            return answered;
+        }
         let key = format!("update:{id}");
         let op = BackendOp::Update(id.clone());
         let written = update.api_key.is_some().then(|| RowWritten(id.clone()));
         self.run_op_announcing(key, op, None, written, cx, move |c| async move {
-            c.update_backend(id, update).await
+            let result = c.update_backend(id, update).await;
+            let _ = answer.send(result.is_ok());
+            result
         });
+        answered
     }
 
     /// Soft-remove an external backend.

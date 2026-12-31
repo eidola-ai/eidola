@@ -1423,6 +1423,19 @@ mod driver {
                 },
             },
             Scene {
+                name: "settings_backends_openai",
+                description: "Settings ▸ Backends ▸ an OpenAI-compatible server with its key set; Change… edits its address and key together",
+                default_size: size(px(620.), px(520.)),
+                build: |window, cx| {
+                    let stores = backends_stores(cx, backends(), local_models_varied(), None);
+                    root(
+                        backends_scene(stores, Some("my-vllm"), window, cx),
+                        window,
+                        cx,
+                    )
+                },
+            },
+            Scene {
                 name: "settings_backends_local_failed_download",
                 description: "Settings ▸ Backends ▸ Local: a download that failed and left nothing on disk — the row affords Retry and Dismiss",
                 default_size: size(px(620.), px(720.)),

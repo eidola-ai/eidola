@@ -115,9 +115,16 @@ backends-eidola-domain-separator = 域分隔符
 
 ## OpenAI 相容伺服器
 
-backends-openai-subtitle = 位於 { $url } 的 OpenAI 相容伺服器。它的模型以 <model>@{ $backend } 的形式指定。
-backends-openai-subtitle-key = 位於 { $url } 的 OpenAI 相容伺服器，已設定 API 金鑰。它的模型以 <model>@{ $backend } 的形式指定。
+backends-openai-subtitle = OpenAI 相容伺服器。它的模型以 <model>@{ $backend } 的形式指定。
 backends-openai-no-url = 無 URL
+backends-openai-key-set = 已設定 API 金鑰，以 Bearer 權杖傳送。
+backends-openai-key-unset = 未設定 API 金鑰。
+backends-openai-change-name = 變更基礎 URL 或 API 金鑰
+backends-openai-key-clear = 清除金鑰
+backends-openai-key-clear-name = 忘記此伺服器的 API 金鑰
+backends-openai-key-keep-hint = 留空即保留已設定的金鑰，它會傳送到此基礎 URL。
+backends-openai-save-name = 儲存基礎 URL 和 API 金鑰
+backends-openai-cancel-name = 取消變更基礎 URL 和 API 金鑰
 backends-openai-pinned = 固定的模型：{ $models }
 
 ## 本機後端

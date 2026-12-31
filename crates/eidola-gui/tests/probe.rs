@@ -4152,6 +4152,8 @@ fn backends_pane_probes_cover_added_found_and_url(cx: &mut TestAppContext) {
     for expected in [
         "settings/backends/my-box/toggle",
         "settings/backends/my-box/remove",
+        "settings/backends/openai/connection/status",
+        "settings/backends/openai/connection/change",
     ] {
         assert!(
             names.contains(&expected.to_string()),

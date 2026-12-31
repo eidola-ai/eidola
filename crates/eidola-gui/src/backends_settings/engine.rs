@@ -997,7 +997,7 @@ impl BackendsSettingsView {
     /// A Save-and-Cancel pair under an editor, each a hoisted button whose
     /// press asks the row whether it held the keyboard.
     #[allow(clippy::too_many_arguments)]
-    fn save_cancel(
+    pub(super) fn save_cancel(
         &self,
         id: &'static str,
         probe: &'static str,

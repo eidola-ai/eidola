@@ -396,6 +396,17 @@ pub(crate) fn check_external_target(
     Ok(())
 }
 
+/// An OpenAI-compatible backend always has an `http` or `https` address.
+fn check_openai_url(base_url: Option<&str>) -> Result<(), AppError> {
+    let url = base_url.unwrap_or("").trim();
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return Ok(());
+    }
+    Err(AppError::Config {
+        message: "an OpenAI-compatible backend needs a base URL (http:// or https://)".into(),
+    })
+}
+
 /// Whether `host` is this machine or its local network, as
 /// [`check_external_target`] judges a non-direct target: a loopback, private,
 /// shared, link-local, unspecified or broadcast address (an IPv4-mapped one
@@ -980,16 +991,7 @@ impl Inner {
                     });
                 }
             }
-            BackendKind::OpenAi => {
-                let url = new.base_url.as_deref().unwrap_or("").trim();
-                if !(url.starts_with("http://") || url.starts_with("https://")) {
-                    return Err(AppError::Config {
-                        message: "an OpenAI-compatible backend needs a base URL \
-                                  (http:// or https://)"
-                            .into(),
-                    });
-                }
-            }
+            BackendKind::OpenAi => check_openai_url(new.base_url.as_deref())?,
         }
 
         let now = now_ms();
@@ -1235,6 +1237,11 @@ impl Inner {
                 }
             }
             BackendKind::OpenAi => {
+                // The address is the server's own, with no pin to clear it
+                // back to: the rule `add_backend` holds a new one to.
+                if let Some(url) = update.base_url.as_ref() {
+                    check_openai_url(url.as_deref())?;
+                }
                 // An external backend reached any way but directly needs an
                 // https URL on a public host, judged against the setting and
                 // the URL as they will stand after this write.
@@ -1284,7 +1291,10 @@ impl Inner {
                     .base_url
                     .as_ref()
                     .map(|o| o.as_deref().map(|u| u.trim().trim_end_matches('/'))),
-                update.api_key.as_ref().map(|o| o.as_deref()),
+                update
+                    .api_key
+                    .as_ref()
+                    .map(|o| o.as_deref().filter(|k| !k.trim().is_empty())),
                 overrides_json.as_ref().map(|o| o.as_deref()),
                 update
                     .trusted_measurements

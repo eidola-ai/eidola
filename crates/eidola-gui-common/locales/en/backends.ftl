@@ -153,11 +153,18 @@ backends-eidola-domain-separator = Domain separator
 
 ## An OpenAI-compatible server
 
-# TRANSLATORS: $url is the server's address and $backend its name as models
-# address it. Leave "<model>@" as is.
-backends-openai-subtitle = OpenAI-compatible server at { $url }. Its models address as <model>@{ $backend }.
-backends-openai-subtitle-key = OpenAI-compatible server at { $url }, with an API key set. Its models address as <model>@{ $backend }.
+# TRANSLATORS: $backend is the server's name as models address it. Leave
+# "<model>@" as is.
+backends-openai-subtitle = OpenAI-compatible server. Its models address as <model>@{ $backend }.
 backends-openai-no-url = no URL
+backends-openai-key-set = An API key is set. It is sent as a bearer token.
+backends-openai-key-unset = No API key is set.
+backends-openai-change-name = Change the base URL or API key
+backends-openai-key-clear = Clear key
+backends-openai-key-clear-name = Forget this server's API key
+backends-openai-key-keep-hint = Leave empty to keep the key already set, which will be sent to this base URL.
+backends-openai-save-name = Save the base URL and API key
+backends-openai-cancel-name = Cancel changing the base URL and API key
 # TRANSLATORS: $models is a comma-separated list of model names.
 backends-openai-pinned = Pinned models: { $models }
 

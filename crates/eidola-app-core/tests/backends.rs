@@ -336,6 +336,63 @@ fn update_backend_per_kind_field_validation() {
     });
 }
 
+/// **An added server's URL and key can be edited together**, the key replaced,
+/// kept or cleared, and its address held to the rule it was added under.
+#[test]
+fn an_openai_backends_url_and_key_can_be_edited() {
+    run(|| {
+        let (mock, core, _dir) = chat_harness::core_for(MockConfig::default());
+        let rt = core.runtime();
+        rt.block_on(core.add_backend(openai_backend("box", "http://127.0.0.1:1", Some("sk-old"))))
+            .expect("add");
+        let mut rx = core.subscribe_changes();
+        let edit = |base_url: Option<Option<&str>>, api_key: Option<Option<&str>>| {
+            rt.block_on(core.update_backend(
+                "box".into(),
+                BackendUpdate {
+                    base_url: base_url.map(|u| u.map(String::from)),
+                    api_key: api_key.map(|k| k.map(String::from)),
+                    ..BackendUpdate::default()
+                },
+            ))
+        };
+        let row = || {
+            let listed = rt.block_on(core.list_backends()).unwrap();
+            let row = listed.into_iter().find(|b| b.id == "box").unwrap();
+            (row.base_url.unwrap_or_default(), row.has_api_key)
+        };
+
+        // Refused: nothing is written (the key beside it included) or said.
+        for bad in [None, Some(""), Some("127.0.0.1:1"), Some("ftp://x")] {
+            let err = edit(Some(bad), Some(None)).expect_err("a URL it cannot be reached at");
+            assert!(matches!(err, AppError::Config { .. }), "{bad:?}: {err}");
+        }
+        assert_eq!(row(), ("http://127.0.0.1:1".into(), true));
+        assert_eq!(drain(&mut rx), vec![]);
+
+        // Both at once: the next turn goes to the new address with the new key.
+        edit(
+            Some(Some(&format!(" {}/ ", mock.base_url))),
+            Some(Some("sk-new")),
+        )
+        .expect("edit both");
+        assert_eq!(drain(&mut rx), vec![Change::Backends]);
+        assert_eq!(row(), (mock.base_url.clone(), true));
+        rt.block_on(core.chat("hi".into(), "qwen3-8b@box".into(), None))
+            .expect("a turn at the new address");
+        assert_eq!(
+            mock.chat_auth_values(),
+            vec![Some("Bearer sk-new".to_string())]
+        );
+
+        // The URL alone keeps the key; a blank key is no key.
+        edit(Some(Some("https://other.example")), None).expect("edit the URL");
+        assert_eq!(row(), ("https://other.example".into(), true));
+        edit(None, Some(Some("  "))).expect("clear the key");
+        assert_eq!(row(), ("https://other.example".into(), false));
+    });
+}
+
 #[test]
 fn add_backend_validates_ids_and_kind_requirements() {
     run(|| {
