@@ -63,8 +63,8 @@ use eidola_engine::sampling::SamplingParams;
 use eidola_engine::spec::Bucket;
 use eidola_engine_chat::json::Json;
 use eidola_engine_chat::mimo::tool_call::parse_complete;
-use eidola_engine_chat::mimo::{ChatTemplate, MimoTokenizer, RenderOptions};
-use eidola_engine_chat::{ChatInput, ToolSchemas};
+use eidola_engine_chat::mimo::{ChatTemplate, RenderOptions};
+use eidola_engine_chat::{ChatFormat, ChatInput, Tokenizer, ToolSchemas};
 use eidola_engine_cuda::Gpu;
 use eidola_engine_cuda::KernelDir;
 use eidola_engine_cuda::mimo::{CudaExecutor, CudaExecutorConfig, CudaGraphs, KvBlocks, MtpHidden};
@@ -117,7 +117,7 @@ fn executor(
     max_seqs: u32,
     depths: u32,
 ) -> (CudaExecutor, u32) {
-    let tok = MimoTokenizer::from_model_dir(Path::new(model)).unwrap();
+    let tok = Tokenizer::for_format_from_model_dir(ChatFormat::MimoV2_6, Path::new(model)).unwrap();
     let gpu = Gpu::open(0).unwrap();
     let dir = KernelDir::new(kernels);
     let store = Arc::new(WeightSet::open_dir(Path::new(model)).unwrap());
@@ -161,7 +161,7 @@ fn executor(
 
 fn render(model: &str, tasks: &str, out: &str) {
     let template = ChatTemplate::from_model_dir(Path::new(model)).unwrap();
-    let tok = MimoTokenizer::from_model_dir(Path::new(model)).unwrap();
+    let tok = Tokenizer::for_format_from_model_dir(ChatFormat::MimoV2_6, Path::new(model)).unwrap();
     let rows: Vec<Value> = read_jsonl(tasks)
         .iter()
         .map(|t| {
@@ -190,7 +190,7 @@ fn render(model: &str, tasks: &str, out: &str) {
 }
 
 fn generate(kernels: &str, model: &str, prompts: &str, out: &str, max_new: u32, depths: u32) {
-    let tok = MimoTokenizer::from_model_dir(Path::new(model)).unwrap();
+    let tok = Tokenizer::for_format_from_model_dir(ChatFormat::MimoV2_6, Path::new(model)).unwrap();
     let (ex, _) = executor(kernels, model, 2048, 64, depths);
     let ex = Tallying::new(ex);
     let sched = SchedulerConfig {
@@ -371,7 +371,8 @@ fn logprobs(
     };
     let mut result = Vec::new();
     if reference {
-        let tok = MimoTokenizer::from_model_dir(Path::new(model)).unwrap();
+        let tok =
+            Tokenizer::for_format_from_model_dir(ChatFormat::MimoV2_6, Path::new(model)).unwrap();
         let store = Arc::new(WeightSet::open_dir(Path::new(model)).unwrap());
         let config = eidola_engine_model::mimo::config_of(&store).unwrap();
         let opts = LoadOptions {
@@ -810,7 +811,7 @@ fn arguments_match(expect: &Value, got: &Value) -> bool {
 }
 
 fn score(model: &str, tasks: &str, outputs: &str) {
-    let tok = MimoTokenizer::from_model_dir(Path::new(model)).unwrap();
+    let tok = Tokenizer::for_format_from_model_dir(ChatFormat::MimoV2_6, Path::new(model)).unwrap();
     let (outputs, tasks) = (read_jsonl(outputs), read_jsonl(tasks));
     // One output per task, paired by id: a missing, repeated or extra output
     // would otherwise go uncounted.

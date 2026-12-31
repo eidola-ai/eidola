@@ -40,10 +40,14 @@
 //! run in separate invocations (the device phases while a device is free, the reference
 //! on the CPU afterwards). The process exits non-zero when anything compared differs.
 
-use std::path::{Path, PathBuf};
+#[path = "deepseek_both/mod.rs"]
+mod deepseek_both;
+
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+use deepseek_both::{BLOCK, bf16_bits, engram_ids, fail, first_difference, golden, n32, us};
 use eidola_engine::executor::Slot;
 use eidola_engine::spec::{Bucket, ModelSpec};
 use eidola_engine_cuda::deepseek::boundary::{GatheredRows, ToDecoder, ToEncoder};
@@ -57,7 +61,7 @@ use eidola_engine_cuda::deepseek::plan::{PlanRow, StepPlan};
 use eidola_engine_cuda::deepseek::support::DsShape;
 use eidola_engine_cuda::deepseek::weights::{Form, Half, HalfWeights, weight_bytes};
 use eidola_engine_cuda::deepseek::{DsCudaExecutor, DsCudaExecutorConfig};
-use eidola_engine_cuda::{CudaError, KernelDir, Result};
+use eidola_engine_cuda::{KernelDir, Result};
 use eidola_engine_model::WeightSet;
 use eidola_engine_model::compare::compare_logits;
 use eidola_engine_model::deepseek::engram::EngramHasher;
@@ -88,8 +92,6 @@ struct Run {
 
 /// Slots of a half: the run's, then the invariance pass's two.
 const SLOTS: u32 = 3;
-/// Positions per KV block.
-const BLOCK: u32 = 16;
 
 /// One step's rows as `(slot, from, to)`.
 type StepRows = [(Slot, usize, usize)];
@@ -145,18 +147,6 @@ impl<T: Copy + Default> ByPosition<T> {
 
 /// Threads the host gather of Engram rows reads the mapped checkpoint on.
 const GATHER_THREADS: usize = 32;
-
-fn fail(e: impl std::fmt::Display) -> CudaError {
-    CudaError::new(e.to_string())
-}
-
-fn us(x: u32) -> usize {
-    x as usize
-}
-
-fn n32(x: usize) -> u32 {
-    u32::try_from(x).expect("a count of this run")
-}
 
 impl Run {
     fn new(
@@ -268,7 +258,7 @@ impl Run {
             positions,
             half == Half::Encoder,
         )?;
-        dev.synchronize()?;
+        dev.memory().synchronize()?;
         let load = began.elapsed().as_secs_f64();
         let kv = KvStore::new(
             dev.as_ref(),
@@ -360,26 +350,6 @@ impl Run {
         steps
     }
 
-    /// Per Engram layer of the config, the table rows of `items`' positions.
-    fn engram_ids(&self, items: &[(Slot, usize)]) -> Result<Vec<Vec<u32>>> {
-        let (Some(e), Some(hasher)) = (&self.c.engram, &self.hasher) else {
-            return Ok(Vec::new());
-        };
-        let mut out = vec![Vec::new(); e.layers.len()];
-        for (slot, spec) in e.layers.iter().enumerate() {
-            if self.shape.engram_layer[slot].is_none() {
-                continue;
-            }
-            for &(_, pos) in items {
-                let lookback = &self.tokens[(pos + 1).saturating_sub(e.max_ngram)..=pos];
-                for row in hasher.rows(spec, lookback, pos) {
-                    out[slot].push(u32::try_from(row).map_err(fail)?);
-                }
-            }
-        }
-        Ok(out)
-    }
-
     /// The rows of the Engram tables the decoder's device would hold, gathered from the
     /// mapped checkpoint as stored. The rows are scattered over a table of a hundred
     /// gigabytes that is mostly not in memory, so they are read on several threads.
@@ -457,7 +427,13 @@ impl Run {
         let (plan_rows, plan) = self.plan(rows);
         let items: Vec<(Slot, usize)> = plan.items.iter().map(|it| (it.slot, us(it.pos))).collect();
         let tokens: Vec<u32> = items.iter().map(|(_, pos)| self.tokens[*pos]).collect();
-        let ids = self.engram_ids(&items)?;
+        let ids = engram_ids(
+            &self.c,
+            &self.shape,
+            self.hasher.as_ref(),
+            &self.tokens,
+            &items,
+        )?;
         let to_encoder = self.gathered(&ids)?;
         let gather_seconds = began.elapsed().as_secs_f64();
         let (count, width) = (items.len(), self.width());
@@ -474,7 +450,7 @@ impl Run {
             &to_encoder,
             &mut |l, n: &HalfNet| {
                 let at = Instant::now();
-                n.dev.synchronize()?;
+                n.dev.memory().synchronize()?;
                 compute_seconds += at.elapsed().as_secs_f64();
                 let at = Instant::now();
                 layers[l] = n.s.x.read::<u16>(n.dev.as_ref(), 0, count * width)?;
@@ -659,7 +635,7 @@ impl Run {
             &crossing,
             &mut |l, n: &HalfNet| {
                 let at = Instant::now();
-                n.dev.synchronize()?;
+                n.dev.memory().synchronize()?;
                 compute_seconds += at.elapsed().as_secs_f64();
                 let at = Instant::now();
                 layers[l - split] = n.s.x.read::<u16>(n.dev.as_ref(), 0, count * width)?;
@@ -669,7 +645,7 @@ impl Run {
         )?;
         assert_eq!(us(top), count);
         let at = Instant::now();
-        n.dev.synchronize()?;
+        n.dev.memory().synchronize()?;
         compute_seconds += at.elapsed().as_secs_f64();
         let at = Instant::now();
         let logits =
@@ -963,10 +939,6 @@ fn widen(bits: &[u16]) -> Vec<f32> {
         .collect()
 }
 
-fn bf16_bits(bits: &[u16]) -> Vec<u32> {
-    bits.iter().map(|b| u32::from(*b) << 16).collect()
-}
-
 fn f32_bits(x: &[f32]) -> Vec<u32> {
     x.iter().map(|v| v.to_bits()).collect()
 }
@@ -975,29 +947,6 @@ fn f32_bits(x: &[f32]) -> Vec<u32> {
 fn rate(steps: &[Value]) -> f64 {
     let sum = |key: &str| steps.iter().filter_map(|s| s[key].as_f64()).sum::<f64>();
     sum("positions") / sum("seconds").max(f64::MIN_POSITIVE)
-}
-
-/// Whether two arrays of rows of `row` elements are equal bit for bit, and where they
-/// first differ.
-fn first_difference(name: &str, got: &[u32], want: &[u32], row: usize) -> Value {
-    if got.len() != want.len() {
-        return json!({
-            "what": name, "equal": false,
-            "lengths": [got.len(), want.len()],
-        });
-    }
-    let differing = got.iter().zip(want).filter(|(a, b)| a != b).count();
-    let first = got.iter().zip(want).position(|(a, b)| a != b);
-    json!({
-        "what": name,
-        "equal": differing == 0,
-        "elements": got.len(),
-        "differing": differing,
-        "first": first.map(|at| json!({
-            "position": at / row, "element": at % row,
-            "got": format!("{:#010x}", got[at]), "want": format!("{:#010x}", want[at]),
-        })),
-    })
 }
 
 /// Runs `phases` in order; `device` opens the device a half runs on. Returns the
@@ -1039,31 +988,6 @@ fn run(
         std::fs::write(&path, text).map_err(fail)?;
     }
     Ok((summary, equal))
-}
-
-/// The file the tokens and the Engram map come from: the one named, else the
-/// checkpoint's pinned golden, else any of its reference goldens.
-fn golden(dir: &Path) -> PathBuf {
-    if let Some(path) = std::env::var_os("EIDOLA_DS_HALVES_GOLDEN") {
-        return PathBuf::from(path);
-    }
-    let golden = dir.join("golden");
-    let pinned = golden.join("reference-pinned.safetensors");
-    if pinned.exists() {
-        return pinned;
-    }
-    let mut others: Vec<PathBuf> = std::fs::read_dir(&golden)
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.file_name()
-                .and_then(|f| f.to_str())
-                .is_some_and(|f| f.starts_with("reference-") && f.ends_with(".safetensors"))
-        })
-        .collect();
-    others.sort();
-    others.into_iter().next().unwrap_or(pinned)
 }
 
 fn main() {
@@ -1143,6 +1067,8 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use eidola_engine_cuda::deepseek::host::HostDevice;
 
     use super::*;
@@ -1164,7 +1090,7 @@ mod tests {
         let out = std::env::temp_dir().join(format!("ds_halves_fixture_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&out);
         let setup = Run::new(Some(store), c, tokens, map, 16, 40, out).unwrap();
-        let device = || -> Result<Box<dyn Device>> { Ok(Box::new(HostDevice)) };
+        let device = || -> Result<Box<dyn Device>> { Ok(Box::new(HostDevice::default())) };
         let phases: Vec<String> = ["encoder", "decoder", "reference"]
             .map(String::from)
             .to_vec();

@@ -26,11 +26,12 @@
 use cudarc::driver::sys::CUevent_flags;
 use eidola_engine_cuda::bf16;
 use eidola_engine_cuda::launch::dptr;
-use eidola_engine_cuda::mimo::engine_ops::psum_rows;
 use eidola_engine_cuda::mimo::engine_ops::{
-    EngineOps, PERMUTE_SCRATCH_WORDS, QkvArgs, RouterForm, executor_router, router_scores_len,
+    EngineOps, QkvArgs, RouterForm, executor_router, router_scores_len,
 };
 use eidola_engine_cuda::mimo::moe_gemm::{GROUPS, MoeGemm, MoeGemmArgs, MoeProj};
+use eidola_engine_cuda::permute::PERMUTE_SCRATCH_WORDS;
+use eidola_engine_cuda::permute::psum_rows;
 use eidola_engine_cuda::{Gpu, KernelDir, KernelModule};
 
 const HIDDEN: u32 = 4096;
@@ -276,7 +277,8 @@ fn main() {
             dptr(&permute_scratch, s),
         );
         let permute = time_us(&gpu, iters, &head_start, &|| unsafe {
-            ops.moe_permute(&gpu, pgrouped, prow_of, pid, pscratch, t, TOP_K, rows)
+            ops.permute
+                .launch(&gpu, pgrouped, prow_of, pid, pscratch, t, TOP_K, rows)
                 .unwrap();
         });
         report("permute", true, permute, None);

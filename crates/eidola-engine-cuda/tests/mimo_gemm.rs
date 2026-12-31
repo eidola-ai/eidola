@@ -5,8 +5,8 @@ mod common;
 
 use common::{Lcg, setup};
 use eidola_engine_cuda::bf16;
+use eidola_engine_cuda::cutlass::gemm::{Gemm, GemmArgs, GemmKind};
 use eidola_engine_cuda::launch::dptr;
-use eidola_engine_cuda::mimo::gemm::{Gemm, GemmArgs, GemmKind};
 use eidola_engine_model::numeric::fp8_e4m3_to_f32;
 
 /// A finite e4m3 code (0x7f and 0xff are NaN).

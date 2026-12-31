@@ -16,6 +16,8 @@
 //!         --test deepseek_staged -- --nocapture --test-threads 1
 
 mod deepseek_common;
+#[path = "support/device.rs"]
+mod device;
 
 use std::path::PathBuf;
 
@@ -26,7 +28,7 @@ use eidola_engine_cuda::deepseek::staged::HostMode;
 use eidola_engine_cuda::{Gpu, KernelDir};
 
 fn host() -> Box<dyn Device> {
-    Box::new(HostDevice)
+    Box::new(HostDevice::default())
 }
 
 /// Runs `scenario` over the fixture (or its wide configuration) with caches of
@@ -120,14 +122,9 @@ fn the_compiled_kernel_bodies_run_staged() {
 
 /// Runs the staged scenarios on device 0 and writes their summary to `file`.
 fn on_device(file: &str, drafting: bool, capacity: [u32; 2]) {
-    let Some(dir) = std::env::var_os("EIDOLA_ENGINE_KERNELS_DIR") else {
-        eprintln!("skipping: EIDOLA_ENGINE_KERNELS_DIR is not set");
+    let Some(dir) = device::kernels(&device::this_test(), Gpu::available()) else {
         return;
     };
-    if !Gpu::available() {
-        eprintln!("skipping: no CUDA device");
-        return;
-    }
     let info = Gpu::open(0).expect("open device 0").info().clone();
     eprintln!("{} (driver {})", info.name, info.driver_version);
     let device = || -> Box<dyn Device> {

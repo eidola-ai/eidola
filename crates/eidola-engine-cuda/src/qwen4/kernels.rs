@@ -8,19 +8,8 @@
 
 use super::abi::*;
 use crate::deltanet::{DnRecParams, dn_rec_grid};
+use crate::grid::{MAX_GRID_X, MAX_GRID_Y, ensure, items_grid, refuse, rows_grid};
 use crate::{CudaError, Gpu, Kernel, KernelDir, KernelModule, Result};
-
-fn refuse(what: &str) -> CudaError {
-    CudaError::new(format!("qwen4 kernel: {what}"))
-}
-
-fn ensure(ok: bool, what: &str) -> Result<()> {
-    if ok { Ok(()) } else { Err(refuse(what)) }
-}
-
-/// The driver's grid limits in x and y.
-const MAX_GRID_X: u32 = 0x7fff_ffff;
-const MAX_GRID_Y: u32 = 65_535;
 
 /// Threads of an element-wise block (`kElementThreads`), of a small block
 /// (`kBlockThreads`), and of a per-stream block (`kUnitThreads`).
@@ -30,19 +19,6 @@ pub const UNIT_THREADS: u32 = 256;
 /// Heads the gated norm takes a CTA, a warp each, and the widest head it stages.
 const DN_NORM_ITEMS: u32 = BLOCK_THREADS / 32;
 const DN_NORM_MAX: u32 = BLOCK_THREADS;
-
-fn rows_grid(x: u32, rows: u32) -> Result<[u32; 3]> {
-    ensure(rows <= MAX_GRID_Y, "rows past the grid's y limit")?;
-    Ok([x.max(1), rows, 1])
-}
-
-fn items_grid(items: u64, per: u32, what: &str) -> Result<[u32; 3]> {
-    let x = u32::try_from(items.div_ceil(u64::from(per)))
-        .ok()
-        .filter(|&x| x <= MAX_GRID_X)
-        .ok_or_else(|| refuse(what))?;
-    Ok([x.max(1), 1, 1])
-}
 
 fn eps_ok(eps: f32) -> bool {
     eps.is_finite() && eps > 0.0

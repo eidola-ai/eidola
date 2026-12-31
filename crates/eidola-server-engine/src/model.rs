@@ -75,10 +75,11 @@ use eidola_common::architecture::{
     Architecture, HybridDims, QWEN4_35B_A3B_DIMS, QWEN35_2B_DIMS, QWEN35_08B_DIMS, QWEN38_DIMS,
     SparseMoeDims,
 };
+use eidola_common::prompt_rules::PromptFormat;
 use eidola_common::weights_manifest::{self, TIKTOKEN_CONFIG_FILE, TIKTOKEN_FILE};
 use eidola_engine::sampling::SamplingParams;
+use eidola_engine_chat::mimo::ChatTemplate;
 use eidola_engine_chat::mimo::template::CHAT_TEMPLATE_FILE;
-use eidola_engine_chat::mimo::{ChatTemplate, MimoTokenizer};
 use eidola_engine_chat::qwen;
 use eidola_engine_chat::qwen4::Qwen4Tokenizer;
 use eidola_engine_chat::tokenizer::{CONFIG_FILE, GENERATION_CONFIG_FILE, TOKENIZER_FILE};
@@ -226,37 +227,84 @@ impl GenerationDefaults {
 // One value per process: the variants' sizes do not matter.
 #[allow(clippy::large_enum_variant)]
 pub enum Served {
-    /// MiMo-V2.6-Flash: its configuration, the f32 reference model (CPU executor only)
-    /// and the model's chat template.
+    /// MiMo-V2.6-Flash: its configuration and the f32 reference model (CPU executor
+    /// only).
     Mimo {
         config: MimoConfig,
         reference: Option<Arc<MimoModel>>,
-        template: ChatTemplate,
     },
     /// DeepSeek-V4.1-Flash, text only: its configuration, the Engram compressed-vocabulary
     /// map when the model has Engram layers (`engram_token_map`, for either executor), and
-    /// the reference model (CPU executor only). The prompt encoder is compiled into the
-    /// chat crate.
+    /// the reference model (CPU executor only).
     DeepSeek {
         config: DsConfig,
         token_map: Option<Vec<u32>>,
         model: Option<Arc<DsModel>>,
     },
     /// Qwen3.8-27B or Qwen3.5-2B or -0.8B, text only: the reference model over the
-    /// verified mapping (its large weights left there, as both executors read them) and
-    /// the model's chat template, whose kind names the format.
-    Qwen {
-        model: Arc<QwenModel>,
-        template: qwen::ChatTemplate,
-    },
+    /// verified mapping (its large weights left there, as both executors read them).
+    Qwen { model: Arc<QwenModel> },
     /// Qwen4-35B-A3B, text only: the reference model over the verified mapping (its large
-    /// weights left there, as both executors read them) and its tiktoken tokenizer. The
-    /// prompt encoder and output parser are compiled into the chat crate
-    /// (`eidola_engine_chat::qwen4`).
-    Qwen4 {
-        model: Arc<Qwen4Model>,
-        tokenizer: Arc<Qwen4Tokenizer>,
+    /// weights left there, as both executors read them).
+    Qwen4 { model: Arc<Qwen4Model> },
+}
+
+/// The chat side of the model served: its tokenizer, and how its prompts are rendered.
+// One value per process: the variants' sizes do not matter.
+#[allow(clippy::large_enum_variant)]
+pub enum Codec {
+    /// The formats whose output is read as text, over a `tokenizer.json`.
+    Text {
+        tokenizer: Arc<Tokenizer>,
+        prompt: TextPrompt,
     },
+    /// Qwen4, over its tiktoken vocabulary: the prompt encoder and the output parser,
+    /// which reads ids, are compiled into the chat crate (`eidola_engine_chat::qwen4`).
+    Qwen4(Arc<Qwen4Tokenizer>),
+}
+
+/// How a text format renders a prompt.
+pub enum TextPrompt {
+    /// MiMo-V2.6's chat template.
+    Mimo(ChatTemplate),
+    /// DeepSeek-V4.1's encoder, compiled into the chat crate.
+    DeepSeek,
+    /// Qwen3.8's or Qwen3.5's chat template, whose kind names the format.
+    Qwen(qwen::ChatTemplate),
+}
+
+impl Codec {
+    /// The prompt format requests are rendered in, which the shared prompt rules
+    /// (`eidola_common::prompt_rules`) refuse a request by.
+    pub fn format(&self) -> PromptFormat {
+        match self {
+            Codec::Text { prompt, .. } => match prompt {
+                TextPrompt::Mimo(_) => PromptFormat::MimoV26,
+                TextPrompt::DeepSeek => PromptFormat::DeepSeekV41,
+                TextPrompt::Qwen(template) => match template.kind() {
+                    qwen::TemplateKind::Qwen3_8 => PromptFormat::Qwen38,
+                    qwen::TemplateKind::Qwen3_5 => PromptFormat::Qwen35,
+                },
+            },
+            Codec::Qwen4(_) => PromptFormat::Qwen4,
+        }
+    }
+
+    /// The token ids that end a sequence.
+    pub fn eos_token_ids(&self) -> &[u32] {
+        match self {
+            Codec::Text { tokenizer, .. } => tokenizer.eos_token_ids(),
+            Codec::Qwen4(tokenizer) => tokenizer.eos_token_ids(),
+        }
+    }
+
+    /// The ids the tokenizer defines.
+    pub fn vocab_size(&self) -> usize {
+        match self {
+            Codec::Text { tokenizer, .. } => tokenizer.vocab_size(),
+            Codec::Qwen4(tokenizer) => tokenizer.vocab_size(),
+        }
+    }
 }
 
 /// The model this node serves, verified against its expected weights hash and loaded.
@@ -270,9 +318,7 @@ pub struct LoadedModel {
     served: Served,
     /// The verified shards, memory-mapped.
     store: Arc<WeightSet>,
-    /// The text tokenizer (`tokenizer.json`); `None` for Qwen4, whose tokenizer is
-    /// [`Served::Qwen4`]'s.
-    tokenizer: Option<Tokenizer>,
+    codec: Codec,
     defaults: GenerationDefaults,
 }
 
@@ -365,7 +411,7 @@ impl LoadedModel {
             }
         }
         let store = Arc::new(store);
-        let (served, tokenizer, defaults) = match architecture {
+        let (served, codec, defaults) = match architecture {
             Architecture::DeepSeekV41Flash => {
                 let config = eidola_engine_model::deepseek::config_of(&store)
                     .map_err(|e| ModelError(format!("config.json: {e}")))?;
@@ -379,13 +425,7 @@ impl LoadedModel {
                     Some(bytes) => GenerationDefaults::parse(bytes)?,
                     None => GenerationDefaults::NONE,
                 };
-                if tokenizer.vocab_size() > config.vocab_size {
-                    return Err(ModelError(format!(
-                        "the tokenizer defines {} ids but the model's head has only {} rows",
-                        tokenizer.vocab_size(),
-                        config.vocab_size
-                    )));
-                }
+                check_head(tokenizer.vocab_size(), config.vocab_size)?;
                 let token_map = if config.engram.is_some() {
                     Some(engram_token_map(&store, &tokenizer)?)
                 } else {
@@ -406,7 +446,10 @@ impl LoadedModel {
                         token_map,
                         model,
                     },
-                    Some(tokenizer),
+                    Codec::Text {
+                        tokenizer: Arc::new(tokenizer),
+                        prompt: TextPrompt::DeepSeek,
+                    },
                     defaults,
                 )
             }
@@ -439,21 +482,17 @@ impl LoadedModel {
                     Some(bytes) => GenerationDefaults::parse(bytes)?,
                     None => GenerationDefaults::QWEN3_5_MODEL_CARD,
                 };
-                if tokenizer.vocab_size() > config.vocab_size {
-                    return Err(ModelError(format!(
-                        "the tokenizer defines {} ids but the model's head has only {} rows",
-                        tokenizer.vocab_size(),
-                        config.vocab_size
-                    )));
-                }
+                check_head(tokenizer.vocab_size(), config.vocab_size)?;
                 let weights = QwenWeights::load(store.clone(), config)
                     .map_err(|e| ModelError(format!("cannot load the weights: {e}")))?;
                 (
                     Served::Qwen {
                         model: Arc::new(QwenModel::new(weights)),
-                        template,
                     },
-                    Some(tokenizer),
+                    Codec::Text {
+                        tokenizer: Arc::new(tokenizer),
+                        prompt: TextPrompt::Qwen(template),
+                    },
                     defaults,
                 )
             }
@@ -469,21 +508,14 @@ impl LoadedModel {
                 )
                 .map_err(|e| ModelError(e.to_string()))?;
                 let defaults = GenerationDefaults::parse(&chat[GENERATION_CONFIG_FILE])?;
-                if tokenizer.vocab_size() > config.vocab_size {
-                    return Err(ModelError(format!(
-                        "the tokenizer defines {} ids but the model's head has only {} rows",
-                        tokenizer.vocab_size(),
-                        config.vocab_size
-                    )));
-                }
+                check_head(tokenizer.vocab_size(), config.vocab_size)?;
                 let weights = Qwen4Weights::load(store.clone(), config)
                     .map_err(|e| ModelError(format!("cannot load the weights: {e}")))?;
                 (
                     Served::Qwen4 {
                         model: Arc::new(Qwen4Model::new(weights)),
-                        tokenizer: Arc::new(tokenizer),
                     },
-                    None,
+                    Codec::Qwen4(Arc::new(tokenizer)),
                     defaults,
                 )
             }
@@ -504,9 +536,12 @@ impl LoadedModel {
                     ExecutorKind::Cuda => None,
                 };
 
-                let tokenizer =
-                    MimoTokenizer::from_bytes(&chat[TOKENIZER_FILE], &chat[GENERATION_CONFIG_FILE])
-                        .map_err(|e| ModelError(e.to_string()))?;
+                let tokenizer = Tokenizer::for_format(
+                    ChatFormat::MimoV2_6,
+                    &chat[TOKENIZER_FILE],
+                    &chat[GENERATION_CONFIG_FILE],
+                )
+                .map_err(|e| ModelError(e.to_string()))?;
                 let template_source =
                     String::from_utf8(chat.remove(CHAT_TEMPLATE_FILE).expect("required"))
                         .map_err(|_| ModelError(format!("{CHAT_TEMPLATE_FILE} is not UTF-8")))?;
@@ -514,20 +549,13 @@ impl LoadedModel {
                     .map_err(|e| ModelError(e.to_string()))?;
                 let defaults = GenerationDefaults::parse(&chat[GENERATION_CONFIG_FILE])?;
 
-                let vocab = tokenizer.vocab_size();
-                if vocab > config.vocab_size {
-                    return Err(ModelError(format!(
-                        "the tokenizer defines {vocab} ids but the model's head has only {} rows",
-                        config.vocab_size
-                    )));
-                }
+                check_head(tokenizer.vocab_size(), config.vocab_size)?;
                 (
-                    Served::Mimo {
-                        config,
-                        reference,
-                        template,
+                    Served::Mimo { config, reference },
+                    Codec::Text {
+                        tokenizer: Arc::new(tokenizer),
+                        prompt: TextPrompt::Mimo(template),
                     },
-                    Some(tokenizer),
                     defaults,
                 )
             }
@@ -538,7 +566,7 @@ impl LoadedModel {
             architecture,
             served,
             store,
-            tokenizer,
+            codec,
             defaults,
         })
     }
@@ -563,30 +591,9 @@ impl LoadedModel {
         &self.served
     }
 
-    /// The chat format of the architecture served; `None` for Qwen4, whose format is the
-    /// chat crate's `qwen4` module, outside [`ChatFormat`].
-    pub fn format(&self) -> Option<ChatFormat> {
-        match &self.served {
-            Served::Mimo { .. } => Some(ChatFormat::MimoV2_6),
-            Served::DeepSeek { .. } => Some(ChatFormat::DeepSeekV4_1),
-            Served::Qwen { template, .. } => Some(template.kind().format()),
-            Served::Qwen4 { .. } => None,
-        }
-    }
-
-    /// The prompt format the model's requests are rendered in, which the shared prompt
-    /// rules (`eidola_common::prompt_rules`) refuse a request by.
-    pub fn prompt_format(&self) -> eidola_common::prompt_rules::PromptFormat {
-        use eidola_common::prompt_rules::PromptFormat;
-        match &self.served {
-            Served::Mimo { .. } => PromptFormat::MimoV26,
-            Served::DeepSeek { .. } => PromptFormat::DeepSeekV41,
-            Served::Qwen { template, .. } => match template.kind() {
-                qwen::TemplateKind::Qwen3_8 => PromptFormat::Qwen38,
-                qwen::TemplateKind::Qwen3_5 => PromptFormat::Qwen35,
-            },
-            Served::Qwen4 { .. } => PromptFormat::Qwen4,
-        }
+    /// The model's tokenizer and prompt rendering.
+    pub fn codec(&self) -> &Codec {
+        &self.codec
     }
 
     /// The longest sequence the model's positions allow (`max_position_embeddings`).
@@ -606,7 +613,7 @@ impl LoadedModel {
     /// models' vision placeholders sit among their added tokens, so the whole vocabulary
     /// is sampleable.
     pub fn sampleable_vocab_size(&self) -> u32 {
-        let vocab = self.vocab_size() as u32;
+        let vocab = self.codec.vocab_size() as u32;
         match &self.served {
             Served::Mimo { .. } | Served::Qwen { .. } | Served::Qwen4 { .. } => vocab,
             Served::DeepSeek { config, .. } => {
@@ -626,50 +633,6 @@ impl LoadedModel {
         match &self.served {
             Served::Mimo { reference, .. } => reference.as_ref(),
             Served::DeepSeek { .. } | Served::Qwen { .. } | Served::Qwen4 { .. } => None,
-        }
-    }
-
-    /// The text tokenizer (`tokenizer.json`).
-    ///
-    /// # Panics
-    ///
-    /// For Qwen4, whose tokenizer is [`Served::Qwen4`]'s; [`LoadedModel::eos_token_ids`]
-    /// and [`LoadedModel::vocab_size`] answer for every architecture.
-    pub fn tokenizer(&self) -> &MimoTokenizer {
-        self.tokenizer
-            .as_ref()
-            .expect("a Qwen4 model's tokenizer is Served::Qwen4's")
-    }
-
-    /// The token ids that end a sequence, whichever tokenizer the model has.
-    pub fn eos_token_ids(&self) -> &[u32] {
-        match &self.served {
-            Served::Qwen4 { tokenizer, .. } => tokenizer.eos_token_ids(),
-            _ => self.tokenizer().eos_token_ids(),
-        }
-    }
-
-    /// The ids the tokenizer defines, whichever tokenizer the model has.
-    pub fn vocab_size(&self) -> usize {
-        match &self.served {
-            Served::Qwen4 { tokenizer, .. } => tokenizer.vocab_size(),
-            _ => self.tokenizer().vocab_size(),
-        }
-    }
-
-    /// MiMo-V2.6's chat template.
-    ///
-    /// # Panics
-    ///
-    /// For another architecture (DeepSeek-V4.1's prompt encoder is compiled in; a Qwen
-    /// model's template is [`Served::Qwen`]'s).
-    pub fn template(&self) -> &ChatTemplate {
-        match &self.served {
-            Served::Mimo { template, .. } => template,
-            Served::DeepSeek { .. } => panic!("a DeepSeek-V4.1 model has no chat template"),
-            Served::Qwen { .. } | Served::Qwen4 { .. } => {
-                panic!("a Qwen model has no MiMo chat template")
-            }
         }
     }
 
@@ -693,6 +656,16 @@ impl LoadedModel {
     pub fn defaults(&self) -> GenerationDefaults {
         self.defaults
     }
+}
+
+/// Refuses a tokenizer that defines ids the model's head has no row for.
+fn check_head(vocab: usize, rows: usize) -> Result<(), ModelError> {
+    if vocab > rows {
+        return Err(ModelError(format!(
+            "the tokenizer defines {vocab} ids but the model's head has only {rows} rows"
+        )));
+    }
+    Ok(())
 }
 
 /// The architecture `config.json` describes, by its `model_type` and, for a Qwen model,
@@ -1097,10 +1070,7 @@ mod tests {
     /// special tokens only beside it.
     #[test]
     fn the_hashed_files_are_the_catalogs() {
-        use eidola_common::weights_manifest::{
-            COVERED_FILES, OPTIONAL_FILES, QWEN4_REQUIRED_FILES, REQUIRED_FILES, is_covered,
-            is_covered_in,
-        };
+        use eidola_common::weights_manifest::{COVERED_FILES, is_covered, is_covered_in};
         let mut node: Vec<&str> = SEMANTIC_FILES
             .iter()
             .chain(CHAT_FILES.iter())
@@ -1110,17 +1080,17 @@ mod tests {
         let mut covered = COVERED_FILES.to_vec();
         covered.sort_unstable();
         assert_eq!(node, covered);
-        let mut shared: Vec<&str> = REQUIRED_FILES
-            .iter()
-            .chain(OPTIONAL_FILES.iter())
-            .chain(QWEN4_REQUIRED_FILES.iter())
+        // Some architecture's node reads every covered file but the index.
+        let mut required: Vec<&str> = Architecture::ALL
+            .into_iter()
+            .flat_map(weights_manifest::required_files)
             .copied()
             .filter(|n| is_covered(n))
+            .chain(["model.safetensors.index.json"])
             .collect();
-        shared.sort_unstable();
-        shared.dedup();
-        assert_eq!(node, shared);
-        assert_eq!(OPTIONAL_FILES, ["model.safetensors.index.json"]);
+        required.sort_unstable();
+        required.dedup();
+        assert_eq!(node, required);
         assert!(!is_covered(TIKTOKEN_CONFIG_FILE));
         assert!(is_covered_in(TIKTOKEN_CONFIG_FILE, true));
     }

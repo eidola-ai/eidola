@@ -393,7 +393,7 @@ pub struct Qwen4 {
 }
 
 impl CudaBoot for Qwen4 {
-    type Executor = Qwen4CudaExecutor<eidola_engine_cuda::qwen::cuda::CudaDevice>;
+    type Executor = Qwen4CudaExecutor<eidola_engine_cuda::qwen4::cuda::CudaDevice>;
     const DEVICES: &'static [usize] = &[DEVICE_ORDINAL];
 
     fn configure(

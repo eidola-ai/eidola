@@ -44,7 +44,7 @@ class Releases(unittest.TestCase):
         with self.assertRaises(ValueError):
             automation.newest(["v02.1.0", "platform-v1.0.0", "v0.9.8-rc.1"], TAG)
 
-    @patch.object(automation, "gh")
+    @patch.object(automation.github, "api")
     def test_skip_open_pr_or_issue(self, gh):
         gh.return_value = f"automation/cvm-{TAG}-100-1"
         self.assertTrue(automation.already_reported(REPO, TAG))
@@ -52,7 +52,7 @@ class Releases(unittest.TestCase):
         self.assertTrue(automation.already_reported(REPO, TAG))
         self.assertFalse(automation.already_reported(REPO, TAG))
 
-    @patch.object(automation, "gh")
+    @patch.object(automation.github, "api")
     @patch.object(automation, "changes", return_value={"additions": [], "deletions": []})
     @patch.dict(os.environ, BASE=COMMIT, GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1")
     def test_proposal_is_signed_and_targets_next(self, changes, gh):
@@ -110,7 +110,7 @@ class Reproduction(unittest.TestCase):
             cvm.compare(TAG, self.published, self.rebuilt)
 
     @patch.dict(os.environ, GITHUB_ACTIONS="true", GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1")
-    @patch.object(automation, "gh")
+    @patch.object(automation.github, "api")
     def test_only_completed_mismatch_creates_issue(self, gh):
         jobs = json.dumps({"jobs": [{"name": "Reproduce CVM", "check_run_url": "checks/456"}]})
         gh.side_effect = [jobs, '[[{"message":"compiler exited 1"}]]']

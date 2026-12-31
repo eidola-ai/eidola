@@ -223,7 +223,7 @@ fn small_gemm_form_on(fast: &CudaDevice, tiled: bool) -> impl cases::SmallGemmRu
 /// unsplit kinds' domain; the split shapes' instances are `fast_fp8_split_forms`' and
 /// `fast_fp8_split_order`'s.
 fn fast_fp8_configs_agree(fast: &CudaDevice, seed: u64) -> Result<String, String> {
-    use eidola_engine_cuda::mimo::gemm::GemmKind;
+    use eidola_engine_cuda::cutlass::gemm::GemmKind;
     use eidola_engine_cuda::qwen::abi::{Lin8Params, QuantParams};
     use eidola_engine_cuda::qwen::cuda::FP8_KINDS;
     use eidola_engine_cuda::qwen::kernels::QwenKernels;
@@ -406,7 +406,7 @@ impl Fp8Case {
 /// at every row count for these shapes. The released model's `o_proj` / `out_proj` and
 /// `down_proj` shapes are among them.
 fn fast_fp8_split_forms(fast: &CudaDevice, seed: u64) -> Result<String, String> {
-    use eidola_engine_cuda::mimo::gemm::{GemmKind, SplitTile};
+    use eidola_engine_cuda::cutlass::gemm::{GemmKind, SplitTile};
     use eidola_engine_cuda::qwen::kernels::{QwenKernels, fp8_splits};
     use qwen_common::{Lcg, read, zeros};
 
@@ -487,7 +487,7 @@ fn fast_fp8_split_forms(fast: &CudaDevice, seed: u64) -> Result<String, String> 
 /// device left), bit for bit. A sum in any other order, or a range's sums carried into
 /// the next, fails it.
 fn fast_fp8_split_order(fast: &CudaDevice, seed: u64) -> Result<String, String> {
-    use eidola_engine_cuda::mimo::gemm::{GemmKind, SplitTile};
+    use eidola_engine_cuda::cutlass::gemm::{GemmKind, SplitTile};
     use eidola_engine_cuda::qwen::abi::{Lin8Params, SplitSumParams};
     use eidola_engine_cuda::qwen::kernels::split_sum_grid;
     use qwen_common::{Lcg, buf, read, zeros};

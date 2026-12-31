@@ -458,7 +458,7 @@ mod tests {
         assert!(check_entry(rms, "engine_ops", Some("eidola_embed")).is_err());
         // Each GEMM kind binds its own image and entry only: all share a
         // Params size, so the size check alone would not tell them apart.
-        use crate::mimo::gemm::{GemmKind, SwapTile};
+        use crate::cutlass::gemm::{GemmKind, SwapTile};
         let kinds = [
             GemmKind::Fp8Blockwise,
             GemmKind::Bf16,

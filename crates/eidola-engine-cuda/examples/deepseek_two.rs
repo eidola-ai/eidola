@@ -406,8 +406,8 @@ fn resident(
     let dec_dev = open(1)?;
     let w = l.resident(Half::Decoder, dec_dev.as_ref())?;
     let mut dec = l.net(Half::Decoder, dec_dev, w)?;
-    enc.dev.synchronize()?;
-    dec.dev.synchronize()?;
+    enc.dev.memory().synchronize()?;
+    dec.dev.memory().synchronize()?;
     let load = began.elapsed().as_secs_f64();
     let memory = json!([memory_json(&enc.memory()), memory_json(&dec.memory())]);
     eprintln!("both halves resident in {load:.0} s; bytes {memory}");
@@ -1311,7 +1311,7 @@ mod tests {
         let (store, c, map) = fixture();
         let tokens: Vec<u32> = (0..70u32).map(|i| (i * 37 + 11) % 95).collect();
         let base = temp("resident");
-        let open = |_: usize| -> Result<Box<dyn Device>> { Ok(Box::new(HostDevice)) };
+        let open = |_: usize| -> Result<Box<dyn Device>> { Ok(Box::new(HostDevice::default())) };
         let health = vec![
             Health {
                 name: "hello".into(),
@@ -1403,8 +1403,8 @@ mod tests {
             .collect();
         let cfg = serving_config(&c, &s, 40, 95, [0, 0]);
         let mut x = DsCudaExecutor::with_devices(
-            Box::new(HostDevice),
-            Box::new(HostDevice),
+            Box::new(HostDevice::default()),
+            Box::new(HostDevice::default()),
             &store,
             &c,
             Some(map),

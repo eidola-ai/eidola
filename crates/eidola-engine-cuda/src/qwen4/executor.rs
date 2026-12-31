@@ -44,7 +44,7 @@
 //! returns, and the next read of the status word reports it.
 //!
 //! **Decode rungs.** A uniform decode step (every row one host token, sampled, every row
-//! drafting alike) is padded to a rung of the ladder ([`crate::mimo::draft::draft_ladders`]):
+//! drafting alike) is padded to a rung of the ladder ([`crate::rungs::draft_ladders`]):
 //! padding rows on the pad slot ([`Qwen4CudaExecutor::pad_slot`]), every list that varies
 //! with the rows' positions padded with inert items to what the rung reserves
 //! ([`plan::RungCaps`]), the tables in the rung's own table. Every launch of such a step is
@@ -97,18 +97,19 @@ use super::device::Qwen4Device;
 use super::gdn_chunk::{self, CHUNK};
 use super::host_times::{HostTimes, IDLE_BETWEEN, Stage};
 use super::weights::{Bf16W, BlockW, DevWeights, LayerW, MixerW};
+use crate::cutlass::gemm::{GemmArgs, GemmKind};
 use crate::deltanet::KEY_DIM;
+use crate::fa2::plan::{PassCaps, Reduction};
+use crate::live_state::Src;
 pub use crate::live_state::StateStrategy;
-use crate::live_state::{SlotRec, Src, source};
 use crate::memory::{Alloc, HostAlloc, IdleTimes};
-use crate::mimo::attention::{PassCaps, Reduction};
-use crate::mimo::gemm::{GemmArgs, GemmKind};
-use crate::mimo::graph::PAD_TOKEN;
-pub use crate::mimo::graph::{CudaGraphs, DecodePath};
 use crate::pools::{KvPool, Maintained, Plane, PoolCounts, Pools};
 use crate::qwen::QwenProfile;
 use crate::qwen::abi::{NORM_MAX, ROPE_MAX};
 use crate::rungs::DecodeStats;
+use crate::rungs::PAD_TOKEN;
+pub use crate::rungs::{CudaGraphs, DecodePath};
+use crate::slots::{SlotMemory, SlotShape, TailShape, image_stride, tail_cap};
 use crate::{CudaError, Result, narrow};
 use plan::{DraftRow, DrafterCaps, LANE, ListCaps, Op, Program, Run, RungCaps, TargetCaps};
 use program::{B, Need, Scratch, Words, buf};
@@ -261,28 +262,14 @@ pub struct Qwen4CudaExecutor<D: Qwen4Device> {
     dims: Dims,
     weights: DevWeights,
     /// The KV groups (each with its indexer keys, the drafter's with its taps), the state
-    /// buffers and their host tier.
-    pools: Pools,
-    /// Live images, one per slot.
-    live: Alloc,
-    /// Tails, per DeltaNet layer `[slot][cap]` rows: the raw conv inputs (`conv_dim` f32)
-    /// and the `a`, `b` rows (`2 · v_heads` f32); per injection `[slot][cap]` rows of its
-    /// convolution's input (`streams · hidden` f32).
-    tails_conv: Alloc,
-    tails_ab: Alloc,
-    tails_ng: Alloc,
-    tail_cap: u32,
-    /// Kept streams: per slot `[k + 1][streams · hidden]` BF16.
-    hiddens: Alloc,
+    /// buffers, and every slot's live image, tails and kept streams.
+    slots: SlotMemory,
     /// The fused router's count of its finished blocks (`SkinnyRouteParams::done`): zero
     /// from its allocation, and each launch leaves it zero. Its own allocation, so that
     /// no pass's scratch layout moves it.
     done: Alloc,
-    /// `[slot][group][logical block]`.
-    tables: Vec<Vec<Vec<u32>>>,
     /// Every seat's page and KV tables on the device, kept equal to `tables`.
     seat_tables: seats::SeatTables,
-    slots: Vec<SlotRec>,
     steps: u64,
     scratch: Scratch,
     /// Whether the device computes the fast profile: its dense linears on CUTLASS.
@@ -326,6 +313,13 @@ pub struct Qwen4CudaExecutor<D: Qwen4Device> {
     /// wraps, which drains the device, so no copy still reads it. Zeroed by every scrub.
     ring_mirror: Option<HostAlloc>,
 }
+
+/// The tails of [`SlotMemory::tails`]: the raw conv inputs (`conv_dim` f32), the `a`, `b`
+/// rows (`2 · v_heads` f32), and each injection's convolution inputs (`streams · hidden`
+/// f32).
+pub(super) const TAILS_CONV: usize = 0;
+pub(super) const TAILS_AB: usize = 1;
+pub(super) const TAILS_NG: usize = 2;
 
 /// A decode rung: its rows and draft width, what it reserves and needs of the scratch
 /// (its tables' width the current step's), and the programs its steps have run.
@@ -631,7 +625,7 @@ fn rung_caps_of(
     let cap = d.list_cap();
     let list = |rows: u32, page_size: u32| -> Result<ListCaps> {
         let fa2 = if fast {
-            Some(PassCaps::with_split_keys(
+            Some(PassCaps::new(
                 Reduction::Split,
                 rows,
                 1,
@@ -639,8 +633,8 @@ fn rung_caps_of(
                 page_size,
                 cap.div_ceil(page_size),
                 cap,
-                crate::fa2_d256::MAX_TILE,
-                crate::fa2_d256::LIST_SPLIT_KEYS,
+                crate::fa2::d256::MAX_TILE,
+                crate::fa2::d256::LIST_SPLIT_KEYS,
             )?)
         } else {
             None
@@ -705,14 +699,6 @@ fn n32(x: usize) -> u32 {
 
 fn u32of(x: usize, what: &str) -> Result<u32> {
     narrow(x, what)
-}
-
-fn lcm(a: usize, b: usize) -> usize {
-    let (mut x, mut y) = (a, b);
-    while y != 0 {
-        (x, y) = (y, x % y);
-    }
-    a / x * b
 }
 
 impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
@@ -815,11 +801,10 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             });
         }
         let data_bytes = dims.data_bytes();
-        // Images a whole number of conv rows and of n-gram rows apart (and of 256 bytes),
-        // so the row copies address any image's histories as rows of one buffer.
-        let conv_row = dims.conv_dim() as usize * 4;
-        let ng_row = dims.sw() as usize * 4;
-        let image_stride = (data_bytes + 4).next_multiple_of(lcm(lcm(256, conv_row), ng_row));
+        let image_stride = image_stride(
+            data_bytes,
+            &[dims.conv_dim() as usize * 4, dims.sw() as usize * 4],
+        );
         let pools = Pools::new(
             &dev,
             pools,
@@ -832,18 +817,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             data_bytes,
             image_stride,
         )?;
-        let slots_n = cfg.num_state_slots as usize;
-        // Every slot the seam names, then the pad slot.
-        let live = Alloc::new(&dev, (slots_n + 1) * image_stride)?;
-        let tail_cap = bs - 1 + k;
-        let ring = (slots_n + 1) * tail_cap.max(1) as usize;
-        let tails_conv = Alloc::new(&dev, dn_layers * ring * conv_row)?;
-        let tails_ab = Alloc::new(&dev, dn_layers * ring * 2 * dims.v_heads as usize * 4)?;
-        let tails_ng = Alloc::new(&dev, injections.max(1) * ring * ng_row)?;
-        let hiddens = Alloc::new(
-            &dev,
-            (slots_n + 1) * (k as usize + 1) * dims.sw() as usize * 2,
-        )?;
+        let tail_cap = tail_cap(bs, k);
         let done = Alloc::new(&dev, 4)?;
         let group = |name: &str, role, layers: usize| KvGroupSpec {
             name: name.into(),
@@ -907,6 +881,26 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             .map_err(|e| CudaError::new(format!("spec: {e:?}")))?;
         let width = spec.max_blocks_per_seq() as usize;
         debug_assert_eq!(dims.groups, n32(width) * bs / dims.group);
+        let tail = |layers, row| TailShape { layers, row };
+        let slots = SlotMemory::new(
+            &dev,
+            pools,
+            &SlotShape {
+                slots: cfg.num_state_slots,
+                groups,
+                table_width: width,
+                block_size: bs,
+                state_buffers: cfg.state_buffers,
+                draft_tokens: k,
+                tails: &[
+                    tail(dn_layers, dims.conv_dim() as usize * 4),
+                    tail(dn_layers, 2 * dims.v_heads as usize * 4),
+                    tail(injections, dims.sw() as usize * 4),
+                ],
+                hidden_row: dims.sw() as usize * 2,
+                strategy: cfg.strategy,
+            },
+        )?;
         let scratch = Scratch::new(&dev)?;
         let parts_width = if fast {
             check_fast(&weights, &cfg.bf16_splits)?
@@ -931,19 +925,11 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             table_words_bound,
             ring_bytes,
             rung_table: None,
-            tables: vec![vec![vec![NULL_BLOCK; width]; groups]; slots_n],
             seat_tables: seats::SeatTables::new(&dev, &dims, &cfg)?,
-            slots: vec![SlotRec::default(); slots_n],
             dev,
             dims,
             weights,
-            pools,
-            live,
-            tails_conv,
-            tails_ab,
-            tails_ng,
-            tail_cap,
-            hiddens,
+            slots,
             done,
             spec,
             cfg,
@@ -996,19 +982,6 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         self.weights.bytes
     }
 
-    fn state_addr(&self, b: u32) -> u64 {
-        self.pools.state_addr(b)
-    }
-
-    fn live_addr(&self, slot: Slot) -> u64 {
-        self.live.addr + u64::from(slot) * self.pools.image_stride as u64
-    }
-
-    /// Slots with per-slot memory: every slot the seam names, then the pad slot.
-    fn slot_count(&self) -> usize {
-        self.cfg.num_state_slots as usize + 1
-    }
-
     /// The padding rows' slot: past every slot the seam names. Its logical block `j` is
     /// pad block `j` ([`Self::pad_block`]).
     pub(super) fn pad_slot(&self) -> Slot {
@@ -1032,122 +1005,34 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let mut r: Vec<(u64, usize)> = (0..n)
             .flat_map(|j| {
                 let b = self.pad_block(j);
-                self.pools.kv.iter().flat_map(move |p| p.ranges(b))
+                self.slots.pools.kv.iter().flat_map(move |p| p.ranges(b))
             })
             .collect();
         let ps = self.pad_slot();
-        r.push((self.live_addr(ps), self.pools.image_stride));
-        r.extend(self.tail_ranges(ps));
-        r.push(self.hidden_range(ps));
+        r.extend(self.slots.slot_ranges(ps));
         r
-    }
-
-    /// Rows of one tail layer: every slot's ring.
-    fn tail_layer_rows(&self) -> usize {
-        self.slot_count() * self.tail_ring() as usize
-    }
-
-    /// Rows of a slot's tail ring: its capacity, at least one.
-    fn tail_ring(&self) -> u32 {
-        self.tail_cap.max(1)
-    }
-
-    fn tail_index(&self, slot: Slot, pos: u32) -> u32 {
-        slot * self.tail_ring() + pos % self.tail_ring()
-    }
-
-    /// A slot's tail rows of every layer and injection.
-    fn tail_ranges(&self, slot: Slot) -> Vec<(u64, usize)> {
-        let cap = self.tail_ring() as usize;
-        let layer_rows = self.tail_layer_rows();
-        let mut r = Vec::new();
-        for (arr, row, n) in [
-            (
-                &self.tails_conv,
-                self.dims.conv_dim() as usize * 4,
-                self.dims.dn_layers,
-            ),
-            (
-                &self.tails_ab,
-                2 * self.dims.v_heads as usize * 4,
-                self.dims.dn_layers,
-            ),
-            (
-                &self.tails_ng,
-                self.dims.sw() as usize * 4,
-                self.dims.injections,
-            ),
-        ] {
-            for l in 0..n {
-                let at = (l * layer_rows + slot as usize * cap) * row;
-                r.push((arr.addr + at as u64, cap * row));
-            }
-        }
-        r
-    }
-
-    fn hidden_range(&self, slot: Slot) -> (u64, usize) {
-        let row = (self.cfg.draft_tokens as usize + 1) * self.dims.sw() as usize * 2;
-        (self.hiddens.addr + (slot as usize * row) as u64, row)
     }
 
     fn block_of(&self, slot: Slot, group: usize, pos: u32) -> u32 {
         if slot == self.pad_slot() {
             return self.pad_block(pos / self.cfg.block_size);
         }
-        let b = self.tables[slot as usize][group][(pos / self.cfg.block_size) as usize];
-        assert_ne!(
-            b, NULL_BLOCK,
-            "slot {slot} group {group} position {pos}: unmapped block"
-        );
-        b
+        self.slots.block_of(slot, group, pos)
     }
 
-    /// A block this slot may write: mapped by no other slot.
+    /// The block of `pos` that this slot may write (the pad slot's own pad block).
     fn writable_block(&self, slot: Slot, group: usize, pos: u32) -> u32 {
         if slot == self.pad_slot() {
             return self.pad_block(pos / self.cfg.block_size);
         }
-        let b = self.block_of(slot, group, pos);
-        let idx = (pos / self.cfg.block_size) as usize;
-        let shared = self
-            .tables
-            .iter()
-            .enumerate()
-            .any(|(s, t)| s != slot as usize && t[group][idx] == b);
-        assert!(
-            !shared,
-            "slot {slot} group {group} position {pos}: write to a shared block"
-        );
-        assert!(
-            !self.pools.is_encrypted(n32(group), b),
-            "slot {slot}: write to an encrypted block"
-        );
-        b
-    }
-
-    /// The source a slot's recurrences start from for positions up to `upto`.
-    fn source(&self, slot: Slot, upto: u32, writes_after: u32) -> (Src, u32) {
-        source(
-            self.cfg.strategy,
-            &self.pools,
-            slot,
-            &self.slots[slot as usize],
-            upto,
-            writes_after,
-        )
+        self.slots.writable_block(slot, group, pos)
     }
 
     /// The target's streams at `pos` for `slot`: what its last row kept, or the tap of
     /// the drafter block ending there (after a resume).
     fn hidden_before(&self, slot: Slot, pos: u32) -> (u32, u32) {
-        let k1 = self.cfg.draft_tokens + 1;
-        if let Some(i) = self.slots[slot as usize]
-            .hiddens
-            .iter()
-            .position(|&q| q == pos)
-        {
-            return (buf::H_KEPT, slot * k1 + n32(i));
+        if let Some(row) = self.slots.kept_row(slot, pos) {
+            return (buf::H_KEPT, row);
         }
         (buf::H_TAPS, self.block_of(slot, DRAFTER, pos))
     }
@@ -1156,46 +1041,15 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
 // ---- memory and maintenance ----
 
 impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
-    fn reset_slot(&mut self, slot: Slot) -> Result<()> {
-        let s = slot as usize;
-        self.reset_seat(slot)?;
-        for g in &mut self.tables[s] {
-            g.fill(NULL_BLOCK);
-        }
-        self.slots[s] = SlotRec::default();
-        let (h, hn) = self.hidden_range(slot);
-        // SAFETY: the slot's own ranges of the live images, tails and kept streams.
-        unsafe {
-            self.dev
-                .zero(self.live_addr(slot), self.pools.image_stride)?;
-            for (a, n) in self.tail_ranges(slot) {
-                self.dev.zero(a, n)?;
-            }
-            self.dev.zero(h, hn)?;
-        }
-        Ok(())
-    }
-
     fn set_tag(&mut self, b: u32, len: u32) -> Result<()> {
-        self.pools.set_tag(&self.dev, b, len)
+        self.slots.pools.set_tag(&self.dev, b, len)
     }
 
     /// The state at `len` for `slot` into `buffer`: the slot's source folded over its
     /// tail, no tokens run.
     fn save_state(&mut self, slot: Slot, len: u32, buffer: u32) -> Result<()> {
-        let (base, _) = self.slots[slot as usize]
-            .base
-            .expect("a state saved from a slot that holds none");
-        assert!(
-            len.is_multiple_of(self.cfg.block_size),
-            "a state saved off a boundary"
-        );
-        assert!(
-            buffer == base || self.pools.state_is_free(buffer),
-            "state buffer {buffer}: saved into while it holds a state"
-        );
+        let (src, src_pos) = self.slots.start_save(slot, len, buffer);
         self.flush_seat_tables()?;
-        let (src, src_pos) = self.source(slot, len, len + 1);
         let run = Run {
             slot,
             start: len,
@@ -1232,7 +1086,7 @@ impl<D: Qwen4Device> Maintained for Qwen4CudaExecutor<D> {
     type Dev = D;
 
     fn parts(&mut self) -> (&D, &mut Pools) {
-        (&self.dev, &mut self.pools)
+        (&self.dev, &mut self.slots.pools)
     }
 
     fn save_state(&mut self, slot: Slot, len: u32, buffer: u32) -> Result<()> {
@@ -1240,7 +1094,8 @@ impl<D: Qwen4Device> Maintained for Qwen4CudaExecutor<D> {
     }
 
     fn reset_slot(&mut self, slot: Slot) -> Result<()> {
-        Qwen4CudaExecutor::reset_slot(self, slot)
+        self.reset_seat(slot)?;
+        self.slots.reset(&self.dev, slot)
     }
 }
 
@@ -1355,56 +1210,12 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     /// slot at its base, and fixes the row's source and drafter input.
     fn check_row(&mut self, row: &mut Row, base: StateRow) {
         let slot = row.slot;
-        let bs = self.cfg.block_size;
-        let StateRow { base, base_len } = base;
-        let rec = &mut self.slots[slot as usize];
-        match rec.base {
-            Some(b) => assert_eq!(
-                b,
-                (base, base_len),
-                "slot {slot}: the row's base is not the slot's"
-            ),
-            None => {
-                assert_eq!(
-                    row.c, base_len,
-                    "slot {slot}: a fresh slot starts at its base"
-                );
-                rec.base = Some((base, base_len));
-                rec.tail_len = 0;
-                rec.live_pos = None;
-            }
-        }
-        assert!(
-            base_len.is_multiple_of(bs) && base_len <= row.c,
-            "slot {slot}: base off a boundary"
+        let (src, src_pos) = self.slots.start_row(
+            slot,
+            (row.c, row.e()),
+            (base.base, base.base_len),
+            &row.run.writes,
         );
-        let writes = &row.run.writes;
-        for (i, &(len, buffer)) in writes.iter().enumerate() {
-            assert!(
-                len > base_len && len <= row.e() && len.is_multiple_of(bs),
-                "slot {slot}: a state write at {len} outside ({base_len}, {}]",
-                row.e()
-            );
-            assert!(i == 0 || writes[i - 1].0 < len, "state writes out of order");
-            assert!(
-                buffer != NULL_STATE && buffer < self.cfg.state_buffers,
-                "a state write into buffer {buffer}"
-            );
-            if buffer == base {
-                assert_eq!(
-                    i + 1,
-                    writes.len(),
-                    "slot {slot}: its base overwritten early"
-                );
-            } else {
-                assert!(
-                    self.pools.state_is_free(buffer),
-                    "state buffer {buffer}: written while it holds a state"
-                );
-            }
-        }
-        let first_write = writes.first().map_or(u32::MAX, |w| w.0);
-        let (src, src_pos) = self.source(slot, row.c, first_write);
         row.run.src = src;
         row.run.src_pos = src_pos;
         row.run.tail_from = row.new_base.1;
@@ -1545,11 +1356,11 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         self.enter(Stage::Rows);
         for u in &step.table_updates {
             assert!(
-                (u.group as usize) < self.pools.kv.len(),
+                (u.group as usize) < self.slots.pools.kv.len(),
                 "a table update names group {}",
                 u.group
             );
-            self.tables[u.slot as usize][u.group as usize][u.index as usize] = u.block;
+            self.slots.tables[u.slot as usize][u.group as usize][u.index as usize] = u.block;
             self.seat_tables.mark(u.slot, u.group as usize, u.index);
         }
         self.flush_seat_tables()?;
@@ -1618,21 +1429,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 self.set_tag(b, len)?;
             }
         }
-        let drafting = self.cfg.draft_tokens > 0;
         for r in &rows {
-            let (nb, nl) = r.new_base;
-            let rec = &mut self.slots[r.slot as usize];
-            rec.base = Some((nb, nl));
-            rec.tail_len = r.e() + r.k - nl;
-            assert!(
-                rec.tail_len <= self.tail_cap,
-                "slot {}: a tail past its capacity",
-                r.slot
-            );
-            rec.live_pos = (self.cfg.strategy == StateStrategy::Live).then_some(r.e());
-            if drafting {
-                rec.hiddens = (r.p()..=r.p() + r.k).collect();
-            }
+            self.slots.finish_row(r.slot, r.new_base, r.e(), r.k);
         }
         self.end_step(target_rows);
         Ok(out)
@@ -1675,7 +1473,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     fn ladder(&self) -> Result<Vec<Rung>> {
         let k = self.cfg.draft_tokens;
         let mut rungs = Vec::new();
-        for (w, rows) in crate::mimo::draft::draft_ladders(&self.cfg.buckets, k) {
+        for (w, rows) in crate::rungs::draft_ladders(&self.cfg.buckets, k) {
             for r in rows {
                 let caps = self.rung_caps(r, w)?;
                 rungs.push(Rung {
@@ -2336,17 +2134,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         self.scratch.scrubbed();
         let mut ranges = self.scratch.ranges();
         ranges.extend(self.rung_tables());
-        ranges.extend(self.pools.device_ranges());
-        for a in [
-            &self.live,
-            &self.tails_conv,
-            &self.tails_ab,
-            &self.tails_ng,
-            &self.hiddens,
-            &self.done,
-        ] {
-            ranges.push((a.addr, a.bytes));
-        }
+        ranges.extend(self.slots.ranges());
+        ranges.push((self.done.addr, self.done.bytes));
         let mut device = tail;
         for (a, n) in ranges {
             // SAFETY: ranges of live allocations of this executor.
@@ -2355,17 +2144,11 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let drained = self.dev.synchronize();
         // SAFETY: the queue has drained, or the device failed and runs nothing, so no
         // copy reads or writes the host tier.
-        unsafe { self.pools.scrub_host() };
+        unsafe { self.slots.pools.scrub_host() };
         // SAFETY: as the host tier.
         unsafe { self.zero_ring_mirror() };
         device.and(drained)?;
-        for slot in &mut self.tables {
-            for g in slot {
-                g.fill(NULL_BLOCK);
-            }
-        }
-        self.slots.fill(SlotRec::default());
-        self.pools.forget_device();
+        self.slots.forget();
         self.had_rows = false;
         self.init_seat_tables()
     }
@@ -2496,16 +2279,17 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     /// A state buffer's image as words, in its cipher's order: the data, then the tag
     /// (the reference executor's `block_image` of the state pool, word for word).
     pub fn state_image(&self, b: u32) -> Vec<u32> {
-        let data = self.pools.data_bytes;
-        let mut w = self.read_words(self.state_addr(b), data);
-        w.extend(self.read_words(self.state_addr(b) + data as u64, 4));
+        let data = self.slots.pools.data_bytes;
+        let mut w = self.read_words(self.slots.pools.state_addr(b), data);
+        w.extend(self.read_words(self.slots.pools.state_addr(b) + data as u64, 4));
         w
     }
 
     /// A block's image as words: every range of it [`Self::block_is_zero`] reads, in
     /// order.
     pub fn block_image(&self, group: u32, b: u32) -> Vec<u32> {
-        self.pools
+        self.slots
+            .pools
             .block_ranges(group, b)
             .into_iter()
             .flat_map(|(a, n)| self.read_words(a, n))
@@ -2517,6 +2301,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     pub fn block_is_zero(&self, group: u32, b: u32) -> bool {
         !self.block_is_encrypted(group, b)
             && self
+                .slots
                 .pools
                 .block_ranges(group, b)
                 .into_iter()
@@ -2524,15 +2309,15 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     }
 
     pub fn block_is_encrypted(&self, group: u32, b: u32) -> bool {
-        self.pools.is_encrypted(group, b)
+        self.slots.pools.is_encrypted(group, b)
     }
 
     pub fn host_block_is_zero(&self, group: u32, host: u32) -> bool {
-        self.pools.host_block_is_zero(group, host)
+        self.slots.pools.host_block_is_zero(group, host)
     }
 
     pub fn host_block_is_encrypted(&self, group: u32, host: u32) -> bool {
-        self.pools.host_is_encrypted(group, host)
+        self.slots.pools.host_is_encrypted(group, host)
     }
 
     /// Whether every buffer the idle scrub covers reads back zero, the table ring's
@@ -2551,26 +2336,18 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 .all(|(a, n)| self.read_words(a, n & !3).iter().all(|&x| x == 0))
     }
 
-    /// Whether a slot holds no per-sequence state: no block mapped, no base, and its live
-    /// image, tail and kept streams all zero.
+    /// Whether `slot` is as a new executor's: nothing mapped, no state, its memory zero.
     pub fn slot_state_is_zero(&self, slot: Slot) -> bool {
-        let s = slot as usize;
-        let (h, hn) = self.hidden_range(slot);
-        self.tables[s].iter().flatten().all(|&b| b == NULL_BLOCK)
-            && self.slots[s].base.is_none()
+        self.slots.is_unused(slot)
             && self
-                .read_words(self.live_addr(slot), self.pools.image_stride)
-                .iter()
-                .all(|&x| x == 0)
-            && self
-                .tail_ranges(slot)
+                .slots
+                .slot_ranges(slot)
                 .into_iter()
                 .all(|(a, n)| self.read_words(a, n).iter().all(|&x| x == 0))
-            && self.read_words(h, hn).iter().all(|&x| x == 0)
     }
 
     /// The state pool's index in maintenance.
     pub fn state_pool_index(&self) -> u32 {
-        self.pools.state_pool()
+        self.slots.pools.state_pool()
     }
 }

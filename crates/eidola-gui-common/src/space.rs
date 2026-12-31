@@ -41,7 +41,7 @@ use eidola_app_core::{
     PostNode, PostReference, PostTrace, ReferenceSpec, SpaceMessage,
 };
 use gpui::{AnyWindowHandle, App, Context, EventEmitter, SharedString, Task, WindowId};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use crate::bridge;
 use crate::i18n::msg;
@@ -2361,8 +2361,8 @@ impl Space {
         // on screen in the frame that accepted the click — including in stub
         // stores, where it is the whole observable effect.
         if let Some(app_core) = self.app_core.clone() {
-            let (event_rx, done_rx) = bridge::regenerate_stream(app_core, action_id, model);
-            let runner = self.spawn_revision_runner(seq, event_rx, done_rx, cx);
+            let stream = bridge::regenerate_stream(app_core, action_id, model);
+            let runner = self.spawn_revision_runner(seq, stream, cx);
             self.turn_runners.insert(seq, runner);
         }
         cx.emit(SpaceEvent::MessagesChanged);
@@ -2396,8 +2396,8 @@ impl Space {
             continuing: true,
         });
         if let Some(app_core) = self.app_core.clone() {
-            let (event_rx, done_rx) = bridge::continue_stream(app_core, action_id);
-            let runner = self.spawn_revision_runner(seq, event_rx, done_rx, cx);
+            let stream = bridge::continue_stream(app_core, action_id);
+            let runner = self.spawn_revision_runner(seq, stream, cx);
             self.turn_runners.insert(seq, runner);
         }
         cx.emit(SpaceEvent::MessagesChanged);
@@ -2424,13 +2424,12 @@ impl Space {
     fn spawn_revision_runner(
         &mut self,
         seq: u64,
-        mut event_rx: mpsc::UnboundedReceiver<ChatStreamEvent>,
-        done_rx: oneshot::Receiver<Result<ChatResult, AppError>>,
+        mut stream: bridge::TurnStream,
         cx: &mut Context<Self>,
     ) -> Task<()> {
         let app_core = self.app_core.clone();
         cx.spawn(async move |this, cx| {
-            while let Some(event) = event_rx.recv().await {
+            while let Some(event) = stream.events.recv().await {
                 let _ = this.update(cx, |this, cx| {
                     if let Some(s) = this.streams.iter_mut().find(|s| s.seq == seq) {
                         match event {
@@ -2443,7 +2442,7 @@ impl Space {
                 });
             }
 
-            let outcome = done_rx.await.unwrap_or_else(|_| {
+            let outcome = stream.done.await.unwrap_or_else(|_| {
                 Err(AppError::Internal {
                     message: "regenerate task cancelled".into(),
                 })
@@ -2709,7 +2708,7 @@ impl Space {
             continuing: false,
         });
 
-        let (event_rx, done_rx) = bridge::respond_stream_as(
+        let stream = bridge::respond_stream_as(
             app_core.clone(),
             space_id.clone(),
             participant_id.clone(),
@@ -2721,8 +2720,7 @@ impl Space {
             target_action_id,
             app_core,
             space_id,
-            event_rx,
-            done_rx,
+            stream,
             cx,
         );
         self.turn_runners.insert(seq, runner);
@@ -2743,12 +2741,11 @@ impl Space {
         target_action_id: String,
         app_core: Arc<AppCore>,
         space_id: String,
-        mut event_rx: mpsc::UnboundedReceiver<ChatStreamEvent>,
-        done_rx: oneshot::Receiver<Result<ChatResult, AppError>>,
+        mut stream: bridge::TurnStream,
         cx: &mut Context<Self>,
     ) -> Task<()> {
         cx.spawn(async move |this, cx| {
-            while let Some(event) = event_rx.recv().await {
+            while let Some(event) = stream.events.recv().await {
                 let _ = this.update(cx, |this, cx| {
                     if let Some(s) = this.streams.iter_mut().find(|s| s.seq == seq) {
                         match event {
@@ -2761,7 +2758,7 @@ impl Space {
                 });
             }
 
-            let outcome = done_rx.await.unwrap_or_else(|_| {
+            let outcome = stream.done.await.unwrap_or_else(|_| {
                 Err(AppError::Internal {
                     message: "turn task cancelled".into(),
                 })

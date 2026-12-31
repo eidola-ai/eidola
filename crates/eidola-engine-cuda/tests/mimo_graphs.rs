@@ -278,7 +278,7 @@ fn decode_steps_replay_bit_for_bit() {
         }
     }
     let stats = ex.decode_stats();
-    assert_eq!((stats.replayed, stats.direct), (steps, steps));
+    assert_eq!((stats.replay, stats.direct), (steps, steps));
     assert_eq!(stats.eager, eager_before + steps);
     println!("{steps} decode steps, bit-identical on every path: {stats:?}");
 
@@ -411,10 +411,10 @@ fn the_engine_serves_the_same_tokens_with_graphs() {
             "request {i} ran to its length"
         );
     }
-    assert!(after.replayed > before.replayed, "no decode step replayed");
+    assert!(after.replay > before.replay, "no decode step replayed");
     println!(
         "engine workload: eager run {before:?}, replayed run {} replays, {} eager steps",
-        after.replayed - before.replayed,
+        after.replay - before.replay,
         after.eager - before.eager
     );
 }

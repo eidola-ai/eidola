@@ -562,9 +562,62 @@ fn some(s: &'static str) -> Option<SharedString> {
     Some(SharedString::new_static(s))
 }
 
+/// The website's copy of the palette, compiled here to be compared with ours.
+#[cfg(test)]
+#[path = "../../eidola-www/src/circadian.rs"]
+mod website;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The website cannot link this crate (it brings gpui), so it writes the
+    /// colors it uses out again. Every one of them is ours.
+    #[test]
+    fn the_website_paints_the_same_palettes() {
+        let css = website::stylesheet();
+        let mut compared = 0;
+        for (light, character) in [
+            ("cool", LightCharacter::Cool),
+            ("neutral", LightCharacter::Neutral),
+            ("warm", LightCharacter::Warm),
+        ] {
+            for (family, theme) in [
+                ("day", circadian_day(character, 1.0)),
+                ("night", circadian_night(character, 1.0)),
+            ] {
+                let palette = format!("{family}-{light}");
+                let ours = serde_json::to_value(&theme.colors).unwrap();
+                let (_, block) = css
+                    .split_once(&format!(":root[data-palette=\"{palette}\"] {{\n"))
+                    .unwrap_or_else(|| panic!("the website has no {palette}"));
+                let (block, _) = block.split_once('}').unwrap();
+                for line in block.lines() {
+                    let (name, value) = line
+                        .trim()
+                        .trim_start_matches("--")
+                        .trim_end_matches(';')
+                        .split_once(": ")
+                        .unwrap();
+                    if name == "radius" {
+                        let radius = theme.radius.unwrap();
+                        assert_eq!(value, format!("{radius}px"), "{palette}");
+                        continue;
+                    }
+                    // `--muted-foreground` is `muted.foreground`, `--muted`
+                    // is `muted.background`; the site's surface is a popover.
+                    let field = name.replace("surface", "popover").replace('-', ".");
+                    let color = ours
+                        .get(&field)
+                        .or_else(|| ours.get(format!("{field}.background")))
+                        .unwrap_or_else(|| panic!("no color for --{name}"));
+                    assert_eq!(color, value, "--{name} in {palette}");
+                    compared += 1;
+                }
+            }
+        }
+        assert!(compared > 100, "compared only {compared}");
+    }
 
     #[test]
     fn character_schedule_covers_the_six_slots() {

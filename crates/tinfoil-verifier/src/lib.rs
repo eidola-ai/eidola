@@ -92,12 +92,9 @@ pub use measurement::{
     AllowedMeasurement, MatchedMeasurement, PckFlag, PlatformMeasurement, SevSnpLaunchMeasurement,
     SevSnpPin, TdxLaunchMeasurement, TdxPin, TdxPolicy,
 };
-pub use sevsnp::{
-    SevSnpGeneration, SevSnpObserver, SevSnpTcbFloors, SevSnpTcbObservation, SevSnpTcbPolicy,
-    SevSnpTcbSvns,
-};
+pub use sevsnp::{SevSnpGeneration, SevSnpTcbPolicy, SevSnpTcbSvns};
 
-/// Details of a verified TEE attestation, emitted after each successful
+/// Details of a verified TEE attestation, returned by each successful
 /// new-connection attestation check.
 #[derive(Debug, Clone)]
 pub struct VerifiedAttestation {
@@ -116,11 +113,6 @@ pub struct VerifiedAttestation {
     /// SHA-256 of the peer TLS certificate's SPKI (hex-encoded).
     pub peer_spki_hash: String,
 }
-
-/// Callback fired after each successful new-connection attestation.
-/// Runs synchronously on the TLS handshake hot path — must be cheap
-/// and non-blocking (e.g. push to a vec or increment a counter).
-pub type AttestationObserver = std::sync::Arc<dyn Fn(VerifiedAttestation) + Send + Sync>;
 
 /// Configuration for an attested endpoint: the native `attesting_client` and
 /// the byte-pipe [`pipe::AttestingPipe`] both take it.
@@ -155,24 +147,6 @@ pub struct AttestingClientConfig<'a> {
     /// Optional custom trusted ASK DER bytes. Same caveats as
     /// [`Self::trusted_ark_der`].
     pub trusted_ask_der: Option<&'a [u8]>,
-    /// Operator-supplied minimum TCB SVNs the SEV-SNP `reported_tcb`
-    /// must satisfy, one floor per processor generation. When `None`,
-    /// defaults to [`SevSnpTcbFloors::default`] ([`SevSnpTcbPolicy::genoa`]
-    /// and [`SevSnpTcbPolicy::turin`]). The rollback check
-    /// (`reported_tcb >= committed_tcb`) is structural and always applied
-    /// regardless of this setting.
-    pub snp_min_tcb: Option<SevSnpTcbFloors>,
-    /// Optional observer fired for every SEV-SNP attestation that
-    /// completes signature verification, **including ones the policy
-    /// rejects**. The callback runs synchronously on the TLS handshake hot
-    /// path and must be cheap and non-blocking. Unused on TDX backends.
-    pub snp_observer: Option<SevSnpObserver>,
-    /// Optional observer fired on every successful attestation verification
-    /// for a new TLS connection. Receives the full attestation details
-    /// including the raw report bytes, matched measurement, and TLS
-    /// binding hash. It has the same hot-path constraints as
-    /// [`Self::snp_observer`].
-    pub attestation_observer: Option<AttestationObserver>,
 }
 
 /// Build a `reqwest::Client` whose connector verifies enclave attestation on
@@ -207,10 +181,8 @@ pub struct AttestingClientConfig<'a> {
 /// request (e.g. `client.get(format!("{base}/v1/models")).send().await`)
 /// after construction and treat its outcome as the readiness check.
 #[cfg(not(target_family = "wasm"))]
-pub async fn attesting_client(
-    mut config: AttestingClientConfig<'_>,
-) -> Result<reqwest::Client, Error> {
-    let check = attest::AttestationCheck::from_config(&mut config)?;
+pub async fn attesting_client(config: AttestingClientConfig<'_>) -> Result<reqwest::Client, Error> {
+    let check = attest::AttestationCheck::from_config(&config)?;
     attesting_client::build_attesting_client(
         tls::attested_config(config.tls_roots)?,
         std::sync::Arc::new(check),

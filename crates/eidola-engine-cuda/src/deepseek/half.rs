@@ -8,12 +8,8 @@
 //! allocations) or on two; that is which ordinal each is opened on.
 
 use std::any::Any;
-use std::sync::Mutex;
 
-use cudarc::driver::sys;
-use eidola_engine::kv_cipher::KvNonce;
 use eidola_engine::sampling::Stream;
-use eidola_engine::secret::KvKey;
 
 use super::abi::*;
 use super::attention::DsAttention;
@@ -22,8 +18,7 @@ use super::head::DsHead;
 use super::index::DsIndex;
 use super::kernels::DsKernels;
 use super::ops::DsOps;
-use crate::kv_cipher::{CipherItem, CipherItems, KvCipher};
-use crate::launch::dptr;
+use crate::memory::{DeviceMemory, GpuMemory};
 use crate::module::KernelDir;
 use crate::sampler::{SampleLaunch, SampleRow, Sampler};
 use crate::{CudaError, Gpu, Result, narrow};
@@ -88,8 +83,9 @@ pub struct AcceptArgs {
 }
 
 /// A device's memory and launches. Every operation is queued in order;
-/// [`Device::download`] waits for everything before it.
+/// [`DeviceMemory::download`] waits for everything before it.
 pub trait Device {
+    fn memory(&self) -> &dyn DeviceMemory;
     /// Selects the form this device computes the quantised GEMMs in
     /// ([`DsKernels::lin8`], [`DsKernels::lin4`]); a device that cannot computes
     /// refuses it. Called once, before the first launch.
@@ -103,31 +99,6 @@ pub trait Device {
             )))
         }
     }
-    /// `bytes` zeroed bytes at an address aligned to 8, and what keeps them allocated.
-    fn alloc(&self, bytes: usize) -> Result<(u64, Box<dyn Any>)>;
-    /// # Safety
-    ///
-    /// `addr .. addr + bytes` lies inside one live allocation of this device.
-    unsafe fn zero(&self, addr: u64, bytes: usize) -> Result<()>;
-    /// # Safety
-    ///
-    /// As [`Device::zero`], for `src.len()` bytes.
-    unsafe fn upload(&self, addr: u64, src: &[u8]) -> Result<()>;
-    /// # Safety
-    ///
-    /// As [`Device::zero`], for `dst.len()` bytes.
-    unsafe fn download(&self, addr: u64, dst: &mut [u8]) -> Result<()>;
-    /// # Safety
-    ///
-    /// Both ranges lie inside live allocations of this device and do not overlap.
-    unsafe fn copy(&self, dst: u64, src: u64, bytes: usize) -> Result<()>;
-    /// XORs `words` 32-bit words at `addr` with the keystream of (`key`, `nonce`) from
-    /// block 0 (`eidola_engine::kv_cipher`), keeping no copy of the key.
-    ///
-    /// # Safety
-    ///
-    /// As [`Device::zero`], for `4 · words` bytes at a word-aligned address.
-    unsafe fn cipher(&self, addr: u64, words: u32, key: &KvKey, nonce: &KvNonce) -> Result<()>;
     /// # Safety
     ///
     /// Every address of `a` holds what its field documents.
@@ -136,28 +107,11 @@ pub trait Device {
     ///
     /// Every address of `a` holds what its field documents.
     unsafe fn accept(&self, a: &AcceptArgs) -> Result<()>;
-    /// `bytes` zeroed bytes of host memory for the host tier, and what keeps them
-    /// allocated. On a CUDA device the memory is page-locked: never paged out.
-    fn alloc_host(&self, bytes: usize) -> Result<(*mut u8, Box<dyn Any>)>;
-    /// Queues a copy of device bytes to host memory.
-    ///
-    /// # Safety
-    ///
-    /// `src` as [`Device::zero`]; `dst .. dst + bytes` lies inside one live
-    /// [`Device::alloc_host`] allocation that nothing else reads or writes until
-    /// [`Device::synchronize`].
-    unsafe fn copy_to_host(&self, dst: *mut u8, src: u64, bytes: usize) -> Result<()>;
-    /// Queues a copy of host memory to device bytes.
-    ///
-    /// # Safety
-    ///
-    /// As [`Device::copy_to_host`], the other way.
-    unsafe fn copy_from_host(&self, dst: u64, src: *const u8, bytes: usize) -> Result<()>;
     /// Zeroes host memory; the caller has synchronized.
     ///
     /// # Safety
     ///
-    /// `dst .. dst + bytes` lies inside one live [`Device::alloc_host`] allocation.
+    /// `dst .. dst + bytes` lies inside one live [`DeviceMemory::alloc_host`] allocation.
     unsafe fn zero_host(&self, dst: *mut u8, bytes: usize) {
         // SAFETY: the caller's range.
         unsafe { std::ptr::write_bytes(dst, 0, bytes) }
@@ -171,7 +125,6 @@ pub trait Device {
         // SAFETY: the caller's range.
         dst.copy_from_slice(unsafe { std::slice::from_raw_parts(src, dst.len()) });
     }
-    fn synchronize(&self) -> Result<()>;
     fn kernels(&self) -> &dyn DsKernels;
     /// Total device memory, when the device has a fixed amount.
     fn capacity(&self) -> Option<usize>;
@@ -221,7 +174,7 @@ fn bytes_of_mut<T: Plain>(x: &mut [T]) -> &mut [u8] {
 
 impl Buffer {
     pub fn new(dev: &dyn Device, name: &'static str, kind: Kind, bytes: usize) -> Result<Buffer> {
-        let (addr, owner) = dev.alloc(bytes.max(8))?;
+        let (addr, owner) = dev.memory().alloc(bytes.max(8))?;
         Ok(Buffer {
             name,
             kind,
@@ -248,7 +201,7 @@ impl Buffer {
             return Ok(());
         }
         // SAFETY: `at` holds the range inside this allocation.
-        unsafe { dev.upload(self.at(offset, src.len()), src) }
+        unsafe { dev.memory().upload(self.at(offset, src.len()), src) }
     }
 
     pub fn read<T: Plain + Default>(
@@ -261,27 +214,23 @@ impl Buffer {
         if len > 0 {
             let dst = bytes_of_mut(&mut out);
             // SAFETY: `at` holds the range inside this allocation.
-            unsafe { dev.download(self.at(offset, dst.len()), dst) }?;
+            unsafe { dev.memory().download(self.at(offset, dst.len()), dst) }?;
         }
         Ok(out)
     }
 
     pub fn clear(&self, dev: &dyn Device) -> Result<()> {
         // SAFETY: the whole allocation.
-        unsafe { dev.zero(self.addr, self.bytes) }
+        unsafe { dev.memory().zero(self.addr, self.bytes) }
     }
 }
 
-/// Bytes of one host-to-device copy.
-const UPLOAD_PIECE: usize = 1 << 28;
-
-/// A half on a CUDA device: its own stream of an opened device, the sampler and cipher
-/// images, and the forward's kernel images behind their launch wrappers (the quantised
+/// A half on a CUDA device: its own stream of an opened device with its memory and cipher,
+/// the sampler image, and the forward's kernel images behind their launch wrappers (the quantised
 /// GEMMs in the form [`Device::select_gemm`] chose).
 pub struct CudaDevice {
-    gpu: Gpu,
+    memory: GpuMemory,
     sampler: Sampler,
-    cipher: Mutex<KvCipher>,
     ops: DsOps,
     gemm: DsGemmSet,
     head: DsHead,
@@ -296,98 +245,28 @@ impl CudaDevice {
         let gpu = Gpu::open(ordinal)?;
         Ok(CudaDevice {
             sampler: Sampler::load(&gpu, dir)?,
-            cipher: Mutex::new(KvCipher::load(&gpu, dir)?),
             ops: DsOps::load(&gpu, dir)?,
             gemm: DsGemmSet::load(&gpu, dir)?,
             head: DsHead::load(&gpu, dir)?,
             attention: DsAttention::load(&gpu, dir)?,
             index: DsIndex::load(&gpu, dir)?,
-            gpu,
+            memory: GpuMemory::new(gpu, dir)?,
         })
     }
 
     pub fn gpu(&self) -> &Gpu {
-        &self.gpu
-    }
-
-    fn bind(&self) -> Result<()> {
-        self.gpu.context().bind_to_thread()?;
-        Ok(())
+        self.memory.gpu()
     }
 }
 
 impl Device for CudaDevice {
+    fn memory(&self) -> &dyn DeviceMemory {
+        &self.memory
+    }
+
     fn select_gemm(&mut self, form: GemmForm) -> Result<()> {
         self.gemm.set_form(form);
         Ok(())
-    }
-
-    fn alloc(&self, bytes: usize) -> Result<(u64, Box<dyn Any>)> {
-        let s = self.gpu.stream();
-        let buf = s.alloc_zeros::<u64>(bytes.div_ceil(8))?;
-        Ok((dptr(&buf, s), Box::new(buf)))
-    }
-
-    unsafe fn zero(&self, addr: u64, bytes: usize) -> Result<()> {
-        self.bind()?;
-        // SAFETY: the caller's range.
-        unsafe { sys::cuMemsetD8Async(addr, 0, bytes, self.gpu.stream().cu_stream()) }.result()?;
-        Ok(())
-    }
-
-    unsafe fn upload(&self, addr: u64, src: &[u8]) -> Result<()> {
-        self.bind()?;
-        // In pieces: a weight tensor may be tens of gigabytes of mapped file.
-        let mut at = addr;
-        for piece in src.chunks(UPLOAD_PIECE) {
-            // SAFETY: the caller's range; a copy from pageable memory has left `piece`
-            // when the call returns.
-            unsafe {
-                sys::cuMemcpyHtoDAsync_v2(
-                    at,
-                    piece.as_ptr().cast(),
-                    piece.len(),
-                    self.gpu.stream().cu_stream(),
-                )
-            }
-            .result()?;
-            at += piece.len() as u64;
-        }
-        Ok(())
-    }
-
-    unsafe fn download(&self, addr: u64, dst: &mut [u8]) -> Result<()> {
-        self.bind()?;
-        // SAFETY: the caller's range; the stream is drained before `dst` is read.
-        unsafe {
-            sys::cuMemcpyDtoHAsync_v2(
-                dst.as_mut_ptr().cast(),
-                addr,
-                dst.len(),
-                self.gpu.stream().cu_stream(),
-            )
-        }
-        .result()?;
-        self.gpu.synchronize()
-    }
-
-    unsafe fn copy(&self, dst: u64, src: u64, bytes: usize) -> Result<()> {
-        self.bind()?;
-        // SAFETY: the caller's ranges.
-        unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, bytes, self.gpu.stream().cu_stream()) }
-            .result()?;
-        Ok(())
-    }
-
-    unsafe fn cipher(&self, addr: u64, words: u32, key: &KvKey, nonce: &KvNonce) -> Result<()> {
-        let mut items = CipherItems::with_capacity(1);
-        items.push(CipherItem::new(addr, words, 0, key, nonce));
-        let mut cipher = self
-            .cipher
-            .lock()
-            .map_err(|_| CudaError::new("cipher lock"))?;
-        // SAFETY: one range, the caller's.
-        unsafe { cipher.apply(&self.gpu, &mut items) }
     }
 
     unsafe fn sample(&self, a: &SampleArgs<'_>) -> Result<()> {
@@ -396,9 +275,9 @@ impl Device for CudaDevice {
         }
         // SAFETY: the caller's addresses; the rows were checked above.
         unsafe {
-            self.upload(a.rows_dev, bytes_of(a.rows))?;
+            self.memory.upload(a.rows_dev, bytes_of(a.rows))?;
             self.sampler.launch_sample(
-                &self.gpu,
+                self.gpu(),
                 SampleLaunch {
                     logits: a.logits,
                     logits_stride: u64::from(a.logits_stride),
@@ -418,7 +297,7 @@ impl Device for CudaDevice {
         // SAFETY: the caller's addresses.
         unsafe {
             self.sampler.launch_accept(
-                &self.gpu,
+                self.gpu(),
                 crate::sampler::AcceptLaunch {
                     target: a.target,
                     n: a.n,
@@ -439,42 +318,12 @@ impl Device for CudaDevice {
         }
     }
 
-    fn alloc_host(&self, bytes: usize) -> Result<(*mut u8, Box<dyn Any>)> {
-        // SAFETY: the memory is zeroed below, before anything reads it.
-        let mut mem = unsafe { self.gpu.context().alloc_pinned_with_flags::<u8>(bytes, 0) }?;
-        let base = mem.as_mut_ptr()?;
-        // SAFETY: the start of the `bytes`-long allocation just made.
-        unsafe { std::ptr::write_bytes(base, 0, bytes) };
-        Ok((base, Box::new(mem)))
-    }
-
-    unsafe fn copy_to_host(&self, dst: *mut u8, src: u64, bytes: usize) -> Result<()> {
-        self.bind()?;
-        // SAFETY: the caller's ranges; the host range is page-locked and left alone
-        // until the stream drains.
-        unsafe { sys::cuMemcpyDtoHAsync_v2(dst.cast(), src, bytes, self.gpu.stream().cu_stream()) }
-            .result()?;
-        Ok(())
-    }
-
-    unsafe fn copy_from_host(&self, dst: u64, src: *const u8, bytes: usize) -> Result<()> {
-        self.bind()?;
-        // SAFETY: as `copy_to_host`.
-        unsafe { sys::cuMemcpyHtoDAsync_v2(dst, src.cast(), bytes, self.gpu.stream().cu_stream()) }
-            .result()?;
-        Ok(())
-    }
-
-    fn synchronize(&self) -> Result<()> {
-        self.gpu.synchronize()
-    }
-
     fn kernels(&self) -> &dyn DsKernels {
         self
     }
 
     fn capacity(&self) -> Option<usize> {
-        Some(self.gpu.info().total_mem_bytes)
+        Some(self.gpu().info().total_mem_bytes)
     }
 }
 
@@ -485,7 +334,7 @@ macro_rules! launches {
             $(
                 unsafe fn $name(&self, p: &$params) -> Result<()> {
                     // SAFETY: the caller's contract is the wrapper's.
-                    unsafe { self.$field.$method(&self.gpu, p) }
+                    unsafe { self.$field.$method(self.gpu(), p) }
                 }
             )*
         }

@@ -40,6 +40,10 @@
 #![cfg(feature = "cuda")]
 
 mod common;
+#[path = "../../eidola-engine-cuda/tests/support/device.rs"]
+mod device;
+#[path = "../../eidola-engine-cuda/tests/support/host_bodies.rs"]
+mod host_bodies;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -629,8 +633,8 @@ fn the_nodes_deepseek_configuration_computes_what_the_cpu_executor_does() {
         )
         .unwrap();
         let exec = DsCudaExecutor::with_devices(
-            Box::new(HostDevice),
-            Box::new(HostDevice),
+            Box::new(HostDevice::default()),
+            Box::new(HostDevice::default()),
             model.store(),
             ds,
             token_map.clone(),
@@ -776,7 +780,7 @@ mod counting {
     use eidola_engine::kv_cipher::KvNonce;
     use eidola_engine::secret::KvKey;
     use eidola_engine_cuda::Result;
-    use eidola_engine_cuda::fa2_d256::Fa2Args;
+    use eidola_engine_cuda::fa2::d256::Fa2Args;
     use eidola_engine_cuda::memory::{CipherRange, DeviceMemory};
     use eidola_engine_cuda::qwen::abi::*;
     use eidola_engine_cuda::qwen::kernels::{AcceptLaunch, QwenKernels, SampleArgs};
@@ -920,47 +924,9 @@ mod counting {
 }
 
 /// The kernels' own bodies compiled for the host (the CUDA crate's
-/// `oracle/qwen_launch_host.cc`), built once per test process, or `None` without a C++
-/// compiler.
+/// `oracle/qwen_launch_host.cc`), or `None` without a C++ compiler.
 fn qwen_host_bodies() -> Option<Arc<libloading::Library>> {
-    use std::process::Command;
-    let cxx = std::env::var("CXX").unwrap_or_else(|_| "c++".into());
-    if Command::new(&cxx).arg("--version").output().is_err() {
-        eprintln!("SKIPPED: no C++ compiler ({cxx}) for the Qwen3.8 kernel bodies");
-        return None;
-    }
-    static BUILT: std::sync::OnceLock<Arc<libloading::Library>> = std::sync::OnceLock::new();
-    Some(
-        BUILT
-            .get_or_init(|| {
-                let cuda = Path::new(env!("CARGO_MANIFEST_DIR")).join("../eidola-engine-cuda");
-                let nanos = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos());
-                let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-                    "libqwen_launch_host-node-{}-{nanos}.{}",
-                    std::process::id(),
-                    std::env::consts::DLL_EXTENSION
-                ));
-                let status = Command::new(&cxx)
-                    .args(["-std=c++17", "-O2", "-ffp-contract=off", "-shared", "-fPIC"])
-                    .arg("-I")
-                    .arg(cuda.join("../eidola-engine-kernels/csrc"))
-                    .arg(cuda.join("oracle/qwen_launch_host.cc"))
-                    .arg("-o")
-                    .arg(&out)
-                    .status()
-                    .expect("run the C++ compiler");
-                assert!(
-                    status.success(),
-                    "{cxx} failed on oracle/qwen_launch_host.cc"
-                );
-                // SAFETY: a library this test just built from the CUDA crate's own source;
-                // it has no initialisers.
-                Arc::new(unsafe { libloading::Library::new(&out) }.expect("load the bodies"))
-            })
-            .clone(),
-    )
+    host_bodies::library(&["qwen_launch_host.cc"], &[])
 }
 
 /// The compiled bodies as a host device's launches.
@@ -1090,9 +1056,7 @@ fn the_nodes_qwen_configuration_computes_what_the_cpu_executor_does() {
 /// A prompt that fills the dev node's 1,024-position window in whole steps.
 fn qwen_long_prompt() -> Vec<u32> {
     let model = qwen_loaded();
-    let eidola_server_engine::model::Served::Qwen { template, .. } = model.served() else {
-        panic!("the Qwen dev model");
-    };
+    let template = model.qwen_template();
     let text = "Name three primary colours, and say why each is one. ".repeat(60);
     let input = eidola_engine_chat::ChatInput::from_json(
         &json!([{"role": "user", "content": text}]).to_string(),
@@ -1257,7 +1221,7 @@ fn the_nodes_qwen_pools_and_scratch_are_the_shared_counts() {
 #[test]
 fn the_shared_rule_counts_the_executors_attention_chunks() {
     use eidola_common::engine_deployment::{RECURRENT_PARTIAL_KEYS, RECURRENT_SPLIT_KEYS};
-    use eidola_engine_cuda::fa2_d256::{PARTIAL_KEYS, SPLIT_KEYS};
+    use eidola_engine_cuda::fa2::d256::{PARTIAL_KEYS, SPLIT_KEYS};
     assert_eq!(u64::from(SPLIT_KEYS), RECURRENT_SPLIT_KEYS);
     assert_eq!(u64::from(PARTIAL_KEYS), RECURRENT_PARTIAL_KEYS);
 }
@@ -1284,13 +1248,11 @@ fn the_sparse_moe_rule_counts_the_samplers_work_rows() {
 /// otherwise.
 #[tokio::test(flavor = "multi_thread")]
 async fn real_flash_serves_what_the_executor_computes() {
-    let (Some(weights), Some(kernels)) = (
-        std::env::var_os("EIDOLA_TEST_CUDA_WEIGHTS"),
-        std::env::var_os("EIDOLA_ENGINE_KERNELS_DIR"),
-    ) else {
-        eprintln!(
-            "skipped: set EIDOLA_TEST_CUDA_WEIGHTS and EIDOLA_ENGINE_KERNELS_DIR to run on a GPU"
-        );
+    let Some(weights) = std::env::var_os("EIDOLA_TEST_CUDA_WEIGHTS") else {
+        eprintln!("skipped: EIDOLA_TEST_CUDA_WEIGHTS names no checkpoint");
+        return;
+    };
+    let Some(kernels) = device::kernels(&device::this_test(), Gpu::available()) else {
         return;
     };
     let weights = PathBuf::from(weights);
@@ -1299,10 +1261,7 @@ async fn real_flash_serves_what_the_executor_computes() {
         Err(_) => fixture::weights_hash_of(&weights),
     };
     let mut map = cuda_env(&weights, &hash);
-    map.insert(
-        env::KERNELS_DIR,
-        PathBuf::from(kernels).display().to_string(),
-    );
+    map.insert(env::KERNELS_DIR, kernels.display().to_string());
     map.insert(env::KV_DEVICE_BYTES, (32u64 << 30).to_string());
     map.insert(env::MAX_MODEL_LEN, "4096".into());
     // A host tier when the run asks for one (bytes), none otherwise.
@@ -1577,15 +1536,12 @@ async fn real_qwen4_serves_what_the_executor_computes() {
     use eidola_engine::sampling::SamplingParams;
     use eidola_engine_chat::qwen4::{self as format, OutputParser};
     use eidola_engine_chat::{ChatDelta, ChatInput, PrefixedCallIds, StopCause};
-    use eidola_server_engine::model::Served;
 
-    let (Some(weights), Some(kernels)) = (
-        std::env::var_os("EIDOLA_TEST_QWEN4_WEIGHTS"),
-        std::env::var_os("EIDOLA_ENGINE_KERNELS_DIR"),
-    ) else {
-        eprintln!(
-            "skipped: set EIDOLA_TEST_QWEN4_WEIGHTS and EIDOLA_ENGINE_KERNELS_DIR to run on a GPU"
-        );
+    let Some(weights) = std::env::var_os("EIDOLA_TEST_QWEN4_WEIGHTS") else {
+        eprintln!("skipped: EIDOLA_TEST_QWEN4_WEIGHTS names no checkpoint");
+        return;
+    };
+    let Some(kernels) = device::kernels(&device::this_test(), Gpu::available()) else {
         return;
     };
     let weights = PathBuf::from(weights);
@@ -1594,10 +1550,7 @@ async fn real_qwen4_serves_what_the_executor_computes() {
         Err(_) => fixture::weights_hash_of(&weights),
     };
     let mut map = cuda_env(&weights, &hash);
-    map.insert(
-        env::KERNELS_DIR,
-        PathBuf::from(kernels).display().to_string(),
-    );
+    map.insert(env::KERNELS_DIR, kernels.display().to_string());
     map.insert(env::KV_DEVICE_BYTES, (32u64 << 30).to_string());
     map.insert(env::MAX_MODEL_LEN, "8192".into());
     map.insert(env::MAX_SEQS, "8".into());
@@ -1638,10 +1591,7 @@ async fn real_qwen4_serves_what_the_executor_computes() {
         .unwrap()
     };
     let model = Arc::new(model);
-    let Served::Qwen4 { tokenizer, .. } = model.served() else {
-        panic!("EIDOLA_TEST_QWEN4_WEIGHTS is not a Qwen4 checkpoint");
-    };
-    let tokenizer = tokenizer.clone();
+    let tokenizer = model.qwen4_tokenizer().clone();
 
     let node = {
         let model = model.clone();
@@ -1819,13 +1769,11 @@ async fn real_qwen4_serves_what_the_executor_computes() {
 /// [`real_flash_serves_what_the_executor_computes`]; skipped without it.
 #[tokio::test(flavor = "multi_thread")]
 async fn real_flash_continues_a_cut_off_generation_exactly() {
-    let (Some(weights), Some(kernels)) = (
-        std::env::var_os("EIDOLA_TEST_CUDA_WEIGHTS"),
-        std::env::var_os("EIDOLA_ENGINE_KERNELS_DIR"),
-    ) else {
-        eprintln!(
-            "skipped: set EIDOLA_TEST_CUDA_WEIGHTS and EIDOLA_ENGINE_KERNELS_DIR to run on a GPU"
-        );
+    let Some(weights) = std::env::var_os("EIDOLA_TEST_CUDA_WEIGHTS") else {
+        eprintln!("skipped: EIDOLA_TEST_CUDA_WEIGHTS names no checkpoint");
+        return;
+    };
+    let Some(kernels) = device::kernels(&device::this_test(), Gpu::available()) else {
         return;
     };
     let weights = PathBuf::from(weights);
@@ -1834,10 +1782,7 @@ async fn real_flash_continues_a_cut_off_generation_exactly() {
         Err(_) => fixture::weights_hash_of(&weights),
     };
     let mut map = cuda_env(&weights, &hash);
-    map.insert(
-        env::KERNELS_DIR,
-        PathBuf::from(kernels).display().to_string(),
-    );
+    map.insert(env::KERNELS_DIR, kernels.display().to_string());
     map.insert(env::KV_DEVICE_BYTES, (32u64 << 30).to_string());
     map.insert(env::MAX_MODEL_LEN, "4096".into());
     let config = config_from(&map).unwrap();

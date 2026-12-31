@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+pub mod api_suite;
 pub mod fixture;
 
 use std::collections::HashMap;
@@ -10,8 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use eidola_engine_chat::qwen4::Qwen4Tokenizer;
+use eidola_engine_chat::{Tokenizer, mimo, qwen};
 use eidola_server_engine::config::{Config, ExecutorKind, WeightsStorage, env};
-use eidola_server_engine::model::LoadedModel;
+use eidola_server_engine::model::{Codec, LoadedModel, TextPrompt};
 use eidola_server_engine::worker::{EngineHandle, Stats};
 use serde_json::{Value, json};
 
@@ -26,248 +29,264 @@ pub fn http_client() -> reqwest::Client {
     reqwest::Client::new()
 }
 
-/// The dev model directory (built once, cached under the target directory).
-pub fn model_dir() -> &'static Path {
-    static DIR: OnceLock<PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("engine-dev-model");
-        fixture::ensure_dev_model(&dir).expect("build the dev model");
-        dir
-    })
+/// A synthetic model the tests serve, built, hashed and loaded once per test binary.
+pub struct DevModel {
+    /// The id a node over it serves.
+    pub id: &'static str,
+    /// Its directory's name, under the target directory.
+    dir_name: &'static str,
+    build: fn(&Path) -> std::io::Result<()>,
+    dir: OnceLock<PathBuf>,
+    hash: OnceLock<String>,
+    loaded: OnceLock<Arc<LoadedModel>>,
 }
 
-/// The dev model's weights hash, computed independently of the crate.
-pub fn weights_hash() -> &'static str {
-    static HASH: OnceLock<String> = OnceLock::new();
-    HASH.get_or_init(|| fixture::weights_hash_of(model_dir()))
+pub static MIMO: DevModel = DevModel::new(MODEL_ID, "engine-dev-model", fixture::ensure_dev_model);
+pub static DEEPSEEK: DevModel = DevModel::new(
+    DEEPSEEK_MODEL_ID,
+    "engine-dev-model-deepseek",
+    fixture::ensure_deepseek_dev_model,
+);
+pub static QWEN: DevModel = DevModel::new(
+    QWEN_MODEL_ID,
+    "engine-dev-model-qwen",
+    fixture::ensure_qwen_dev_model,
+);
+pub static QWEN4: DevModel = DevModel::new(
+    QWEN4_MODEL_ID,
+    "engine-dev-model-qwen4",
+    fixture::ensure_qwen4_dev_model,
+);
+pub static QWEN35: DevModel = DevModel::new(
+    QWEN35_MODEL_ID,
+    "engine-dev-model-qwen35",
+    fixture::ensure_qwen35_dev_model,
+);
+
+/// The chat parts of a model that a test knows its model has.
+pub trait ChatParts {
+    /// A text format's tokenizer.
+    fn tokenizer(&self) -> &Tokenizer;
+    /// MiMo-V2.6's chat template.
+    fn template(&self) -> &mimo::ChatTemplate;
+    /// A Qwen3.8 or Qwen3.5 model's chat template.
+    fn qwen_template(&self) -> &qwen::ChatTemplate;
+    fn qwen4_tokenizer(&self) -> &Arc<Qwen4Tokenizer>;
 }
 
-/// The model, verified and loaded once per test binary (it is ~300 MB as f32).
-pub fn loaded() -> Arc<LoadedModel> {
-    static MODEL: OnceLock<Arc<LoadedModel>> = OnceLock::new();
-    MODEL
-        .get_or_init(|| {
-            Arc::new(
-                LoadedModel::load(
-                    model_dir(),
-                    weights_hash(),
-                    WeightsStorage::DevWritable,
-                    ExecutorKind::Cpu,
-                )
-                .unwrap(),
-            )
-        })
-        .clone()
-}
+impl ChatParts for LoadedModel {
+    fn tokenizer(&self) -> &Tokenizer {
+        match self.codec() {
+            Codec::Text { tokenizer, .. } => tokenizer,
+            Codec::Qwen4(_) => panic!("Qwen4 has no text tokenizer"),
+        }
+    }
 
-/// A complete, valid environment.
-pub fn env_map() -> HashMap<&'static str, String> {
-    HashMap::from([
-        (env::MODEL_ID, MODEL_ID.to_string()),
-        (env::WEIGHTS_DIR, model_dir().display().to_string()),
-        (env::WEIGHTS_SHA256, weights_hash().to_string()),
-        (env::WEIGHTS_STORAGE, "dev-writable".into()),
-        (env::GATEWAY_TOKEN, TOKEN.to_string()),
-        (env::EXECUTOR, "cpu".into()),
-        (env::BIND_ADDR, "127.0.0.1:0".into()),
-        (env::KV_BLOCK_SIZE, "16".into()),
-        (env::KV_BLOCKS, "256".into()),
-        (env::MAX_MODEL_LEN, "1024".into()),
-        (env::MAX_SEQS, "4".into()),
-        (env::MAX_BATCHED_TOKENS, "256".into()),
-        (env::MAX_PREFILL_CHUNK, "256".into()),
-        (env::DRAFT_TOKENS, "2".into()),
-        (env::MAX_REQUESTS, "8".into()),
-        (env::PREFIX_CACHE, "true".into()),
-        (env::CACHE_IDLE_TTL_SECS, "900".into()),
-        (env::CACHE_MAX_AGE_SECS, "7200".into()),
-        (env::KV_HOST_BYTES, "0".into()),
-    ])
+    fn template(&self) -> &mimo::ChatTemplate {
+        match self.codec() {
+            Codec::Text {
+                prompt: TextPrompt::Mimo(template),
+                ..
+            } => template,
+            _ => panic!("not a MiMo model"),
+        }
+    }
+
+    fn qwen_template(&self) -> &qwen::ChatTemplate {
+        match self.codec() {
+            Codec::Text {
+                prompt: TextPrompt::Qwen(template),
+                ..
+            } => template,
+            _ => panic!("not a Qwen3.8 or Qwen3.5 model"),
+        }
+    }
+
+    fn qwen4_tokenizer(&self) -> &Arc<Qwen4Tokenizer> {
+        match self.codec() {
+            Codec::Qwen4(tokenizer) => tokenizer,
+            Codec::Text { .. } => panic!("not a Qwen4 model"),
+        }
+    }
 }
 
 pub const DEEPSEEK_MODEL_ID: &str = "deepseek-test";
-
-/// The DeepSeek-V4.1 dev model directory (built once, cached under the target
-/// directory).
-pub fn deepseek_model_dir() -> &'static Path {
-    static DIR: OnceLock<PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("engine-dev-model-deepseek");
-        fixture::ensure_deepseek_dev_model(&dir).expect("build the DeepSeek dev model");
-        dir
-    })
-}
-
-/// The DeepSeek-V4.1 dev model's weights hash, computed independently of the crate.
-pub fn deepseek_weights_hash() -> &'static str {
-    static HASH: OnceLock<String> = OnceLock::new();
-    HASH.get_or_init(|| fixture::weights_hash_of(deepseek_model_dir()))
-}
-
-/// The DeepSeek-V4.1 dev model, verified and loaded once per test binary.
-pub fn deepseek_loaded() -> Arc<LoadedModel> {
-    static MODEL: OnceLock<Arc<LoadedModel>> = OnceLock::new();
-    MODEL
-        .get_or_init(|| {
-            Arc::new(
-                LoadedModel::load(
-                    deepseek_model_dir(),
-                    deepseek_weights_hash(),
-                    WeightsStorage::DevWritable,
-                    ExecutorKind::Cpu,
-                )
-                .unwrap(),
-            )
-        })
-        .clone()
-}
-
-/// A complete, valid environment for the DeepSeek-V4.1 dev model: [`env_map`] with its
-/// directory, hash and id, and a draft width the drafter's four slots hold.
-pub fn deepseek_env_map() -> HashMap<&'static str, String> {
-    let mut map = env_map();
-    map.insert(env::MODEL_ID, DEEPSEEK_MODEL_ID.to_string());
-    map.insert(env::WEIGHTS_DIR, deepseek_model_dir().display().to_string());
-    map.insert(env::WEIGHTS_SHA256, deepseek_weights_hash().to_string());
-    map
-}
-
 pub const QWEN_MODEL_ID: &str = "qwen-test";
-
-/// The Qwen3.8 dev model directory (built once, cached under the target directory).
-pub fn qwen_model_dir() -> &'static Path {
-    static DIR: OnceLock<PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("engine-dev-model-qwen");
-        fixture::ensure_qwen_dev_model(&dir).expect("build the Qwen dev model");
-        dir
-    })
-}
-
-/// The Qwen3.8 dev model's weights hash, computed independently of the crate.
-pub fn qwen_weights_hash() -> &'static str {
-    static HASH: OnceLock<String> = OnceLock::new();
-    HASH.get_or_init(|| fixture::weights_hash_of(qwen_model_dir()))
-}
-
-/// The Qwen3.8 dev model, verified and loaded once per test binary.
-pub fn qwen_loaded() -> Arc<LoadedModel> {
-    static MODEL: OnceLock<Arc<LoadedModel>> = OnceLock::new();
-    MODEL
-        .get_or_init(|| {
-            Arc::new(
-                LoadedModel::load(
-                    qwen_model_dir(),
-                    qwen_weights_hash(),
-                    WeightsStorage::DevWritable,
-                    ExecutorKind::Cpu,
-                )
-                .unwrap(),
-            )
-        })
-        .clone()
-}
-
-/// A complete, valid environment for the Qwen3.8 dev model: [`env_map`] with its
-/// directory, hash and id.
-pub fn qwen_env_map() -> HashMap<&'static str, String> {
-    let mut map = env_map();
-    map.insert(env::MODEL_ID, QWEN_MODEL_ID.to_string());
-    map.insert(env::WEIGHTS_DIR, qwen_model_dir().display().to_string());
-    map.insert(env::WEIGHTS_SHA256, qwen_weights_hash().to_string());
-    map
-}
-
 pub const QWEN4_MODEL_ID: &str = "qwen4-test";
-
-/// The Qwen4 dev model directory (built once, cached under the target directory).
-pub fn qwen4_model_dir() -> &'static Path {
-    static DIR: OnceLock<PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("engine-dev-model-qwen4");
-        fixture::ensure_qwen4_dev_model(&dir).expect("build the Qwen4 dev model");
-        dir
-    })
-}
-
-/// The Qwen4 dev model's weights hash, computed independently of the crate.
-pub fn qwen4_weights_hash() -> &'static str {
-    static HASH: OnceLock<String> = OnceLock::new();
-    HASH.get_or_init(|| fixture::weights_hash_of(qwen4_model_dir()))
-}
-
-/// The Qwen4 dev model, verified and loaded once per test binary.
-pub fn qwen4_loaded() -> Arc<LoadedModel> {
-    static MODEL: OnceLock<Arc<LoadedModel>> = OnceLock::new();
-    MODEL
-        .get_or_init(|| {
-            Arc::new(
-                LoadedModel::load(
-                    qwen4_model_dir(),
-                    qwen4_weights_hash(),
-                    WeightsStorage::DevWritable,
-                    ExecutorKind::Cpu,
-                )
-                .unwrap(),
-            )
-        })
-        .clone()
-}
-
-/// A complete, valid environment for the Qwen4 dev model: [`env_map`] with its
-/// directory, hash and id.
-pub fn qwen4_env_map() -> HashMap<&'static str, String> {
-    let mut map = env_map();
-    map.insert(env::MODEL_ID, QWEN4_MODEL_ID.to_string());
-    map.insert(env::WEIGHTS_DIR, qwen4_model_dir().display().to_string());
-    map.insert(env::WEIGHTS_SHA256, qwen4_weights_hash().to_string());
-    map
-}
-
 pub const QWEN35_MODEL_ID: &str = "qwen35-test";
 
-/// The Qwen3.5 dev model directory (built once, cached under the target directory).
-pub fn qwen35_model_dir() -> &'static Path {
-    static DIR: OnceLock<PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("engine-dev-model-qwen35");
-        fixture::ensure_qwen35_dev_model(&dir).expect("build the Qwen3.5 dev model");
-        dir
-    })
-}
+impl DevModel {
+    const fn new(
+        id: &'static str,
+        dir_name: &'static str,
+        build: fn(&Path) -> std::io::Result<()>,
+    ) -> Self {
+        Self {
+            id,
+            dir_name,
+            build,
+            dir: OnceLock::new(),
+            hash: OnceLock::new(),
+            loaded: OnceLock::new(),
+        }
+    }
 
-/// The Qwen3.5 dev model's weights hash, computed independently of the crate.
-pub fn qwen35_weights_hash() -> &'static str {
-    static HASH: OnceLock<String> = OnceLock::new();
-    HASH.get_or_init(|| fixture::weights_hash_of(qwen35_model_dir()))
-}
-
-/// The Qwen3.5 dev model, verified and loaded once per test binary.
-pub fn qwen35_loaded() -> Arc<LoadedModel> {
-    static MODEL: OnceLock<Arc<LoadedModel>> = OnceLock::new();
-    MODEL
-        .get_or_init(|| {
-            Arc::new(
-                LoadedModel::load(
-                    qwen35_model_dir(),
-                    qwen35_weights_hash(),
-                    WeightsStorage::DevWritable,
-                    ExecutorKind::Cpu,
-                )
-                .unwrap(),
-            )
+    /// Its directory, cached under the target directory.
+    pub fn dir(&self) -> &Path {
+        self.dir.get_or_init(|| {
+            let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(self.dir_name);
+            (self.build)(&dir).expect("build the dev model");
+            dir
         })
-        .clone()
+    }
+
+    /// Its weights hash, computed independently of the crate.
+    pub fn hash(&self) -> &str {
+        self.hash
+            .get_or_init(|| fixture::weights_hash_of(self.dir()))
+    }
+
+    /// The model, verified and loaded (MiMo's is ~300 MB as f32).
+    pub fn loaded(&self) -> Arc<LoadedModel> {
+        self.loaded
+            .get_or_init(|| {
+                Arc::new(
+                    LoadedModel::load(
+                        self.dir(),
+                        self.hash(),
+                        WeightsStorage::DevWritable,
+                        ExecutorKind::Cpu,
+                    )
+                    .unwrap(),
+                )
+            })
+            .clone()
+    }
+
+    /// A complete, valid environment for a node over it.
+    pub fn env(&self) -> HashMap<&'static str, String> {
+        HashMap::from([
+            (env::MODEL_ID, self.id.to_string()),
+            (env::WEIGHTS_DIR, self.dir().display().to_string()),
+            (env::WEIGHTS_SHA256, self.hash().to_string()),
+            (env::WEIGHTS_STORAGE, "dev-writable".into()),
+            (env::GATEWAY_TOKEN, TOKEN.to_string()),
+            (env::EXECUTOR, "cpu".into()),
+            (env::BIND_ADDR, "127.0.0.1:0".into()),
+            (env::KV_BLOCK_SIZE, "16".into()),
+            (env::KV_BLOCKS, "256".into()),
+            (env::MAX_MODEL_LEN, "1024".into()),
+            (env::MAX_SEQS, "4".into()),
+            (env::MAX_BATCHED_TOKENS, "256".into()),
+            (env::MAX_PREFILL_CHUNK, "256".into()),
+            (env::DRAFT_TOKENS, "2".into()),
+            (env::MAX_REQUESTS, "8".into()),
+            (env::PREFIX_CACHE, "true".into()),
+            (env::CACHE_IDLE_TTL_SECS, "900".into()),
+            (env::CACHE_MAX_AGE_SECS, "7200".into()),
+            (env::KV_HOST_BYTES, "0".into()),
+        ])
+    }
+
+    /// [`DevModel::env`] with `overrides`, parsed.
+    pub fn config(&self, overrides: &[(&'static str, &str)]) -> Config {
+        let mut map = self.env();
+        for (k, v) in overrides {
+            map.insert(k, v.to_string());
+        }
+        config_from(&map).unwrap()
+    }
+
+    /// Starts a node over the loaded model, with `overrides` applied to its environment.
+    pub async fn start(&self, overrides: &[(&'static str, &str)]) -> TestNode {
+        let node = eidola_server_engine::start(self.config(overrides), self.loaded()).unwrap();
+        TestNode::serve(node).await
+    }
+
+    /// A greedy request for `messages`.
+    pub fn body(&self, messages: Value, max_tokens: u32) -> Value {
+        json!({
+            "model": self.id,
+            "messages": messages,
+            "max_completion_tokens": max_tokens,
+            "temperature": 0.0,
+        })
+    }
+
+    /// A greedy request for one user message.
+    pub fn user(&self, text: &str, max_tokens: u32) -> Value {
+        self.body(json!([{"role": "user", "content": text}]), max_tokens)
+    }
 }
 
-/// A complete, valid environment for the Qwen3.5 dev model: [`env_map`] with its
-/// directory, hash and id.
-pub fn qwen35_env_map() -> HashMap<&'static str, String> {
-    let mut map = env_map();
-    map.insert(env::MODEL_ID, QWEN35_MODEL_ID.to_string());
-    map.insert(env::WEIGHTS_DIR, qwen35_model_dir().display().to_string());
-    map.insert(env::WEIGHTS_SHA256, qwen35_weights_hash().to_string());
-    map
+// The same by name, for the tests that serve one model throughout.
+
+pub fn model_dir() -> &'static Path {
+    MIMO.dir()
+}
+
+pub fn weights_hash() -> &'static str {
+    MIMO.hash()
+}
+
+pub fn loaded() -> Arc<LoadedModel> {
+    MIMO.loaded()
+}
+
+pub fn deepseek_model_dir() -> &'static Path {
+    DEEPSEEK.dir()
+}
+
+pub fn deepseek_weights_hash() -> &'static str {
+    DEEPSEEK.hash()
+}
+
+pub fn deepseek_loaded() -> Arc<LoadedModel> {
+    DEEPSEEK.loaded()
+}
+
+pub fn qwen_model_dir() -> &'static Path {
+    QWEN.dir()
+}
+
+pub fn qwen_weights_hash() -> &'static str {
+    QWEN.hash()
+}
+
+pub fn qwen_loaded() -> Arc<LoadedModel> {
+    QWEN.loaded()
+}
+
+pub fn qwen4_model_dir() -> &'static Path {
+    QWEN4.dir()
+}
+
+pub fn qwen4_weights_hash() -> &'static str {
+    QWEN4.hash()
+}
+
+pub fn qwen4_loaded() -> Arc<LoadedModel> {
+    QWEN4.loaded()
+}
+
+pub fn qwen35_model_dir() -> &'static Path {
+    QWEN35.dir()
+}
+
+pub fn qwen35_weights_hash() -> &'static str {
+    QWEN35.hash()
+}
+
+pub fn qwen35_loaded() -> Arc<LoadedModel> {
+    QWEN35.loaded()
+}
+
+pub fn env_map() -> HashMap<&'static str, String> {
+    MIMO.env()
+}
+
+pub fn qwen_env_map() -> HashMap<&'static str, String> {
+    QWEN.env()
 }
 
 /// A swap list naming no active area, for tests that boot a node the swap check applies
@@ -336,63 +355,14 @@ impl TestNode {
             .map(|o| o.value)
     }
 
-    /// Starts a node over the shared model, with `overrides` applied to [`env_map`].
+    /// [`DevModel::start`] over the MiMo dev model.
     pub async fn start(overrides: &[(&'static str, &str)]) -> TestNode {
-        let mut map = env_map();
-        for (k, v) in overrides {
-            map.insert(k, v.to_string());
-        }
-        let config = config_from(&map).unwrap();
-        let node = eidola_server_engine::start(config, loaded()).unwrap();
-        Self::serve(node).await
+        MIMO.start(overrides).await
     }
 
-    /// Starts a node over the shared DeepSeek-V4.1 dev model, with `overrides` applied to
-    /// [`deepseek_env_map`].
+    /// [`DevModel::start`] over the DeepSeek dev model.
     pub async fn start_deepseek(overrides: &[(&'static str, &str)]) -> TestNode {
-        let mut map = deepseek_env_map();
-        for (k, v) in overrides {
-            map.insert(k, v.to_string());
-        }
-        let config = config_from(&map).unwrap();
-        let node = eidola_server_engine::start(config, deepseek_loaded()).unwrap();
-        Self::serve(node).await
-    }
-
-    /// Starts a node over the shared Qwen3.8 dev model, with `overrides` applied to
-    /// [`qwen_env_map`].
-    pub async fn start_qwen(overrides: &[(&'static str, &str)]) -> TestNode {
-        let mut map = qwen_env_map();
-        for (k, v) in overrides {
-            map.insert(k, v.to_string());
-        }
-        let config = config_from(&map).unwrap();
-        let node = eidola_server_engine::start(config, qwen_loaded()).unwrap();
-        Self::serve(node).await
-    }
-
-    /// Starts a node over the shared Qwen4 dev model, with `overrides` applied to
-    /// [`qwen4_env_map`].
-    pub async fn start_qwen4(overrides: &[(&'static str, &str)]) -> TestNode {
-        let mut map = qwen4_env_map();
-        for (k, v) in overrides {
-            map.insert(k, v.to_string());
-        }
-        let config = config_from(&map).unwrap();
-        let node = eidola_server_engine::start(config, qwen4_loaded()).unwrap();
-        Self::serve(node).await
-    }
-
-    /// Starts a node over the shared Qwen3.5 dev model, with `overrides` applied to
-    /// [`qwen35_env_map`].
-    pub async fn start_qwen35(overrides: &[(&'static str, &str)]) -> TestNode {
-        let mut map = qwen35_env_map();
-        for (k, v) in overrides {
-            map.insert(k, v.to_string());
-        }
-        let config = config_from(&map).unwrap();
-        let node = eidola_server_engine::start(config, qwen35_loaded()).unwrap();
-        Self::serve(node).await
+        DEEPSEEK.start(overrides).await
     }
 
     pub async fn serve(node: eidola_server_engine::Node) -> TestNode {
@@ -503,14 +473,9 @@ impl TestNode {
     }
 }
 
-/// A greedy request for one user message.
+/// [`DevModel::user`] to the MiMo dev model.
 pub fn request(text: &str, max_tokens: u32) -> Value {
-    json!({
-        "model": MODEL_ID,
-        "messages": [{"role": "user", "content": text}],
-        "max_completion_tokens": max_tokens,
-        "temperature": 0.0,
-    })
+    MIMO.user(text, max_tokens)
 }
 
 /// A stream's events read out of its frames as the gateway reads them

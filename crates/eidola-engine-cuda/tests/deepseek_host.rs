@@ -11,7 +11,7 @@ use eidola_engine_cuda::deepseek::half::Device;
 use eidola_engine_cuda::deepseek::host::HostDevice;
 
 fn host() -> Box<dyn Device> {
-    Box::new(HostDevice)
+    Box::new(HostDevice::default())
 }
 
 fn run(wide: bool, scenario: impl FnOnce(&mut Run<'_>)) {

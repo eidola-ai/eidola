@@ -27,7 +27,7 @@
 //!   the released heads (24 query, 4 KV, 256 wide; pages of 256 positions): 1, 8, 16, 32
 //!   and 64 rows of one query (`decode`) and of four (`drafted`: a host token and three
 //!   drafts), each row at 1,024, 4,096 and 12,288 keys, its keys split at 256, 512 (the
-//!   executor's `fa2_d256::SPLIT_KEYS`) and 1,024 (the split before it) positions;
+//!   executor's `fa2::d256::SPLIT_KEYS`) and 1,024 (the split before it) positions;
 //! - `head`: the BF16 head (248,320 × 5,120), fast;
 //! - `sample`: Qwen's sampler over the released vocabulary at 1, 8, 64 and 256 rows,
 //!   greedy, at temperature 1 alone, and with top-k 20 and top-p 0.95 (the conversation
@@ -53,8 +53,8 @@ use std::time::Instant;
 use eidola_engine::kv_cipher::KvNonce;
 use eidola_engine::secret::KvKey;
 use eidola_engine_cuda::KernelDir;
+use eidola_engine_cuda::cutlass::gemm::{GemmKind, SplitTile};
 use eidola_engine_cuda::memory::DeviceMemory;
-use eidola_engine_cuda::mimo::gemm::{GemmKind, SplitTile};
 use eidola_engine_cuda::qwen::QwenProfile;
 use eidola_engine_cuda::qwen::abi::*;
 use eidola_engine_cuda::qwen::cuda::{CudaDevice, FP8_KINDS};
@@ -404,10 +404,10 @@ fn main() {
 /// a fixed grid walking the work list, the merge), over KV pages of zeros: the kernels'
 /// time does not depend on the values.
 fn fa2_decode(fast: &CudaDevice, it: u32, keep: &mut Vec<Box<dyn std::any::Any>>) {
-    use eidola_engine_cuda::fa2_d256::{
+    use eidola_engine_cuda::fa2::d256::{
         Fa2Args, HEAD_DIM, MAX_TILE, PARTIAL_BYTES_PER_HEAD, pass_words,
     };
-    use eidola_engine_cuda::mimo::attention::{
+    use eidola_engine_cuda::fa2::plan::{
         AttnLayer, AttnRequest, HostPlan, Partials, PassCaps, Reduction,
     };
     let (hq, hk, bs) = (24u32, 4u32, 256u32);
@@ -462,7 +462,7 @@ fn fa2_decode(fast: &CudaDevice, it: u32, keep: &mut Vec<Box<dyn std::any::Any>>
                             kv_len: ctx,
                         })
                         .collect();
-                    let caps = PassCaps::with_split_keys(
+                    let caps = PassCaps::new(
                         Reduction::Split,
                         rows,
                         queries,
@@ -474,7 +474,7 @@ fn fa2_decode(fast: &CudaDevice, it: u32, keep: &mut Vec<Box<dyn std::any::Any>>
                         keys,
                     )
                     .unwrap_or_else(|e| fail(e));
-                    let plan = HostPlan::with_split_keys(
+                    let plan = HostPlan::new(
                         &requests,
                         hq / hk,
                         bs,

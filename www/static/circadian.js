@@ -1,5 +1,6 @@
-// The circadian theme runtime — a port of the app's theme.rs/solar.rs
-// resolution logic (crates/eidola-gui/src/). It picks one of six palettes
+// The circadian theme runtime — a port of the app's resolution
+// logic (crates/eidola-theme/src/lib.rs, and solar.rs in
+// crates/eidola-gui/src/). It picks one of six palettes
 // (day/night × cool/neutral/warm, defined in the generated circadian.css)
 // from the sun's schedule and sets it as data-palette on <html>.
 //
@@ -58,7 +59,7 @@
   }
 
   // Warp wall time so sunrise lands at canonical 06:00 and sunset at
-  // 18:00 (theme.rs canonical_hour) — December's sunset character arrives
+  // 18:00 (the app's canonical_hour) — December's sunset character arrives
   // around 16:30 real time, June's around 20:30.
   function canonicalHour(nowMin, phases) {
     if (phases.kind !== "events") return remEuclid(nowMin / 60, 24);
@@ -71,7 +72,7 @@
     return remEuclid(18 + (12 * sinceSet) / nightLen, 24);
   }
 
-  // The character schedule (theme.rs character_for_hour): tinted windows
+  // The character schedule (the app's character_for_hour): tinted windows
   // hug the sun's events by ±2 canonical hours.
   function characterForHour(h) {
     if (h >= 4 && h < 8) return "cool"; // dawn + sunrise

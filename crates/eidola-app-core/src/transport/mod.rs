@@ -391,9 +391,6 @@ pub(crate) async fn attesting_client(
         inference_base_url: base_url,
         trusted_ark_der: hardware_root_der,
         trusted_ask_der: hardware_intermediate_der,
-        snp_min_tcb: None,
-        snp_observer: None,
-        attestation_observer: None,
         tls_roots,
     };
     let EidolaRoute {

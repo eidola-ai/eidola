@@ -634,7 +634,7 @@ impl HalfNet {
         let at = (self.max_rows as usize + first) * row;
         for buf in [&self.s.proj_kv, &self.s.proj_score] {
             // SAFETY: the slot's rows of the buffer's state part.
-            unsafe { self.dev.zero(buf.at(at, per * row), per * row) }?;
+            unsafe { self.dev.memory().zero(buf.at(at, per * row), per * row) }?;
         }
         Ok(())
     }
@@ -667,7 +667,7 @@ impl HalfNet {
                 _ => b.bytes,
             };
             // SAFETY: a prefix of the buffer.
-            unsafe { dev.zero(b.addr, bytes) }?;
+            unsafe { dev.memory().zero(b.addr, bytes) }?;
         }
         Ok(())
     }
@@ -701,7 +701,7 @@ impl HalfNet {
             device = device.and(b.clear(dev));
         }
         let host = self.kv.scrub_host(dev);
-        device.and(host).and(dev.synchronize())
+        device.and(host).and(dev.memory().synchronize())
     }
 
     /// With position tags: `layer` of group `g` now holds the positions of the step's
@@ -1520,6 +1520,7 @@ impl HalfNet {
                 // SAFETY: a row of the step and a row of the state, which do not overlap.
                 unsafe {
                     self.dev
+                        .memory()
                         .copy(buf.at(to, row), buf.at(*r as usize * row, row), row)?;
                 }
             }

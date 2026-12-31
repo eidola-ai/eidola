@@ -1,6 +1,6 @@
 /* Eidola website styles. Palette variables (--background, --foreground, …)
  * come from the generated /assets/circadian.css — see
- * crates/eidola-www/src/circadian.rs, which ports the app's theme.rs.
+ * crates/eidola-www/src/circadian.rs, which repeats the app's palette.
  *
  * Typography mirrors the app's book metaphor (crates/eidola-gui/src/
  * space_view/mod.rs): Newsreader prose at 17px/1.65 on a 600px measure,

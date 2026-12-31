@@ -21,7 +21,7 @@ import tempfile
 import zlib
 
 # --- Palette ----------------------------------------------------------------
-# Anchors from crates/eidola-gui/src/theme.rs. Light and dark follow the
+# Anchors from crates/eidola-theme/src/lib.rs. Light and dark follow the
 # circadian pair; tinted is Apple's monochrome rendition, so the mark is
 # white and the system supplies the tint.
 #

@@ -48,7 +48,7 @@ Verified (`tests/qwen4_engine.rs`, `tests/qwen4_memory.rs`), on the synthetic fi
 | `eidola-engine-chat` | `src/qwen4/` (the encoding, reasoning efforts, parsers); `tests/qwen4_*`; `tests/fixtures/qwen4/`; `dev/qwen4_*` |
 | `eidola-engine-cpu` | `src/qwen4/` (`Qwen4CpuExecutor`, `Qwen4DenseOracle`: the model's passes over the pages); with Qwen3.8, the executor itself in `src/recurrent/`, `src/state.rs` (state buffers and slot tails) and the indexer width in `src/pool.rs`; `tests/qwen4_engine.rs`, `tests/qwen4_memory.rs`, and `tests/recurrent_common/` with Qwen3.8 |
 | `eidola-engine-kernels` | `csrc/qwen4_*` and their `kernels.json` entries; `tests/qwen4_*` |
-| `eidola-engine-cuda` | `src/qwen4/`; with Qwen3.8, the shared root `profile.rs`, `memory.rs`, `pools.rs`, `live_state.rs`, `rungs.rs`, `deltanet.rs`, `qwen_sampler.rs`, `fa2_d256.rs` and `grid.rs`; `oracle/qwen4_*`; `tests/qwen4_*`; `examples/qwen4_*`; `scripts/qwen4_*` |
+| `eidola-engine-cuda` | `src/qwen4/`; with Qwen3.8, the shared root `profile.rs`, `memory.rs`, `pools.rs`, `live_state.rs`, `rungs.rs`, `deltanet.rs`, `qwen_sampler.rs`, `fa2/d256.rs` and `grid.rs`; `oracle/qwen4_*`; `tests/qwen4_*`; `examples/qwen4_*`; `scripts/qwen4_*` |
 | `eidola-server-engine` | the Qwen4 arms in `lib.rs`, `cuda.rs`, `model.rs`, `pipeline.rs`; `tests/qwen4.rs`, its dev model in `tests/common/` |
 | `models/`, `deploy/engine/` | `models/qwen/qwen4-35b-a3b.toml`; `deploy/engine/qwen4-35b-a3b/b200x1/` |
 

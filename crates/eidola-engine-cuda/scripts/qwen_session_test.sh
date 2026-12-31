@@ -15,15 +15,16 @@ check() { # check <description> <condition...>
 
 # A session of stub steps over the real library.
 cat > "$T/session.sh" <<STUB
-source "$HERE/qwen_session_lib.sh"
+source "$HERE/gpu_session_lib.sh"
 good() { echo fine; }
 bad() { echo about to fail; false; }
 late() { echo late; }
-skipper() { echo "SKIPPED some_test: no CUDA device"; }
+device() { [ "\${EIDOLA_REQUIRE_DEVICE:-}" = 1 ]; }
 pipefail() { false | cat; }
 printer() { x touch "\$WORK/printed-effect"; }
 build() { echo building; }
-main "good bad late skipper pipefail printer build summary" "" "\$@"
+root() { as_root touch "\$WORK/as-root"; }
+main "good bad late device pipefail printer build root summary" "" "\$@"
 STUB
 
 run() { WORK="$T/work-$1" bash "$T/session.sh" "${@:2}" > "$T/log-$1" 2>&1; }
@@ -39,9 +40,8 @@ check "the failure is named" grep -q "FAILED: bad exited" "$T/log-a"
 run a good late
 check "a rerun skips a finished step" grep -q "good: already done" "$T/log-a"
 
-! run b skipper
-check "a skipped device test fails its step" grep -q "skipped a device test" "$T/log-b"
-check "and leaves no marker" [ ! -e "$T/work-b/out/done/skipper" ]
+run b device
+check "steps require the device their tests need" [ -e "$T/work-b/out/done/device" ]
 
 ! run c pipefail
 check "a failure inside a pipe fails the step" [ ! -e "$T/work-c/out/done/pipefail" ]
@@ -53,6 +53,15 @@ check "a dry run marks nothing" [ -z "$(ls "$T/work-d/out/done")" ]
 
 run e build
 check "an unmarked step (build) is never marked" [ ! -e "$T/work-e/out/done/build" ]
+
+# As root, on an image without sudo.
+mkdir "$T/bin"
+printf '#!/bin/sh\necho 0\n' > "$T/bin/id"
+printf '#!/bin/sh\necho no sudo here >&2; exit 127\n' > "$T/bin/sudo"
+printf '#!/bin/sh\necho a stub GPU\n' > "$T/bin/nvidia-smi"
+chmod +x "$T/bin"/*
+PATH="$T/bin:$PATH" run r root || true
+check "root needs no sudo" [ -e "$T/work-r/as-root" ]
 
 ! run f nonesuch
 check "an unknown step fails" grep -q "unknown step nonesuch" "$T/log-f"
@@ -171,7 +180,7 @@ check "the vLLM bench runs the shared workloads" \
 # model crate's session is a stub keeping its own markers, as the real one does.
 R="$T/repo"
 mkdir -p "$R/crates/eidola-engine-cuda/scripts" "$R/crates/eidola-engine-model/golden/qwen"
-cp "$HERE/qwen_session_lib.sh" "$HERE/qwen_real_session.sh" "$R/crates/eidola-engine-cuda/scripts/"
+cp "$HERE/gpu_session_lib.sh" "$HERE/qwen_real_session.sh" "$R/crates/eidola-engine-cuda/scripts/"
 cp "$HERE/../../../rust-toolchain.toml" "$R/"
 cat > "$R/crates/eidola-engine-model/golden/qwen/full_session.sh" <<'STUB'
 mkdir -p "$OUT/done"
@@ -190,6 +199,10 @@ resume() {
         bash "$R/crates/eidola-engine-cuda/scripts/qwen_real_session.sh" golden_tokens \
         > "$T/log-resume-$1" 2>&1 || true
 }
+PATH="$T/bin:$PATH" WORK="$T/archive" bash "$R/crates/eidola-engine-cuda/scripts/qwen_real_session.sh" facts \
+    > "$T/log-archive" 2>&1 || true
+check "an unpacked archive, with no revision to name, gets past facts" \
+    [ -e "$T/archive/out/done/facts" ]
 resume first
 resume first
 check "golden_tokens is never marked" [ ! -e "$T/resume-out/done/golden_tokens" ]
@@ -201,7 +214,8 @@ check "a fresh machine writes the token sequences again" \
     [ -f "$T/fresh/checkpoint/golden/health.safetensors" ]
 
 # Every session script dry-runs to its end, marking nothing.
-for s in qwen_probe_session.sh qwen_gpu_session.sh qwen_real_session.sh qwen_perf_session.sh; do
+for s in qwen_probe_session.sh qwen_gpu_session.sh qwen_real_session.sh qwen_perf_session.sh \
+    mimo_gpu_session.sh deepseek_gpu_session.sh deepseek_staged_session.sh deepseek_two_gpu_session.sh; do
     WORK="$T/dry-$s" DRY_RUN=1 bash "$HERE/$s" > "$T/log-$s" 2>&1
     check "$s dry-runs" grep -q "results in" "$T/log-$s"
     check "$s dry run marks nothing" [ -z "$(ls "$T/dry-$s/out/done")" ]

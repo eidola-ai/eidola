@@ -118,9 +118,9 @@
 # whole_compare 20 to 40 (the CPU forward of the passage, two walks of it, the
 # drafter beside the reference executor); whole_health 10; whole_generate 15;
 # each serving step a checkpoint load (2 to 4 minutes) and 5 to 15 minutes of
-# traffic. WORK defaults to ~/eidola-qwen4; see qwen_session_lib.sh.
+# traffic. WORK defaults to ~/eidola-qwen4; see gpu_session_lib.sh.
 WORK="${WORK:-$HOME/eidola-qwen4}"
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/qwen_session_lib.sh"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gpu_session_lib.sh"
 
 CHECKPOINT="${CHECKPOINT:-$WORK/checkpoint}"
 PROMPTS="${PROMPTS:-}"
@@ -328,7 +328,7 @@ serve_profile() {
     local nsys
     nsys="$(command -v nsys || ls /opt/nvidia/nsight-systems/*/bin/nsys 2>/dev/null | head -1 || true)"
     if [ -z "$nsys" ]; then
-        x sudo apt-get install -y nsight-systems || die "no nsys, and nsight-systems did not install"
+        as_root apt-get install -y nsight-systems || die "no nsys, and nsight-systems did not install"
         nsys="$(command -v nsys || ls /opt/nvidia/nsight-systems/*/bin/nsys 2>/dev/null | head -1 || true)"
         [ -n "$nsys" ] || [ -n "$DRY_RUN" ] || die "nsight-systems installed no nsys"
         nsys="${nsys:-nsys}"
@@ -370,7 +370,6 @@ node_equal() {
         EIDOLA_TEST_QWEN4_WEIGHTS_SHA256="$(node_weights)" EIDOLA_ENGINE_CUDA_GRAPHS=on \
         cargo test --release --locked -p eidola-server-engine --features cuda --test cuda \
         real_qwen4_serves_what_the_executor_computes -- --nocapture --test-threads 1) 2>&1 | tee "$log"
-    [ -n "$DRY_RUN" ] || ! grep -q 'skipped:' "$log" || die "the node's device test skipped"
 }
 
 # stop_group <pid file>: the process group it names, TERM then KILL.

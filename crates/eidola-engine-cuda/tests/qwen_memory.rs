@@ -3,19 +3,16 @@
 //! device's counters of what its allocations held when they were freed. Skipped, saying
 //! why, without a C++ compiler.
 
+#[path = "support/leftovers.rs"]
+mod leftovers;
 mod qwen_common;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use eidola_engine::executor::{
-    Executor, Maintenance, RowAux, RowState, SeqEntry, StateRow, StateWrite, StepInput, TableUpdate,
-};
-use eidola_engine::kv_cipher::KvNonce;
-use eidola_engine::sampling::SamplingParams;
-use eidola_engine::secret::KvKey;
-use eidola_engine::spec::NULL_STATE;
+use eidola_engine::executor::{Executor, Maintenance};
 use eidola_engine_cuda::qwen::host::HostDevice;
 use eidola_engine_cuda::qwen::{CudaGraphs, QwenCudaExecutor};
+use leftovers::{prefill, rowless};
 use qwen_common::pair::{Geometry, TestRng, VOCAB, cuda_config, fixture};
 
 type Ex = QwenCudaExecutor<HostDevice>;
@@ -29,71 +26,6 @@ fn executor(dev: HostDevice, k: u32, host: u32) -> Ex {
         ..Geometry::plain(k)
     };
     QwenCudaExecutor::new(dev, &fixture(), cuda_config(&g)).expect("the executor")
-}
-
-/// A step of maintenance alone.
-fn rowless(ex: &Ex, maintenance: Vec<Maintenance>) -> StepInput {
-    StepInput {
-        bucket: ex.spec().buckets[0],
-        maintenance,
-        kv_keys: Vec::new(),
-        table_updates: Vec::new(),
-        seqs: Vec::new(),
-        token_ids: Vec::new(),
-        positions: Vec::new(),
-        return_logits: false,
-        aux: Vec::new(),
-    }
-}
-
-/// A fresh slot's prefill of `tokens` from position 0 over blocks `first ..` of every
-/// group, sampling nothing, storing the state at its end into `write` when given.
-fn prefill(ex: &Ex, slot: u32, tokens: &[u32], first: u32, write: Option<u32>) -> StepInput {
-    let n = u32::try_from(tokens.len()).expect("a few tokens");
-    let spec = ex.spec();
-    let groups = u32::try_from(spec.kv_groups.len()).expect("groups");
-    let table_updates = (0..groups)
-        .flat_map(|group| {
-            (0..n.div_ceil(spec.block_size)).map(move |index| TableUpdate {
-                slot,
-                group,
-                index,
-                block: first + index,
-            })
-        })
-        .collect();
-    let mut step = rowless(ex, Vec::new());
-    step.bucket = *spec
-        .buckets
-        .iter()
-        .find(|b| b.max_tokens >= n)
-        .expect("a bucket that holds the row");
-    step.table_updates = table_updates;
-    step.seqs = vec![SeqEntry {
-        slot,
-        token_start: 0,
-        num_tokens: n,
-        context_len: 0,
-        num_drafts: 0,
-        sample: false,
-        sampling: SamplingParams::greedy(),
-    }];
-    step.token_ids = tokens.to_vec();
-    step.positions = (0..n).collect();
-    step.aux = vec![RowAux {
-        state: Some(RowState {
-            base: StateRow {
-                base: NULL_STATE,
-                base_len: 0,
-            },
-            writes: (write.iter())
-                .map(|&buffer| StateWrite { len: n, buffer })
-                .collect(),
-            chunked: false,
-        }),
-        ..Default::default()
-    }];
-    step
 }
 
 /// A host block outside the tier (the null block among them) is refused before any
@@ -221,39 +153,35 @@ fn a_grown_step_table_is_freed_zeroed() {
     assert_eq!(counters.dirty_frees(), 0);
 }
 
-/// Slot 0 prefilled and its state at 4 saved, then that state and one of its blocks
-/// demoted to the host tier as ciphertext in a step that prefills slot 1: live KV, state
-/// buffers, tails, kept states, scratch and both host tiers all hold data.
+/// Two requests' data everywhere the executor keeps any ([`leftovers::used`]).
 fn used(ex: &mut Ex) {
     let mut rng = TestRng(13);
+    let (prompt, other) = (rng.tokens(6, VOCAB), rng.tokens(5, VOCAB));
+    leftovers::used(ex, &prompt, &other);
     let state = ex.state_pool_index();
-    ex.execute(&prefill(ex, 0, &rng.tokens(6, VOCAB), 1, None))
-        .expect("the prefill");
-    let save = Maintenance::SaveState {
-        slot: 0,
-        len: 4,
-        buffer: 1,
-    };
-    ex.execute(&rowless(ex, vec![save])).expect("the save");
-    let nonce = KvNonce::from_words([1, 2, 3]);
-    let mut step = prefill(ex, 1, &rng.tokens(5, VOCAB), 3, None);
-    step.kv_keys = vec![KvKey::from_bytes([7; 32])];
-    for (group, block) in [(0, 1), (state, 1)] {
-        step.maintenance.push(Maintenance::Encrypt {
-            group,
-            block,
-            key: 0,
-            nonce,
-        });
-        step.maintenance.push(Maintenance::Demote {
-            group,
-            block,
-            host: 2,
-        });
-    }
-    ex.execute(&step).expect("the demotions");
     assert!(ex.host_block_is_encrypted(0, 2) && ex.host_block_is_encrypted(state, 2));
-    assert!(!ex.scratch_is_zero() && !ex.block_is_zero(0, 3));
+    assert!(!ex.scratch_is_zero() && !ex.block_is_zero(0, 11));
+}
+
+/// Nothing a request wrote is left in any allocation once it has given back what it held,
+/// nor after a scrub ([`leftovers::nothing_is_left`]).
+#[test]
+fn nothing_of_a_request_is_left_in_any_allocation() {
+    let Some(lib) = qwen_common::library() else {
+        return;
+    };
+    let mut rng = TestRng(14);
+    let make = || {
+        let dev = qwen_common::host_device(lib.clone());
+        let counters = dev.counters();
+        (executor(dev, 3, 4), counters)
+    };
+    leftovers::nothing_is_left(
+        &make,
+        &|ex: &mut Ex| ex.scrub_all().expect("the scrub"),
+        &rng.tokens(6, VOCAB),
+        &rng.tokens(5, VOCAB),
+    );
 }
 
 /// `scrub_all` leaves every block, state buffer, slot, scratch buffer and host block
@@ -318,7 +246,7 @@ fn a_failed_device_still_has_its_host_tier_zeroed() {
     assert!(ex.scrub_all().is_err(), "the device's error is reported");
     counters.set_failed(false);
     assert!(
-        !ex.block_is_zero(0, 3),
+        !ex.block_is_zero(0, 11),
         "the device's memory was not reached"
     );
     let spec = ex.spec().clone();

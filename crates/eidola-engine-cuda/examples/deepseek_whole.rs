@@ -121,8 +121,8 @@ fn compare(
     let began = Instant::now();
     let mut enc = staged_half(l, Half::Encoder, open()?)?;
     let mut dec = staged_half(l, Half::Decoder, open()?)?;
-    enc.dev.synchronize()?;
-    dec.dev.synchronize()?;
+    enc.dev.memory().synchronize()?;
+    dec.dev.memory().synchronize()?;
     let load = began.elapsed().as_secs_f64();
     let caps = size(host.expert_bytes())?;
     staged::attach(&mut enc, &l.shape, host, caps[0], TOKEN())?;
@@ -622,7 +622,7 @@ mod tests {
         let tokens: Vec<u32> = (0..70u32).map(|i| (i * 37 + 11) % 95).collect();
         let base = std::env::temp_dir().join(format!("ds_whole_fixture_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let open = || -> Result<Box<dyn Device>> { Ok(Box::new(HostDevice)) };
+        let open = || -> Result<Box<dyn Device>> { Ok(Box::new(HostDevice::default())) };
         let l = Layout::new(Some(store.clone()), c.clone(), map, tokens.len(), SLOTS, 16).unwrap();
         let (v, _) = compare(
             &l,
@@ -705,8 +705,8 @@ mod tests {
         ];
         let cfg = generation_config(&c, &prompts, 24, 16, 4, 95);
         let mut x = DsCudaExecutor::staged_with_devices(
-            Box::new(HostDevice),
-            Box::new(HostDevice),
+            Box::new(HostDevice::default()),
+            Box::new(HostDevice::default()),
             &store,
             &c,
             Some(map),

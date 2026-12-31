@@ -4,6 +4,8 @@
 
 mod common;
 
+use common::ChatParts as _;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc as std_mpsc};
 use std::time::{Duration, Instant};

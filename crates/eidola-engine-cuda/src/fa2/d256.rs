@@ -1,6 +1,6 @@
 //! The Qwen-family fast profile's attention: FlashInfer FA2 at head dimension 256
 //! (`flashinfer_fa2_sink_paged_d256`), its launches ([`Fa2D256`]) and its plans,
-//! batch-invariant by MiMo's structure ([`crate::mimo::attention`]): one KV warp over
+//! batch-invariant by [`super::plan`]'s structure: one KV warp over
 //! 64-key tiles, requests cut at multiples of 64 query positions, every row's keys split
 //! at absolute multiples of [`SPLIT_KEYS`] (512) positions and the partials merged in
 //! chunk order, work lists walked by fixed grids. The models have no sinks: every head's
@@ -17,7 +17,7 @@
 
 use std::ffi::c_void;
 
-use crate::mimo::attention::{
+use crate::fa2::plan::{
     AttnLayer, AttnParams, AttnRequest, HostPlan, PagedKv, PagedParams, Partials, PassCaps,
     PlanView, Reduction, UintFastdiv,
 };
@@ -179,7 +179,7 @@ pub fn fa2_plan_split(
     g: &Fa2Geometry,
     split_keys: u32,
 ) -> Result<HostPlan> {
-    HostPlan::with_split_keys(
+    HostPlan::new(
         requests,
         g.group_size,
         g.page_size,
@@ -511,7 +511,7 @@ impl Fa2D256 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mimo::attention::{AttnRequest, HostPlan, PassCaps, Reduction, tile_for_max};
+    use crate::fa2::plan::{AttnRequest, HostPlan, PassCaps, Reduction, tile_for_max};
 
     #[test]
     fn plans_never_ask_for_the_missing_128_row_tile() {
@@ -525,11 +525,11 @@ mod tests {
             kv_start: 0,
             kv_len: 40,
         };
-        let plan = HostPlan::with_max_tile(&[r], 6, 16, Reduction::Split, 1 << 16, MAX_TILE)
-            .expect("plan");
+        let plan =
+            HostPlan::new(&[r], 6, 16, Reduction::Split, 1 << 16, MAX_TILE, 1024).expect("plan");
         assert_eq!(plan.tile(), 64);
-        let caps = PassCaps::with_max_tile(Reduction::Split, 8, 4, 6, 16, 64, 4096, MAX_TILE)
-            .expect("caps");
+        let caps =
+            PassCaps::new(Reduction::Split, 8, 4, 6, 16, 64, 4096, MAX_TILE, 1024).expect("caps");
         assert_eq!(caps.shape.tile, 64);
     }
 

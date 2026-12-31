@@ -16,11 +16,14 @@
 //! [`GroupedArgs`], and each carries one group's array entries as CUTLASS builds
 //! them, which [`GroupArrays::write`] must reproduce.
 
-use eidola_engine_cuda::mimo::gemm::{GemmArgs, GemmKind, PARAMS_BYTES, SplitTile, SwapTile};
-use eidola_engine_cuda::mimo::gemm_grouped::{
+#[path = "support/device.rs"]
+mod device;
+
+use eidola_engine_cuda::cutlass::gemm::{GemmArgs, GemmKind, PARAMS_BYTES, SplitTile, SwapTile};
+use eidola_engine_cuda::cutlass::grouped::{
     GROUPED_PARAMS_BYTES, Group, GroupArray, GroupArrays, GroupedArgs, workspace_bytes,
 };
-use eidola_engine_cuda::mimo::tma::{TmaSpec, TmaSwizzle, TmaType};
+use eidola_engine_cuda::cutlass::tma::{TmaSpec, TmaSwizzle, TmaType};
 use serde_json::Value;
 
 const A: u64 = 0x7f00_0000_0000;
@@ -357,8 +360,7 @@ fn group_arrays_match_cutlass() {
 /// The full defined image, descriptors encoded by this machine's driver.
 #[test]
 fn params_match_cutlass_with_driver_descriptors() {
-    if !eidola_engine_cuda::Gpu::available() {
-        eprintln!("skipping: no CUDA device");
+    if !device::device(&device::this_test(), eidola_engine_cuda::Gpu::available()) {
         return;
     }
     let _gpu = eidola_engine_cuda::Gpu::open(0).unwrap();

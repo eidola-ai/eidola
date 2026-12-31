@@ -250,8 +250,10 @@ fn eidola_row_owns_connection_and_trust_bundle() {
             .unwrap();
         assert!(trust.trusted_measurements_are_override);
         assert_eq!(trust.trusted_measurements.len(), 1);
-        assert_eq!(trust.trusted_measurements[0].measurement, measurement);
-        assert_eq!(trust.trusted_measurements[0].host_data, host_data);
+        assert_eq!(
+            trust.trusted_measurements[0].digests(),
+            (measurement.as_str(), host_data.as_str())
+        );
 
         let removed = core
             .runtime()

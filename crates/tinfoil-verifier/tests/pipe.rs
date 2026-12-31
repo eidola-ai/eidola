@@ -6,7 +6,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use tinfoil_shim_mock::{LeafCurve, Misbinding, RunningShim, ServerTls, ShimConfig};
 use tinfoil_verifier::pipe::{AttestingPipe, TcpDialer};
@@ -90,13 +90,11 @@ fn base_url(shim: &RunningShim) -> String {
     format!("https://127.0.0.1:{}", shim.local_addr.port())
 }
 
-/// The configuration both transports are built from, with an observer
-/// counting the attestations that passed.
+/// The configuration both transports are built from.
 fn config<'a>(
     shim: &'a RunningShim,
     pins: &'a [AllowedMeasurement],
     base_url: &'a str,
-    passed: Arc<Mutex<usize>>,
 ) -> AttestingClientConfig<'a> {
     let mut tls_roots = rustls::RootCertStore::empty();
     tls_roots
@@ -110,9 +108,6 @@ fn config<'a>(
         tls_roots,
         trusted_ark_der: Some(&shim.ark_der),
         trusted_ask_der: Some(&shim.ask_der),
-        snp_min_tcb: None,
-        snp_observer: None,
-        attestation_observer: Some(Arc::new(move |_| *passed.lock().unwrap() += 1)),
     }
 }
 
@@ -125,13 +120,9 @@ fn now() -> u64 {
 
 /// Attest over the pipe, then send one request on the attested stream:
 /// `Ok` with what came back, or the check's refusal.
-async fn over_pipe(
-    shim: &RunningShim,
-    pins: &[AllowedMeasurement],
-    passed: Arc<Mutex<usize>>,
-) -> Result<String, Error> {
+async fn over_pipe(shim: &RunningShim, pins: &[AllowedMeasurement]) -> Result<String, Error> {
     let base_url = base_url(shim);
-    let pipe = AttestingPipe::new(config(shim, pins, &base_url, passed))?;
+    let pipe = AttestingPipe::new(config(shim, pins, &base_url))?;
     let handshaken = pipe
         .handshake(&TcpDialer, "127.0.0.1", shim.local_addr.port())
         .await?;
@@ -147,13 +138,9 @@ async fn over_pipe(
 
 /// The same request through the native connector: `Ok` with the body, or
 /// the error text with its causes.
-async fn over_reqwest(
-    shim: &RunningShim,
-    pins: &[AllowedMeasurement],
-    passed: Arc<Mutex<usize>>,
-) -> Result<String, String> {
+async fn over_reqwest(shim: &RunningShim, pins: &[AllowedMeasurement]) -> Result<String, String> {
     let base_url = base_url(shim);
-    let client = tinfoil_verifier::attesting_client(config(shim, pins, &base_url, passed))
+    let client = tinfoil_verifier::attesting_client(config(shim, pins, &base_url))
         .await
         .map_err(|e| e.to_string())?;
     match client.get(format!("{base_url}/v1/models")).send().await {
@@ -174,64 +161,50 @@ async fn over_reqwest(
 async fn a_pinned_enclave_is_attested_and_the_stream_carries_the_request() {
     let shim = shim(None).await;
     let pins = [pin(MEASUREMENT)];
-    let passed = Arc::new(Mutex::new(0));
 
-    let answer = over_pipe(&shim, &pins, passed.clone())
+    let answer = over_pipe(&shim, &pins)
         .await
         .expect("attested over the pipe");
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     assert!(answer.contains(UPSTREAM_BODY), "{answer}");
-    assert_eq!(*passed.lock().unwrap(), 1);
     assert_eq!(shim.attestations(), 1);
 
-    let native = over_reqwest(&shim, &pins, passed.clone()).await;
+    let native = over_reqwest(&shim, &pins).await;
     assert_eq!(native.as_deref(), Ok(UPSTREAM_BODY));
-    assert_eq!(*passed.lock().unwrap(), 2);
+    assert_eq!(shim.attestations(), 2);
 }
 
 #[tokio::test]
 async fn a_measurement_that_is_not_pinned_is_refused() {
     let shim = shim(None).await;
     let pins = [pin([0x11; 48])];
-    let passed = Arc::new(Mutex::new(0));
 
-    let err = over_pipe(&shim, &pins, passed.clone()).await.unwrap_err();
+    let err = over_pipe(&shim, &pins).await.unwrap_err();
     assert!(matches!(err, Error::MeasurementMismatch { .. }), "{err}");
-    let native = over_reqwest(&shim, &pins, passed.clone())
-        .await
-        .unwrap_err();
+    let native = over_reqwest(&shim, &pins).await.unwrap_err();
     assert!(native.contains(&err.to_string()), "{native}");
-    assert_eq!(*passed.lock().unwrap(), 0);
 }
 
 #[tokio::test]
 async fn a_document_endorsing_another_tls_key_is_refused() {
     let shim = shim(Some(Misbinding::TlsKey)).await;
     let pins = [pin(MEASUREMENT)];
-    let passed = Arc::new(Mutex::new(0));
 
-    let err = over_pipe(&shim, &pins, passed.clone()).await.unwrap_err();
+    let err = over_pipe(&shim, &pins).await.unwrap_err();
     assert!(matches!(err, Error::FingerprintMismatch { .. }), "{err}");
-    let native = over_reqwest(&shim, &pins, passed.clone())
-        .await
-        .unwrap_err();
+    let native = over_reqwest(&shim, &pins).await.unwrap_err();
     assert!(native.contains("TLS fingerprint mismatch"), "{native}");
-    assert_eq!(*passed.lock().unwrap(), 0);
 }
 
 #[tokio::test]
 async fn a_report_not_committing_to_the_document_is_refused() {
     let shim = shim(Some(Misbinding::ReportData)).await;
     let pins = [pin(MEASUREMENT)];
-    let passed = Arc::new(Mutex::new(0));
 
-    let err = over_pipe(&shim, &pins, passed.clone()).await.unwrap_err();
+    let err = over_pipe(&shim, &pins).await.unwrap_err();
     assert!(matches!(err, Error::ReportDataMismatch { .. }), "{err}");
-    let native = over_reqwest(&shim, &pins, passed.clone())
-        .await
-        .unwrap_err();
+    let native = over_reqwest(&shim, &pins).await.unwrap_err();
     assert!(native.contains("report_data mismatch"), "{native}");
-    assert_eq!(*passed.lock().unwrap(), 0);
 }
 
 /// TLS is the pipe's, not the host's: a peer whose certificate does not
@@ -241,7 +214,7 @@ async fn a_peer_outside_the_tls_roots_is_refused_at_the_handshake() {
     let shim = shim(None).await;
     let pins = [pin(MEASUREMENT)];
     let base_url = base_url(&shim);
-    let mut config = config(&shim, &pins, &base_url, Arc::new(Mutex::new(0)));
+    let mut config = config(&shim, &pins, &base_url);
     config.tls_roots = rustls::RootCertStore::empty();
     config
         .tls_roots
@@ -284,7 +257,7 @@ async fn a_dial_failure_keeps_the_dialers_error() {
     let shim = shim(None).await;
     let pins = [pin(MEASUREMENT)];
     let base_url = base_url(&shim);
-    let config = config(&shim, &pins, &base_url, Arc::new(Mutex::new(0)));
+    let config = config(&shim, &pins, &base_url);
     let err = AttestingPipe::new(config)
         .unwrap()
         .handshake(&Failing, "127.0.0.1", shim.local_addr.port())
@@ -349,13 +322,11 @@ async fn the_direct_dialer_reports_a_refused_connection_as_refused() {
 async fn assert_tls_refused(server_tls: ServerTls) {
     let shim = shim_with_tls(None, server_tls.clone()).await;
     let pins = [pin(MEASUREMENT)];
-    let passed = Arc::new(Mutex::new(0));
 
-    let err = over_pipe(&shim, &pins, passed.clone()).await.unwrap_err();
+    let err = over_pipe(&shim, &pins).await.unwrap_err();
     assert!(matches!(err, Error::Connect(_)), "{server_tls:?}: {err}");
-    let native = over_reqwest(&shim, &pins, passed.clone()).await;
+    let native = over_reqwest(&shim, &pins).await;
     assert!(native.is_err(), "{server_tls:?}: {native:?}");
-    assert_eq!(*passed.lock().unwrap(), 0);
     assert_eq!(shim.attestations(), 0);
 }
 
@@ -363,7 +334,7 @@ async fn assert_tls_refused(server_tls: ServerTls) {
 async fn negotiated_group(shim: &RunningShim) -> u16 {
     let base_url = base_url(shim);
     let pins = [pin(MEASUREMENT)];
-    let pipe = AttestingPipe::new(config(shim, &pins, &base_url, Arc::default())).unwrap();
+    let pipe = AttestingPipe::new(config(shim, &pins, &base_url)).unwrap();
     let handshaken = pipe
         .handshake(&TcpDialer, "127.0.0.1", shim.local_addr.port())
         .await
@@ -398,7 +369,7 @@ async fn an_enclave_is_reached_over_the_strongest_group_it_offers() {
         .await;
         assert_eq!(negotiated_group(&shim).await, want, "{server_groups:?}");
         let pins = [pin(MEASUREMENT)];
-        let native = over_reqwest(&shim, &pins, Arc::default()).await;
+        let native = over_reqwest(&shim, &pins).await;
         assert_eq!(native.as_deref(), Ok(UPSTREAM_BODY), "{server_groups:?}");
     }
 }

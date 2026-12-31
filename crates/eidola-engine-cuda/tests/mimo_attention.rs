@@ -9,10 +9,9 @@ mod common;
 
 use common::{Lcg, setup};
 use eidola_engine_cuda::bf16;
+use eidola_engine_cuda::fa2::plan::{AttnLayer, AttnRequest, MASKED_PAGE, Partials, Reduction};
 use eidola_engine_cuda::launch::dptr;
-use eidola_engine_cuda::mimo::attention::{
-    Attention, AttnLayer, AttnRequest, HEAD_DIM_QK, HEAD_DIM_VO, MASKED_PAGE, Partials, Reduction,
-};
+use eidola_engine_cuda::mimo::attention::{Attention, HEAD_DIM_QK, HEAD_DIM_VO};
 use eidola_engine_cuda::mimo::kv::{GroupGeometry, KvLayout, KvStore};
 use eidola_engine_model::mimo::attention::attend;
 use eidola_engine_model::mimo::config::{AttentionKind, AttentionSpec};

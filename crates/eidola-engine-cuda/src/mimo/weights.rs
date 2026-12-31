@@ -813,8 +813,7 @@ mod tests {
     /// is copied anywhere: the kernels would index it at that width.
     #[test]
     fn short_vectors_are_refused() {
-        if !Gpu::available() {
-            eprintln!("skipping: no CUDA device");
+        if !crate::device_test::device("short_vectors_are_refused", Gpu::available()) {
             return;
         }
         let gpu = Gpu::open(0).unwrap();

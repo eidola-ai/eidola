@@ -5,71 +5,29 @@
 #![allow(dead_code)]
 
 pub mod cases;
+#[path = "../support/device.rs"]
+pub mod device;
+#[path = "../support/host_bodies.rs"]
+mod host_bodies;
 pub mod invariance;
+#[path = "../support/memlock.rs"]
+mod memlock;
 pub mod pair;
 pub mod scenarios;
 
 use std::any::Any;
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::Arc;
+
+pub use memlock::memlock_guard;
 
 use eidola_engine_cuda::qwen::host::HostDevice;
 use eidola_engine_cuda::qwen::{CudaGraphs, DecodePath, QwenCudaExecutor, QwenDevice};
 
 /// The compiled bodies, or `None` (after saying why) without a C++ compiler.
 pub fn library() -> Option<Arc<libloading::Library>> {
-    let cxx = std::env::var("CXX").unwrap_or_else(|_| "c++".into());
-    if Command::new(&cxx).arg("--version").output().is_err() {
-        eprintln!("qwen_launch_host: no C++ compiler ({cxx}); the compiled-kernel run did not run");
-        return None;
-    }
-    let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    // Built once per test process, always afresh: a file left by an earlier process (a
-    // reused process id) could hold other bodies.
-    static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    let out = BUILT
-        .get_or_init(|| {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-                "libqwen_launch_host-{}-{nanos}.{}",
-                std::process::id(),
-                std::env::consts::DLL_EXTENSION
-            ));
-            let status = Command::new(&cxx)
-                // No contraction, as the device build.
-                .args([
-                    "-std=c++17",
-                    "-O2",
-                    "-ffp-contract=off",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    "-shared",
-                    "-fPIC",
-                ])
-                .arg("-I")
-                .arg(crate_dir.join("../eidola-engine-kernels/csrc"))
-                .arg(crate_dir.join("oracle/qwen_launch_host.cc"))
-                .arg("-o")
-                .arg(&out)
-                .status()
-                .expect("run the C++ compiler");
-            assert!(
-                status.success(),
-                "{cxx} failed on oracle/qwen_launch_host.cc"
-            );
-            out
-        })
-        .clone();
-    // SAFETY: a library this test just built from the crate's own source; it has no
-    // initialisers.
-    Some(Arc::new(
-        unsafe { libloading::Library::new(&out) }.expect("load the kernel bodies"),
-    ))
+    host_bodies::library(&["qwen_launch_host.cc"], &[])
 }
 
 type HostFn = unsafe extern "C" fn(*const c_void, u32, u32);
@@ -231,24 +189,6 @@ pub fn compiled() -> Option<HostDevice> {
     library().map(host_device)
 }
 
-/// Raises the soft memory-lock limit to the hard one, for the reference executor's
-/// locked host tier, and serializes the tests of one binary that build one.
-pub fn memlock_guard() -> std::sync::MutexGuard<'static, ()> {
-    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let l = getrlimit(Resource::Memlock);
-    if l.current.is_some() && l.current != l.maximum {
-        let _ = setrlimit(
-            Resource::Memlock,
-            Rlimit {
-                current: l.maximum,
-                maximum: l.maximum,
-            },
-        );
-    }
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 /// A device allocation holding `data`, kept alive with it.
 pub struct Buf {
     pub addr: u64,
@@ -333,20 +273,10 @@ pub fn widen(x: &[u16]) -> Vec<f32> {
         .collect()
 }
 
-/// The kernel directory for device tests, or `None` after saying loudly why a device test
-/// does not run here.
-pub fn device_kernels(test: &str) -> Option<String> {
-    if !eidola_engine_cuda::Gpu::available() {
-        eprintln!("SKIPPED {test}: no CUDA device on this machine (a GPU session runs it)");
-        return None;
-    }
-    match std::env::var("EIDOLA_ENGINE_KERNELS_DIR") {
-        Ok(d) => Some(d),
-        Err(_) => {
-            eprintln!("SKIPPED {test}: EIDOLA_ENGINE_KERNELS_DIR is not set");
-            None
-        }
-    }
+/// The kernel directory for device tests, or `None` after saying why a device test does
+/// not run here.
+pub fn device_kernels(test: &str) -> Option<PathBuf> {
+    device::kernels(test, eidola_engine_cuda::Gpu::available())
 }
 
 /// Writes a measurement under `EIDOLA_QWEN_SUMMARY_DIR` (when set) as `<name>.txt`.

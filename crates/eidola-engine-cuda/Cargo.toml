@@ -27,6 +27,7 @@ cudarc = { version = "0.19.10", default-features = false, features = [
     "dynamic-loading",
     "cuda-13000",
 ] }
+eidola-common = { path = "../eidola-common" }
 eidola-engine = { path = "../eidola-engine" }
 eidola-engine-kernels = { path = "../eidola-engine-kernels" }
 eidola-engine-model = { path = "../eidola-engine-model" }

@@ -18,7 +18,7 @@
 //! The generation also fixes the report's TCB_VERSION layout (Turin's has a
 //! fifth component, FMC, and a different byte order), the VCEK extensions
 //! the report is bound to, the length of the chip identity, and the TCB
-//! floor ([`SevSnpTcbFloors`]).
+//! floor ([`SevSnpTcbPolicy::for_generation`]).
 //!
 //! A version-2 report carries no CPUID fields. [`check_report_hygiene`]
 //! refuses it before any chain is chosen, on every generation, so no
@@ -28,11 +28,10 @@
 //!
 //! AMD does not publish a pull-based TCB recommendation feed equivalent to
 //! Intel's `tcb_info` JSON, so the relying party's "minimum TCB SVNs" are
-//! operator-set rather than fetched from a remote endpoint. The defaults
+//! compiled in rather than fetched from a remote endpoint. They
 //! ([`SevSnpTcbPolicy::genoa`], [`SevSnpTcbPolicy::turin`]) are the
 //! `minimum_tcb` of the platform provider's SEV-SNP policies for each
-//! generation, as its signed platform endorsements state them; operators
-//! can tighten them via [`crate::AttestingClientConfig::snp_min_tcb`].
+//! generation, as its signed platform endorsements state them.
 //!
 //! ## Rollback protection
 //!
@@ -58,10 +57,9 @@
 //! `reported_tcb >= committed_tcb` componentwise; the only legitimate way
 //! the inequality could fail is a firmware bug or a hypervisor that's
 //! actively lying about the TCB level. We classify this as a separate,
-//! more severe failure mode than "below operator floor."
+//! more severe failure mode than "below the floor."
 
 use std::io::Cursor;
-use std::sync::Arc;
 
 use der::{Decode, Encode};
 use sev::certs::snp::{
@@ -568,50 +566,11 @@ impl std::fmt::Display for SevSnpTcbSvns {
     }
 }
 
-/// Minimum TCB SVNs for each accepted processor generation.
-///
-/// TCB SVNs are numbered per generation (a Turin bootloader SPL of 1 and a
-/// Genoa one of 7 say nothing about each other), so each generation has its
-/// own floor, and a report is held to the floor of the generation its CPUID
-/// names. Defaults: [`SevSnpTcbPolicy::genoa`] and
-/// [`SevSnpTcbPolicy::turin`]; operators can tighten either through
-/// [`crate::AttestingClientConfig::snp_min_tcb`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SevSnpTcbFloors {
-    pub genoa: SevSnpTcbPolicy,
-    pub turin: SevSnpTcbPolicy,
-}
-
-impl SevSnpTcbFloors {
-    /// The floor a report of `generation` is held to.
-    pub fn for_generation(&self, generation: SevSnpGeneration) -> &SevSnpTcbPolicy {
-        match generation {
-            SevSnpGeneration::Genoa => &self.genoa,
-            SevSnpGeneration::Turin => &self.turin,
-        }
-    }
-
-    /// Evaluate a report against its generation's floor
-    /// ([`SevSnpTcbPolicy::evaluate`]).
-    pub fn evaluate(
-        &self,
-        report: &AttestationReport,
-        generation: SevSnpGeneration,
-    ) -> (SevSnpTcbObservation, Result<(), Error>) {
-        self.for_generation(generation).evaluate(report, generation)
-    }
-}
-
-impl Default for SevSnpTcbFloors {
-    fn default() -> Self {
-        Self {
-            genoa: SevSnpTcbPolicy::genoa(),
-            turin: SevSnpTcbPolicy::turin(),
-        }
-    }
-}
-
 /// Minimum TCB SVNs the verifier will accept from one processor generation.
+///
+/// SVNs are numbered per generation (a Turin bootloader SPL of 1 and a Genoa
+/// one of 7 say nothing about each other), so each generation has its own
+/// floor, and a report is held to that of the generation its CPUID names.
 ///
 /// `min_fmc` applies to the FMC component, which only Turin's TCB carries;
 /// a report without one is read as FMC 0 against it, so a non-zero
@@ -626,6 +585,14 @@ pub struct SevSnpTcbPolicy {
 }
 
 impl SevSnpTcbPolicy {
+    /// The floor a report of `generation` is held to.
+    pub fn for_generation(generation: SevSnpGeneration) -> Self {
+        match generation {
+            SevSnpGeneration::Genoa => Self::genoa(),
+            SevSnpGeneration::Turin => Self::turin(),
+        }
+    }
+
     /// Genoa's floor: `bootloader >= 7`, `tee >= 0`, `snp >= 14`,
     /// `microcode >= 72`. These are the `minimum_tcb` of the `amd-genoa-prod`
     /// SEV-SNP policy in the platform provider's signed endorsements
@@ -656,64 +623,19 @@ impl SevSnpTcbPolicy {
         }
     }
 
-    /// Evaluate a parsed attestation report against this policy.
-    ///
-    /// Returns the [`SevSnpTcbObservation`] (always — even on failure, so
-    /// observers can record rejected attestations) and a `Result` that is
-    /// `Ok(())` when the report passes, or `Err(Error::TcbPolicy)` when
-    /// either the rollback check fails or any SVN is below the configured
-    /// floor. Rollback is checked before the floor so the error message
-    /// reflects the more severe condition first.
-    pub fn evaluate(
-        &self,
-        report: &AttestationReport,
-        generation: SevSnpGeneration,
-    ) -> (SevSnpTcbObservation, Result<(), Error>) {
-        // `of_report` refuses such a report before any caller gets here; an
-        // absent SVN cannot meet a floor, so it is counted below one.
-        let (reported, committed) = match (
-            SevSnpTcbSvns::try_from(report.reported_tcb),
-            SevSnpTcbSvns::try_from(report.committed_tcb),
-        ) {
-            (Ok(reported), Ok(committed)) => (reported, committed),
-            (Err(e), _) | (_, Err(e)) => {
-                let observation = SevSnpTcbObservation {
-                    generation,
-                    reported_tcb: SevSnpTcbSvns::default(),
-                    committed_tcb: SevSnpTcbSvns::default(),
-                    chip_id: report.chip_id,
-                    bucket: BUCKET_BELOW_FLOOR,
-                };
-                return (observation, Err(e));
-            }
-        };
-
-        let rollback = self.detect_rollback(&reported, &committed);
-        let below_floor = self.detect_below_floor(&reported);
-
-        let bucket = if rollback.is_some() {
-            BUCKET_ROLLBACK
-        } else if below_floor.is_some() {
-            BUCKET_BELOW_FLOOR
-        } else {
-            BUCKET_MEETS_FLOOR
-        };
-
-        let observation = SevSnpTcbObservation {
-            generation,
-            reported_tcb: reported,
-            committed_tcb: committed,
-            chip_id: report.chip_id,
-            bucket,
-        };
-
-        let result = match (rollback, below_floor) {
-            (Some(msg), _) => Err(Error::TcbPolicy(msg)),
-            (None, Some(msg)) => Err(Error::TcbPolicy(msg)),
-            (None, None) => Ok(()),
-        };
-
-        (observation, result)
+    /// Hold a parsed attestation report to this policy: neither rolled back
+    /// (`reported_tcb >= committed_tcb`) nor below the floor. Rollback is
+    /// checked first so the error reflects the more severe condition.
+    pub fn check(&self, report: &AttestationReport) -> Result<(), Error> {
+        let reported = SevSnpTcbSvns::try_from(report.reported_tcb)?;
+        let committed = SevSnpTcbSvns::try_from(report.committed_tcb)?;
+        match self
+            .detect_rollback(&reported, &committed)
+            .or_else(|| self.detect_below_floor(&reported))
+        {
+            Some(violation) => Err(Error::TcbPolicy(violation)),
+            None => Ok(()),
+        }
     }
 
     fn detect_rollback(
@@ -770,58 +692,12 @@ impl SevSnpTcbPolicy {
             None
         } else {
             Some(format!(
-                "SEV-SNP reported_tcb below operator floor: {}",
+                "SEV-SNP reported_tcb below the floor: {}",
                 violations.join(", "),
             ))
         }
     }
 }
-
-// Bucket labels for `SevSnpTcbObservation::as_metric_label`. Stable
-// strings — dashboards and alert rules depend on these.
-const BUCKET_MEETS_FLOOR: &str = "meets_floor";
-const BUCKET_BELOW_FLOOR: &str = "below_floor";
-const BUCKET_ROLLBACK: &str = "rollback_detected";
-
-/// Observation surfaced after a SEV-SNP attestation has been
-/// signature-verified, before the policy result is propagated.
-///
-/// Consumers receive this via the optional observer callback on
-/// [`crate::AttestingClientConfig`] and can use it to drive metrics,
-/// traces, or alerting. The observer fires for *every* attestation that
-/// completes signature verification, including ones the policy
-/// subsequently rejects, so operators have full visibility into the
-/// population of observed TCB levels — not just the ones that made it
-/// through.
-#[derive(Debug, Clone)]
-pub struct SevSnpTcbObservation {
-    /// Processor generation the report's CPUID names; the floor applied was
-    /// this generation's.
-    pub generation: SevSnpGeneration,
-    /// TCB version associated with the VCEK that signed the report.
-    pub reported_tcb: SevSnpTcbSvns,
-    /// TCB version the firmware has one-way-committed to. The verifier
-    /// requires `reported_tcb >= committed_tcb` componentwise.
-    pub committed_tcb: SevSnpTcbSvns,
-    /// 64-byte chip identifier from the report. High cardinality —
-    /// suitable for trace enrichment, *not* as a metric label.
-    pub chip_id: [u8; 64],
-    bucket: &'static str,
-}
-
-impl SevSnpTcbObservation {
-    /// Stable lowercase identifier suitable for use as a metric label.
-    /// One of `meets_floor`, `below_floor`, or `rollback_detected`.
-    pub fn as_metric_label(&self) -> &'static str {
-        self.bucket
-    }
-}
-
-/// Observer callback type. Invoked synchronously inside the connector
-/// layer for every SEV-SNP attestation that completes signature
-/// verification, regardless of policy outcome. Implementations must be
-/// cheap and non-blocking — they run on the TLS handshake hot path.
-pub type SevSnpObserver = Arc<dyn Fn(&SevSnpTcbObservation) + Send + Sync>;
 
 /// Compute SHA-256 of the SPKI from a raw DER-encoded certificate.
 pub fn sha256_spki_from_der(cert_der: &[u8]) -> Result<[u8; 32], Error> {
@@ -934,9 +810,8 @@ pub(crate) mod tests {
         let reported = svns(0x07, 0x00, 0x0E, 0x48);
         let committed = svns(0x07, 0x00, 0x0E, 0x48);
         let report = report_with_tcb(reported, committed);
-        let (obs, result) = policy.evaluate(&report, SevSnpGeneration::Genoa);
+        let result = policy.check(&report);
         assert!(result.is_ok());
-        assert_eq!(obs.as_metric_label(), "meets_floor");
     }
 
     #[test]
@@ -944,12 +819,8 @@ pub(crate) mod tests {
         let policy = SevSnpTcbPolicy::genoa();
         let reported = svns(0x10, 0x05, 0x20, 0x80);
         let committed = svns(0x10, 0x05, 0x20, 0x80);
-        let (obs, result) = policy.evaluate(
-            &report_with_tcb(reported, committed),
-            SevSnpGeneration::Genoa,
-        );
+        let result = policy.check(&report_with_tcb(reported, committed));
         assert!(result.is_ok());
-        assert_eq!(obs.as_metric_label(), "meets_floor");
     }
 
     #[test]
@@ -957,17 +828,12 @@ pub(crate) mod tests {
         let policy = SevSnpTcbPolicy::genoa();
         let reported = svns(0x06, 0x00, 0x0E, 0x48); // bootloader one short
         let committed = svns(0x06, 0x00, 0x0E, 0x48); // committed matches, no rollback
-        let (obs, result) = policy.evaluate(
-            &report_with_tcb(reported, committed),
-            SevSnpGeneration::Genoa,
-        );
+        let result = policy.check(&report_with_tcb(reported, committed));
         let err = result.unwrap_err();
-        assert!(matches!(err, Error::TcbPolicy(_)));
-        assert_eq!(obs.as_metric_label(), "below_floor");
         let Error::TcbPolicy(msg) = err else {
             unreachable!()
         };
-        assert!(msg.contains("bootloader"), "got: {msg}");
+        assert!(msg.contains("below the floor: bootloader"), "got: {msg}");
     }
 
     #[test]
@@ -975,10 +841,7 @@ pub(crate) mod tests {
         let policy = SevSnpTcbPolicy::genoa();
         let reported = svns(0x07, 0x00, 0x05, 0x10);
         let committed = reported;
-        let (_, result) = policy.evaluate(
-            &report_with_tcb(reported, committed),
-            SevSnpGeneration::Genoa,
-        );
+        let result = policy.check(&report_with_tcb(reported, committed));
         let Error::TcbPolicy(msg) = result.unwrap_err() else {
             panic!("expected TcbPolicy error");
         };
@@ -994,45 +857,21 @@ pub(crate) mod tests {
         // a malicious hypervisor SET_TCB_VERSION call would produce.
         let reported = svns(0x10, 0x05, 0x10, 0x80);
         let committed = svns(0x10, 0x05, 0x14, 0x80);
-        let (obs, result) = policy.evaluate(
-            &report_with_tcb(reported, committed),
-            SevSnpGeneration::Genoa,
-        );
+        let result = policy.check(&report_with_tcb(reported, committed));
         let Error::TcbPolicy(msg) = result.unwrap_err() else {
             panic!("expected TcbPolicy error");
         };
-        assert_eq!(obs.as_metric_label(), "rollback_detected");
         assert!(msg.contains("rollback"), "got: {msg}");
     }
 
     #[test]
     fn policy_rollback_takes_precedence_over_below_floor() {
-        // Both rollback and below-floor: the more severe condition wins
-        // and the bucket label reflects rollback.
+        // Both rollback and below-floor: the more severe condition wins.
         let policy = SevSnpTcbPolicy::genoa();
         let reported = svns(0x05, 0x00, 0x05, 0x10);
         let committed = svns(0x07, 0x00, 0x0E, 0x48);
-        let (obs, result) = policy.evaluate(
-            &report_with_tcb(reported, committed),
-            SevSnpGeneration::Genoa,
-        );
-        assert!(result.is_err());
-        assert_eq!(obs.as_metric_label(), "rollback_detected");
-    }
-
-    #[test]
-    fn default_floors_are_each_generations_own() {
-        let floors = SevSnpTcbFloors::default();
-        assert_eq!(floors.genoa, SevSnpTcbPolicy::genoa());
-        assert_eq!(floors.turin, SevSnpTcbPolicy::turin());
-        assert_eq!(
-            floors.for_generation(SevSnpGeneration::Turin),
-            &SevSnpTcbPolicy::turin()
-        );
-        assert_eq!(
-            floors.for_generation(SevSnpGeneration::Genoa),
-            &SevSnpTcbPolicy::genoa()
-        );
+        let result = policy.check(&report_with_tcb(reported, committed));
+        assert!(result.unwrap_err().to_string().contains("rollback"));
     }
 
     /// Minimal parseable version-3 (Genoa) report byte buffer with a
@@ -1169,19 +1008,6 @@ pub(crate) mod tests {
                 .to_string();
             assert!(err.contains(needle), "{reported:#x}: {err}");
         }
-    }
-
-    #[test]
-    fn policy_can_tighten_individual_components() {
-        let mut policy = SevSnpTcbPolicy::genoa();
-        policy.min_snp = 0x14;
-        let reported = svns(0x07, 0x00, 0x10, 0x48); // above old floor, below new
-        let (obs, result) = policy.evaluate(
-            &report_with_tcb(reported, reported),
-            SevSnpGeneration::Genoa,
-        );
-        assert!(result.is_err());
-        assert_eq!(obs.as_metric_label(), "below_floor");
     }
 
     // --- VCEK binding -----------------------------------------------------
@@ -1486,10 +1312,7 @@ pub(crate) mod tests {
     fn a_tcb_without_bootloader_or_microcode_meets_no_floor() {
         let mut report = report_with_tcb(svns(9, 9, 9, 250), svns(9, 9, 9, 250));
         report.reported_tcb.microcode = None;
-        let (observation, result) =
-            SevSnpTcbPolicy::genoa().evaluate(&report, SevSnpGeneration::Genoa);
-        assert!(result.is_err());
-        assert_eq!(observation.as_metric_label(), "below_floor");
+        assert!(SevSnpTcbPolicy::genoa().check(&report).is_err());
         assert!(SevSnpTcbSvns::try_from(report.reported_tcb).is_err());
     }
 
@@ -1694,12 +1517,12 @@ pub(crate) mod tests {
 
     #[test]
     fn turin_reports_are_held_to_turins_floor_including_fmc() {
-        let floors = SevSnpTcbFloors::default();
+        let turin = SevSnpTcbPolicy::for_generation(TURIN);
+        let genoa = SevSnpTcbPolicy::for_generation(SevSnpGeneration::Genoa);
         let at_floor = turin_svns(1, 1, 1, 4, 82);
-        let (obs, result) = floors.evaluate(&turin_report(at_floor, at_floor), TURIN);
-        result.expect("at Turin's floor");
-        assert_eq!(obs.generation, TURIN);
-        assert_eq!(obs.as_metric_label(), "meets_floor");
+        turin
+            .check(&turin_report(at_floor, at_floor))
+            .expect("at Turin's floor");
 
         for (short, needle) in [
             (turin_svns(0, 1, 1, 4, 82), "fmc"),
@@ -1708,34 +1531,29 @@ pub(crate) mod tests {
             (turin_svns(1, 1, 1, 3, 82), "snp"),
             (turin_svns(1, 1, 1, 4, 81), "microcode"),
         ] {
-            let (obs, result) = floors.evaluate(&turin_report(short, short), TURIN);
-            let err = result.unwrap_err().to_string();
+            let err = turin
+                .check(&turin_report(short, short))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("below the floor"), "{needle}: {err}");
             assert!(err.contains(needle), "{needle}: {err}");
-            assert_eq!(obs.as_metric_label(), "below_floor");
         }
 
         // Each generation's numbers are its own: Turin's floor is far below
         // Genoa's bootloader floor, which would refuse every Turin report.
-        let (_, result) = floors
-            .genoa
-            .evaluate(&turin_report(at_floor, at_floor), TURIN);
-        assert!(result.unwrap_err().to_string().contains("bootloader"));
+        let refused = genoa.check(&turin_report(at_floor, at_floor));
+        assert!(refused.unwrap_err().to_string().contains("bootloader"));
         let genoa_at_floor = svns(0x07, 0x00, 0x0E, 0x48);
-        let (obs, result) = floors.evaluate(
-            &report_with_tcb(genoa_at_floor, genoa_at_floor),
-            SevSnpGeneration::Genoa,
-        );
-        result.expect("at Genoa's floor");
-        assert_eq!(obs.generation, SevSnpGeneration::Genoa);
+        genoa
+            .check(&report_with_tcb(genoa_at_floor, genoa_at_floor))
+            .expect("at Genoa's floor");
     }
 
     #[test]
     fn an_fmc_below_the_committed_fmc_is_a_rollback() {
-        let floors = SevSnpTcbFloors::default();
         let reported = turin_svns(1, 2, 2, 5, 90);
         let committed = turin_svns(2, 2, 2, 5, 90);
-        let (obs, result) = floors.evaluate(&turin_report(reported, committed), TURIN);
-        assert!(result.unwrap_err().to_string().contains("rollback"));
-        assert_eq!(obs.as_metric_label(), "rollback_detected");
+        let refused = SevSnpTcbPolicy::turin().check(&turin_report(reported, committed));
+        assert!(refused.unwrap_err().to_string().contains("rollback"));
     }
 }

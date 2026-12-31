@@ -197,9 +197,10 @@ CREATE TABLE credential (
 -- model list can be pinned manually; NULL = trust the listing.
 --
 -- trusted_measurements: for the 'eidola' backend only, a JSON
--- array of SEV-SNP launch-identity overrides ({measurement,
--- host_data, guest_policy}). NULL/absent = the single build
--- measurement pinned in the trust root.
+-- array of whole pins (AllowedMeasurement), or of bare SEV-SNP ones
+-- ({measurement, host_data, guest_policy}) as 0.1.x wrote them.
+-- NULL/absent = the single build measurement pinned in the trust
+-- root.
 --
 -- hardware_root_ca / hardware_intermediate_ca: for the 'eidola'
 -- backend only, PEM certificate overrides for the AMD/Intel

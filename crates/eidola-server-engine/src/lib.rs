@@ -334,7 +334,7 @@ pub fn scheduler_config(
         max_batched_tokens: sizing.max_batched_tokens,
         max_seqs: sizing.max_seqs,
         max_prefill_chunk: sizing.max_prefill_chunk,
-        eos_token_ids: model.eos_token_ids().to_vec(),
+        eos_token_ids: model.codec().eos_token_ids().to_vec(),
         speculative: sizing.draft_tokens > 0,
         cache: CachePolicy {
             enabled: cache.enabled,

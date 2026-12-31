@@ -18,6 +18,7 @@ use eidola_engine_model::mimo::MimoConfig;
 use eidola_engine_model::mimo::config::{AttentionKind, FfnKind};
 
 use crate::Unsupported;
+use crate::permute::{PERMUTE_GROUPS, PERMUTE_MAX_TOP_K};
 
 /// Hidden size: DeepGEMM's instances (N and K of both projections) and the
 /// UE8M0 quantization's 512-wide words.
@@ -51,6 +52,7 @@ pub const TOP_K: usize = 8;
 /// Most experts per token any launch wrapper accepts: the router's selection
 /// array.
 pub const MAX_TOP_K: usize = 8;
+const _: () = assert!(EXPERTS == PERMUTE_GROUPS && MAX_TOP_K == PERMUTE_MAX_TOP_K);
 /// Layers of the checkpoint: the range `keep_layers` selects from.
 pub const SOURCE_LAYERS: usize = 48;
 /// Rank-major chunks of the fused QKV (`tp_size`, or the top-level

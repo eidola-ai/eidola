@@ -39,14 +39,13 @@ use super::super::weights::{
     AttentionW, Bf16W, BlockW, DeltaNetW, ExpertsW, LayerW, MixerW, MoeW, NgramW,
 };
 use super::*;
+use crate::cutlass::gemm::GemmKind;
+use crate::cutlass::grouped::GroupArrays;
 use crate::deltanet::{DN_SHORT_RUN, DnPrepParams, DnRecParams};
-use crate::fa2_d256::Fa2Args;
+use crate::fa2::d256::Fa2Args;
+use crate::fa2::plan::{Partials, PassCaps, PlanView};
 use crate::memory::{Alloc, DeviceMemory, HostAlloc};
-use crate::mimo::attention::{Partials, PassCaps, PlanView};
-use crate::mimo::engine_ops::{PERMUTE_SCRATCH_WORDS, psum_rows};
-use crate::mimo::gemm::GemmKind;
-use crate::mimo::gemm_grouped::GroupArrays;
-use crate::mimo::support::EXPERTS;
+use crate::permute::{PERMUTE_GROUPS, PERMUTE_SCRATCH_WORDS, psum_rows};
 use crate::qwen::abi::{
     COPY_BUFFERS, COPY_GROUPS, CopyGroup, CopyParams, EmbedParams, GATE_SIGMOID, GATE_SWIGLU,
     GateParams, KvWriteParams, LinearParams, NormParams, RoundParams,
@@ -457,7 +456,7 @@ pub(super) fn buffer_bytes(d: &Dims, p: &ScratchParams, n: &Need) -> [(B, usize)
         (B::Exp, r * d.top_k as usize * 4),
         (B::Ew, r * d.top_k as usize * 4),
         (B::RowOf, if p.fast { r * d.top_k as usize * 4 } else { 0 }),
-        (B::Ends, if p.fast { EXPERTS * 4 } else { 0 }),
+        (B::Ends, if p.fast { PERMUTE_GROUPS * 4 } else { 0 }),
         (B::Place, if p.fast { PERMUTE_SCRATCH_WORDS * 4 } else { 0 }),
         // The gate and up GEMM's arrays, then the down's.
         (
@@ -1004,18 +1003,21 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     pub(super) fn conv_bufs(&self, dn: usize) -> [(u64, u64); 6] {
         let cd4 = self.dims.conv_dim() as usize * 4;
         let off = dn * self.dims.layer_floats() * 4;
-        let states = self.cfg.state_buffers as usize * self.pools.image_stride;
-        let live = self.slot_count() * self.pools.image_stride;
-        let tail = self.tail_layer_rows() * cd4;
+        let states = self.cfg.state_buffers as usize * self.slots.pools.image_stride;
+        let live = self.slots.count() * self.slots.pools.image_stride;
+        let tail = self.slots.tail_layer_rows() * cd4;
         [
             (
-                self.pools.states.addr + off as u64,
+                self.slots.pools.states.addr + off as u64,
                 Self::rows_of(states - off, cd4),
             ),
-            (self.live.addr + off as u64, Self::rows_of(live - off, cd4)),
             (
-                self.tails_conv.addr + (dn * tail) as u64,
-                self.tail_layer_rows() as u64,
+                self.slots.live.addr + off as u64,
+                Self::rows_of(live - off, cd4),
+            ),
+            (
+                self.slots.tails[TAILS_CONV].data.addr + (dn * tail) as u64,
+                self.slots.tail_layer_rows() as u64,
             ),
             (self.s(B::Conv), Self::rows_of(self.buf_bytes(B::Conv), cd4)),
             (self.s(B::NewF), Self::rows_of(self.buf_bytes(B::NewF), cd4)),
@@ -1027,8 +1029,9 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let row = 2 * self.dims.v_heads as usize * 4;
         [
             (
-                self.tails_ab.addr + (dn * self.tail_layer_rows() * row) as u64,
-                self.tail_layer_rows() as u64,
+                self.slots.tails[TAILS_AB].data.addr
+                    + (dn * self.slots.tail_layer_rows() * row) as u64,
+                self.slots.tail_layer_rows() as u64,
             ),
             (self.s(B::AbS), Self::rows_of(self.buf_bytes(B::AbS), row)),
             (self.s(B::AbN), Self::rows_of(self.buf_bytes(B::AbN), row)),
@@ -1039,18 +1042,21 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     pub(super) fn ng_bufs(&self, ni: usize) -> [(u64, u64); 5] {
         let row = self.dims.sw() as usize * 4;
         let off = self.dims.ngram_offset() + ni * self.dims.ng_hist as usize * row;
-        let states = self.cfg.state_buffers as usize * self.pools.image_stride;
-        let live = self.slot_count() * self.pools.image_stride;
-        let tail = self.tail_layer_rows() * row;
+        let states = self.cfg.state_buffers as usize * self.slots.pools.image_stride;
+        let live = self.slots.count() * self.slots.pools.image_stride;
+        let tail = self.slots.tail_layer_rows() * row;
         [
             (
-                self.pools.states.addr + off as u64,
+                self.slots.pools.states.addr + off as u64,
                 Self::rows_of(states - off, row),
             ),
-            (self.live.addr + off as u64, Self::rows_of(live - off, row)),
             (
-                self.tails_ng.addr + (ni * tail) as u64,
-                self.tail_layer_rows() as u64,
+                self.slots.live.addr + off as u64,
+                Self::rows_of(live - off, row),
+            ),
+            (
+                self.slots.tails[TAILS_NG].data.addr + (ni * tail) as u64,
+                self.slots.tail_layer_rows() as u64,
             ),
             (self.s(B::NgC), Self::rows_of(self.buf_bytes(B::NgC), row)),
             (self.s(B::Zn), u64::from(self.dims.ng_hist)),
@@ -1059,12 +1065,21 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
 
     pub(super) fn hid_bufs(&self) -> [(u64, u64); 5] {
         let row = self.dims.sw() as usize * 2;
-        let (taps, tap_rows) = match self.pools.kv.get(DRAFTER).and_then(|p| p.planes.get(1)) {
+        let (taps, tap_rows) = match self
+            .slots
+            .pools
+            .kv
+            .get(DRAFTER)
+            .and_then(|p| p.planes.get(1))
+        {
             Some(t) => (t.data.addr, u64::from(self.cfg.num_blocks)),
             None => (0, 0),
         };
         [
-            (self.hiddens.addr, Self::rows_of(self.hiddens.bytes, row)),
+            (
+                self.slots.hiddens.addr,
+                Self::rows_of(self.slots.hiddens.bytes, row),
+            ),
             (taps, tap_rows),
             (self.s(B::H), Self::rows_of(self.buf_bytes(B::H), row)),
             (self.s(B::Dh), Self::rows_of(self.buf_bytes(B::Dh), row)),
@@ -1876,7 +1891,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let pw = w.proj.n;
         let a = |x: Arr| tb + 4 * x.at as u64;
         let proj = self.s(B::Proj);
-        let pool = &self.pools.kv[group];
+        let pool = &self.slots.pools.kv[group];
         let xplane = pool.planes[0].data.addr;
         let status = self.status_addr();
         self.linear(self.s(B::X), rows, &w.proj, proj, false)?;
@@ -2075,7 +2090,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             .as_ref()
             .ok_or_else(|| CudaError::new("an attention pass without its lists"))?;
         let a = |x: Arr| tb + 4 * x.at as u64;
-        let pool = &self.pools.kv[group];
+        let pool = &self.slots.pools.kv[group];
         let bs = self.cfg.block_size;
         let pages = ListPagesArgs {
             groups: self.s(B::Gr),
@@ -2190,7 +2205,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     fn table_of(&self, slot: Slot, group: usize) -> Vec<u32> {
         if slot == self.pad_slot() {
             let pads = pad_blocks(self.cfg.block_size, self.cfg.draft_tokens);
-            (0..n32(self.tables[0][group].len()))
+            (0..n32(self.slots.tables[0][group].len()))
                 .map(|j| {
                     if j < pads {
                         self.pad_block(j)
@@ -2200,7 +2215,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 })
                 .collect()
         } else {
-            self.tables[slot as usize][group].clone()
+            self.slots.tables[slot as usize][group].clone()
         }
     }
 

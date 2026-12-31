@@ -816,8 +816,7 @@ pub struct BackendUpdate {
     pub api_key: Option<Option<String>>,
     pub model_overrides: Option<Option<Vec<String>>>,
     /// `eidola` only: set/clear the enclave-measurement override list (a JSON
-    /// array of `config::TrustedMeasurement`: SEV-SNP pins in the
-    /// `tinfoil_verifier::SevSnpPin` shape, the build's TDX pin whole).
+    /// array of `tinfoil_verifier::AllowedMeasurement`).
     /// `Some(None)` reverts to pin.
     pub trusted_measurements: Option<Option<String>>,
     /// `eidola` only: set/clear the PEM ARK certificate override.

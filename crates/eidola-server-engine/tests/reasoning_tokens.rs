@@ -16,8 +16,8 @@ use std::sync::Arc;
 use common::*;
 use eidola_engine::engine::FinishReason as EngineFinish;
 use eidola_engine_chat::{OutputConfig, ToolSchemas, deepseek, json, qwen4};
-use eidola_server_engine::model::{LoadedModel, Served};
-use eidola_server_engine::pipeline::{Decoder, Decoding};
+use eidola_server_engine::model::{Codec, LoadedModel};
+use eidola_server_engine::pipeline::{Decoder, Decoding, IntoDecoding};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Format {
@@ -56,29 +56,32 @@ impl Format {
 
     fn encode(self, piece: &str) -> Vec<u32> {
         let model = self.model();
-        match model.served() {
-            Served::Qwen4 { tokenizer, .. } => tokenizer.encode_with_specials(piece).unwrap(),
-            _ => model.tokenizer().encode(piece).unwrap(),
+        match model.codec() {
+            Codec::Qwen4(tokenizer) => tokenizer.encode_with_specials(piece).unwrap(),
+            Codec::Text { tokenizer, .. } => tokenizer.encode(piece).unwrap(),
         }
     }
 
     fn decoding(self, thinking: bool, tools: bool) -> Decoding {
         let declared = declared();
         let schemas = || tools.then(|| ToolSchemas::from_tools(&declared));
-        match self {
-            Format::Mimo => OutputConfig::new(Some(thinking), schemas()).into(),
+        let config = match self {
+            Format::Mimo => OutputConfig::new(Some(thinking), schemas()),
             Format::DeepSeek => OutputConfig::deepseek_v4_1(
                 thinking,
                 tools.then(|| deepseek::tool_schemas(&declared).unwrap()),
-            )
-            .into(),
-            Format::Qwen38 => OutputConfig::qwen3_8(Some(thinking), schemas()).into(),
-            Format::Qwen35 => OutputConfig::qwen3_5(thinking.then_some(true), schemas()).into(),
-            Format::Qwen4 => Decoding::Qwen4 {
-                thinks: thinking,
-                tools: tools.then(|| qwen4::tool_schemas(Some(&declared)).unwrap()),
-            },
-        }
+            ),
+            Format::Qwen38 => OutputConfig::qwen3_8(Some(thinking), schemas()),
+            Format::Qwen35 => OutputConfig::qwen3_5(thinking.then_some(true), schemas()),
+            Format::Qwen4 => {
+                return Decoding::Qwen4 {
+                    tokenizer: self.model().qwen4_tokenizer().clone(),
+                    thinks: thinking,
+                    tools: tools.then(|| qwen4::tool_schemas(Some(&declared)).unwrap()),
+                };
+            }
+        };
+        config.into_decoding(&self.model())
     }
 
     /// What the model writes to open its reasoning: MiMo writes `<think>` itself, the
@@ -200,7 +203,7 @@ fn output(format: Format, pieces: &[Piece], end: End) -> (Vec<u32>, u32) {
         tokens.extend(ids);
     }
     if let End::Eos = end {
-        tokens.push(format.model().eos_token_ids()[0]);
+        tokens.push(format.model().codec().eos_token_ids()[0]);
         reasoning += u32::from(pieces.last().is_some_and(|&(_, inside)| inside));
     }
     (tokens, reasoning)

@@ -1,13 +1,15 @@
-//! What a Qwen-family executor needs of a device besides its kernels: memory, copies,
+//! What an executor needs of a device besides its kernels: memory, copies,
 //! the idle-KV cipher, the host tier, graphs ([`DeviceMemory`]), and the two places it
 //! runs: one GPU ([`GpuMemory`]) and host memory ([`HostMemory`], the tests' device,
 //! where each kernel launch is a host function). An address is a `u64`: a device
 //! address, or on the host a pointer.
 //!
-//! An executor's device is [`DeviceMemory`] together with its kernel families' trait;
-//! each device keeps one [`GpuMemory`] or [`HostMemory`] and delegates to it.
+//! A Qwen-family executor's device is [`DeviceMemory`] together with its kernel families'
+//! trait, and delegates to the one [`GpuMemory`] or [`HostMemory`] it keeps; a
+//! DeepSeek-V4.1 device hands its memory out ([`crate::deepseek::half::Device::memory`]).
 
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -101,11 +103,19 @@ pub trait DeviceMemory {
     fn synchronize(&self) -> Result<()>;
     /// Records the launches `run` queues into a graph, instead of running them, and
     /// returns it instantiated and uploaded. A device that cannot capture refuses.
-    fn capture(&self, run: &mut dyn FnMut() -> Result<()>) -> Result<Box<dyn Any>>;
+    fn capture(&self, run: &mut dyn FnMut() -> Result<()>) -> Result<Box<dyn Any>> {
+        let _ = run;
+        Err(CudaError::new("this device captures no graphs"))
+    }
     /// Queues a graph [`DeviceMemory::capture`] returned.
-    fn replay(&self, graph: &dyn Any) -> Result<()>;
+    fn replay(&self, graph: &dyn Any) -> Result<()> {
+        let _ = graph;
+        Err(CudaError::new("this device replays no graphs"))
+    }
     /// Free device memory, in bytes (0 where there is no device).
-    fn free_memory(&self) -> Result<i64>;
+    fn free_memory(&self) -> Result<i64> {
+        Ok(0)
+    }
     /// Starts or stops the idle clock ([`IdleTimes`]), dropping what it timed.
     fn set_idle_clock(&self, on: bool) -> Result<()> {
         let _ = on;
@@ -478,6 +488,10 @@ pub struct HostCounters {
     rewrites: AtomicU64,
     /// The idle clock's totals ([`DeviceMemory::idle_times`]).
     idle: Mutex<IdleTimes>,
+    /// Every live allocation, device and host tier alike, in the order they were made:
+    /// its number, address and bytes.
+    live: Mutex<BTreeMap<u64, (u64, usize)>>,
+    allocations: AtomicU64,
 }
 
 impl HostCounters {
@@ -485,6 +499,25 @@ impl HostCounters {
     /// zero.
     pub fn dirty_frees(&self) -> u64 {
         self.dirty_frees.load(Ordering::Relaxed)
+    }
+
+    /// The contents of every live allocation (device and host tier alike) holding a byte
+    /// that is not zero, in the order they were made.
+    ///
+    /// # Safety
+    ///
+    /// Nothing may write the device's memory or its host tier meanwhile: no call of the
+    /// device or of its executor runs on another thread.
+    pub unsafe fn held(&self) -> Vec<Vec<u8>> {
+        let live = self.live.lock().expect("the allocations");
+        live.values()
+            // SAFETY: a live allocation's own bytes, which leave the map before they are
+            // freed, and which nothing writes meanwhile (the caller's contract).
+            .map(|&(addr, bytes)| unsafe {
+                std::slice::from_raw_parts(addr as *const u8, bytes).to_vec()
+            })
+            .filter(|b| b.iter().any(|b| *b != 0))
+            .collect()
     }
 
     /// Calls of [`DeviceMemory::synchronize`].
@@ -604,21 +637,32 @@ pub unsafe fn host_slice<'a, T>(addr: u64, len: usize) -> &'a mut [T] {
 const ALIGN: usize = 256;
 
 /// An allocation, counted when it is freed holding anything but zeros.
-struct HostBuf(Vec<u8>, Arc<HostCounters>);
+struct HostBuf {
+    buf: Vec<u8>,
+    number: u64,
+    counters: Arc<HostCounters>,
+}
 
 impl Drop for HostBuf {
     fn drop(&mut self) {
-        if self.0.iter().any(|b| *b != 0) {
-            self.1.dirty_frees.fetch_add(1, Ordering::Relaxed);
+        let live = self.counters.live.lock();
+        live.expect("the allocations").remove(&self.number);
+        if self.buf.iter().any(|b| *b != 0) {
+            self.counters.dirty_frees.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
 fn host_alloc(bytes: usize, counters: &Arc<HostCounters>) -> (u64, Box<dyn Any>) {
-    let buf = HostBuf(vec![0u8; bytes + ALIGN], counters.clone());
-    let base = buf.0.as_ptr() as usize;
-    let addr = base.next_multiple_of(ALIGN);
-    (addr as u64, Box::new(buf))
+    let buf = HostBuf {
+        buf: vec![0u8; bytes + ALIGN],
+        number: counters.allocations.fetch_add(1, Ordering::Relaxed),
+        counters: counters.clone(),
+    };
+    let addr = (buf.buf.as_ptr() as usize).next_multiple_of(ALIGN) as u64;
+    let mut live = counters.live.lock().expect("the allocations");
+    live.insert(buf.number, (addr, bytes));
+    (addr, Box::new(buf))
 }
 
 impl DeviceMemory for HostMemory {
@@ -724,18 +768,6 @@ impl DeviceMemory for HostMemory {
 
     fn idle_times(&self) -> IdleTimes {
         self.counters.idle_times()
-    }
-
-    fn capture(&self, _run: &mut dyn FnMut() -> Result<()>) -> Result<Box<dyn Any>> {
-        Err(CudaError::new("the host device captures no graphs"))
-    }
-
-    fn replay(&self, _graph: &dyn Any) -> Result<()> {
-        Err(CudaError::new("the host device replays no graphs"))
-    }
-
-    fn free_memory(&self) -> Result<i64> {
-        Ok(0)
     }
 }
 

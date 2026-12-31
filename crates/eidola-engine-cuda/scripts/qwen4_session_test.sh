@@ -117,30 +117,29 @@ check "NODE_BURST reaches the check" grep -q -- "--burst 8$" "$T/log-node_set"
 # The real node_equal pipeline, with its env-launched device test replaced by a stub.
 mkdir -p "$T/checkpoint"
 echo '{}' > "$T/checkpoint/config.json"
-for mode in skipped passed; do
+for device in "" 0; do
     rc=0
-    DRY_RUN= WORK="$T/equal-$mode" CHECKPOINT="$T/checkpoint" NODE_TEST_RESULT="$mode" \
+    DRY_RUN= WORK="$T/equal-$device" CHECKPOINT="$T/checkpoint" DEVICE="$device" \
         bash -c '
             env() {
                 printf "test real_qwen4_serves_what_the_executor_computes ... "
-                if [ "$NODE_TEST_RESULT" = skipped ]; then
-                    echo "skipped: no device configured" >&2
-                else
-                    echo "node: answers match" >&2
+                if [ -z "$DEVICE" ] && [ "${EIDOLA_REQUIRE_DEVICE:-}" = 1 ]; then
+                    echo "FAILED"
+                    return 101
                 fi
+                echo "node: answers match" >&2
                 echo "ok"
             }
             export -f env
             bash "$1" node_equal
-        ' _ "$HERE/qwen4_perf_session.sh" > "$T/log-equal-$mode" 2>&1 || rc=$?
-    if [ "$mode" = skipped ]; then
-        check "a stderr skip fails node_equal" [ "$rc" -ne 0 ]
-        check "a stderr skip leaves no marker" [ ! -e "$T/equal-$mode/out/done/node_equal" ]
-        check "the skip reaches the node log" grep -q 'skipped:' "$T/equal-$mode/out/node_equal.txt"
+        ' _ "$HERE/qwen4_perf_session.sh" > "$T/log-equal-$device" 2>&1 || rc=$?
+    if [ -z "$device" ]; then
+        check "node_equal fails without a device" [ "$rc" -ne 0 ]
+        check "and leaves no marker" [ ! -e "$T/equal-$device/out/done/node_equal" ]
     else
         check "a completed device test passes node_equal" [ "$rc" -eq 0 ]
-        check "a completed device test is marked" [ -e "$T/equal-$mode/out/done/node_equal" ]
-        check "node diagnostics reach the node log" grep -q 'node: answers match' "$T/equal-$mode/out/node_equal.txt"
+        check "a completed device test is marked" [ -e "$T/equal-$device/out/done/node_equal" ]
+        check "node diagnostics reach the node log" grep -q 'node: answers match' "$T/equal-$device/out/node_equal.txt"
     fi
 done
 
@@ -436,30 +435,27 @@ check "the node check streams and joins the node's answer" python3 -I "$T/stream
 ! dry unknown qwen4_probe_session.sh nonesuch
 check "an unknown step fails" grep -q "unknown step nonesuch" "$T/log-unknown"
 
-# Run the real regression step with cargo standing in for a device test binary.
+# Run the real regression step with cargo standing in for a device test binary, which
+# fails without a device where one is required (`tests/support/device.rs`).
 cargo() {
     printf '    Running tests/smoke.rs (smoke)\n'
-    printf 'test loads ... %s\n' "$DEVICE_OUTPUT"
-    printf 'ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored\n'
+    if [ -z "$DEVICE" ] && [ "${EIDOLA_REQUIRE_DEVICE:-}" = 1 ]; then
+        printf 'test loads ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n'
+        return 101
+    fi
+    printf 'test loads ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored\n'
 }
 export -f cargo
-for output in 'skipping: no CUDA device' 'skipping: EIDOLA_ENGINE_KERNELS_DIR is not set' \
-    'SKIPPED loads: no CUDA device'; do
-    rm -rf "$T/skipped"
-    rc=0
-    DEVICE_OUTPUT="$output" DRY_RUN= WORK="$T/skipped" bash "$HERE/qwen4_probe_session.sh" \
-        regressions qwen4_tiny > "$T/log-skipped" 2>&1 || rc=$?
-    check "$output fails regressions" [ "$rc" -ne 0 ]
-    check "the skipped step leaves no marker" [ ! -e "$T/skipped/out/done/regressions" ]
-    check "the skip is recorded as a failed step" grep -q '^regressions 1 ' "$T/skipped/out/steps.txt"
-    check "the skip stops later steps" test "$(grep -c 'qwen4_tiny: start' "$T/log-skipped")" -eq 0
-done
-DEVICE_OUTPUT=ok DRY_RUN= WORK="$T/passed" bash "$HERE/qwen4_probe_session.sh" \
+rc=0
+DEVICE= DRY_RUN= WORK="$T/absent" bash "$HERE/qwen4_probe_session.sh" \
+    regressions qwen4_tiny > "$T/log-absent" 2>&1 || rc=$?
+check "a missing device fails regressions" [ "$rc" -ne 0 ]
+check "the failed step leaves no marker" [ ! -e "$T/absent/out/done/regressions" ]
+check "it is recorded as a failed step" grep -q '^regressions 101 ' "$T/absent/out/steps.txt"
+check "it stops later steps" test "$(grep -c 'qwen4_tiny: start' "$T/log-absent")" -eq 0
+DEVICE=0 DRY_RUN= WORK="$T/passed" bash "$HERE/qwen4_probe_session.sh" \
     regressions > "$T/log-passed" 2>&1
 check "completed regressions are marked" [ -e "$T/passed/out/done/regressions" ]
-DEVICE_OUTPUT='skipping: EIDOLA_MIMO_DIR / EIDOLA_MIMO_GOLDEN not set' DRY_RUN= \
-    WORK="$T/checkpoint" bash "$HERE/qwen4_probe_session.sh" regressions > "$T/log-checkpoint" 2>&1 || true
-check "a checkpoint skip does not fail the step" [ -e "$T/checkpoint/out/done/regressions" ]
 unset -f cargo
 
 # The collector sees both libtest's terminal statuses and interleaved test output.
