@@ -736,7 +736,7 @@ travelling! {
         Socks { failure }
         TransportUnsupported { transport }
         TransportTargetRefused { transport, refusal }
-        Server { status, message }
+        Server { status, message, code }
         Credential { message }
         IssuerKeyRefused { refusal }
         NoAccount {}
@@ -1472,6 +1472,10 @@ mod tests {
                 id: "k".into(),
                 strict: true,
             }),
+            Call::from(verb::ProxySetKeyCache {
+                id: "k".into(),
+                auto: true,
+            }),
             Call::from(verb::BackendList {}),
             Call::from(verb::BackendSetEnabled {
                 id: "eidola".into(),
@@ -1725,6 +1729,7 @@ mod tests {
             AppError::Server {
                 status: 503,
                 message: "upstream".into(),
+                code: None,
             },
             AppError::NotAParticipant {
                 participant_id: "p".into(),
@@ -1975,13 +1980,19 @@ mod tests {
         let error = WireError::from_app_error(&AppError::Server {
             status: 503,
             message: "upstream said no".into(),
+            code: Some("a_code".into()),
         });
         let line = terminal_error_line(9, error, 4096);
         let frame = decode_response(&line[..line.len() - 1]).expect("decode");
         assert_eq!(frame.id, 9);
         match frame.body {
             ResponseBody::Err { error } => match error.to_remote() {
-                RemoteError::App(AppError::Server { status, message }) => {
+                RemoteError::App(AppError::Server {
+                    status,
+                    message,
+                    code,
+                }) => {
+                    assert_eq!(code.as_deref(), Some("a_code"));
                     assert_eq!(status, 503);
                     assert_eq!(message, "upstream said no", "the typed failure is intact");
                 }
@@ -2001,6 +2012,7 @@ mod tests {
         let error = WireError::from_app_error(&AppError::Server {
             status: 500,
             message: "x".repeat(4096),
+            code: None,
         });
         let limit = 256;
         let line = terminal_error_line(11, error, limit);

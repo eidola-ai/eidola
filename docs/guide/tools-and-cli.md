@@ -26,10 +26,18 @@ Open **Settings → Proxy** in the desktop app:
 Coding agents and similar tools resend a long, growing conversation on every request. For Eidola models whose engines keep a prefix cache, the proxy lets those requests reuse the work already done on their earlier turns, which makes them faster and cheaper:
 
 - **A tool that names a cache** with OpenAI's `prompt_cache_key` field is cached automatically. Eidola never sends the tool's value: it keeps a random key of its own for each tool, model, cache name and way a prompt begins, holds it only in memory, and replaces it on the same schedule as your conversations' keys.
-- **A tool that names none** is cached only if you turn on **Cache automatically** for its key in **Settings → Proxy**. Its requests are then grouped by how each prompt begins.
+- **A tool that names none** is cached only if you turn on **Cache automatically** for its key in **Settings → Proxy**, or run `eidola proxy key cache <id> auto` (`named` turns it off again; `eidola proxy key list` shows each key's ID and setting). Its requests are then grouped by how each prompt begins.
 - A request that repeats what an earlier one sent is priced at the model's cached rate for that part, as your own conversations are.
 
+`eidola launch opencode` has OpenCode name a cache for each session, so a launched agent is cached without that setting.
+
 Requests under one key can be linked to each other by the server that answers them, just as one conversation's turns can ([Privacy guarantees](../privacy-guarantees.md)).
+
+### Model limits
+
+`GET /v1/models` and `GET /v1/models/{id}` give each model's context window as `context_length` and its longest answer as `max_output_tokens`, both in tokens, so a tool can shorten a conversation before it stops fitting. A limit Eidola does not know is left out: an external server's when it publishes none or you pinned its model list, an on-device model's context window until the model is loaded, and an on-device model's longest answer always.
+
+`eidola launch opencode` reads the chosen model's limits from the proxy and gives them to OpenCode, so the proxy must be running first.
 
 ### Requests a hosted model cannot answer
 
@@ -41,6 +49,10 @@ Each of Eidola's hosted models renders a conversation in its own prompt format, 
 - On DeepSeek, a conversation ending in an assistant message or made of one system message, a `null` `content` on a user or tool message (leave it out instead), and a message that spells the model's image placeholder. A continued assistant message must directly follow a user message, tool results or a `system` message after the first.
 - Continuing a final assistant message (`continue_final_message`) on a model whose answers cannot be continued exactly. Of Eidola's hosted models, MiMo and DeepSeek continue one. On DeepSeek, send the `reasoning_effort` or `enable_thinking` the answer began with: the setting still chooses how the continued message is rendered.
 - `enable_thinking: false` beside a `reasoning_effort` other than `none`, or `enable_thinking: true` beside `none`, and turning reasoning off while continuing a message's reasoning. One of the two would not apply.
+
+### Errors from a model's server
+
+When a model's server refuses a request, the proxy answers with the server's status and an OpenAI-style error. `code` names a problem with the request itself, such as `context_length_exceeded` when a conversation no longer fits the model, so a tool can shorten it and try again. It is `null` when the server gave no code, and when the refusal concerns something the proxy handles for the tool, such as paying for the request or the backend's own API key.
 
 ### Reasoning effort
 

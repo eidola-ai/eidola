@@ -2383,6 +2383,7 @@ mod tests {
         let described = DelegationEnd::failed(&AppError::Server {
             status: 500,
             message: secret.to_string(),
+            code: None,
         })
         .describe();
         assert!(!described.contains(secret), "{described}");
@@ -2390,6 +2391,7 @@ mod tests {
             DelegationEnd::failed(&AppError::Server {
                 status: 500,
                 message: secret.to_string(),
+                code: None,
             }),
             DelegationEnd::TurnFailed {
                 reason: DelegationFailure::Upstream

@@ -144,6 +144,7 @@ impl crate::Inner {
             return Err(AppError::Server {
                 status: status.as_u16(),
                 message: format!("{}'s server list could not be fetched", preset.provider),
+                code: None,
             });
         }
         let body = crate::peer_read::read_bounded(response, provider::MAX_LIST_BYTES).await?;

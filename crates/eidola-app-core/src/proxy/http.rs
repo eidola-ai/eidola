@@ -570,13 +570,26 @@ async fn models_response(core: &AppCore, one: Option<String>) -> Response<ProxyB
 /// same model name can be served by an on-device engine for free and by the
 /// hosted service for money, and the qualified id already says which — this
 /// puts it somewhere a listing UI will actually show.
+///
+/// `context_length` and `max_output_tokens` are the names Eidola's gateway
+/// lists its models with, and ones OpenAI-compatible clients read. Each is
+/// left out where it is not known: a client told `0` takes it for a limit.
 fn model_entry(model: &crate::ModelInfo) -> Value {
-    json!({
+    let mut entry = json!({
         "id": model.id,
         "object": "model",
         "created": 0,
         "owned_by": backend_of(&model.id),
-    })
+    });
+    for (name, tokens) in [
+        ("context_length", Some(model.context_length)),
+        ("max_output_tokens", model.max_output_tokens),
+    ] {
+        if let Some(tokens) = tokens.filter(|tokens| *tokens > 0) {
+            entry[name] = json!(tokens);
+        }
+    }
+    entry
 }
 
 fn backend_of(id: &str) -> String {
@@ -754,16 +767,16 @@ pub(crate) fn app_error_response(error: &AppError) -> Response<ProxyBody> {
 /// and `code`, and the message within the disclosure policy (the detail of a
 /// failure about the caller's own request; a fixed sentence for one about
 /// this machine, its detail logged here).
-pub(crate) struct ErrorAnswer {
+pub(crate) struct ErrorAnswer<'a> {
     pub(crate) status: StatusCode,
     pub(crate) kind: &'static str,
-    pub(crate) code: Option<&'static str>,
+    pub(crate) code: Option<&'a str>,
     pub(crate) message: String,
     /// The request member the failure is about, where it is one.
     pub(crate) param: Option<String>,
 }
 
-impl ErrorAnswer {
+impl ErrorAnswer<'_> {
     /// The OpenAI error document: `{"error": {...}}`, with `param` where the
     /// failure names a member of the request.
     fn body(&self) -> Value {
@@ -788,7 +801,7 @@ impl ErrorAnswer {
 /// [`app_error_response`]'s classification. **Exhaustive over [`AppError`] on
 /// purpose**: a new variant does not compile until it has decided what a tool
 /// is told, so no typed refusal can fall through to a generic `500`.
-pub(crate) fn error_answer(error: &AppError) -> ErrorAnswer {
+pub(crate) fn error_answer(error: &AppError) -> ErrorAnswer<'_> {
     let (status, kind, code, disclosure) = match error {
         AppError::ModelUnavailable { .. } => (
             StatusCode::NOT_FOUND,
@@ -896,11 +909,12 @@ pub(crate) fn error_answer(error: &AppError) -> ErrorAnswer {
         // An upstream status is passed through where it is a status at all —
         // a client's backoff should see the 429 the server sent, not a 502
         // this app invented over it. Its message is the *upstream's* answer to
-        // a request this caller made, so it travels with it.
-        AppError::Server { status, .. } => (
+        // a request this caller made, so it travels with it, and so does its
+        // code where the route let one through (`Route::answered_error`).
+        AppError::Server { status, code, .. } => (
             StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_GATEWAY),
-            "server_error",
-            None,
+            upstream_error_kind(*status, code.as_deref()),
+            code.as_deref(),
             Disclosure::Detail,
         ),
         // What this app decided about the exchange the caller asked for — a
@@ -1009,6 +1023,20 @@ pub(crate) fn error_answer(error: &AppError) -> ErrorAnswer {
         code,
         message,
         param,
+    }
+}
+
+/// The OpenAI error `type` of an upstream's refusal: whether the caller should
+/// change the request, slow down, or stop asking. Every other status is a
+/// failure of the servers behind this proxy, their refusal of this machine's
+/// own credentials included.
+fn upstream_error_kind(status: u16, code: Option<&str>) -> &'static str {
+    match (status, code) {
+        (_, Some("insufficient_quota")) => "insufficient_quota",
+        (_, Some("context_length_exceeded")) => "invalid_request_error",
+        (429, _) => "rate_limit_error",
+        (400 | 404 | 405 | 410 | 413 | 415 | 422, _) => "invalid_request_error",
+        _ => "server_error",
     }
 }
 
@@ -1214,7 +1242,7 @@ mod tests {
 
     #[test]
     fn a_models_entry_names_the_backend_it_is_reached_through() {
-        let entry = model_entry(&crate::ModelInfo {
+        let mut model = crate::ModelInfo {
             id: "gemma@local".into(),
             sha256: None,
             tags: Vec::new(),
@@ -1228,10 +1256,23 @@ mod tests {
             request_credits: None,
             availability: crate::ModelAvailability::Available,
             architecture: None,
-        });
+        };
+        let entry = model_entry(&model);
         assert_eq!(entry["id"], "gemma@local");
         assert_eq!(entry["object"], "model");
         assert_eq!(entry["owned_by"], "local");
+        // A limit that is not known is not there at all.
+        for zero in [None, Some(0)] {
+            model.max_output_tokens = zero;
+            let entry = model_entry(&model);
+            assert_eq!(entry.get("context_length"), None);
+            assert_eq!(entry.get("max_output_tokens"), None);
+        }
+        model.context_length = 8_192;
+        model.max_output_tokens = Some(1_024);
+        let entry = model_entry(&model);
+        assert_eq!(entry["context_length"], 8_192);
+        assert_eq!(entry["max_output_tokens"], 1_024);
     }
 
     #[test]
@@ -1268,7 +1309,8 @@ mod tests {
         assert_eq!(
             status(AppError::Server {
                 status: 429,
-                message: "slow down".into()
+                message: "slow down".into(),
+                code: None,
             }),
             StatusCode::TOO_MANY_REQUESTS,
             "a client's backoff sees what the server really said"
@@ -1388,10 +1430,11 @@ mod tests {
             ),
         ];
         for (refusal, status, code) in cases {
-            let answer = error_answer(&AppError::EngineRefused {
+            let refused = AppError::EngineRefused {
                 backend: "my-node".into(),
                 refusal: refusal.clone(),
-            });
+            };
+            let answer = error_answer(&refused);
             assert_eq!(answer.status.as_u16(), status, "{refusal:?}");
             assert_eq!(answer.code, Some(code), "{refusal:?}");
             assert!(
@@ -1401,9 +1444,10 @@ mod tests {
             );
             assert!(!answer.message.contains("my-node"), "{refusal:?}");
         }
-        let disabled = error_answer(&AppError::BackendDisabled {
+        let disabled = AppError::BackendDisabled {
             backend: "my-node".into(),
-        });
+        };
+        let disabled = error_answer(&disabled);
         assert_eq!(disabled.status, StatusCode::PRECONDITION_REQUIRED);
         assert_eq!(disabled.code, Some("backend_disabled"));
     }

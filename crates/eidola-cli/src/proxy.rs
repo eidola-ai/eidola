@@ -58,12 +58,29 @@ pub enum Key {
         #[arg(value_enum)]
         mode: Fields,
     },
+    /// Which of a key's requests reuse the work done on their earlier turns:
+    /// `auto` every one, `named` only those that send a `prompt_cache_key`.
+    Cache {
+        id: String,
+        #[arg(value_enum)]
+        mode: Cache,
+    },
 }
 
 #[derive(Clone, clap::ValueEnum)]
 pub enum Fields {
     Flexible,
     Strict,
+}
+
+#[derive(Clone, clap::ValueEnum)]
+pub enum Cache {
+    Auto,
+    Named,
+}
+
+fn cache_mode(auto: bool) -> &'static str {
+    if auto { "auto" } else { "named" }
 }
 
 pub async fn run(session: &Session, command: Command) -> Result<(), Failure> {
@@ -73,7 +90,7 @@ pub async fn run(session: &Session, command: Command) -> Result<(), Failure> {
                 Key::List => {
                     for key in session.call(verb::ProxyKeys {}).await? {
                         println!(
-                            "{}\t{}\t{}\t{}",
+                            "{}\t{}\t{}\t{}\t{}",
                             key.id,
                             if key.is_live() { "active" } else { "revoked" },
                             if key.strict_fields {
@@ -81,6 +98,7 @@ pub async fn run(session: &Session, command: Command) -> Result<(), Failure> {
                             } else {
                                 "flexible"
                             },
+                            cache_mode(key.auto_prompt_cache),
                             key.label
                         );
                     }
@@ -96,6 +114,18 @@ pub async fn run(session: &Session, command: Command) -> Result<(), Failure> {
                         "{}",
                         if wrote {
                             if strict { "strict" } else { "flexible" }
+                        } else {
+                            "no active key matched"
+                        }
+                    );
+                }
+                Key::Cache { id, mode } => {
+                    let auto = matches!(mode, Cache::Auto);
+                    let wrote = session.call(verb::ProxySetKeyCache { id, auto }).await?;
+                    println!(
+                        "{}",
+                        if wrote {
+                            cache_mode(auto)
                         } else {
                             "no active key matched"
                         }

@@ -8471,6 +8471,7 @@ fn onboarding_says_what_happened_in_the_readers_language(cx: &mut TestAppContext
             Err(AppError::Server {
                 status: 401,
                 message: "unauthorized".into(),
+                code: None,
             }),
             cx,
         )
@@ -8581,6 +8582,7 @@ fn onboarding_says_what_happened_in_the_readers_language(cx: &mut TestAppContext
             AppError::Server {
                 status: 503,
                 message: "temporarily unavailable".into(),
+                code: None,
             },
             cx,
         )

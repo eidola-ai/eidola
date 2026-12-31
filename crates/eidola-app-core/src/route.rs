@@ -233,7 +233,7 @@ impl Route {
 
     /// The failure a non-2xx answer is: a direct engine's refusal before
     /// admission by its exact pair ([`crate::direct_engine::refusal_of`]), and
-    /// the server's status and message otherwise.
+    /// the server's status, message and [code](Self::answered_code) otherwise.
     pub(crate) fn answered_error(&self, status: u16, text: &str) -> AppError {
         if self.upstream.node().is_some()
             && let Some(refusal) = crate::direct_engine::refusal_of(status, text)
@@ -243,7 +243,58 @@ impl Route {
         AppError::Server {
             status,
             message: crate::parse_server_error_message(text),
+            code: self.answered_code(status, text),
         }
+    }
+
+    /// The code of a non-2xx answer that a caller may be told: one about the
+    /// caller's own request.
+    ///
+    /// Eidola's gateway and engines put theirs in `error.type`, beside others
+    /// about the payment and the declared cache prefix, which are this
+    /// client's business. So only the ones named here are carried, and one
+    /// added to the server is not until it is named here too.
+    ///
+    /// Any other server's is its `error.code`, unless the refusal is of this
+    /// machine's key to that server, which a caller would read as a refusal of
+    /// its own. A context overflow named in `error.type` alone (as llama.cpp
+    /// does, whose `code` is the status) is given the code OpenAI has for it.
+    fn answered_code(&self, status: u16, text: &str) -> Option<String> {
+        const OVERFLOW: &str = "context_length_exceeded";
+        let body: serde_json::Value = serde_json::from_str(text).ok()?;
+        let error = body.get("error")?;
+        let kind = error.get("type").and_then(|kind| kind.as_str());
+        if self.upstream.listed().is_some() {
+            return kind
+                .filter(|kind| {
+                    matches!(
+                        *kind,
+                        OVERFLOW
+                            | "request_too_large"
+                            | "model_not_found"
+                            | "model_retired"
+                            | "invalid_model_reference"
+                    )
+                })
+                .map(str::to_string);
+        }
+        if matches!(status, 401 | 403) {
+            return None;
+        }
+        if matches!(kind, Some(OVERFLOW | "exceed_context_size_error")) {
+            return Some(OVERFLOW.to_string());
+        }
+        error
+            .get("code")?
+            .as_str()
+            .filter(|code| {
+                (1..=64).contains(&code.len())
+                    && *code != "invalid_api_key"
+                    && code
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+            })
+            .map(str::to_string)
     }
 }
 

@@ -1803,7 +1803,7 @@ impl Inner {
                 return Err(refusal);
             }
             if !status.is_success() {
-                return Err(route.to.answered_error(status.as_u16(), &text));
+                return Err(refused_upstream(&route.to, status.as_u16(), &text));
             }
 
             // This is the arm `refusal` was built for — the status is a success and
@@ -1903,8 +1903,9 @@ impl Inner {
                 exchange
                     .close(inline.as_ref(), refusal.as_ref().map(ToString::to_string))
                     .await;
-                return Err(refusal
-                    .unwrap_or_else(|| exchange.route.to.answered_error(status.as_u16(), &text)));
+                return Err(refusal.unwrap_or_else(|| {
+                    refused_upstream(&exchange.route.to, status.as_u16(), &text)
+                }));
             }
 
             // **A `200` is not an answer until it is the *shape* that was asked
@@ -2252,6 +2253,25 @@ impl Inner {
             };
         }
     }
+}
+
+/// The failure a caller is told a non-2xx answer is.
+///
+/// An Eidola server's refusal of the payment or of what this client declared
+/// about its cache is answered by status alone: its text can quote the hold,
+/// or say a cached prefix was missing. The Record keeps the whole answer.
+fn refused_upstream(to: &crate::route::Route, status: u16, text: &str) -> AppError {
+    let mut refused = to.answered_error(status, text);
+    if to.upstream.listed().is_some()
+        && let AppError::Server {
+            status: 401 | 402 | 403 | 409,
+            message,
+            ..
+        } = &mut refused
+    {
+        *message = "the model's server refused this request".to_string();
+    }
+    refused
 }
 
 /// One proxied completion under way, on either transport: its route and body,

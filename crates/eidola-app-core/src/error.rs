@@ -157,7 +157,13 @@ pub enum AppError {
 
     /// The server returned a non-success HTTP status.
     #[error("server error ({status}): {message}")]
-    Server { status: u16, message: String },
+    Server {
+        status: u16,
+        message: String,
+        /// The error code a completion's caller may be told, where the
+        /// server gave one ([`crate::route::Route::answered_error`]).
+        code: Option<String>,
+    },
 
     /// An anonymous credential operation failed.
     #[error("credential error: {message}")]

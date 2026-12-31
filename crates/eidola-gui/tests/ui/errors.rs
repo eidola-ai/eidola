@@ -62,6 +62,7 @@ fn every_error() -> Vec<AppError> {
         AppError::Server {
             status: 503,
             message: raw(),
+            code: None,
         },
         AppError::Credential { message: raw() },
         AppError::NoAccount,
