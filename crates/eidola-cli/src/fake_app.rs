@@ -1,5 +1,5 @@
-//! A stand-in for the Eidola that holds the profile, for tests: one
-//! connection on the control socket, answered from a script, with every
+//! A stand-in for the Eidola that holds the profile, for tests: connections
+//! on the control socket, one at a time, answered from a script, with every
 //! request recorded. Written with the protocol's own codec, so what a test
 //! proves is the contract and not a spelling.
 use std::path::Path;
@@ -58,15 +58,17 @@ impl FakeApp {
             runtime.block_on(async move {
                 listener.set_nonblocking(true).expect("nonblocking");
                 let listener = tokio::net::UnixListener::from_std(listener).expect("adopt");
-                let (stream, _) = listener.accept().await.expect("accept");
-                let (reader, mut writer) = stream.into_split();
-                let mut frames = FrameReader::new(tokio::io::BufReader::new(reader));
-                while let Ok(Some(line)) = frames.next_line().await {
-                    let request = decode_request(line).expect("a frame");
-                    recorder.lock().expect("seen").push(request.clone());
-                    for answer in script(&request) {
-                        if writer.write_all(&encode_line(&answer)).await.is_err() {
-                            return;
+                loop {
+                    let (stream, _) = listener.accept().await.expect("accept");
+                    let (reader, mut writer) = stream.into_split();
+                    let mut frames = FrameReader::new(tokio::io::BufReader::new(reader));
+                    while let Ok(Some(line)) = frames.next_line().await {
+                        let request = decode_request(line).expect("a frame");
+                        recorder.lock().expect("seen").push(request.clone());
+                        for answer in script(&request) {
+                            if writer.write_all(&encode_line(&answer)).await.is_err() {
+                                return;
+                            }
                         }
                     }
                 }

@@ -14,11 +14,13 @@ use clap::{Parser, Subcommand};
 use eidola_app_core::EIDOLA_BACKEND_ID;
 use eidola_app_core::accounts::backend_or_default;
 use eidola_app_core::error::AppError;
-use eidola_app_core::ipc::{ProtocolError, verb};
-use eidola_app_core::{ChatStreamEvent, TermsAcceptance, TermsDocument, UpcomingTerms, config};
+use eidola_app_core::ipc::{AccountCreateOutcome, ProtocolError, Secret, TermsStanding, verb};
+use eidola_app_core::{
+    ChatStreamEvent, Override, TermsDocument, TrustUpdate, UpcomingTerms, config,
+};
 
 use client::Failure;
-use session::{Profile, Session, Startup, Stopped};
+use session::{By, Profile, Session, Startup, Stopped};
 
 #[derive(Parser)]
 #[command(name = "eidola", version, about = "Eidola CLI")]
@@ -801,7 +803,7 @@ fn engine_status_lines(
 fn gateway_status_lines(
     backend: &eidola_app_core::BackendInfo,
     trust: &eidola_app_core::EidolaTrust,
-    account: &eidola_app_core::AccountState,
+    account: bool,
 ) -> Vec<String> {
     let set = |b: bool| if b { "<set>" } else { "<not set>" };
     let mut out = vec![
@@ -819,11 +821,8 @@ fn gateway_status_lines(
                 " (built-in pin)".to_string()
             }
         ),
-        format!("  account_id: {}", set(account.account_id.is_some())),
-        format!(
-            "  account_secret: {}",
-            set(account.account_secret.is_some())
-        ),
+        format!("  account_id: {}", set(account)),
+        format!("  account_secret: {}", set(account)),
         format!(
             "  trusted_measurements:{}",
             if trust.trusted_measurements_are_override {
@@ -962,8 +961,12 @@ fn report_startup(e: &Startup) {
             );
         }
         Startup::Dial(e) => failure_hint(e),
-        Startup::NoOwner => {
-            eprintln!("hint: use the same --profile-dir or EIDOLA_PROFILE_DIR as the owner");
+        Startup::NoResident { why } => {
+            eprintln!("hint: {why}");
+            eprintln!(
+                "hint: one running on another profile is found with the same --profile-dir or \
+                 EIDOLA_PROFILE_DIR"
+            );
         }
     }
 }
@@ -1198,25 +1201,46 @@ fn main() {
     }
 }
 
-/// Run one command. **Each arm names who does its work**: this process,
-/// holding the profile ([`Profile::held`]: identity, trust, consent and what
-/// decides where prompts may go), or the Eidola already running, asked over
-/// the control socket ([`Profile::asked`]: everything else).
+/// Why `eidola chat` needs a running Eidola. A turn taken by a process that
+/// lives for one command could only convert credits as it spends them, and the
+/// gateway's side could pair the two by time (docs/anonymous-credits.md); a
+/// resident converts them ahead of need.
+const CHAT_RESIDENT: &str = "a running Eidola converts credits ahead of time, so what you spend \
+     can't be matched to your account by when it was converted";
+/// Why `eidola proxy` does.
+const PROXY_RESIDENT: &str = "the inference proxy runs inside it";
+/// Why `eidola model load` and `unload` do.
+const ENGINE_RESIDENT: &str = "it is what keeps a loaded model running";
+
+impl ModelCommand {
+    fn by(&self) -> By {
+        match self {
+            Self::Load { .. } | Self::Unload { .. } => By::Resident(ENGINE_RESIDENT),
+            _ => By::Anyone,
+        }
+    }
+}
+
+/// Run one command: calls on the Eidola that holds the profile, or on this
+/// process when none is running, unless the command names a reason only a
+/// running one will do ([`By::Resident`]).
 fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
     match cli.command {
-        Some(Command::Proxy { command }) => profile.asked(async |session| proxy::run(session, command).await),
-        None => profile.held(async |core| {
-            // The control socket has no verb for the trust bundle, in either
-            // direction: reading it back is the other half of `configure`.
-            let state = core.config_state();
-            let account = core.account_state(EIDOLA_BACKEND_ID).await?;
-            let default_model = core.default_model().await?;
-            let trust = core.eidola_trust(EIDOLA_BACKEND_ID).await?;
-            let wallet = core.wallet_lifecycle(EIDOLA_BACKEND_ID).await?;
+        Some(Command::Proxy { command }) => {
+            profile.asked(By::Resident(PROXY_RESIDENT), async |session| {
+                proxy::run(session, command).await
+            })
+        }
+        None => profile.asked(By::Anyone, async |session| {
+            let id = || EIDOLA_BACKEND_ID.to_string();
+            let defaults = session.call(verb::ProfileDefaults {}).await?;
+            let trust = session.call(verb::BackendTrust { id: id() }).await?;
+            let account = has_account(session, EIDOLA_BACKEND_ID).await?;
+            let wallet = wallet_listing(session, None).await?;
             let (spending, active) = wallet_sections(&wallet);
             println!("wallet_credentials: {} {}", spending.len(), active.len());
-            println!("config path: {:?}", core.config_dir().join("config.toml"));
-            println!("database path: {:?}", core.data_dir().join("eidola.db"));
+            println!("config path: {:?}", profile.config_dir.join("config.toml"));
+            println!("database path: {:?}", profile.data_dir.join("eidola.db"));
             println!(
                 "base_url: {}{}",
                 trust.base_url,
@@ -1226,24 +1250,11 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
                     " (built-in pin)".to_string()
                 }
             );
-            println!("default_template: {}", state.default_template);
-            println!("default_model: {default_model}");
-            println!(
-                "account_id: {}",
-                if account.account_id.is_some() {
-                    "<set>"
-                } else {
-                    "<not set>"
-                }
-            );
-            println!(
-                "account_secret: {}",
-                if account.account_secret.is_some() {
-                    "<set>"
-                } else {
-                    "<not set>"
-                }
-            );
+            println!("default_template: {}", defaults.template);
+            println!("default_model: {}", defaults.model);
+            let set = |b: bool| if b { "<set>" } else { "<not set>" };
+            println!("account_id: {}", set(account));
+            println!("account_secret: {}", set(account));
             println!(
                 "trusted_measurements:{}",
                 if trust.trusted_measurements_are_override {
@@ -1269,40 +1280,29 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
                     }
                 }
             }
-            println!(
-                "hardware_root_ca: {}",
-                if trust.has_hardware_root_ca {
-                    "<set>"
-                } else {
-                    "<not set>"
-                }
-            );
+            println!("hardware_root_ca: {}", set(trust.has_hardware_root_ca));
             println!(
                 "hardware_intermediate_ca: {}",
-                if trust.has_hardware_intermediate_ca {
-                    "<set>"
-                } else {
-                    "<not set>"
-                }
+                set(trust.has_hardware_intermediate_ca)
             );
             // Every other Eidola gateway after the default one's lines, which
             // stay exactly as they were for whatever reads them.
-            for backend in core.list_backends().await? {
+            for backend in session.call(verb::BackendList {}).await?.backends {
                 if backend.kind != eidola_app_core::BackendKind::Eidola
                     || backend.id == EIDOLA_BACKEND_ID
                 {
                     continue;
                 }
-                if backend.role == Some(eidola_app_core::EidolaRole::Engine) {
-                    let trust = core.engine_trust(&backend.id).await?;
-                    for line in engine_status_lines(&backend, &trust) {
-                        println!("{line}");
-                    }
-                    continue;
-                }
-                let trust = core.eidola_trust(&backend.id).await?;
-                let account = core.account_state(&backend.id).await?;
-                for line in gateway_status_lines(&backend, &trust, &account) {
+                let id = backend.id.clone();
+                let lines = if backend.role == Some(eidola_app_core::EidolaRole::Engine) {
+                    let trust = session.call(verb::BackendEngineTrust { id }).await?;
+                    engine_status_lines(&backend, &trust)
+                } else {
+                    let trust = session.call(verb::BackendTrust { id }).await?;
+                    let account = has_account(session, &backend.id).await?;
+                    gateway_status_lines(&backend, &trust, account)
+                };
+                for line in lines {
                     println!("{line}");
                 }
             }
@@ -1314,28 +1314,21 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
             transport,
         })) => {
             let transport = transport.map(TransportArg::transport);
-            if trust == ConfigureTrust::default() {
-                let Some(transport) = transport else {
-                    return Err(Failure::from(AppError::Config {
-                        message: "specify at least one option (see --help)".into(),
-                    })
-                    .into());
-                };
-                return profile.asked(async |session| {
+            if trust == ConfigureTrust::default() && transport.is_none() {
+                return Err(Failure::from(AppError::Config {
+                    message: "specify at least one option (see --help)".into(),
+                })
+                .into());
+            }
+            profile.asked(By::Anyone, async |session| {
+                if trust != ConfigureTrust::default() {
+                    configure_trust(session, backend_or_default(backend.as_deref()), trust).await?;
+                }
+                if let Some(transport) = transport {
                     let set = verb::TransportSetDefault {
                         transport: transport.clone(),
                     };
                     session.call(set).await?;
-                    report_default_transport(&transport);
-                    Ok(())
-                });
-            }
-            // The trust bundle is written only by the process holding the
-            // profile, and a transport named beside it is written there too.
-            profile.held(async |core| {
-                configure_trust(core, backend_or_default(backend.as_deref()), trust).await?;
-                if let Some(transport) = transport {
-                    core.set_transport_default(transport.clone()).await?;
                     report_default_transport(&transport);
                 }
                 Ok(())
@@ -1345,7 +1338,7 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
             let backend = backend.as_deref();
             let named = || backend.map(str::to_string);
             match command {
-                None => profile.asked(async |session| {
+                None => profile.asked(By::Anyone, async |session| {
                     let info = session.call(verb::AccountShow { backend: named() }).await?;
                     println!("id: {}", info.id);
                     if let Some(customer_id) = &info.stripe_customer_id {
@@ -1354,28 +1347,37 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
                     println!("created_at: {}", info.created_at);
                     Ok(())
                 }),
-                Some(AccountCommand::Create { accept_terms }) => profile.held(async |core| {
-                    let backend = backend_or_default(backend);
-                    // One account setup, as every surface's is
-                    // (`AppCore::enter_account_setup`): a disabled backend is
-                    // turned on for it, since a disabled backend is sent
-                    // nothing, and off again unless an account comes of it.
-                    let turned_on = core
-                        .enter_account_setup(backend, core.account_setup_ticket())
-                        .await?;
-                    let steps = create_account_steps(core, backend, accept_terms).await;
-                    core.leave_account_setup(backend, core.account_setup_ticket())
-                        .await?;
-                    if let Some(code) = steps? {
-                        std::process::exit(code);
-                    }
-                    if turned_on {
-                        println!("backend `{backend}` was turned on for the new account");
-                    }
-                    Ok(())
-                }),
-                Some(AccountCommand::AcceptTerms { yes }) => profile.held(async |core| {
-                    let docs = core.current_terms(backend_or_default(backend)).await?;
+                Some(AccountCommand::Create { accept_terms }) => {
+                    profile.asked(By::Anyone, async |session| {
+                        // One account setup, as every surface's is
+                        // (`AppCore::enter_account_setup`): a disabled backend is
+                        // turned on for it, since a disabled backend is sent
+                        // nothing, and off again unless an account comes of it.
+                        let enter = verb::AccountEnterSetup { backend: named() };
+                        let turned_on = session.call(enter).await?.turned_on;
+                        let steps = create_account_steps(session, backend, accept_terms).await;
+                        session
+                            .call(verb::AccountLeaveSetup { backend: named() })
+                            .await?;
+                        if let Some(code) = steps? {
+                            std::process::exit(code);
+                        }
+                        if turned_on {
+                            println!(
+                                "backend `{}` was turned on for the new account",
+                                backend_or_default(backend)
+                            );
+                        }
+                        Ok(())
+                    })
+                }
+                Some(AccountCommand::AcceptTerms { yes }) => {
+                    let mut docs = Vec::new();
+                    profile.asked(By::Anyone, async |session| {
+                        let read = verb::AccountTerms { backend: named() };
+                        docs = session.call(read).await?.documents;
+                        Ok(())
+                    })?;
                     if docs.is_empty() {
                         println!("the server requires no terms acceptance");
                         return Ok(());
@@ -1386,6 +1388,8 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
                     for line in terms_lines(&docs) {
                         println!("{}", terminal::out(line));
                     }
+                    // Asked between the two sessions: this process never holds
+                    // the profile while it waits for a person.
                     if !yes {
                         use std::io::Write;
                         print!("accept these documents? [y/N] ");
@@ -1398,71 +1402,90 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
                             std::process::exit(2);
                         }
                     }
-                    // The displayed snapshot is what gets submitted. If a
-                    // version advanced while the prompt was open, the server
-                    // refuses the pair rather than recording agreement to text
-                    // that was never printed.
-                    let count = docs.len();
-                    let standing = core.accept_terms(backend_or_default(backend), docs).await?;
-                    println!("accepted {count} document(s)");
-                    // Accepting every printed document is not the same as having
-                    // nothing left to accept — a document that became required
-                    // while the prompt was open was in no snapshot and refused by
-                    // no submission. Say so rather than let the next purchase be
-                    // the first the reader hears of it.
-                    report_terms_standing(&standing);
-                    Ok(())
-                }),
-                Some(AccountCommand::Reset) => profile.held(async |core| {
-                    core
-                        .reset_account(backend_or_default(backend))
-                        .await?;
+                    profile.asked(By::Anyone, async |session| {
+                        // The displayed snapshot is what gets submitted. If a
+                        // version advanced while the prompt was open, the server
+                        // refuses the pair rather than recording agreement to text
+                        // that was never printed.
+                        let count = docs.len();
+                        let accept = verb::AccountAcceptTerms {
+                            documents: docs,
+                            backend: named(),
+                        };
+                        let standing = session.call(accept).await?;
+                        println!("accepted {count} document(s)");
+                        // Accepting every printed document is not the same as having
+                        // nothing left to accept — a document that became required
+                        // while the prompt was open was in no snapshot and refused by
+                        // no submission. Say so rather than let the next purchase be
+                        // the first the reader hears of it.
+                        report_terms_standing(&standing);
+                        Ok(())
+                    })
+                }
+                Some(AccountCommand::Reset) => profile.asked(By::Anyone, async |session| {
+                    session.call(verb::AccountReset { backend: named() }).await?;
                     println!("account credentials removed");
                     Ok(())
                 }),
-                Some(AccountCommand::Export { file, stdout }) => profile.held(async |core| {
-                    let backend = backend_or_default(backend);
-                    if stdout {
-                        let account = core.account_state(backend).await?;
-                        let (Some(id), Some(secret)) = (account.account_id, account.account_secret)
-                        else {
-                            return Err(AppError::NotConfigured {
-                                message: format!("backend `{backend}` has no account linked"),
-                            }
-                            .into());
+                Some(AccountCommand::Export { file, stdout }) => {
+                    profile.asked(By::Anyone, async |session| {
+                        if stdout {
+                            let read = verb::AccountCredentials { backend: named() };
+                            let account = session.call(read).await?;
+                            println!("id: {}", account.id);
+                            println!("secret: {}", account.secret.expose());
+                            return Ok(());
+                        }
+                        // Whoever writes the file has a working directory of
+                        // its own.
+                        let path = file
+                            .map(std::path::absolute)
+                            .transpose()
+                            .map_err(|e| AppError::Config {
+                                message: format!("could not resolve the file's path: {e}"),
+                            })?;
+                        let export = verb::AccountExport {
+                            path,
+                            backend: named(),
                         };
-                        println!("id: {id}");
-                        println!("secret: {}", secret.expose());
-                        return Ok(());
-                    }
-                    let path = core
-                        .export_account(backend, file.map(std::path::PathBuf::from))
-                        .await?;
-                    println!("wrote {} (owner-only)", path.display());
-                    println!(
-                        "it holds the account's secret; link it again with `eidola account \
-                         configure --backend {backend} --id <id> --secret <secret>`"
-                    );
-                    Ok(())
-                }),
-                Some(AccountCommand::Configure { id, secret }) => profile.held(async |core| {
-                    let backend = backend_or_default(backend);
-                    // Linking is an account setup too: the backend the account
-                    // is for is turned on for it, and stays on once it is linked.
-                    let turned_on = core
-                        .enter_account_setup(backend, core.account_setup_ticket())
-                        .await?;
-                    let linked = core.set_account_credentials(backend, id, secret).await;
-                    core.leave_account_setup(backend, core.account_setup_ticket())
-                        .await?;
-                    linked?;
-                    println!("account configured");
-                    if turned_on {
-                        println!("backend `{backend}` was turned on for the account");
-                    }
-                    Ok(())
-                }),
-                Some(AccountCommand::Prices) => profile.asked(async |session| {
+                        let path = session.call(export).await?.path;
+                        println!("wrote {path} (owner-only)");
+                        println!(
+                            "it holds the account's secret; link it again with `eidola account \
+                             configure --backend {} --id <id> --secret <secret>`",
+                            backend_or_default(backend)
+                        );
+                        Ok(())
+                    })
+                }
+                Some(AccountCommand::Configure { id, secret }) => {
+                    profile.asked(By::Anyone, async |session| {
+                        // Linking is an account setup too: the backend the account
+                        // is for is turned on for it, and stays on once it is linked.
+                        let enter = verb::AccountEnterSetup { backend: named() };
+                        let turned_on = session.call(enter).await?.turned_on;
+                        let link = verb::AccountLink {
+                            id,
+                            secret: Secret::new(secret),
+                            backend: named(),
+                        };
+                        let linked = session.call(link).await;
+                        session
+                            .call(verb::AccountLeaveSetup { backend: named() })
+                            .await?;
+                        linked?;
+                        println!("account configured");
+                        if turned_on {
+                            println!(
+                                "backend `{}` was turned on for the account",
+                                backend_or_default(backend)
+                            );
+                        }
+                        Ok(())
+                    })
+                }
+                Some(AccountCommand::Prices) => profile.asked(By::Anyone, async |session| {
                     let prices = session
                         .call(verb::AccountPrices { backend: named() })
                         .await?
@@ -1486,7 +1509,7 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
                 Some(AccountCommand::Checkout {
                     price_id,
                     no_browser,
-                }) => profile.asked(async |session| {
+                }) => profile.asked(By::Anyone, async |session| {
                     // The link is minted against the credentials held when the
                     // request goes out, and that round trip is long enough for the
                     // account to be replaced under it — reset or reconfigured in
@@ -1532,7 +1555,7 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
                     }
                     Ok(())
                 }),
-                Some(AccountCommand::Balances) => profile.asked(async |session| {
+                Some(AccountCommand::Balances) => profile.asked(By::Anyone, async |session| {
                     let balances = session
                         .call(verb::AccountBalances { backend: named() })
                         .await?;
@@ -1553,10 +1576,12 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
                     }
                     Ok(())
                 }),
-                Some(AccountCommand::Allocate { credits }) => profile.held(async |core| {
-                    let result = core
-                        .account_allocate(backend_or_default(backend), credits)
-                        .await?;
+                Some(AccountCommand::Allocate { credits }) => profile.asked(By::Anyone, async |session| {
+                    let allocate = verb::AccountAllocate {
+                        credits,
+                        backend: named(),
+                    };
+                    let result = session.call(allocate).await?;
                     println!("credential allocated: {}", result.nonce);
                     println!("credits: {}", result.credits);
                     println!("issuer_key_id: {}", result.issuer_key_id);
@@ -1564,7 +1589,7 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
                 }),
             }
         }
-        Some(Command::Wallet { backend, command }) => profile.asked(async |session| {
+        Some(Command::Wallet { backend, command }) => profile.asked(By::Anyone, async |session| {
             let backend = backend.as_deref();
             let named = || backend.map(str::to_string);
             match command {
@@ -1615,7 +1640,7 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
                             .call(verb::WalletSpending { backend: named() })
                             .await?;
                         let still_spending = spending.credentials.len();
-                        // The resident provisioner recovers authenticated issuances on its own schedule.
+                        // A resident recovers authenticated issuances on its own schedule.
                         for line in recovery_report(&spends, still_spending, None) {
                             println!("{line}");
                         }
@@ -1638,7 +1663,7 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
             model,
             space,
             continue_post,
-        }) => profile.asked(async |session| {
+        }) => profile.asked(By::Resident(CHAT_RESIDENT), async |session| {
             // Engine-served models load on demand inside the request path
             // (app-core evicts LRU idle engines to make room); this block
             // only narrates the potentially-long first-load wait, and can do
@@ -1706,7 +1731,7 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
             eprintln!("{}", terminal::err(chat_summary(&result)));
             Ok(())
         }),
-        Some(Command::Spaces { command }) => profile.asked(async |session| match command {
+        Some(Command::Spaces { command }) => profile.asked(By::Anyone, async |session| match command {
             SpacesCommand::List { archived } => {
                 let spaces = session
                     .call(verb::SpacesList {
@@ -1750,7 +1775,7 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
                 Ok(())
             }
         }),
-        Some(Command::Model { command }) => profile.asked(async |session| match command {
+        Some(Command::Model { command }) => profile.asked(command.by(), async |session| match command {
             ModelCommand::List => {
                 // The rows and the registry, from one moment.
                 let snapshot = session.call(verb::ModelList {}).await?;
@@ -1891,7 +1916,12 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
                 let id = session.call(verb::ModelDownload { url }).await?.id;
                 println!("downloading {id}…");
                 println!(
-                    "the running Eidola owns this transfer — it continues if you stop watching"
+                    "{}",
+                    if session.is_resident() {
+                        "the running Eidola owns this transfer — it continues if you stop watching"
+                    } else {
+                        "this command owns the transfer — stopping it stops the download"
+                    }
                 );
                 let slug = eidola_app_core::parse_model_ref(&id).model;
                 loop {
@@ -1986,7 +2016,7 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
             ModelCommand::Show { .. } => unreachable!("`model show` is answered in main"),
         }),
         Some(Command::Backend { command }) => match command {
-            BackendCommand::List => profile.asked(async |session| {
+            BackendCommand::List => profile.asked(By::Anyone, async |session| {
                 let backends = session.call(verb::BackendList {}).await?.backends;
                 for b in &backends {
                     let state = if b.enabled { "enabled" } else { "disabled" };
@@ -2034,58 +2064,50 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
                 }
                 Ok(())
             }),
-            BackendCommand::Add { kind } => profile.held(async |core| {
-                // Adding a backend chooses a new destination for prompts and
-                // stores the credential for it, which is the same class of
-                // decision the trust bundle is — off the socket until there is
-                // a consent layer to gate it.
-                if let BackendAddCommand::EidolaEngine { id, base_url, name } = kind {
-                    let added = core
-                        .add_engine_backend(eidola_app_core::NewEngineBackend {
-                            id,
-                            display_name: name.unwrap_or_default(),
-                            base_url,
-                        })
-                        .await?;
-                    println!("added direct engine `{}`", added.id);
-                    println!(
-                        "set its token: `eidola backend token {}` (read from standard input)",
-                        added.id
-                    );
-                    println!(
-                        "then its model is `<tag>@{}` (see `eidola backend models {}`)",
-                        added.id, added.id
-                    );
-                    return Ok(());
-                }
+            BackendCommand::Add { kind } => profile.asked(By::Anyone, async |session| {
                 let new = match kind {
-                    BackendAddCommand::EidolaEngine { .. } => unreachable!("handled above"),
-                    BackendAddCommand::Eidola { id, base_url, name } => {
-                        eidola_app_core::NewBackend {
+                    BackendAddCommand::EidolaEngine { id, base_url, name } => {
+                        let add = verb::BackendAddEngine {
                             id,
-                            kind: eidola_app_core::BackendKind::Eidola,
                             display_name: name.unwrap_or_default(),
                             base_url,
-                            api_key: None,
-                            model_overrides: None,
-                        }
+                        };
+                        let added = session.call(add).await?;
+                        println!("added direct engine `{}`", added.id);
+                        println!(
+                            "set its token: `eidola backend token {}` (read from standard input)",
+                            added.id
+                        );
+                        println!(
+                            "then its model is `<tag>@{}` (see `eidola backend models {}`)",
+                            added.id, added.id
+                        );
+                        return Ok(());
                     }
+                    BackendAddCommand::Eidola { id, base_url, name } => verb::BackendAdd {
+                        id,
+                        kind: eidola_app_core::BackendKind::Eidola,
+                        display_name: name.unwrap_or_default(),
+                        base_url,
+                        api_key: None,
+                        model_overrides: None,
+                    },
                     BackendAddCommand::Openai {
                         id,
                         url,
                         api_key,
                         name,
                         models,
-                    } => eidola_app_core::NewBackend {
+                    } => verb::BackendAdd {
                         id,
                         kind: eidola_app_core::BackendKind::OpenAi,
                         display_name: name.unwrap_or_default(),
                         base_url: Some(url),
-                        api_key,
+                        api_key: api_key.map(Secret::new),
                         model_overrides: models,
                     },
                 };
-                let added = core.add_backend(new).await?;
+                let added = session.call(new).await?;
                 println!("added backend `{}` ({})", added.id, added.kind.as_str());
                 println!(
                     "address its models as `<model>@{}` (see `eidola backend models {}`)",
@@ -2100,7 +2122,7 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
                 }
                 Ok(())
             }),
-            BackendCommand::Enable { id } => profile.asked(async |session| {
+            BackendCommand::Enable { id } => profile.asked(By::Anyone, async |session| {
                 session
                     .call(verb::BackendSetEnabled {
                         id: id.clone(),
@@ -2110,7 +2132,7 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
                 println!("enabled backend `{id}`");
                 Ok(())
             }),
-            BackendCommand::Disable { id } => profile.asked(async |session| {
+            BackendCommand::Disable { id } => profile.asked(By::Anyone, async |session| {
                 session
                     .call(verb::BackendSetEnabled {
                         id: id.clone(),
@@ -2125,7 +2147,7 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
                 }
                 Ok(())
             }),
-            BackendCommand::Transport { id, setting } => profile.asked(async |session| {
+            BackendCommand::Transport { id, setting } => profile.asked(By::Anyone, async |session| {
                 session
                     .call(verb::BackendSetTransport {
                         id: id.clone(),
@@ -2145,30 +2167,24 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
                 }
                 Ok(())
             }),
-            BackendCommand::Remove { id, keep_account } => profile.held(async |core| {
-                if keep_account {
-                    let holdings = core.backend_holdings(id.clone()).await?;
-                    core.remove_backend_keeping_holdings(id.clone()).await?;
-                    println!("removed backend `{id}`");
-                    if holdings.holds_anything() {
-                        println!(
-                            "kept in this profile, out of reach: {}; `eidola backend restore \
-                             {id}` brings them back",
-                            holdings.describe()
-                        );
-                    }
-                } else {
-                    core.remove_backend(id.clone()).await?;
-                    println!("removed backend `{id}`");
+            BackendCommand::Remove { id, keep_account } => profile.asked(By::Anyone, async |session| {
+                let remove = verb::BackendRemove {
+                    id: id.clone(),
+                    keep_account,
+                };
+                let kept = session.call(remove).await?.kept;
+                println!("removed backend `{id}`");
+                if let Some(holdings) = kept.filter(|h| h.holds_anything()) {
+                    println!(
+                        "kept in this profile, out of reach: {}; `eidola backend restore \
+                         {id}` brings them back",
+                        holdings.describe()
+                    );
                 }
                 Ok(())
             }),
-            BackendCommand::Restore { id } => profile.held(async |core| {
-                // Bringing a destination back is a registry membership
-                // decision, as adding one is.
-                let restored = core
-                    .restore_backend(id.clone())
-                    .await?;
+            BackendCommand::Restore { id } => profile.asked(By::Anyone, async |session| {
+                let restored = session.call(verb::BackendRestore { id }).await?;
                 println!(
                     "restored backend `{}` ({}) as it was removed",
                     restored.id,
@@ -2176,21 +2192,23 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
                 );
                 Ok(())
             }),
-            BackendCommand::Token { id, clear } => profile.held(async |core| {
-                // A credential for a destination, like `backend add`'s key:
-                // set in the process holding the profile, never over the
-                // socket.
-                if clear {
-                    core.clear_engine_token(&id).await?;
-                    println!("token of `{id}` cleared");
-                    return Ok(());
-                }
-                let token = read_secret_line("engine token")?;
-                core.set_engine_token(&id, token).await?;
-                println!("token of `{id}` set");
-                Ok(())
-            }),
-            BackendCommand::Models { id } => profile.asked(async |session| {
+            BackendCommand::Token { id, clear } => {
+                // Read before the profile is asked for: the pipe may be slow.
+                let token = match clear {
+                    true => None,
+                    false => Some(read_secret_line("engine token").map_err(Failure::from)?),
+                };
+                profile.asked(By::Anyone, async |session| {
+                    let set = verb::BackendSetToken {
+                        id: id.clone(),
+                        token: token.map(Secret::new),
+                    };
+                    session.call(set).await?;
+                    println!("token of `{id}` {}", if clear { "cleared" } else { "set" });
+                    Ok(())
+                })
+            }
+            BackendCommand::Models { id } => profile.asked(By::Anyone, async |session| {
                 let models = session.call(verb::BackendModels { id }).await?.models;
                 if models.is_empty() {
                     println!("no models offered (for engine-backed backends, load one first)");
@@ -2219,14 +2237,16 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
         },
         Some(Command::Update {
             command: UpdateCommand::Check,
-        }) => profile.asked(async |session| {
+        }) => profile.asked(By::Anyone, async |session| {
             // The check compares the *running* build — its version, and the
             // claim expectations compiled into it — against the feed, and the
             // process that ran it is the app. Say whose verdict this is before
             // printing it.
             let checked_by = session.app_version().await;
             let snapshot = session.call(verb::UpdateCheck {}).await?;
-            eprintln!("{}", update_check_attribution(&checked_by));
+            if session.is_resident() {
+                eprintln!("{}", update_check_attribution(&checked_by));
+            }
             print_update_check(&snapshot, &checked_by);
             match snapshot.result {
                 // Distinct exit codes so scripts can route on the two
@@ -2242,11 +2262,13 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
         }),
         Some(Command::Update {
             command: UpdateCommand::Install,
-        }) => profile.asked(async |session| {
+        }) => profile.asked(By::Anyone, async |session| {
             use eidola_app_core::updates::{InstallStatus, UpdateCheckResult};
             let checked_by = session.app_version().await;
             let snapshot = session.call(verb::UpdateCheck {}).await?;
-            eprintln!("{}", update_check_attribution(&checked_by));
+            if session.is_resident() {
+                eprintln!("{}", update_check_attribution(&checked_by));
+            }
             match &snapshot.result {
                 UpdateCheckResult::UpdateAvailable { release } => {
                     eprintln!("Installing Eidola {}...", release.version);
@@ -2263,14 +2285,16 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
             }
             match session.call(verb::UpdateInstall {}).await? {
                 InstallStatus::Installed { version, restart } => {
-                    if restart {
+                    if restart && session.is_resident() {
                         // The response has arrived; only now may the app quit.
                         // It quits as it answers, so a dropped connection is the
                         // expected outcome, not a failure.
                         let _ = session.call(verb::UpdateRestart {}).await;
                         println!("Installed Eidola {version}. The app is restarting into it.");
-                    } else {
+                    } else if session.is_resident() {
                         println!("Installed Eidola {version}. Restart Eidola to run it.");
+                    } else {
+                        println!("Installed Eidola {version}.");
                     }
                     Ok(())
                 }
@@ -2298,7 +2322,7 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
                     fixtures_dir,
                     verbose,
                 },
-        }) => profile.asked(async |session| {
+        }) => profile.asked(By::Anyone, async |session| {
             let installed_version =
                 installed_version.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
             eprintln!("Checking for updates...");
@@ -2341,7 +2365,7 @@ fn run(profile: &Profile, cli: Cli) -> Result<(), Stopped> {
         }),
         Some(Command::Transport {
             command: TransportCommand::Socks { command },
-        }) => profile.asked(async |session| socks_command(session, command).await),
+        }) => profile.asked(By::Anyone, async |session| socks_command(session, command).await),
         // Handled in `main` before the profile is opened — `service stop` has to
         // work while the running service holds the database lock.
         Some(Command::Service { .. } | Command::Serve { .. } | Command::Launch(_)) => Ok(()),
@@ -2387,6 +2411,13 @@ fn timings_report(timings: &eidola_app_core::FundingTimings) -> Vec<String> {
 /// A named seam rather than a call at the use site, so what the listing is
 /// allowed to read is one decision in one place — see [`wallet_sections`] for
 /// why more than one read cannot be made coherent.
+async fn has_account(session: &Session, backend: &str) -> Result<bool, Failure> {
+    let read = verb::AccountFingerprint {
+        backend: Some(backend.to_string()),
+    };
+    Ok(session.call(read).await?.fingerprint.is_some())
+}
+
 async fn wallet_listing(
     session: &Session,
     backend: Option<&str>,
@@ -2522,8 +2553,8 @@ fn in_flight_line(c: &eidola_app_core::CredentialLifecycleInfo) -> String {
 
 /// What `eidola wallet credentials recover` prints: the holds it settled and
 /// those still in flight, then the conversions whose lost answer arrived and
-/// those still unanswered. `issuances` is `None` when another process answers
-/// for the profile and asks for those itself.
+/// those still unanswered. `issuances` is `None` when a resident is left to ask
+/// for those on its own schedule.
 fn recovery_report(
     spends: &[String],
     still_spending: usize,
@@ -2548,7 +2579,8 @@ fn recovery_report(
     }
     match issuances {
         None => lines.push(
-            "conversions awaiting an answer are asked for again by the running Eidola".to_string(),
+            "conversions awaiting an answer are asked for again while Eidola is running"
+                .to_string(),
         ),
         Some(issuances) => {
             if !issuances.recovered.is_empty() {
@@ -3311,15 +3343,17 @@ fn chat_summary(result: &eidola_app_core::ChatResult) -> String {
 /// read, the consent, the creation. `Some(code)` is the exit the command ends
 /// with (after the setup is left).
 async fn create_account_steps(
-    core: &eidola_app_core::AppCore,
-    backend: &str,
+    session: &Session,
+    backend: Option<&str>,
     accept_terms: bool,
-) -> Result<Option<i32>, AppError> {
+) -> Result<Option<i32>, Failure> {
+    let named = || backend.map(str::to_string);
     // Consent is captured here, not in app-core: creating an
     // account records acceptance of the terms/privacy versions,
     // so the documents must be surfaced first. This exact
-    // snapshot is then what `account_create` submits.
-    let docs = core.current_terms(backend).await?;
+    // snapshot is then what `account.create` submits.
+    let read = verb::AccountTerms { backend: named() };
+    let docs = session.call(read).await?.documents;
     let consent = CreateConsent::decide(!docs.is_empty(), accept_terms);
     if consent.displays() {
         // **Printed on every path that submits.** `--accept-terms`
@@ -3338,41 +3372,54 @@ async fn create_account_steps(
         eprintln!("re-run with --accept-terms to agree and create the account");
         return Ok(Some(2));
     }
-    let result = match core.account_create(backend, docs).await {
-        Ok(result) => result,
+    let create = verb::AccountCreate {
+        documents: docs,
+        backend: named(),
+    };
+    match session.call(create).await? {
+        AccountCreateOutcome::Created {
+            id,
+            created_at,
+            terms,
+        } => {
+            println!("account created");
+            println!("id: {id}");
+            println!("created_at: {created_at}");
+            report_terms_standing(&terms);
+            Ok(None)
+        }
         // The server kept only the secret's hash: this is the one
         // chance to see it. Print it where the person is looking,
         // with the command that links it once the profile is fixed.
-        Err(AppError::AccountNotSaved { account, reason }) => {
+        AccountCreateOutcome::NotSaved {
+            id,
+            secret,
+            terms,
+            recovery_file,
+            reason,
+        } => {
             eprintln!("the account was created, but this profile could not save it: {reason}");
             eprintln!("this is the only copy of its secret; save both lines now:");
-            eprintln!("id: {}", account.account_id);
-            eprintln!("secret: {}", account.secret.expose());
+            eprintln!("id: {id}");
+            eprintln!("secret: {}", secret.expose());
             eprintln!(
                 "once the profile is fixed, link it with: eidola account configure --id <id> --secret <secret>"
             );
-            if let Some(file) = &account.recovery_file {
+            if let Some(file) = &recovery_file {
                 eprintln!(
-                    "a copy is also in {} (owner-only); delete it once the account is linked",
-                    file.display()
+                    "a copy is also in {file} (owner-only); delete it once the account is linked"
                 );
             }
-            report_terms_standing(&account.terms);
-            return Ok(Some(1));
+            report_terms_standing(&terms);
+            Ok(Some(1))
         }
-        Err(e) => return Err(e),
-    };
-    println!("account created");
-    println!("id: {}", result.id);
-    println!("created_at: {}", result.created_at);
-    report_terms_standing(&result.terms);
-    Ok(None)
+    }
 }
 
-fn report_terms_standing(standing: &TermsAcceptance) {
+fn report_terms_standing(standing: &TermsStanding) {
     match standing {
-        TermsAcceptance::Complete => {}
-        TermsAcceptance::Outstanding { documents } => {
+        TermsStanding::Complete => {}
+        TermsStanding::Outstanding { documents } => {
             eprintln!(
                 "warning: this account still needs to accept {} — run \
                  `eidola account accept-terms` to review and accept it; \
@@ -3380,7 +3427,7 @@ fn report_terms_standing(standing: &TermsAcceptance) {
                 terminal::err(documents.join(" and "))
             );
         }
-        TermsAcceptance::Unknown { error } => {
+        TermsStanding::Unknown { error } => {
             eprintln!(
                 "warning: could not confirm this account's terms acceptance ({}) — \
                  run `eidola account accept-terms` if a purchase is refused",
@@ -3633,54 +3680,44 @@ fn tor_state_line(state: &eidola_app_core::TorState) -> String {
     }
 }
 
-/// Write `eidola configure`'s trust-bundle options to Eidola backend
-/// `backend`'s row, and its domain separator beside it.
+/// The change a flag that sets a value and the flag that clears it ask for.
+fn override_of(set: Option<String>, clear: bool) -> Option<Override> {
+    match set {
+        Some(value) => Some(Override::Set(value)),
+        None => clear.then_some(Override::Clear),
+    }
+}
+
+/// Make `eidola configure`'s change to what is believed about Eidola backend
+/// `backend`, and say what was done. What the flags name on this machine is
+/// read here; the change is checked and written whole by the profile's holder
+/// ([`eidola_app_core::AppCore::configure_trust`]).
 async fn configure_trust(
-    core: &eidola_app_core::AppCore,
+    session: &Session,
     backend: &str,
     options: ConfigureTrust,
 ) -> Result<(), Failure> {
-    let ConfigureTrust {
-        base_url,
-        hardware_root_ca,
-        hardware_intermediate_ca,
-        trust_measurement,
-        trust_pin,
-        untrust_measurement,
-        clear_trusted_measurements,
-        clear_base_url,
-        clear_hardware_root_ca,
-        clear_hardware_intermediate_ca,
-        domain_separator,
-        clear_domain_separator,
-    } = options;
-    // ── Resolve and validate every input before applying any of
-    // them. `configure` writes the trust bundle one column at a
-    // time, so a late parse failure used to leave the client
-    // half-redirected — base URL committed, measurement rejected,
-    // exit 1. Every input-shaped failure now happens here, before
-    // the first write. (`--base-url` is validated by its own setter,
-    // which is the first write, so an invalid URL still commits
-    // nothing.) What this does not cover is a *write* failing
-    // mid-sequence — a local DB error, not an input shape.
-    let root_ca_pem = read_ca_pem(hardware_root_ca.as_deref(), "hardware_root_ca")?;
-    let intermediate_ca_pem = read_ca_pem(
-        hardware_intermediate_ca.as_deref(),
+    let root_ca = read_ca_pem(options.hardware_root_ca.as_deref(), "hardware_root_ca")?;
+    let intermediate_ca = read_ca_pem(
+        options.hardware_intermediate_ca.as_deref(),
         "hardware_intermediate_ca",
     )?;
-    let trust_entry = match trust_measurement.as_deref() {
-        Some(spec) => Some(config::parse_trust_measurement(spec)?),
-        None => None,
-    };
-    let untrust_key = match untrust_measurement.as_deref() {
-        Some(spec) => Some(config::parse_untrust_key(spec)?),
-        None => None,
-    };
-    let separator = domain_separator
+    let measurement = options
+        .trust_measurement
+        .as_deref()
+        .map(config::parse_trust_measurement)
+        .transpose()?;
+    let untrusted = options
+        .untrust_measurement
+        .as_deref()
+        .map(config::parse_untrust_key)
+        .transpose()?;
+    let separator = options
+        .domain_separator
         .as_deref()
         .map(config::parse_domain_separator)
         .transpose()?;
-    let trust_pin_json = match trust_pin.as_deref() {
+    let pin = match options.trust_pin.as_deref() {
         Some(arg) => Some(match arg.strip_prefix('@') {
             Some(path) => std::fs::read_to_string(path).map_err(|e| AppError::Config {
                 message: format!("failed to read {path}: {e}"),
@@ -3689,117 +3726,78 @@ async fn configure_trust(
         }),
         None => None,
     };
-    if let Some(json) = trust_pin_json.as_deref() {
-        config::parse_engine_pin(json)?;
-    }
-    // The backend named must be an Eidola one, live: another kind would take
-    // some of these writes (an OpenAI-compatible backend's base URL) and
-    // refuse the rest, after the first had committed. A direct engine takes
-    // the trust bundle and whole pins; a gateway takes trust specs and a
-    // domain separator. Whatever the role refuses is refused here, first.
-    let engine = match core.eidola_trust(backend).await {
-        Ok(_) => false,
-        Err(gateway_refusal) => match core.engine_trust(backend).await {
-            Ok(_) => true,
-            Err(_) => return Err(gateway_refusal.into()),
+
+    let change = verb::BackendConfigureTrust {
+        id: backend.to_string(),
+        update: TrustUpdate {
+            base_url: override_of(options.base_url.clone(), options.clear_base_url),
+            hardware_root_ca: override_of(root_ca, options.clear_hardware_root_ca),
+            hardware_intermediate_ca: override_of(
+                intermediate_ca,
+                options.clear_hardware_intermediate_ca,
+            ),
+            trust_measurement: options.trust_measurement,
+            clear_trusted_measurements: options.clear_trusted_measurements,
+            trust_pin: pin,
+            untrust_measurement: untrusted.clone(),
+            domain_separator: override_of(separator.clone(), options.clear_domain_separator),
         },
     };
-    let refused = |what: &str| -> Failure {
-        AppError::Config {
-            message: format!("{what} (backend `{backend}`)"),
-        }
-        .into()
-    };
-    if engine && (separator.is_some() || clear_domain_separator) {
-        return Err(refused(
-            "a direct engine has no account, so no domain separator",
-        ));
-    }
-    if engine && clear_base_url {
-        return Err(refused(
-            "a direct engine's base URL is its own; there is no pin to clear it to",
-        ));
-    }
-    if !engine && trust_pin_json.is_some() {
-        return Err(refused(
-            "--trust-pin is for a direct engine; a gateway trusts trust specs",
-        ));
-    }
+    let found = session.call(change).await?;
 
-    if let Some(url) = base_url {
-        core.set_base_url(backend, url.clone()).await?;
+    if let Some(url) = &options.base_url {
         println!("base_url set to {url}");
     }
-    if clear_base_url {
-        core.clear_base_url_override(backend).await?;
+    if options.clear_base_url {
         println!("base_url override removed (using the trust-root pin)");
     }
-    if clear_hardware_root_ca {
-        core.clear_hardware_root_ca(backend).await?;
+    if options.clear_hardware_root_ca {
         println!("hardware_root_ca override removed (production AMD chain)");
     }
-    if clear_hardware_intermediate_ca {
-        core.clear_hardware_intermediate_ca(backend).await?;
+    if options.clear_hardware_intermediate_ca {
         println!("hardware_intermediate_ca override removed (production AMD chain)");
     }
-    if let Some(pem) = root_ca_pem {
-        core.set_hardware_root_ca(backend, pem).await?;
-        println!(
-            "hardware_root_ca set from {}",
-            hardware_root_ca.unwrap_or_default()
-        );
+    if let Some(path) = &options.hardware_root_ca {
+        println!("hardware_root_ca set from {path}");
     }
-    if let Some(pem) = intermediate_ca_pem {
-        core.set_hardware_intermediate_ca(backend, pem).await?;
-        println!(
-            "hardware_intermediate_ca set from {}",
-            hardware_intermediate_ca.unwrap_or_default()
-        );
+    if let Some(path) = &options.hardware_intermediate_ca {
+        println!("hardware_intermediate_ca set from {path}");
     }
-    if let (Some(m), Some(spec)) = (trust_entry, trust_measurement.as_deref()) {
-        let added = core
-            .trust_measurement_spec(backend, spec.to_string())
-            .await?;
+    if let Some(m) = measurement {
         let identity = eidola_app_core::LaunchIdentity::of(&m);
         let (measurement, config_hash) = identity.digests();
-        if added {
+        if found.measurement_added == Some(true) {
             println!(
-                "added trusted measurement: measurement={measurement}, \
-                     config_hash={config_hash}"
+                "added trusted measurement: measurement={measurement}, config_hash={config_hash}"
             );
         } else {
             println!(
                 "measurement already trusted (measurement={measurement}, \
-                     config_hash={config_hash})"
+                 config_hash={config_hash})"
             );
         }
     }
-    if clear_trusted_measurements {
-        core.clear_trusted_measurements(backend).await?;
+    if options.clear_trusted_measurements {
         println!("trusted_measurements override removed (using the trust-root pin)");
     }
-    if let Some(json) = trust_pin_json {
-        if core.trust_engine_pin(backend, json).await? {
+    match found.pin_added {
+        Some(true) => {
             println!("added a trusted pin to `{backend}` (it replaces the compiled engine pins)");
-        } else {
-            println!("pin already trusted by `{backend}`");
         }
+        Some(false) => println!("pin already trusted by `{backend}`"),
+        None => {}
     }
-    if let Some(key) = untrust_key {
-        let removed = core.untrust_measurement(backend, key.clone()).await?;
-        if removed {
+    if let Some(key) = untrusted {
+        if found.measurement_removed == Some(true) {
             println!("removed trusted measurement ({key})");
         } else {
             println!("measurement not found ({key})");
         }
     }
     if let Some(separator) = separator {
-        core.set_domain_separator(backend, Some(separator.clone()))
-            .await?;
         println!("domain_separator set to {separator}");
     }
-    if clear_domain_separator {
-        core.set_domain_separator(backend, None).await?;
+    if options.clear_domain_separator {
         println!("domain_separator override removed (using the built-in one)");
     }
     Ok(())
@@ -3955,7 +3953,7 @@ mod tests {
             held.iter()
                 .any(|l| l.starts_with("1 credential(s) still in flight"))
         );
-        assert!(held.last().unwrap().contains("the running Eidola"));
+        assert!(held.last().unwrap().contains("while Eidola is running"));
     }
 
     mod model_show {
@@ -4843,14 +4841,13 @@ mod tests {
         profile: &Profile,
         read: impl AsyncFnOnce(&eidola_app_core::AppCore) -> Result<T, AppError>,
     ) -> T {
-        let mut found = None;
-        profile
-            .held(async |core| {
-                found = Some(read(core).await?);
-                Ok(())
-            })
-            .expect("the profile reads");
-        found.expect("read")
+        let core = eidola_app_core::AppCore::new_for_command(
+            profile.config_dir.clone(),
+            profile.data_dir.clone(),
+        )
+        .expect("the profile is free");
+        let found = core.runtime().block_on(read(&core));
+        found.expect("the profile reads")
     }
 
     /// **`configure` writes nothing unless every input is valid.** An
@@ -5354,35 +5351,125 @@ mod tests {
         }
     }
 
-    /// What decides where prompts may go, and the account's secret, stay with
-    /// the process holding the profile: beside a running app these commands
-    /// are refused because the profile is taken, and the app is sent nothing,
-    /// a transport named beside the trust bundle included.
+    /// Beside a running app, administration is the app's to do: it is asked,
+    /// by the verb for it, and the profile it holds is never opened here.
     #[test]
-    fn what_only_the_profiles_holder_may_do_is_refused_beside_a_running_app() {
+    fn administration_is_asked_of_the_running_app() {
+        use eidola_app_core::ipc::{
+            AccountCredentialsResult, AccountEnterSetupResult, AccountExportResult, Done,
+        };
         let dir = tempfile::tempdir().expect("tempdir");
         let holder = eidola_app_core::AppCore::new(dir.path().into(), dir.path().into())
             .expect("the app holds the profile");
         let app = FakeApp::start(dir.path(), |request| {
-            vec![Response::end(request.id, &eidola_app_core::ipc::Done {})]
+            let id = request.id;
+            vec![match request.verb.as_str() {
+                "account.credentials" => Response::end(
+                    id,
+                    &AccountCredentialsResult {
+                        id: "acct".into(),
+                        secret: Secret::new("s"),
+                    },
+                ),
+                "account.enter_setup" => {
+                    Response::end(id, &AccountEnterSetupResult { turned_on: false })
+                }
+                "account.export" => Response::end(
+                    id,
+                    &AccountExportResult {
+                        path: "/kept".into(),
+                    },
+                ),
+                "account.allocate" => Response::end(
+                    id,
+                    &eidola_app_core::AllocateResult {
+                        nonce: "n".into(),
+                        credits: 1,
+                        issuer_key_id: "k".into(),
+                    },
+                ),
+                "backend.configure_trust" => {
+                    Response::end(id, &eidola_app_core::TrustUpdated::default())
+                }
+                "backend.remove" => Response::end(
+                    id,
+                    &eidola_app_core::ipc::BackendRemoveResult { kept: None },
+                ),
+                _ => Response::end(id, &Done {}),
+            }]
         });
         for args in [
-            "backend add eidola gw-2 --base-url https://x",
-            "backend remove gw-2 --keep-account",
-            "backend restore gw-2",
-            "backend token gw-2 --clear",
-            "account --backend gw-2 export --stdout",
             "account reset",
+            "account configure --id acct --secret s",
+            "account export --stdout",
+            "account export --file kept.toml",
+            "account allocate 1",
+            "backend remove gw-2 --keep-account",
+            "backend token gw-2 --clear",
             "configure --transport tor --base-url https://gateway.example",
         ] {
-            let cli = Cli::parse_from(["eidola"].into_iter().chain(args.split(' ')));
-            match run(&profile(dir.path()), cli) {
-                Err(Stopped::Startup(Startup::Core(AppError::DatabaseInUse { .. }))) => {}
-                other => panic!("`{args}` was not refused: {other:?}"),
-            }
+            let args: Vec<&str> = ["eidola"].into_iter().chain(args.split(' ')).collect();
+            run_cli(&profile(dir.path()), &args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
         }
-        assert!(app.verbs().is_empty(), "the app was asked something");
+        let asked: Vec<String> = app.verbs().into_iter().filter(|v| v != "hello").collect();
+        assert_eq!(
+            asked,
+            [
+                "account.reset",
+                "account.enter_setup",
+                "account.link",
+                "account.leave_setup",
+                "account.credentials",
+                "account.export",
+                "account.allocate",
+                "backend.remove",
+                "backend.set_token",
+                "backend.configure_trust",
+                "transport.set_default",
+            ]
+        );
+        // The app's working directory is not this one's.
+        let path = app.params_of("account.export")["path"].clone();
+        assert!(std::path::Path::new(path.as_str().expect("a path")).is_absolute());
         drop(holder);
+    }
+
+    /// The documents submitted are the ones printed, on a connection of their
+    /// own: nothing is held while the reader decides.
+    #[test]
+    fn terms_are_accepted_as_they_were_shown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shown = TermsDocument {
+            document: "terms_of_service".into(),
+            version: 3,
+            url: "https://example.org/terms".into(),
+            sha256: "ab".repeat(32),
+        };
+        let documents = vec![shown.clone()];
+        let app = FakeApp::start(dir.path(), move |request| {
+            vec![match request.verb.as_str() {
+                "account.terms" => Response::end(
+                    request.id,
+                    &eidola_app_core::ipc::AccountTermsResult {
+                        documents: documents.clone(),
+                    },
+                ),
+                _ => Response::end(request.id, &TermsStanding::Complete),
+            }]
+        });
+        run_cli(
+            &profile(dir.path()),
+            &["eidola", "account", "accept-terms", "--yes"],
+        )
+        .expect("accepted");
+        assert_eq!(
+            app.verbs(),
+            ["hello", "account.terms", "hello", "account.accept_terms"]
+        );
+        assert_eq!(
+            app.params_of("account.accept_terms")["documents"],
+            serde_json::to_value([shown]).unwrap()
+        );
     }
 
     /// A gateway's life through the CLI, with the profile here: added on the
@@ -5668,15 +5755,8 @@ mod tests {
             has_hardware_intermediate_ca: false,
             hardware_intermediate_ca_pem: None,
         };
-        let account = eidola_app_core::AccountState {
-            backend_id: "gw-2".into(),
-            account_id: None,
-            account_secret: None,
-            domain_separator: String::new(),
-            fingerprint: None,
-        };
         assert_eq!(
-            gateway_status_lines(&backend, &trust, &account),
+            gateway_status_lines(&backend, &trust, false),
             vec![
                 "backend gw-2: (disabled)",
                 "  base_url: https://gw.example (override; pin is https://pin.example)",

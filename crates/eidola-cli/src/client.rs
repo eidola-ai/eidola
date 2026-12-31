@@ -2,8 +2,10 @@
 //!
 //! The local database has one writer. When the app is running, it is that
 //! writer, and this process cannot open the profile at all — so it asks the
-//! app instead, over the control socket in the data directory. The wire
-//! contract is [`eidola_app_core::ipc`]; this is the dialing half of it.
+//! app instead, over the control socket in the data directory. With nothing
+//! running, this process holds the profile and the same conversation goes
+//! over a pipe to itself ([`crate::session`]). The wire contract is
+//! [`eidola_app_core::ipc`]; this is the asking half of it.
 //!
 //! ## One request at a time
 //!
@@ -62,9 +64,8 @@ use eidola_app_core::ipc::{
     ResponseBody, Verb, decode_response, encode_line, path_from_bytes, socket_path, verb,
 };
 use serde::de::DeserializeOwned;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 /// How long the handshake may take before the app counts as not answering.
 ///
@@ -151,7 +152,7 @@ impl From<ProtocolError> for Failure {
 /// what to do about it.
 #[derive(Debug)]
 pub enum Dial {
-    /// Absent or stale socket; ordinary commands never open the database.
+    /// Absent or stale socket: no app is running on this profile.
     NoListener,
     /// The socket exists and accepted a connection, but the handshake went
     /// unanswered. Something is holding the path without serving it.
@@ -229,8 +230,8 @@ fn resolve_config_root(path: &Path) -> std::path::PathBuf {
 
 /// A conversation with the app that holds the profile.
 pub struct Client {
-    reader: FrameReader<tokio::io::BufReader<OwnedReadHalf>>,
-    writer: OwnedWriteHalf,
+    reader: FrameReader<tokio::io::BufReader<Box<dyn AsyncRead + Send + Unpin>>>,
+    writer: Box<dyn AsyncWrite + Send + Unpin>,
     next_id: u64,
     app_version: String,
     unread_events: u32,
@@ -258,12 +259,21 @@ impl Client {
             }
         };
         let (reader, writer) = stream.into_split();
+        Self::greet(reader, writer, config_dir).await
+    }
+
+    /// Complete the handshake over an open connection.
+    pub async fn greet(
+        reader: impl AsyncRead + Send + Unpin + 'static,
+        writer: impl AsyncWrite + Send + Unpin + 'static,
+        config_dir: &Path,
+    ) -> Result<Client, Dial> {
         let mut client = Client {
             // Answers, not requests: a listing grows with the profile, and
             // holding one to the request ceiling would refuse a legitimate
             // result as though the app had malfunctioned.
-            reader: FrameReader::for_responses(tokio::io::BufReader::new(reader)),
-            writer,
+            reader: FrameReader::for_responses(tokio::io::BufReader::new(Box::new(reader))),
+            writer: Box::new(writer),
             next_id: 1,
             app_version: String::new(),
             unread_events: 0,

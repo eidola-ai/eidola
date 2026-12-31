@@ -73,7 +73,7 @@ fn development_and_default_profiles_can_run_side_by_side() {
     assert!(!dev().args(status).output().unwrap().status.success());
     assert!(!root.exists());
 
-    // Offline admin by flag, read back by environment. Both the preferences
+    // Configured by flag, read back by environment. Both the preferences
     // file and the database must come from the selected profile.
     std::fs::create_dir_all(root.join("config")).unwrap();
     std::fs::write(root.join("config/config.toml"), "default_template = 'dev'").unwrap();
@@ -102,9 +102,11 @@ fn development_and_default_profiles_can_run_side_by_side() {
 
     let _development = Owner::start(dev);
     assert!(root.join("data/eidola.sock").exists());
+    // The summary is the owner's to give once there is one, and says the same.
+    assert_eq!(success(dev().output().unwrap()), summary);
     assert!(
-        !dev().output().unwrap().status.success(),
-        "same profile is locked"
+        !dev().arg("serve").output().unwrap().status.success(),
+        "a profile has one owner"
     );
     success(
         default()
@@ -115,6 +117,54 @@ fn development_and_default_profiles_can_run_side_by_side() {
     );
     assert!(success(dev().args(status).output().unwrap()).contains("port 24001"));
     assert!(!success(default().args(status).output().unwrap()).contains("port 24001"));
+}
+
+/// One profile, administered with and without an owner: what a command writes
+/// by itself the owner reads, and the other way round. A turn is not taken
+/// without one.
+#[test]
+fn administration_works_with_and_without_an_owner() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let command = || cli(home.path());
+    let run = |line: &str| command().args(line.split(' ')).output().unwrap();
+    let gateway = "backend add eidola gw --base-url http://127.0.0.1:9";
+    let link = "account --backend gw configure --id acct --secret s3cret";
+    let export = "account --backend gw export --stdout";
+
+    let refused = run("chat hi");
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("converts credits ahead"));
+    success(run(gateway));
+    success(run(link));
+    assert_eq!(success(run("spaces list")), "no active spaces\n");
+
+    let owner = Owner::start(command);
+    assert_eq!(success(run(export)), "id: acct\nsecret: s3cret\n");
+    let summary = success(command().output().unwrap());
+    assert!(summary.contains("backend gw:"), "{summary}");
+    let kept = "backend remove gw --keep-account";
+    assert!(success(run(kept)).contains("a linked account"));
+    // Relative to the caller, not to the owner that writes it.
+    success(run("backend restore gw"));
+    let work = home.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let mut here = command();
+    here.current_dir(&work);
+    let args = "account --backend gw export --file kept.toml";
+    success(here.args(args.split(' ')).output().unwrap());
+    assert!(work.join("kept.toml").is_file());
+    success(run(
+        "configure --backend gw --base-url https://moved.example",
+    ));
+    success(run("account --backend gw reset"));
+    drop(owner);
+
+    let summary = success(command().output().unwrap());
+    assert!(
+        summary.contains("base_url: https://moved.example"),
+        "{summary}"
+    );
+    assert!(!run(export).status.success(), "the reset did not last");
 }
 
 #[test]
