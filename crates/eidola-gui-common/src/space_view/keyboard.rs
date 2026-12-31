@@ -45,6 +45,7 @@
 //! walk up to the nearest fork — and Right on one likewise. See
 //! [`tree_target`] for the exact rule.
 
+use eidola_app_core::PostRole;
 use gpui::{App, Context, FocusHandle, Focusable, SharedString, Window};
 
 use super::POST_PAD_Y;
@@ -855,9 +856,9 @@ impl SpaceView {
         if post.action_id.is_none() {
             return 0;
         }
-        match post.role.as_ref() {
-            "user" | "assistant" => 1,
-            _ => 0,
+        match post.role {
+            PostRole::User | PostRole::Assistant => 1,
+            PostRole::Error => 0,
         }
     }
 

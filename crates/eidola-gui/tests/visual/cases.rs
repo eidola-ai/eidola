@@ -25,6 +25,7 @@ use gpui::{App, AppContext, px, size};
 
 use super::fixtures::{fixture_post, kitchen_sink_posts};
 use super::harness::Snapshots;
+use super::support::{agent_participant, network_backends_fixture};
 
 pub fn register(s: &mut Snapshots) {
     register_space(s);
@@ -238,7 +239,7 @@ fn register_space(s: &mut Snapshots) {
                                 annotation: None,
                                 created_at: 0,
                                 author_label: "Ada".into(),
-                                author_kind: "agent".into(),
+                                author_kind: eidola_app_core::ParticipantKind::Agent,
                                 space_title: None,
                             })
                             .collect(),
@@ -352,9 +353,9 @@ fn register_space(s: &mut Snapshots) {
                 sp.set_post_tree_for_test(
                     vec![fixture_post(
                         "a1",
-                        "human",
+                        eidola_app_core::ParticipantKind::Human,
                         "user",
-                        "user_input",
+                        eidola_app_core::ActionType::UserInput,
                         "Hello, what is your name?",
                         0,
                         false,
@@ -435,9 +436,9 @@ fn register_space(s: &mut Snapshots) {
             view.space().update(cx, |sp, cx| {
                 let q = fixture_post(
                     "a1",
-                    "human",
+                    eidola_app_core::ParticipantKind::Human,
                     "user",
-                    "user_input",
+                    eidola_app_core::ActionType::UserInput,
                     "What did Thrasymachus actually claim about justice?",
                     0,
                     false,
@@ -445,9 +446,9 @@ fn register_space(s: &mut Snapshots) {
                 );
                 let mut a = fixture_post(
                     "a2",
-                    "agent",
+                    eidola_app_core::ParticipantKind::Agent,
                     "Ida",
-                    "inference",
+                    eidola_app_core::ActionType::Inference,
                     "His claim in Republic I is narrower than its reputation.",
                     0,
                     false,
@@ -476,9 +477,9 @@ fn register_space(s: &mut Snapshots) {
                     sp.set_post_tree_for_test(
                         vec![fixture_post(
                             "a1",
-                            "human",
+                            eidola_app_core::ParticipantKind::Human,
                             "user",
-                            "user_input",
+                            eidola_app_core::ActionType::UserInput,
                             "What did Thrasymachus actually claim about justice?",
                             0,
                             false,
@@ -529,9 +530,9 @@ fn register_space(s: &mut Snapshots) {
                 view.space().update(cx, |sp, cx| {
                     let q = fixture_post(
                         "a1",
-                        "human",
+                        eidola_app_core::ParticipantKind::Human,
                         "user",
-                        "user_input",
+                        eidola_app_core::ActionType::UserInput,
                         "What did Thrasymachus actually claim about justice?",
                         0,
                         false,
@@ -539,9 +540,9 @@ fn register_space(s: &mut Snapshots) {
                     );
                     let mut a = fixture_post(
                         "a2",
-                        "agent",
+                        eidola_app_core::ParticipantKind::Agent,
                         "Ida",
-                        "inference",
+                        eidola_app_core::ActionType::Inference,
                         "His claim in Republic I is narrower than its reputation.",
                         0,
                         false,
@@ -567,9 +568,9 @@ fn register_space(s: &mut Snapshots) {
             view.space().update(cx, |sp, cx| {
                 let q = fixture_post(
                     "a1",
-                    "human",
+                    eidola_app_core::ParticipantKind::Human,
                     "user",
-                    "user_input",
+                    eidola_app_core::ActionType::UserInput,
                     "What did Thrasymachus actually claim about justice?",
                     0,
                     false,
@@ -577,9 +578,9 @@ fn register_space(s: &mut Snapshots) {
                 );
                 let mut a = fixture_post(
                     "a2",
-                    "agent",
+                    eidola_app_core::ParticipantKind::Agent,
                     "kimi-k2-6",
-                    "inference",
+                    eidola_app_core::ActionType::Inference,
                     "Three threads worth pulling apart: the position, the shepherd, and what the exchange is really about.",
                     0,
                     false,
@@ -1030,52 +1031,6 @@ fn settings_stores(cx: &mut App) -> Stores {
             },
         ];
     })
-}
-
-/// `settings_stores` plus a populated backend registry and local-model
-/// state, so the Backends pane's three tabs render with content.
-/// The registry the Network scenes share: the Eidola service following the
-/// default, one OpenAI-compatible server reached directly, and the on-device
-/// engine (which offers no choice).
-fn network_backends_fixture() -> Vec<eidola_app_core::BackendInfo> {
-    use eidola_app_core::{BackendInfo, BackendKind, BackendTransport, TransportSetting};
-    let row = |id: &str, kind, name: &str, url: Option<&str>, transport| BackendInfo {
-        id: id.into(),
-        kind,
-        role: (kind == eidola_app_core::BackendKind::Eidola)
-            .then_some(eidola_app_core::EidolaRole::Gateway),
-        display_name: name.into(),
-        enabled: true,
-        base_url: url.map(Into::into),
-        has_api_key: false,
-        model_overrides: None,
-        transport,
-        resolved_transport: BackendTransport::Direct,
-        created_at: 0,
-    };
-    vec![
-        row(
-            "eidola",
-            BackendKind::Eidola,
-            "Eidola",
-            None,
-            TransportSetting::Default,
-        ),
-        row(
-            "local",
-            BackendKind::Local,
-            "Local",
-            None,
-            TransportSetting::DIRECT,
-        ),
-        row(
-            "my-server",
-            BackendKind::OpenAi,
-            "My server",
-            Some("https://llm.example.com/v1"),
-            TransportSetting::DIRECT,
-        ),
-    ]
 }
 
 /// The registry the Backends and Proxy scenes share: the two singletons plus
@@ -1576,7 +1531,7 @@ fn register_settings(s: &mut Snapshots) {
         |window, cx| {
             let stores = settings_stores(cx);
             stores.account.update(cx, |s, cx| {
-                s.set_balances("eidola", balances_with_upcoming_terms(), cx);
+                s.set_balances_for_test("eidola", balances_with_upcoming_terms(), cx);
                 let document = |document: &str, version| eidola_app_core::TermsDocument {
                     document: document.into(),
                     version,
@@ -1757,7 +1712,7 @@ fn record_spending() -> Vec<SpendTrailEntry> {
             duration_ms: Some(2_741),
             attempt_number: 1,
             action_id: Some("act-1".into()),
-            action_type: Some("inference".into()),
+            action_type: Some(eidola_app_core::ActionType::Inference),
             model: Some("gemma4-31b".into()),
             credits_consumed: Some(6_200),
             intent: None,
@@ -1776,7 +1731,7 @@ fn record_spending() -> Vec<SpendTrailEntry> {
             duration_ms: Some(5_120),
             attempt_number: 1,
             action_id: Some("act-2".into()),
-            action_type: Some("inference".into()),
+            action_type: Some(eidola_app_core::ActionType::Inference),
             model: Some("kimi-k2-6".into()),
             credits_consumed: Some(9_400),
             intent: None,
@@ -1795,7 +1750,7 @@ fn record_spending() -> Vec<SpendTrailEntry> {
             duration_ms: Some(3_300),
             attempt_number: 1,
             action_id: Some("act-3".into()),
-            action_type: Some("inference".into()),
+            action_type: Some(eidola_app_core::ActionType::Inference),
             model: Some("kimi-k2-6".into()),
             credits_consumed: Some(5_200),
             intent: None,
@@ -1928,34 +1883,14 @@ fn stub_stores_with_config(cx: &mut App) -> Stores {
     stub_stores(cx, |s| s.config_state = Some(stub_config_state(true)))
 }
 
-/// A stub space-owned agent participant (the separator Ask menus, streaming
-/// bylines, and the cascade notice read the space's agent set).
-fn agent_participant(id: &str, label: &str) -> eidola_app_core::ParticipantInfo {
-    eidola_app_core::ParticipantInfo {
-        id: id.into(),
-        scope: "space".into(),
-        source: "owned".into(),
-        kind: "agent".into(),
-        label: label.into(),
-        model_ref: Some("kimi-k2-6".into()),
-        model_notices: Vec::new(),
-        system_prompt: None,
-        notify_policy: "human".into(),
-        role: "member".into(),
-        seed: None,
-        reference: None,
-        reasoning_effort: None,
-    }
-}
-
 /// The membership the inspector's Participants section renders: the shared
 /// human (so the "shared" tag and the fork are in frame) plus two owned agents.
 fn inspector_participants() -> (String, Vec<eidola_app_core::ParticipantInfo>) {
     let you = eidola_app_core::ParticipantInfo {
         id: eidola_app_core::HUMAN_PARTICIPANT_ID.into(),
         scope: "global".into(),
-        source: "referenced".into(),
-        kind: "human".into(),
+        source: eidola_app_core::ParticipantSource::Referenced,
+        kind: eidola_app_core::ParticipantKind::Human,
         // The **wire** label (task 64); the row shows "You".
         label: "User".into(),
         model_ref: None,

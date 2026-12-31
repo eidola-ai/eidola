@@ -1,6 +1,7 @@
 //! Circadian — Eidola's theme.
 //!
-//! Two axes, resolved together in [`resolve`] and applied by [`apply`]:
+//! Two axes, resolved together in [`resolve`] and applied by
+//! [`apply`]:
 //!
 //! - **Day/night** ([`AppearanceSetting`], config key `appearance`): which
 //!   palette family is active. `system` (default) tracks the OS light/dark
@@ -34,13 +35,9 @@
 //! ([`DAY_PAPER_SOFT_TINT`]), keeping the sheet continuous with neutral
 //! day while the cast reads in the chrome and mid-tones.
 //!
-//! Wiring: [`install`] loads fonts and applies the *neutral* palettes (so
-//! tests and the driver stay deterministic); the production `run()` calls
-//! [`wire_config`], which reads the persisted settings from `ConfigStore`,
-//! re-applies on every config change, and starts a once-a-minute clock task
-//! that re-applies when the resolved (mode, character) pair crosses a slot
-//! boundary. Per-window OS-appearance observers re-apply too (only `system`
-//! mode actually follows them).
+//! The driver that puts a palette on screen is shared with the phone app
+//! (`eidola_gui_common::theme`). What is here is what only the desktop can
+//! tell it: the local civil time, and the sun where the timezone puts it.
 //!
 //! The base palettes are **neutral** — the light has no cool/warm character
 //! at solar noon or solar midnight. Character is applied *only* in the ±2h
@@ -83,42 +80,51 @@
 //! family bucket; we no longer ship them. License text is at
 //! `assets/fonts/OFL.txt` in `eidola-theme`, which embeds the faces.
 
-use std::rc::Rc;
-use std::time::Duration;
-
-use eidola_app_core::config::{AppearanceSetting, TimeOfDayTint};
 // Re-exported: the palette constructors and the driver's `theme` command
 // speak this type; it lives in app-core config because it is also the
 // persisted `light_character` setting.
 pub use eidola_app_core::config::LightCharacter;
-use gpui::{App, AsyncApp, Entity, Global, Window};
-use gpui_component::{Theme, ThemeMode};
+use gpui::{App, Global};
 
-use crate::stores::ConfigStore;
-
-// The shared look (palettes, faces, prose) lives in `eidola-theme`; this
-// module wires it to the desktop app's config, clock, sun and windows.
+use eidola_gui_common::theme::ThemeHost;
+pub use eidola_gui_common::theme::{
+    INPUT_PY, apply, apply_fixed, button_label, chrome_override_for_test, font_scale,
+    observe_window_appearance, set_settings, settings, start_clock, wire_config,
+};
 pub use eidola_theme::{
     DayPhases, FONT_FAMILY, ThemeSettings, canonical_hour, character_for_hour, resolve,
 };
-use eidola_theme::{circadian_day, circadian_night};
 
-/// Theme state global: the current settings, the (mode, character) pair
-/// last applied — the clock task compares against it to detect slot
-/// boundaries without re-deriving palettes every minute — and the
-/// per-zone-name memo of the tzdb coordinate lookup (the only part of the
-/// solar computation worth caching: it scans a file; the zone name re-check
-/// each tick is a cheap readlink, so travel is picked up automatically).
-struct ThemeState {
-    settings: ThemeSettings,
-    applied: Option<(ThemeMode, LightCharacter)>,
-    zone_cache: Option<(String, Option<(f64, f64)>)>,
-    /// The native window appearance last forced on the app ([`sync_chrome`]),
-    /// `None` while the windows follow the OS.
-    chrome: Option<gpui::WindowAppearance>,
+/// The coordinates of the zone last looked up: the only part of the solar
+/// computation worth keeping, since it scans a file. The zone's name is read
+/// again each time (a cheap readlink), so travel is picked up.
+#[derive(Default)]
+struct ZoneCache(Option<(String, Option<(f64, f64)>)>);
+
+impl Global for ZoneCache {}
+
+/// Install the shared driver on this desktop's clock. Call once after
+/// `gpui_component::init`.
+pub fn install(cx: &mut App) {
+    let installed = eidola_gui_common::theme::install(
+        ThemeHost {
+            now: |sun, cx| {
+                let now = local_now();
+                let phases = if sun {
+                    current_phases(&now, cx)
+                } else {
+                    DayPhases::Clock
+                };
+                (now.minutes, phases)
+            },
+            faces: None,
+        },
+        cx,
+    );
+    if let Err(e) = installed {
+        eprintln!("eidola-gui: failed to register the Newsreader fonts: {e}");
+    }
 }
-
-impl Global for ThemeState {}
 
 /// A snapshot of local civil time, from `libc::localtime_r` (no chrono
 /// dependency; the circadian schedule is about the user's local day,
@@ -149,17 +155,17 @@ fn local_now() -> LocalNow {
 }
 
 /// Today's [`DayPhases`] from the system timezone, memoizing the tzdb
-/// coordinate lookup per zone name in [`ThemeState`].
+/// coordinate lookup per zone name in [`ZoneCache`].
 fn current_phases(now: &LocalNow, cx: &mut App) -> DayPhases {
     let Some(zone) = crate::solar::system_zone_name() else {
         return DayPhases::Clock;
     };
-    let state = cx.global_mut::<ThemeState>();
-    let coords = match &state.zone_cache {
+    let cache = cx.default_global::<ZoneCache>();
+    let coords = match &cache.0 {
         Some((cached_zone, coords)) if *cached_zone == zone => *coords,
         _ => {
             let coords = crate::solar::zone_coordinates(&zone);
-            state.zone_cache = Some((zone, coords));
+            cache.0 = Some((zone, coords));
             coords
         }
     };
@@ -173,277 +179,4 @@ fn current_phases(now: &LocalNow, cx: &mut App) -> DayPhases {
         crate::solar::SolarEvents::PolarDay => DayPhases::PolarDay,
         crate::solar::SolarEvents::PolarNight => DayPhases::PolarNight,
     }
-}
-
-// ---------------------------------------------------------------------------
-// Install & apply
-// ---------------------------------------------------------------------------
-
-/// Install the Circadian themes onto the global `Theme` and apply the
-/// *neutral* palettes under the system appearance. Call once after
-/// `gpui_component::init`. Tests and the driver stop here, so their
-/// palettes are deterministic (never wall-clock-tinted); the production
-/// `run()` follows up with [`wire_config`], which loads the persisted
-/// settings and turns the clock on.
-pub fn install(cx: &mut App) {
-    load_fonts(cx);
-
-    if !cx.has_global::<ThemeState>() {
-        cx.set_global(ThemeState {
-            // Neutral defaults until `wire_config` reads the real config:
-            // `system` matches the config default, `Off` + `Neutral` keeps
-            // un-wired contexts (tests, the driver) on the anchor palettes.
-            settings: ThemeSettings {
-                appearance: AppearanceSetting::System,
-                tint: TimeOfDayTint::Off,
-                character: LightCharacter::Neutral,
-                font_scale: eidola_app_core::config::FONT_SCALE_DEFAULT,
-            },
-            applied: None,
-            zone_cache: None,
-            chrome: None,
-        });
-    }
-    apply(None, cx);
-}
-
-/// Re-derive the palettes and mode from the current settings + clock + OS
-/// appearance, install them on the global `Theme`, and refresh every open
-/// window. The one path through which the theme ever changes.
-pub fn apply(window: Option<&mut Window>, cx: &mut App) {
-    let settings = cx.global::<ThemeState>().settings;
-    eidola_gui_common::theme::set_font_scale(settings.font_scale, cx);
-    // Under `system` the OS appearance is an input, so any override has to be
-    // gone before it is read — a forced appearance is what `effectiveAppearance`
-    // would otherwise report back.
-    if settings.appearance == AppearanceSetting::System {
-        sync_chrome(None, cx);
-    }
-    let system_is_dark = ThemeMode::from(
-        window
-            .as_ref()
-            .map(|w| w.appearance())
-            .unwrap_or_else(|| cx.window_appearance()),
-    )
-    .is_dark();
-    let now = local_now();
-    let phases =
-        if settings.tint == TimeOfDayTint::On || settings.appearance == AppearanceSetting::Auto {
-            current_phases(&now, cx)
-        } else {
-            // Nothing reads the sun: skip the zone/tzdb work entirely.
-            DayPhases::Clock
-        };
-    let (mode, character) = resolve(settings, system_is_dark, now.minutes, phases);
-    if settings.appearance != AppearanceSetting::System {
-        sync_chrome(Some(mode), cx);
-    }
-
-    {
-        let theme = Theme::global_mut(cx);
-        theme.light_theme = Rc::new(circadian_day(character, settings.font_scale));
-        theme.dark_theme = Rc::new(circadian_night(character, settings.font_scale));
-    }
-    Theme::change(mode, window, cx);
-    snapshot_ring_colors(cx);
-    if cx.has_global::<ThemeState>() {
-        cx.global_mut::<ThemeState>().applied = Some((mode, character));
-    }
-
-    // `Theme::change` refreshed the passed window (if any); reach the rest.
-    // Re-entrant update on the window we were dispatched inside fails
-    // harmlessly (it was already refreshed above).
-    for handle in cx.windows() {
-        handle.update(cx, |_, window, _| window.refresh()).ok();
-    }
-}
-
-/// Make the native window chrome — the traffic lights, the window border —
-/// match the palette on screen. AppKit draws them from the app's
-/// `NSAppearance`, so a Night palette under a light system (or Day under a
-/// dark one) left light-mode traffic lights on a dark page.
-///
-/// `None` clears the override and lets the windows follow the OS, which is
-/// what `system` wants and what keeps its live Light/Dark tracking working: a
-/// forced appearance stops windows reporting system changes, and is what the
-/// OS appearance would read back as. Every other setting ignores the OS, so it
-/// can force the resolved mode. Only a change is sent, so re-applying on the
-/// clock does not keep re-setting the app's appearance.
-fn sync_chrome(mode: Option<ThemeMode>, cx: &mut App) {
-    let wanted = mode.map(|m| {
-        if m.is_dark() {
-            gpui::WindowAppearance::Dark
-        } else {
-            gpui::WindowAppearance::Light
-        }
-    });
-    if cx.global::<ThemeState>().chrome != wanted {
-        cx.global_mut::<ThemeState>().chrome = wanted;
-        cx.set_window_appearance(wanted);
-    }
-}
-
-/// Test seam: the native window appearance currently forced on the app, or
-/// `None` while windows follow the OS. The platform half is a no-op under the
-/// test platform, so this is what can be asserted.
-#[doc(hidden)]
-pub fn chrome_override_for_test(cx: &App) -> Option<gpui::WindowAppearance> {
-    cx.global::<ThemeState>().chrome
-}
-
-pub use eidola_gui_common::theme::{INPUT_PY, button_label, font_scale, snapshot_ring_colors};
-
-/// Install the palettes for a specific (mode, character) pair, bypassing
-/// the settings + clock resolution. QA seam for the UI driver's `theme`
-/// command (and any test that wants to *see* a tinted palette) — production
-/// always routes through [`apply`].
-pub fn apply_fixed(mode: ThemeMode, character: LightCharacter, cx: &mut App) {
-    // Honor the current type scale so the driver's forced-palette previews and
-    // any test that wants to *see* a tinted palette also reflect a zoom.
-    let scale = font_scale(cx);
-    {
-        let theme = Theme::global_mut(cx);
-        theme.light_theme = Rc::new(circadian_day(character, scale));
-        theme.dark_theme = Rc::new(circadian_night(character, scale));
-    }
-    Theme::change(mode, None, cx);
-    if cx.has_global::<ThemeState>() {
-        sync_chrome(Some(mode), cx);
-    }
-    snapshot_ring_colors(cx);
-    for handle in cx.windows() {
-        handle.update(cx, |_, window, _| window.refresh()).ok();
-    }
-}
-
-/// Point the theme at the persisted settings: seed from the `ConfigStore`
-/// snapshot, re-apply whenever the config changes, and start the clock
-/// task that advances the palette across slot boundaries. Called once from
-/// `run()`; tests that never call this stay on the neutral install state.
-pub fn wire_config(config: &Entity<ConfigStore>, cx: &mut App) {
-    let read_settings = |store: &ConfigStore| {
-        store.state().map(|s| ThemeSettings {
-            appearance: s.appearance,
-            tint: s.time_of_day_tint,
-            character: s.light_character,
-            font_scale: s.font_scale,
-        })
-    };
-
-    if let Some(settings) = read_settings(config.read(cx)) {
-        set_settings(settings, cx);
-    }
-
-    // App-lifetime observation — nothing to cancel it against, so
-    // `.detach()` is sanctioned here (same rationale as the bus bridge).
-    cx.observe(config, move |config, cx| {
-        if let Some(settings) = read_settings(config.read(cx)) {
-            set_settings(settings, cx);
-        }
-    })
-    .detach();
-
-    start_clock(cx);
-}
-
-/// Start the clock task that advances the palette across slot boundaries:
-/// once a minute, re-resolve and re-apply if the (mode, character) pair moved
-/// to a new slot. Called once per process — by [`wire_config`], or by a host
-/// that drives the theme through [`set_settings`] instead of a `ConfigStore`.
-/// App-lifetime task — the same sanctioned `.detach()` as the config observer.
-pub fn start_clock(cx: &mut App) {
-    cx.spawn(async move |cx: &mut AsyncApp| {
-        loop {
-            cx.background_executor()
-                .timer(Duration::from_secs(60))
-                .await;
-            // The task dies with the executor at shutdown; `update` itself
-            // is infallible at our pin (same idiom as the bus bridge).
-            cx.update(reapply_if_slot_changed);
-        }
-    })
-    .detach();
-}
-
-/// The settings the theme is currently resolved from.
-pub fn settings(cx: &App) -> ThemeSettings {
-    cx.global::<ThemeState>().settings
-}
-
-/// Install new settings and re-apply if they changed. The production app
-/// reaches this through [`wire_config`]; a host without a `ConfigStore` calls
-/// it directly (after [`install`]).
-pub fn set_settings(settings: ThemeSettings, cx: &mut App) {
-    let state = cx.global_mut::<ThemeState>();
-    if state.settings != settings {
-        state.settings = settings;
-        apply(None, cx);
-    }
-}
-
-/// The clock tick: re-apply only when the resolved (mode, character) pair
-/// differs from what's on screen.
-fn reapply_if_slot_changed(cx: &mut App) {
-    let state = cx.global::<ThemeState>();
-    let settings = state.settings;
-    let applied = state.applied;
-    let system_is_dark = ThemeMode::from(cx.window_appearance()).is_dark();
-    let now = local_now();
-    let phases = current_phases(&now, cx);
-    if applied != Some(resolve(settings, system_is_dark, now.minutes, phases)) {
-        apply(None, cx);
-    }
-}
-
-fn load_fonts(cx: &App) {
-    // Idempotent at the gpui layer: re-adding the same family is a no-op
-    // beyond a small bookkeeping cost, so tests that build multiple `App`s
-    // (and therefore re-run `install`) don't need to guard.
-    if let Err(e) = eidola_theme::load_fonts(cx) {
-        // Don't panic the app over a font failure — fall back to the system
-        // UI font (which `ThemeConfig::font_family = None` resolves to).
-        eprintln!("eidola-gui: failed to register Newsreader fonts: {e}");
-    }
-}
-
-/// Subscribe a window to OS appearance changes so Light/Dark switches at the
-/// system level are picked up live. Call from inside the `cx.open_window`
-/// builder for each window we open. Routes through [`apply`], so a pinned
-/// `day`/`night`/`auto` appearance correctly ignores the OS flip.
-///
-/// On Linux/Wayland the theme flip is spawned onto the foreground executor
-/// rather than applied inline: gpui delivers appearance changes from inside
-/// the xdg-desktop-portal event callback, which holds the Wayland client's
-/// `RefCell` mutably (`gpui_linux` `wayland/client.rs`, `XDPEvent::
-/// WindowAppearance`); applying the theme there would mark windows dirty and
-/// the surrounding `update`'s effect flush would repaint synchronously, and
-/// the glyph paint path (`is_subpixel_rendering_supported`) re-borrows that
-/// same `RefCell` — "RefCell already mutably borrowed", a startup panic on
-/// GNOME, which pushes an initial color-scheme event on every launch. A
-/// spawned task runs on the next executor tick, outside the portal dispatch.
-/// (`cx.defer` is NOT sufficient: deferred callbacks run in the same effect
-/// flush, still inside the borrow.) Upstream fix would be gpui dropping the
-/// client borrow before invoking window callbacks; until then this stays.
-/// macOS has no such reentrancy, so it applies inline (no one-tick lag on the
-/// Light/Dark flip).
-pub fn observe_window_appearance(window: &mut Window) {
-    window
-        .observe_window_appearance(|window, cx| {
-            #[cfg(target_os = "macos")]
-            apply(Some(window), cx);
-
-            #[cfg(not(target_os = "macos"))]
-            {
-                let handle = window.window_handle();
-                cx.spawn(async move |cx| {
-                    handle
-                        .update(cx, |_, window, cx| {
-                            apply(Some(window), cx);
-                        })
-                        .ok();
-                })
-                .detach();
-            }
-        })
-        .detach();
 }

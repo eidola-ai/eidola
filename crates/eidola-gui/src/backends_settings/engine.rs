@@ -26,11 +26,12 @@ use gpui_component::{
 };
 
 use super::eidola::{measurement_summary, trust_warning_band};
-use super::{BackendsSettingsView, CaKind, copy_verb, quiet_verb, short_hash, trust_row};
+use super::{BackendsSettingsView, CaKind, copy_verb, quiet_verb, short_hash};
 use crate::i18n::msg;
 use crate::loadable::Loadable;
 use crate::probe::{Probe as _, readable};
-use crate::stores::config::{EngineControl, EngineWriteError};
+use crate::settings_kit::field_row;
+use crate::stores::config::{EngineWriteError, TrustControl};
 
 /// The focus key of the address row's value column.
 const URL_ROW_KEY: &str = "engine-url-row";
@@ -42,7 +43,7 @@ const MODEL_ROW_KEY: &str = "engine-model-row";
 const PINS_ROW_KEY: &str = "engine-pins-row";
 
 /// The focus key of one engine refusal band.
-fn band_key(control: EngineControl) -> String {
+fn band_key(control: TrustControl) -> String {
     format!("engine-error:{control:?}")
 }
 
@@ -75,6 +76,7 @@ impl BackendsSettingsView {
         let Some(id) = self.open_engine_id(cx) else {
             return;
         };
+        self.saving.remove(URL_ROW_KEY);
         let current = self
             .config
             .read(cx)
@@ -91,29 +93,36 @@ impl BackendsSettingsView {
 
     /// Save the edited address. Nothing typed, or the address already in use,
     /// writes nothing; a refused address keeps the editor with the refusal
-    /// beneath it. Answers whether the editor closed.
-    pub fn save_engine_url(&mut self, cx: &mut Context<Self>) -> bool {
+    /// beneath it.
+    pub fn save_engine_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.open_engine_id(cx) else {
-            return false;
+            return;
         };
         let value = self.base_url_state.read(cx).value().trim().to_string();
-        if value.is_empty() {
-            return false;
+        if value.is_empty() || self.saving.contains_key(URL_ROW_KEY) {
+            return;
         }
-        let current = self
+        let config = self.config.read(cx);
+        let in_use = config.settled()
+            && config
+                .engine_trust(&id)
+                .is_some_and(|t| t.base_url == value);
+        if in_use {
+            self.press_unmounting(URL_ROW_KEY, window, cx, |this, _, cx| {
+                this.editing_base_url = false;
+                cx.notify();
+                true
+            });
+            return;
+        }
+        let saved = self
             .config
-            .read(cx)
-            .engine_trust(&id)
-            .map(|t| t.base_url.clone());
-        if current.as_deref() == Some(value.as_str())
-            || self
-                .config
-                .update(cx, |c, cx| c.set_engine_address(&id, value, cx))
-        {
-            self.editing_base_url = false;
-        }
-        cx.notify();
-        !self.editing_base_url
+            .update(cx, |c, cx| c.set_engine_address(&id, value.clone(), cx));
+        self.close_once_saved(URL_ROW_KEY, saved, window, cx, move |this, _, cx| {
+            let unchanged = this.base_url_state.read(cx).value().trim() == value;
+            this.editing_base_url &= !unchanged;
+            unchanged
+        });
     }
 
     // -- The token -------------------------------------------------------------
@@ -131,6 +140,7 @@ impl BackendsSettingsView {
 
     /// Reveal the token field, empty, and focus it.
     pub fn begin_edit_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.saving.remove(TOKEN_ROW_KEY);
         self.token_state.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.focus(window, cx);
@@ -141,6 +151,7 @@ impl BackendsSettingsView {
 
     /// Hide the token field, emptying it.
     pub fn cancel_edit_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.saving.remove(TOKEN_ROW_KEY);
         self.token_state
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.editing_token = false;
@@ -150,25 +161,25 @@ impl BackendsSettingsView {
     /// Hand the typed token to the engine's row. **The field is emptied
     /// whatever the answer**, so the token stands nowhere in this window once
     /// it was submitted; a refusal keeps the field open (empty) with the
-    /// refusal beneath it. Answers whether the field closed.
-    pub fn save_engine_token(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// refusal beneath it.
+    pub fn save_engine_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.open_engine_id(cx) else {
-            return false;
+            return;
         };
         let token = self.token_state.read(cx).value().trim().to_string();
-        if token.is_empty() {
-            return false;
+        if token.is_empty() || self.saving.contains_key(TOKEN_ROW_KEY) {
+            return;
         }
         self.token_state
             .update(cx, |s, cx| s.set_value("", window, cx));
-        if self
+        let saved = self
             .config
-            .update(cx, |c, cx| c.set_engine_token(&id, token, cx))
-        {
-            self.editing_token = false;
-        }
-        cx.notify();
-        !self.editing_token
+            .update(cx, |c, cx| c.set_engine_token(&id, token, cx));
+        self.close_once_saved(TOKEN_ROW_KEY, saved, window, cx, |this, _, cx| {
+            let emptied = this.token_state.read(cx).value().is_empty();
+            this.editing_token &= !emptied;
+            emptied
+        });
     }
 
     /// Forget the engine's token.
@@ -206,6 +217,7 @@ impl BackendsSettingsView {
 
     /// Reveal the pin field and focus it.
     pub fn begin_add_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.saving.remove(PINS_ROW_KEY);
         self.adding_pin = true;
         self.pin_state.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
@@ -213,31 +225,33 @@ impl BackendsSettingsView {
 
     /// Hide the pin field without trusting anything.
     pub fn cancel_add_pin(&mut self, cx: &mut Context<Self>) {
+        self.saving.remove(PINS_ROW_KEY);
         self.adding_pin = false;
         cx.notify();
     }
 
     /// Trust the pasted pin. A refused one keeps the field, and what was
-    /// pasted, with the parser's words beneath it. Answers whether the field
-    /// closed.
-    pub fn submit_engine_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// pasted, with the parser's words beneath it.
+    pub fn submit_engine_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.open_engine_id(cx) else {
-            return false;
+            return;
         };
         let json = self.pin_state.read(cx).value().trim().to_string();
-        if json.is_empty() {
-            return false;
+        if json.is_empty() || self.saving.contains_key(PINS_ROW_KEY) {
+            return;
         }
-        if self
+        let saved = self
             .config
-            .update(cx, |c, cx| c.trust_engine_pin(&id, json, cx))
-        {
-            self.pin_state
+            .update(cx, |c, cx| c.trust_engine_pin(&id, json.clone(), cx));
+        self.close_once_saved(PINS_ROW_KEY, saved, window, cx, move |this, window, cx| {
+            if this.pin_state.read(cx).value().trim() != json {
+                return false;
+            }
+            this.pin_state
                 .update(cx, |s, cx| s.set_value("", window, cx));
-            self.adding_pin = false;
-        }
-        cx.notify();
-        !self.adding_pin
+            this.adding_pin = false;
+            true
+        });
     }
 
     /// Stop trusting one of the reader's own pins (by launch identity).
@@ -271,12 +285,13 @@ impl BackendsSettingsView {
     /// when the band held it.
     pub fn dismiss_engine_error(
         &mut self,
-        control: EngineControl,
+        control: TrustControl,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let held = self
-            .row_focus(&band_key(control), cx)
+            .row_focus
+            .slot(&band_key(control), cx)
             .contains_focused(window, cx);
         if let Some(id) = self.open_engine_id(cx) {
             self.config
@@ -297,7 +312,7 @@ impl BackendsSettingsView {
             "pins" => PINS_ROW_KEY,
             _ => return None,
         };
-        self.row_focus.borrow().get(key).cloned()
+        self.row_focus.get(key)
     }
 
     // -- Rendering ---------------------------------------------------------------
@@ -358,14 +373,14 @@ impl BackendsSettingsView {
                 msg::backends_eidola_root_ca(cx),
                 "root",
                 trust.hardware_root_ca_pem.as_deref(),
-                EngineControl::RootCa,
+                TrustControl::RootCa,
             ),
             (
                 CaKind::Intermediate,
                 msg::backends_eidola_intermediate_ca(cx),
                 "intermediate",
                 trust.hardware_intermediate_ca_pem.as_deref(),
-                EngineControl::IntermediateCa,
+                TrustControl::IntermediateCa,
             ),
         ] {
             out.push(self.ca_row(
@@ -389,7 +404,7 @@ impl BackendsSettingsView {
     fn engine_band(
         &self,
         backend: &BackendInfo,
-        control: EngineControl,
+        control: TrustControl,
         slug: &str,
         subject: SharedString,
         cx: &Context<Self>,
@@ -416,7 +431,7 @@ impl BackendsSettingsView {
         let theme = cx.theme();
         let label = msg::engines_url(cx);
         let mut value = v_flex()
-            .track_focus(&self.row_focus(URL_ROW_KEY, cx))
+            .track_focus(&self.row_focus.slot(URL_ROW_KEY, cx))
             .flex_1()
             .gap_1();
         if self.editing_base_url {
@@ -444,7 +459,7 @@ impl BackendsSettingsView {
                     msg::backends_save(cx),
                     msg::backends_cancel(cx),
                     URL_ROW_KEY,
-                    |this, _, cx| this.save_engine_url(cx),
+                    |this, window, cx| this.save_engine_url(window, cx),
                     |this, _, cx| {
                         this.cancel_edit_base_url(cx);
                         true
@@ -493,11 +508,11 @@ impl BackendsSettingsView {
                 );
         }
         if let Some(band) =
-            self.engine_band(backend, EngineControl::Address, "url", label.clone(), cx)
+            self.engine_band(backend, TrustControl::Address, "url", label.clone(), cx)
         {
             value = value.child(band);
         }
-        trust_row(label, cx, value).into_any_element()
+        field_row(label, cx, value).into_any_element()
     }
 
     /// The token: whether one is set — never the token — and the verbs that
@@ -516,7 +531,7 @@ impl BackendsSettingsView {
             msg::engines_token_unset(cx)
         };
         let mut value = v_flex()
-            .track_focus(&self.row_focus(TOKEN_ROW_KEY, cx))
+            .track_focus(&self.row_focus.slot(TOKEN_ROW_KEY, cx))
             .flex_1()
             .gap_1()
             .child(
@@ -615,11 +630,11 @@ impl BackendsSettingsView {
             value = value.child(verbs);
         }
         if let Some(band) =
-            self.engine_band(backend, EngineControl::Token, "token", label.clone(), cx)
+            self.engine_band(backend, TrustControl::Token, "token", label.clone(), cx)
         {
             value = value.child(band);
         }
-        trust_row(label, cx, value).into_any_element()
+        field_row(label, cx, value).into_any_element()
     }
 
     /// The model the engine serves, as the last check found it, and Check.
@@ -630,7 +645,7 @@ impl BackendsSettingsView {
         let checking = models.engine_checking(&backend.id);
         let cell = models.catalog(&backend.id).clone();
         let mut value = v_flex()
-            .track_focus(&self.row_focus(MODEL_ROW_KEY, cx))
+            .track_focus(&self.row_focus.slot(MODEL_ROW_KEY, cx))
             .flex_1()
             .gap_1();
         let status_node = |text: SharedString, value_text: Option<String>, color| {
@@ -717,7 +732,7 @@ impl BackendsSettingsView {
                 ),
             );
         }
-        trust_row(label, cx, value).into_any_element()
+        field_row(label, cx, value).into_any_element()
     }
 
     /// The measurements the engine is checked against, each with the weights
@@ -738,7 +753,7 @@ impl BackendsSettingsView {
             msg::engines_pins_build(cx, count)
         };
         let mut value = v_flex()
-            .track_focus(&self.row_focus(PINS_ROW_KEY, cx))
+            .track_focus(&self.row_focus.slot(PINS_ROW_KEY, cx))
             .flex_1()
             .gap_1()
             .child(
@@ -841,12 +856,11 @@ impl BackendsSettingsView {
                     cx,
                 ));
         }
-        if let Some(band) =
-            self.engine_band(backend, EngineControl::Pins, "pins", label.clone(), cx)
+        if let Some(band) = self.engine_band(backend, TrustControl::Pins, "pins", label.clone(), cx)
         {
             value = value.child(band);
         }
-        trust_row(label, cx, value).into_any_element()
+        field_row(label, cx, value).into_any_element()
     }
 
     /// One measurement: its launch identity, short (the whole pin travels by
@@ -990,11 +1004,10 @@ impl BackendsSettingsView {
         save_name: SharedString,
         cancel_name: SharedString,
         row_key: &'static str,
-        save: impl Fn(&mut Self, &mut Window, &mut Context<Self>) -> bool + 'static,
+        save: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cancel: impl Fn(&mut Self, &mut Window, &mut Context<Self>) -> bool + 'static,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let save = std::rc::Rc::new(save);
         let cancel = std::rc::Rc::new(cancel);
         h_flex()
             .gap_2()
@@ -1003,12 +1016,7 @@ impl BackendsSettingsView {
                 div()
                     .id(SharedString::from(format!("{id}-save-wrap")))
                     .probe(format!("{probe}/save"), gpui::Role::Button, save_name)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let save = save.clone();
-                        this.press_unmounting(row_key, window, cx, move |this, window, cx| {
-                            save(this, window, cx)
-                        })
-                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| save(this, window, cx)))
                     .child(
                         Button::new(SharedString::from(format!("{id}-save")))
                             .role(RoleOverride::Presentational)
@@ -1104,11 +1112,11 @@ fn check_refusal_text(error: &AppError, cx: &App) -> SharedString {
 
 /// A refused write's words: the token's shape and a refused pin in this
 /// detail's own sentences, anything else as the pane words a refusal.
-fn write_refusal_text(error: &EngineWriteError, control: EngineControl, cx: &App) -> SharedString {
+fn write_refusal_text(error: &EngineWriteError, control: TrustControl, cx: &App) -> SharedString {
     match error {
         EngineWriteError::TokenShape => msg::engines_token_refused_shape(cx),
         EngineWriteError::Refused(AppError::Config { message })
-            if control == EngineControl::Pins =>
+            if control == TrustControl::Pins =>
         {
             msg::engines_pins_refused(cx, message.clone())
         }

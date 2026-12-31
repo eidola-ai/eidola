@@ -98,7 +98,7 @@ elif [[ -n "$DEV_BACKEND" ]]; then
   cp "$CRATE/web/index.html" "$CRATE/web/app.css" "$CRATE/web/dev/boot.js" "$OUT/"
   # The palette follows the device's light/dark switch, untinted, so the UI tests' screenshots
   # show each palette whatever the hour.
-  python3 -c 'import json, sys; print(json.dumps({"base_url": sys.argv[1], "model": sys.argv[2], "appearance": "system", "tint": "off", "update_fixtures": sys.argv[3] or None, "eidola": json.load(open(sys.argv[4])) if sys.argv[4] else None}))' \
+  python3 -I -c 'import json, sys; print(json.dumps({"base_url": sys.argv[1], "model": sys.argv[2], "appearance": "system", "tint": "off", "update_fixtures": sys.argv[3] or None, "eidola": json.load(open(sys.argv[4])) if sys.argv[4] else None}))' \
     "$DEV_BACKEND" "$DEV_MODEL" "$DEV_UPDATE" "$DEV_EIDOLA" >"$OUT/dev-backend.json"
 else
   cp "$CRATE/web/index.html" "$CRATE/web/app.css" "$CRATE/web/boot.js" "$OUT/"

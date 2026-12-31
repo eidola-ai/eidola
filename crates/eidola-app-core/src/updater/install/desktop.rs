@@ -226,7 +226,7 @@ pub async fn prepare(
         releases_url,
         installed_version,
         pins,
-        &crate::updates::expected_claims(),
+        &crate::updater::claims::expected_claims(),
     )
     .await
     {
@@ -815,13 +815,13 @@ mod tests {
         release_arch().unwrap()
     }
 
-    /// An index and a schema-6 manifest for one release, and the evidence
+    /// An index and a schema-7 manifest for one release, and the evidence
     /// verification would hand back for them. `signed` publishes the macOS
     /// signature material.
     fn release(signed: bool) -> (ReleaseIndex, ReleaseEvidence) {
         let base = "https://example.invalid/download/v0.1.1";
         let mut index = serde_json::json!({
-            "schema_version": 5,
+            "schema_version": 6,
             "version": "0.1.1",
             "git_commit": "c".repeat(40),
             "git_tag": "v0.1.1",
@@ -840,7 +840,7 @@ mod tests {
         }
         let index: ReleaseIndex = serde_json::from_value(index).unwrap();
         let manifest = serde_json::to_vec(&serde_json::json!({
-            "schema_version": 6,
+            "schema_version": 7,
             "artifacts": {
                 MAC_UNSIGNED_ZIP_KEY: {"type": "file", "platform": "darwin/universal", "sha256": format!("sha256:{ZIP}")},
                 format!("eidola-gui-linux-deb-{}", arch()): {"type": "file", "sha256": format!("sha256:{DEB}")},

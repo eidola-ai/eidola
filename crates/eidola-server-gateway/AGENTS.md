@@ -39,7 +39,7 @@ Every change to credentials, issuance, spends, refunds, recovery, pricing, or bi
 
 - **Catalog & pins:** `models/` and `releases/trust/engine-enclaves.json` bind 1:1 by weights hash in `build.rs` (checked offline against engine configs, `releases/trust/cvm-releases/`, and Sigstore-verified `releases/trust/platform-endorsements/`). Resolve `tag`, `tag@sha256:<hex>`, or `sha256:<hex>` at the edge.
 - **Routing (`src/engine_router/`):** `engine_placement` is availability only; each upstream uses a per-model `tinfoil-verifier` client, `/healthz` + `/v1/engine/info` probe, local breaker, and HRW `cache_key` affinity (scrubbed, never serialized). Rollout: engines → gateway → clients → shift → retire.
-- **Legacy artifact key:** Image is `ghcr.io/eidola-ai/eidola-server-gateway`, but bake targets (`server`/`ci-server`) and `artifact-manifest.json` key stay `eidola-server` (two-release rotation, `releases/README.md`).
+- **Legacy artifact key:** Image is `ghcr.io/eidola-ai/eidola-server-gateway`, but its `artifact-manifest.json` key stays `eidola-server` (two-release rotation, `releases/README.md`); `releases/artifacts.json` maps it to its bake target.
 
 ## Environment & commands
 

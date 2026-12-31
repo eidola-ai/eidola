@@ -1978,7 +1978,7 @@ impl RecordView {
         if let Some(m) = e.model.as_deref() {
             sub_parts.push(m.to_string().into());
         }
-        if let Some(t) = e.action_type.as_deref() {
+        if let Some(t) = e.action_type {
             sub_parts.push(t.to_string().into());
         }
         match (e.space_title.as_deref(), e.space_id.as_deref()) {

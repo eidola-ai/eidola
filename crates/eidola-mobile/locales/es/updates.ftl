@@ -1,19 +1,8 @@
-# Updates (Spanish). See the English source for what each message is.
-updates-title = Actualizaciones
-updates-checking = Buscando actualizaciones…
-updates-checking-short = Comprobando…
 updates-check = Comprobar ahora
-updates-up-to-date = Eidola está al día.
-updates-latest = Última versión publicada: v{ $version }
-updates-no-latest = Aún no hay ninguna versión marcada como la última.
-updates-unbundled = Ha salido Eidola v{ $version }, pero no incluye la app para teléfonos.
-updates-unbundled-note = Esta app se queda en su versión hasta que se publique una que la incluya.
 updates-available = Eidola v{ $version } está disponible.
 updates-verified = Verificada con la raíz de confianza integrada en esta app.
 updates-attested-by = Atestiguada por { $names } · Manifiesto firmado por el flujo de publicación · Rekor { $logs }
 updates-unaffirmed = { $name } no suscribió una afirmación exigida.
-updates-signed-note = Nota firmada
-updates-no-note = No se incluyó ninguna nota.
 updates-insufficient = Autoactualización bloqueada. No hay suficientes atestaciones completas: { $complete } de las { $required } exigidas.
 updates-attested-by-none = No la atestigua nadie en quien esta app confíe por su nombre.
 updates-released = Publicada
@@ -28,12 +17,10 @@ updates-claims-changed-note = La firma de la versión es auténtica, pero lo que
 updates-claims-matching = Coinciden { $matching } de { $total } afirmaciones esperadas del manifiesto.
 updates-claim-expected = Esperado: { $value }
 updates-claim-attested = Atestiguado: { $value }
-updates-claim-absent = ausente
 updates-accept-claims = Tratar como actualización
 updates-claims-accepted = Sus afirmaciones difieren de lo que espera esta app; elegiste tratarla como una actualización.
 updates-unverifiable = Advertencia de seguridad: la versión marcada como la última no se pudo verificar.
 updates-unverifiable-note = Puede ser una versión falsa o un canal de actualización comprometido. Eidola no la ofrecerá.
-updates-check-failed = No se pudo comprobar si hay actualizaciones (¿sin conexión?).
 updates-section-running = En ejecución
 updates-app-version = Esta app
 updates-serving = Paquete en ejecución, según el shell
@@ -49,7 +36,4 @@ updates-revert-note = La app siempre puede volver a la versión que lleva integr
 updates-reverting = Volviendo…
 updates-revert-failed = No se pudo volver. { $reason }
 
-# Every verified intermediate release is listed, oldest first.
-updates-skipped-versions = Versiones verificadas omitidas: { $versions }
-updates-checkpoint = Instala esta versión antes de continuar con versiones más recientes.
 updates-check-detail = Detalles: «{ $reason }»

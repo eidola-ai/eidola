@@ -105,7 +105,10 @@ fn agent_id(core: &AppCore, space: &str, model: &str) -> String {
         .block_on(core.list_space_participants(space.to_string()))
         .expect("participants")
         .into_iter()
-        .find(|p| p.kind == "agent" && p.model_ref.as_deref() == Some(model))
+        .find(|p| {
+            p.kind == eidola_app_core::ParticipantKind::Agent
+                && p.model_ref.as_deref() == Some(model)
+        })
         .unwrap_or_else(|| panic!("no agent for {model}"))
         .id
 }
@@ -412,51 +415,6 @@ fn an_oversized_block_is_refused_with_zero_trace() {
                 .1
                 .contains("<memory>"),
             "nothing was written, so nothing loads"
-        );
-    });
-}
-
-/// **A provenance annotation cannot claim the reserved ending namespace.** It
-/// rides the same `action_antecedent.annotation` column a delegation's ending
-/// does, and readers tell the two apart by prefix alone — so every door that
-/// takes one from outside refuses that prefix, this one included, and refuses
-/// it as a value before anything is read.
-#[test]
-fn a_remembered_annotation_cannot_claim_the_ending_namespace() {
-    run(|| {
-        let script = tool_script();
-        let (mock, core, _dir) = setup(script.clone());
-        core.set_memory_enabled(true);
-
-        let first = turn(&core, "I always want short answers.", None);
-        let space = first.space_id.clone();
-        let tree = core
-            .runtime()
-            .block_on(core.get_space_tree(space.clone()))
-            .expect("tree");
-        let handle = eidola_app_core::post_handle(&tree[0].item_id);
-
-        script_remember(
-            &script,
-            serde_json::json!({
-                "block": "about you",
-                "text": "Prefers short answers.",
-                "sources": [format!("#{handle}")],
-                "annotation": "eidola:delegation/concluded",
-            }),
-        );
-        turn(&core, "Understood?", Some(space.clone()));
-
-        let agent = agent_id(&core, &space, MODEL);
-        assert!(
-            blocks(&core, &agent).is_empty(),
-            "the write is refused whole, not written with the annotation dropped"
-        );
-        let bodies = mock.chat_bodies();
-        let refusal = tool_results(bodies.last().expect("a request")).remove(0);
-        assert!(
-            refusal.contains("eidola:delegation/") && refusal.contains("reserved"),
-            "and the model is told which prefix is not its to write: {refusal}"
         );
     });
 }

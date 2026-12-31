@@ -21,15 +21,14 @@ use eidola_app_core::{CheckoutMint, PortalMint, SubscriptionState};
 use gpui::{
     App, AppContext, AsyncApp, ClipboardItem, Context, Entity, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    WeakEntity, Window, div, prelude::FluentBuilder, text,
+    WeakEntity, Window, div, prelude::FluentBuilder,
 };
 use gpui_component::RoleOverride;
 use gpui_component::{
-    ActiveTheme, IconName, Sizable, StyledExt,
+    ActiveTheme, IconName, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputEvent, InputState},
-    label::Label,
     v_flex,
 };
 
@@ -39,8 +38,10 @@ use crate::i18n::fmt::{self, Future};
 use crate::i18n::msg;
 use crate::loadable::Loadable;
 use crate::onboarding::{CheckoutFailure, checkout_error_copy};
+use crate::participants::error_banner;
 use crate::plans::{self, format_credits};
 use crate::probe::Probe as _;
+use crate::settings_kit::section_header;
 use crate::stores::{AccountStore, BackendsStore, ConfigStore};
 
 /// The probe names of the two credential fields, which also name their copy
@@ -562,7 +563,7 @@ impl Render for AccountView {
         // acceptance in flight or refused.
         let terms_documents = account.terms(&backend).clone();
         let terms_error = account.terms(&backend).error().map(words);
-        let accepting = account.acceptance(&backend).is_loading();
+        let accepting = account.accepting(&backend);
         let acceptance_error = account.acceptance(&backend).error().map(words);
         // Only an answered *and* affirmative read filters the plans. An
         // unanswered or failed one leaves every plan offered: the server is
@@ -1442,15 +1443,6 @@ fn account_credential_input(
         )
 }
 
-fn section_header(label: SharedString, cx: &gpui::App) -> impl IntoElement {
-    let theme = cx.theme();
-    div()
-        .text_color(theme.muted_foreground)
-        .text_sm()
-        .font_medium()
-        .child(text!(id = label.clone(), label))
-}
-
 /// A terms document's published title.
 fn terms_document_name(document: &str, cx: &App) -> SharedString {
     match document {
@@ -1633,16 +1625,4 @@ fn terms_notice(
         );
     }
     col
-}
-
-fn error_banner(message: SharedString, cx: &gpui::App) -> impl IntoElement {
-    let theme = cx.theme();
-    h_flex()
-        .gap_2()
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .bg(theme.danger.opacity(0.08))
-        .text_color(theme.danger)
-        .child(Label::new(message))
 }

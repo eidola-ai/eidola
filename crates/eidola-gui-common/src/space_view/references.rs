@@ -32,6 +32,7 @@
 //! through any of these surfaces — the structural reply is the thread, not an
 //! annotation on it.
 
+use eidola_app_core::ParticipantKind;
 use std::ops::Range;
 
 use gpui::{
@@ -2208,7 +2209,7 @@ impl SpaceView {
     /// persisted (Codex review, PR #292). For an ordinary name the pass is
     /// identity, which is why it can be applied unconditionally to the kind
     /// rather than guessed at per label. The kind is the rail's reading of the
-    /// gutter's `role == "assistant"`: an agent authors inferences.
+    /// gutter's `role == PostRole::Assistant`: an agent authors inferences.
     ///
     /// **[`elsewhere`] only when nothing names anyone.** A per-space override of
     /// `''` is "override to empty" under the schema's NULL-inherits rule, so an
@@ -2222,7 +2223,7 @@ impl SpaceView {
     ) -> SharedString {
         self.author_byline(
             &reference.antecedent_action_id,
-            &reference.antecedent_author_kind,
+            reference.antecedent_author_kind,
             &reference.antecedent_author_label,
             cx,
         )
@@ -2234,7 +2235,7 @@ impl SpaceView {
     fn draft_reference_byline(&self, r: &super::PendingReference, cx: &gpui::App) -> SharedString {
         let action_id = &r.spec.antecedent_action_id;
         match &r.author {
-            Some((kind, label)) => self.author_byline(action_id, kind, label, cx),
+            Some((kind, label)) => self.author_byline(action_id, *kind, label, cx),
             None => self
                 .posts
                 .iter()
@@ -2248,7 +2249,7 @@ impl SpaceView {
     pub(crate) fn author_byline(
         &self,
         action_id: &str,
-        kind: &str,
+        kind: ParticipantKind,
         label: &str,
         cx: &gpui::App,
     ) -> SharedString {
@@ -2259,7 +2260,7 @@ impl SpaceView {
             .filter(|byline| !byline.trim().is_empty())
             .or_else(|| {
                 Author::of(kind, label).name(cx).map(|byline| {
-                    if kind == "agent" {
+                    if kind == ParticipantKind::Agent {
                         self.model_display(&byline, cx).0
                     } else {
                         byline
@@ -2732,9 +2733,9 @@ impl SpaceView {
             .as_deref()
             .map(str::trim)
             .filter(|t| !t.is_empty());
-        match Author::of(&reference.author_kind, &reference.author_label).name(cx) {
+        match Author::of(reference.author_kind, &reference.author_label).name(cx) {
             Some(byline) => {
-                let byline = if reference.author_kind == "agent" {
+                let byline = if reference.author_kind == ParticipantKind::Agent {
                     self.model_display(&byline, cx).0
                 } else {
                     byline

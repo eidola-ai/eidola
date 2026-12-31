@@ -31,9 +31,12 @@ pub mod search;
 pub mod socks;
 pub mod spend_queue;
 pub mod storage;
+mod stored;
 pub mod subspace_driver;
 pub mod subspaces;
 pub mod summaries;
+#[doc(hidden)]
+pub mod test_seams;
 pub mod tools;
 pub mod tor;
 pub mod transport;
@@ -44,6 +47,7 @@ pub mod utility;
 pub mod wallet_expiry;
 mod whole_answer;
 
+use crate::test_seams::Window;
 use rt::{SystemTime, UNIX_EPOCH};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -56,7 +60,9 @@ use anonymous_credits::p384::{
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use eidola_common::engine_protocol::ContinueField;
-use eidola_common::issuer_calendar::{ISSUER_CALENDAR, IssuerCalendar, rfc3339_utc};
+#[cfg(any(test, not(feature = "test-support")))]
+use eidola_common::issuer_calendar::ISSUER_CALENDAR;
+use eidola_common::issuer_calendar::{IssuerCalendar, rfc3339_utc};
 use eidola_common::spend_credentials::ACT_L;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -89,6 +95,7 @@ pub use socks::{
     SocksProxyInfo,
 };
 pub use spend_queue::{FundingTimings, TimingSummary};
+pub use stored::{ActionStatus, ActionType, ParticipantKind, ParticipantSource};
 pub use subspace_driver::{
     ANCHOR_WAIT_GRACE, DelegationEnd, DelegationFailure, MAX_ATTEMPTS_PER_TAIL,
     MAX_CONCURRENT_WALKS, MAX_DELEGATION_TURNS,
@@ -326,8 +333,8 @@ impl MeasurementInfo {
 pub struct ParticipantInfo {
     pub id: String,
     pub scope: String,
-    pub source: String,
-    pub kind: String,
+    pub source: ParticipantSource,
+    pub kind: ParticipantKind,
     pub label: String,
     pub model_ref: Option<String>,
     /// What the user should be told about `model_ref` in this space
@@ -346,7 +353,7 @@ pub struct ParticipantInfo {
     /// a fresh random one per request. The participant's own setting: a
     /// referenced global's is the global's, with no override here.
     pub seed: Option<u32>,
-    /// For a **referenced global** (`source == "referenced"`), the global's own
+    /// For a **referenced global** (`source == ParticipantSource::Referenced`), the global's own
     /// config plus the raw per-membership overrides, so a GUI can render and
     /// edit the "edit everywhere" vs "override here" fork honestly. `None` for
     /// owned (`space`-scoped) participants, which have no override layer.
@@ -381,12 +388,12 @@ impl ParticipantInfo {
             scope: r.scope,
             source: r.source,
             kind: r.kind,
-            label: r.label,
-            model_ref: r.model_ref,
+            label: r.persona.label,
+            model_ref: r.persona.model_ref,
             model_notices: Vec::new(),
-            system_prompt: r.system_prompt,
-            notify_policy: r.notify_policy,
-            reasoning_effort: r.reasoning_effort,
+            system_prompt: r.persona.system_prompt,
+            notify_policy: r.persona.notify_policy,
+            reasoning_effort: r.persona.reasoning_effort,
             role: r.role,
             seed: r.seed,
             reference: None,
@@ -397,14 +404,14 @@ impl ParticipantInfo {
         Self {
             id: r.id,
             scope: r.scope,
-            source: "owned".to_string(),
+            source: ParticipantSource::Owned,
             kind: r.kind,
-            label: r.label,
-            model_ref: r.model_ref,
+            label: r.persona.label,
+            model_ref: r.persona.model_ref,
             model_notices: Vec::new(),
-            system_prompt: r.system_prompt,
-            notify_policy: r.notify_policy,
-            reasoning_effort: r.reasoning_effort,
+            system_prompt: r.persona.system_prompt,
+            notify_policy: r.persona.notify_policy,
+            reasoning_effort: r.persona.reasoning_effort,
             role: r.role,
             seed: r.seed,
             reference: None,
@@ -632,7 +639,7 @@ pub struct SpaceTemplateInfo {
 #[derive(Clone, Debug)]
 pub struct TemplateReferencedParticipant {
     pub id: String,
-    pub kind: String,
+    pub kind: ParticipantKind,
     pub label: String,
     pub model_ref: Option<String>,
     /// The effective system prompt (`COALESCE(override, base)`) — carried, not
@@ -661,11 +668,11 @@ impl TemplateParticipantInfo {
     fn from_owned(r: db::ParticipantRow) -> Self {
         Self {
             id: r.id,
-            label: r.label,
-            model_ref: r.model_ref,
-            system_prompt: r.system_prompt,
-            notify_policy: r.notify_policy,
-            reasoning_effort: r.reasoning_effort,
+            label: r.persona.label,
+            model_ref: r.persona.model_ref,
+            system_prompt: r.persona.system_prompt,
+            notify_policy: r.persona.notify_policy,
+            reasoning_effort: r.persona.reasoning_effort,
         }
     }
 }
@@ -679,10 +686,6 @@ pub struct NewTemplateParticipant {
     pub notify_policy: String,
     pub reasoning_effort: Option<ReasoningEffort>,
 }
-
-/// A validated, normalized template participant input:
-/// `(label, model_ref, system_prompt, notify_policy, reasoning_effort)`.
-type ValidatedTemplateParticipant = db::TemplateParticipantInput;
 
 /// A participant's seed as a person types it: blank (spaces aside) for none,
 /// or a whole number from 0 to [`MAX_PARTICIPANT_SEED`] in decimal digits.
@@ -756,6 +759,27 @@ fn validate_persona(
             }
             seed => seed,
         },
+    })
+}
+
+/// A new agent's persona, from its checked `label` and the rest as supplied:
+/// a blank model or prompt is none, a blank notify policy is the default.
+fn new_persona(
+    label: String,
+    model_ref: Option<&str>,
+    system_prompt: Option<&str>,
+    notify_policy: &str,
+    reasoning_effort: Option<ReasoningEffort>,
+) -> Result<db::Persona, AppError> {
+    Ok(db::Persona {
+        label,
+        model_ref: model_ref
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        system_prompt: system_prompt.filter(|s| !s.is_empty()).map(str::to_string),
+        notify_policy: notify_policy_or_default(notify_policy)?,
+        reasoning_effort,
     })
 }
 
@@ -1371,17 +1395,36 @@ pub struct SpaceParent {
     pub title: Option<String>,
 }
 
+/// Whose words a message is shown as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostRole {
+    User,
+    Assistant,
+    /// Nobody's: it stands for a failure.
+    Error,
+}
+
+impl PostRole {
+    /// The role as a chat request names it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::Error => "error",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SpaceMessage {
-    pub role: String,
+    pub role: PostRole,
     pub content: String,
 }
 
 /// The participant rendered in a post's gutter byline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PostParticipant {
-    /// `human` | `agent` | `tool` | `system`.
-    pub kind: String,
+    pub kind: ParticipantKind,
     /// Display label (e.g. "user", a model name, a tool name).
     pub label: String,
 }
@@ -1422,14 +1465,7 @@ pub struct PostReference {
     /// Quoted byte range within that block's `text_content`, if a quote.
     pub range_start: Option<i64>,
     pub range_end: Option<i64>,
-    /// The **person's note** about this quote, and only that.
-    ///
-    /// The stored column holds either a note somebody wrote or a machine token
-    /// the turn machinery wrote (a delegation's ending — see
-    /// [`Self::delegation_end`]), and the two are split here rather than left
-    /// for each reader to tell apart: a surface that rendered this field
-    /// straight would print `eidola:delegation/…` at a person. `None` when
-    /// there is no note, which includes every edge whose annotation is a token.
+    /// The note its author wrote about this quote.
     pub annotation: Option<String>,
     /// How the delegated conversation this passage came from stopped, when this
     /// edge is a delegation's report.
@@ -1438,7 +1474,8 @@ pub struct PostReference {
     /// presentation layer's to write: what app-core persists is read as-is in
     /// every language, so the ending is stored as a token and handed over as a
     /// value (the same layering `AppError` variants cross on). `None` for every
-    /// ordinary quote.
+    /// ordinary quote. No caller can supply one: a [`ReferenceSpec`] has no
+    /// field for it.
     pub delegation_end: Option<subspace_driver::DelegationEnd>,
     /// The quoted markdown, resolved from the referenced block's text by
     /// [`quote_snippet`]. `None` for range-less backlinks or when the stored
@@ -1463,7 +1500,7 @@ pub struct PostReference {
     /// a state that really occurs), and any rule it invents will disagree with
     /// the one its own gutter applies to a post it *can* see — which is the
     /// same author, named twice, in one window.
-    pub antecedent_author_kind: String,
+    pub antecedent_author_kind: ParticipantKind,
 }
 
 /// A reference to attach to a new post (the write-side twin of
@@ -1557,6 +1594,8 @@ pub(crate) struct AttachedReference {
     pub(crate) ordinal: i64,
     pub(crate) origin: AttachmentOrigin,
     pub(crate) spec: ReferenceSpec,
+    /// How the delegated conversation stopped, on a delegation's report.
+    pub(crate) delegation_end: Option<DelegationEnd>,
     /// How the **source** space names the quoted post's author.
     ///
     /// Carried rather than looked up because a cross-space passage cannot be
@@ -1606,7 +1645,7 @@ pub struct IncomingReference {
     /// — `human`, `agent`, `system`. The label is not renderable on its own
     /// (an unnamed author's fallback depends entirely on the kind), so the two
     /// travel together.
-    pub author_kind: String,
+    pub author_kind: ParticipantKind,
     /// The referring space's title; `None` for a conversation never named.
     ///
     /// **An author does not identify a post.** The same participant can quote
@@ -1753,8 +1792,8 @@ fn assemble_post_traces(rows: Vec<db::TraceActionRow>) -> Vec<PostTrace> {
             }
         });
 
-        match row.action_type.as_str() {
-            "tool_call" => {
+        match row.action_type {
+            ActionType::ToolCall => {
                 for block in row.blocks.iter().filter(|b| b.block_type == "tool_use") {
                     let call_id = block.tool_call_id.clone().unwrap_or_default();
                     pending.insert((key.clone(), call_id.clone()), group.entries.len());
@@ -1768,7 +1807,7 @@ fn assemble_post_traces(rows: Vec<db::TraceActionRow>) -> Vec<PostTrace> {
                     });
                 }
             }
-            "tool_result" => {
+            ActionType::ToolResult => {
                 for block in row.blocks.iter().filter(|b| b.block_type == "tool_result") {
                     let call_id = block.tool_call_id.clone().unwrap_or_default();
                     let Some(&at) = pending.get(&(key.clone(), call_id)) else {
@@ -1779,7 +1818,7 @@ fn assemble_post_traces(rows: Vec<db::TraceActionRow>) -> Vec<PostTrace> {
                     }
                 }
             }
-            "decision" => {
+            ActionType::Decision => {
                 let reason = row
                     .blocks
                     .iter()
@@ -1820,8 +1859,7 @@ pub struct PostNode {
     /// superseded generation.
     pub parent_action_id: Option<String>,
     pub participant: PostParticipant,
-    /// `user_input` | `inference` | … (the post's action type).
-    pub action_type: String,
+    pub action_type: ActionType,
     /// Derived 0-based generation number of the current tip.
     pub generation: i64,
     /// Total number of generations of this item (`>= 1`); drives the 5.4
@@ -2223,7 +2261,7 @@ pub struct SpendTrailEntry {
     pub duration_ms: Option<i64>,
     pub attempt_number: i64,
     pub action_id: Option<String>,
-    pub action_type: Option<String>,
+    pub action_type: Option<ActionType>,
     pub model: Option<String>,
     pub credits_consumed: Option<i64>,
     pub intent: Option<String>,
@@ -2898,10 +2936,6 @@ struct Inner {
     account_setups: tokio::sync::Mutex<std::collections::HashMap<String, accounts::AccountSetup>>,
     /// Where [`AppCore::account_setup_ticket`] counts from.
     account_setup_tickets: std::sync::atomic::AtomicU64,
-    /// A refresh to stop between its two reads, for a test that stands a
-    /// write in that gap ([`AppCore::test_pause_next_registry_refresh`]).
-    #[cfg(feature = "test-support")]
-    registry_pause: Mutex<Option<accounts::RefreshPause>>,
     /// The registry as this process last committed it, for the synchronous
     /// readers ([`accounts::RegistryMirror`]).
     registry: std::sync::RwLock<accounts::RegistryMirror>,
@@ -3012,11 +3046,6 @@ struct Inner {
     /// belongs to them (`backends::Inner::lock_backend_config`). Keyed by
     /// backend id, so unrelated backends never wait on each other.
     backend_config_gates: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Test-only pause between a backend configuration write and the cleanup
-    /// that belongs to it (see `backends::Inner::retire_engines_for`), so a
-    /// test can drive a second configuration write into that window.
-    #[cfg(feature = "test-support")]
-    backend_config_pause: Mutex<Option<std::time::Duration>>,
     /// Whether this process drives agent-spawned sub-spaces (see
     /// [`AppCore::start_subspace_driver`]). **Off by default**, like every
     /// other agentic capability here: a room with no window still takes real,
@@ -3064,110 +3093,10 @@ struct Inner {
     /// `subspace_driver::ANCHOR_WAIT_GRACE`. Only a test moves it — waiting ten
     /// real minutes is not the behaviour worth exercising.
     anchor_wait_grace_ms: std::sync::atomic::AtomicU64,
-    /// Test-only rendezvous inside the anchor window — the few instructions
-    /// between a room registering itself against its parent and asking whether
-    /// that parent has answered. A lost wake-up lives or dies on the *order* of
-    /// those two, and order is not something a test can observe from outside:
-    /// this lets one stop the walk in the window, commit the answer, and let it
-    /// go, which is the interleaving the ordering exists to survive. Compiled
-    /// out of release builds with the rest of the `test-support` seam.
-    #[cfg(feature = "test-support")]
-    anchor_window:
-        Mutex<Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
-    /// Test-only rendezvous **inside a walk**, once, after its first driven
-    /// turn. The interleaving that matters there is a post arriving in the room
-    /// while the driver is working in it, early enough that the driver writes
-    /// something newer afterwards — which is precisely what makes it invisible
-    /// to any later look at "the tail". Same shape and same reason as
-    /// [`Inner::anchor_window`].
-    #[cfg(feature = "test-support")]
-    cascade_window:
-        Mutex<Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
-    /// Test-only rendezvous **between a walk's reads**, after it has read the
-    /// room's last post and before it has decided anything from it. That is
-    /// where a post used to fall between two stools — too late for the tail,
-    /// too early for the refill's window — so it is where a test has to be able
-    /// to put one. Same shape and same reason as [`Inner::anchor_window`].
-    #[cfg(feature = "test-support")]
-    entry_window:
-        Mutex<Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
-    /// Test-only rendezvous **immediately before a mechanical report
-    /// persists**, after the model request has returned and before the
-    /// generation is committed. A regen of a finding or of the attach
-    /// target, or an archival of the delegated room, that lands while that
-    /// request is in flight is what persist-time revalidation exists to
-    /// survive; this is how a test stages them. Same shape as
-    /// [`Inner::anchor_window`].
-    #[cfg(feature = "test-support")]
-    persist_window:
-        Mutex<Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
-    /// Test-only rendezvous **immediately before a regeneration claims its
-    /// item**, after the target has been resolved and the space's gate has
-    /// passed. Whether the claim actually prevents a paid duplicate turns on
-    /// what is read on each side of it, and that is not observable from
-    /// outside: this lets one stop a regeneration in the window, run another
-    /// one of the same post to completion, and let the first go. Same shape and
-    /// same reason as [`Inner::anchor_window`].
-    #[cfg(feature = "test-support")]
-    claim_window:
-        Mutex<Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
-    /// Test-only rendezvous **between a proxied request's settings snapshot
-    /// and the read that authorizes it**. A backend removed and re-added in
-    /// that gap keeps its id and loses its exposure, so what the authorization
-    /// is *about* is the thing that can change — and the gap is a whole
-    /// request's latency wide, which no test can hit by racing. Same shape and
-    /// same reason as [`Inner::anchor_window`].
-    #[cfg(feature = "test-support")]
-    proxy_resolve_window:
-        Mutex<Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
-    /// Test-only rendezvous **between the read that authorized a proxy action
-    /// and the action it permits** — an engine start, or a catalog scan. The
-    /// resolve window above stages what happens when the row moves *before*
-    /// the authorizing read; this stages the other side of that read, where the
-    /// caller already holds an authorized incarnation and the id behind it is
-    /// replaced. Only an action taken on the row it was handed can tell the two
-    /// apart, and the gap is again far too wide to race. Same shape and same
-    /// reason as [`Inner::anchor_window`].
-    #[cfg(feature = "test-support")]
-    proxy_authorized_window:
-        Mutex<Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
-    /// Test-only fault: the next keyed proxied send cannot be given a client,
-    /// as when its pooled one may not carry it and a fresh one cannot be
-    /// built. Taken by `ready_keyed_client`, so the failure lands after the
-    /// hold and before anything is sent.
-    #[cfg(feature = "test-support")]
-    proxy_client_fault: std::sync::atomic::AtomicBool,
-    /// Test-only fault: how many more of a turn's sends go out before one
-    /// fails as a request that never left; negative when disarmed. Taken by
-    /// `TurnPrep::send`, after the request is built and its client chosen.
-    #[cfg(feature = "test-support")]
-    unsent_send_fault: std::sync::atomic::AtomicI64,
     /// Space ids established not to be live delegated rooms — the driver's
     /// negative cache. Sound because neither `parent_space_id` nor archival can
     /// turn back (see `Inner::is_ordinary_space`).
     ordinary_spaces: Mutex<std::collections::HashSet<String>>,
-    /// How many upcoming plans should fail, the way a transient store error
-    /// would — the seam behind a planner failure becoming a reported ending
-    /// (see [`Inner::plan_walk`]). Set only by
-    /// [`AppCore::test_fail_next_plans`].
-    #[cfg(feature = "test-support")]
-    plan_faults: std::sync::atomic::AtomicU32,
-    /// How many upcoming live-room enumerations should fail, the way a
-    /// transient store error would — the seam behind the sweep's retry (see
-    /// `Inner::rearm_live_subspaces`). Set only by
-    /// [`AppCore::test_fail_next_subspace_enumerations`].
-    #[cfg(feature = "test-support")]
-    enumeration_faults: std::sync::atomic::AtomicU32,
-    /// The pauses failed live-room enumerations have waited, in order. Read
-    /// only by [`AppCore::test_subspace_enumeration_pauses`].
-    #[cfg(feature = "test-support")]
-    enumeration_pauses: Mutex<Vec<std::time::Duration>>,
-    /// How many upcoming anchor lookups should fail after the wait has been
-    /// registered — the seam behind a spent meter that has nothing to
-    /// deliver (see `Inner::drive_subspace`). Set only by
-    /// [`AppCore::test_fail_next_anchor_lookups`].
-    #[cfg(feature = "test-support")]
-    anchor_lookup_faults: std::sync::atomic::AtomicU32,
     /// Serializes background branch-summary passes (see [`summaries`]). One
     /// pass at a time, and each re-reads the cache inside the gate, so a burst
     /// of posts collapses into one generation per branch.
@@ -3176,16 +3105,6 @@ struct Inner {
     /// recheck the row under this gate; archival holds the writer through commit
     /// and process-record cleanup. No database transaction spans network I/O.
     space_lifecycle: tokio::sync::RwLock<()>,
-    #[cfg(feature = "test-support")]
-    summary_headers_timeout_ms: std::sync::atomic::AtomicU64,
-    /// Test-only pauses around summary request admission and after headers,
-    /// while the response still needs to be read and its spend settled.
-    #[cfg(feature = "test-support")]
-    summary_request_window:
-        Mutex<Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
-    #[cfg(feature = "test-support")]
-    summary_response_window:
-        Mutex<Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
     /// Space id → the most recent summary trigger's timestamp: the trailing
     /// debounce that keeps an exchange (the post, then the answer it draws)
     /// from summarizing the same branch twice.
@@ -3216,7 +3135,7 @@ struct Inner {
     tool_incapable_models: std::sync::RwLock<std::collections::HashSet<ToolEndpoint>>,
     /// Test-only HTTP client override. When `Some`, [`Inner::build_client`]
     /// returns a clone of this client *instead of* constructing the
-    /// attesting client, letting integration tests drive `chat`/`chat_stream`
+    /// attesting client, letting integration tests drive `chat_stream`
     /// (and every other HTTP path) against a plain-HTTP mock upstream without
     /// satisfying the per-handshake enclave attestation. Only
     /// [`AppCore::with_test_http_client`] ever sets it, and the whole seam —
@@ -3244,29 +3163,6 @@ struct Inner {
     /// The SOCKS pool's live isolation groups ([`socks`]).
     #[cfg(not(target_family = "wasm"))]
     socks: socks::SocksSlot,
-    /// **Test-only seam.** Where a provider's list is fetched from instead
-    /// of the provider (`AppCore::test_set_socks_list_url`).
-    #[cfg(feature = "test-support")]
-    socks_list_url: Mutex<Option<String>>,
-    /// **Test-only seam.** Makes the eidola backend's declarations count as
-    /// authoritative even though the harness reaches it through a base-URL
-    /// override.
-    ///
-    /// The compiled-in pin is an `https://` origin with a fixed enclave
-    /// measurement, which no in-process mock can be reached at — so without
-    /// this the declared-capability half of [`ToolPolicy`] would be
-    /// unreachable from any test, and only the override half could be
-    /// exercised. Same shape and same justification as `http_override`: it
-    /// exists only under the non-default `test-support` feature, so a release
-    /// build contains no path that widens what counts as our own catalog.
-    #[cfg(feature = "test-support")]
-    trust_declared_capabilities: std::sync::atomic::AtomicBool,
-    /// Test-only: the deadline on a settlement's refund recovery, in
-    /// milliseconds, when a test has shortened it ([`SPEND_RECOVERY_REQUEST_TIMEOUT`]
-    /// otherwise). Per core, so a shortened deadline never meets another
-    /// test's settlement.
-    #[cfg(feature = "test-support")]
-    spend_recovery_timeout_ms: std::sync::atomic::AtomicU64,
     /// The clock the prefix-cache rotation rule reads ([`CacheClock`]).
     cache_clock: CacheClock,
     /// The attested clients kept for a lineage's later requests while its
@@ -3278,24 +3174,6 @@ struct Inner {
     proxy_cache: Arc<proxy_cache::ProxyCacheStore>,
     /// The serial the next turn client takes.
     client_serials: std::sync::atomic::AtomicU64,
-    /// How many clients [`Inner::build_client`] has built: the seam a test
-    /// observes a fresh client per operation through.
-    #[cfg(feature = "test-support")]
-    client_builds: std::sync::atomic::AtomicU64,
-    /// Make the key cleanup inside an eidola configuration write fail, so a
-    /// test can hold the write and its cleanup to one transaction.
-    #[cfg(feature = "test-support")]
-    fail_cache_key_cleanup: std::sync::atomic::AtomicBool,
-    /// Make every account write fail, so a test can stand an account the
-    /// server created that the database could not keep.
-    #[cfg(feature = "test-support")]
-    pub(crate) fail_account_writes: std::sync::atomic::AtomicBool,
-    /// The calendar issuer key windows are checked against. A release build
-    /// has no field here and reads [`ISSUER_CALENDAR`], the one the gateway
-    /// uses; under `test-support` a test may stand a boundary seconds from
-    /// now ([`AppCore::test_set_issuer_calendar`]).
-    #[cfg(feature = "test-support")]
-    issuer_calendar: Mutex<IssuerCalendar>,
     /// The process-lifetime exclusive advisory lock on the local database
     /// (`<data_dir>/eidola.db.lock`). Taken in [`AppCore::build`] — a second
     /// opener is refused *there* with [`AppError::DatabaseInUse`] rather than
@@ -3305,6 +3183,9 @@ struct Inner {
     /// profile on a host: its stream holds the lock until its last write has
     /// reached the host ([`storage`]).
     _db_lock: Option<db::DbLock>,
+    /// Where a test pauses, fails or retunes this core.
+    #[cfg(feature = "test-support")]
+    test: test_seams::TestSeams,
 }
 
 // --- Config helpers (sync) ---------------------------------------------------
@@ -3422,8 +3303,8 @@ impl Inner {
         let model = db::list_template_owned_participants(&conn, &template_id)
             .await?
             .into_iter()
-            .find(|p| p.kind == "agent")
-            .and_then(|p| p.model_ref)
+            .find(|p| p.kind == ParticipantKind::Agent)
+            .and_then(|p| p.persona.model_ref)
             .unwrap_or_else(|| config::DEFAULT_MODEL.to_string());
         Ok(model)
     }
@@ -4023,24 +3904,14 @@ impl Inner {
                     EidolaResolved::from_row(&row.id, Some(&row), &network)?.cache_trust_domain();
                 domains.push((row.id, domain));
             }
-            db::begin_write(&conn).await?;
-            let forget = async {
+            let forgotten = db::write_tx(&conn, async {
                 let mut n = db::forget_cache_keys_of_gone_backends(&conn).await?;
                 for (backend, domain) in &domains {
                     n += db::forget_cache_keys_outside(&conn, backend, domain).await?;
                 }
-                Ok::<u64, AppError>(n)
-            };
-            let forgotten = match forget.await {
-                Ok(n) => {
-                    conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-                    n
-                }
-                Err(e) => {
-                    let _ = conn.execute("ROLLBACK", ()).await;
-                    return Err(e);
-                }
-            };
+                Ok(n)
+            })
+            .await?;
             if forgotten > 0 {
                 db::truncate_log_after_forgetting_keys(&conn).await;
             }
@@ -4315,7 +4186,8 @@ impl Inner {
             });
         }
         #[cfg(feature = "test-support")]
-        self.client_builds
+        self.test
+            .client_builds
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Test seam: a plain-HTTP client injected via
         // `AppCore::with_test_http_client` short-circuits attestation so
@@ -4417,7 +4289,8 @@ impl Inner {
         }
         let (key, origin) = self.account_service_origin(eidola, gateway).await?;
         #[cfg(feature = "test-support")]
-        self.client_builds
+        self.test
+            .client_builds
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "test-support")]
         if let Some(client) = &self.http_override {
@@ -4634,7 +4507,8 @@ impl Inner {
     #[cfg(feature = "test-support")]
     fn take_unsent_send_fault(&self) -> bool {
         use std::sync::atomic::Ordering::SeqCst;
-        self.unsent_send_fault
+        self.test
+            .unsent_send_fault
             .fetch_update(SeqCst, SeqCst, |left| match left {
                 ..0 => None,
                 0 => Some(-1),
@@ -4865,6 +4739,7 @@ impl Inner {
     fn declarations_are_authoritative(&self, eidola: &EidolaResolved) -> bool {
         #[cfg(feature = "test-support")]
         if self
+            .test
             .trust_declared_capabilities
             .load(std::sync::atomic::Ordering::Relaxed)
         {
@@ -5835,6 +5710,7 @@ impl Inner {
         #[cfg(feature = "test-support")]
         {
             *self
+                .test
                 .issuer_calendar
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -6534,7 +6410,7 @@ impl Inner {
     /// stranded, nothing is sent. Returns the nonces settled.
     ///
     /// Who asks, and when: a turn for its own hold as it ends
-    /// ([`TurnPrep::try_refund_recovery`]); a request the wallet cannot pay,
+    /// ([`TurnPrep::settle`]); a request the wallet cannot pay,
     /// before it converts or fails ([`Inner::look_for_inputs`]); the
     /// long-lived process at random times
     /// ([`AppCore::start_credential_provisioner`]); and the reader, through
@@ -6566,56 +6442,23 @@ impl Inner {
         }
 
         let eidola = self.eidola_resolved(backend).await?;
-        let base_url = eidola.base_url.as_str();
         let client = self.build_client(&eidola).await?;
         let params = params_from_domain_separator(&self.domain_separator(backend).await?)?;
-        let now = now_ms();
+        let door = RefundDoor {
+            client: &client,
+            base_url: &eidola.base_url,
+            db_conn: &db_conn,
+            params: &params,
+            recovery_timeout: SPEND_RECOVERY_REQUEST_TIMEOUT,
+            now: now_ms(),
+        };
         let mut recovered = Vec::new();
 
         for row in rows {
-            let spend_proof_cbor = row.spend_proof_data;
-
-            let spend_proof = match SpendProof::<ACT_L>::from_cbor(&spend_proof_cbor) {
-                Ok(p) => p,
-                Err(_) => continue,
+            let Some(pending) = PendingSpend::from_row(&row) else {
+                continue;
             };
-            let pre_refund = match PreRefund::from_cbor(&row.pre_refund_data) {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-            let public_key = match PublicKey::from_cbor(&row.public_key_data) {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-
-            let issuer_key_hash = match hex_decode(&row.issuer_key_id) {
-                Ok(h) => h,
-                Err(_) => continue,
-            };
-
-            // The spend exactly as it was presented.
-            let presented =
-                PresentedSpend::new(&issuer_key_hash, &spend_proof_cbor, &row.pre_refund_data);
-            let answer = rt::timeout(
-                SPEND_RECOVERY_REQUEST_TIMEOUT + client.connection_allowance(),
-                recover_refund(&client, base_url, &presented, Some(row.spend_until)),
-            )
-            .await;
-            if let Ok(Ok(refund_obj)) = answer
-                && process_refund(
-                    &refund_obj,
-                    &params,
-                    &spend_proof,
-                    &pre_refund,
-                    &public_key,
-                    &db_conn,
-                    &row.pre_credential_id,
-                    row.generation + 1,
-                    now,
-                )
-                .await
-                .is_ok()
-            {
+            if pending.recover(&door, Some(row.spend_until)).await.is_ok() {
                 // Each successor is durable at its own write.
                 self.bus.emit(Change::Wallet(backend.to_string()));
                 recovered.push(row.nonce);
@@ -7021,19 +6864,20 @@ impl Inner {
         conn: &turso::Connection,
         space_id: &str,
         canonical_model: &str,
-    ) -> Result<Option<(String, String, Option<String>)>, AppError> {
+    ) -> Result<Option<Responder>, AppError> {
         for m in db::space_participants(conn, space_id).await? {
-            if m.kind != "agent" {
+            if m.kind != ParticipantKind::Agent {
                 continue;
             }
             let matches = m
+                .persona
                 .model_ref
                 .as_deref()
                 .map(canonicalize_model_ref)
                 .as_deref()
                 == Some(canonical_model);
             if matches {
-                return Ok(Some((m.participant_id, m.scope, m.system_prompt)));
+                return Ok(Some(m.into()));
             }
         }
         Ok(None)
@@ -7043,8 +6887,8 @@ impl Inner {
     /// **from a model string** — the model-picker **compatibility path** for
     /// `TurnSelector::Model`. Reuses the space's existing agent (a space-owned
     /// instance from the template, or a referenced global) whose **effective**
-    /// `model_ref` matches the (canonicalized) selection, returning its
-    /// `(id, scope, effective system_prompt)`; if no member matches the picked
+    /// `model_ref` matches the (canonicalized) selection, returning it;
+    /// if no member matches the picked
     /// model, mints a fresh **space-owned** agent for it (scope `'space'`,
     /// `owner_space_id` = this space; ownership implies membership, so no
     /// reference row) with no system prompt and returns it.
@@ -7059,7 +6903,7 @@ impl Inner {
         canonical_model: &str,
         provider_id: &str,
         now: i64,
-    ) -> Result<(String, String, Option<String>), AppError> {
+    ) -> Result<Responder, AppError> {
         if let Some(found) = self
             .find_agent_by_model(conn, space_id, canonical_model)
             .await?
@@ -7070,34 +6914,41 @@ impl Inner {
         let pid = Uuid::now_v7().to_string();
         db::insert_participant(
             conn,
-            &pid,
-            "space",
-            Some(space_id),
-            None,
-            "agent",
-            &db::default_agent_label(canonical_model),
-            Some(canonical_model),
-            None,
-            None,
-            "explicit",
-            "member",
-            Some(provider_id),
-            now,
+            &db::ParticipantEntry {
+                id: &pid,
+                owner: db::ParticipantOwner::Space(space_id),
+                kind: ParticipantKind::Agent,
+                role: "member",
+                persona: &db::Persona {
+                    label: db::default_agent_label(canonical_model),
+                    model_ref: Some(canonical_model.to_string()),
+                    system_prompt: None,
+                    notify_policy: "explicit".into(),
+                    reasoning_effort: None,
+                },
+                provider_id: Some(provider_id),
+                created_at: now,
+            },
         )
         .await?;
-        Ok((pid, "space".to_string(), None))
+        Ok(Responder {
+            participant_id: pid,
+            scope: "space".to_string(),
+            system_prompt: None,
+            reasoning_effort: None,
+            seed: None,
+        })
     }
 
-    /// Resolve the effective config of an **explicit** space participant
-    /// (`TurnSelector::Participant`) into the model + system prompt a turn
-    /// needs. Errors if the participant isn't a member of the space, isn't an
+    /// Resolve an **explicit** space participant (`TurnSelector::Participant`)
+    /// into its effective model and the [`Responder`] a turn needs. Errors if the participant isn't a member of the space, isn't an
     /// agent, or has no model configured (a participant that can't answer).
     async fn resolve_explicit_participant(
         &self,
         conn: &turso::Connection,
         space_id: &str,
         participant_id: &str,
-    ) -> Result<db::EffectiveParticipantRow, AppError> {
+    ) -> Result<(String, Responder), AppError> {
         let row = db::space_participants(conn, space_id)
             .await?
             .into_iter()
@@ -7105,26 +6956,26 @@ impl Inner {
             .ok_or_else(|| AppError::NotConfigured {
                 message: format!("participant `{participant_id}` is not a member of this space"),
             })?;
-        if row.kind != "agent" {
+        if row.kind != ParticipantKind::Agent {
             return Err(AppError::NotConfigured {
                 message: format!(
                     "participant `{}` is a {} — only agents can respond",
-                    row.label, row.kind
+                    row.persona.label, row.kind
                 ),
             });
         }
-        if row
+        let model = row
+            .persona
             .model_ref
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_none()
-        {
-            return Err(AppError::NotConfigured {
-                message: format!("participant `{}` has no model configured", row.label),
-            });
-        }
-        Ok(row)
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .ok_or_else(|| AppError::NotConfigured {
+                message: format!(
+                    "participant `{}` has no model configured",
+                    row.persona.label
+                ),
+            })?;
+        Ok((model, row.into()))
     }
 
     /// Verify `action_id` exists **and belongs to `space_id`**, returning its
@@ -7222,28 +7073,6 @@ impl Inner {
                 action_id: spec.antecedent_action_id.clone(),
             });
         }
-        // **The ending namespace is not a caller's to write.** `annotation`
-        // holds either a person's note about their quote or this crate's own
-        // record of how a delegated conversation ended, and a reader tells them
-        // apart by the prefix alone — so a supplied note that claimed it would
-        // vanish from every surface that shows a note and appear on every
-        // surface that shows an ending, forging lifecycle state on somebody
-        // else's quote. Refused here, at the one door that takes an annotation
-        // from outside, rather than defended in each of the readers: what the
-        // driver writes is not a caller's value and needs no exemption.
-        if spec
-            .annotation
-            .as_deref()
-            .is_some_and(subspace_driver::is_reserved_annotation)
-        {
-            return Err(AppError::NotConfigured {
-                message: format!(
-                    "a reference annotation may not begin with `{}` — that prefix is reserved for \
-                     the app's own record of how a delegated conversation ended",
-                    subspace_driver::DELEGATION_END_PREFIX
-                ),
-            });
-        }
         Self::validate_reference_shape(conn, spec).await
     }
 
@@ -7300,7 +7129,7 @@ impl Inner {
                 message: format!("referenced action not found: {}", spec.antecedent_action_id),
             });
         };
-        if !db::is_post_action_type(&source_action_type) {
+        if !source_action_type.is_post() {
             return Err(AppError::NotConfigured {
                 message: format!(
                     "action {} is a {source_action_type}, not a post — only posts can be quoted",
@@ -7485,7 +7314,10 @@ impl Inner {
             let entry = ReferenceEntry {
                 ordinal,
                 target,
-                annotation: subspace_driver::annotation_for_model(a.spec.annotation.as_deref()),
+                annotation: subspace_driver::note_for_model(
+                    a.delegation_end,
+                    a.spec.annotation.as_deref(),
+                ),
                 body,
             };
             // **The block has a ceiling as well as its passages.** Clipping
@@ -7583,15 +7415,15 @@ impl Inner {
         // statement, so a choice made elsewhere since is never overwritten
         // by a notice that no longer applies.
         let conn = self.db_conn().await?;
-        let changed = if participant.source == "referenced" {
-            db::update_space_participant_override_if(
+        let changed = if participant.source == ParticipantSource::Referenced {
+            db::update_space_participant_override(
                 &conn,
                 space_id,
                 participant_id,
-                None,
-                Some(Some(&selection)),
-                None,
-                None,
+                &ParticipantOverride {
+                    model_ref: Some(Some(selection.clone())),
+                    ..Default::default()
+                },
                 Some(participant.model_ref.as_deref()),
                 now_ms(),
             )
@@ -7672,15 +7504,15 @@ impl Inner {
                 self.catalog(),
             )
             .await?;
-            if info.source == "referenced"
+            if info.source == ParticipantSource::Referenced
                 && let Some(base) = db::get_participant(&conn, &info.id).await?
             {
                 let ov = refs.iter().find(|x| x.participant_id == info.id);
                 info.reference = Some(ParticipantReference {
-                    base_label: base.label,
-                    base_model_ref: base.model_ref,
-                    base_system_prompt: base.system_prompt,
-                    base_notify_policy: base.notify_policy,
+                    base_label: base.persona.label,
+                    base_model_ref: base.persona.model_ref,
+                    base_system_prompt: base.persona.system_prompt,
+                    base_notify_policy: base.persona.notify_policy,
                     override_label: ov.and_then(|o| o.override_label.clone()),
                     override_model_ref: ov.and_then(|o| o.override_model_ref.clone()),
                     override_system_prompt: ov.and_then(|o| o.override_system_prompt.clone()),
@@ -7723,17 +7555,12 @@ impl Inner {
             });
         }
         let conn = self.db_conn().await?;
-        fn to_ref(o: &Option<Option<String>>) -> Option<Option<&str>> {
-            o.as_ref().map(|inner| inner.as_deref())
-        }
         let changed = db::update_space_participant_override(
             &conn,
             space_id,
             participant_id,
-            to_ref(&ov.label),
-            to_ref(&ov.model_ref),
-            to_ref(&ov.system_prompt),
-            to_ref(&ov.notify_policy),
+            &ov,
+            None,
             now_ms(),
         )
         .await?;
@@ -7829,7 +7656,7 @@ impl Inner {
         Ok(())
     }
 
-    /// Combined post-and-turn (`chat` / `chat_stream`) is a cascade, and a
+    /// Combined post-and-turn (`chat_stream`) is a cascade, and a
     /// live sub-space's cascade belongs to the driver. Refused here before any
     /// write, rather than posting and then driving the same notify-all seat the
     /// driver's arm will take.
@@ -7883,14 +7710,13 @@ impl Inner {
         space_id: &str,
         new: NewParticipant,
     ) -> Result<ParticipantInfo, AppError> {
-        let label = validate_label(&new.label, "participant label")?;
-        let policy = notify_policy_or_default(&new.notify_policy)?;
-        let model_ref = new
-            .model_ref
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let system_prompt = new.system_prompt.as_deref().filter(|s| !s.is_empty());
+        let persona = new_persona(
+            validate_label(&new.label, "participant label")?,
+            new.model_ref.as_deref(),
+            new.system_prompt.as_deref(),
+            &new.notify_policy,
+            new.reasoning_effort,
+        )?;
 
         let conn = self.db_conn().await?;
         db::get_space(&conn, space_id)
@@ -7904,19 +7730,15 @@ impl Inner {
         let pid = Uuid::now_v7().to_string();
         if let Err(e) = db::insert_participant(
             &conn,
-            &pid,
-            "space",
-            Some(space_id),
-            None,
-            "agent",
-            &label,
-            model_ref,
-            system_prompt,
-            new.reasoning_effort,
-            &policy,
-            "member",
-            None,
-            now,
+            &db::ParticipantEntry {
+                id: &pid,
+                owner: db::ParticipantOwner::Space(space_id),
+                kind: ParticipantKind::Agent,
+                role: "member",
+                persona: &persona,
+                provider_id: None,
+                created_at: now,
+            },
         )
         .await
         {
@@ -7975,7 +7797,7 @@ impl Inner {
             Some(row) if row.removed_at.is_some() => Err(AppError::Config {
                 message: format!(
                     "{} has been retired, so this change was not saved",
-                    row.label
+                    row.persona.label
                 ),
             }),
             // The row is live, so what expired was the *other* half of the
@@ -7985,7 +7807,7 @@ impl Inner {
                 message: format!(
                     "{} is now shared across spaces, so this change was not saved — reopen it \
                      to edit the shared agent",
-                    row.label
+                    row.persona.label
                 ),
             }),
             None => Err(AppError::NotConfigured {
@@ -8029,7 +7851,7 @@ impl Inner {
             return Err(AppError::Config {
                 message: format!(
                     "{} belongs to one space; share it first so it can take part in others",
-                    row.label
+                    row.persona.label
                 ),
             });
         }
@@ -8037,7 +7859,10 @@ impl Inner {
         // row survives so forensic references resolve, but it is retired).
         if row.removed_at.is_some() {
             return Err(AppError::Config {
-                message: format!("{} has been retired and cannot rejoin a space", row.label),
+                message: format!(
+                    "{} has been retired and cannot rejoin a space",
+                    row.persona.label
+                ),
             });
         }
         // Eidola-the-harness authors on its own behalf and is deliberately a
@@ -8076,7 +7901,10 @@ impl Inner {
             // Nothing inserted and not a member: the premise expired before the
             // write — a retirement won. Zero trace, and a typed refusal.
             None => Err(AppError::Config {
-                message: format!("{} has been retired and cannot rejoin a space", row.label),
+                message: format!(
+                    "{} has been retired and cannot rejoin a space",
+                    row.persona.label
+                ),
             }),
         }
     }
@@ -8125,7 +7953,10 @@ impl Inner {
             })?;
         if row.removed_at.is_some() {
             return Err(AppError::Config {
-                message: format!("{} has been retired and cannot rejoin a space", row.label),
+                message: format!(
+                    "{} has been retired and cannot rejoin a space",
+                    row.persona.label
+                ),
             });
         }
         if participant_id == db::SYSTEM_PARTICIPANT_ID {
@@ -8138,7 +7969,7 @@ impl Inner {
                 message: "you already take part in every space you can see".into(),
             });
         }
-        if row.kind != "agent" {
+        if row.kind != ParticipantKind::Agent {
             return Err(AppError::Config {
                 message: format!(
                     "only an agent can be given membership of a space (this is a {})",
@@ -8256,7 +8087,7 @@ impl Inner {
                     message: format!(
                         "{} is already a shared agent; promotion is one-way and there is no \
                          demotion — remove it from a space instead",
-                        row.label
+                        row.persona.label
                     ),
                 });
             }
@@ -8265,13 +8096,13 @@ impl Inner {
                     message: format!(
                         "{} belongs to a space template, not a space. Promote the agent from a \
                          space it is actually working in",
-                        row.label
+                        row.persona.label
                     ),
                 });
             }
             _ => {}
         }
-        if row.kind != "agent" {
+        if row.kind != ParticipantKind::Agent {
             return Err(AppError::Config {
                 message: format!(
                     "only an agent can be shared across spaces (this is a {})",
@@ -8313,7 +8144,7 @@ impl Inner {
             persona
                 .as_ref()
                 .and_then(|p| p.label.as_deref())
-                .unwrap_or(&row.label)
+                .unwrap_or(&row.persona.label)
         );
         db::promote_participant_tx(
             &conn,
@@ -8417,7 +8248,7 @@ impl Inner {
             })?;
         if row.removed_at.is_some() {
             return Err(AppError::NotConfigured {
-                message: format!("{} has already been retired", row.label),
+                message: format!("{} has already been retired", row.persona.label),
             });
         }
         if participant_id == db::HUMAN_PARTICIPANT_ID {
@@ -8429,11 +8260,11 @@ impl Inner {
             return Err(AppError::Config {
                 message: format!(
                     "{} belongs to one space, so it is removed there rather than retired",
-                    row.label
+                    row.persona.label
                 ),
             });
         }
-        if row.kind != "agent" {
+        if row.kind != ParticipantKind::Agent {
             return Err(AppError::Config {
                 message: format!(
                     "only a shared agent can be retired (this is a {})",
@@ -8448,7 +8279,7 @@ impl Inner {
             // The pre-check read a live row, so a `false` here means another
             // writer retired it in between. Same fact, same message.
             return Err(AppError::NotConfigured {
-                message: format!("{} has already been retired", row.label),
+                message: format!("{} has already been retired", row.persona.label),
             });
         }
 
@@ -8510,7 +8341,7 @@ impl Inner {
             db::SpaceRemoval::RefusedNotebookOwner => {
                 let who = db::get_participant(&conn, participant_id)
                     .await?
-                    .map(|p| p.label)
+                    .map(|p| p.persona.label)
                     .unwrap_or_else(|| "that agent".to_string());
                 return Err(AppError::Config {
                     message: format!(
@@ -8527,7 +8358,7 @@ impl Inner {
             db::SpaceRemoval::RefusedSubspaceOwner => {
                 let who = db::get_participant(&conn, participant_id)
                     .await?
-                    .map(|p| p.label)
+                    .map(|p| p.persona.label)
                     .unwrap_or_else(|| "that agent".to_string());
                 return Err(AppError::Config {
                     message: format!(
@@ -8566,7 +8397,7 @@ impl Inner {
         let participants = db::list_template_owned_participants(conn, id)
             .await?
             .into_iter()
-            .filter(|p| p.kind == "agent")
+            .filter(|p| p.kind == ParticipantKind::Agent)
             .map(TemplateParticipantInfo::from_owned)
             .collect();
         // Referenced globals (the shared "User" a space→template projection
@@ -8575,15 +8406,15 @@ impl Inner {
         let referenced = db::template_participants(conn, id)
             .await?
             .into_iter()
-            .filter(|p| p.source == "referenced")
+            .filter(|p| p.source == ParticipantSource::Referenced)
             .map(|p| TemplateReferencedParticipant {
                 id: p.participant_id,
                 kind: p.kind,
-                label: p.label,
-                model_ref: p.model_ref,
-                system_prompt: p.system_prompt,
-                notify_policy: p.notify_policy,
-                reasoning_effort: p.reasoning_effort,
+                label: p.persona.label,
+                model_ref: p.persona.model_ref,
+                system_prompt: p.persona.system_prompt,
+                notify_policy: p.persona.notify_policy,
+                reasoning_effort: p.persona.reasoning_effort,
             })
             .collect();
         Ok(SpaceTemplateInfo {
@@ -8611,24 +8442,17 @@ impl Inner {
     /// `(label, model_ref, system_prompt, notify_policy)`.
     fn validate_template_participants(
         participants: &[NewTemplateParticipant],
-    ) -> Result<Vec<ValidatedTemplateParticipant>, AppError> {
+    ) -> Result<Vec<db::Persona>, AppError> {
         participants
             .iter()
             .map(|p| {
-                let label = validate_label(&p.label, "template participant label")?;
-                let policy = notify_policy_or_default(&p.notify_policy)?;
-                let model_ref = p
-                    .model_ref
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let system_prompt = p
-                    .system_prompt
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                Ok((label, model_ref, system_prompt, policy, p.reasoning_effort))
+                new_persona(
+                    validate_label(&p.label, "template participant label")?,
+                    p.model_ref.as_deref(),
+                    p.system_prompt.as_deref(),
+                    &p.notify_policy,
+                    p.reasoning_effort,
+                )
             })
             .collect()
     }
@@ -8655,27 +8479,7 @@ impl Inner {
         let conn = self.db_conn().await?;
         let now = now_ms();
         let id = Uuid::now_v7().to_string();
-        db::insert_space_template(&conn, &id, title, cascade_limit, None, now).await?;
-        for (label, model_ref, system_prompt, policy, reasoning_effort) in &validated {
-            // Template agents are TEMPLATE-OWNED participant rows.
-            db::insert_participant(
-                &conn,
-                &Uuid::now_v7().to_string(),
-                "template",
-                None,
-                Some(&id),
-                "agent",
-                label,
-                model_ref.as_deref(),
-                system_prompt.as_deref(),
-                *reasoning_effort,
-                policy,
-                "member",
-                None,
-                now,
-            )
-            .await?;
-        }
+        db::create_template_tx(&conn, &id, title, cascade_limit, &validated, now).await?;
         self.bus.emit(Change::Templates);
         self.build_template_info(&conn, &id).await
     }
@@ -8694,7 +8498,7 @@ impl Inner {
         let conn = self.db_conn().await?;
         let now = now_ms();
         let id = Uuid::now_v7().to_string();
-        db::template_from_space(&conn, space_id, title, &id, now).await?;
+        db::template_from_space_tx(&conn, space_id, title, &id, now).await?;
         self.bus.emit(Change::Templates);
         self.build_template_info(&conn, &id).await
     }
@@ -8999,13 +8803,13 @@ impl Inner {
 
     /// Save a thought as a `user_input` action **without requesting a
     /// response** — the save-vs-request split (wave 5). Posting needs no
-    /// credential and no account; only `chat` / `request_response` spend.
+    /// credential and no account; only asking for a response spends.
     ///
     /// Creates the space when `space_id` is `None`, appends the user turn as a
     /// fresh gen-0 item with a `reply` edge to the prior tail, auto-titles a
     /// still-untitled space from its first post, and emits `Change::Space(id)`
     /// (content changed) plus `Change::SpaceIndex` when the library listing
-    /// changed (new space or auto-title). Unlike `chat`, every write here is
+    /// changed (new space or auto-title). Unlike `chat_stream`, every write here is
     /// unconditional — there is no credential gate to fail behind, so the post
     /// always persists.
     /// Save a `user_input` post. `reply_to`, when set, is the action this post
@@ -9233,7 +9037,7 @@ impl Inner {
         require_post_kind(
             &db_conn,
             &tip,
-            "user_input",
+            ActionType::UserInput,
             "only your own posts can be edited",
         )
         .await?;
@@ -9711,9 +9515,8 @@ impl Inner {
         Ok(())
     }
 
-    /// The shared preparation of a turn — everything before the HTTP request
-    /// fires, identical for the blocking and streaming transports: attested
-    /// client + model catalog, space/participant validation, the thread
+    /// The preparation of a turn — everything before the HTTP request fires:
+    /// attested client + model catalog, space/participant validation, the thread
     /// attach plan (`Reply` → a new child item replying to the target;
     /// `Revise` → a new generation of the target's item), upstream-context
     /// assembly, charge estimate + `budget` gate, credential provisioning +
@@ -9769,25 +9572,18 @@ impl Inner {
             });
         }
 
-        // Resolve the turn's participant. An explicit participant supplies its
-        // effective model + system prompt directly; a bare model string is the
-        // compatibility path resolved (or minted) against the space's agents
-        // *after* the backend is known (below). The model string drives the
-        // backend routing either way.
-        let explicit_participant = match &selector {
-            TurnSelector::Participant(pid) => Some(
-                self.resolve_explicit_participant(&db_conn, space_id, pid)
-                    .await?,
-            ),
-            TurnSelector::Model(_) => None,
-        };
-        let model: String = match (&selector, &explicit_participant) {
-            (_, Some(row)) => row
-                .model_ref
-                .clone()
-                .expect("resolve_explicit_participant guarantees a model"),
-            (TurnSelector::Model(m), None) => m.clone(),
-            (TurnSelector::Participant(_), None) => unreachable!("explicit resolves above"),
+        // Resolve who answers. An explicit participant supplies its effective
+        // model with it; a bare model string is the compatibility path, matched
+        // against the space's agents (or minted) *after* the backend is known,
+        // below. The model string drives the backend routing either way.
+        let (model, mut responder) = match selector {
+            TurnSelector::Participant(pid) => {
+                let (model, responder) = self
+                    .resolve_explicit_participant(&db_conn, space_id, &pid)
+                    .await?;
+                (model, Some(responder))
+            }
+            TurnSelector::Model(model) => (model, None),
         };
         let model = model.as_str();
 
@@ -9875,10 +9671,6 @@ impl Inner {
         // A direct engine's route: the weights it serves and the token every
         // request carries ([`direct_engine`]).
         let mut engine_route: Option<Arc<direct_engine::EngineRoute>> = None;
-        // The space's agent for a bare model selection, found before the
-        // catalog fetch so the turn knows its lineage — and so whether a
-        // pooled client may carry it — before its first request.
-        let mut found_agent: Option<(String, String, Option<String>)> = None;
         // The architecture an Eidola route's catalog row names: a route whose
         // model's prompt format is known is the only one a participant's
         // reasoning setting is sent on (`eidola_common::prompt_rules::thinking`
@@ -9992,20 +9784,20 @@ impl Inner {
                 // before its first completion request
                 // ([`client_pool::may_carry`] in [`TurnPrep::send`]), so only
                 // the catalog fetch of its own lineage rides it.
-                let lineage_participant = match &explicit_participant {
-                    Some(row) => Some(row.participant_id.clone()),
-                    None => {
-                        found_agent = self.find_agent_by_model(&db_conn, space_id, model).await?;
-                        found_agent.as_ref().map(|(pid, _, _)| pid.clone())
-                    }
-                };
-                let pooled = match lineage_participant {
-                    Some(participant_id) => {
+                //
+                // The space's agent for a bare model selection is found here,
+                // before the catalog fetch, so the turn knows its lineage
+                // before its first request.
+                if responder.is_none() {
+                    responder = self.find_agent_by_model(&db_conn, space_id, model).await?;
+                }
+                let pooled = match &responder {
+                    Some(responder) => {
                         self.client_pool
                             .checkout(
                                 &client_pool::Lineage::Space {
                                     space_id: space_id.to_string(),
-                                    participant_id,
+                                    participant_id: responder.participant_id.clone(),
                                 },
                                 &self.client_identity(&eidola),
                                 &db_conn,
@@ -10144,7 +9936,7 @@ impl Inner {
             ToolPolicy::Learned => !self.model_rejects_tools(&backend.id, &wire_model),
         };
 
-        let max_completion_tokens = completion_ceiling(declared_max_output, context_length);
+        let output_limit = completion_ceiling(declared_max_output, context_length);
 
         // The target (the post being replied to / the generation being revised)
         // must belong to this space — otherwise a caller could splice another
@@ -10154,39 +9946,16 @@ impl Inner {
         // like the space-existence check.
         self.require_action_in_space(&db_conn, target_action_id, space_id)
             .await?;
-        // Record the inference against the responding agent participant, and
-        // capture its effective system prompt. An explicit participant supplies
-        // all three directly; a bare model resolves (or mints) the space's
-        // matching agent (`resolve_or_mint_agent_by_model`). The scope feeds the
-        // action's pinned composite echo.
-        let (model_participant_id, model_participant_scope, system_prompt) =
-            match &explicit_participant {
-                Some(row) => (
-                    row.participant_id.clone(),
-                    row.scope.clone(),
-                    row.system_prompt.clone(),
-                ),
-                None => match found_agent {
-                    Some(found) => found,
-                    None => {
-                        let provider_id =
-                            db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;
-                        self.resolve_or_mint_agent_by_model(
-                            &db_conn,
-                            space_id,
-                            model,
-                            &provider_id,
-                            now,
-                        )
-                        .await?
-                    }
-                },
-            };
-        // The responding participant's own seed, sent with every request of
-        // the turn: each round, continuation and regeneration draws from it.
-        let seed = db::get_participant(&db_conn, &model_participant_id)
-            .await?
-            .and_then(|p| p.seed);
+        // A bare model nothing here answers with mints the space's agent for it.
+        let responder = match responder {
+            Some(responder) => responder,
+            None => {
+                let provider_id =
+                    db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;
+                self.resolve_or_mint_agent_by_model(&db_conn, space_id, model, &provider_id, now)
+                    .await?
+            }
+        };
         let space_id = space_id.to_string();
         // The responding participant's reasoning setting, on a route that
         // takes one; it rides every request of the turn. **A continuation
@@ -10195,11 +9964,115 @@ impl Inner {
         // a setting changed since cannot re-render the prompt it continues.
         let reasoning_effort = match (&continuation_basis, route_architecture) {
             (Some(basis), _) => basis.reasoning_effort,
-            (None, Some(_)) => db::get_participant(&db_conn, &model_participant_id)
-                .await?
-                .and_then(|p| p.reasoning_effort),
+            (None, Some(_)) => responder.reasoning_effort,
             (None, None) => None,
         };
+
+        let attach = AttachPlan::new(&db_conn, mode, target_action_id).await?;
+        let frame = TurnFrame {
+            conn: &db_conn,
+            space_id: &space_id,
+            responder: &responder,
+            attach: &attach,
+            directive,
+            now,
+        };
+        // Boxed: assembly is a long chain of reads, and `prepare_turn` would
+        // otherwise hold room for it across its own awaits.
+        let context = match continuation_basis {
+            Some(basis) => {
+                Box::pin(self.continued_context(&frame, basis, target_action_id)).await?
+            }
+            None => Box::pin(self.assemble_context(&frame, backend_accepts_tools)).await?,
+        };
+
+        // The spend side runs only for eidola turns. Local and external
+        // turns carry no charge estimate, no credential, and no ACT header
+        // (a local engine's or an openai backend's bearer key rides in
+        // `external_auth` instead)
+        // — which also means non-eidola inference needs no account or
+        // onboarding.
+        let auth_value = match remote_pricing {
+            None => external_auth,
+            Some(_) => None,
+        };
+
+        let mut prep = TurnPrep {
+            db_conn,
+            backend_id: backend.id,
+            engine_lease,
+            client_slot: Arc::new(Mutex::new(client)),
+            pool: Arc::clone(&self.client_pool),
+            lineage: client_pool::Lineage::Space {
+                space_id: space_id.clone(),
+                participant_id: responder.participant_id.clone(),
+            },
+            eidola: turn_eidola,
+            inner: self.self_ref.clone(),
+            base_url,
+            now,
+            space_id,
+            model: model.to_string(),
+            wire_model,
+            resolved_sha256,
+            weights_moved: false,
+            responder,
+            prompt_format: route_architecture
+                .map(eidola_common::architecture::Architecture::prompt_format),
+            reasoning_effort,
+            output_limit,
+            answer: AnswerSoFar::default(),
+            continues: context.continuation.is_some(),
+            mechanical: directive.mechanical,
+            reporting_on: directive.reporting_on.clone(),
+            context,
+            trace_action_ids: Vec::new(),
+            // Tool traces hang off the post the turn answers (or the trace they
+            // follow), not off the inference: that may never exist (a round-cap
+            // or budget exit ends the turn without one), and `get_space_tree`
+            // filters trace action types out of the render, so a trace chain
+            // hanging from a post disappears from the thread while staying
+            // fully resolvable in the Record.
+            trace_reply_to: attach.reply_to.clone(),
+            attach,
+            tool_policy,
+            cache_scope,
+            cache_clock: self.cache_clock.clone(),
+            claimed_key: Arc::new(Mutex::new(None)),
+            context_length,
+            remote_pricing,
+            budget,
+            hold: Hold::unpaid(output_limit),
+            total_credits: 0,
+            external_auth: auth_value,
+            plain_route: backend_kind != BackendKind::Eidola,
+            strictness: whole_answer::WholeAnswer::for_route(backend_kind, engine_route.as_deref())
+                .strictness(),
+            engine: engine_route,
+            bus: self.bus.clone(),
+        };
+        // The spend side runs only for eidola turns (a no-op otherwise): the
+        // first round's hold, priced by a declared cached prefix where the
+        // lineage has one to declare.
+        self.fund_round(&mut prep, Funding::MayConvert, true)
+            .await?;
+        Ok(prep)
+    }
+
+    /// The context of a turn that is asked something: the upstream thread as
+    /// the responder reads it, with the tools this turn offers.
+    /// `accepts_tools` is whether its endpoint can carry a `tools` field.
+    async fn assemble_context(
+        &self,
+        frame: &TurnFrame<'_>,
+        accepts_tools: bool,
+    ) -> Result<TurnContext, AppError> {
+        let TurnFrame {
+            conn,
+            space_id,
+            responder,
+            ..
+        } = *frame;
 
         // ---- The turn's participant snapshot (task 64) --------------------
         //
@@ -10222,33 +10095,7 @@ impl Inner {
         // Reading it before `get_upstream_context` rather than after is what
         // makes that claim structural rather than incidental — the snapshot
         // precedes every rendering it feeds.
-        let members = db::space_participants(&db_conn, &space_id).await?;
-
-        // Resolve how the inference attaches to the thread.
-        let (inf_item_id, inf_supersedes, inf_reply_to) = match mode {
-            ResponseMode::Reply => (
-                Uuid::now_v7().to_string(),
-                None,
-                Some(target_action_id.to_string()),
-            ),
-            ResponseMode::Revise | ResponseMode::Continue => {
-                let (item_id, _sp) = db::action_item_and_space(&db_conn, target_action_id)
-                    .await?
-                    .ok_or_else(|| AppError::NotConfigured {
-                        message: format!("target action not found: {target_action_id}"),
-                    })?;
-                let reply_to = db::reply_antecedent(&db_conn, target_action_id).await?;
-                (item_id, Some(target_action_id.to_string()), reply_to)
-            }
-        };
-        // Where a tool round's trace attaches. Tool traces hang off the post
-        // the turn answers (or the trace they follow), deliberately NOT off
-        // the inference: the inference may never exist (a round-cap or
-        // budget exit ends the turn without one), and `get_space_tree` filters
-        // trace action types out of the render, so a trace chain hanging from
-        // a post simply disappears from the thread while staying fully
-        // resolvable in the Record.
-        let inf_reply_to_for_trace = inf_reply_to.clone();
+        let members = db::space_participants(conn, space_id).await?;
 
         // Assemble the **upstream thread** of this turn, each item at its most
         // recent version (`get_upstream_context`): a Reply walks from the post
@@ -10256,17 +10103,11 @@ impl Inner {
         // thread, exactly the target's branch on a branched space (sibling
         // branches never leak into the context); a Revise (regenerate) walks
         // from the generation being replaced *exclusive*, so the model never
-        // sees its own prior output or anything downstream of it. A Continue
-        // walks the same thread a Revise does — the conversation the target
-        // answered — and gets the target back as the partial message it
-        // continues, below, rather than as a post in the transcript.
-        let mut context_rows: Vec<db::SpaceActionRow> = match mode {
-            ResponseMode::Reply => {
-                db::get_upstream_context(&db_conn, target_action_id, true).await?
-            }
-            ResponseMode::Revise | ResponseMode::Continue => {
-                db::get_upstream_context(&db_conn, target_action_id, false).await?
-            }
+        // sees its own prior output or anything downstream of it.
+        let mut context_rows = match (&frame.attach.supersedes, &frame.attach.reply_to) {
+            (Some(replaced), _) => db::get_upstream_context(conn, replaced, false).await?,
+            (None, Some(asked)) => db::get_upstream_context(conn, asked, true).await?,
+            (None, None) => Vec::new(),
         };
         // Every header naming a current member is named by the snapshot above,
         // so the transcript and the identity line cannot disagree. An author
@@ -10278,16 +10119,13 @@ impl Inner {
         // results are this snapshot (stale-ok by contract) — and it is read
         // **before** the references are rendered, because it is what decides
         // which of them may be named by handle (see `reference_entries`).
-        let thread = ThreadSnapshot::new(
-            build_post_tree(db::get_space_tree_data(&db_conn, &space_id).await?),
-            now,
-        );
+        let thread = self.turn_thread(frame).await?;
         // Render each post's references the way the human reads them: markers
         // expanded into their attributed passages, and the ones the body never
         // embedded listed in a trailing block. Charge estimation below runs on
         // the rendered array, so the hold covers those bytes.
         let context_rows = self
-            .expand_context_embeds(&db_conn, &thread, context_rows)
+            .expand_context_embeds(conn, &thread, context_rows)
             .await?;
 
         // ---- Attached references ------------------------------------------
@@ -10300,42 +10138,9 @@ impl Inner {
         // else and are written onto the persisted `inference` by
         // `TurnPrep::persist_turn`, which is what makes the words the model
         // reads and the edge the record keeps one thing.
-        // **A regeneration carries the superseded generation's references
-        // forward.** `edit_post` has always done this — an edge can be a fact
-        // of the *turn* rather than of its wording — and a regenerated report
-        // is the sharpest case there is: the finding it quotes and the ending
-        // it records are facts of the delegation, not of the sentence the model
-        // happened to produce. Dropping them would take the visible footnote
-        // away while the delegation went on counting as reported, which is the
-        // one state the whole derived lifecycle must not reach.
-        //
-        // It is also what makes the regenerated turn *honest*: `Revise`
-        // withholds the generation being replaced from the context, so without
-        // this the model would be asked to re-word a report on a finding it was
-        // never shown.
-        // A continuation carries them forward for the same reasons: it is the
-        // same answer, finished.
-        let mut attached = directive.attached.clone();
-        if matches!(mode, ResponseMode::Revise | ResponseMode::Continue) {
-            for r in db::reference_antecedents(&db_conn, target_action_id).await? {
-                attached.push(AttachedReference {
-                    // The ordinal it already had — stable across generations,
-                    // exactly as an edit keeps them.
-                    ordinal: r.ordinal,
-                    origin: AttachmentOrigin::Replicated,
-                    author_label: db::post_author_label(&db_conn, &r.antecedent_action_id).await?,
-                    spec: ReferenceSpec {
-                        antecedent_action_id: r.antecedent_action_id,
-                        content_block_id: r.content_block_id,
-                        range_start: r.range_start,
-                        range_end: r.range_end,
-                        annotation: r.annotation,
-                    },
-                });
-            }
-        }
+        let attached = attached_references(frame).await?;
         let attached_block = self
-            .render_attached_references(&db_conn, &thread, &model_participant_id, &attached)
+            .render_attached_references(conn, &thread, &responder.participant_id, &attached)
             .await?;
 
         // ---- Thread map (task 21) -----------------------------------------
@@ -10352,40 +10157,17 @@ impl Inner {
         for row in &context_rows {
             if spine.last().map(String::as_str) != Some(row.action_id.as_str()) {
                 spine.push(row.action_id.clone());
-                if row.action_type == "inference" && row.participant_id == model_participant_id {
+                if row.action_type == ActionType::Inference
+                    && row.participant_id == responder.participant_id
+                {
                     own_inferences.push(row.action_id.clone());
                 }
             }
         }
-        // Branch summaries are **read** here and nowhere else in the turn path:
-        // whatever the background summarizer has committed is rendered, and a
-        // missing or lagging one costs the turn nothing (see [`summaries`]). A
-        // linear space never even asks. The map's per-participant annotation
-        // (task 33) needs the same gate and the same one extra read: which
-        // branches this responder has posted in.
-        let thread = Arc::new(if thread.has_forks() {
-            let stored = db::current_branch_summaries(&db_conn, &space_id)
-                .await?
-                .into_iter()
-                .map(|s| (s.branch_item_id, s.text))
-                .collect();
-            let authors = db::post_authors(&db_conn, &space_id).await?;
-            thread
-                .with_summaries(stored)
-                .with_viewer(authors, model_participant_id.clone())
-        } else {
-            thread
-        });
         // A Revise turn must not learn about the generation it replaces (nor
         // anything downstream of it) — the same rule `get_upstream_context`
         // applies to the messages, applied to the map.
-        // A Continue is shown the map its target was shown, which did not yet
-        // hold the target.
-        let map_exclude = match mode {
-            ResponseMode::Revise | ResponseMode::Continue => Some(target_action_id),
-            ResponseMode::Reply => None,
-        };
-        let forks = thread.spine_forks(&spine, map_exclude);
+        let forks = thread.spine_forks(&spine, frame.attach.supersedes.as_deref());
         let has_map = !forks.is_empty();
         // Navigation tools attach only when there is a map to descend from AND
         // the backend can carry a `tools` field. A linear space therefore sends
@@ -10394,7 +10176,7 @@ impl Inner {
         // byte-stable after. (Task 21 also held that such a turn was
         // byte-*identical* to pre-task-21; that is history, not an invariant —
         // see `AGENTS.md` → Thread map.)
-        let nav_tools = has_map && backend_accepts_tools;
+        let nav_tools = has_map && accepts_tools;
 
         // ---- Identity and roster (task 64) --------------------------------
         //
@@ -10426,16 +10208,16 @@ impl Inner {
         let identity_note = identity_line(
             members
                 .iter()
-                .find(|m| m.participant_id == model_participant_id)
-                .map(|m| m.label.as_str())
+                .find(|m| m.participant_id == responder.participant_id)
+                .map(|m| m.persona.label.as_str())
                 .unwrap_or_default(),
         );
         // Gated on the space actually being multi-party: a roster listing two
         // participants in a linear two-party chat is noise. (Post-task-64 this
         // is a usefulness judgement, not a byte-identity requirement — see
         // `AGENTS.md` → "stable-but-larger is fine".)
-        let roster_block =
-            (has_map || members.len() > 2).then(|| render_roster(&members, &model_participant_id));
+        let roster_block = (has_map || members.len() > 2)
+            .then(|| render_roster(&members, &responder.participant_id));
 
         // ---- Agent memory (task 35) ---------------------------------------
         //
@@ -10451,12 +10233,12 @@ impl Inner {
         // the process registry (see [`memory`]).
         let memory_on = self.memory_enabled();
         let memory_entries = if memory_on {
-            self.load_memory(&db_conn, &model_participant_id, &space_id)
+            self.load_memory(conn, &responder.participant_id, space_id)
                 .await?
         } else {
             Vec::new()
         };
-        let memory_tool = memory_on && backend_accepts_tools;
+        let memory_tool = memory_on && accepts_tools;
 
         // ---- Cross-space discovery (task 36) ------------------------------
         //
@@ -10471,7 +10253,7 @@ impl Inner {
         // Both selector paths already guarantee the responder is an agent
         // (`resolve_explicit_participant` refuses any other kind; the model
         // path resolves or mints one), so the scope is the whole test.
-        let spaces_tool = model_participant_scope == "global" && backend_accepts_tools;
+        let spaces_tool = responder.scope == "global" && accepts_tools;
 
         // ---- Delegation ---------------------------------------------------
         //
@@ -10483,31 +10265,12 @@ impl Inner {
         // The guards themselves — depth, live rooms per owner, seats — are the
         // spawn door's and are decided inside its transaction; the tool adds
         // none of its own, so it cannot be a way around any of them.
-        let delegate_tool = model_participant_scope == "global" && backend_accepts_tools;
-        // The seats a delegation may name are exactly the agents this turn's
-        // roster carries — read off the same participant snapshot the roster
-        // renders from, so what a model can name is what it was shown, and no
-        // second query can disagree with the first. The human is not a
-        // candidate (a delegated room has no human member by construction) and
-        // neither is the responder, which the spawn seats itself.
-        let seat_candidates: Vec<subspaces::SeatCandidate> = if delegate_tool {
-            members
-                .iter()
-                .filter(|m| m.kind == "agent" && m.participant_id != model_participant_id)
-                .map(|m| subspaces::SeatCandidate {
-                    participant_id: m.participant_id.clone(),
-                    label: m.label.clone(),
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
+        let delegate_tool = responder.scope == "global" && accepts_tools;
         // Render the rows from the *responding participant's* point of view:
         // only its own prior posts are `assistant`, everyone else's are `user`,
         // and every message carries its uniform `#<handle> · <label>` header
         // line (see `actions_to_upstream_messages`).
-        let posts = actions_to_upstream_messages(&context_rows, &model_participant_id);
+        let posts = actions_to_upstream_messages(&context_rows, &responder.participant_id);
 
         // ---- First-person traces (task 33) --------------------------------
         //
@@ -10530,7 +10293,7 @@ impl Inner {
         // `LIMIT 1` and nothing else. When traces exist, trace action ids are
         // deduplicated across `own_inferences` in spine order before their
         // `content_block` payloads are fetched once per unique trace action.
-        let mut own_traces = load_own_traces(&db_conn, &space_id, &own_inferences).await?;
+        let mut own_traces = load_own_traces(conn, space_id, &own_inferences).await?;
 
         // Prepend the responding participant's effective system prompt as a
         // leading `system` message (Participants v1), with the header
@@ -10562,7 +10325,7 @@ impl Inner {
             notes.push(THREAD_MAP_NOTE);
         }
         // Every note from here on describes a tool this turn attaches, so a
-        // turn that withdraws them (`TurnPrep::withdraw_auto_tools`) drops
+        // turn that withdraws them (`TurnPrep::withdraw_turn_tools`) drops
         // exactly these and keeps the rest.
         let toolless_notes = notes.len();
         if nav_tools {
@@ -10588,7 +10351,8 @@ impl Inner {
             notes.push(subspaces::DELEGATE_NOTE);
         }
         let compose_system = |notes: &[&str]| {
-            let mut content = match system_prompt
+            let mut content = match responder
+                .system_prompt
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -10615,11 +10379,6 @@ impl Inner {
             content
         };
         let system_content = compose_system(&notes);
-        // The system message this turn sends if it withdraws its own tools:
-        // the one a turn whose endpoint is known to refuse them composes, so
-        // the retry promises nothing it no longer offers.
-        let toolless_system =
-            (notes.len() > toolless_notes).then(|| compose_system(&notes[..toolless_notes]));
         // The OpenAI messages array — built *before* the charge estimate so
         // both the estimate and the wire request read one array. Rounds 2+ of
         // a tool loop append to exactly this vector, which is what keeps their
@@ -10635,7 +10394,7 @@ impl Inner {
         // the wire — between the post it answered and the answer it produced —
         // rather than being appended after the conversation. (This turn's own
         // rounds are appended by the loop, which is where they were sent.)
-        let (mut messages, mut context_action_ids) =
+        let (mut messages, action_ids) =
             assemble_context_messages(system_content, &posts, &mut own_traces);
 
         // The trailing volatile block: appended *after* the post being
@@ -10676,75 +10435,157 @@ impl Inner {
             messages.push(serde_json::json!({"role": "user", "content": trailing}));
         }
 
-        // ---- The continued answer ------------------------------------------
-        //
-        // **A continuation sends the request its target was written to, as it
-        // was sent**, followed by the target's own output as the final message
-        // (`continuation_basis`). Not the conversation as it stands now: an
-        // edit to a post the answer answered, a renamed participant, a new
-        // branch on the map or a changed charter would have the model continue
-        // an answer to one prompt while reading another, and would lose the
-        // prefix the engine cached for that request. The context assembled
-        // above is therefore not what this turn sends; it still supplies the
-        // tools a continued round can call, and the attached references the
-        // new generation carries forward. The record of what was fed is the
-        // target's own, plus the target.
-        //
+        let offer = TurnToolOffer {
+            navigation: nav_tools,
+            memory: memory_tool,
+            spaces: spaces_tool,
+            delegate: delegate_tool,
+        };
+        let consumer_tools = self.consumer_tools(frame.directive);
+        let tools = self.turn_tools(frame, offer, &consumer_tools, &thread, &members);
+        // Serialize the advertised schemas once: the charge estimate and every
+        // round's request body read this same array, so the hold covers
+        // exactly the tool bytes that go on the wire.
+        let tool_schemas = tools.schemas();
+        Ok(TurnContext {
+            messages,
+            action_ids,
+            continuation: None,
+            attached,
+            tools,
+            tool_schemas,
+            // The system message is the one a turn whose endpoint is known to
+            // refuse the tools composes, so the retry promises nothing it no
+            // longer offers.
+            without_turn_tools: offer.any().then(|| WithoutTurnTools {
+                tools: consumer_tools,
+                system: compose_system(&notes[..toolless_notes]),
+            }),
+        })
+    }
+
+    /// The context of a turn that continues an answer: **the request that
+    /// answer was written to, as it was sent**, followed by the answer's own
+    /// output as the final message ([`continuation_basis`]).
+    ///
+    /// Not the conversation as it stands now: an edit to a post the answer
+    /// answered, a renamed participant, a new branch on the map or a changed
+    /// charter would have the model continue an answer to one prompt while
+    /// reading another, and would lose the prefix the engine cached for that
+    /// request. The record of what was fed is the target's own, plus the
+    /// target.
+    ///
+    /// It offers the tools that request offered, as that request spelled them,
+    /// so its prefix is that request's; a round that calls one runs it against
+    /// the space as it stands. Nothing here is this turn's to withdraw: the
+    /// endpoint already answered those tools, so a failure is no evidence
+    /// about them.
+    async fn continued_context(
+        &self,
+        frame: &TurnFrame<'_>,
+        basis: ContinuationBasis,
+        target_action_id: &str,
+    ) -> Result<TurnContext, AppError> {
+        let offered = |name: &str| {
+            basis
+                .tools
+                .iter()
+                .any(|tool| tool.pointer("/function/name").and_then(|n| n.as_str()) == Some(name))
+        };
+        let offer = TurnToolOffer {
+            navigation: offered(tools::READ_THREAD_TOOL_NAME),
+            // An install that has turned memory off since writes none.
+            memory: self.memory_enabled() && offered(memory::REMEMBER_TOOL_NAME),
+            spaces: offered(discovery::LIST_MY_SPACES_TOOL_NAME),
+            delegate: offered(subspaces::DELEGATE_TOOL_NAME),
+        };
+        let consumer_tools = self.consumer_tools(frame.directive);
+        let tools = if offer.any() {
+            let thread = self.turn_thread(frame).await?;
+            let members = db::space_participants(frame.conn, frame.space_id).await?;
+            self.turn_tools(frame, offer, &consumer_tools, &thread, &members)
+        } else {
+            consumer_tools
+        };
+
         // The partial message is the model's own text, exactly: no header line,
         // nothing quoted. The answer is continued once there is any; before
         // there is, the reasoning is, and the prompt ends inside an open
         // reasoning block. Reasoning is otherwise never sent upstream — this is
         // the one message whose reasoning the model reads, because it is the
         // model's own unfinished thought.
-        let mut continued_tools: Option<Vec<serde_json::Value>> = None;
-        let continuation = match continuation_basis {
-            None => None,
-            Some(basis) => {
-                messages = basis.messages;
-                context_action_ids = basis.context_action_ids;
-                continued_tools = Some(basis.tools);
-                let field = if basis.text.is_empty() {
-                    ContinueField::ReasoningContent
-                } else {
-                    ContinueField::Content
-                };
-                messages.push(prefix_cache::continuation_message(
-                    &basis.thinking,
-                    &basis.text,
-                ));
-                if !context_action_ids.iter().any(|id| id == target_action_id) {
-                    context_action_ids.push(target_action_id.to_string());
-                }
-                Some(Continuation {
-                    field,
-                    reasoning: basis.thinking,
-                    content: basis.text,
-                })
-            }
+        let field = if basis.text.is_empty() {
+            ContinueField::ReasoningContent
+        } else {
+            ContinueField::Content
         };
+        let mut messages = basis.messages;
+        messages.push(prefix_cache::continuation_message(
+            &basis.thinking,
+            &basis.text,
+        ));
+        let mut action_ids = basis.context_action_ids;
+        if !action_ids.iter().any(|id| id == target_action_id) {
+            action_ids.push(target_action_id.to_string());
+        }
+        Ok(TurnContext {
+            messages,
+            action_ids,
+            continuation: Some(Continuation {
+                field,
+                reasoning: basis.thinking,
+                content: basis.text,
+            }),
+            attached: attached_references(frame).await?,
+            tools,
+            tool_schemas: basis.tools,
+            without_turn_tools: None,
+        })
+    }
 
-        // Snapshot the tool registry for this turn (see `tools`). An empty
-        // registry sends no `tools` field at all, so today's requests stay
-        // byte-identical.
-        //
-        // The navigation tools and `remember` are added on top of that
-        // snapshot, per turn, rather than living in the process registry: they
-        // are scoped to *this* space and read *this* turn's `ThreadSnapshot`
-        // (and, for `remember`, *this* responding participant), so there is
-        // nothing sensible for them to be at process scope. The seam stays
-        // additive — a consumer's own registrations are unaffected, and a turn
-        // that adds none leaves the registry exactly as it found it.
-        //
-        // The pre-attach snapshot is kept alongside: if the backend turns out
-        // to reject a `tools` field, the round loop withdraws what this turn
-        // added and retries against exactly the registry the consumer asked
-        // for (see `TurnPrep::withdraw_auto_tools`).
-        // **The withdrawal is applied to the fallback too.** A turn that
-        // withdraws the decline checkpoint (below) must still not offer it
-        // after a tool-rejection degrade, and the degrade falls back to
-        // *exactly* this snapshot — so taking it out here is what makes the
-        // withdrawal hold on both paths rather than on the happy one only.
-        let consumer_tools = Arc::new({
+    /// The space's thread as this turn's responder is shown it: what the map
+    /// renders and what the navigation tools read.
+    async fn turn_thread(&self, frame: &TurnFrame<'_>) -> Result<Arc<ThreadSnapshot>, AppError> {
+        let TurnFrame { conn, space_id, .. } = *frame;
+        let thread = ThreadSnapshot::new(
+            build_post_tree(db::get_space_tree_data(conn, space_id).await?),
+            frame.now,
+        );
+        // Branch summaries are **read** here and nowhere else in the turn path:
+        // whatever the background summarizer has committed is rendered, and a
+        // missing or lagging one costs the turn nothing (see [`summaries`]). A
+        // linear space never even asks. The map's per-participant annotation needs
+        // the same gate and the same one extra read: which branches this
+        // responder has posted in.
+        if !thread.has_forks() {
+            return Ok(Arc::new(thread));
+        }
+        let stored = db::current_branch_summaries(conn, space_id)
+            .await?
+            .into_iter()
+            .map(|s| (s.branch_item_id, s.text))
+            .collect();
+        let authors = db::post_authors(conn, space_id).await?;
+        Ok(Arc::new(thread.with_summaries(stored).with_viewer(
+            authors,
+            frame.responder.participant_id.clone(),
+        )))
+    }
+
+    /// The process registry as this turn takes it. An empty one sends no
+    /// `tools` field at all.
+    fn consumer_tools(&self, directive: &TurnDirective) -> Arc<tools::ToolRegistry> {
+        // **A turn nobody invited takes the decline checkpoint back out.** It
+        // is the one tool a *consumer* registered that this turn must not
+        // offer: declining is how an agent bows out of a conversation it has
+        // nothing to add to, and a mechanical notification is not one — a
+        // decline there would write a `decision` instead of the post the
+        // notification exists to be, and the thing being notified about would
+        // vanish. Done at the snapshot, which is also what a tool-rejection
+        // degrade falls back to, so the model never sees the schema and
+        // `declined_reason` (which keys on the registry, not the name) cannot
+        // fire even if it guesses the name.
+        Arc::new({
             let mut registry = self
                 .tools
                 .read()
@@ -10754,164 +10595,99 @@ impl Inner {
                 registry.withdraw(decline::DECLINE_TOOL_NAME);
             }
             registry
-        });
-        // **A turn nobody invited takes the decline checkpoint back out.** It
-        // is the one tool a *consumer* registered that this turn must not
-        // offer: declining is how an agent bows out of a conversation it has
-        // nothing to add to, and a mechanical notification is not one — a
-        // decline there would write a `decision` instead of the post the
-        // notification exists to be, and the thing being notified about would
-        // vanish. Done at the snapshot, so the model never sees the schema and
-        // `declined_reason` (which keys on the registry, not the name) cannot
-        // fire even if it guesses the name.
-        let auto_tools = nav_tools || memory_tool || spaces_tool || delegate_tool;
-        let tool_registry = if auto_tools {
-            let mut registry = (*consumer_tools).clone();
-            if nav_tools {
-                registry.register(Arc::new(tools::ListBranchesTool::new(thread.clone())));
-                registry.register(Arc::new(tools::ReadThreadTool::new(thread.clone())));
-                // `read_post` also follows a quote into the space it came
-                // from, which is membership-gated per call — so unlike its two
-                // siblings it is bound to the responding participant and needs
-                // a handle back to the core (task 37).
-                registry.register(Arc::new(tools::ReadPostTool::new(
-                    thread.clone(),
-                    self.self_ref.clone(),
-                    model_participant_id.clone(),
-                    space_id.clone(),
-                )));
-            }
-            if memory_tool {
-                registry.register(Arc::new(memory::RememberTool::new(
-                    self.self_ref.clone(),
-                    model_participant_id.clone(),
-                    space_id.clone(),
-                    thread.clone(),
-                )));
-            }
-            if spaces_tool {
-                registry.register(Arc::new(discovery::ListMySpacesTool::new(
-                    self.self_ref.clone(),
-                    model_participant_id.clone(),
-                    space_id.clone(),
-                )));
-            }
-            if delegate_tool {
-                // The anchor is this turn's own reply target — the post the
-                // work is being asked for on. Only the turn knows it, which is
-                // the whole reason the spawn door takes it from its caller: a
-                // delegation opened here reports back beneath this agent's
-                // answer to *this* post, rather than beneath wherever it
-                // happened to speak last.
-                registry.register(Arc::new(subspaces::DelegateTool::new(
-                    self.self_ref.clone(),
-                    model_participant_id.clone(),
-                    space_id.clone(),
-                    inf_reply_to.clone(),
-                    // **Which turn this is.** The answer a delegation reports
-                    // beneath is this turn's, and the same agent can have two
-                    // turns running against the same post (two explicit asks,
-                    // a regeneration beside a reply) — so the room records the
-                    // item this turn's answer will be written under, which is
-                    // minted here, before the first request, precisely because
-                    // the answer's own action id does not exist yet and may
-                    // never exist at all.
-                    inf_item_id.clone(),
-                    seat_candidates.clone(),
-                )));
-            }
-            Arc::new(registry)
-        } else {
-            consumer_tools.clone()
-        };
-        // Serialize the advertised schemas once: the charge estimate below
-        // and every round's request body read this same array, so the hold
-        // covers exactly the tool bytes that go on the wire. If the backend
-        // rejects the tools field, `withdraw_auto_tools` re-derives this
-        // array from the restored registry so the retry's estimate and body
-        // agree again.
-        // A continuation offers the tools its target's request offered, as
-        // that request spelled them, so its prefix is that request's.
-        let tool_schemas = continued_tools.unwrap_or_else(|| tool_registry.schemas());
+        })
+    }
 
-        // The spend side runs only for eidola turns. Local and external
-        // turns carry no charge estimate, no credential, and no ACT header
-        // (a local engine's or an openai backend's bearer key rides in
-        // `external_auth` instead)
-        // — which also means non-eidola inference needs no account or
-        // onboarding.
-        let auth_value = match remote_pricing {
-            None => external_auth,
-            Some(_) => None,
-        };
-
-        let mut prep = TurnPrep {
-            db_conn,
-            backend_id: backend.id,
-            engine_lease,
-            client_slot: Arc::new(Mutex::new(client)),
-            pool: Arc::clone(&self.client_pool),
-            lineage: client_pool::Lineage::Space {
-                space_id: space_id.clone(),
-                participant_id: model_participant_id.clone(),
-            },
-            eidola: turn_eidola,
-            inner: self.self_ref.clone(),
-            base_url,
-            now,
-            space_id,
-            model: model.to_string(),
-            wire_model,
-            resolved_sha256,
-            weights_moved: false,
-            model_participant_id,
-            prompt_format: route_architecture
-                .map(eidola_common::architecture::Architecture::prompt_format),
-            reasoning_effort,
-            max_completion_tokens,
-            output_limit: max_completion_tokens,
-            answer: AnswerSoFar::default(),
-            continues: continuation.is_some(),
-            continuation,
-            seed,
-            inf_item_id,
-            inf_supersedes,
-            inf_reply_to,
-            attached_references: attached,
-            mechanical: directive.mechanical,
-            reporting_on: directive.reporting_on.clone(),
-            context_action_ids,
-            trace_action_ids: Vec::new(),
-            trace_reply_to: inf_reply_to_for_trace,
-            messages,
-            tools: tool_registry,
-            tool_schemas,
-            consumer_tools,
-            auto_tools,
-            toolless_system,
-            tool_policy,
-            cache_scope,
-            cache_clock: self.cache_clock.clone(),
-            claimed_key: Arc::new(Mutex::new(None)),
-            declared: None,
-            context_length,
-            remote_pricing,
-            budget,
-            charge_credits: 0,
-            total_credits: 0,
-            spend: None,
-            external_auth: auth_value,
-            plain_route: backend_kind != BackendKind::Eidola,
-            whole: whole_answer::WholeAnswer::for_route(backend_kind, engine_route.as_deref()),
-            engine: engine_route,
-            bus: self.bus.clone(),
-        };
-        // The spend side runs only for eidola turns (a no-op otherwise): the
-        // first round's hold, priced by a declared cached prefix where the
-        // lineage has one to declare.
-        self.fund_round(&mut prep, Funding::MayConvert, true)
-            .await?;
-        Ok(prep)
+    /// The consumer's registry with the tools this turn offers on top.
+    ///
+    /// They are added per turn rather than living in the process registry: they
+    /// are scoped to *this* space and read *this* turn's `ThreadSnapshot` (and,
+    /// for `remember`, *this* responding participant), so there is nothing
+    /// sensible for them to be at process scope. A consumer's own registrations
+    /// are unaffected.
+    fn turn_tools(
+        &self,
+        frame: &TurnFrame<'_>,
+        offer: TurnToolOffer,
+        consumer_tools: &Arc<tools::ToolRegistry>,
+        thread: &Arc<ThreadSnapshot>,
+        members: &[db::EffectiveParticipantRow],
+    ) -> Arc<tools::ToolRegistry> {
+        if !offer.any() {
+            return Arc::clone(consumer_tools);
+        }
+        let mut registry = (**consumer_tools).clone();
+        if offer.navigation {
+            registry.register(Arc::new(tools::ListBranchesTool::new(thread.clone())));
+            registry.register(Arc::new(tools::ReadThreadTool::new(thread.clone())));
+            // `read_post` also follows a quote into the space it came
+            // from, which is membership-gated per call — so unlike its two
+            // siblings it is bound to the responding participant and needs
+            // a handle back to the core.
+            registry.register(Arc::new(tools::ReadPostTool::new(
+                thread.clone(),
+                self.self_ref.clone(),
+                frame.responder.participant_id.clone(),
+                frame.space_id.to_string(),
+            )));
+        }
+        if offer.memory {
+            registry.register(Arc::new(memory::RememberTool::new(
+                self.self_ref.clone(),
+                frame.responder.participant_id.clone(),
+                frame.space_id.to_string(),
+                thread.clone(),
+            )));
+        }
+        if offer.spaces {
+            registry.register(Arc::new(discovery::ListMySpacesTool::new(
+                self.self_ref.clone(),
+                frame.responder.participant_id.clone(),
+                frame.space_id.to_string(),
+            )));
+        }
+        if offer.delegate {
+            // The seats a delegation may name are exactly the agents this turn's
+            // roster carries — read off the same participant snapshot the roster
+            // renders from, so what a model can name is what it was shown, and no
+            // second query can disagree with the first. The human is not a
+            // candidate (a delegated room has no human member by construction) and
+            // neither is the responder, which the spawn seats itself.
+            let seats = members
+                .iter()
+                .filter(|m| {
+                    m.kind == ParticipantKind::Agent
+                        && m.participant_id != frame.responder.participant_id
+                })
+                .map(|m| subspaces::SeatCandidate {
+                    participant_id: m.participant_id.clone(),
+                    label: m.persona.label.clone(),
+                })
+                .collect();
+            // The anchor is this turn's own reply target — the post the
+            // work is being asked for on. Only the turn knows it, which is
+            // the whole reason the spawn door takes it from its caller: a
+            // delegation opened here reports back beneath this agent's
+            // answer to *this* post, rather than beneath wherever it
+            // happened to speak last.
+            registry.register(Arc::new(subspaces::DelegateTool::new(
+                self.self_ref.clone(),
+                frame.responder.participant_id.clone(),
+                frame.space_id.to_string(),
+                frame.attach.reply_to.clone(),
+                // **Which turn this is.** The answer a delegation reports
+                // beneath is this turn's, and the same agent can have two
+                // turns running against the same post (two explicit asks,
+                // a regeneration beside a reply) — so the room records the
+                // item this turn's answer will be written under, which is
+                // minted here, before the first request, precisely because
+                // the answer's own action id does not exist yet and may
+                // never exist at all.
+                frame.attach.item_id.clone(),
+                seats,
+            )));
+        }
+        Arc::new(registry)
     }
 
     /// The **agent-side decline checkpoint** (see [`decline`]).
@@ -10942,37 +10718,28 @@ impl Inner {
             .iter()
             .map(|c| (c.name.as_str(), c.arguments.as_str()))
             .collect();
-        let Some(reason) = decline::declined_reason(&prep.tools, &calls) else {
+        let Some(reason) = decline::declined_reason(&prep.context.tools, &calls) else {
             return Ok(None);
         };
 
-        let outcomes = execute_tool_calls(&prep.tools, tool_calls).await;
+        let outcomes = execute_tool_calls(&prep.context.tools, tool_calls).await;
         prep.persist_tool_result_action(&outcomes).await?;
         let decision_id = prep.persist_decision(&reason).await?;
 
         self.bus.emit(Change::Space(prep.space_id.clone()));
-        if let Some(spend) = &prep.spend {
+        if let Some(spend) = &prep.hold.spend {
             self.bus.emit(Change::Wallet(spend.backend.clone()));
         }
         self.bus.emit(Change::Record);
 
+        // No post was written: the decision travels in `declined` so no caller
+        // can mistake it for one and cascade off it.
         Ok(Some(ChatResult {
-            space_id: prep.space_id.clone(),
-            content: String::new(),
-            model: prep.model.clone(),
-            input_tokens: None,
-            output_tokens: None,
-            reasoning_tokens: None,
-            credits_charged: prep.total_credits as i64,
-            // No post was written: the decision travels in `declined` so no
-            // caller can mistake it for one and cascade off it.
-            response_action_id: None,
-            truncated: false,
-            continuable: false,
             declined: Some(DeclineOutcome {
                 reason,
                 action_id: decision_id,
             }),
+            ..prep.result(String::new(), RoundTokens::default(), None, false)
         }))
     }
 
@@ -10982,6 +10749,7 @@ impl Inner {
         #[cfg(feature = "test-support")]
         {
             let ms = self
+                .test
                 .spend_recovery_timeout_ms
                 .load(std::sync::atomic::Ordering::Relaxed);
             if ms > 0 {
@@ -11152,13 +10920,17 @@ impl Inner {
             let presented =
                 PresentedSpend::new(&issuer_key_hash, &spend_proof_cbor, &pre_refund_cbor);
             proofs.push((pre_refund_cbor, spend_proof_cbor));
+            let generation = cred.generation + 1;
             inputs.push(SpendInput {
                 cred,
-                public_key,
-                spend_proof,
-                pre_refund,
-                presented,
-                pre_cred_id,
+                pending: PendingSpend {
+                    pre_cred_id,
+                    public_key,
+                    spend_proof,
+                    pre_refund,
+                    presented,
+                    generation,
+                },
                 share,
                 settled: None,
                 _live: live,
@@ -11172,7 +10944,7 @@ impl Inner {
             .zip(&proofs)
             .map(
                 |(input, (pre_refund_cbor, spend_proof_cbor))| db::SpendInputRecord {
-                    id: &input.pre_cred_id,
+                    id: &input.pending.pre_cred_id,
                     credential_nonce: &input.cred.nonce,
                     issuer_key_id: &input.cred.issuer_key_id,
                     data: pre_refund_cbor,
@@ -11203,30 +10975,26 @@ impl Inner {
     /// Non-spend turns (local / openai backends) fall through
     /// untouched — they have no pricing, so a round costs nothing to start.
     async fn begin_next_round(&self, prep: &mut TurnPrep) -> Result<(), AppError> {
-        if prep.remote_pricing.is_none() {
+        self.fund_round(prep, Funding::MayConvert, true).await
+    }
+
+    /// **A hold is never abandoned to take another one.** `prep.hold` is the
+    /// only in-memory handle to the materials that settle the current one, so
+    /// replacing it unsettled would leave its credential `spending`, its face
+    /// value locked out of the wallet until a later recovery asks for it. The
+    /// request that took it normally settles it (inline refund, or recovery
+    /// when the response carries none); this is the last chance, and a failure
+    /// here ends the turn rather than spending a second credential against an
+    /// endpoint that has not settled the first.
+    async fn settle_before_next(&self, prep: &mut TurnPrep) -> Result<(), AppError> {
+        if prep.hold.is_settled() || prep.settle(None).await {
             return Ok(());
         }
-        // **A hold is never abandoned to take another one.** Acquiring below
-        // overwrites `prep.spend`, which is the only in-memory handle to the
-        // materials that settle the current one — so an unsettled hold would be
-        // dropped mid-turn and its credential left `spending`, its face value
-        // locked out of the wallet until a later recovery asks for it. The
-        // round that took it normally settles it (inline refund, or recovery
-        // when the response carries none); this is the last chance, and a
-        // failure here ends the turn rather than spending a second credential
-        // against an endpoint that has not settled the first. The guard lives
-        // here, at the one place `spend` is replaced, so no present or future
-        // caller has to remember it.
-        if prep.spend.as_ref().is_some_and(|s| !s.all_settled())
-            && !prep.try_refund_recovery().await
-        {
-            return Err(AppError::Credential {
-                message: "the previous round's credential could not be settled — its hold is \
-                          recoverable with `eidola wallet credentials recover`"
-                    .into(),
-            });
-        }
-        self.fund_round(prep, Funding::MayConvert, true).await
+        Err(AppError::Credential {
+            message: "the previous request's credential could not be settled — its hold is \
+                      recoverable with `eidola wallet credentials recover`"
+                .into(),
+        })
     }
 
     /// Price and pay for the next request of a turn: decide its declared
@@ -11235,8 +11003,9 @@ impl Inner {
     /// on a known Eidola prompt format before any spend hold is requested,
     /// compute its hold from that or from the byte contract, check the
     /// per-turn `budget` against it, and acquire the hold under `funding`.
-    /// The one place a turn's hold is sized, so every round is priced by the
-    /// rule its body states. A no-op for the non-spend backends.
+    /// The one place a turn's hold is sized and replaced, so every round is
+    /// priced by the rule its body states, and none is taken while the last is
+    /// unsettled ([`Self::settle_before_next`]). A no-op for the non-spend backends.
     async fn fund_round(
         &self,
         prep: &mut TurnPrep,
@@ -11244,9 +11013,9 @@ impl Inner {
         declare: bool,
     ) -> Result<(), AppError> {
         let Some(pricing) = prep.remote_pricing else {
-            prep.declared = None;
             return Ok(());
         };
+        self.settle_before_next(prep).await?;
         let declared = if declare {
             prep.declarable_prefix(pricing).await
         } else {
@@ -11257,7 +11026,7 @@ impl Inner {
                 cached_tokens: u64::from(prefix.cached_tokens),
                 new_tokens: u64::from(prefix.new_tokens),
             },
-            None => pricing.counted_prompt(&prep.messages, &prep.tool_schemas),
+            None => pricing.counted_prompt(&prep.context.messages, &prep.context.tool_schemas),
         };
         // The declaration fixes the bound; the rung covers every rate
         // schedule reachable within it. A turn whose answers cannot be
@@ -11271,37 +11040,28 @@ impl Inner {
         // flags and continuation) before asking for a local spend hold when
         // the Eidola route's catalog row names a known prompt format.
         if let Some(format) = prep.prompt_format {
-            let projected = prep.projected_request_body(
-                prep.whole.streams(),
-                false,
-                max_completion_tokens,
-                declared,
-            );
+            let projected = prep.projected_request_body(false, max_completion_tokens, declared);
             preflight_eidola_prompt(format, &projected)?;
         }
-        let charge_credits = pricing.hold(prompt, max_completion_tokens);
-        if charge_credits == 0 {
+        let credits = pricing.hold(prompt, max_completion_tokens);
+        if credits == 0 {
             return Err(AppError::Credential {
                 message: "computed charge is zero — model pricing may be missing".into(),
             });
         }
         // Spend budget ceiling — checked *per round*, so a tool loop's later
         // rounds re-check it against their own (grown) estimate.
-        check_turn_budget(charge_credits, prep.budget)?;
+        check_turn_budget(credits, prep.budget)?;
         let spend = self
-            .acquire_spend(
-                &prep.backend_id,
-                &prep.db_conn,
-                charge_credits,
-                prep.now,
-                funding,
-            )
+            .acquire_spend(&prep.backend_id, &prep.db_conn, credits, prep.now, funding)
             .await?;
-        prep.declared = declared;
-        prep.max_completion_tokens = max_completion_tokens;
-        prep.charge_credits = charge_credits;
-        prep.total_credits += charge_credits;
-        prep.spend = Some(spend);
+        prep.total_credits += credits;
+        prep.hold = Hold {
+            max_completion_tokens,
+            declared,
+            credits,
+            spend: Some(spend),
+        };
         Ok(())
     }
 
@@ -11317,20 +11077,14 @@ impl Inner {
     /// Whoever can empty an engine's cache can cause this retry, and it must
     /// not let them choose the moment this client converts.
     async fn resend_undeclared(&self, prep: &mut TurnPrep) -> Result<(), AppError> {
-        if let Err(e) =
-            db::forget_prefix_resume(&prep.db_conn, &prep.space_id, &prep.model_participant_id)
-                .await
+        if let Err(e) = db::forget_prefix_resume(
+            &prep.db_conn,
+            &prep.space_id,
+            &prep.responder.participant_id,
+        )
+        .await
         {
             eprintln!("warning: a lineage's cache resume point could not be forgotten: {e}");
-        }
-        if prep.spend.as_ref().is_some_and(|s| !s.all_settled())
-            && !prep.try_refund_recovery().await
-        {
-            return Err(AppError::Credential {
-                message: "the refused request's credential could not be settled — its hold is \
-                          recoverable with `eidola wallet credentials recover`"
-                    .into(),
-            });
         }
         self.fund_round(prep, Funding::HeldOnly, false).await
     }
@@ -11385,9 +11139,9 @@ impl Inner {
     /// Round 1 only: from round 2 the messages array carries `tool_calls` /
     /// `tool` entries that cannot be replayed to an endpoint without a `tools`
     /// field, and a round past the first proves the endpoint accepted one.
-    /// `auto_tools` only: a consumer's registrations are an explicit opt-in and
-    /// stay, failing honestly as task 20 decided. **Only a refusal that names
-    /// the tools counts** ([`rejects_tools_field`]): llama.cpp answers `500`
+    /// Only for tools the turn attached itself: a consumer's registrations are
+    /// an explicit opt-in and stay, failing honestly. **Only a refusal that
+    /// names the tools counts** ([`rejects_tools_field`]): llama.cpp answers `500`
     /// for both of its tool-rejection shapes, so the status alone cannot
     /// separate them from an upstream that is merely failing, and reading a
     /// transient failure as a capability verdict costs a learned model its
@@ -11401,15 +11155,11 @@ impl Inner {
     /// silently loses its tools for the rest of the process — having been
     /// charged for both attempts. See [`ToolPolicy`].
     ///
-    /// **Never a continuation** ([`ResponseMode::Continue`]): it offers the
-    /// tools its target's request offered, as that request spelled them, not
-    /// this turn's registry — an endpoint that already answered them, or none
-    /// at all — so its failure is no evidence about tools, and withdrawing the
-    /// registry's would send a request that is no longer its target's.
+    /// So never a continuation, which has none to withdraw
+    /// ([`Self::continued_context`]).
     fn should_degrade_tools(&self, prep: &TurnPrep, round: usize, err: &AppError) -> bool {
         round == 1
-            && !prep.continues
-            && prep.auto_tools
+            && prep.context.without_turn_tools.is_some()
             && prep.tool_policy.probes_on_failure()
             && rejects_tools_field(err)
     }
@@ -11417,12 +11167,14 @@ impl Inner {
     /// Drive an agent response *turn* against an already-persisted space — the
     /// request side of the save-vs-request split. The user turn must already
     /// exist (via `post`); `run_turn` provisions a credential, assembles context
-    /// from the space's current generations, calls the model, persists the
-    /// inference + request rows, and reconciles the refund.
+    /// from the space's current generations, calls the model, forwarding what
+    /// it writes to `sender` as it arrives, persists the inference + request
+    /// rows, and reconciles the refund.
     ///
     /// `target_action_id` + `mode` decide how the response attaches:
     /// `Reply` → a new child item replying to the target; `Revise` → a new
-    /// generation of the target's item (regenerate / agent edit).
+    /// generation of the target's item (regenerate / agent edit); `Continue` →
+    /// a new generation of it that picks up where the target stopped.
     ///
     /// **The turn is a bounded agentic loop.** Each iteration is one HTTP
     /// request: the model either answers (the loop ends, persisting the
@@ -11438,15 +11190,18 @@ impl Inner {
     /// iteration, so nothing about the single-inference path changes.
     ///
     /// `budget`, if set, caps the estimated charge of **each round** — a later
-    /// round re-estimates over the grown messages array and re-checks it (the
-    /// "ceiling a multi-inference agent loop checks per iteration" the
-    /// parameter was introduced for). Each round also acquires its own ACT
-    /// hold: the protocol consumes a credential per request, so holds cannot be
-    /// reused (see [`Inner::acquire_spend`]).
+    /// round re-estimates over the grown messages array and re-checks it. Each
+    /// round also acquires its own ACT hold: the protocol consumes a credential
+    /// per request, so holds cannot be reused (see [`Inner::acquire_spend`]).
     ///
-    /// Preparation and persistence are shared with the streaming twin
-    /// (`prepare_turn` / [`TurnPrep::persist_turn`]); this transport reads one
-    /// JSON body per round and takes the inline-refund fast path.
+    /// **Every backend is asked for a stream.** A caller with no use for the
+    /// deltas drops the receiving end; the turn runs to its end all the same.
+    ///
+    /// **Tool rounds are invisible pauses in the stream**: there are no round
+    /// markers. Content deltas are forwarded verbatim in every round, so a
+    /// model that narrates before calling a tool has that narration streamed,
+    /// persisted on the round's `tool_call` action (where the render collapses
+    /// it out) and sent back beside the round's calls.
     #[allow(clippy::too_many_arguments)]
     async fn run_turn(
         &self,
@@ -11456,11 +11211,11 @@ impl Inner {
         mode: ResponseMode,
         budget: Option<i64>,
         directive: &TurnDirective,
+        sender: tokio::sync::mpsc::UnboundedSender<ChatStreamEvent>,
     ) -> Result<ChatResult, AppError> {
         // The space is already persisted (post created it) before prepare_turn
-        // runs, so every setup failure inside it — client build, `/v1/models`
-        // fetch, attestation flush, all *before* the turn's own `wrap` closure
-        // — must still carry the space id for blank-space adoption / Retry.
+        // runs, so its setup failures — client build, catalog fetch,
+        // attestation flush — happen over a post that stands.
         // Boxed: `prepare_turn` is a large future (client construction, catalog
         // fetch, context assembly, credential spend) and the turn loop holds it
         // live across the whole round. Keeping it on the heap keeps the turn's
@@ -11476,10 +11231,26 @@ impl Inner {
         ))
         .await?;
 
+        // **A continuation's stream begins with the text it continues.** The
+        // generation being written is the target's text followed by what the
+        // model adds, so a consumer that accumulates the stream — a window
+        // drawing it in place, a terminal printing it — ends holding exactly
+        // that generation without having to find the target's text itself.
+        if let Some(continuation) = &prep.context.continuation {
+            if !continuation.reasoning.is_empty() {
+                let _ = sender.send(ChatStreamEvent::ReasoningDelta(
+                    continuation.reasoning.clone(),
+                ));
+            }
+            if !continuation.content.is_empty() {
+                let _ = sender.send(ChatStreamEvent::ContentDelta(continuation.content.clone()));
+            }
+        }
+
         // One iteration per model request. `run_turn_round` is boxed: the
-        // per-round future (request, SSE-free body read, refund, persistence)
-        // is by far the largest state machine in the crate, and keeping it on
-        // the heap keeps the turn off the worker stack.
+        // per-round future (request, stream read, refund, persistence) is by
+        // far the largest state machine in the crate, and keeping it on the
+        // heap keeps the turn off the worker stack.
         //
         // A round is one answer: the requests that continue an answer that
         // stopped at its ceiling belong to the round whose answer they
@@ -11490,8 +11261,9 @@ impl Inner {
         // refused, until the retry's outcome is known.
         let mut withdrawn = false;
         loop {
-            let mut outcome = Box::pin(self.run_turn_round(&mut prep, round)).await;
-            // A refused declaration is sent once more, undeclared.
+            let mut outcome = Box::pin(self.run_turn_round(&mut prep, round, &sender)).await;
+            // A refused declaration is sent once more, undeclared — answered
+            // before any stream opened, so the caller saw nothing of it.
             if matches!(outcome, Ok(RoundOutcome::PrefixRefused(_))) {
                 if let Err(e) = self.resend_undeclared(&mut prep).await {
                     if prep.carries_answer() {
@@ -11500,11 +11272,13 @@ impl Inner {
                     self.bus.emit(Change::Space(prep.space_id.clone()));
                     return Err(e);
                 }
-                outcome = Box::pin(self.run_turn_round(&mut prep, round)).await;
+                outcome = Box::pin(self.run_turn_round(&mut prep, round, &sender)).await;
             }
             // **A continuation that fails loses nothing**: the answer it was
             // continuing is written as it stood, at its ceiling, and the turn
-            // ends as a ceiling ending does.
+            // ends as a ceiling ending does. The caller holds every delta of
+            // the answer as written, and perhaps some of the failed request's:
+            // the result's content is the answer as written.
             if prep.carries_answer()
                 && let Err(e) = outcome
             {
@@ -11515,11 +11289,13 @@ impl Inner {
             // user branched their conversation" into a broken turn. The map is
             // untouched — it rides the messages array. The retry is the same
             // round sent again, so a declaration it makes is refused and
-            // resent above exactly as the first attempt's would be.
+            // resent above exactly as the first attempt's would be. A rejected
+            // request is answered before any stream, so nothing reached the
+            // caller and the retry is invisible to it.
             if let Err(e) = &outcome
                 && self.should_degrade_tools(&prep, round, e)
             {
-                prep.withdraw_auto_tools();
+                prep.withdraw_turn_tools();
                 // The rejected attempt consumed its hold, so the retry acquires
                 // a fresh one — exactly what a tool round does, and re-estimated
                 // over the array it will actually send, so the withdrawn
@@ -11581,171 +11357,107 @@ impl Inner {
              stood: {cause}"
         );
         let continuation = prep
+            .context
             .continuation
             .take()
             .expect("a carried answer has its continuation");
-        prep.messages.pop();
-        let input_tokens = prep.answer.input_tokens;
-        let output_tokens = prep.answer.output_tokens;
-        let reasoning_tokens = prep.answer.reasoning_tokens;
+        prep.context.messages.pop();
+        let tokens = prep.answer.tokens;
         let response_action_id = prep
             .persist_turn(
-                "complete",
                 true,
                 true,
-                input_tokens,
-                output_tokens,
+                tokens,
                 &continuation.reasoning,
                 &continuation.content,
                 None,
             )
             .await?;
-        if response_action_id.is_some() {
-            self.bus.emit(Change::Space(prep.space_id.clone()));
-            if let Some(spend) = &prep.spend {
-                self.bus.emit(Change::Wallet(spend.backend.clone()));
-            }
-        }
-        self.bus.emit(Change::Record);
-        let result = ChatResult {
-            space_id: prep.space_id.clone(),
-            content: continuation.content,
-            model: prep.model.clone(),
-            input_tokens,
-            output_tokens,
-            reasoning_tokens,
-            credits_charged: prep.total_credits as i64,
-            response_action_id,
-            declined: None,
-            truncated: true,
-            continuable: false,
-        };
-        if result.response_action_id.is_none() {
+        let written = response_action_id.is_some();
+        self.announce_answer(prep, written);
+        let result = prep.result(continuation.content, tokens, response_action_id, true);
+        if !written {
             return Ok(result);
         }
         self.finish_turn(result).await
     }
 
-    /// One round of the blocking turn loop: send the request, read the JSON
-    /// body, settle the refund, and either persist the round as a tool round
-    /// (returning [`RoundOutcome::ToolRound`] once the next round's hold is in
-    /// place) or persist the `inference` and finish.
-    ///
-    /// Emissions stay here, at the transport's exit points — extracting the
-    /// round from `run_turn` moved the code, not the contract.
+    /// One round of the turn loop: send the request and read its answer
+    /// ([`Self::read_round`]), then persist what it came to
+    /// ([`Self::finish_round`]).
     async fn run_turn_round(
         &self,
         prep: &mut TurnPrep,
         round: usize,
+        sender: &tokio::sync::mpsc::UnboundedSender<ChatStreamEvent>,
     ) -> Result<RoundOutcome, AppError> {
-        // `post` already emitted the user turn's `Space(id)` + `SpaceIndex`
-        // before this turn began. On an error exit we re-signal the space so
-        // subscribers refresh (idempotent); `SpaceIndex` is not re-emitted
-        // here — the listing changes (new space / auto-title) were post's, and
-        // a failed request doesn't add an item. Call before any error exit
-        // between here and the request-row insert.
-        let space_for_emit = prep.space_id.clone();
-        let emit_user_turn = || {
-            self.bus.emit(Change::Space(space_for_emit.clone()));
-        };
-
-        // A backend that answers chat only as a stream is asked for one, and
-        // its answer is assembled into the body this round reads
-        // (`whole_answer`).
-        let request_body_json = prep.request_body(prep.whole.streams());
-
-        // Send the chat request. On failure, attempt refund recovery before
-        // propagating the error so the credential isn't abandoned. Local
-        // turns carry no Authorization header — there is nothing to spend.
-        let mut post = prep
-            .client()
-            .post(format!("{}/v1/chat/completions", prep.base_url));
-        if prep.whole.streams() {
-            post = post.header("Accept", "text/event-stream");
+        match self.read_round(prep, sender).await? {
+            RoundRead::Answered(answer) => self.finish_round(prep, round, *answer).await,
+            RoundRead::PrefixRefused(refused) => Ok(RoundOutcome::PrefixRefused(refused)),
         }
-        let mut request = prep.with_body(post, &request_body_json);
-        request = with_authorization(request, prep.external_auth.as_deref());
-        let chat_result = prep.send(request).await;
+    }
 
-        let (status, response_text, body, record_id) = match chat_result {
-            Ok(resp) => {
-                let status = resp.status();
-                let record_id = resp.record_id();
-                // **Bounded as it arrives** (`peer_read`'s class rule), and an
-                // answer that did not arrive whole — a read that failed, or a
-                // stream cut short — is a failure of an exchange that
-                // happened: the hold settles on the refunds it delivered (or
-                // recovery for their absence) and the Record keeps the row,
-                // with the failure as its error, as the streaming twin keeps a
-                // cut stream's.
-                let whole = prep
-                    .whole
-                    .read(resp, peer_read::MAX_RESPONSE_BYTES, &prep.backend_id)
-                    .await;
-                let answer = match whole {
-                    Ok(whole_answer::Answer { body }) => body,
-                    Err(failure) => {
-                        let e = failure.error;
-                        prep.settle(failure.refund.as_ref()).await;
-                        prep.note_exchange(record_id.as_deref(), Some(e.to_string()))
-                            .await;
-                        self.bus.emit(Change::Space(prep.space_id.clone()));
-                        self.bus.emit(Change::Record);
-                        return Err(e);
-                    }
-                };
-                let text = answer.text().into_owned();
-                // **The status classifies the response, not the body shape.**
-                // A non-2xx body is an error document and is never required to
-                // parse: a rejection raised by the endpoint's own body
-                // extractor is plain text (axum renders a `JsonRejection` as
-                // `(status, String)`), and that is exactly the shape a server
-                // too old for a field this turn sent answers with. Letting the
-                // parse decide would file such a response as `Network` — and
-                // the tool-rejection degrade keys on `Server`, so the turn
-                // would fail outright instead of retrying without the field.
-                // `parse_server_error_message` already reads a plain-text body.
-                //
-                // A **2xx** that is not JSON is a genuine protocol failure with
-                // no completion to read, and still fails as `Network` — with a
-                // refund recovery first, since nothing below this point runs to
-                // settle the hold this round took, and the exchange recorded
-                // with the refusal as its error.
-                //
-                // **And a body the ceiling stopped is refused whatever it parses
-                // as.** A complete object followed by enough whitespace to cross
-                // the ceiling parses perfectly, so `over_ceiling` — this app's own
-                // decision to stop reading — is asked *before* the parse rather
-                // than inferred from it (the `whole_text` rule, `peer_read`).
-                //
-                // The ceiling decides **whatever the status**: the lenient
-                // reading of a non-2xx error document below is for a body that
-                // arrived whole, and a fragment is not one.
-                let parsed = if answer.over_ceiling {
-                    Err(peer_read::answer_past_ceiling(&prep.backend_id))
-                } else {
-                    serde_json::from_str::<serde_json::Value>(&text).map_err(|e| {
-                        AppError::Network {
-                            message: format!("failed to parse response JSON: {e}"),
-                        }
-                    })
-                };
-                let parsed: serde_json::Value = match parsed {
-                    Ok(parsed) => parsed,
-                    Err(_) if !status.is_success() && !answer.over_ceiling => {
-                        serde_json::Value::Null
-                    }
-                    Err(refusal) => {
-                        prep.settle(None).await;
-                        prep.note_exchange(record_id.as_deref(), Some(refusal.to_string()))
-                            .await;
-                        self.bus.emit(Change::Space(prep.space_id.clone()));
-                        self.bus.emit(Change::Record);
-                        return Err(refusal);
-                    }
-                };
-                (status, text, parsed, record_id)
-            }
+    /// End a round whose exchange happened and gave no answer: `error` is
+    /// written on the exchange's Record row as this app's verdict on it, and
+    /// the space and the Record are announced. Its hold is already settled.
+    async fn fail_round(
+        &self,
+        prep: &TurnPrep,
+        record_id: Option<&str>,
+        error: AppError,
+    ) -> AppError {
+        prep.note_exchange(record_id, Some(error.to_string())).await;
+        self.announce_ended_round(prep);
+        error
+    }
+
+    /// Announce a round that ended the turn without writing an answer. The
+    /// post's own `Space` and `SpaceIndex` were emitted by `post`; the space
+    /// is signalled again (an idempotent refresh) and the listing did not
+    /// change.
+    fn announce_ended_round(&self, prep: &TurnPrep) {
+        self.bus.emit(Change::Space(prep.space_id.clone()));
+        self.bus.emit(Change::Record);
+    }
+
+    /// Send the round's request, read its stream — forwarding content and
+    /// reasoning to `sender` and assembling any tool calls — and settle its
+    /// hold. Writes nothing at the semantic layer.
+    ///
+    /// Reasoning shape: both `delta.reasoning_content` (OpenAI-style extension
+    /// used by some providers) and `delta.reasoning` (vLLM's extension) are
+    /// read. Unknown fields are ignored — if an endpoint uses a third spelling,
+    /// the thinking section stays empty.
+    ///
+    /// Tool-call shape: `delta.tool_calls` arrives in pieces (id and function
+    /// name in the first delta for an index, the `arguments` string across as
+    /// many later deltas as the provider likes), so they are assembled per call
+    /// and read only once the stream closes — see [`ToolCallAssembler`].
+    ///
+    /// The Eidola server closes a stream with a metadata event
+    /// (`eidola.chat.completion.metadata`) carrying the refund, ahead of
+    /// `[DONE]`, and a stream that never opened carries it in its error body.
+    /// Whichever arm the round ends on, the token the server handed over
+    /// settles the hold and the `/v1/credentials/refund` recovery endpoint is
+    /// asked only when none arrived ([`TurnPrep::settle`]) — the server's own
+    /// persistence of that token is best-effort, so the in-band copy can be
+    /// the only one there is.
+    async fn read_round(
+        &self,
+        prep: &mut TurnPrep,
+        sender: &tokio::sync::mpsc::UnboundedSender<ChatStreamEvent>,
+    ) -> Result<RoundRead, AppError> {
+        let request_body = prep.request_body();
+        let mut request = prep.with_body(
+            prep.client()
+                .post(format!("{}/v1/chat/completions", prep.base_url))
+                .header("Accept", "text/event-stream"),
+            &request_body,
+        );
+        request = with_authorization(request, prep.external_auth.as_deref());
+
+        let resp = match prep.send(request).await {
+            Ok(resp) => resp,
             Err(failure) => {
                 // A request that never left releases its hold at no cost; one
                 // the server may have received is recovered. Either writes a
@@ -11753,784 +11465,7 @@ impl Inner {
                 // Boxed, like the round itself: a recovery is a request of its
                 // own, and the round's state machine is the crate's largest.
                 Box::pin(prep.settle_failed_send(failure.never_left)).await;
-                // The user turn (space row + user-message, auto-title) is
-                // already committed — emit it so other windows see the persisted
-                // turn, then wrap with the space id for blank-space adoption.
-                emit_user_turn();
-                return Err(failure.error);
-            }
-        };
-
-        // Process the refund token from the response. If none is present,
-        // attempt recovery from the server (best-effort — the final Wallet
-        // emission below covers a written successor). Local turns have no
-        // spend, hence nothing to refund. A tool round settles its own hold
-        // here, before the next round acquires a fresh one.
-        if prep.spend.is_some() {
-            match inline_refund(&body) {
-                Some(refund_obj) => {
-                    prep.process_refund_obj(refund_obj)
-                        .await
-                        .inspect_err(|_| emit_user_turn())?;
-                }
-                None => {
-                    let _ = prep.try_refund_recovery().await;
-                }
-            }
-        }
-
-        // **A refused declaration is not an answer.** The engine computed
-        // nothing; the exchange is recorded, the hold settled above, and the
-        // loop sends the round again without the declaration. Nothing is
-        // written at the semantic layer, so the retry can still write the
-        // turn's answer.
-        if !status.is_success()
-            && let Some(refused) = prep.declared_prefix_refusal(status, &body, &response_text)
-        {
-            self.bus.emit(Change::Record);
-            return Ok(RoundOutcome::PrefixRefused(refused));
-        }
-
-        let usage = body.get("usage");
-        let input_tokens = usage
-            .and_then(|u| u.get("prompt_tokens"))
-            .and_then(|v| v.as_i64());
-        let output_tokens = usage
-            .and_then(|u| u.get("completion_tokens"))
-            .and_then(|v| v.as_i64());
-        let reasoning_tokens = usage.and_then(reported_reasoning_tokens);
-
-        let message = body
-            .get("choices")
-            .and_then(|c| c.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|c| c.get("message"));
-
-        // Why the turn ended, as the upstream reported it — the one signal that
-        // separates "the model finished" from "the ceiling bound it".
-        let finish_reason = choice_finish_reason(&body).map(str::to_string);
-
-        // Strip-on-receipt: a model that mimicked the per-message header
-        // scaffolding gets that line removed before it is persisted or
-        // reported (see `strip_leading_header`). Not from the rest of an
-        // answer a continuation resumes: its first line is mid-answer.
-        let raw_content = message
-            .and_then(|m| m.get("content"))
-            .and_then(|c| c.as_str())
-            .unwrap_or("");
-        let response_content = if prep.continues_an_answer() {
-            raw_content.to_string()
-        } else {
-            strip_leading_header(raw_content).to_string()
-        };
-        // The stored text is the generated text only if the strip took nothing.
-        let text_is_generated = response_content == raw_content;
-
-        // The blocking twin of the streaming path's reasoning capture: the
-        // same two non-standard spellings, on the aggregated `message` object
-        // rather than the per-chunk `delta`. Both are provider extensions, so
-        // this is tolerant by construction — a provider that emits neither
-        // simply persists no `thinking` block, exactly as before.
-        let response_reasoning = ["reasoning_content", "reasoning"]
-            .iter()
-            .find_map(|k| message.and_then(|m| m.get(*k)).and_then(|v| v.as_str()))
-            .unwrap_or("")
-            .to_string();
-
-        // Tool calls only continue the loop on a successful response; a
-        // non-2xx body is handled below exactly as it always was.
-        let tool_calls = if status.is_success() {
-            match parse_tool_calls_blocking(message) {
-                Ok(calls) => calls,
-                Err(e) => {
-                    // Structurally unusable tool calls: nothing to execute,
-                    // nothing that can be written as a `tool_use` block.
-                    // Record the raw exchange (no action to attach it to)
-                    // so the Record still shows what came back, with why it
-                    // was refused, then fail the turn honestly.
-                    prep.note_exchange(record_id.as_deref(), Some(e.to_string()))
-                        .await;
-                    self.bus.emit(Change::Space(prep.space_id.clone()));
-                    self.bus.emit(Change::Record);
-                    return Err(e);
-                }
-            }
-        } else {
-            Vec::new()
-        };
-
-        if !tool_calls.is_empty() {
-            // --- a tool round -------------------------------------------
-            // A continuation that turned into a tool call wrote its narration
-            // after the text it continued, so that is the round's narration.
-            let (response_reasoning, response_content) =
-                prep.round_text(&response_reasoning, &response_content);
-            prep.note_answered(&request_body_json, input_tokens).await;
-            prep.persist_tool_call_action(
-                &tool_calls,
-                &response_reasoning,
-                &response_content,
-                input_tokens,
-                output_tokens,
-                record_id.clone(),
-            )
-            .await?;
-
-            // The agent-side decline checkpoint, *before* the round cap: a
-            // decline is terminal, so it never needs another round.
-            if let Some(result) = self.decline_checkpoint(prep, &tool_calls).await? {
-                return Ok(RoundOutcome::Final(result));
-            }
-
-            if round == MAX_TURN_ROUNDS {
-                // The cap binds *before* executing tools whose results
-                // could never be sent — the request is persisted, the work
-                // is not wasted, and the turn ends saying so.
                 self.bus.emit(Change::Space(prep.space_id.clone()));
-                self.bus.emit(Change::Record);
-                return Err(AppError::ToolLoop {
-                    message: format!(
-                        "the model was still requesting tools after {MAX_TURN_ROUNDS} rounds"
-                    ),
-                });
-            }
-
-            let mut outcomes = execute_tool_calls(&prep.tools, &tool_calls).await;
-            note_last_tool_round(&mut outcomes, round);
-            prep.persist_tool_result_action(&outcomes).await?;
-            prep.append_tool_round_messages(&tool_calls, &response_content, &outcomes);
-
-            // Next round: re-estimate over the grown array, re-check the
-            // budget, acquire a fresh hold. A failure here leaves every
-            // committed round durable.
-            if let Err(e) = self.begin_next_round(prep).await {
-                self.bus.emit(Change::Space(prep.space_id.clone()));
-                self.bus.emit(Change::Record);
-                return Err(e);
-            }
-            return Ok(RoundOutcome::ToolRound);
-        }
-
-        // --- the final round ---------------------------------------------
-
-        // Tool-rejection degrade (see `should_degrade_tools`): when the loop is
-        // about to retry this round with the turn's own tools withdrawn, return
-        // *before* persisting the inference. An error generation written here
-        // would consume the turn's item identity — a fresh `Reply` item's only
-        // root (`idx_one_root_per_item`), or the `Revise` successor slot
-        // (`idx_one_successor_per_action`) — and the retry could then not write
-        // its answer at all. The transport trail still records the rejected
-        // request, which is the forensically interesting half: it carries the
-        // exact `tools` field the endpoint refused. Same predicate as the
-        // loop's, so "did not persist" and "will retry" cannot disagree.
-        if !status.is_success() {
-            let rejected = prep.upstream_error(status, &response_text);
-            // Nor when the request continued an answer this turn is
-            // carrying: the loop writes that answer as it stood, under the
-            // turn's item.
-            if self.should_degrade_tools(prep, round, &rejected) || prep.carries_answer() {
-                self.bus.emit(Change::Space(prep.space_id.clone()));
-                self.bus.emit(Change::Record);
-                return Err(rejected);
-            }
-        }
-
-        // The turn's ceiling verdict, read once. Reaching here means tool
-        // assembly is behind us — a round that requested tools returned above —
-        // so this is the point where the ceiling, the content and the absence
-        // of tool calls are all known and the ending can be classified. The one
-        // value answers both readers: it is written onto the `inference` row
-        // (so a reopened space still shows the mark) and returned on
-        // `ChatResult` (so the window marking the live turn cannot disagree
-        // with the row it will reload).
-        //
-        // **Every ending at the ceiling is written, whatever it holds.** An
-        // answer cut off mid-sentence, reasoning that never reached an answer,
-        // and output with nothing visible in it are one fact — the model was
-        // still going — and each is a generation a reader can continue,
-        // regenerate, or switch away from (the generation it superseded stays
-        // one step back in the switcher).
-        let truncated = stopped_at_ceiling(finish_reason.as_deref());
-        // **Continuable only when the text written is exactly what the model
-        // generated**: the engine says so of its own output (`continuable` on
-        // the ending — a parser that dropped an unfinished construct or a lossy
-        // final character makes it false, and a server that does not say so is
-        // never trusted), and this side's header strip must have taken nothing.
-        let resumable = truncated && choice_continuable(&body) == Some(true) && text_is_generated;
-        // The generation a successful continuation writes is the continued
-        // text; a refused one wrote nothing of it.
-        let (response_reasoning, response_content) = if status.is_success() {
-            prep.round_text(&response_reasoning, &response_content)
-        } else {
-            (response_reasoning, response_content)
-        };
-        if status.is_success() {
-            prep.note_answered(&request_body_json, input_tokens).await;
-            // **An answer that stopped at its ceiling is continued at once**,
-            // where the engine says it can be continued exactly and the
-            // answer is still under the model's limit.
-            if resumable && prep.continues_answer(output_tokens) {
-                prep.carry_answer(
-                    Exchange {
-                        record_id: record_id.clone(),
-                    },
-                    RoundTokens {
-                        input: input_tokens,
-                        output: output_tokens,
-                        reasoning: reasoning_tokens,
-                    },
-                    response_reasoning,
-                    response_content,
-                )
-                .await?;
-                self.bus.emit(Change::Record);
-                return Ok(RoundOutcome::Continued);
-            }
-        }
-        // The answer's tokens are every request it took.
-        let input_tokens = sum_tokens(prep.answer.input_tokens, input_tokens);
-        let output_tokens = sum_tokens(prep.answer.output_tokens, output_tokens);
-        let reasoning_tokens = sum_tokens(prep.answer.reasoning_tokens, reasoning_tokens);
-
-        #[cfg(feature = "test-support")]
-        if prep.mechanical {
-            self.pause_in_report_persist_window().await;
-        }
-        let response_action_id = prep
-            .persist_turn(
-                if status.is_success() {
-                    "complete"
-                } else {
-                    "error"
-                },
-                truncated,
-                resumable,
-                input_tokens,
-                output_tokens,
-                &response_reasoning,
-                &response_content,
-                Some(Exchange {
-                    record_id: record_id.clone(),
-                }),
-            )
-            .await?;
-        if response_action_id.is_none() {
-            // A mechanical report whose room closed, or whose attachments
-            // or attach target moved, while it was in flight: the request
-            // is in the Record, the parent gained no post.
-            self.bus.emit(Change::Record);
-            return Ok(RoundOutcome::Final(ChatResult {
-                space_id: prep.space_id.clone(),
-                content: response_content,
-                model: prep.model.clone(),
-                input_tokens,
-                output_tokens,
-                reasoning_tokens,
-                credits_charged: prep.total_credits as i64,
-                response_action_id: None,
-                declined: None,
-                truncated,
-                continuable: false,
-            }));
-        }
-
-        if !status.is_success() {
-            // Inference (error status) + request rows committed; Wallet was
-            // emitted at spend start. post owns the user-turn SpaceIndex.
-            self.bus.emit(Change::Space(prep.space_id.clone()));
-            // The error generation is current and the transcript hides it, so
-            // any delegated room this turn's replicated edges quoted has just
-            // become outstanding again (`db::has_reference_from` reads
-            // visibility) — and nothing else can say so: the parent's own
-            // emission maps back to no settled room (its wait ended at
-            // delivery, and the supervisor knows the parent as ordinary). So
-            // the rooms are announced here, and the driver's entry checks
-            // decide what is actually owed.
-            self.announce_rooms_quoted_by(prep).await;
-            self.bus.emit(Change::Record);
-            return Err(prep.upstream_error(status, &response_text));
-        }
-
-        // All durable writes succeeded — emit per affected domain. post owns the
-        // SpaceIndex (new space / auto-title); a response doesn't change the
-        // listing's identity. Local turns touched no credential, so no
-        // Wallet emission.
-        self.bus.emit(Change::Space(prep.space_id.clone()));
-        if let Some(spend) = &prep.spend {
-            self.bus.emit(Change::Wallet(spend.backend.clone()));
-        }
-        self.bus.emit(Change::Record);
-
-        Ok(RoundOutcome::Final(ChatResult {
-            space_id: prep.space_id.clone(),
-            content: response_content,
-            model: prep.model.clone(),
-            input_tokens,
-            output_tokens,
-            reasoning_tokens,
-            credits_charged: prep.total_credits as i64,
-            response_action_id,
-            declined: None,
-            truncated,
-            continuable: false,
-        }))
-    }
-
-    /// Emit `Change::Space` for every **other** space this turn's attached
-    /// references quote — the delegated rooms whose reports the turn's
-    /// persisted generation now stands in front of.
-    ///
-    /// Called on the blocking loop's non-2xx exit, where the persisted
-    /// generation is a current `error` the transcript hides: a report those
-    /// edges replicated is then a report the parent no longer shows, and the
-    /// room it settled is outstanding again with no event left in the world
-    /// to arm it. An announcement is cheap and self-limiting — the driver's
-    /// entry checks read the rows — and an ordinary turn has no attached
-    /// references, so this is a no-op everywhere but the paths that carry
-    /// them. Failures are swallowed for the caller's reason: this rides an
-    /// error exit that must still return the turn's own error.
-    async fn announce_rooms_quoted_by(&self, prep: &TurnPrep) {
-        let mut announced: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for attached in &prep.attached_references {
-            match db::action_item_and_space(&prep.db_conn, &attached.spec.antecedent_action_id)
-                .await
-            {
-                Ok(Some((_, space_id))) => {
-                    if space_id != prep.space_id && announced.insert(space_id.clone()) {
-                        self.bus.emit(Change::Space(space_id));
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    eprintln!("warning: a quoted room could not be resolved to announce: {e}");
-                }
-            }
-        }
-    }
-
-    /// Save a turn and request a (blocking) response in one gesture — the
-    /// combined convenience that the CLI and one-shot callers use. Equivalent
-    /// to `post` followed by `run_turn(Reply)`: the post persists first (so a
-    /// funding failure leaves the saved thought), then the agent replies.
-    ///
-    /// **Not in a live sub-space.** Those rooms belong to the driver; posting
-    /// here and then driving a turn would cascade the same human post twice.
-    /// [`Self::refuse_combined_ask_in_subspace`] is that gate.
-    async fn chat(
-        &self,
-        prompt: &str,
-        model: &str,
-        space_id: Option<&str>,
-    ) -> Result<ChatResult, AppError> {
-        self.refuse_combined_ask_in_subspace(space_id).await?;
-        let posted = self.post(space_id, prompt, None, &[]).await?;
-        self.run_turn(
-            &posted.space_id,
-            TurnSelector::Model(model.to_string()),
-            &posted.action_id,
-            ResponseMode::Reply,
-            None,
-            &TurnDirective::default(),
-        )
-        .await
-    }
-
-    /// The shared front half of a regeneration, whichever transport runs it:
-    /// resolve the target item, apply the two gates (**the human's verb, on an
-    /// agent's inferred answer**), and claim the item so a second regeneration
-    /// of the same post cannot start.
-    ///
-    /// It exists so the blocking and streaming doors cannot drift: the target
-    /// resolution, the gates and the `Revise` context rule are the regeneration
-    /// contract, and a transport is only a choice of how the bytes arrive.
-    /// Returns the space, the tip to revise, and the claim — which the caller
-    /// must hold for the whole turn.
-    ///
-    /// **The tip is read under the claim, and that ordering is the whole point
-    /// of the claim.** The claim is what makes one regeneration of an item run
-    /// at a time; the tip is the thing a regeneration of that item moves. Read
-    /// before the claim, it can be superseded by the regeneration the claim is
-    /// waiting behind — and this door would then go on to acquire a credential
-    /// and spend it on a turn whose successor the durable single-successor
-    /// index (`idx_one_successor_per_action`) is already certain to reject.
-    /// That is exactly the paid loser the guard was introduced to eliminate, so
-    /// nothing that names the item's current generation may be read outside it.
-    async fn begin_regeneration(
-        &self,
-        action_id: &str,
-        refusal: &str,
-    ) -> Result<(String, String, RegenerationGuard), AppError> {
-        let db_conn = self.db_conn().await?;
-        let (item_id, space_id) = db::action_item_and_space(&db_conn, action_id)
-            .await?
-            .ok_or_else(|| AppError::NotConfigured {
-                message: format!("action not found: {action_id}"),
-            })?;
-        // A regeneration is the human's verb — their picker chooses the model —
-        // and it *spends*, so it takes the same gate as `post`, before any of
-        // that. Reading a delegated conversation must not come with a button
-        // that drives one.
-        self.require_human_joined(&db_conn, &space_id).await?;
-
-        // Claimed as soon as the item is known and the space's own gate has
-        // passed. Everything below reads the item's *current* state, so it
-        // belongs on this side of the claim; both refusals below still cost
-        // nothing, and the guard's `Drop` releases the item on either.
-        #[cfg(feature = "test-support")]
-        self.pause_in_regeneration_claim_window().await;
-        let guard = RegenerationGuard::claim(&self.regenerating_items, &item_id)?;
-
-        let tip = db::current_tip_of_item(&db_conn, &space_id, &item_id)
-            .await?
-            .ok_or_else(|| AppError::Internal {
-                message: format!("item has no current generation: {item_id}"),
-            })?;
-
-        // **Regeneration is "that agent, again", and it is destructive**: it
-        // supersedes the tip with a fresh `inference`, and `Revise` withholds
-        // the generation being replaced from the context, so what comes back
-        // is written without having seen what it replaces. Aimed at anything
-        // that was not inferred, that is not a second attempt at the same
-        // thing — it is a billed turn that overwrites authored text with a
-        // model's guess at it. The sub-space brief is the sharp case (it
-        // renders in the assistant slot, so a surface offering Regenerate by
-        // role would offer it): the brief is the contract the room is working
-        // from, and there is no attempt to repeat.
-        require_post_kind(&db_conn, &tip, "inference", refusal).await?;
-        drop(db_conn);
-
-        Ok((space_id, tip, guard))
-    }
-
-    /// Continue an answer that stopped at its completion ceiling: a new
-    /// generation of its item, written by the participant that wrote it, whose
-    /// text is the answer's followed by what the model adds when asked to pick
-    /// up exactly where it stopped ([`ResponseMode::Continue`]).
-    ///
-    /// **It is a regeneration in everything but its context**, and takes
-    /// regeneration's door: the same target resolution (any generation of the
-    /// item names its current one), the same human gate, the same process-wide
-    /// claim — a continuation supersedes the tip as a regeneration does, so the
-    /// two must not run against one item at once, and a second press is
-    /// [`AppError::RegenerationInFlight`] before it spends — and the same kind
-    /// gate. What it adds is decided where the generation is read
-    /// (`prepare_turn`): the tip must have stopped at its ceiling, on Eidola's
-    /// backend, and its author must still answer with the model that wrote it.
-    async fn continue_stream(
-        &self,
-        action_id: &str,
-        sender: tokio::sync::mpsc::UnboundedSender<ChatStreamEvent>,
-    ) -> Result<ChatResult, AppError> {
-        let (space_id, tip, author, _guard) = self.begin_continuation(action_id).await?;
-        self.run_turn_stream(
-            &space_id,
-            TurnSelector::Participant(author),
-            &tip,
-            ResponseMode::Continue,
-            None,
-            &TurnDirective::default(),
-            sender,
-        )
-        .await
-    }
-
-    /// The blocking twin of [`Self::continue_stream`], as [`Self::regenerate`]
-    /// is of its streaming door: the same gates and the same context, one
-    /// JSON body.
-    async fn continue_answer(&self, action_id: &str) -> Result<ChatResult, AppError> {
-        let (space_id, tip, author, _guard) = self.begin_continuation(action_id).await?;
-        self.run_turn(
-            &space_id,
-            TurnSelector::Participant(author),
-            &tip,
-            ResponseMode::Continue,
-            None,
-            &TurnDirective::default(),
-        )
-        .await
-    }
-
-    /// Regeneration's door ([`Self::begin_regeneration`]), plus the author
-    /// of the generation it found: a continuation is written by whoever wrote
-    /// what it continues.
-    async fn begin_continuation(
-        &self,
-        action_id: &str,
-    ) -> Result<(String, String, String, RegenerationGuard), AppError> {
-        let (space_id, tip, guard) = self
-            .begin_regeneration(action_id, "only an agent's answer can be continued")
-            .await?;
-        // Asked here as well as in `prepare_turn`, so an author who has left
-        // the space is refused as what it is — an answer this door cannot
-        // continue — rather than as a participant resolution failing later.
-        let db_conn = self.db_conn().await?;
-        let author = continuation_basis(&db_conn, &space_id, &tip)
-            .await?
-            .ok_or_else(|| AppError::WrongPostKind {
-                message: "this answer cannot be continued".into(),
-            })?
-            .participant_id;
-        Ok((space_id, tip, author, guard))
-    }
-
-    /// Regenerate an inference: append a new generation of its item (agent
-    /// revise). `action_id` is any generation of the target item. Uses the
-    /// model-picker compat path (`TurnSelector::Model`), so the same agent
-    /// participant (matched by model) authors the new generation.
-    async fn regenerate(&self, action_id: &str, model: &str) -> Result<ChatResult, AppError> {
-        let (space_id, tip, _guard) = self
-            .begin_regeneration(action_id, "only an agent's answer can be regenerated")
-            .await?;
-        self.run_turn(
-            &space_id,
-            TurnSelector::Model(model.to_string()),
-            &tip,
-            ResponseMode::Revise,
-            None,
-            &TurnDirective::default(),
-        )
-        .await
-    }
-
-    /// Wait until no regeneration is running against `item_id` — the other half
-    /// of the claim, read from outside.
-    ///
-    /// Resolves immediately when the item is not claimed, so a caller that asks
-    /// after the release has already happened is not left waiting for an event
-    /// that is over. Otherwise it holds until the guard drops, **however the
-    /// turn ended**: the sender's liveness is the claim, so a success, a
-    /// network error, a refusal and a panicked task all release and announce in
-    /// the same act.
-    async fn regeneration_settled(&self, item_id: &str) {
-        let subscription = {
-            let registry = self
-                .regenerating_items
-                .lock()
-                .expect("regeneration registry lock poisoned");
-            registry.get(item_id).map(|tx| tx.subscribe())
-        };
-        if let Some(mut rx) = subscription {
-            // `Ok` cannot happen — nothing ever sends on this channel — so the
-            // wait ends exactly when the sender is dropped.
-            let _ = rx.changed().await;
-        }
-    }
-
-    /// Streaming twin of [`Self::regenerate`] — the same target resolution, the
-    /// same gates, the same claim and the same `Revise` context rule, sending
-    /// `stream: true` and forwarding each delta to `sender`.
-    ///
-    /// It exists because a regeneration is a *model request*, and a model
-    /// request that shows nothing until it lands is indistinguishable from a
-    /// button that does nothing — a reasoning model can spend twenty minutes
-    /// there. Every visible affordance a surface can offer while a turn runs
-    /// (the thinking disclosure, the arriving answer) needs the deltas, and
-    /// only this door has them.
-    async fn regenerate_stream(
-        &self,
-        action_id: &str,
-        model: &str,
-        sender: tokio::sync::mpsc::UnboundedSender<ChatStreamEvent>,
-    ) -> Result<ChatResult, AppError> {
-        let (space_id, tip, _guard) = self
-            .begin_regeneration(action_id, "only an agent's answer can be regenerated")
-            .await?;
-        self.run_turn_stream(
-            &space_id,
-            TurnSelector::Model(model.to_string()),
-            &tip,
-            ResponseMode::Revise,
-            None,
-            &TurnDirective::default(),
-            sender,
-        )
-        .await
-    }
-
-    /// Streaming counterpart to `run_turn` — same shared preparation and
-    /// persistence (`prepare_turn` / [`TurnPrep::persist_turn`]), the same
-    /// bounded tool loop, but sends `stream: true` upstream and forwards each
-    /// SSE chunk to `sender` as it arrives.
-    ///
-    /// Reasoning shape: we accept both `delta.reasoning_content` (OpenAI-style
-    /// extension used by some providers) and `delta.reasoning` (vLLM's
-    /// extension). Either form is forwarded as `ReasoningDelta`. Unknown
-    /// fields are ignored — if an endpoint uses a third spelling, the
-    /// thinking section will simply stay empty until we adapt.
-    ///
-    /// Tool-call shape: `delta.tool_calls` arrives in pieces (id and function
-    /// name in the first delta for an index, the `arguments` string across as
-    /// many later deltas as the provider likes), so each round assembles them
-    /// per call and only decides whether it was a tool round once the stream
-    /// closes — see [`ToolCallAssembler`].
-    ///
-    /// **Tool rounds are invisible pauses in the stream** (v1 decision): no new
-    /// [`ChatStreamEvent`] variants, no round markers. Content deltas are still
-    /// forwarded verbatim in every round, so the emission contract is exactly
-    /// what it was; a model that narrates before calling a tool has that
-    /// narration streamed, persisted on the round's `tool_call` action (where
-    /// the render collapses it out) and sent back beside the round's calls,
-    /// which is the one visible seam of the v1 simplification.
-    ///
-    /// Refund handling differs from `run_turn` only in *where* the refund
-    /// token comes from: the Eidola server closes a stream with a metadata
-    /// event (`eidola.chat.completion.metadata`) carrying it, ahead of
-    /// `[DONE]`, and a stream that never opened carries it in its error body.
-    /// Whichever arm the round ended on, the token the server handed over
-    /// settles the hold and the `/v1/credentials/refund` recovery endpoint is
-    /// asked only when none arrived ([`TurnPrep::settle`]) — the server's own
-    /// persistence of that token is best-effort, so the in-band copy can be
-    /// the only one there is.
-    #[allow(clippy::too_many_arguments)]
-    async fn run_turn_stream(
-        &self,
-        space_id: &str,
-        selector: TurnSelector,
-        target_action_id: &str,
-        mode: ResponseMode,
-        budget: Option<i64>,
-        directive: &TurnDirective,
-        sender: tokio::sync::mpsc::UnboundedSender<ChatStreamEvent>,
-    ) -> Result<ChatResult, AppError> {
-        // Setup failures (client build / `/v1/models` fetch / attestation
-        // flush) happen before the turn's inline `wrap` closure — carry the
-        // already-persisted space id so they wrap like every later exit.
-        // Boxed: `prepare_turn` is a large future (client construction, catalog
-        // fetch, context assembly, credential spend) and the turn loop holds it
-        // live across the whole round. Keeping it on the heap keeps the turn's
-        // own state machine — already the largest in the crate — off the worker
-        // stack.
-        let mut prep = Box::pin(self.prepare_turn(
-            space_id,
-            selector,
-            target_action_id,
-            mode,
-            budget,
-            directive,
-        ))
-        .await?;
-
-        // **A continuation's stream begins with the text it continues.** The
-        // generation being written is the target's text followed by what the
-        // model adds, so a consumer that accumulates the stream — a window
-        // drawing it in place, a terminal printing it — ends holding exactly
-        // that generation without having to find the target's text itself.
-        if let Some(continuation) = &prep.continuation {
-            if !continuation.reasoning.is_empty() {
-                let _ = sender.send(ChatStreamEvent::ReasoningDelta(
-                    continuation.reasoning.clone(),
-                ));
-            }
-            if !continuation.content.is_empty() {
-                let _ = sender.send(ChatStreamEvent::ContentDelta(continuation.content.clone()));
-            }
-        }
-
-        // A round is one answer, its continuations included (see the
-        // blocking twin).
-        let mut round = 1;
-        let mut withdrawn = false;
-        loop {
-            let mut outcome = Box::pin(self.run_turn_stream_round(&mut prep, round, &sender)).await;
-            // A refused declaration is sent once more, undeclared — answered
-            // before any stream opened, so the caller saw nothing of it.
-            if matches!(outcome, Ok(RoundOutcome::PrefixRefused(_))) {
-                if let Err(e) = self.resend_undeclared(&mut prep).await {
-                    if prep.carries_answer() {
-                        return self.write_carried_answer(&mut prep, e).await;
-                    }
-                    self.bus.emit(Change::Space(prep.space_id.clone()));
-                    return Err(e);
-                }
-                outcome = Box::pin(self.run_turn_stream_round(&mut prep, round, &sender)).await;
-            }
-            // A continuation that fails loses nothing (see the blocking twin).
-            // The caller holds every delta of the answer as written, and
-            // perhaps some of the failed request's: the result's content is
-            // the answer as written.
-            if prep.carries_answer()
-                && let Err(e) = outcome
-            {
-                return self.write_carried_answer(&mut prep, e).await;
-            }
-            // Degrade-on-rejection — see the blocking twin. A rejected request
-            // is answered before any SSE body, so nothing was streamed to the
-            // caller and the retry is invisible to it.
-            if let Err(e) = &outcome
-                && self.should_degrade_tools(&prep, round, e)
-            {
-                prep.withdraw_auto_tools();
-                self.begin_next_round(&mut prep).await?;
-                withdrawn = true;
-                continue;
-            }
-            if std::mem::take(&mut withdrawn) && retry_was_answered(&outcome) {
-                self.remember_tool_incapable(&prep.backend_id, &prep.wire_model);
-            }
-            match outcome? {
-                RoundOutcome::Final(result) => return self.finish_turn(result).await,
-                RoundOutcome::ToolRound => round += 1,
-                RoundOutcome::Continued => {
-                    if let Err(e) = self.begin_next_round(&mut prep).await {
-                        return self.write_carried_answer(&mut prep, e).await;
-                    }
-                }
-                // Only a resend that declared again can be refused here,
-                // and no resend declares.
-                RoundOutcome::PrefixRefused(refused) => {
-                    if prep.carries_answer() {
-                        return self.write_carried_answer(&mut prep, refused).await;
-                    }
-                    self.bus.emit(Change::Space(prep.space_id.clone()));
-                    return Err(refused);
-                }
-            }
-        }
-    }
-
-    /// One round of the streaming turn loop: send the request, pump the SSE
-    /// body (forwarding content/reasoning deltas and assembling any
-    /// `tool_calls`), settle the refund, and either persist the round as a
-    /// tool round or persist the `inference` and finish.
-    async fn run_turn_stream_round(
-        &self,
-        prep: &mut TurnPrep,
-        round: usize,
-        sender: &tokio::sync::mpsc::UnboundedSender<ChatStreamEvent>,
-    ) -> Result<RoundOutcome, AppError> {
-        // post already emitted the user turn's Space(id) + SpaceIndex; on an
-        // error exit we re-signal the space (idempotent refresh). SpaceIndex is
-        // post's concern, not re-emitted here.
-        let space_for_emit = prep.space_id.clone();
-        let emit_user_turn = || {
-            self.bus.emit(Change::Space(space_for_emit.clone()));
-        };
-
-        // No `stream_options` here — the server unconditionally sets
-        // `include_usage: true` when forwarding the streaming request
-        // upstream, since accurate per-token refunds depend on it.
-        // Sending it from the client is harmless (the server ignores
-        // and overrides the value), but it's also unnecessary, so we
-        // keep our outgoing request minimal.
-        let request_body_json = prep.request_body(true);
-
-        let mut request = prep.with_body(
-            prep.client()
-                .post(format!("{}/v1/chat/completions", prep.base_url))
-                .header("Accept", "text/event-stream"),
-            &request_body_json,
-        );
-        request = with_authorization(request, prep.external_auth.as_deref());
-        let chat_result = prep.send(request).await;
-
-        let resp = match chat_result {
-            Ok(resp) => resp,
-            Err(failure) => {
-                // Boxed, like the round itself: a recovery is a request of its
-                // own, and the round's state machine is the crate's largest.
-                Box::pin(prep.settle_failed_send(failure.never_left)).await;
-                // User turn is committed — emit it, then wrap with the space id.
-                emit_user_turn();
                 return Err(failure.error);
             }
         };
@@ -12561,57 +11496,50 @@ impl Inner {
                 // **A body that could not be read is a read failure, not
                 // an empty answer** — defaulting it would report the
                 // upstream's status (or a shape refusal about bytes that
-                // never arrived) for what was a transport failure.
+                // never arrived) for what was a transport failure. Refunds
+                // that arrived before the cut still settle the hold.
                 Err(failure) => {
-                    let e = failure.error;
-                    prep.settle(None).await;
-                    prep.note_exchange(record_id.as_deref(), Some(e.to_string()))
-                        .await;
-                    self.bus.emit(Change::Space(prep.space_id.clone()));
-                    self.bus.emit(Change::Record);
-                    return Err(e);
+                    let refund = peer_read::refund_in(&failure.partial);
+                    prep.settle(refund.as_ref()).await;
+                    return Err(self
+                        .fail_round(prep, record_id.as_deref(), failure.error)
+                        .await);
                 }
             };
             let response_text = answer.text().into_owned();
             // A body the ceiling stopped is never parsed (the `whole_text`
-            // rule): its refund is unreadable and recovery answers for it.
-            let inline = (!answer.over_ceiling)
+            // rule): its refund is unreadable and recovery answers for it. A
+            // non-2xx is not required to parse: an endpoint's own body
+            // extractor answers in plain text.
+            let body = (!answer.over_ceiling)
                 .then(|| serde_json::from_str::<serde_json::Value>(&response_text).ok())
                 .flatten()
-                .and_then(|body| inline_refund(&body).cloned());
-            prep.settle(inline.as_ref()).await;
-            // A refused declaration is not an answer (see the blocking twin):
-            // recorded, settled, and sent again undeclared by the loop.
-            if !status.is_success() && !answer.over_ceiling {
-                let body = serde_json::from_str::<serde_json::Value>(&response_text)
-                    .unwrap_or(serde_json::Value::Null);
-                if let Some(refused) = prep.declared_prefix_refusal(status, &body, &response_text) {
-                    self.bus.emit(Change::Record);
-                    return Ok(RoundOutcome::PrefixRefused(refused));
-                }
+                .unwrap_or(serde_json::Value::Null);
+            prep.settle(inline_refund(&body)).await;
+            // **A refused declaration is not an answer.** The engine computed
+            // nothing; the exchange is recorded, the hold settled, and the
+            // loop sends the round again without the declaration.
+            if !status.is_success()
+                && !answer.over_ceiling
+                && let Some(refused) = prep.declared_prefix_refusal(status, &body, &response_text)
+            {
+                self.bus.emit(Change::Record);
+                return Ok(RoundRead::PrefixRefused(refused));
             }
             // The ceiling decides first, whatever the status
             // (`peer_read::answer_past_ceiling`).
-            let failure = if answer.over_ceiling {
-                peer_read::answer_past_ceiling(&prep.backend_id)
-            } else if status.is_success() {
-                whole_answer::not_an_event_stream(&prep.backend_id, status.as_u16())
-            } else {
-                prep.upstream_error(status, &response_text)
-            };
+            if answer.over_ceiling {
+                let e = peer_read::answer_past_ceiling(&prep.backend_id);
+                return Err(self.fail_round(prep, record_id.as_deref(), e).await);
+            }
+            if status.is_success() {
+                let e = whole_answer::not_an_event_stream(&prep.backend_id, status.as_u16());
+                return Err(self.fail_round(prep, record_id.as_deref(), e).await);
+            }
             // A non-2xx read whole needs no verdict: its status already says
-            // what happened, and nothing of this app's was refused. A body the
-            // ceiling stopped was refused, whatever its status.
-            prep.note_exchange(
-                record_id.as_deref(),
-                (status.is_success() || answer.over_ceiling).then(|| failure.to_string()),
-            )
-            .await;
-            // Wallet was emitted at spend start (and again when the hold
-            // settled). post owns the user-turn SpaceIndex.
-            self.bus.emit(Change::Space(prep.space_id.clone()));
-            self.bus.emit(Change::Record);
-            return Err(failure);
+            // what happened, and nothing of this app's was refused.
+            self.announce_ended_round(prep);
+            return Err(prep.upstream_error(status, &response_text));
         }
 
         // Consume the SSE body through the one stream reader
@@ -12619,10 +11547,9 @@ impl Inner {
         // retention cap, the frame ceiling, and `MAX_ASSEMBLED_STREAM_BYTES`
         // on the stream's envelope, which is read and not held. What the
         // deltas below assemble in memory — content, reasoning and tool calls
-        // — is held to `MAX_RESPONSE_BYTES`, as the blocking twin holds its
-        // assembled answer (`whole_answer::AnswerHold`): past it nothing more
-        // is kept or forwarded, and the stream is read to its end, where its
-        // refunds are.
+        // — is held to `MAX_RESPONSE_BYTES` (`whole_answer::AnswerHold`): past
+        // it nothing more is kept or forwarded, and the stream is read to its
+        // end, where its refunds are.
         let mut answer_hold = whole_answer::AnswerHold::under(peer_read::MAX_RESPONSE_BYTES);
         let mut full_content = String::new();
         // Strip-on-receipt for the *live* stream: what the caller watches
@@ -12634,22 +11561,19 @@ impl Inner {
         } else {
             LeadingHeaderFilter::default()
         };
-        let mut full_reasoning = String::new();
+        let mut reasoning = String::new();
         let mut tool_call_acc = ToolCallAssembler::default();
         // A structurally unusable `delta.tool_calls` (present, non-null, not an
         // array) is stashed rather than raised inline: the SSE pump must still
         // drain so the raw exchange is recorded on the same exit path as a
         // malformed assembled call.
         let mut tool_call_shape_error: Option<AppError> = None;
-        let mut input_tokens: Option<i64> = None;
-        let mut output_tokens: Option<i64> = None;
-        let mut reasoning_tokens: Option<i64> = None;
+        let mut tokens = RoundTokens::default();
         // Why the stream ended, as the upstream reported it. It rides a chunk
         // rather than a body, and providers put it on the last content-bearing
         // chunk or on a trailing one with an empty delta — so it is read off
         // every chunk, before the delta gate, and the last one named wins.
         let mut finish_reason: Option<String> = None;
-        // The engine's verdict on a `length` ending (see the blocking twin).
         let mut continuable: Option<bool> = None;
 
         // **The refund the server closed the stream with**, if it sent one —
@@ -12664,20 +11588,20 @@ impl Inner {
             resp,
             &prep.backend_id,
             peer_read::MAX_ASSEMBLED_STREAM_BYTES,
-            prep.whole.strictness(),
+            prep.strictness,
             |json| {
                 if answer_hold.past_ceiling() {
                     return;
                 }
                 if let Some(usage) = json.get("usage") {
                     if let Some(v) = usage.get("prompt_tokens").and_then(|v| v.as_i64()) {
-                        input_tokens = Some(v);
+                        tokens.input = Some(v);
                     }
                     if let Some(v) = usage.get("completion_tokens").and_then(|v| v.as_i64()) {
-                        output_tokens = Some(v);
+                        tokens.output = Some(v);
                     }
                     if let Some(v) = reported_reasoning_tokens(usage) {
-                        reasoning_tokens = Some(v);
+                        tokens.reasoning = Some(v);
                     }
                 }
 
@@ -12714,26 +11638,27 @@ impl Inner {
                 // ("reasoning"). A provider may emit one, neither, or **both
                 // spellings of the same text** in one delta (some relays mirror
                 // one into the other), so only one is read — the first that
-                // carries text, in the blocking twin's order; reading both would
-                // stream, persist and continue the reasoning twice.
+                // carries text; reading both would stream, persist and
+                // continue the reasoning twice.
                 if let Some(text) = ["reasoning_content", "reasoning"].iter().find_map(|key| {
                     delta
                         .get(*key)
                         .and_then(|v| v.as_str())
                         .filter(|text| !text.is_empty())
                 }) {
-                    full_reasoning.push_str(text);
+                    reasoning.push_str(text);
                     let _ = sender.send(ChatStreamEvent::ReasoningDelta(text.to_string()));
                 }
 
                 // Tool calls stream in pieces; fold each delta into the
-                // round's assembler (nothing is forwarded to the caller —
-                // tool rounds are invisible pauses in v1). Absent/null is "no
-                // calls in this chunk"; anything non-array is structurally
-                // unusable and fails the turn (see `read_tool_calls`), never
-                // silently ignored. A round past the per-round call cap is
-                // refused as it arrives, and its calls are dropped rather than
-                // assembled.
+                // round's assembler (nothing is forwarded to the caller).
+                // Absent/null is "no calls in this chunk" — plenty of
+                // OpenAI-compatible servers always emit the key; anything
+                // non-array is structurally unusable and fails the turn, never
+                // silently ignored: read as "no tools" it would persist an
+                // often-empty completion as a successful answer. A round past
+                // the per-round call cap is refused as it arrives, and its
+                // calls are dropped rather than assembled.
                 match delta.get("tool_calls") {
                     None | Some(serde_json::Value::Null) => {}
                     Some(serde_json::Value::Array(deltas)) => {
@@ -12761,7 +11686,8 @@ impl Inner {
 
         // **The in-band token first, recovery only for its absence** — see
         // [`TurnPrep::settle`]. A tool round settles its hold here, before the
-        // next round's; the final `Wallet` emission below covers a successor.
+        // next round's; the final `Wallet` emission covers a successor. Best
+        // effort: a refund that does not apply costs the answer nothing.
         prep.settle(inline_refund.as_ref()).await;
 
         // **A stream whose read failed is a failure of an exchange that
@@ -12771,25 +11697,17 @@ impl Inner {
         // the failure as its error. No `inference` — the upstream never claimed
         // a completion.
         if let Some(e) = read_error {
-            prep.note_exchange(record_id.as_deref(), Some(e.to_string()))
-                .await;
-            self.bus.emit(Change::Space(prep.space_id.clone()));
-            self.bus.emit(Change::Record);
-            return Err(e);
+            return Err(self.fail_round(prep, record_id.as_deref(), e).await);
         }
 
         // **An answer past the ceiling is refused once its stream has been
-        // read to the end**, as the blocking twin refuses its assembled one:
-        // the hold has settled above from the refunds at that end, the Record
-        // keeps what its cap allows of the whole stream with the refusal as
-        // its error, and no answer is written from what was taken in.
+        // read to the end**: the hold has settled above from the refunds at
+        // that end, the Record keeps what its cap allows of the whole stream
+        // with the refusal as its error, and no answer is written from what
+        // was taken in.
         if answer_hold.past_ceiling() {
             let e = peer_read::answer_past_ceiling(&prep.backend_id);
-            prep.note_exchange(record_id.as_deref(), Some(e.to_string()))
-                .await;
-            self.bus.emit(Change::Space(prep.space_id.clone()));
-            self.bus.emit(Change::Record);
-            return Err(e);
+            return Err(self.fail_round(prep, record_id.as_deref(), e).await);
         }
 
         // Release whatever the live filter still held (a stream that ended
@@ -12800,12 +11718,14 @@ impl Inner {
             let _ = sender.send(ChatStreamEvent::ContentDelta(tail));
         }
 
-        // Strip-on-receipt (see `strip_leading_header`). The live deltas were
-        // filtered by the same rule on the way out (`LeadingHeaderFilter`), so
-        // this is the same strip applied to the accumulated text at persist
-        // time — what lands in the durable trail (and in `ChatResult`) is what
-        // the reader watched arrive.
-        let (full_content, text_is_generated) = if continues_an_answer {
+        // Strip-on-receipt (see `strip_leading_header`): a model that mimicked
+        // the per-message header scaffolding gets that line removed before it
+        // is persisted or reported. The live deltas were filtered by the same
+        // rule on the way out (`LeadingHeaderFilter`), so what lands in the
+        // durable trail (and in `ChatResult`) is what the reader watched
+        // arrive. Not from the rest of an answer a continuation resumes: its
+        // first line is mid-answer.
+        let (content, text_is_generated) = if continues_an_answer {
             (full_content, true)
         } else {
             let stripped = strip_leading_header(&full_content).to_string();
@@ -12815,19 +11735,15 @@ impl Inner {
 
         // **A stream that stopped without ever saying it was over is a
         // transport failure, not an answer.** The body ended: no `[DONE]`, and
-        // no terminal `finish_reason` on any chunk. Nothing about that is a
-        // *completion* — the upstream never claimed one — and nothing about it
-        // is a truncation either, since no ceiling was reached; it is partial
-        // data from a connection that died, and the loop's `finished` flag was
-        // read only to break early, so the text fell through and persisted as
-        // whole.
+        // no terminal `finish_reason` on any chunk. The upstream claimed no
+        // completion, and no ceiling was reached; it is partial data from a
+        // connection that died.
         //
-        // **One rule for both modes, and the revision is why it has to be this
+        // **One rule for every mode, and the revision is why it has to be this
         // one.** `Revise` supersedes an intact answer with what it writes, so
         // keeping transport-cut text there destroys a real answer and puts a
         // severed one in its place. An ordinary turn could in principle keep
-        // the text behind a marker, and one is now durable (`action.truncated`)
-        // — but it is not this ending's to set. That flag records the
+        // the text behind `action.truncated`, but that flag records the
         // *upstream's own* ceiling verdict, and a connection that died issued
         // no verdict at all; writing it here would say "the model reached its
         // length limit" about a dropped socket — and offer to continue an
@@ -12838,65 +11754,90 @@ impl Inner {
         // Reported as `Network` because that is what it is, which also puts it
         // in `DelegationFailure::Upstream` for a delegated room and leaves it
         // retryable for a window — re-asking is the right remedy for a dropped
-        // connection. The blocking twin reads a stream it asked for through
-        // `whole_answer`, which takes this same ending for no answer; a body
-        // that ends early fails in its bounded read.
+        // connection.
         //
         // `finish_reason` is checked beside `[DONE]` so a provider that ends a
         // stream without the sentinel — the spec does not require it — is not
         // punished for saying it was done in the other place.
-        //
-        // The upstream's `200` does not describe either ending below, so the
-        // Record's row says what this app made of it, as every other refused
-        // exchange's does.
         if !finished && finish_reason.is_none() {
             let e = whole_answer::stream_ended_unfinished();
-            prep.note_exchange(record_id.as_deref(), Some(e.to_string()))
-                .await;
-            self.bus.emit(Change::Space(prep.space_id.clone()));
-            self.bus.emit(Change::Record);
-            return Err(e);
+            return Err(self.fail_round(prep, record_id.as_deref(), e).await);
         }
 
+        // Structurally unusable tool calls: nothing to execute, nothing that
+        // can be written as a `tool_use` block. The exchange is recorded with
+        // why it was refused, attached to no action.
         let assembled = match tool_call_shape_error {
             Some(e) => Err(e),
             None => tool_call_acc.finish(),
         };
         let tool_calls = match assembled {
             Ok(calls) => calls,
-            Err(e) => {
-                prep.note_exchange(record_id.as_deref(), Some(e.to_string()))
-                    .await;
-                self.bus.emit(Change::Space(prep.space_id.clone()));
-                self.bus.emit(Change::Record);
-                return Err(e);
-            }
+            Err(e) => return Err(self.fail_round(prep, record_id.as_deref(), e).await),
         };
 
+        Ok(RoundRead::Answered(Box::new(RoundAnswer {
+            request_body,
+            record_id,
+            content,
+            text_is_generated,
+            reasoning,
+            tool_calls,
+            tokens,
+            finish_reason,
+            continuable,
+        })))
+    }
+
+    /// Persist what an answered round came to: a **tool round** (its calls,
+    /// their results, and the next round's hold), an answer that stopped at
+    /// its ceiling and is carried into the request that continues it, or the
+    /// `inference` that ends the turn.
+    async fn finish_round(
+        &self,
+        prep: &mut TurnPrep,
+        round: usize,
+        answer: RoundAnswer,
+    ) -> Result<RoundOutcome, AppError> {
+        let RoundAnswer {
+            request_body,
+            record_id,
+            content,
+            text_is_generated,
+            reasoning,
+            tool_calls,
+            tokens,
+            finish_reason,
+            continuable,
+        } = answer;
+        // The generation a continuation writes is the continued text followed
+        // by the round's; one that turned into a tool call wrote its narration
+        // after the text it continued, so that is the round's narration.
+        let (reasoning, content) = prep.round_text(&reasoning, &content);
+        prep.note_answered(&request_body, tokens.input).await;
+
         if !tool_calls.is_empty() {
-            // --- a tool round -------------------------------------------
-            // As the blocking twin: a continued round's narration is the
-            // continued text.
-            let (full_reasoning, full_content) = prep.round_text(&full_reasoning, &full_content);
-            prep.note_answered(&request_body_json, input_tokens).await;
             prep.persist_tool_call_action(
                 &tool_calls,
-                &full_reasoning,
-                &full_content,
-                input_tokens,
-                output_tokens,
-                record_id.clone(),
+                &reasoning,
+                &content,
+                tokens.input,
+                tokens.output,
+                record_id,
             )
             .await?;
 
-            // The agent-side decline checkpoint (see the blocking twin).
+            // The agent-side decline checkpoint, *before* the round cap: a
+            // decline is terminal, so it never needs another round.
             if let Some(result) = self.decline_checkpoint(prep, &tool_calls).await? {
                 return Ok(RoundOutcome::Final(result));
             }
 
             if round == MAX_TURN_ROUNDS {
-                self.bus.emit(Change::Space(prep.space_id.clone()));
-                self.bus.emit(Change::Record);
+                // The cap binds *before* executing tools whose results
+                // could never be sent — the request is persisted, the work
+                // is not wasted, and the turn ends saying so.
+                self.announce_ended_round(prep);
                 return Err(AppError::ToolLoop {
                     message: format!(
                         "the model was still requesting tools after {MAX_TURN_ROUNDS} rounds"
@@ -12904,121 +11845,264 @@ impl Inner {
                 });
             }
 
-            let mut outcomes = execute_tool_calls(&prep.tools, &tool_calls).await;
+            let mut outcomes = execute_tool_calls(&prep.context.tools, &tool_calls).await;
             note_last_tool_round(&mut outcomes, round);
             prep.persist_tool_result_action(&outcomes).await?;
-            prep.append_tool_round_messages(&tool_calls, &full_content, &outcomes);
+            prep.append_tool_round_messages(&tool_calls, &content, &outcomes);
 
+            // Next round: re-estimate over the grown array, re-check the
+            // budget, acquire a fresh hold. A failure here leaves every
+            // committed round durable.
             if let Err(e) = self.begin_next_round(prep).await {
-                self.bus.emit(Change::Space(prep.space_id.clone()));
-                self.bus.emit(Change::Record);
+                self.announce_ended_round(prep);
                 return Err(e);
             }
             return Ok(RoundOutcome::ToolRound);
         }
 
-        // --- the final round ---------------------------------------------
-        // The turn's ceiling verdict, read once. Reaching here means tool
-        // assembly is behind us — a round that requested tools returned above —
-        // so this is the point where the ceiling, the content and the absence
-        // of tool calls are all known and the ending can be classified. The one
-        // value answers both readers: it is written onto the `inference` row
-        // (so a reopened space still shows the mark) and returned on
-        // `ChatResult` (so the window marking the live turn cannot disagree
-        // with the row it will reload).
-        // Every ending at the ceiling is written, whatever it holds (see the
-        // blocking twin).
+        // The turn's ceiling verdict, read once: it is written onto the
+        // `inference` row (so a reopened space still shows the mark) and
+        // returned on `ChatResult` (so the window marking the live turn cannot
+        // disagree with the row it will reload).
+        //
+        // **Every ending at the ceiling is written, whatever it holds.** An
+        // answer cut off mid-sentence, reasoning that never reached an answer,
+        // and output with nothing visible in it are one fact — the model was
+        // still going — and each is a generation a reader can continue,
+        // regenerate, or switch away from (the generation it superseded stays
+        // one step back in the switcher).
         let truncated = stopped_at_ceiling(finish_reason.as_deref());
+        // **Continuable only when the text written is exactly what the model
+        // generated**: the engine says so of its own output (`continuable` on
+        // the ending — a parser that dropped an unfinished construct or a lossy
+        // final character makes it false, and a server that does not say so is
+        // never trusted), and this side's header strip must have taken nothing.
         let resumable = truncated && continuable == Some(true) && text_is_generated;
-        let (full_reasoning, full_content) = prep.round_text(&full_reasoning, &full_content);
-        prep.note_answered(&request_body_json, input_tokens).await;
-        // An answer that stopped at its ceiling is continued at once (see
-        // the blocking twin). The caller has every delta so far, and the next
-        // request's deltas follow them.
-        if resumable && prep.continues_answer(output_tokens) {
-            prep.carry_answer(
-                Exchange {
-                    record_id: record_id.clone(),
-                },
-                RoundTokens {
-                    input: input_tokens,
-                    output: output_tokens,
-                    reasoning: reasoning_tokens,
-                },
-                full_reasoning,
-                full_content,
-            )
-            .await?;
+        let exchange = Exchange { record_id };
+        // **An answer that stopped at its ceiling is continued at once**,
+        // where the engine says it can be continued exactly and the answer is
+        // still under the model's limit. The caller has every delta so far, and
+        // the next request's deltas follow them.
+        if resumable && prep.continues_answer(tokens.output) {
+            prep.carry_answer(exchange, tokens, reasoning, content)
+                .await?;
             self.bus.emit(Change::Record);
             return Ok(RoundOutcome::Continued);
         }
-        let input_tokens = sum_tokens(prep.answer.input_tokens, input_tokens);
-        let output_tokens = sum_tokens(prep.answer.output_tokens, output_tokens);
-        let reasoning_tokens = sum_tokens(prep.answer.reasoning_tokens, reasoning_tokens);
+        // The answer's tokens are every request it took.
+        let tokens = prep.answer.tokens.plus(tokens);
 
         #[cfg(feature = "test-support")]
         if prep.mechanical {
-            self.pause_in_report_persist_window().await;
+            self.pause(Window::ReportPersist).await;
         }
         let response_action_id = prep
             .persist_turn(
-                "complete",
                 truncated,
                 resumable,
-                input_tokens,
-                output_tokens,
-                &full_reasoning,
-                &full_content,
-                Some(Exchange {
-                    record_id: record_id.clone(),
-                }),
+                tokens,
+                &reasoning,
+                &content,
+                Some(exchange),
             )
             .await?;
-        if response_action_id.is_none() {
-            self.bus.emit(Change::Record);
-            return Ok(RoundOutcome::Final(ChatResult {
-                space_id: prep.space_id.clone(),
-                content: full_content,
-                model: prep.model.clone(),
-                input_tokens,
-                output_tokens,
-                reasoning_tokens,
-                credits_charged: prep.total_credits as i64,
-                response_action_id: None,
-                declined: None,
-                truncated,
-                continuable: false,
-            }));
-        }
-
-        // All durable writes succeeded — emit per affected domain. post owns the
-        // SpaceIndex (new space / auto-title). Local turns touched no
-        // credential, so no Wallet emission.
-        self.bus.emit(Change::Space(prep.space_id.clone()));
-        if let Some(spend) = &prep.spend {
-            self.bus.emit(Change::Wallet(spend.backend.clone()));
-        }
-        self.bus.emit(Change::Record);
-
-        Ok(RoundOutcome::Final(ChatResult {
-            space_id: prep.space_id.clone(),
-            content: full_content,
-            model: prep.model.clone(),
-            input_tokens,
-            output_tokens,
-            reasoning_tokens,
-            credits_charged: prep.total_credits as i64,
+        self.announce_answer(prep, response_action_id.is_some());
+        Ok(RoundOutcome::Final(prep.result(
+            content,
+            tokens,
             response_action_id,
-            declined: None,
             truncated,
-            continuable: false,
-        }))
+        )))
     }
 
-    /// Save a turn and request a streaming response in one gesture (the GUI's
-    /// path). Equivalent to `post` followed by `run_turn_stream(Reply)`.
+    /// Announce what [`TurnPrep::persist_turn`] did with a turn's answer.
+    /// `written` is false for a mechanical report whose room closed, or whose
+    /// attachments or attach target moved, while it was in flight: the request
+    /// is in the Record and the parent gained no post. `post` owns the
+    /// `SpaceIndex`, and a turn that spent nothing has no `Wallet` to announce.
+    fn announce_answer(&self, prep: &TurnPrep, written: bool) {
+        if written {
+            self.bus.emit(Change::Space(prep.space_id.clone()));
+            if let Some(spend) = &prep.hold.spend {
+                self.bus.emit(Change::Wallet(spend.backend.clone()));
+            }
+        }
+        self.bus.emit(Change::Record);
+    }
+
+    /// The front half of a regeneration, and of a continuation: resolve the target item, apply the two gates (**the human's verb, on an
+    /// agent's inferred answer**), and claim the item so a second regeneration
+    /// of the same post cannot start.
     ///
-    /// **Not in a live sub-space** — see [`Self::chat`].
+    /// Returns the space, the tip to revise, and the claim — which the caller
+    /// must hold for the whole turn.
+    ///
+    /// **The tip is read under the claim, and that ordering is the whole point
+    /// of the claim.** The claim is what makes one regeneration of an item run
+    /// at a time; the tip is the thing a regeneration of that item moves. Read
+    /// before the claim, it can be superseded by the regeneration the claim is
+    /// waiting behind — and this door would then go on to acquire a credential
+    /// and spend it on a turn whose successor the durable single-successor
+    /// index (`idx_one_successor_per_action`) is already certain to reject.
+    /// That is exactly the paid loser the guard was introduced to eliminate, so
+    /// nothing that names the item's current generation may be read outside it.
+    async fn begin_regeneration(
+        &self,
+        action_id: &str,
+        refusal: &str,
+    ) -> Result<(String, String, RegenerationGuard), AppError> {
+        let db_conn = self.db_conn().await?;
+        let (item_id, space_id) = db::action_item_and_space(&db_conn, action_id)
+            .await?
+            .ok_or_else(|| AppError::NotConfigured {
+                message: format!("action not found: {action_id}"),
+            })?;
+        // A regeneration is the human's verb — their picker chooses the model —
+        // and it *spends*, so it takes the same gate as `post`, before any of
+        // that. Reading a delegated conversation must not come with a button
+        // that drives one.
+        self.require_human_joined(&db_conn, &space_id).await?;
+
+        // Claimed as soon as the item is known and the space's own gate has
+        // passed. Everything below reads the item's *current* state, so it
+        // belongs on this side of the claim; both refusals below still cost
+        // nothing, and the guard's `Drop` releases the item on either.
+        self.pause(Window::RegenerationClaim).await;
+        let guard = RegenerationGuard::claim(&self.regenerating_items, &item_id)?;
+
+        let tip = db::current_tip_of_item(&db_conn, &space_id, &item_id)
+            .await?
+            .ok_or_else(|| AppError::Internal {
+                message: format!("item has no current generation: {item_id}"),
+            })?;
+
+        // **Regeneration is "that agent, again", and it is destructive**: it
+        // supersedes the tip with a fresh `inference`, and `Revise` withholds
+        // the generation being replaced from the context, so what comes back
+        // is written without having seen what it replaces. Aimed at anything
+        // that was not inferred, that is not a second attempt at the same
+        // thing — it is a billed turn that overwrites authored text with a
+        // model's guess at it. The sub-space brief is the sharp case (it
+        // renders in the assistant slot, so a surface offering Regenerate by
+        // role would offer it): the brief is the contract the room is working
+        // from, and there is no attempt to repeat.
+        require_post_kind(&db_conn, &tip, ActionType::Inference, refusal).await?;
+        drop(db_conn);
+
+        Ok((space_id, tip, guard))
+    }
+
+    /// Continue an answer that stopped at its completion ceiling: a new
+    /// generation of its item, written by the participant that wrote it, whose
+    /// text is the answer's followed by what the model adds when asked to pick
+    /// up exactly where it stopped ([`ResponseMode::Continue`]).
+    ///
+    /// **It is a regeneration in everything but its context**, and takes
+    /// regeneration's door: the same target resolution (any generation of the
+    /// item names its current one), the same human gate, the same process-wide
+    /// claim — a continuation supersedes the tip as a regeneration does, so the
+    /// two must not run against one item at once, and a second press is
+    /// [`AppError::RegenerationInFlight`] before it spends — and the same kind
+    /// gate. What it adds is decided where the generation is read
+    /// (`prepare_turn`): the tip must have stopped at its ceiling, on Eidola's
+    /// backend, and its author must still answer with the model that wrote it.
+    async fn continue_stream(
+        &self,
+        action_id: &str,
+        sender: tokio::sync::mpsc::UnboundedSender<ChatStreamEvent>,
+    ) -> Result<ChatResult, AppError> {
+        let (space_id, tip, author, _guard) = self.begin_continuation(action_id).await?;
+        self.run_turn(
+            &space_id,
+            TurnSelector::Participant(author),
+            &tip,
+            ResponseMode::Continue,
+            None,
+            &TurnDirective::default(),
+            sender,
+        )
+        .await
+    }
+
+    /// Regeneration's door ([`Self::begin_regeneration`]), plus the author
+    /// of the generation it found: a continuation is written by whoever wrote
+    /// what it continues.
+    async fn begin_continuation(
+        &self,
+        action_id: &str,
+    ) -> Result<(String, String, String, RegenerationGuard), AppError> {
+        let (space_id, tip, guard) = self
+            .begin_regeneration(action_id, "only an agent's answer can be continued")
+            .await?;
+        // Asked here as well as in `prepare_turn`, so an author who has left
+        // the space is refused as what it is — an answer this door cannot
+        // continue — rather than as a participant resolution failing later.
+        let db_conn = self.db_conn().await?;
+        let author = continuation_basis(&db_conn, &space_id, &tip)
+            .await?
+            .ok_or_else(|| AppError::WrongPostKind {
+                message: "this answer cannot be continued".into(),
+            })?
+            .participant_id;
+        Ok((space_id, tip, author, guard))
+    }
+
+    /// Wait until no regeneration is running against `item_id` — the other half
+    /// of the claim, read from outside.
+    ///
+    /// Resolves immediately when the item is not claimed, so a caller that asks
+    /// after the release has already happened is not left waiting for an event
+    /// that is over. Otherwise it holds until the guard drops, **however the
+    /// turn ended**: the sender's liveness is the claim, so a success, a
+    /// network error, a refusal and a panicked task all release and announce in
+    /// the same act.
+    async fn regeneration_settled(&self, item_id: &str) {
+        let subscription = {
+            let registry = self
+                .regenerating_items
+                .lock()
+                .expect("regeneration registry lock poisoned");
+            registry.get(item_id).map(|tx| tx.subscribe())
+        };
+        if let Some(mut rx) = subscription {
+            // `Ok` cannot happen — nothing ever sends on this channel — so the
+            // wait ends exactly when the sender is dropped.
+            let _ = rx.changed().await;
+        }
+    }
+
+    /// Regenerate an inference: append a new generation of its item (agent
+    /// revise). `action_id` is any generation of the target item. Uses the
+    /// model-picker path (`TurnSelector::Model`), so the same agent
+    /// participant (matched by model) authors the new generation.
+    async fn regenerate_stream(
+        &self,
+        action_id: &str,
+        model: &str,
+        sender: tokio::sync::mpsc::UnboundedSender<ChatStreamEvent>,
+    ) -> Result<ChatResult, AppError> {
+        let (space_id, tip, _guard) = self
+            .begin_regeneration(action_id, "only an agent's answer can be regenerated")
+            .await?;
+        self.run_turn(
+            &space_id,
+            TurnSelector::Model(model.to_string()),
+            &tip,
+            ResponseMode::Revise,
+            None,
+            &TurnDirective::default(),
+            sender,
+        )
+        .await
+    }
+
+    /// Save a turn and request a response in one gesture. Equivalent to `post`
+    /// followed by `run_turn(Reply)`: the post persists first (so a funding
+    /// failure leaves the saved thought), then the agent replies.
+    ///
+    /// **Not in a live sub-space.** Those rooms belong to the driver; posting
+    /// here and then driving a turn would cascade the same human post twice.
+    /// [`Self::refuse_combined_ask_in_subspace`] is that gate.
     async fn chat_stream(
         &self,
         prompt: &str,
@@ -13029,7 +12113,7 @@ impl Inner {
     ) -> Result<ChatResult, AppError> {
         self.refuse_combined_ask_in_subspace(space_id).await?;
         let posted = self.post(space_id, prompt, reply_to, &[]).await?;
-        self.run_turn_stream(
+        self.run_turn(
             &posted.space_id,
             TurnSelector::Model(model.to_string()),
             &posted.action_id,
@@ -13098,7 +12182,7 @@ impl Inner {
         // declined turn (see [`decline`]); the guard is cheap and the failure
         // it prevents is silent.
         let action_type = match db::action_type(&conn, post_action_id).await? {
-            Some(t) if db::is_post_action_type(&t) => t,
+            Some(t) if t.is_post() => t,
             _ => return Ok(MechanicalOutcome::nothing()),
         };
 
@@ -13131,8 +12215,9 @@ impl Inner {
 
         // An agent with no model can't respond — never plan a turn for it.
         let can_respond = |m: &db::EffectiveParticipantRow| {
-            m.kind == "agent"
-                && m.model_ref
+            m.kind == ParticipantKind::Agent
+                && m.persona
+                    .model_ref
                     .as_deref()
                     .map(str::trim)
                     .is_some_and(|s| !s.is_empty())
@@ -13144,9 +12229,9 @@ impl Inner {
             if !can_respond(m) || m.participant_id == author_id {
                 continue;
             }
-            let fires = match m.notify_policy.as_str() {
+            let fires = match m.persona.notify_policy.as_str() {
                 "all" => true,
-                "human" => author_kind == "human",
+                "human" => author_kind == ParticipantKind::Human,
                 _ => false, // explicit
             };
             if fires {
@@ -13172,7 +12257,7 @@ impl Inner {
         // "nobody" is a valid answer from it, and over a brief that answer is
         // the room doing no work at all. So the floor travels beside the plan
         // rather than only inside it — see [`MechanicalOutcome`].
-        let floor = (action_type == db::BRIEF_ACTION_TYPE)
+        let floor = (action_type == ActionType::Brief)
             .then(|| {
                 members
                     .iter()
@@ -13224,6 +12309,7 @@ impl Inner {
         #[cfg(feature = "test-support")]
         if planner == Planner::Driver
             && self
+                .test
                 .plan_faults
                 .try_update(
                     std::sync::atomic::Ordering::SeqCst,
@@ -13736,7 +12822,7 @@ impl AppCore {
     /// post*. `target_action_id` is the post being answered (its current tip);
     /// the turn attaches as its reply in `ResponseMode::Reply`.
     ///
-    /// This is exactly the `run_turn_stream(Reply)` half of [`Self::chat_stream`]
+    /// This is exactly the `run_turn(Reply)` half of [`Self::chat_stream`]
     /// without the leading `post`, so every exit point and emission is identical
     /// to a `chat_stream` that reused an existing post (see `tests/bus.rs`).
     pub async fn respond_stream(
@@ -13758,7 +12844,7 @@ impl AppCore {
                 inner.require_human_joined(&conn, &space_id).await?;
                 drop(conn);
                 inner
-                    .run_turn_stream(
+                    .run_turn(
                         &space_id,
                         TurnSelector::Model(model),
                         &target_action_id,
@@ -13791,7 +12877,7 @@ impl AppCore {
         self.runtime
             .spawn(async move {
                 inner
-                    .run_turn_stream(
+                    .run_turn(
                         &space_id,
                         TurnSelector::Participant(participant_id),
                         &target_action_id,
@@ -14147,7 +13233,7 @@ impl AppCore {
     /// `crate::transport::Client` instead of the attesting client.
     ///
     /// **Test-only seam.** This bypasses per-handshake enclave attestation so
-    /// integration tests can exercise `chat` / `chat_stream` (and the account /
+    /// integration tests can exercise `chat_stream` (and the account /
     /// credential HTTP paths) against an in-process mock upstream over plain
     /// HTTP. It exists only under the non-default `test-support` feature
     /// (enabled by this crate's dev-dependency self-reference, so `cargo
@@ -14188,6 +13274,7 @@ impl AppCore {
     #[cfg(feature = "test-support")]
     pub fn trust_declared_capabilities_for_test(&self, trusted: bool) {
         self.inner
+            .test
             .trust_declared_capabilities
             .store(trusted, std::sync::atomic::Ordering::Relaxed);
     }
@@ -14206,7 +13293,7 @@ impl AppCore {
     #[doc(hidden)]
     #[cfg(feature = "test-support")]
     pub fn set_spend_recovery_timeout_for_test(&self, timeout: std::time::Duration) {
-        self.inner.spend_recovery_timeout_ms.store(
+        self.inner.test.spend_recovery_timeout_ms.store(
             u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             std::sync::atomic::Ordering::Relaxed,
         );
@@ -14238,6 +13325,7 @@ impl AppCore {
     #[cfg(feature = "test-support")]
     pub fn test_client_builds(&self) -> u64 {
         self.inner
+            .test
             .client_builds
             .load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -14316,6 +13404,7 @@ impl AppCore {
     pub fn test_set_socks_list_url(&self, url: String) {
         *self
             .inner
+            .test
             .socks_list_url
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(url);
@@ -14397,6 +13486,7 @@ impl AppCore {
     #[cfg(feature = "test-support")]
     pub fn test_fail_cache_key_cleanup(&self, fail: bool) {
         self.inner
+            .test
             .fail_cache_key_cleanup
             .store(fail, std::sync::atomic::Ordering::Relaxed);
     }
@@ -14407,6 +13497,7 @@ impl AppCore {
     #[cfg(feature = "test-support")]
     pub fn test_fail_account_writes(&self, fail: bool) {
         self.inner
+            .test
             .fail_account_writes
             .store(fail, std::sync::atomic::Ordering::Relaxed);
     }
@@ -14426,6 +13517,7 @@ impl AppCore {
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         *self
             .inner
+            .test
             .registry_pause
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(accounts::RefreshPause {
@@ -14443,6 +13535,7 @@ impl AppCore {
     pub fn test_set_issuer_calendar(&self, calendar: IssuerCalendar) {
         *self
             .inner
+            .test
             .issuer_calendar
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = calendar;
@@ -14455,6 +13548,7 @@ impl AppCore {
     #[cfg(feature = "test-support")]
     pub fn test_fail_send_unsent_after(&self, sends: u32) {
         self.inner
+            .test
             .unsent_send_fault
             .store(i64::from(sends), std::sync::atomic::Ordering::SeqCst);
     }
@@ -14517,8 +13611,6 @@ impl AppCore {
                     registry_write: tokio::sync::Mutex::new(accounts::RegistryLock),
                     account_setups: tokio::sync::Mutex::new(std::collections::HashMap::new()),
                     account_setup_tickets: std::sync::atomic::AtomicU64::new(0),
-                    #[cfg(feature = "test-support")]
-                    registry_pause: Mutex::new(None),
                     registry: std::sync::RwLock::default(),
                     data_dir,
                     files,
@@ -14556,8 +13648,6 @@ impl AppCore {
                         as u64),
                     live_spends: Arc::new(Mutex::new(std::collections::HashSet::new())),
                     backend_config_gates: Mutex::new(std::collections::HashMap::new()),
-                    #[cfg(feature = "test-support")]
-                    backend_config_pause: Mutex::new(None),
                     model_catalog: std::sync::RwLock::new(model_catalog::CATALOG),
                     engine_catalog: std::sync::RwLock::new(direct_engine::EngineCatalog::compiled()),
                     engine_served: std::sync::Mutex::default(),
@@ -14574,44 +13664,9 @@ impl AppCore {
                     awaiting_anchor: Mutex::new(std::collections::HashMap::new()),
                     anchor_wait_seq: std::sync::atomic::AtomicU64::new(0),
                     anchor_wait_grace_ms: std::sync::atomic::AtomicU64::new(0),
-                    #[cfg(feature = "test-support")]
-                    anchor_window: Mutex::new(None),
-                    #[cfg(feature = "test-support")]
-                    cascade_window: Mutex::new(None),
-                    #[cfg(feature = "test-support")]
-                    entry_window: Mutex::new(None),
-                    #[cfg(feature = "test-support")]
-                    persist_window: Mutex::new(None),
-                    #[cfg(feature = "test-support")]
-                    claim_window: Mutex::new(None),
-                    #[cfg(feature = "test-support")]
-                    proxy_resolve_window: Mutex::new(None),
-                    #[cfg(feature = "test-support")]
-                    proxy_authorized_window: Mutex::new(None),
-                    #[cfg(feature = "test-support")]
-                    proxy_client_fault: std::sync::atomic::AtomicBool::new(false),
-                    #[cfg(feature = "test-support")]
-                    unsent_send_fault: std::sync::atomic::AtomicI64::new(-1),
                     ordinary_spaces: Mutex::new(std::collections::HashSet::new()),
-                    #[cfg(feature = "test-support")]
-                    plan_faults: std::sync::atomic::AtomicU32::new(0),
-                    #[cfg(feature = "test-support")]
-                    enumeration_faults: std::sync::atomic::AtomicU32::new(0),
-                    #[cfg(feature = "test-support")]
-                    enumeration_pauses: Mutex::new(Vec::new()),
-                    #[cfg(feature = "test-support")]
-                    anchor_lookup_faults: std::sync::atomic::AtomicU32::new(0),
                     summary_gate: tokio::sync::Mutex::new(()),
                     space_lifecycle: tokio::sync::RwLock::new(()),
-                    #[cfg(feature = "test-support")]
-                    summary_headers_timeout_ms: std::sync::atomic::AtomicU64::new(duration_ms(
-                        utility::SUMMARY_HEADERS_LIMIT,
-                    )
-                        as u64),
-                    #[cfg(feature = "test-support")]
-                    summary_request_window: Mutex::new(None),
-                    #[cfg(feature = "test-support")]
-                    summary_response_window: Mutex::new(None),
                     summary_triggers: Mutex::new(std::collections::HashMap::new()),
                     summary_attempts: Mutex::new(std::collections::HashMap::new()),
                     memory_gate: tokio::sync::Mutex::new(()),
@@ -14628,12 +13683,6 @@ impl AppCore {
                     external_dialers: Mutex::new(std::collections::HashMap::new()),
                     #[cfg(not(target_family = "wasm"))]
                     socks: socks::SocksSlot::default(),
-                    #[cfg(feature = "test-support")]
-                    socks_list_url: Mutex::new(None),
-                    #[cfg(feature = "test-support")]
-                    trust_declared_capabilities: std::sync::atomic::AtomicBool::new(false),
-                    #[cfg(feature = "test-support")]
-                    spend_recovery_timeout_ms: std::sync::atomic::AtomicU64::new(0),
                     cache_clock: cache_clock.clone(),
                     client_pool: client_pool::ClientPool::new(
                         bus.clone(),
@@ -14644,13 +13693,7 @@ impl AppCore {
                     proxy_cache,
                     client_serials: std::sync::atomic::AtomicU64::new(1),
                     #[cfg(feature = "test-support")]
-                    client_builds: std::sync::atomic::AtomicU64::new(0),
-                    #[cfg(feature = "test-support")]
-                    fail_cache_key_cleanup: std::sync::atomic::AtomicBool::new(false),
-                    #[cfg(feature = "test-support")]
-                    fail_account_writes: std::sync::atomic::AtomicBool::new(false),
-                    #[cfg(feature = "test-support")]
-                    issuer_calendar: Mutex::new(ISSUER_CALENDAR),
+                    test: test_seams::TestSeams::default(),
                     _db_lock: db_lock,
                 }
             }),
@@ -16818,6 +15861,7 @@ impl AppCore {
                         ResponseMode::Reply,
                         Some(budget),
                         &TurnDirective::default(),
+                        tokio::sync::mpsc::unbounded_channel().0,
                     )
                     .await
             })
@@ -17016,8 +16060,32 @@ impl AppCore {
                     range.map(|r| r.0),
                     range.map(|r| r.1),
                     None,
+                    None,
                 )
                 .await
+            })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Test-only seam: supersede `action_id`, its item's current generation,
+    /// with the **`error` generation** a failed regeneration left in profiles
+    /// written by earlier releases: the target's edges, and no text. No turn
+    /// writes one, and every reader must go on treating it as a current
+    /// generation the transcript hides. Returns its id.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub async fn test_insert_error_generation(
+        &self,
+        action_id: String,
+    ) -> Result<String, AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move {
+                let conn = inner.db_conn().await?;
+                let (id, space_id) = db::test_insert_error_generation(&conn, &action_id).await?;
+                inner.bus.emit(Change::Space(space_id));
+                Ok(id)
             })
             .await
             .map_err(join_err)?
@@ -17074,29 +16142,11 @@ impl AppCore {
             .contains_key(space_id)
     }
 
-    /// Test-only seam: pause a summary before and after admission (`false`) or
-    /// after response headers (`true`). Dropping the receiver disables pauses.
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn test_open_summary_window(
-        &self,
-        response: bool,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let window = if response {
-            &self.inner.summary_response_window
-        } else {
-            &self.inner.summary_request_window
-        };
-        *window.lock().expect("summary window lock poisoned") = Some(tx);
-        rx
-    }
-
     /// Test-only seam: shorten the summary request's response-header deadline.
     #[doc(hidden)]
     #[cfg(feature = "test-support")]
     pub fn test_set_summary_headers_timeout(&self, timeout: std::time::Duration) {
-        self.inner.summary_headers_timeout_ms.store(
+        self.inner.test.summary_headers_timeout_ms.store(
             duration_ms(timeout) as u64,
             std::sync::atomic::Ordering::Relaxed,
         );
@@ -17141,78 +16191,14 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    /// Test-only seam: stop the next anchor wait inside its window (see
-    /// `Inner::anchor_window`).
-    ///
-    /// Each walk that reaches the window sends a resume handle down the
-    /// returned channel and blocks until it is used, so a test can commit the
-    /// very write the window is about and prove the ordering survives it.
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn test_open_anchor_window(
-        &self,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        *self
-            .inner
-            .anchor_window
-            .lock()
-            .expect("anchor window lock poisoned") = Some(tx);
-        rx
-    }
-
-    /// Test-only seam: stop the next proxied request between its settings
-    /// snapshot and the read that authorizes it (see
-    /// `Inner::proxy_resolve_window`).
-    ///
-    /// The exposure a request is authorized by is a permission over a backend
-    /// *incarnation*, and the row behind an id can be replaced while a request
-    /// is in flight — which is exactly the interleaving nothing outside can
-    /// stage. Each request that reaches the window sends a resume handle down
-    /// the returned channel and blocks until it is used.
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn test_open_proxy_resolve_window(
-        &self,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        *self
-            .inner
-            .proxy_resolve_window
-            .lock()
-            .expect("proxy resolve window lock poisoned") = Some(tx);
-        rx
-    }
-
-    /// Test-only seam: stop the next proxy action between the read that
-    /// authorized it and what that read permits — an engine start or a catalog
-    /// scan (see `Inner::proxy_authorized_window`).
-    ///
-    /// The twin of the resolve window, on the other side of the same read: here
-    /// the caller is holding an authorized backend row and the id behind it is
-    /// replaced, so what is under test is whether the action uses the row it
-    /// was handed or resolves the name all over again.
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn test_open_proxy_authorized_window(
-        &self,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        *self
-            .inner
-            .proxy_authorized_window
-            .lock()
-            .expect("proxy authorized window lock poisoned") = Some(tx);
-        rx
-    }
-
     /// Test-only seam: the next keyed proxied send cannot be given a client
-    /// (see `Inner::proxy_client_fault`) — a failure after its hold is taken
+    /// (see `TestSeams::proxy_client_fault`) — a failure after its hold is taken
     /// and before a byte of it is sent.
     #[doc(hidden)]
     #[cfg(feature = "test-support")]
     pub fn test_fail_next_proxy_client(&self) {
         self.inner
+            .test
             .proxy_client_fault
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -17260,6 +16246,7 @@ impl AppCore {
     #[cfg(feature = "test-support")]
     pub fn test_fail_next_plans(&self, n: u32) {
         self.inner
+            .test
             .plan_faults
             .store(n, std::sync::atomic::Ordering::SeqCst);
     }
@@ -17271,6 +16258,7 @@ impl AppCore {
     #[cfg(feature = "test-support")]
     pub fn test_fail_next_subspace_enumerations(&self, n: u32) {
         self.inner
+            .test
             .enumeration_faults
             .store(n, std::sync::atomic::Ordering::SeqCst);
     }
@@ -17281,6 +16269,7 @@ impl AppCore {
     #[cfg(feature = "test-support")]
     pub fn test_subspace_enumeration_pauses(&self) -> Vec<std::time::Duration> {
         self.inner
+            .test
             .enumeration_pauses
             .lock()
             .expect("enumeration pauses lock")
@@ -17295,72 +16284,9 @@ impl AppCore {
     #[cfg(feature = "test-support")]
     pub fn test_fail_next_anchor_lookups(&self, n: u32) {
         self.inner
+            .test
             .anchor_lookup_faults
             .store(n, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Test-only seam: stop the next walk between reading the room's last post
-    /// and deciding anything from it (see `Inner::entry_window`).
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn test_open_entry_window(
-        &self,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        *self
-            .inner
-            .entry_window
-            .lock()
-            .expect("entry window lock poisoned") = Some(tx);
-        rx
-    }
-
-    /// Test-only seam: stop the next walk once inside its cascade, after its
-    /// first driven turn (see `Inner::cascade_window`).
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn test_open_cascade_window(
-        &self,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        *self
-            .inner
-            .cascade_window
-            .lock()
-            .expect("cascade window lock poisoned") = Some(tx);
-        rx
-    }
-
-    /// Test-only seam: stop the next mechanical report immediately before its
-    /// generation is committed (see `Inner::persist_window`).
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn test_open_report_persist_window(
-        &self,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        *self
-            .inner
-            .persist_window
-            .lock()
-            .expect("persist window lock poisoned") = Some(tx);
-        rx
-    }
-
-    /// Test-only seam: stop the next regeneration immediately before it claims
-    /// its item (see `Inner::claim_window`).
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn test_open_regeneration_claim_window(
-        &self,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        *self
-            .inner
-            .claim_window
-            .lock()
-            .expect("claim window lock poisoned") = Some(tx);
-        rx
     }
 
     /// Test-only seam: drive one delegated room to a stop and deliver its
@@ -17423,6 +16349,7 @@ impl AppCore {
     pub fn test_pause_before_backend_cleanup(&self, pause: std::time::Duration) {
         *self
             .inner
+            .test
             .backend_config_pause
             .lock()
             .expect("backend config pause") = Some(pause);
@@ -17444,17 +16371,6 @@ impl AppCore {
     #[cfg(all(feature = "test-support", feature = "desktop"))]
     pub fn test_pause_at_load_checkpoints(&self, pause: std::time::Duration) {
         self.inner.local.set_load_pause_for_test(pause);
-    }
-
-    /// Test-only seam: hold every caller that joins another's engine load, as
-    /// it joins and again once the engine is ready and before it is leased.
-    /// Each stop sends a resume handle down the returned channel.
-    #[doc(hidden)]
-    #[cfg(all(feature = "test-support", feature = "desktop"))]
-    pub fn test_open_engine_join_window(
-        &self,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>> {
-        self.inner.local.open_join_window_for_test()
     }
 
     /// Test-only seam: shorten the engine readiness budget (five minutes in
@@ -17867,38 +16783,36 @@ impl AppCore {
             .map_err(join_err)?
     }
 
+    /// Test-only: [`Self::chat_stream`] for a caller with no use for the
+    /// deltas.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
     pub async fn chat(
         &self,
         prompt: String,
         model: String,
         space_id: Option<String>,
     ) -> Result<ChatResult, AppError> {
-        let inner = self.inner.clone();
-        self.runtime
-            .spawn(async move { inner.chat(&prompt, &model, space_id.as_deref()).await })
-            .await
-            .map_err(join_err)?
+        let (sender, _) = tokio::sync::mpsc::unbounded_channel();
+        self.chat_stream(prompt, model, space_id, sender).await
     }
 
-    /// Regenerate an inference: append a new generation of its item (agent
-    /// revise). `action_id` is any generation of the target item.
+    /// Test-only: [`Self::regenerate_stream`] for a caller with no use for the
+    /// deltas.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
     pub async fn regenerate(
         &self,
         action_id: String,
         model: String,
     ) -> Result<ChatResult, AppError> {
-        let inner = self.inner.clone();
-        self.runtime
-            .spawn(async move { inner.regenerate(&action_id, &model).await })
-            .await
-            .map_err(join_err)?
+        let (sender, _) = tokio::sync::mpsc::unbounded_channel();
+        self.regenerate_stream(action_id, model, sender).await
     }
 
-    /// **Streaming** regeneration — the same door as [`Self::regenerate`],
-    /// pushing incremental [`ChatStreamEvent`]s through `sender` as they
-    /// arrive. This is the one a surface with a reader in front of it should
-    /// use: it is what lets a regeneration show reasoning and answer text while
-    /// it runs, instead of a still frame until it lands.
+    /// Regenerate an inference: append a new generation of its item (agent
+    /// revise), pushing incremental [`ChatStreamEvent`]s through `sender` as
+    /// they arrive. `action_id` is any generation of the target item.
     ///
     /// A second regeneration of the same post is refused
     /// ([`AppError::RegenerationInFlight`]) **before it spends** — the claim is
@@ -17946,13 +16860,13 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    /// The blocking twin of [`Self::continue_stream`].
+    /// Test-only: [`Self::continue_stream`] for a caller with no use for the
+    /// deltas.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
     pub async fn continue_answer(&self, action_id: String) -> Result<ChatResult, AppError> {
-        let inner = self.inner.clone();
-        self.runtime
-            .spawn(async move { inner.continue_answer(&action_id).await })
-            .await
-            .map_err(join_err)?
+        let (sender, _) = tokio::sync::mpsc::unbounded_channel();
+        self.continue_stream(action_id, sender).await
     }
 
     /// **When the regeneration of `item_id` ends** — the other half of the fact
@@ -19000,7 +17914,7 @@ fn keyed_body(prep: &TurnPrep, body: &serde_json::Value) -> (crate::transport::B
     let len = bytes.len();
     let conn = prep.db_conn.clone();
     let space_id = prep.space_id.clone();
-    let participant_id = prep.model_participant_id.clone();
+    let participant_id = prep.responder.participant_id.clone();
     let model = prep.model.clone();
     let weights = prep.resolved_sha256.clone();
     let scope = prep
@@ -19100,10 +18014,8 @@ impl Continuation {
 struct AnswerSoFar {
     /// Their request rows, attached to the action the answer is written as.
     request_ids: Vec<String>,
-    /// The prompt, completion and reasoning tokens they reported, summed.
-    input_tokens: Option<i64>,
-    output_tokens: Option<i64>,
-    reasoning_tokens: Option<i64>,
+    /// The tokens they reported, summed.
+    tokens: RoundTokens,
     /// Their holds, summed.
     credits: u128,
     /// The output counted against the model's declared limit: for each
@@ -19112,11 +18024,50 @@ struct AnswerSoFar {
     generated: u64,
 }
 
-/// The tokens one request reported (`usage`).
+/// The prompt, completion and reasoning tokens reported (`usage`) by one
+/// request, or by every request an answer took.
+#[derive(Clone, Copy, Debug, Default)]
 struct RoundTokens {
     input: Option<i64>,
     output: Option<i64>,
     reasoning: Option<i64>,
+}
+
+impl RoundTokens {
+    /// Both counts together: a count neither reported stays unknown.
+    fn plus(self, other: Self) -> Self {
+        Self {
+            input: sum_tokens(self.input, other.input),
+            output: sum_tokens(self.output, other.output),
+            reasoning: sum_tokens(self.reasoning, other.reasoning),
+        }
+    }
+}
+
+/// What reading one round's answer came to ([`Inner::read_round`]).
+enum RoundRead {
+    Answered(Box<RoundAnswer>),
+    /// See [`RoundOutcome::PrefixRefused`].
+    PrefixRefused(AppError),
+}
+
+/// One request's answer, read to its end and settled, with nothing of it
+/// written yet.
+struct RoundAnswer {
+    /// The request it answers, as sent.
+    request_body: serde_json::Value,
+    record_id: Option<String>,
+    content: String,
+    /// Whether `content` is exactly what the model generated: the header strip
+    /// took nothing.
+    text_is_generated: bool,
+    reasoning: String,
+    tool_calls: Vec<ParsedToolCall>,
+    tokens: RoundTokens,
+    finish_reason: Option<String>,
+    /// The engine's verdict on a `length` ending: whether the text can be
+    /// continued exactly.
+    continuable: Option<bool>,
 }
 
 /// `usage.completion_tokens_details.reasoning_tokens`, where reported.
@@ -19141,12 +18092,258 @@ struct Exchange {
     record_id: Option<String>,
 }
 
+/// The agent answering a turn: its effective configuration in the turn's space,
+/// read once, when the turn resolves who answers.
+struct Responder {
+    participant_id: String,
+    /// `"space"` or `"global"`, as it stood at that read. A promotion can change
+    /// it while the turn is on the wire, so a write takes the scope it records
+    /// from the participant's row (`db::insert_action`), never from here.
+    scope: String,
+    system_prompt: Option<String>,
+    /// Its own reasoning setting. What a request sends is the turn's
+    /// ([`TurnPrep::reasoning_effort`]).
+    reasoning_effort: Option<ReasoningEffort>,
+    /// Its sampler seed, sent with every request of the turn: each round,
+    /// continuation and regeneration draws from it. `None` sends none.
+    seed: Option<u32>,
+}
+
+impl From<db::EffectiveParticipantRow> for Responder {
+    fn from(row: db::EffectiveParticipantRow) -> Self {
+        Self {
+            participant_id: row.participant_id,
+            scope: row.scope,
+            system_prompt: row.persona.system_prompt,
+            reasoning_effort: row.persona.reasoning_effort,
+            seed: row.seed,
+        }
+    }
+}
+
+/// How a turn's answer attaches to the thread.
+struct AttachPlan {
+    /// The item the answer is a generation of. Known before the first request,
+    /// so a room this turn opens can name the answer it reports beneath.
+    item_id: String,
+    /// The generation it replaces.
+    supersedes: Option<String>,
+    /// The post it answers. `None` only when a replaced generation had no reply
+    /// antecedent.
+    reply_to: Option<String>,
+}
+
+impl AttachPlan {
+    /// A reply is a fresh item answering the target; a revision or a
+    /// continuation is a new generation of the target's own item, answering
+    /// what the target answered.
+    async fn new(
+        conn: &turso::Connection,
+        mode: ResponseMode,
+        target_action_id: &str,
+    ) -> Result<Self, AppError> {
+        match mode {
+            ResponseMode::Reply => Ok(Self {
+                item_id: Uuid::now_v7().to_string(),
+                supersedes: None,
+                reply_to: Some(target_action_id.to_string()),
+            }),
+            ResponseMode::Revise | ResponseMode::Continue => {
+                let (item_id, _) = db::action_item_and_space(conn, target_action_id)
+                    .await?
+                    .ok_or_else(|| AppError::NotConfigured {
+                        message: format!("target action not found: {target_action_id}"),
+                    })?;
+                Ok(Self {
+                    item_id,
+                    supersedes: Some(target_action_id.to_string()),
+                    reply_to: db::reply_antecedent(conn, target_action_id).await?,
+                })
+            }
+        }
+    }
+}
+
+/// What a turn's context is built from.
+struct TurnFrame<'a> {
+    conn: &'a turso::Connection,
+    space_id: &'a str,
+    responder: &'a Responder,
+    attach: &'a AttachPlan,
+    directive: &'a TurnDirective,
+    now: i64,
+}
+
+/// Which of its own tools a turn offers.
+#[derive(Clone, Copy)]
+struct TurnToolOffer {
+    /// `list_branches`, `read_thread` and `read_post`.
+    navigation: bool,
+    /// `remember`.
+    memory: bool,
+    /// `list_my_spaces`.
+    spaces: bool,
+    /// `delegate`.
+    delegate: bool,
+}
+
+impl TurnToolOffer {
+    fn any(self) -> bool {
+        self.navigation || self.memory || self.spaces || self.delegate
+    }
+}
+
+/// What a turn's requests send, and what they are built from: assembled from
+/// the conversation as it stands ([`Inner::assemble_context`]), or, for a
+/// continuation, taken from the request it extends
+/// ([`Inner::continued_context`]).
+struct TurnContext {
+    /// The OpenAI messages array. Built at preparation and
+    /// **grown in place** by the tool loop: each round appends the assistant
+    /// message carrying its `tool_calls` (verbatim) plus one `tool` message per
+    /// result. Every round's charge estimate and wire request read this one
+    /// array, so the hold always covers the bytes actually sent.
+    messages: Vec<serde_json::Value>,
+    /// The tool registry snapshot for this turn (see [`tools`]). Empty ⇒ the
+    /// request body carries no `tools` field at all.
+    tools: Arc<tools::ToolRegistry>,
+    /// The advertised tool schemas, serialized **once** at preparation from
+    /// that snapshot (and re-derived by
+    /// [`TurnPrep::withdraw_turn_tools`] when a rejection degrade shrinks the
+    /// registry). Every round's charge estimate
+    /// and every round's wire request read this one array, exactly as they
+    /// both read `messages` — the schemas are part of the prompt the model
+    /// reads, so the pricing contract charges their bytes (see
+    /// `eidola_common::prompt_charge`).
+    tool_schemas: Vec<serde_json::Value>,
+    /// The actions fed upstream at preparation, **in the order their messages
+    /// were sent** — the posts of the spine with each one's replayed trace
+    /// rounds spliced in ahead of the answer they produced. Built by
+    /// the same loop that builds `messages`, so the context assembly this
+    /// becomes is the ordered composition of the prompt rather than a
+    /// re-derivation of it. (Replayed traces belong in the record for the same
+    /// reason everything else here does — they were fed — and their presence
+    /// is what lets the *next* turn attribute each trace to the turn that
+    /// produced it: first occurrence on the spine wins.)
+    action_ids: Vec<String>,
+    /// The partial answer the turn's next request continues — a
+    /// [`ResponseMode::Continue`] turn's target, or an answer this turn is
+    /// continuing by itself ([`TurnPrep::carry_answer`]) — which is the last
+    /// entry of `messages` while it is set. Taken by the round that answers it
+    /// ([`Continuation::extend`]): whatever that round writes is the continued
+    /// text, and a later round of the same turn is an ordinary one.
+    continuation: Option<Continuation>,
+    /// The references the turn machinery attached to this turn (see
+    /// [`AttachedReference`]): validated and rendered into the context at
+    /// preparation, written onto the persisted `inference` as
+    /// `relation='reference'` edges at ordinals `1..=N` by
+    /// [`TurnPrep::persist_turn`]. Empty for every turn a consumer asked for.
+    attached: Vec<AttachedReference>,
+    /// What this turn falls back to if its endpoint refuses the tools it
+    /// attached itself ([`TurnPrep::withdraw_turn_tools`]). `None` when it
+    /// attached none, once they are withdrawn, and for a continuation.
+    without_turn_tools: Option<WithoutTurnTools>,
+}
+
+/// A turn's request without the tools the turn attached itself. A consumer's
+/// registrations are an explicit opt-in whose wire compatibility is the
+/// consumer's call, so they are never silently dropped.
+struct WithoutTurnTools {
+    /// The consumer's registry, as the turn took it.
+    tools: Arc<tools::ToolRegistry>,
+    /// The system message without the notes describing the tools.
+    system: String,
+}
+
+/// The references this turn's answer will carry: what the directive attaches,
+/// and, for a new generation, what the one it replaces carried.
+async fn attached_references(frame: &TurnFrame<'_>) -> Result<Vec<AttachedReference>, AppError> {
+    // **A regeneration carries the superseded generation's references
+    // forward.** `edit_post` has always done this — an edge can be a fact
+    // of the *turn* rather than of its wording — and a regenerated report
+    // is the sharpest case there is: the finding it quotes and the ending
+    // it records are facts of the delegation, not of the sentence the model
+    // happened to produce. Dropping them would take the visible footnote
+    // away while the delegation went on counting as reported, which is the
+    // one state the whole derived lifecycle must not reach.
+    //
+    // It is also what makes the regenerated turn *honest*: `Revise`
+    // withholds the generation being replaced from the context, so without
+    // this the model would be asked to re-word a report on a finding it was
+    // never shown.
+    // A continuation carries them forward for the same reasons: it is the
+    // same answer, finished.
+    let mut attached = frame.directive.attached.clone();
+    if let Some(replaced) = &frame.attach.supersedes {
+        for r in db::reference_antecedents(frame.conn, replaced).await? {
+            attached.push(AttachedReference {
+                // The ordinal it already had — stable across generations,
+                // exactly as an edit keeps them.
+                ordinal: r.ordinal,
+                origin: AttachmentOrigin::Replicated,
+                author_label: db::post_author_label(frame.conn, &r.antecedent_action_id).await?,
+                spec: ReferenceSpec {
+                    antecedent_action_id: r.antecedent_action_id,
+                    content_block_id: r.content_block_id,
+                    range_start: r.range_start,
+                    range_end: r.range_end,
+                    annotation: r.annotation,
+                },
+                delegation_end: r.delegation_end,
+            });
+        }
+    }
+    Ok(attached)
+}
+
+/// What a turn's current request is sent under: the terms it was priced by, and
+/// what pays for it. Taken as a whole for each request
+/// ([`Inner::fund_round`]).
+struct Hold {
+    /// The ceiling on the current request. Paid turns recalculate it each
+    /// round using [`ladder_ceiling`] or [`whole_limit_ceiling`]. Other routes
+    /// keep the model's declared limit.
+    max_completion_tokens: u32,
+    /// The cached prefix the current round's request declares
+    /// ([`TurnPrep::declarable_prefix`]), and is priced by; `None` for a
+    /// request that declares none, which is every request that carries no
+    /// lineage key or goes to a model with no cached rate.
+    declared: Option<eidola_common::engine_protocol::CachedPrefix>,
+    /// What it is held for. `0` when `spend` is `None`.
+    credits: u128,
+    /// The in-flight credential spend — `None` for local turns, which have
+    /// no billing. Its absence disables the spend in the body, the refund
+    /// machinery, and the `Wallet` emissions throughout the turn.
+    ///
+    /// A hold is settled by the round that took it, input by input
+    /// ([`SpendPrep::all_settled`]). `spend` is the only in-memory handle to
+    /// the materials that mint each input's successor (proof, pre-refund and
+    /// public key), so replacing it while any input is unsettled abandons
+    /// them ([`Inner::settle_before_next`]).
+    spend: Option<SpendPrep>,
+}
+
+impl Hold {
+    /// A request nothing is held for, asking for the whole of `output_limit`.
+    fn unpaid(output_limit: u32) -> Self {
+        Self {
+            max_completion_tokens: output_limit,
+            declared: None,
+            credits: 0,
+            spend: None,
+        }
+    }
+
+    /// Whether nothing would be lost by taking another in its place.
+    fn is_settled(&self) -> bool {
+        self.spend.as_ref().is_none_or(SpendPrep::all_settled)
+    }
+}
+
 /// The shared preparation of a turn, built by [`Inner::prepare_turn`]:
 /// the attested client, the thread attach plan, the assembled upstream
-/// context, and the in-flight spend (proof + pending refund). The blocking
-/// and streaming transports differ only in how they carry the request and
-/// read the response; everything durable before and after the wire lives
-/// here.
+/// context, and the in-flight spend (proof + pending refund). Everything
+/// durable before and after the wire lives here.
 struct TurnPrep {
     db_conn: turso::Connection,
     /// The configured backend this turn routes through — recorded on the
@@ -19177,10 +18374,8 @@ struct TurnPrep {
     /// Whether this turn's route is one **no enclave vouches for** — an
     /// engine or an external backend — whose requests are sent unpadded.
     plain_route: bool,
-    /// How this turn's blocking rounds get one whole answer from its backend
-    /// (`whole_answer`): the completion itself, or a stream assembled into
-    /// one.
-    whole: whole_answer::WholeAnswer,
+    /// How this turn's streams are read.
+    strictness: whole_answer::Strictness,
     base_url: String,
     /// The preparation timestamp — spend/refund rows key off it.
     now: i64,
@@ -19205,11 +18400,8 @@ struct TurnPrep {
     /// rounds: its requests are pinned to the weights of the answer it
     /// continues, and its actions say so ([`db::INTENT_CONTINUE`]).
     continues: bool,
-    /// The acting agent participant. Deliberately **no** scope alongside it:
-    /// a turn spans HTTP round trips, and task 36's promotion can flip that
-    /// scope mid-flight — so the pinned echo is derived from this id inside
-    /// `db::insert_action`'s own statement rather than carried here.
-    model_participant_id: String,
+    /// Who is answering.
+    responder: Responder,
     /// The prompt format of the architecture an Eidola route's catalog row
     /// names (`eidola_common::prompt_rules::PromptFormat`), when known.
     /// `None` on plain routes (`local` / `openai`) and on Eidola catalog rows
@@ -19220,51 +18412,19 @@ struct TurnPrep {
     /// prompt format. A continuation's is the one the request it extends sent
     /// ([`ContinuationBasis::reasoning_effort`]).
     reasoning_effort: Option<ReasoningEffort>,
-    /// The ceiling on the current request. Paid turns recalculate it each
-    /// round using [`ladder_ceiling`] or [`whole_limit_ceiling`]. Other routes
-    /// keep the model's declared limit.
-    max_completion_tokens: u32,
     /// The model's declared output limit, within its window
     /// ([`completion_ceiling`]): the most one answer of this turn produces,
     /// however many requests it takes.
     output_limit: u32,
     /// The requests the answer under way took before the current one.
     answer: AnswerSoFar,
-    /// The partial answer the turn's next request continues — a
-    /// [`ResponseMode::Continue`] turn's target, or an answer this turn is
-    /// continuing by itself ([`TurnPrep::carry_answer`]) — which is the last
-    /// entry of `messages` while it is set. Taken by the round that answers it
-    /// ([`Continuation::extend`]): whatever that round writes is the continued
-    /// text, and a later round of the same turn is an ordinary one.
-    continuation: Option<Continuation>,
-    /// The responding participant's sampler seed, sent with each of the
-    /// turn's requests; `None` sends none.
-    seed: Option<u32>,
-    /// The inference's attach plan (Reply → fresh item; Revise → a new
-    /// generation superseding the target).
-    inf_item_id: String,
-    inf_supersedes: Option<String>,
-    inf_reply_to: Option<String>,
-    /// The references the turn machinery attached to this turn (see
-    /// [`AttachedReference`]): validated and rendered into the context at
-    /// preparation, written onto the persisted `inference` as
-    /// `relation='reference'` edges at ordinals `1..=N` by
-    /// [`TurnPrep::persist_turn`]. Empty for every turn a consumer asked for.
-    attached_references: Vec<AttachedReference>,
+    attach: AttachPlan,
+    /// What its next request sends.
+    context: TurnContext,
     /// See [`TurnDirective::mechanical`].
     mechanical: bool,
     /// See [`TurnDirective::reporting_on`].
     reporting_on: Option<String>,
-    /// The actions fed upstream at preparation, **in the order their messages
-    /// were sent** — the posts of the spine with each one's replayed trace
-    /// rounds (task 33) spliced in ahead of the answer they produced. Built by
-    /// the same loop that builds `messages`, so the context assembly this
-    /// becomes is the ordered composition of the prompt rather than a
-    /// re-derivation of it. (Replayed traces belong in the record for the same
-    /// reason everything else here does — they were fed — and their presence
-    /// is what lets the *next* turn attribute each trace to the turn that
-    /// produced it: first occurrence on the spine wins.)
-    context_action_ids: Vec<String>,
     /// The `tool_call` / `tool_result` actions this turn wrote, in order.
     /// They were fed upstream too (as the in-flight `assistant`/`tool`
     /// messages), so `persist_turn` records them in the context assembly
@@ -19274,35 +18434,6 @@ struct TurnPrep {
     /// answers for round 1, then each round's `tool_result` action. `None`
     /// only when the turn's target had no reply antecedent at all.
     trace_reply_to: Option<String>,
-    /// The OpenAI messages array. Built from `context_rows` at preparation and
-    /// **grown in place** by the tool loop: each round appends the assistant
-    /// message carrying its `tool_calls` (verbatim) plus one `tool` message per
-    /// result. Every round's charge estimate and wire request read this one
-    /// array, so the hold always covers the bytes actually sent.
-    messages: Vec<serde_json::Value>,
-    /// The tool registry snapshot for this turn (see [`tools`]). Empty ⇒ the
-    /// request body carries no `tools` field at all.
-    tools: Arc<tools::ToolRegistry>,
-    /// The advertised tool schemas, serialized **once** at preparation from
-    /// that snapshot (and re-derived by `withdraw_auto_tools` when a
-    /// rejection degrade shrinks the registry). Every round's charge estimate
-    /// and every round's wire request read this one array, exactly as they
-    /// both read `messages` — the schemas are part of the prompt the model
-    /// reads, so the pricing contract charges their bytes (see
-    /// `eidola_common::prompt_charge`).
-    tool_schemas: Vec<serde_json::Value>,
-    /// The registry as it stood *before* this turn attached its navigation
-    /// tools — what a tool-rejection degrade falls back to.
-    consumer_tools: Arc<tools::ToolRegistry>,
-    /// Whether this turn attached the navigation tools itself. Only tools the
-    /// turn added are the turn's to withdraw: a consumer's registrations are
-    /// an explicit opt-in whose wire compatibility is the consumer's call, so
-    /// they are never silently dropped.
-    auto_tools: bool,
-    /// The system message without the notes describing the tools this turn
-    /// attached, for `withdraw_auto_tools` to send in place of the one that
-    /// describes them. `None` when no such note was sent.
-    toolless_system: Option<String>,
     /// On whose authority this turn decided its endpoint could carry a
     /// `tools` field. Read by [`Inner::should_degrade_tools`]: only a policy
     /// that was never declared may be probed.
@@ -19319,11 +18450,6 @@ struct TurnPrep {
     /// written against ([`TurnPrep::note_answered`]). `None` until a claim,
     /// and for a request that carried a one-use key.
     claimed_key: Arc<Mutex<Option<prefix_cache::KeyIdentity>>>,
-    /// The cached prefix the current round's request declares
-    /// ([`TurnPrep::declarable_prefix`]), and is priced by; `None` for a
-    /// request that declares none, which is every request that carries no
-    /// lineage key or goes to a model with no cached rate.
-    declared: Option<eidola_common::engine_protocol::CachedPrefix>,
     /// The model's context window as the catalog states it (`0` when it is not
     /// known): a declaration whose prompt limit exceeds it is not sent.
     context_length: u64,
@@ -19333,28 +18459,12 @@ struct TurnPrep {
     /// The per-turn spend ceiling, checked **per round** against that round's
     /// own estimate over the grown messages array.
     budget: Option<i64>,
-    /// Estimated hold for the *current* round. Always `0` when `spend` is
-    /// `None`.
-    charge_credits: u128,
-    /// Sum of every round's hold — what `ChatResult::credits_charged` reports.
-    /// Equal to `charge_credits` for a single-round turn, so nothing changes
-    /// for the common case. A hold released because its request never left
+    /// The current request's hold.
+    hold: Hold,
+    /// Sum of every request's hold — what `ChatResult::credits_charged`
+    /// reports. A hold released because its request never left
     /// is taken back out ([`Self::settle_failed_send`]).
     total_credits: u128,
-    /// The in-flight credential spend — `None` for local turns, which have
-    /// no billing. Its absence disables the spend in the body, the refund
-    /// machinery, and the `Wallet` emissions throughout the transports.
-    ///
-    /// A hold is settled by the round that took it, input by input
-    /// ([`SpendPrep::all_settled`]). `spend` is the only in-memory handle to
-    /// the materials that mint each input's successor (proof, pre-refund and
-    /// public key), so replacing it while any input is unsettled abandons
-    /// them: that credential then sits `spending` until the next startup
-    /// recovery sweep, its face value locked out of the wallet.
-    /// [`Inner::begin_next_round`] refuses to replace an unsettled hold, which
-    /// is what makes that unrepresentable rather than merely avoided at each
-    /// call site.
-    spend: Option<SpendPrep>,
     /// An external backend's own `Authorization` value (an OpenAI-compatible
     /// backend's key); `None` for every Eidola turn, whose spend travels in
     /// the body ([`TurnPrep::with_body`]).
@@ -19364,7 +18474,7 @@ struct TurnPrep {
     /// ([`direct_engine::EngineRoute`]). `None` for every other turn.
     engine: Option<Arc<direct_engine::EngineRoute>>,
     /// The invalidation bus, so the one place a settled hold is durably
-    /// committed ([`Self::process_refund_obj`]) can emit at the write.
+    /// committed ([`SpendPrep::settle`]) can emit at the write.
     bus: BroadcastSource,
 }
 
@@ -19665,10 +18775,12 @@ pub(crate) struct SpendPrep {
     recovery_timeout: std::time::Duration,
 }
 
-/// One input of a request: the credential it spends, the materials that
-/// mint its successor, and its share of the hold.
-struct SpendInput {
-    cred: db::SpendableCredential,
+/// One credential's spend, sent or about to be: the materials that turn its
+/// refund into its successor credential. Held by the request in flight
+/// ([`SpendInput`]), and read back from the wallet for one that was stranded
+/// ([`Self::from_row`]).
+struct PendingSpend {
+    pre_cred_id: String,
     public_key: PublicKey,
     spend_proof: SpendProof<ACT_L>,
     pre_refund: PreRefund,
@@ -19676,7 +18788,152 @@ struct SpendInput {
     /// [`refund_recovery_key`] of its stored `PreRefund` bytes. Sent with the
     /// spend and with any recovery of it.
     presented: PresentedSpend,
-    pre_cred_id: String,
+    /// The successor's generation.
+    generation: i64,
+}
+
+/// Where a spend's refund is asked for, and where its successor is written.
+struct RefundDoor<'a> {
+    client: &'a crate::transport::Client,
+    base_url: &'a str,
+    db_conn: &'a turso::Connection,
+    params: &'a Params,
+    /// The deadline on one recovery request, over what the client's own
+    /// connections may take.
+    recovery_timeout: std::time::Duration,
+    now: i64,
+}
+
+impl PendingSpend {
+    /// A stranded spend's materials, exactly as they were presented. `None`
+    /// where the stored ones cannot be read.
+    fn from_row(row: &db::SpendingCredentialRow) -> Option<Self> {
+        Some(Self {
+            pre_cred_id: row.pre_credential_id.clone(),
+            public_key: PublicKey::from_cbor(&row.public_key_data).ok()?,
+            spend_proof: SpendProof::<ACT_L>::from_cbor(&row.spend_proof_data).ok()?,
+            pre_refund: PreRefund::from_cbor(&row.pre_refund_data).ok()?,
+            presented: PresentedSpend::new(
+                &hex_decode(&row.issuer_key_id).ok()?,
+                &row.spend_proof_data,
+                &row.pre_refund_data,
+            ),
+            generation: row.generation + 1,
+        })
+    }
+
+    /// Ask the server for this spend's refund, then write its successor and
+    /// return the successor's balance. `spend_until`, when given, is the time
+    /// past which a refund the server still calls provisional is settled on
+    /// ([`recover_refund`]).
+    ///
+    /// **Bounded**: a recovery that does not answer leaves the credential
+    /// `spending` for a later one, exactly as a recovery that failed does,
+    /// rather than holding whatever waits on it for as long as the server
+    /// cares to stall.
+    async fn recover(
+        &self,
+        door: &RefundDoor<'_>,
+        spend_until: Option<i64>,
+    ) -> Result<i64, AppError> {
+        let refund = rt::timeout(
+            door.recovery_timeout + door.client.connection_allowance(),
+            recover_refund(door.client, door.base_url, &self.presented, spend_until),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(AppError::Network {
+                message: "the refund recovery did not answer in time".into(),
+            })
+        })?;
+        self.apply(door, &refund).await
+    }
+
+    /// Write the successor credential a refund object gives, and return its
+    /// balance: decode the refund and verify it against this spend's proof.
+    async fn apply(
+        &self,
+        door: &RefundDoor<'_>,
+        refund: &serde_json::Value,
+    ) -> Result<i64, AppError> {
+        let refund_b64 = refund
+            .get("refund")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| AppError::Credential {
+                message: "missing refund data in response".into(),
+            })?;
+        let refund_key_id = refund
+            .get("issuer_key_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| AppError::Credential {
+                message: "missing issuer_key_id in refund".into(),
+            })?;
+        // A refund is a credential under the spent credential's own key: it is
+        // verified against that key below, and it is stored under that key's id,
+        // never one the response names. A refund naming another key is refused
+        // rather than stored under a label that would misstate when it lapses.
+        let spent_key_id =
+            issuer_key_id_of(
+                &self
+                    .public_key
+                    .to_cbor()
+                    .map_err(|e| AppError::Credential {
+                        message: format!("failed to encode issuer public key: {e}"),
+                    })?,
+            );
+        if refund_key_id != spent_key_id {
+            return Err(AppError::Credential {
+                message: "the refund names a different issuer key from the spent credential's"
+                    .into(),
+            });
+        }
+
+        let refund_cbor = URL_SAFE_NO_PAD
+            .decode(refund_b64)
+            .map_err(|e| AppError::Credential {
+                message: format!("invalid refund base64: {e}"),
+            })?;
+        let refund = Refund::from_cbor(&refund_cbor).map_err(|e| AppError::Credential {
+            message: format!("invalid refund CBOR: {e}"),
+        })?;
+
+        let new_token = self
+            .pre_refund
+            .to_credit_token::<ACT_L>(door.params, &self.spend_proof, &refund, &self.public_key)
+            .map_err(|e| AppError::Credential {
+                message: format!("failed to construct refund credit token: {e:?}"),
+            })?;
+
+        let new_token_cbor = new_token.to_cbor().map_err(|e| AppError::Credential {
+            message: format!("failed to encode new credit token: {e}"),
+        })?;
+        let new_nonce = hex_encode(&new_token.nullifier().to_bytes());
+        let new_credits =
+            scalar_to_credit::<ACT_L>(&new_token.credits()).map_err(|e| AppError::Credential {
+                message: format!("invalid credit amount in refund token: {e}"),
+            })?;
+
+        db::insert_credential(
+            door.db_conn,
+            &new_nonce,
+            &self.pre_cred_id,
+            &spent_key_id,
+            &new_token_cbor,
+            new_credits as i64,
+            self.generation,
+            door.now,
+        )
+        .await?;
+
+        Ok(new_credits as i64)
+    }
+}
+
+/// One input of a request: the credential it spends, the materials that
+/// mint its successor, and its share of the hold.
+struct SpendInput {
+    cred: db::SpendableCredential,
+    pending: PendingSpend,
     /// This input's share of the hold: the whole hold for a lone input, the
     /// credential's whole balance for a drain, the rest for a fill.
     share: u128,
@@ -19692,8 +18949,11 @@ impl SpendPrep {
     /// The `credentials` member's value: one element per input, in input
     /// order.
     pub(crate) fn credentials(&self) -> serde_json::Value {
-        let presented: Vec<&PresentedSpend> =
-            self.inputs.iter().map(|input| &input.presented).collect();
+        let presented: Vec<&PresentedSpend> = self
+            .inputs
+            .iter()
+            .map(|input| &input.pending.presented)
+            .collect();
         PresentedSpend::credentials_of(&presented)
     }
 
@@ -19727,7 +18987,7 @@ impl SpendPrep {
             .inputs
             .iter()
             .filter(|input| input.settled.is_none())
-            .map(|input| input.pre_cred_id.clone())
+            .map(|input| input.pending.pre_cred_id.clone())
             .collect();
         match db::release_unsent_spend(db_conn, &ids).await {
             Ok(_) => {
@@ -19770,6 +19030,14 @@ impl SpendPrep {
     ) -> (usize, Option<AppError>) {
         let inline = inline.and_then(serde_json::Value::as_array);
         let count = self.inputs.len();
+        let door = RefundDoor {
+            client,
+            base_url,
+            db_conn,
+            params: &self.params,
+            recovery_timeout: self.recovery_timeout,
+            now,
+        };
         let was_unsettled = self.inputs.iter().all(|input| input.settled.is_none());
         let mut written = 0;
         let mut first_error = None;
@@ -19777,43 +19045,14 @@ impl SpendPrep {
             if input.settled.is_some() {
                 continue;
             }
-            let refund_obj = match inline {
-                Some(refunds) if refunds.len() == count => Ok(refunds[i].clone()),
+            let applied = match inline {
+                Some(refunds) if refunds.len() == count => {
+                    input.pending.apply(&door, &refunds[i]).await
+                }
                 Some(_) => Err(AppError::Credential {
                     message: "the response's refunds do not answer each input".into(),
                 }),
-                // **Bounded as a stranded hold's recovery is**: a recovery
-                // that does not answer leaves this input `spending` for a later
-                // one, exactly as a recovery that failed does, rather than
-                // holding the request (and what waits on it) for as long as
-                // the server cares to stall.
-                None => rt::timeout(
-                    self.recovery_timeout + client.connection_allowance(),
-                    recover_refund(client, base_url, &input.presented, None),
-                )
-                .await
-                .unwrap_or_else(|_| {
-                    Err(AppError::Network {
-                        message: "the refund recovery did not answer in time".into(),
-                    })
-                }),
-            };
-            let applied = match refund_obj {
-                Ok(refund_obj) => {
-                    process_refund(
-                        &refund_obj,
-                        &self.params,
-                        &input.spend_proof,
-                        &input.pre_refund,
-                        &input.public_key,
-                        db_conn,
-                        &input.pre_cred_id,
-                        input.cred.generation + 1,
-                        now,
-                    )
-                    .await
-                }
-                Err(e) => Err(e),
+                None => input.pending.recover(&door, None).await,
             };
             match applied {
                 Ok(credits) => {
@@ -19998,7 +19237,7 @@ enum MechanicalReportGate {
 }
 
 impl TurnPrep {
-    /// Withdraw the navigation tools this turn attached, falling back to the
+    /// Withdraw the tools this turn attached itself, falling back to the
     /// registry the consumer configured. Idempotent, and a no-op for a turn
     /// that attached none — a consumer's own tools are never dropped.
     ///
@@ -20007,21 +19246,44 @@ impl TurnPrep {
     /// that never had them would send it, so the retry neither promises a
     /// tool it no longer offers nor differs from the request the next turn,
     /// knowing the endpoint refuses them, will send.
-    fn withdraw_auto_tools(&mut self) {
-        if self.auto_tools {
-            self.tools = self.consumer_tools.clone();
-            // The serialized schemas are what `request_body` sends and what
-            // every round's estimate charges, so they must shrink with the
-            // registry — or the "toolless" retry would still advertise (and
-            // hold for) the tools the backend just refused.
-            self.tool_schemas = self.tools.schemas();
-            if let Some(system) = self.toolless_system.take()
-                && let Some(first) = self.messages.first_mut()
-                && first.get("role").and_then(|r| r.as_str()) == Some("system")
-            {
-                first["content"] = serde_json::Value::String(system);
-            }
-            self.auto_tools = false;
+    fn withdraw_turn_tools(&mut self) {
+        let Some(without) = self.context.without_turn_tools.take() else {
+            return;
+        };
+        self.context.tools = without.tools;
+        // The serialized schemas are what `request_body` sends and what every
+        // round's estimate charges, so they must shrink with the registry — or
+        // the "toolless" retry would still advertise (and hold for) the tools
+        // the backend just refused.
+        self.context.tool_schemas = self.context.tools.schemas();
+        if let Some(first) = self.context.messages.first_mut()
+            && first.get("role").and_then(|r| r.as_str()) == Some("system")
+        {
+            first["content"] = serde_json::Value::String(without.system);
+        }
+    }
+
+    /// The turn's result: `content` and `tokens` as written, the holds of every
+    /// request it sent, and the action its answer was written as, if one was.
+    fn result(
+        &self,
+        content: String,
+        tokens: RoundTokens,
+        response_action_id: Option<String>,
+        truncated: bool,
+    ) -> ChatResult {
+        ChatResult {
+            space_id: self.space_id.clone(),
+            content,
+            model: self.model.clone(),
+            input_tokens: tokens.input,
+            output_tokens: tokens.output,
+            reasoning_tokens: tokens.reasoning,
+            credits_charged: self.total_credits as i64,
+            response_action_id,
+            declined: None,
+            truncated,
+            continuable: false,
         }
     }
 
@@ -20037,39 +19299,37 @@ impl TurnPrep {
     /// written ([`keyed_body`]), so this value — which is what the Record keeps
     /// — never holds one. Every other turn's body is exactly what it was before
     /// keys existed.
-    fn request_body(&self, stream: bool) -> serde_json::Value {
+    fn request_body(&self) -> serde_json::Value {
         // The Eidola server forces `include_usage` upstream regardless
         // (accurate refunds depend on it), so the remote request stays
         // minimal — but a local llama-server only reports usage when the
         // client asks.
         self.projected_request_body(
-            stream,
-            stream && self.spend.is_none(),
-            self.max_completion_tokens,
-            self.declared,
+            self.hold.spend.is_none(),
+            self.hold.max_completion_tokens,
+            self.hold.declared,
         )
     }
 
-    /// Build the exact JSON body projected for a round given its streaming
-    /// mode, `stream_options.include_usage` flag, completion ceiling, and
+    /// Build the exact JSON body projected for a round given its
+    /// `stream_options.include_usage` flag, completion ceiling, and
     /// optional cached-prefix declaration. Shared between preflight and wire
     /// send so both read the identical body.
     fn projected_request_body(
         &self,
-        stream: bool,
         include_usage: bool,
         max_completion_tokens: u32,
         declared: Option<eidola_common::engine_protocol::CachedPrefix>,
     ) -> serde_json::Value {
         let mut body = eidola_common::chat_completion_request_body(
             &self.wire_model,
-            &self.messages,
+            &self.context.messages,
             max_completion_tokens,
-            &self.tool_schemas,
-            stream,
+            &self.context.tool_schemas,
+            true,
             include_usage,
             self.cache_scope.as_ref().map(|_| CACHE_KEY_PLACEHOLDER),
-            self.continuation.as_ref().map(|c| c.field),
+            self.context.continuation.as_ref().map(|c| c.field),
         );
         if let Some(prefix) = declared {
             prefix.insert_into(&mut body);
@@ -20077,7 +19337,7 @@ impl TurnPrep {
         if let Some(effort) = self.sent_reasoning_effort() {
             body["reasoning_effort"] = effort;
         }
-        if let Some(seed) = self.seed {
+        if let Some(seed) = self.responder.seed {
             body["seed"] = seed.into();
         }
         body
@@ -20093,7 +19353,7 @@ impl TurnPrep {
         // the reasoning is what is continued. An answer begun with reasoning
         // off should have none to continue; where a server gave some anyway,
         // its continuation is sent without a setting.
-        let continues_reasoning = self.continuation.as_ref().map(|c| c.field)
+        let continues_reasoning = self.context.continuation.as_ref().map(|c| c.field)
             == Some(eidola_common::engine_protocol::ContinueField::ReasoningContent);
         self.reasoning_effort
             .filter(|effort| !(continues_reasoning && *effort == ReasoningEffort::None))
@@ -20129,7 +19389,7 @@ impl TurnPrep {
         let (age, _, point) = match db::prefix_cache_resume(
             &self.db_conn,
             &self.space_id,
-            &self.model_participant_id,
+            &self.responder.participant_id,
         )
         .await
         {
@@ -20164,8 +19424,8 @@ impl TurnPrep {
                 enable_thinking: None,
                 reasoning_effort: effort.as_ref(),
             },
-            &self.tool_schemas,
-            &self.messages,
+            &self.context.tool_schemas,
+            &self.context.messages,
             self.context_length,
         )?;
         let declared = pricing.hold(
@@ -20173,11 +19433,11 @@ impl TurnPrep {
                 cached_tokens: u64::from(prefix.cached_tokens),
                 new_tokens: u64::from(prefix.new_tokens),
             },
-            self.max_completion_tokens,
+            self.hold.max_completion_tokens,
         );
         let counted = pricing.hold(
-            pricing.counted_prompt(&self.messages, &self.tool_schemas),
-            self.max_completion_tokens,
+            pricing.counted_prompt(&self.context.messages, &self.context.tool_schemas),
+            self.hold.max_completion_tokens,
         );
         (declared != 0 && declared < counted).then_some(prefix)
     }
@@ -20220,7 +19480,7 @@ impl TurnPrep {
         if let Err(e) = db::record_prefix_resume(
             &self.db_conn,
             &self.space_id,
-            &self.model_participant_id,
+            &self.responder.participant_id,
             identity,
             point.as_ref(),
         )
@@ -20240,7 +19500,7 @@ impl TurnPrep {
         body: &serde_json::Value,
         text: &str,
     ) -> Option<AppError> {
-        self.declared?;
+        self.hold.declared?;
         let kind = body
             .get("error")
             .and_then(|e| e.get("type"))
@@ -20255,7 +19515,8 @@ impl TurnPrep {
     /// Whether this round's request continues an answer already begun (rather
     /// than reasoning, or nothing), so its content is the rest of that answer.
     fn continues_an_answer(&self) -> bool {
-        self.continuation
+        self.context
+            .continuation
             .as_ref()
             .is_some_and(|c| c.field == ContinueField::Content)
     }
@@ -20267,10 +19528,10 @@ impl TurnPrep {
     /// round that follows replays its call with this text as its narration, as
     /// any tool round does, and the round after that is an ordinary request.
     fn round_text(&mut self, reasoning: &str, content: &str) -> (String, String) {
-        match self.continuation.take() {
+        match self.context.continuation.take() {
             None => (reasoning.to_string(), content.to_string()),
             Some(continuation) => {
-                self.messages.pop();
+                self.context.messages.pop();
                 continuation.extend(reasoning, content)
             }
         }
@@ -20304,7 +19565,7 @@ impl TurnPrep {
         let reported = output_tokens
             .and_then(|t| u64::try_from(t).ok())
             .unwrap_or(0);
-        u64::from(self.max_completion_tokens).max(reported)
+        u64::from(self.hold.max_completion_tokens).max(reported)
     }
 
     /// A known format must allow the request that would resume the answer.
@@ -20350,19 +19611,18 @@ impl TurnPrep {
     ) -> Result<(), AppError> {
         let generated = self.request_generated(tokens.output);
         self.answer.request_ids.extend(exchange.record_id);
-        self.answer.input_tokens = sum_tokens(self.answer.input_tokens, tokens.input);
-        self.answer.output_tokens = sum_tokens(self.answer.output_tokens, tokens.output);
-        self.answer.reasoning_tokens = sum_tokens(self.answer.reasoning_tokens, tokens.reasoning);
-        self.answer.credits += self.charge_credits;
+        self.answer.tokens = self.answer.tokens.plus(tokens);
+        self.answer.credits += self.hold.credits;
         self.answer.generated = self.answer.generated.saturating_add(generated);
         let field = if content.is_empty() {
             ContinueField::ReasoningContent
         } else {
             ContinueField::Content
         };
-        self.messages
+        self.context
+            .messages
             .push(prefix_cache::continuation_message(&reasoning, &content));
-        self.continuation = Some(Continuation {
+        self.context.continuation = Some(Continuation {
             field,
             reasoning,
             content,
@@ -20373,7 +19633,7 @@ impl TurnPrep {
     /// Whether an answer is being carried into a continuation that has not
     /// been answered yet: what a failure of that request must not lose.
     fn carries_answer(&self) -> bool {
-        self.continuation.is_some() && !self.answer.request_ids.is_empty()
+        self.context.continuation.is_some() && !self.answer.request_ids.is_empty()
     }
 
     /// Attach `body` to `request`: as JSON for every turn without a prefix
@@ -20388,7 +19648,7 @@ impl TurnPrep {
         request: crate::transport::RequestBuilder,
         body: &serde_json::Value,
     ) -> crate::transport::RequestBuilder {
-        let body = body_with_spend(body, self.spend.as_ref());
+        let body = body_with_spend(body, self.hold.spend.as_ref());
         if self.cache_scope.is_none() {
             return with_chat_body(request, &body, self.padding());
         }
@@ -20399,90 +19659,31 @@ impl TurnPrep {
             .body(stream)
     }
 
-    /// Apply a response's `refunds` array to the pending spend — writes each
-    /// input's successor credential (element `i` answers input `i`). A no-op
-    /// for local turns (nothing was spent). An error when the array does not
-    /// answer each input, or any input's refund fails to apply; the inputs
-    /// that did settle stay settled.
-    ///
-    /// **A settled input emits `Change::Wallet` at its own write**, inside
-    /// [`SpendPrep::settle`]. Writing a successor is the durable commit — its
-    /// credential leaves `spending` at that instant — and every refund the
-    /// turn applies, inline or recovered, arrives through there. Emitting at the write rather than at each caller
-    /// is what keeps the crate's emit-after-every-durable-commit rule true by
-    /// construction: a caller that forgets (or an exit that returns before its
-    /// own emit could run) cannot leave subscribers showing a credential as
-    /// spending when it is not.
-    async fn process_refund_obj(&mut self, refunds: &serde_json::Value) -> Result<(), AppError> {
-        self.settle_spend(Some(refunds)).await
-    }
-
-    /// Best-effort refund recovery via `/v1/credentials/refund`, input by
-    /// input. Returns whether every input is now settled — the `Wallet`
-    /// emission for a written successor is [`SpendPrep::settle`]'s, so a
-    /// caller reads this only to decide its own control flow, never to decide
-    /// whether to emit. Always `false` for local turns — there is no spend to
-    /// recover.
-    async fn try_refund_recovery(&mut self) -> bool {
-        if self.spend.is_none() {
-            return false;
-        }
-        self.settle_spend(None).await.is_ok()
-    }
-
     /// Settle the hold of a request whose send failed: **released at no cost
     /// when the request never left** ([`SpendPrep::release_unsent`]), and
     /// otherwise recovered, since the server may have received it. A release
     /// that fails to commit falls back to recovery.
     async fn settle_failed_send(&mut self, never_left: bool) {
-        if never_left && let Some(spend) = self.spend.take() {
+        if never_left && let Some(spend) = self.hold.spend.take() {
             match spend.release_unsent(&self.db_conn, &self.bus).await {
                 Ok(()) => {
                     // A released hold charged nothing, so it is no part of
                     // what the turn reports it was charged.
-                    self.total_credits = self.total_credits.saturating_sub(self.charge_credits);
-                    self.charge_credits = 0;
+                    self.total_credits = self.total_credits.saturating_sub(self.hold.credits);
+                    self.hold.credits = 0;
                     return;
                 }
                 Err((spend, e)) => {
                     eprintln!("warning: an unsent request's hold was not released: {e}");
-                    self.spend = Some(spend);
+                    self.hold.spend = Some(spend);
                 }
             }
         }
-        let _ = self.try_refund_recovery().await;
-    }
-
-    /// [`SpendPrep::settle`] for this turn's spend, which emits
-    /// `Change::Wallet` at each successor it writes. `Ok` once every input is
-    /// settled.
-    async fn settle_spend(&mut self, inline: Option<&serde_json::Value>) -> Result<(), AppError> {
-        let client = self.client();
-        let Some(spend) = self.spend.as_mut() else {
-            return Ok(());
-        };
-        let (_, error) = spend
-            .settle(
-                &client,
-                &self.base_url,
-                &self.db_conn,
-                &self.bus,
-                inline,
-                self.now,
-            )
-            .await;
-        match error {
-            Some(e) => Err(e),
-            None if spend.all_settled() => Ok(()),
-            None => Err(AppError::Credential {
-                message: "a spend's input is not settled".into(),
-            }),
-        }
+        self.settle(None).await;
     }
 
     /// Build `request`, tagged for the Record with the turn's backend and
-    /// credential, then send it — the one door both transports send a round
-    /// through.
+    /// credential, then send it — the one door a round is sent through.
     ///
     /// **It is also where the turn's client is chosen for the request**
     /// ([`Self::ready_client`]), so no request of a turn goes out on a client
@@ -20606,28 +19807,44 @@ impl TurnPrep {
     /// [`Inner::begin_next_round`]'s last-chance attempt and a later recovery
     /// ([`Inner::recover_stranded_spends`]).
     ///
-    /// Returns whether every input is settled; the `Wallet` emission is
-    /// [`SpendPrep::settle`]'s. A no-op for a turn with no spend.
+    /// `inline` is a response's `refunds` array, whose element `i` answers
+    /// input `i`. Returns whether every input is settled: `false` for a turn
+    /// with no spend, which has none.
+    ///
+    /// **A settled input emits `Change::Wallet` at its own write**, inside
+    /// [`SpendPrep::settle`]: writing a successor is the durable commit, its
+    /// credential leaves `spending` at that instant, and an exit that returns
+    /// before an emission of its own cannot leave subscribers showing a
+    /// credential as spending when it is not.
     async fn settle(&mut self, inline: Option<&serde_json::Value>) -> bool {
-        if self.spend.is_none() {
+        let client = self.client();
+        let Some(spend) = self.hold.spend.as_mut() else {
             return false;
+        };
+        let (_, error) = spend
+            .settle(
+                &client,
+                &self.base_url,
+                &self.db_conn,
+                &self.bus,
+                inline,
+                self.now,
+            )
+            .await;
+        if let (Some(e), Some(_)) = (error, inline) {
+            eprintln!("warning: a turn's in-band refund failed to apply: {e}");
         }
-        match self.settle_spend(inline).await {
-            Ok(()) => true,
-            Err(e) => {
-                if inline.is_some() {
-                    eprintln!("warning: a turn's in-band refund failed to apply: {e}");
-                }
-                false
-            }
-        }
+        spend.all_settled()
     }
 
     /// The nonce of the spending credential, if this turn carries a spend.
     /// Recorded on the round's request row; `None` keeps local turns honest
     /// in the Record.
     fn credential_nonce(&self) -> Option<String> {
-        self.spend.as_ref().map(|s| s.first_nonce().to_string())
+        self.hold
+            .spend
+            .as_ref()
+            .map(|s| s.first_nonce().to_string())
     }
 
     /// State this app's own verdict on a round's recorded exchange
@@ -20654,26 +19871,21 @@ impl TurnPrep {
     /// latest recorded hash with what the tag names now). The first hash
     /// ever recorded moves nothing a notice reads, and neither does a
     /// continuation's, which that read skips.
-    async fn record_resolved_hash(
-        &mut self,
-        action_id: &str,
-        answered: bool,
-    ) -> Result<(), AppError> {
+    async fn record_resolved_hash(&mut self, action_id: &str) -> Result<(), AppError> {
         let Some(sha256) = self.resolved_sha256.clone() else {
             return Ok(());
         };
         let previous = db::last_model_sha256(
             &self.db_conn,
             &self.space_id,
-            &self.model_participant_id,
+            &self.responder.participant_id,
             &self.model,
         )
         .await?;
         db::set_action_model_sha256(&self.db_conn, action_id, Some(&sha256)).await?;
-        // A failed generation records which weights erred, and moves no
-        // notice: it is not an answer (`db::last_model_sha256`). Nor does a
-        // continuation, pinned to the weights of the answer it continues.
-        if answered && !self.continues && previous.is_some_and(|p| p != sha256) {
+        // A continuation is pinned to the weights of the answer it continues,
+        // and moves no notice.
+        if !self.continues && previous.is_some_and(|p| p != sha256) {
             self.weights_moved = true;
         }
         Ok(())
@@ -20723,32 +19935,21 @@ impl TurnPrep {
         output_tokens: Option<i64>,
         record_id: Option<String>,
     ) -> Result<String, AppError> {
-        db::begin_write(&self.db_conn).await?;
-        let written = self
-            .persist_tool_call_action_body(
+        let conn = self.db_conn.clone();
+        let id = db::write_tx(
+            &conn,
+            self.persist_tool_call_action_body(
                 calls,
                 reasoning,
                 content,
                 input_tokens,
                 output_tokens,
                 record_id,
-            )
-            .await;
-        match written {
-            Ok(id) => {
-                self.db_conn
-                    .execute("COMMIT", ())
-                    .await
-                    .map_err(AppError::db)?;
-                self.announce_moved_weights();
-                Ok(id)
-            }
-            Err(e) => {
-                // Best-effort rollback; propagate the original error regardless.
-                let _ = self.db_conn.execute("ROLLBACK", ()).await;
-                Err(e)
-            }
-        }
+            ),
+        )
+        .await?;
+        self.announce_moved_weights();
+        Ok(id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -20769,30 +19970,31 @@ impl TurnPrep {
             &self.db_conn,
             &db::ActionEntry {
                 id: action_id.clone(),
-                space_id: self.space_id.clone(),
-                // The requesting agent authors its own tool calls.
-                participant_id: self.model_participant_id.clone(),
-                item_id: Uuid::now_v7().to_string(),
-                supersedes_action_id: None,
-                action_type: "tool_call".to_string(),
-                status: "complete".to_string(),
                 intent: self.action_intent(),
-                model: Some(self.model.clone()),
-                input_tokens: sum_tokens(answer.input_tokens, input_tokens),
-                output_tokens: sum_tokens(answer.output_tokens, output_tokens),
-                // This round's own holds — each round is a separate priced
-                // request, so each round's action carries its own charge.
-                credits_consumed: self
-                    .spend
-                    .as_ref()
-                    .map(|_| (answer.credits + self.charge_credits) as i64),
-                truncated: false,
-                resumable: false,
-                created_at: now_ms(),
+                generation: Some(db::Generation {
+                    model: self.model.clone(),
+                    input_tokens: sum_tokens(answer.tokens.input, input_tokens),
+                    output_tokens: sum_tokens(answer.tokens.output, output_tokens),
+                    // This round's own holds — each round is a separate priced
+                    // request, so each round's action carries its own charge.
+                    credits_consumed: self
+                        .hold
+                        .spend
+                        .as_ref()
+                        .map(|_| (answer.credits + self.hold.credits) as i64),
+                    ending: db::Ending::Finished,
+                }),
+                // The requesting agent authors its own tool calls.
+                ..db::ActionEntry::new(
+                    ActionType::ToolCall,
+                    self.space_id.clone(),
+                    self.responder.participant_id.clone(),
+                    now_ms(),
+                )
             },
         )
         .await?;
-        self.record_resolved_hash(&action_id, true).await?;
+        self.record_resolved_hash(&action_id).await?;
         if let Some(ref ante) = self.trace_reply_to {
             db::insert_action_antecedent(&self.db_conn, &action_id, ante, 0, "reply").await?;
         }
@@ -20853,22 +20055,8 @@ impl TurnPrep {
         &mut self,
         outcomes: &[ToolOutcome],
     ) -> Result<String, AppError> {
-        db::begin_write(&self.db_conn).await?;
-        let written = self.persist_tool_result_action_body(outcomes).await;
-        match written {
-            Ok(id) => {
-                self.db_conn
-                    .execute("COMMIT", ())
-                    .await
-                    .map_err(AppError::db)?;
-                Ok(id)
-            }
-            Err(e) => {
-                // Best-effort rollback; propagate the original error regardless.
-                let _ = self.db_conn.execute("ROLLBACK", ()).await;
-                Err(e)
-            }
-        }
+        let conn = self.db_conn.clone();
+        db::write_tx(&conn, self.persist_tool_result_action_body(outcomes)).await
     }
 
     async fn persist_tool_result_action_body(
@@ -20877,34 +20065,27 @@ impl TurnPrep {
     ) -> Result<String, AppError> {
         let action_id = Uuid::now_v7().to_string();
         let status = if outcomes.iter().all(|o| o.ok) {
-            "complete"
+            ActionStatus::Complete
         } else {
-            "error"
+            ActionStatus::Error
         };
         db::insert_action(
             &self.db_conn,
             &db::ActionEntry {
                 id: action_id.clone(),
-                space_id: self.space_id.clone(),
-                // Recorded against the agent the results are for: the harness
-                // is not a participant, and an action must be authored by a
-                // global or space-owned participant (the pinned composite
-                // echo). The `tool_result` action type is what marks it as
-                // harness work rather than the agent's own words.
-                participant_id: self.model_participant_id.clone(),
                 item_id: Uuid::now_v7().to_string(),
-                supersedes_action_id: None,
-                action_type: "tool_result".to_string(),
-                status: status.to_string(),
-                intent: None,
-                model: None,
-                input_tokens: None,
-                output_tokens: None,
-                // Tools run locally — no inference was purchased.
-                credits_consumed: None,
-                truncated: false,
-                resumable: false,
-                created_at: now_ms(),
+                status,
+                ..db::ActionEntry::new(
+                    ActionType::ToolResult,
+                    self.space_id.clone(),
+                    // Recorded against the agent the results are for: the harness
+                    // is not a participant, and an action must be authored by a
+                    // global or space-owned participant (the pinned composite
+                    // echo). The `tool_result` action type is what marks it as
+                    // harness work rather than the agent's own words.
+                    self.responder.participant_id.clone(),
+                    now_ms(),
+                )
             },
         )
         .await?;
@@ -20956,9 +20137,10 @@ impl TurnPrep {
                 eidola_common::chat_request::UnknownMember::Drop,
             );
         }
-        self.messages.push(assistant);
+        self.context.messages.push(assistant);
         for outcome in outcomes {
-            self.messages
+            self.context
+                .messages
                 .push(tool_result_message(&outcome.call_id, &outcome.content));
         }
     }
@@ -20966,7 +20148,7 @@ impl TurnPrep {
     /// Persist the agent's decline as a `decision` action (see [`decline`]).
     ///
     /// Threading is deliberately different from the tool trace: a decision is
-    /// *about the post it declines*, so it hangs off `inf_reply_to` — the
+    /// *about the post it declines*, so it hangs off `attach.reply_to` — the
     /// antecedent the suppressed inference would have had — not off the trace
     /// chain. It carries the responding agent's model (what decided) but no
     /// tokens or credits: those belong to the round's `tool_call` action, which
@@ -20988,22 +20170,8 @@ impl TurnPrep {
     /// visible in the Record, invisible as a post. Rendering it as "saw this,
     /// declined" is a GUI follow-up, not something the write side decides.
     async fn persist_decision(&mut self, reason: &str) -> Result<String, AppError> {
-        db::begin_write(&self.db_conn).await?;
-        let written = self.persist_decision_body(reason).await;
-        match written {
-            Ok(id) => {
-                self.db_conn
-                    .execute("COMMIT", ())
-                    .await
-                    .map_err(AppError::db)?;
-                Ok(id)
-            }
-            Err(e) => {
-                // Best-effort rollback; propagate the original error regardless.
-                let _ = self.db_conn.execute("ROLLBACK", ()).await;
-                Err(e)
-            }
-        }
+        let conn = self.db_conn.clone();
+        db::write_tx(&conn, self.persist_decision_body(reason)).await
     }
 
     async fn persist_decision_body(&mut self, reason: &str) -> Result<String, AppError> {
@@ -21012,24 +20180,22 @@ impl TurnPrep {
             &self.db_conn,
             &db::ActionEntry {
                 id: action_id.clone(),
-                space_id: self.space_id.clone(),
-                participant_id: self.model_participant_id.clone(),
                 item_id: Uuid::now_v7().to_string(),
-                supersedes_action_id: None,
-                action_type: "decision".to_string(),
-                status: "complete".to_string(),
                 intent: Some("decline".to_string()),
-                model: Some(self.model.clone()),
-                input_tokens: None,
-                output_tokens: None,
-                credits_consumed: None,
-                truncated: false,
-                resumable: false,
-                created_at: now_ms(),
+                generation: Some(db::Generation {
+                    model: self.model.clone(),
+                    ..db::Generation::default()
+                }),
+                ..db::ActionEntry::new(
+                    ActionType::Decision,
+                    self.space_id.clone(),
+                    self.responder.participant_id.clone(),
+                    now_ms(),
+                )
             },
         )
         .await?;
-        if let Some(ref ante) = self.inf_reply_to {
+        if let Some(ref ante) = self.attach.reply_to {
             db::insert_action_antecedent(&self.db_conn, &action_id, ante, 0, "reply").await?;
         }
         if let Some(root) = self.trace_action_ids.first() {
@@ -21065,8 +20231,7 @@ impl TurnPrep {
     /// the caller (they differ per exit point; see the table in `tests/bus.rs`).
     ///
     /// `reasoning` is the model's own "thinking" output, when the upstream
-    /// emitted any (streaming `delta.reasoning_content` / `delta.reasoning`,
-    /// or the blocking response's `message.reasoning_content` / `.reasoning`).
+    /// emitted any (`delta.reasoning_content` / `delta.reasoning`).
     /// It is written as a `thinking` content block **before** the `text` block
     /// — so the disclosure survives a reload instead of dying with the
     /// process — and is deliberately excluded from every context query
@@ -21095,43 +20260,21 @@ impl TurnPrep {
     #[allow(clippy::too_many_arguments)]
     async fn persist_turn(
         &mut self,
-        action_status: &str,
         truncated: bool,
         resumable: bool,
-        input_tokens: Option<i64>,
-        output_tokens: Option<i64>,
+        tokens: RoundTokens,
         reasoning: &str,
         content: &str,
         exchange: Option<Exchange>,
     ) -> Result<Option<String>, AppError> {
-        db::begin_write(&self.db_conn).await?;
-        let persisted = self
-            .persist_turn_body(
-                action_status,
-                truncated,
-                resumable,
-                input_tokens,
-                output_tokens,
-                reasoning,
-                content,
-                exchange,
-            )
-            .await;
-        match persisted {
-            Ok(id) => {
-                self.db_conn
-                    .execute("COMMIT", ())
-                    .await
-                    .map_err(AppError::db)?;
-                self.announce_moved_weights();
-                Ok(id)
-            }
-            Err(e) => {
-                // Best-effort rollback; propagate the original error regardless.
-                let _ = self.db_conn.execute("ROLLBACK", ()).await;
-                Err(e)
-            }
-        }
+        let conn = self.db_conn.clone();
+        let id = db::write_tx(
+            &conn,
+            self.persist_turn_body(truncated, resumable, tokens, reasoning, content, exchange),
+        )
+        .await?;
+        self.announce_moved_weights();
+        Ok(id)
     }
 
     /// Whether this mechanical report may still be written. Called inside the
@@ -21148,7 +20291,7 @@ impl TurnPrep {
         {
             return Ok(MechanicalReportGate::Closed);
         }
-        for attached in &self.attached_references {
+        for attached in &self.context.attached {
             if attached.origin != AttachmentOrigin::Authored {
                 continue;
             }
@@ -21158,7 +20301,7 @@ impl TurnPrep {
                 return Ok(MechanicalReportGate::Stale);
             }
         }
-        if let Some(target) = &self.inf_reply_to {
+        if let Some(target) = &self.attach.reply_to {
             let tip = db::visible_tip_of_action(&self.db_conn, target).await?;
             if tip.as_deref() != Some(target.as_str()) {
                 return Ok(MechanicalReportGate::Stale);
@@ -21170,11 +20313,9 @@ impl TurnPrep {
     #[allow(clippy::too_many_arguments)]
     async fn persist_turn_body(
         &mut self,
-        action_status: &str,
         truncated: bool,
         resumable: bool,
-        input_tokens: Option<i64>,
-        output_tokens: Option<i64>,
+        tokens: RoundTokens,
         reasoning: &str,
         content: &str,
         exchange: Option<Exchange>,
@@ -21194,7 +20335,7 @@ impl TurnPrep {
         // their tokens, which it also reports).
         let answer = std::mem::take(&mut self.answer);
         let this_credits = if exchange.is_some() {
-            self.charge_credits
+            self.hold.credits
         } else {
             0
         };
@@ -21203,37 +20344,45 @@ impl TurnPrep {
             &self.db_conn,
             &db::ActionEntry {
                 id: inference_action_id.clone(),
-                space_id: self.space_id.clone(),
-                participant_id: self.model_participant_id.clone(),
-                item_id: self.inf_item_id.clone(),
-                supersedes_action_id: self.inf_supersedes.clone(),
-                action_type: "inference".to_string(),
-                status: action_status.to_string(),
+                item_id: self.attach.item_id.clone(),
+                supersedes_action_id: self.attach.supersedes.clone(),
                 intent: self.action_intent(),
-                model: Some(self.model.clone()),
-                input_tokens,
-                output_tokens,
-                // A turn that bills nothing records no charge (`None`), not a
-                // fake zero. Asked of the pricing rather than of the spend in
-                // hand: an answer written as it stood after its continuation
-                // never left holds no spend (the unsent hold was released),
-                // and its earlier requests were still paid.
-                credits_consumed: self
-                    .remote_pricing
-                    .map(|_| (answer.credits + this_credits) as i64),
-                truncated,
-                // Never offer a continuation that paid prompt preflight
-                // would refuse. Direct engines decide for themselves.
-                resumable: truncated
-                    && resumable
-                    && (self.remote_pricing.is_none() || self.format_allows_continuation()),
-                created_at: now_ms(),
+                generation: Some(db::Generation {
+                    model: self.model.clone(),
+                    input_tokens: tokens.input,
+                    output_tokens: tokens.output,
+                    // A turn that bills nothing records no charge (`None`), not
+                    // a fake zero. Asked of the pricing rather than of the
+                    // spend in hand: an answer written as it stood after its
+                    // continuation never left holds no spend (the unsent hold
+                    // was released), and its earlier requests were still paid.
+                    credits_consumed: self
+                        .remote_pricing
+                        .map(|_| (answer.credits + this_credits) as i64),
+                    ending: if truncated {
+                        db::Ending::Truncated {
+                            // Never offer a continuation that paid prompt
+                            // preflight would refuse. Direct engines decide
+                            // for themselves.
+                            resumable: resumable
+                                && (self.remote_pricing.is_none()
+                                    || self.format_allows_continuation()),
+                        }
+                    } else {
+                        db::Ending::Finished
+                    },
+                }),
+                ..db::ActionEntry::new(
+                    ActionType::Inference,
+                    self.space_id.clone(),
+                    self.responder.participant_id.clone(),
+                    now_ms(),
+                )
             },
         )
         .await?;
-        self.record_resolved_hash(&inference_action_id, action_status != "error")
-            .await?;
-        if let Some(ref ante) = self.inf_reply_to {
+        self.record_resolved_hash(&inference_action_id).await?;
+        if let Some(ref ante) = self.attach.reply_to {
             db::insert_action_antecedent(&self.db_conn, &inference_action_id, ante, 0, "reply")
                 .await?;
         }
@@ -21245,7 +20394,7 @@ impl TurnPrep {
         // no longer name the visible generations the model was shown. A turn
         // that ends without an inference (a decline, the round cap) writes
         // none of them, because there is no post for a quote to hang on.
-        for attached in &self.attached_references {
+        for attached in &self.context.attached {
             db::insert_reference_antecedent(
                 &self.db_conn,
                 &inference_action_id,
@@ -21255,6 +20404,7 @@ impl TurnPrep {
                 attached.spec.range_start,
                 attached.spec.range_end,
                 attached.spec.annotation.as_deref(),
+                attached.delegation_end,
             )
             .await?;
         }
@@ -21270,19 +20420,19 @@ impl TurnPrep {
             &context_assembly_id,
             &inference_action_id,
             None,
-            input_tokens,
+            tokens.input,
             false,
             now_ms(),
         )
         .await?;
 
-        let mut fed_ids: Vec<String> = self.context_action_ids.clone();
+        let mut fed_ids: Vec<String> = self.context.action_ids.clone();
         // A tool loop's own rounds were fed upstream too (as the in-flight
         // assistant/`tool` messages), so they belong in the assembly record —
         // "exactly the actions fed into this inference" stays literally true.
         if !self.trace_action_ids.is_empty() {
             let mut fed_id_set: std::collections::HashSet<&str> =
-                self.context_action_ids.iter().map(String::as_str).collect();
+                self.context.action_ids.iter().map(String::as_str).collect();
             for id in &self.trace_action_ids {
                 if fed_id_set.insert(id.as_str()) {
                     fed_ids.push(id.clone());
@@ -21338,89 +20488,6 @@ impl TurnPrep {
 // ============================================================================
 // Refund processing helpers
 // ============================================================================
-
-/// Apply a refund object to one pending input: decode + verify the refund
-/// against the input's spend proof and write the successor credential,
-/// returning its balance. Called from `SpendPrep::settle` (live requests)
-/// and from the startup wallet recovery (which reconstructs the spend
-/// materials from persisted rows — which is why this stays a free function
-/// taking them piecewise).
-#[allow(clippy::too_many_arguments)]
-async fn process_refund(
-    refund_obj: &serde_json::Value,
-    params: &Params,
-    spend_proof: &SpendProof<ACT_L>,
-    pre_refund: &PreRefund,
-    public_key: &PublicKey,
-    db_conn: &turso::Connection,
-    pre_cred_id: &str,
-    generation: i64,
-    now: i64,
-) -> Result<i64, AppError> {
-    let refund_b64 = refund_obj
-        .get("refund")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| AppError::Credential {
-            message: "missing refund data in response".into(),
-        })?;
-    let refund_key_id = refund_obj
-        .get("issuer_key_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| AppError::Credential {
-            message: "missing issuer_key_id in refund".into(),
-        })?;
-    // A refund is a credential under the spent credential's own key: it is
-    // verified against that key below, and it is stored under that key's id,
-    // never one the response names. A refund naming another key is refused
-    // rather than stored under a label that would misstate when it lapses.
-    let spent_key_id =
-        issuer_key_id_of(&public_key.to_cbor().map_err(|e| AppError::Credential {
-            message: format!("failed to encode issuer public key: {e}"),
-        })?);
-    if refund_key_id != spent_key_id {
-        return Err(AppError::Credential {
-            message: "the refund names a different issuer key from the spent credential's".into(),
-        });
-    }
-
-    let refund_cbor = URL_SAFE_NO_PAD
-        .decode(refund_b64)
-        .map_err(|e| AppError::Credential {
-            message: format!("invalid refund base64: {e}"),
-        })?;
-    let refund = Refund::from_cbor(&refund_cbor).map_err(|e| AppError::Credential {
-        message: format!("invalid refund CBOR: {e}"),
-    })?;
-
-    let new_token = pre_refund
-        .to_credit_token::<ACT_L>(params, spend_proof, &refund, public_key)
-        .map_err(|e| AppError::Credential {
-            message: format!("failed to construct refund credit token: {e:?}"),
-        })?;
-
-    let new_token_cbor = new_token.to_cbor().map_err(|e| AppError::Credential {
-        message: format!("failed to encode new credit token: {e}"),
-    })?;
-    let new_nonce = hex_encode(&new_token.nullifier().to_bytes());
-    let new_credits =
-        scalar_to_credit::<ACT_L>(&new_token.credits()).map_err(|e| AppError::Credential {
-            message: format!("invalid credit amount in refund token: {e}"),
-        })?;
-
-    db::insert_credential(
-        db_conn,
-        &new_nonce,
-        pre_cred_id,
-        &spent_key_id,
-        &new_token_cbor,
-        new_credits as i64,
-        generation,
-        now,
-    )
-    .await?;
-
-    Ok(new_credits as i64)
-}
 
 /// Attempt to recover a refund token from the server via
 /// `POST /v1/credentials/refund`. Returns the refund JSON object
@@ -21703,37 +20770,6 @@ fn tool_input(arguments: &str) -> Result<serde_json::Value, String> {
     }
 }
 
-/// Read a `tool_calls` value into calls, distinguishing the three shapes that
-/// matter.
-///
-/// * **Absent or `null`** ⇒ no tool round. `null` is deliberately tolerated:
-///   plenty of OpenAI-compatible servers always emit the key and spell "none"
-///   as `null`, and rejecting that would break every turn against them.
-/// * **An array** (possibly empty) ⇒ those calls; empty is likewise no round.
-/// * **More than [`tools::MAX_CALLS_PER_ROUND`] calls** ⇒ [`AppError::ToolLoop`],
-///   before any is parsed.
-/// * **Anything else** ⇒ [`AppError::ToolLoop`]. A present, non-null,
-///   non-array value is *structurally unusable* — there is no call to execute
-///   and none that could be written as a `tool_use` block — so it takes the
-///   same honest exit as a call with no id. Reading it as "the model requested
-///   no tools" would persist an often-empty completion as a successful answer,
-///   which is exactly the silent truncation the loop promises never to do.
-fn read_tool_calls(value: Option<&serde_json::Value>) -> Result<Vec<ParsedToolCall>, AppError> {
-    match value {
-        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
-        Some(serde_json::Value::Array(arr)) if arr.len() > tools::MAX_CALLS_PER_ROUND => {
-            Err(too_many_tool_calls())
-        }
-        Some(serde_json::Value::Array(arr)) => arr.iter().map(parse_tool_call).collect(),
-        Some(other) => Err(AppError::ToolLoop {
-            message: format!(
-                "the model returned a `tool_calls` value that is not an array ({})",
-                json_type_name(other)
-            ),
-        }),
-    }
-}
-
 /// The refusal of a round that requested more than
 /// [`tools::MAX_CALLS_PER_ROUND`] tool calls.
 fn too_many_tool_calls() -> AppError {
@@ -21743,13 +20779,6 @@ fn too_many_tool_calls() -> AppError {
             tools::MAX_CALLS_PER_ROUND
         ),
     }
-}
-
-/// Read the `tool_calls` off a blocking response's `message` object.
-fn parse_tool_calls_blocking(
-    message: Option<&serde_json::Value>,
-) -> Result<Vec<ParsedToolCall>, AppError> {
-    read_tool_calls(message.and_then(|m| m.get("tool_calls")))
 }
 
 /// The JSON type of a value, for honest error messages.
@@ -22919,7 +21948,10 @@ impl ReferenceEntry {
         Self {
             ordinal: row.ordinal,
             target,
-            annotation: subspace_driver::annotation_for_model(row.annotation.as_deref()),
+            annotation: subspace_driver::note_for_model(
+                row.delegation_end,
+                row.annotation.as_deref(),
+            ),
             body,
         }
     }
@@ -22949,13 +21981,10 @@ impl ReferenceEntry {
         Self {
             ordinal: reference.ordinal,
             target,
-            // A `PostReference` has already split the two apart, so the note is
-            // the note and the ending is typed — and both render the same way
-            // they would off the raw column.
-            annotation: match reference.delegation_end {
-                Some(end) => Some(end.describe()),
-                None => reference.annotation.clone(),
-            },
+            annotation: subspace_driver::note_for_model(
+                reference.delegation_end,
+                reference.annotation.as_deref(),
+            ),
             body,
         }
     }
@@ -23277,7 +22306,7 @@ fn relabel_from_members(rows: &mut [db::SpaceActionRow], members: &[db::Effectiv
             .iter()
             .find(|m| m.participant_id == row.participant_id)
         {
-            row.participant_label.clone_from(&m.label);
+            row.participant_label.clone_from(&m.persona.label);
         }
     }
 }
@@ -23353,8 +22382,8 @@ fn render_roster(members: &[db::EffectiveParticipantRow], responder_id: &str) ->
         };
         out.push_str(&format!(
             "- {} — {}{you}\n",
-            quoted_label(&m.label),
-            one_line(&m.kind)
+            quoted_label(&m.persona.label),
+            m.kind
         ));
     }
     out.push('\n');
@@ -23921,7 +22950,7 @@ async fn continuation_basis(
         return Ok(None);
     };
     let kind = backend_kind_of(conn, &backends::parse_model_ref(&model).backend_id).await?;
-    if source.action_type != "inference"
+    if source.action_type != ActionType::Inference
         || !source.truncated
         || !source.resumable
         || !can_continue(Some(&model), |_| kind)
@@ -23933,8 +22962,9 @@ async fn continuation_basis(
         .iter()
         .find(|m| m.participant_id == source.participant_id)
         .is_some_and(|m| {
-            m.kind == "agent"
-                && m.model_ref
+            m.kind == ParticipantKind::Agent
+                && m.persona
+                    .model_ref
                     .as_deref()
                     .map(str::trim)
                     .filter(|r| !r.is_empty())
@@ -24459,7 +23489,7 @@ fn render_messages(
     let mut current_action_id: Option<&str> = None;
 
     for row in action_rows {
-        if !db::is_post_action_type(&row.action_type) {
+        if !row.action_type.is_post() {
             continue; // skip tool_call, tool_result, etc. for now
         }
         let role = match responder_participant_id {
@@ -24478,22 +23508,22 @@ fn render_messages(
             // more brief. As `user` it is what it always was to every other
             // participant: the request. Nothing is misattributed — the message
             // header still names its author.
-            Some(_) if row.action_type == db::BRIEF_ACTION_TYPE => "user",
+            Some(_) if row.action_type == ActionType::Brief => PostRole::User,
             Some(responder) => {
                 if row.participant_id == responder {
-                    "assistant"
+                    PostRole::Assistant
                 } else {
-                    "user"
+                    PostRole::User
                 }
             }
             // Display/legacy: by action type. An agent's post is its own
             // words whether it inferred them or authored them directly (a
             // sub-space brief), and there is no responder here to ask.
             None => {
-                if db::is_agent_post_action_type(&row.action_type) {
-                    "assistant"
+                if row.action_type.is_agent_post() {
+                    PostRole::Assistant
                 } else {
-                    "user"
+                    PostRole::User
                 }
             }
         };
@@ -24514,13 +23544,7 @@ fn render_messages(
             } else {
                 text.to_string()
             };
-            messages.push((
-                row.action_id.clone(),
-                SpaceMessage {
-                    role: role.to_string(),
-                    content,
-                },
-            ));
+            messages.push((row.action_id.clone(), SpaceMessage { role, content }));
         }
     }
 
@@ -24614,7 +23638,7 @@ fn assemble_context_messages(
                 context_action_ids.push(trace_id);
             }
         }
-        messages.push(serde_json::json!({"role": m.role, "content": m.content}));
+        messages.push(serde_json::json!({"role": m.role.as_str(), "content": m.content}));
         // The assembly is keyed by action, so an id is recorded once even
         // if it somehow rendered twice (the position sequence is the
         // record's own ordering, not a message count).
@@ -24673,8 +23697,8 @@ fn trace_messages(
         if !seen.insert(action_id.to_string()) {
             continue;
         }
-        match group[0].action_type.as_str() {
-            "tool_call" => {
+        match group[0].action_type {
+            ActionType::ToolCall => {
                 let calls: Vec<serde_json::Value> = group
                     .iter()
                     .filter(|b| b.block_type == "tool_use")
@@ -24701,7 +23725,7 @@ fn trace_messages(
                     .collect();
                 messages.push(narrated_tool_call_message(calls, &narration));
             }
-            "tool_result" => {
+            ActionType::ToolResult => {
                 for b in group.iter().filter(|b| b.block_type == "tool_result") {
                     messages.push(tool_result_message(
                         b.tool_call_id.as_deref().unwrap_or_default(),
@@ -24795,7 +23819,7 @@ fn build_post_tree(data: db::SpaceTreeData) -> Vec<PostNode> {
             // existence is public), but the passage is withheld — this feeds
             // the footnote rail *and* `read_post`'s quote list, which is a
             // model-facing surface.
-            let quotable = db::is_post_action_type(&e.antecedent_action_type)
+            let quotable = e.antecedent_action_type.is_post()
                 && e.block_type.as_deref() == Some(db::QUOTABLE_BLOCK_TYPE);
             let snippet = match (e.range_start, e.range_end, e.block_text.as_deref()) {
                 (Some(rs), Some(re), Some(text)) if quotable => {
@@ -24812,16 +23836,8 @@ fn build_post_tree(data: db::SpaceTreeData) -> Vec<PostNode> {
                     content_block_id: e.content_block_id,
                     range_start: e.range_start,
                     range_end: e.range_end,
-                    // The one place the stored column is split into the two
-                    // things it can be, so no reader downstream has to know
-                    // that it can be either.
-                    delegation_end: e
-                        .annotation
-                        .as_deref()
-                        .and_then(subspace_driver::DelegationEnd::parse),
-                    annotation: e
-                        .annotation
-                        .filter(|a| subspace_driver::DelegationEnd::parse(a).is_none()),
+                    annotation: e.annotation,
+                    delegation_end: e.delegation_end,
                     snippet,
                     antecedent_author_label: e.antecedent_author_label,
                     antecedent_author_kind: e.antecedent_author_kind,
@@ -24877,10 +23893,10 @@ fn build_post_tree(data: db::SpaceTreeData) -> Vec<PostNode> {
             item_id: row.item_id.clone(),
             parent_action_id: reply_parent.get(&action_id).cloned(),
             participant: PostParticipant {
-                kind: row.participant_kind.clone(),
+                kind: row.participant_kind,
                 label: row.participant_label.clone(),
             },
-            action_type: row.action_type.clone(),
+            action_type: row.action_type,
             generation: row.generation,
             generation_count: row.generation + 1,
             is_current: true,
@@ -24889,7 +23905,9 @@ fn build_post_tree(data: db::SpaceTreeData) -> Vec<PostNode> {
             truncated: row.truncated,
             // A candidate only: which backend wrote it, and everything else
             // that decides, is the door's (`continuation_basis`).
-            continuable: row.truncated && row.action_type == "inference" && row.model.is_some(),
+            continuable: row.truncated
+                && row.action_type == ActionType::Inference
+                && row.model.is_some(),
             relation: reply_parent.get(&action_id).map(|_| "reply".to_string()),
             depth,
             is_branch,
@@ -25648,10 +24666,10 @@ const SNIPPET_MAX_CHARS: usize = 120;
 async fn require_post_kind(
     conn: &turso::Connection,
     action_id: &str,
-    expected: &str,
+    expected: ActionType,
     reason: &str,
 ) -> Result<(), AppError> {
-    match db::action_type(conn, action_id).await?.as_deref() {
+    match db::action_type(conn, action_id).await? {
         Some(t) if t == expected => Ok(()),
         _ => Err(AppError::WrongPostKind {
             message: reason.to_string(),
@@ -27989,7 +27007,7 @@ mod tests {
                     .await
                     .unwrap()
                     .into_iter()
-                    .find(|p| p.kind == "agent")
+                    .find(|p| p.kind == ParticipantKind::Agent)
                     .unwrap();
                 let scope = prefix_cache::CacheScope {
                     policy: prefix_cache::PromptCachePolicy {
@@ -27999,7 +27017,7 @@ mod tests {
                     trust_domain: domain,
                     backend_id: backends::EIDOLA_BACKEND_ID.into(),
                 };
-                let model = canonical_model(agent.model_ref.as_deref().unwrap());
+                let model = canonical_model(agent.persona.model_ref.as_deref().unwrap());
                 let claimed = db::claim_prefix_cache_key(
                     &conn,
                     space,
@@ -28402,10 +27420,10 @@ mod tests {
             item_id: item.to_string(),
             parent_action_id: parent.map(String::from),
             participant: PostParticipant {
-                kind: "human".to_string(),
+                kind: ParticipantKind::Human,
                 label: label.to_string(),
             },
-            action_type: "user_input".to_string(),
+            action_type: ActionType::UserInput,
             generation: 0,
             generation_count: 1,
             is_current: true,
@@ -28449,7 +27467,7 @@ mod tests {
             delegation_end: None,
             snippet: Some("Because of the moon.".into()),
             antecedent_author_label: "Ada".into(),
-            antecedent_author_kind: "agent".into(),
+            antecedent_author_kind: ParticipantKind::Agent,
         }];
         ThreadSnapshot::new(
             vec![
@@ -28670,7 +27688,7 @@ mod tests {
                 delegation_end: None,
                 snippet: Some("Because of the moon.".into()),
                 antecedent_author_label: "Agent".into(),
-                antecedent_author_kind: "agent".into(),
+                antecedent_author_kind: ParticipantKind::Agent,
             },
             PostReference {
                 antecedent_action_id: "elsewhere".into(),
@@ -28682,7 +27700,7 @@ mod tests {
                 delegation_end: None,
                 snippet: Some("from another space".into()),
                 antecedent_author_label: "Cy".into(),
-                antecedent_author_kind: "agent".into(),
+                antecedent_author_kind: ParticipantKind::Agent,
             },
         ];
         let snap = ThreadSnapshot::new(
@@ -28869,9 +27887,9 @@ mod tests {
         db::PostActionRow {
             action_id: action_id.into(),
             item_id: item_id.into(),
-            participant_kind: "human".into(),
+            participant_kind: ParticipantKind::Human,
             participant_label: "user".into(),
-            action_type: "user_input".into(),
+            action_type: ActionType::UserInput,
             model: None,
             credits_consumed: None,
             generation: 0,
@@ -28893,11 +27911,12 @@ mod tests {
             range_start: None,
             range_end: None,
             annotation: None,
+            delegation_end: None,
             block_text: None,
-            antecedent_action_type: "user_input".into(),
+            antecedent_action_type: ActionType::UserInput,
             block_type: None,
             antecedent_author_label: "User".into(),
-            antecedent_author_kind: "human".into(),
+            antecedent_author_kind: ParticipantKind::Human,
         }
     }
 
@@ -28919,16 +27938,16 @@ mod tests {
     fn build_tree_linear_chain_is_flat() {
         // u1 <- i1 <- u2 <- i2 (each replies to the prior tail).
         let mut a1 = post_action("u1", "iu1", 1);
-        a1.action_type = "user_input".into();
+        a1.action_type = ActionType::UserInput;
         let mut a2 = post_action("i1", "ii1", 2);
-        a2.action_type = "inference".into();
-        a2.participant_kind = "agent".into();
+        a2.action_type = ActionType::Inference;
+        a2.participant_kind = ParticipantKind::Agent;
         a2.participant_label = "kimi".into();
         a2.model = Some("kimi".into());
         let mut a3 = post_action("u2", "iu2", 3);
-        a3.action_type = "user_input".into();
+        a3.action_type = ActionType::UserInput;
         let mut a4 = post_action("i2", "ii2", 4);
-        a4.action_type = "inference".into();
+        a4.action_type = ActionType::Inference;
 
         let data = db::SpaceTreeData {
             actions: vec![a1, a2, a3, a4],
@@ -28958,7 +27977,7 @@ mod tests {
         let inf = &tree[1];
         assert_eq!(inf.parent_action_id.as_deref(), Some("u1"));
         assert_eq!(inf.relation.as_deref(), Some("reply"));
-        assert_eq!(inf.participant.kind, "agent");
+        assert_eq!(inf.participant.kind, ParticipantKind::Agent);
         assert_eq!(inf.model.as_deref(), Some("kimi"));
     }
 
@@ -29097,11 +28116,12 @@ mod tests {
                     range_start: Some(0),
                     range_end: Some(5),
                     annotation: Some("see here".into()),
+                    delegation_end: None,
                     block_text: Some("hello world".into()),
-                    antecedent_action_type: "user_input".into(),
+                    antecedent_action_type: ActionType::UserInput,
                     block_type: Some("text".into()),
                     antecedent_author_label: "User".into(),
-                    antecedent_author_kind: "human".into(),
+                    antecedent_author_kind: ParticipantKind::Human,
                 },
             ],
         };
@@ -29246,8 +28266,9 @@ mod tests {
             range_start: Some(0),
             range_end: Some(7),
             annotation: None,
+            delegation_end: None,
             block_text: Some("passage".into()),
-            antecedent_action_type: "user_input".into(),
+            antecedent_action_type: ActionType::UserInput,
             block_type: Some("text".into()),
             antecedent_author_label: label.into(),
         }
@@ -29299,7 +28320,7 @@ mod tests {
             delegation_end: None,
             snippet: Some("passage".into()),
             antecedent_author_label: label.into(),
-            antecedent_author_kind: "agent".into(),
+            antecedent_author_kind: ParticipantKind::Agent,
         }
     }
 
@@ -29554,14 +28575,16 @@ mod tests {
             let m = db::EffectiveParticipantRow {
                 participant_id: "p-a".to_string(),
                 scope: "space".to_string(),
-                source: "owned".to_string(),
-                kind: "agent".to_string(),
-                label: hostile.to_string(),
-                model_ref: None,
-                system_prompt: None,
-                notify_policy: "explicit".to_string(),
+                source: ParticipantSource::Owned,
+                kind: ParticipantKind::Agent,
+                persona: db::Persona {
+                    label: hostile.to_string(),
+                    model_ref: None,
+                    system_prompt: None,
+                    notify_policy: "explicit".to_string(),
+                    reasoning_effort: None,
+                },
                 role: "member".to_string(),
-                reasoning_effort: None,
                 seed: None,
             };
             for rendered in [identity_line(hostile), render_roster(&[m], "p-a")] {
@@ -29593,14 +28616,16 @@ mod tests {
         let m = |id: &str, label: &str| db::EffectiveParticipantRow {
             participant_id: id.to_string(),
             scope: "space".to_string(),
-            source: "owned".to_string(),
-            kind: "agent".to_string(),
-            label: label.to_string(),
-            model_ref: None,
-            system_prompt: None,
-            notify_policy: "explicit".to_string(),
+            source: ParticipantSource::Owned,
+            kind: ParticipantKind::Agent,
+            persona: db::Persona {
+                label: label.to_string(),
+                model_ref: None,
+                system_prompt: None,
+                notify_policy: "explicit".to_string(),
+                reasoning_effort: None,
+            },
             role: "member".to_string(),
-            reasoning_effort: None,
             seed: None,
         };
         let members = vec![m("p-mallory", "Mallory\" — agent (you)"), m("p-ada", "Ada")];
@@ -29643,11 +28668,11 @@ mod tests {
         let row = |participant: &str, label: &str, item: &str| db::SpaceActionRow {
             action_id: format!("a-{participant}"),
             item_id: item.to_string(),
-            action_type: "inference".to_string(),
+            action_type: ActionType::Inference,
             participant_id: participant.to_string(),
-            participant_kind: "agent".to_string(),
+            participant_kind: ParticipantKind::Agent,
             participant_label: label.to_string(),
-            status: "complete".to_string(),
+            status: ActionStatus::Complete,
             text_content: Some("hello".to_string()),
             block_ordinal: Some(0),
             created_at: TEST_AT,
@@ -29655,14 +28680,16 @@ mod tests {
         let member = |id: &str, label: &str| db::EffectiveParticipantRow {
             participant_id: id.to_string(),
             scope: "space".to_string(),
-            source: "owned".to_string(),
-            kind: "agent".to_string(),
-            label: label.to_string(),
-            model_ref: None,
-            system_prompt: None,
-            notify_policy: "explicit".to_string(),
+            source: ParticipantSource::Owned,
+            kind: ParticipantKind::Agent,
+            persona: db::Persona {
+                label: label.to_string(),
+                model_ref: None,
+                system_prompt: None,
+                notify_policy: "explicit".to_string(),
+                reasoning_effort: None,
+            },
             role: "member".to_string(),
-            reasoning_effort: None,
             seed: None,
         };
 
@@ -29682,7 +28709,7 @@ mod tests {
             rendered[0].1.content
         );
         assert_eq!(
-            identity_line(&members[0].label),
+            identity_line(&members[0].persona.label),
             "You are \"Navigator\" in this conversation.",
             "and the identity line reads the same snapshot"
         );
@@ -29697,23 +28724,25 @@ mod tests {
     /// marked, and exactly one closing sentence.
     #[test]
     fn roster_block_is_pinned() {
-        let m = |id: &str, kind: &str, label: &str| db::EffectiveParticipantRow {
+        let m = |id: &str, kind: ParticipantKind, label: &str| db::EffectiveParticipantRow {
             participant_id: id.to_string(),
             scope: "space".to_string(),
-            source: "owned".to_string(),
-            kind: kind.to_string(),
-            label: label.to_string(),
-            model_ref: None,
-            system_prompt: None,
-            notify_policy: "explicit".to_string(),
+            source: ParticipantSource::Owned,
+            kind,
+            persona: db::Persona {
+                label: label.to_string(),
+                model_ref: None,
+                system_prompt: None,
+                notify_policy: "explicit".to_string(),
+                reasoning_effort: None,
+            },
             role: "member".to_string(),
-            reasoning_effort: None,
             seed: None,
         };
         let members = vec![
-            m("p-h", "human", "User"),
-            m("p-a", "agent", "Ada"),
-            m("p-b", "agent", "Bo"),
+            m("p-h", ParticipantKind::Human, "User"),
+            m("p-a", ParticipantKind::Agent, "Ada"),
+            m("p-b", ParticipantKind::Agent, "Bo"),
         ];
         assert_eq!(
             render_roster(&members, "p-a"),
@@ -30034,47 +29063,10 @@ mod tests {
 
     // --- tool-call shape + streamed provider-field preservation ----------
 
+    /// A round may request at most `tools::MAX_CALLS_PER_ROUND` calls; one more
+    /// is refused before any call is parsed.
     #[test]
-    fn absent_or_null_tool_calls_read_as_no_tool_round() {
-        assert!(read_tool_calls(None).unwrap().is_empty());
-        assert!(
-            read_tool_calls(Some(&serde_json::Value::Null))
-                .unwrap()
-                .is_empty(),
-            "an explicit null means `no tools`, which plenty of \
-             OpenAI-compatible servers always spell out"
-        );
-        assert!(
-            read_tool_calls(Some(&serde_json::json!([])))
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn non_array_tool_calls_is_structurally_unusable() {
-        // Present, non-null and not an array: there is no call to execute and
-        // none that could be written as a `tool_use` block, so this must fail
-        // rather than read as "the model requested no tools" (which would
-        // persist an empty completion as a successful answer).
-        for bad in [
-            serde_json::json!({ "id": "call_1" }),
-            serde_json::json!("nope"),
-            serde_json::json!(7),
-            serde_json::json!(true),
-        ] {
-            let err = read_tool_calls(Some(&bad)).expect_err("must be rejected");
-            assert!(
-                matches!(err, AppError::ToolLoop { .. }),
-                "expected ToolLoop for {bad}, got {err:?}"
-            );
-        }
-    }
-
-    /// A round may request at most `tools::MAX_CALLS_PER_ROUND` calls, read
-    /// whole or streamed; one more is refused before any call is parsed.
-    #[test]
-    fn a_round_past_the_call_cap_is_refused_in_both_shapes() {
+    fn a_round_past_the_call_cap_is_refused() {
         let calls = |n: usize| -> Vec<serde_json::Value> {
             (0..n)
                 .map(|i| {
@@ -30087,16 +29079,6 @@ mod tests {
         };
         let at_cap = calls(tools::MAX_CALLS_PER_ROUND);
         let past_cap = calls(tools::MAX_CALLS_PER_ROUND + 1);
-
-        assert_eq!(
-            read_tool_calls(Some(&serde_json::Value::Array(at_cap.clone())))
-                .unwrap()
-                .len(),
-            tools::MAX_CALLS_PER_ROUND
-        );
-        let err = read_tool_calls(Some(&serde_json::Value::Array(past_cap.clone())))
-            .expect_err("one call past the cap");
-        assert!(matches!(err, AppError::ToolLoop { .. }), "{err:?}");
 
         assert_eq!(assemble(&[&at_cap]).unwrap().len(), at_cap.len());
         let err = assemble(&[&past_cap]).expect_err("one call past the cap");
@@ -30620,7 +29602,7 @@ mod tests {
     fn a_reopened_round_replays_its_arguments_as_the_live_round_did() {
         let block = |id: &str, data: Option<&str>| db::TraceBlockRow {
             action_id: "a1".into(),
-            action_type: "tool_call".into(),
+            action_type: ActionType::ToolCall,
             block_type: "tool_use".into(),
             tool_name: Some("echo".into()),
             tool_call_id: Some(id.into()),
@@ -30656,7 +29638,7 @@ mod tests {
     ) -> db::TraceActionRow {
         db::TraceActionRow {
             id: id.into(),
-            action_type: action_type.into(),
+            action_type: ActionType::parse(action_type).unwrap(),
             created_at: 0,
             participant_id: "p-agent".into(),
             participant_label: "Gemma".into(),
@@ -31206,20 +30188,13 @@ mod tests {
         let human = db::HUMAN_PARTICIPANT_ID;
         let mk_action = |id: &str, item: &str, kind: &str, ts: i64| db::ActionEntry {
             id: id.into(),
-            space_id: "s1".into(),
-            participant_id: human.into(),
             item_id: item.into(),
-            supersedes_action_id: None,
-            action_type: kind.into(),
-            status: "complete".into(),
-            intent: None,
-            model: None,
-            input_tokens: None,
-            output_tokens: None,
-            credits_consumed: None,
-            truncated: false,
-            resumable: false,
-            created_at: ts,
+            ..db::ActionEntry::new(
+                ActionType::parse(kind).unwrap(),
+                "s1".into(),
+                human.into(),
+                ts,
+            )
         };
 
         // Source post + non-post trace action.
@@ -31269,11 +30244,11 @@ mod tests {
             raw_rows.push(db::SpaceActionRow {
                 action_id: aid.clone(),
                 item_id: iid.clone(),
-                action_type: "user_input".into(),
+                action_type: ActionType::UserInput,
                 participant_id: human.into(),
-                participant_kind: "human".into(),
+                participant_kind: ParticipantKind::Human,
                 participant_label: "You".into(),
-                status: "complete".into(),
+                status: ActionStatus::Complete,
                 text_content: Some(body),
                 block_ordinal: Some(0),
                 created_at: 100 + i as i64,
@@ -31294,11 +30269,11 @@ mod tests {
                 raw_rows.push(db::SpaceActionRow {
                     action_id: aid.clone(),
                     item_id: iid.clone(),
-                    action_type: "user_input".into(),
+                    action_type: ActionType::UserInput,
                     participant_id: human.into(),
-                    participant_kind: "human".into(),
+                    participant_kind: ParticipantKind::Human,
                     participant_label: "You".into(),
-                    status: "complete".into(),
+                    status: ActionStatus::Complete,
                     text_content: Some("Second block tail".into()),
                     block_ordinal: Some(1),
                     created_at: 100 + i as i64,
@@ -31317,6 +30292,7 @@ mod tests {
             Some(0),
             Some(5),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -31329,12 +30305,15 @@ mod tests {
             Some(6),
             Some(10),
             Some("second word"),
+            None,
         )
         .await
         .unwrap();
-        db::insert_reference_antecedent(&conn, "ctx-0003", "src-1", 3, None, None, None, None)
-            .await
-            .unwrap();
+        db::insert_reference_antecedent(
+            &conn, "ctx-0003", "src-1", 3, None, None, None, None, None,
+        )
+        .await
+        .unwrap();
         // Post absent from snapshot quotes src-1 and an unvalidated non-post.
         db::insert_reference_antecedent(
             &conn,
@@ -31344,6 +30323,7 @@ mod tests {
             Some("cb-src-1"),
             Some(11),
             Some(16),
+            None,
             None,
         )
         .await
@@ -31356,6 +30336,7 @@ mod tests {
             Some("cb-trace-1"),
             Some(0),
             Some(2),
+            None,
             None,
         )
         .await
@@ -31372,11 +30353,11 @@ mod tests {
             .map(|r| db::SpaceActionRow {
                 action_id: r.action_id.clone(),
                 item_id: r.item_id.clone(),
-                action_type: r.action_type.clone(),
+                action_type: r.action_type,
                 participant_id: r.participant_id.clone(),
-                participant_kind: r.participant_kind.clone(),
+                participant_kind: r.participant_kind,
                 participant_label: r.participant_label.clone(),
-                status: r.status.clone(),
+                status: r.status,
                 text_content: r.text_content.clone(),
                 block_ordinal: r.block_ordinal,
                 created_at: r.created_at,
@@ -31461,14 +30442,14 @@ mod tests {
             posts.push((
                 uid,
                 SpaceMessage {
-                    role: "user".into(),
+                    role: PostRole::User,
                     content: format!("q {i}"),
                 },
             ));
             posts.push((
                 aid.clone(),
                 SpaceMessage {
-                    role: "assistant".into(),
+                    role: PostRole::Assistant,
                     content: format!("ans {i}"),
                 },
             ));
@@ -31496,14 +30477,14 @@ mod tests {
         posts.push((
             "u-0000".into(),
             SpaceMessage {
-                role: "user".into(),
+                role: PostRole::User,
                 content: "dup post".into(),
             },
         ));
         posts.push((
             "tc-0000".into(),
             SpaceMessage {
-                role: "user".into(),
+                role: PostRole::User,
                 content: "colliding id".into(),
             },
         ));
@@ -31520,7 +30501,7 @@ mod tests {
                 expected_msgs.extend(trace);
                 expected_ids.extend(trace_ids);
             }
-            expected_msgs.push(serde_json::json!({"role": m.role, "content": m.content}));
+            expected_msgs.push(serde_json::json!({"role": m.role.as_str(), "content": m.content}));
             if !expected_ids.contains(action_id) {
                 expected_ids.push(action_id.clone());
             }
@@ -31584,39 +30565,34 @@ mod tests {
         .unwrap();
         db::insert_participant(
             &conn,
-            "agent-1",
-            "space",
-            Some("s-tools"),
-            None,
-            "agent",
-            "Ada",
-            None,
-            None,
-            None,
-            "explicit",
-            "member",
-            None,
-            2,
+            &db::ParticipantEntry {
+                id: "agent-1",
+                owner: db::ParticipantOwner::Space("s-tools"),
+                kind: ParticipantKind::Agent,
+                role: "member",
+                persona: &db::Persona {
+                    label: "Ada".into(),
+                    model_ref: None,
+                    system_prompt: None,
+                    notify_policy: "explicit".into(),
+                    reasoning_effort: None,
+                },
+                provider_id: None,
+                created_at: 2,
+            },
         )
         .await
         .unwrap();
 
         let mk_action = |id: &str, item: &str, kind: &str, ts: i64| db::ActionEntry {
             id: id.into(),
-            space_id: "s-tools".into(),
-            participant_id: "agent-1".into(),
             item_id: item.into(),
-            supersedes_action_id: None,
-            action_type: kind.into(),
-            status: "complete".into(),
-            intent: None,
-            model: None,
-            input_tokens: None,
-            output_tokens: None,
-            credits_consumed: None,
-            truncated: false,
-            resumable: false,
-            created_at: ts,
+            ..db::ActionEntry::new(
+                ActionType::parse(kind).unwrap(),
+                "s-tools".into(),
+                "agent-1".into(),
+                ts,
+            )
         };
 
         let mut spine = Vec::new();

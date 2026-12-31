@@ -10,6 +10,7 @@
 //! scroll offset, not a per-frame `canvas` sweep of every post — so the minimap
 //! costs nothing per frame beyond reading the selection.
 
+use eidola_app_core::PostRole;
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Hsla, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, SharedString,
@@ -121,7 +122,7 @@ impl SpaceView {
     fn column_is_own(&self, node: &TreeNode) -> bool {
         match node.src {
             NodeSrc::Draft => true,
-            NodeSrc::Msg(i) => self.posts.get(i).is_some_and(|p| p.role.as_ref() == "user"),
+            NodeSrc::Msg(i) => self.posts.get(i).is_some_and(|p| p.role == PostRole::User),
             // A streaming turn is the responding participant's, never the
             // reader's.
             NodeSrc::Streaming(_) => false,

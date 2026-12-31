@@ -11,7 +11,7 @@ use gpui::{
 use gpui_component::{ActiveTheme as _, Icon};
 use gpui_kit_assets::IconName;
 
-use super::i18n::msg;
+use super::i18n::{msg, shared};
 use super::stores::Stores;
 use super::widgets::{Pill, keep_keyboard, pill, screen_focus, spoken_status};
 use super::{GUTTER, HEADER_HEIGHT, TOUCH, fmt_when, scaled};
@@ -184,7 +184,11 @@ impl Render for LibraryView {
                     .child(
                         div()
                             .id("library-settings")
-                            .probe("library/settings", Role::Button, msg::library_settings(cx))
+                            .probe(
+                                "library/settings",
+                                Role::Button,
+                                shared::window_title_settings(cx),
+                            )
                             .size(TOUCH)
                             .flex()
                             .items_center()
@@ -230,7 +234,7 @@ impl Render for LibraryView {
                 msg::library_load_failed(cx),
                 Some((
                     "library/retry",
-                    msg::library_retry(cx),
+                    shared::library_retry(cx),
                     cx.listener(|this, _, _, cx| {
                         this.stores.spaces.update(cx, |s, cx| s.refresh(cx));
                     }),

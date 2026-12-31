@@ -109,7 +109,7 @@ fn a_draft_outlives_the_process_that_saved_it() {
         let quoted = &drafts[0].references[0];
         assert_eq!((quoted.ordinal, &quoted.spec), (3, &spec));
         assert_eq!(quoted.snippet.as_deref(), Some("tide"));
-        assert_eq!(quoted.author_kind, "human");
+        assert_eq!(quoted.author_kind, eidola_app_core::ParticipantKind::Human);
     });
 }
 

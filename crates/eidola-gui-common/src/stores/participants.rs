@@ -31,7 +31,8 @@ use eidola_app_core::{
 };
 use gpui::{Context, Task};
 
-use crate::bridge::bridge;
+use super::write_queue::{Landing, WriteQueue};
+use crate::bridge::{MaybeSend, bridge};
 use crate::loadable::Loadable;
 
 pub struct ParticipantsStore {
@@ -40,20 +41,9 @@ pub struct ParticipantsStore {
     spaces: HashMap<String, Loadable<Vec<ParticipantInfo>>>,
     /// One supersede **list-refresh** slot per space.
     refresh_tasks: HashMap<String, Task<()>>,
-    /// One **write slot per (space, participant)**, separate from the refresh
-    /// slots above. Keyed by both halves because the roster offers a verb on
-    /// every row at once — share this agent, remove that one — so two mutations
-    /// a moment apart are independent, and a slot keyed by space alone let the
-    /// second replace the first: unpolled, the first write never ran; polled,
-    /// its refusal and the read that resolves the roster were discarded (Codex
-    /// review, PR #279; the doctrine is `crates/eidola-gui/AGENTS.md` →
-    /// "Independent mutations get keyed slots"). Two writes on the **same** row
-    /// are **chained**, not replaced — see [`Self::write_then_settle`] — with a
-    /// generation beside each task so a settling op can tell whether it is
-    /// still the current one.
-    op_tasks: HashMap<(String, String), (u64, Task<()>)>,
-    /// Monotonic op counter; a task settles only while its key still names it.
-    next_op_gen: u64,
+    /// Keyed by `(space, participant)`: the roster offers a verb on every row
+    /// at once.
+    writes: WriteQueue<(String, String)>,
     /// The last write error per `(space, participant)` — keyed exactly as the
     /// slots are. Space-keying alone cross-contaminated two open windows; adding
     /// the participant is what lets two refusals in *one* space both stand,
@@ -75,8 +65,7 @@ impl ParticipantsStore {
             app_core,
             spaces: HashMap::new(),
             refresh_tasks: HashMap::new(),
-            op_tasks: HashMap::new(),
-            next_op_gen: 0,
+            writes: WriteQueue::default(),
             op_errors: HashMap::new(),
         }
     }
@@ -91,8 +80,7 @@ impl ParticipantsStore {
             app_core: None,
             spaces,
             refresh_tasks: HashMap::new(),
-            op_tasks: HashMap::new(),
-            next_op_gen: 0,
+            writes: WriteQueue::default(),
             op_errors: HashMap::new(),
         }
     }
@@ -189,15 +177,9 @@ impl ParticipantsStore {
         }
     }
 
-    /// Refresh one space's participant list — in its own slot, deliberately not
-    /// the mutation's (see the module docs for what a shared slot cost).
-    ///
-    /// A refresh signalled while any of that space's writes is in flight is
-    /// **dropped, not queued**: every write's completion issues the batch-end
-    /// read unconditionally once the space's last slot clears, and that read
-    /// runs strictly later than this one would have, so it fetches everything
-    /// the dropped refresh was going to (`AgentsStore` states the same rule; a
-    /// queue flag nobody consults is state that can only go stale).
+    /// Refresh one space's participant list. Dropped while one of that space's
+    /// writes is in flight: the last of them issues the read (see
+    /// [`super::write_queue`]).
     pub fn refresh(&mut self, space_id: String, cx: &mut Context<Self>) {
         let Some(core) = self.app_core.clone() else {
             return;
@@ -248,89 +230,48 @@ impl ParticipantsStore {
     /// the gpui task that issued it, so a window closing on top of one must not
     /// let a disposal race it.
     pub(crate) fn writes_in_flight(&self, space_id: &str) -> bool {
-        self.op_tasks.keys().any(|(space, _)| space == space_id)
+        self.writes.keys().any(|(space, _)| space == space_id)
     }
 
-    /// The shared write-through shape: run `op` in **that row's own slot**,
-    /// record its refusal under the same key, and — once no write is left in
-    /// flight for the space — take the read that resolves its roster.
+    /// Run `op` in that row's slot and report its refusal under the same key.
+    /// The batch a resolving read waits for is the **space's**, since each
+    /// space has its own listing.
     ///
-    /// **A mutation takes over that space's read.** It drops any in-flight
-    /// refresh, which may have been issued *before* this write and would
-    /// re-stale the snapshot by resolving after it. Cancelling another slot's
-    /// fetch is a debt (`crates/eidola-gui/STATE.md` → "Concurrency patterns")
-    /// that the batch-end read below discharges on **every** exit, failure
-    /// included — a failed write changed nothing durably, so its read simply
-    /// re-establishes what the cancelled refresh was fetching, and `Loadable`
-    /// resolves the cell either way (`Failed { prior }` keeps rows on screen).
-    ///
-    /// **The resolving read is taken after the last write of the batch, not
-    /// carried from before it.** The cell is one listing for every row in the
-    /// space, so a read each operation issued for itself would begin right
-    /// after *its own* write — possibly long before a sibling's commits — and
-    /// whichever settled last would resolve the roster with a snapshot
-    /// predating an accepted write. Issuing it only once the space's slots are
-    /// empty makes "after every write of the batch" a property of *when it is
-    /// taken*. It goes through [`Self::refresh`], so the rule re-arms
-    /// recursively: a mutation starting during that read drops it and owes the
-    /// next one.
-    ///
-    /// **No optimism, so no inverse** (the `AgentsStore` half of the keyed
-    /// shape): nothing here edits the cached listing before the write returns,
-    /// so a refused write has nothing to take back and the roster can never
-    /// show a value the database refused.
-    fn write_then_settle<F>(
+    /// Nothing here edits the cached listing before the write returns, so a
+    /// refused write has nothing to take back.
+    fn write<Fut>(
         &mut self,
         space_id: String,
         participant_id: String,
         cx: &mut Context<Self>,
-        op: F,
+        op: impl FnOnce(Arc<AppCore>) -> Fut + MaybeSend + 'static,
     ) where
-        F: FnOnce(Arc<AppCore>) -> crate::bridge::BoxFuture<Result<(), AppError>>
-            + crate::bridge::MaybeSend
-            + 'static,
+        Fut: Future<Output = Result<(), AppError>> + MaybeSend + 'static,
     {
         let Some(core) = self.app_core.clone() else {
             return;
         };
-        let key = (space_id.clone(), participant_id);
+        let key = (space_id, participant_id);
         self.op_errors.remove(&key);
-        // Take over this space's read for the duration of the write.
-        self.refresh_tasks.remove(&space_id);
-        self.next_op_gen += 1;
-        let generation = self.next_op_gen;
-        // **Chained, not replaced** — the same rule `AgentsStore` states in
-        // full: dropping the predecessor's `Task` cancels only its gpui half,
-        // so owning it and awaiting it is what makes last-wins true by
-        // sequencing (Codex review, PR #279).
-        let previous = self.op_tasks.remove(&key).map(|(_, task)| task);
-        self.op_tasks.insert(
+        self.refresh_tasks.remove(&key.0);
+        self.writes.push(
             key.clone(),
-            (
-                generation,
-                cx.spawn(async move |this, cx| {
-                    if let Some(previous) = previous {
-                        previous.await;
-                    }
-                    let op_result = op(core).await;
-                    let _ = this.update(cx, |this, cx| {
-                        // Only the current generation settles; a superseded op
-                        // reports nothing and must not take the slot that is now
-                        // its successor's.
-                        if this.op_tasks.get(&key).map(|(g, _)| *g) != Some(generation) {
-                            return;
-                        }
-                        this.op_tasks.remove(&key);
-                        if let Err(error) = op_result {
-                            this.op_errors.insert(key.clone(), error);
-                        }
-                        if !this.writes_in_flight(&space_id) {
-                            this.refresh(space_id.clone(), cx);
-                        }
-                        cx.notify();
-                    });
-                }),
-            ),
+            |this| &mut this.writes,
+            cx,
+            bridge(core, op),
+            move |this, landing, result, cx| {
+                if landing == Landing::Superseded {
+                    return;
+                }
+                let space_id = key.0.clone();
+                if let Err(error) = result {
+                    this.op_errors.insert(key, error);
+                }
+                if !this.writes_in_flight(&space_id) {
+                    this.refresh(space_id, cx);
+                }
+                cx.notify();
+            },
         );
         cx.notify();
     }
@@ -338,14 +279,8 @@ impl ParticipantsStore {
     /// Add a new agent participant to a space.
     pub fn add(&mut self, space_id: String, participant: NewParticipant, cx: &mut Context<Self>) {
         let s = space_id.clone();
-        self.write_then_settle(space_id, ADD_KEY.to_string(), cx, move |core| {
-            Box::pin(async move {
-                bridge(core, move |c| async move {
-                    c.add_space_participant(s, participant).await
-                })
-                .await
-                .map(|_| ())
-            })
+        self.write(space_id, ADD_KEY.to_string(), cx, move |c| async move {
+            c.add_space_participant(s, participant).await.map(|_| ())
         });
     }
 
@@ -376,15 +311,10 @@ impl ParticipantsStore {
     ) {
         let space = space_id.clone();
         let pid = participant_id.clone();
-        self.write_then_settle(space_id, participant_id, cx, move |core| {
-            Box::pin(async move {
-                bridge(core, move |c| async move {
-                    c.grant_space_membership(space, pid, eidola_app_core::MembershipRole::Observer)
-                        .await
-                        .map(|_| ())
-                })
+        self.write(space_id, participant_id, cx, move |c| async move {
+            c.grant_space_membership(space, pid, eidola_app_core::MembershipRole::Observer)
                 .await
-            })
+                .map(|_| ())
         });
     }
 
@@ -406,14 +336,9 @@ impl ParticipantsStore {
         cx: &mut Context<Self>,
     ) {
         let key = participant_id.clone();
-        self.write_then_settle(space_id, key, cx, move |core| {
-            Box::pin(async move {
-                bridge(core, move |c| async move {
-                    c.update_space_participant(participant_id, update, expected)
-                        .await
-                })
+        self.write(space_id, key, cx, move |c| async move {
+            c.update_space_participant(participant_id, update, expected)
                 .await
-            })
         });
     }
 
@@ -428,14 +353,9 @@ impl ParticipantsStore {
     ) {
         let s = space_id.clone();
         let key = participant_id.clone();
-        self.write_then_settle(space_id, key, cx, move |core| {
-            Box::pin(async move {
-                bridge(core, move |c| async move {
-                    c.set_space_participant_override(s, participant_id, override_)
-                        .await
-                })
+        self.write(space_id, key, cx, move |c| async move {
+            c.set_space_participant_override(s, participant_id, override_)
                 .await
-            })
         });
     }
 
@@ -446,7 +366,7 @@ impl ParticipantsStore {
     /// It rides the same `write; re-list` shape as every other mutation here,
     /// and that is the whole GUI story: the participant keeps its id, the space
     /// keeps it as a member with NULL overrides, and the re-list comes back with
-    /// `source == "referenced"` — so the row's **"shared"** tag and the editor's
+    /// `source == ParticipantSource::Referenced` — so the row's **"shared"** tag and the editor's
     /// override fork appear by themselves, with nothing view-side to update.
     ///
     /// **The optional persona is what makes the promise true.** The affordance
@@ -480,14 +400,10 @@ impl ParticipantsStore {
         cx: &mut Context<Self>,
     ) {
         let key = participant_id.clone();
-        self.write_then_settle(space_id, key, cx, move |core| {
-            Box::pin(async move {
-                bridge(core, move |c| async move {
-                    c.promote_participant(participant_id, persona, None).await
-                })
+        self.write(space_id, key, cx, move |c| async move {
+            c.promote_participant(participant_id, persona, None)
                 .await
                 .map(|_| ())
-            })
         });
     }
 
@@ -502,14 +418,10 @@ impl ParticipantsStore {
     ) {
         let s = space_id.clone();
         let key = participant_id.clone();
-        self.write_then_settle(space_id, key, cx, move |core| {
-            Box::pin(async move {
-                bridge(core, move |c| async move {
-                    c.switch_to_newer_weights(s, participant_id).await
-                })
+        self.write(space_id, key, cx, move |c| async move {
+            c.switch_to_newer_weights(s, participant_id)
                 .await
                 .map(|_| ())
-            })
         });
     }
 
@@ -523,13 +435,8 @@ impl ParticipantsStore {
     ) {
         let s = space_id.clone();
         let key = participant_id.clone();
-        self.write_then_settle(space_id, key, cx, move |core| {
-            Box::pin(async move {
-                bridge(core, move |c| async move {
-                    c.dismiss_model_update(s, participant_id).await
-                })
-                .await
-            })
+        self.write(space_id, key, cx, move |c| async move {
+            c.dismiss_model_update(s, participant_id).await
         });
     }
 
@@ -537,14 +444,10 @@ impl ParticipantsStore {
     pub fn remove(&mut self, space_id: String, participant_id: String, cx: &mut Context<Self>) {
         let s = space_id.clone();
         let key = participant_id.clone();
-        self.write_then_settle(space_id, key, cx, move |core| {
-            Box::pin(async move {
-                bridge(core, move |c| async move {
-                    c.remove_space_participant(s, participant_id).await
-                })
+        self.write(space_id, key, cx, move |c| async move {
+            c.remove_space_participant(s, participant_id)
                 .await
                 .map(|_| ())
-            })
         });
     }
 }

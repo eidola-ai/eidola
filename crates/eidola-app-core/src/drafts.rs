@@ -81,7 +81,7 @@ pub struct DraftReference {
     pub snippet: Option<String>,
     /// The quoted post's author, as its own space names it.
     pub author_label: String,
-    pub author_kind: String,
+    pub author_kind: crate::ParticipantKind,
 }
 
 /// What this process last decided about one draft.
@@ -257,10 +257,10 @@ async fn references(conn: &Connection, draft_id: &str) -> Result<Vec<DraftRefere
         let range_start = row.get::<Option<i64>>(3).map_err(AppError::db)?;
         let range_end = row.get::<Option<i64>>(4).map_err(AppError::db)?;
         let block_text = row.get::<Option<String>>(6).map_err(AppError::db)?;
-        let action_type = row.get::<String>(7).map_err(AppError::db)?;
+        let action_type = crate::ActionType::column(&row, 7)?;
         let block_type = row.get::<Option<String>>(8).map_err(AppError::db)?;
-        let quotable = db::is_post_action_type(&action_type)
-            && block_type.as_deref() == Some(db::QUOTABLE_BLOCK_TYPE);
+        let quotable =
+            action_type.is_post() && block_type.as_deref() == Some(db::QUOTABLE_BLOCK_TYPE);
         let snippet = match (block_text, range_start, range_end) {
             (Some(text), Some(start), Some(end)) if quotable => {
                 quote_snippet(&text, start, end).map(str::to_string)
@@ -278,7 +278,7 @@ async fn references(conn: &Connection, draft_id: &str) -> Result<Vec<DraftRefere
             },
             snippet,
             author_label: row.get::<String>(9).map_err(AppError::db)?,
-            author_kind: row.get::<String>(10).map_err(AppError::db)?,
+            author_kind: crate::ParticipantKind::column(&row, 10)?,
         });
     }
     Ok(out)
@@ -348,17 +348,7 @@ impl Inner {
             _ => {}
         }
         let conn = self.db_conn().await?;
-        db::begin_write(&conn).await?;
-        let saved = match save_body(&conn, draft, now_ms()).await {
-            Ok(saved) => {
-                conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-                saved
-            }
-            Err(e) => {
-                let _ = conn.execute("ROLLBACK", ()).await;
-                return Err(e);
-            }
-        };
+        let saved = db::write_tx(&conn, save_body(&conn, draft, now_ms())).await?;
         if saved {
             marks.insert(draft.id.clone(), DraftMark::Saved(draft.revision));
             drop(marks);

@@ -839,7 +839,10 @@ fn a_turn_already_upstream_outlives_the_caller_that_asked_for_it() {
                     .runtime()
                     .block_on(core.get_space_messages(space.id.clone()))
                     .expect("messages");
-                if messages.iter().any(|m| m.role == "assistant") {
+                if messages
+                    .iter()
+                    .any(|m| m.role == eidola_app_core::PostRole::Assistant)
+                {
                     persisted = Some(messages);
                     break;
                 }
@@ -849,7 +852,8 @@ fn a_turn_already_upstream_outlives_the_caller_that_asked_for_it() {
         assert!(
             messages
                 .iter()
-                .any(|m| m.role == "assistant" && m.content.contains("Hello from the stream.")),
+                .any(|m| m.role == eidola_app_core::PostRole::Assistant
+                    && m.content.contains("Hello from the stream.")),
             "the answer the caller paid for is in the space: {messages:?}"
         );
     });

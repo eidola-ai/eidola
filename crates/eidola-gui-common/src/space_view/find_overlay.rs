@@ -3162,7 +3162,7 @@ mod tests {
             action_id: action.map(SharedString::from),
             item_id: None,
             parent_action_id: None,
-            role: "user".into(),
+            role: eidola_app_core::PostRole::User,
             byline: "You".into(),
             byline_backend: None,
             time: "".into(),

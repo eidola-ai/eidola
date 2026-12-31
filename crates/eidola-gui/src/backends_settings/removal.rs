@@ -201,7 +201,7 @@ impl BackendsSettingsView {
 
     /// Leave the gateway as it is.
     pub fn cancel_removal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let held = self.row_focus(REMOVAL_KEY, cx).contains_focused(window, cx);
+        let held = self.row_focus.holds_focus(REMOVAL_KEY, window, cx);
         self.removal = None;
         self.hand_back_focus(held, window, cx);
         cx.notify();
@@ -219,7 +219,7 @@ impl BackendsSettingsView {
     /// Test seam: the handle the recovery-file verb tracks, once painted.
     #[doc(hidden)]
     pub fn export_focus_for_test(&self) -> Option<gpui::FocusHandle> {
-        self.row_focus.borrow().get(EXPORT_KEY).cloned()
+        self.row_focus.get(EXPORT_KEY)
     }
 
     /// Hand the export to the store; whether it was handed.
@@ -405,7 +405,7 @@ impl BackendsSettingsView {
         Some(
             div()
                 .id(SharedString::from(base.clone()))
-                .track_focus(&self.row_focus(REMOVAL_KEY, cx))
+                .track_focus(&self.row_focus.slot(REMOVAL_KEY, cx))
                 .probe(
                     base,
                     gpui::Role::Group,
@@ -449,9 +449,10 @@ impl BackendsSettingsView {
                 )
             }
             state => {
-                let row =
-                    row.child(
-                        div().track_focus(&self.row_focus(EXPORT_KEY, cx)).child(
+                let row = row.child(
+                    div()
+                        .track_focus(&self.row_focus.slot(EXPORT_KEY, cx))
+                        .child(
                             quiet_verb(
                                 SharedString::from(format!("removal-export-{}", removal.backend)),
                                 msg::backends_removal_export(cx),
@@ -466,7 +467,7 @@ impl BackendsSettingsView {
                                 |this, _, window, cx| this.export_recovery_file(window, cx),
                             )),
                         ),
-                    );
+                );
                 if let ExportState::Failed(e) = state {
                     let message = refusal_text(e, cx);
                     row.child(

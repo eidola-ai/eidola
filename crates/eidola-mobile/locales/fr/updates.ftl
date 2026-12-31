@@ -1,19 +1,8 @@
-# Updates (French). See the English source for what each message is.
-updates-title = Mises à jour
-updates-checking = Recherche de mises à jour…
-updates-checking-short = Vérification…
 updates-check = Vérifier maintenant
-updates-up-to-date = Eidola est à jour.
-updates-latest = Dernière version publiée : v{ $version }
-updates-no-latest = Aucune version n’est encore marquée comme la dernière.
-updates-unbundled = Eidola v{ $version } est sorti, mais sans l’application pour téléphones.
-updates-unbundled-note = Cette application reste à sa version jusqu’à ce qu’une version l’inclue.
 updates-available = Eidola v{ $version } est disponible.
 updates-verified = Vérifiée par rapport à la racine de confiance intégrée à cette application.
 updates-attested-by = Attestée par { $names } · Manifeste signé par le flux de publication · Rekor { $logs }
 updates-unaffirmed = { $name } n’a pas affirmé une déclaration exigée.
-updates-signed-note = Note signée
-updates-no-note = Aucune note fournie.
 updates-insufficient = Mise à jour intégrée bloquée. Trop peu d’attestations complètes : { $complete } sur les { $required } exigées.
 updates-attested-by-none = N’est attestée par aucune personne en qui cette application a nommément confiance.
 updates-released = Publiée
@@ -28,12 +17,10 @@ updates-claims-changed-note = La version est authentiquement signée, mais ce qu
 updates-claims-matching = { $matching } des { $total } déclarations attendues du manifeste correspondent.
 updates-claim-expected = Attendu : { $value }
 updates-claim-attested = Attesté : { $value }
-updates-claim-absent = absent
 updates-accept-claims = Traiter comme une mise à jour
 updates-claims-accepted = Ses déclarations diffèrent de ce qu’attend cette application ; vous avez choisi de la traiter comme une mise à jour.
 updates-unverifiable = Avertissement de sécurité : la version marquée comme la dernière n’a pas pu être vérifiée.
 updates-unverifiable-note = Il peut s’agir d’une fausse version ou d’un canal de mise à jour compromis. Eidola ne la proposera pas.
-updates-check-failed = Impossible de rechercher des mises à jour (hors ligne ?).
 updates-section-running = En cours d’exécution
 updates-app-version = Cette application
 updates-serving = Paquet en cours, selon le shell
@@ -49,7 +36,4 @@ updates-revert-note = L’application peut toujours revenir à la version qu’e
 updates-reverting = Retour en cours…
 updates-revert-failed = Impossible de revenir. { $reason }
 
-# Every verified intermediate release is listed, oldest first.
-updates-skipped-versions = Versions vérifiées sautées : { $versions }
-updates-checkpoint = Installez cette version avant de passer aux versions suivantes.
 updates-check-detail = Détails : « { $reason } »

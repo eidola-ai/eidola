@@ -8,7 +8,8 @@ updates:
 
   # Maintain dependencies for GitHub Actions.
   - package-ecosystem: "github-actions"
-    directory: "/"
+    # "/" covers .github/workflows only.
+    directories: ["/", "/.github/actions/*"]
     target-branch: "next"
     schedule:
       interval: "weekly"

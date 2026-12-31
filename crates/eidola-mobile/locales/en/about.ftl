@@ -2,10 +2,7 @@
 
 about-title = About
 about-name = Eidola
-# The desktop's About words.
-about-purpose-lead = A quiet page for thinking with a machine — private by construction, not by policy.
 about-purpose-attestation = Every request runs inside sealed, hardware-attested enclaves, and this app verifies the cryptographic evidence before a word leaves your phone.
-about-app-version = Version
 about-section-shell = The shell
 about-shell-reports = The native shell around this app serves it, and says which bundle it served. These are its words, not this app’s.
 about-shell = Shell

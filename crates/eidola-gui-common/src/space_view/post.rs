@@ -4,6 +4,7 @@
 //! virtualization), so only visible posts build the real `MarkdownEditor` and
 //! shape their text.
 
+use eidola_app_core::PostRole;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, Focusable, FontWeight, InteractiveElement, IntoElement, ParentElement,
@@ -592,7 +593,7 @@ impl SpaceView {
         let Some(action_id) = post.action_id.clone() else {
             return empty(); // optimistic/synthetic rows aren't actionable yet
         };
-        if !matches!(post.role.as_ref(), "user" | "assistant") {
+        if !matches!(post.role, PostRole::User | PostRole::Assistant) {
             return empty();
         }
         if !self.space.read(cx).accepts_mutation() {
@@ -674,8 +675,8 @@ impl SpaceView {
         }
 
         let col = action_gutter(page_layout, true).gap_0p5();
-        match post.role.as_ref() {
-            "user" => {
+        match post.role {
+            PostRole::User => {
                 let id = node.id.clone();
                 col.child(
                     verb(
@@ -696,7 +697,7 @@ impl SpaceView {
             // (it was never inferred, so there is no attempt to repeat). The
             // verb reads `post.regenerable` rather than the role so it offers
             // exactly what would work.
-            "assistant" if post.regenerable && self.viewer_may_act(cx) => {
+            PostRole::Assistant if post.regenerable && self.viewer_may_act(cx) => {
                 let id = action_id.clone();
                 col.child(
                     verb(
@@ -893,7 +894,7 @@ impl SpaceView {
             .posts
             .iter()
             .find(|p| p.action_id.as_deref() == Some(node_id.as_ref()))
-            .filter(|p| p.role.as_ref() == "user")?;
+            .filter(|p| p.role == PostRole::User)?;
         Some((
             post.action_id.clone()?,
             post.content.to_string(),
@@ -1580,7 +1581,6 @@ impl SpaceView {
         // Only a persisted post can be replied to / asked about; overlay
         // nodes (draft/streaming) carry no band affordances.
         let is_persisted = matches!(node.src, NodeSrc::Msg(_))
-            && !parent_id.starts_with("idx-")
             && self
                 .posts
                 .iter()

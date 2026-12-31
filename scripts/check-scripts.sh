@@ -20,10 +20,11 @@ run() {
 }
 
 # Release manifests and trust inputs.
-run ./scripts/check-manifest-determinism.sh
+run python3 -I scripts/check-manifest-determinism.py
 run ./scripts/artifact-manifest.sh check-complete
 run ./scripts/test-manifest-composition.sh
 run python3 -I scripts/test-manifest-client-jobs.py
+run python3 -I scripts/test-extract-static-cli.py
 run ./scripts/test-nix-build-store.sh
 run python3 -I scripts/check-server-crate-versions.py
 run ./scripts/check-rust-toolchain.sh
@@ -53,6 +54,7 @@ run python3 -I scripts/test-dev.py
 # CI's own gates.
 run ./scripts/test-require-needs-success.sh
 run ./scripts/test-check-legal-doc-versions.sh
+run python3 -I scripts/check-python-isolated.py
 run python3 -I .github/scripts/test-rust-check-scope.py
 run python3 -I .github/scripts/test-run-workspace-tests.py
 run .github/scripts/test-prune-cargo-target.sh

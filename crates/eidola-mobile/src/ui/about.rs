@@ -25,7 +25,7 @@ use gpui::{
 use gpui_component::ActiveTheme as _;
 use serde::Deserialize;
 
-use super::i18n::{fmt, msg};
+use super::i18n::{fmt, msg, shared};
 use super::nav::{Dest, NavEvent};
 use super::shell_copy;
 use super::stores::Stores;
@@ -149,11 +149,11 @@ impl Render for AboutView {
                             .text_size(scaled(cx, 28.))
                             .child(readable(msg::about_name(cx))),
                     )
-                    .child(note(msg::about_purpose_lead(cx), cx))
+                    .child(note(shared::about_purpose_lead(cx), cx))
                     .child(note(msg::about_purpose_attestation(cx), cx))
                     .child(value_row(
                         "about/version",
-                        msg::about_app_version(cx),
+                        shared::about_version_label(cx),
                         format!("v{}", env!("CARGO_PKG_VERSION")).into(),
                         false,
                         cx,

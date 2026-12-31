@@ -8,8 +8,8 @@ use gpui::{
 };
 use gpui_component::ActiveTheme as _;
 
-use super::account_store::EIDOLA_BACKEND;
-use super::i18n::{fmt, msg};
+use super::account_flow::EIDOLA_BACKEND;
+use super::i18n::{fmt, msg, shared};
 use super::nav::{Dest, NavEvent};
 use super::stores::Stores;
 use super::widgets::{OnClick, header, nav_row, section};
@@ -24,7 +24,7 @@ impl EventEmitter<NavEvent> for SettingsView {}
 impl SettingsView {
     pub fn new(stores: Stores, cx: &mut Context<Self>) -> Self {
         cx.observe(&stores.account, |_, _, cx| cx.notify()).detach();
-        cx.observe(&stores.shared.account, |_, _, cx| cx.notify())
+        cx.observe(&stores.shared.config, |_, _, cx| cx.notify())
             .detach();
         cx.observe(&stores.updates, |_, _, cx| cx.notify()).detach();
         stores.updates.update(cx, |u, cx| u.refresh_report(cx));
@@ -41,17 +41,17 @@ fn go(dest: Dest, cx: &mut Context<SettingsView>) -> OnClick {
 
 impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let account = self.stores.account.read(cx);
-        let account_detail: SharedString = match account.config().account_id.as_deref() {
-            Some(id) if account.has_account() => msg::settings_account_linked(cx, short_id(id)),
-            _ => msg::settings_account_none(cx),
+        let credentials = self.stores.credentials(cx);
+        let has_account = credentials.is_some();
+        let account_detail: SharedString = match &credentials {
+            Some((id, _)) => msg::settings_account_linked(cx, short_id(id)),
+            None => msg::settings_account_none(cx),
         };
-        let has_account = account.has_account();
         // Terms to accept, as app-core last learned them from any balance
         // read, the one before a conversion included: this screen asks the
         // account service nothing.
-        let shared = self.stores.shared.account.read(cx);
-        let terms = shared.account_terms(EIDOLA_BACKEND).and_then(|t| {
+        let account = self.stores.account.read(cx);
+        let terms = account.account_terms(EIDOLA_BACKEND).and_then(|t| {
             if t.required {
                 return Some((
                     msg::settings_account_terms_outstanding(cx),
@@ -88,7 +88,7 @@ impl Render for SettingsView {
             .flex_col()
             .child(header(
                 "settings",
-                msg::settings_title(cx),
+                shared::window_title_settings(cx),
                 Some(back),
                 None,
                 cx,
@@ -100,10 +100,10 @@ impl Render for SettingsView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .child(section(msg::settings_section_account(cx), cx))
+                    .child(section(shared::settings_account(cx), cx))
                     .child(nav_row(
                         "settings/account",
-                        msg::settings_account(cx),
+                        shared::settings_account(cx),
                         Some(account_detail),
                         account_color,
                         go(Dest::Account, cx),
@@ -121,7 +121,7 @@ impl Render for SettingsView {
                     }))
                     .child(nav_row(
                         "settings/wallet",
-                        msg::settings_wallet(cx),
+                        shared::settings_wallet(cx),
                         Some(msg::settings_wallet_detail(cx)),
                         None,
                         go(Dest::Wallet, cx),
@@ -130,7 +130,7 @@ impl Render for SettingsView {
                     .child(section(msg::settings_section_app(cx), cx))
                     .child(nav_row(
                         "settings/appearance",
-                        msg::settings_appearance(cx),
+                        shared::general_appearance(cx),
                         Some(msg::settings_appearance_detail(cx)),
                         None,
                         go(Dest::Appearance, cx),
@@ -138,7 +138,7 @@ impl Render for SettingsView {
                     ))
                     .child(nav_row(
                         "settings/updates",
-                        msg::settings_updates(cx),
+                        shared::window_title_updates(cx),
                         Some(updates_detail),
                         updates_color,
                         go(Dest::Updates, cx),

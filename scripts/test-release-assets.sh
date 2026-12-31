@@ -45,7 +45,7 @@ fail() {
 # named by the caller. Every file's recorded hash is computed from the bytes
 # actually written, so only the deliberate mutations below can diverge.
 sha_of() {
-  python3 -c '
+  python3 -I -c '
 import hashlib, sys
 h = hashlib.sha256()
 with open(sys.argv[1], "rb") as f:
@@ -65,7 +65,7 @@ make_case() {
   printf 'arm64 static cli bytes\n' > "$case_dir/dir/eidola-cli-linux-static-arm64"
   printf 'bundle container bytes\n' > "$case_dir/dir/eidola-mobile-bundle.tar"
   printf 'unsigned macos zip bytes\n' > "$case_dir/dir/eidola-gui-macos-universal-unsigned.zip"
-  python3 - "$case_dir" "$(sha_of "$case_dir/dir/eidola-gui-linux-nix-amd64.tar.gz")" \
+  python3 -I - "$case_dir" "$(sha_of "$case_dir/dir/eidola-gui-linux-nix-amd64.tar.gz")" \
     "$(sha_of "$case_dir/dir/eidola-gui-linux-deb-amd64.deb")" \
     "$(sha_of "$case_dir/dir/eidola-gui-linux-deb-arm64.deb")" \
     "$(sha_of "$case_dir/dir/eidola-cli-linux-static-amd64")" \
@@ -288,7 +288,7 @@ fi
 
 echo "── an artifact class outside the publication table is rejected ──"
 make_case "$TMP_ROOT/unknown"
-python3 - "$TMP_ROOT/unknown/manifest.json" <<'PY'
+python3 -I - "$TMP_ROOT/unknown/manifest.json" <<'PY'
 import json
 import sys
 
@@ -315,7 +315,7 @@ fi
 
 echo "── a manifest that records nothing publishes nothing, loudly ──"
 make_case "$TMP_ROOT/empty"
-python3 - "$TMP_ROOT/empty/manifest.json" <<'PY'
+python3 -I - "$TMP_ROOT/empty/manifest.json" <<'PY'
 import json
 import sys
 

@@ -47,6 +47,7 @@ pub mod traces;
 
 pub(crate) use crate::stores::drafts::PendingReference;
 
+use eidola_app_core::{ParticipantKind, PostRole};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -2409,13 +2410,13 @@ impl SpaceView {
                 // author's plain byline. The accessible label and the backend
                 // chip both derive from `byline_backend`, so both follow.
                 let author = m.author.byline(cx);
-                let (byline, byline_backend) = if m.message.role == "assistant" && m.model.is_some()
-                {
-                    let (name, backend) = self.model_display(&author, cx);
-                    (name, Some(backend))
-                } else {
-                    (author, None)
-                };
+                let (byline, byline_backend) =
+                    if m.message.role == PostRole::Assistant && m.model.is_some() {
+                        let (name, backend) = self.model_display(&author, cx);
+                        (name, Some(backend))
+                    } else {
+                        (author, None)
+                    };
                 post_data_from(m, byline, byline_backend, cx)
             })
             .collect();
@@ -2650,9 +2651,9 @@ impl SpaceView {
             .read(cx)
             .list(space_id)
             .iter()
-            .filter(|p| p.kind == "agent")
+            .filter(|p| p.kind == ParticipantKind::Agent)
             .map(|p| {
-                let name = display_name_for_participant(&p.kind, &p.label, cx);
+                let name = display_name_for_participant(p.kind, &p.label, cx);
                 (p.id.clone(), name)
             })
             .collect()
@@ -3076,7 +3077,7 @@ fn post_data_from(
         action_id: m.action_id.clone().map(SharedString::from),
         item_id: m.item_id.clone().map(SharedString::from),
         parent_action_id: m.parent_action_id.clone().map(SharedString::from),
-        role: m.message.role.clone().into(),
+        role: m.message.role,
         byline,
         byline_backend,
         time: fmt_clock(m.created_at, cx).into(),

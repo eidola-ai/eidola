@@ -1242,7 +1242,7 @@ fn local_blocking_chat_has_no_spend_no_wallet_and_carries_the_engine_key() {
             .expect("tree");
         let inference = tree
             .iter()
-            .find(|n| n.action_type == "inference")
+            .find(|n| n.action_type == eidola_app_core::ActionType::Inference)
             .expect("inference node");
         assert_eq!(inference.model.as_deref(), Some("test-model@local"));
         assert_eq!(inference.credits_consumed, None);
@@ -1332,7 +1332,7 @@ fn local_chat_with_missing_model_is_typed_error() {
             .block_on(core.get_space_messages(spaces[0].id.clone()))
             .expect("messages");
         assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].role, eidola_app_core::PostRole::User);
     });
 }
 
@@ -2450,7 +2450,7 @@ fn a_local_answer_records_its_hash_and_an_accepted_change_is_an_update() {
                 .block_on(core.test_space_actions(space.clone()))
                 .expect("actions")
                 .into_iter()
-                .filter(|a| a.action_type == "inference")
+                .filter(|a| a.action_type == eidola_app_core::ActionType::Inference)
                 .map(|a| a.model_sha256)
                 .collect()
         };

@@ -24,7 +24,9 @@ use crate::auth::CallerTokens;
 /// Environment variable names, and the measured-configuration types: the grammar lives in
 /// `eidola_common::engine_deployment`, which the gateway's build also runs every pinned
 /// deployment's env through, so a pin can only name a configuration this node boots with.
-pub use eidola_common::engine_deployment::{CacheConfig, GpuCc, Sizing, WeightsStorage, env};
+pub use eidola_common::engine_deployment::{
+    CacheConfig, DeviceBudgets, GpuCc, Sizing, WeightsStorage, env,
+};
 
 /// Which executor runs the model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,12 +52,10 @@ pub enum ExecutorConfig {
     Cuda {
         /// The kernel build output (images checked against the compiled-in manifest).
         kernels_dir: PathBuf,
-        /// Device memory for device 0's KV pools; the node derives the per-group block
-        /// counts from it (`crate::cuda::derive_kv_blocks`).
-        kv_device_bytes: u64,
-        /// The KV budgets of devices 1 onwards, for a model split across devices (empty
-        /// for one on a single device; [`crate::check_device_budgets`]).
-        further_kv_device_bytes: Vec<u64>,
+        /// Device memory for each device's KV pools; the node derives the per-group block
+        /// counts from it (`crate::cuda::derive_kv_blocks`), and holds the number of
+        /// budgets to the model's devices ([`crate::device_budgets`]).
+        kv_device_bytes: DeviceBudgets,
         /// Whether decode steps replay captured graphs.
         graphs: eidola_engine_cuda::mimo::CudaGraphs,
         /// Whether the GPUs must be in confidential-computing mode before the device opens
@@ -154,13 +154,11 @@ impl Config {
             ExecutorSettings::Cuda {
                 kernels_dir,
                 kv_device_bytes,
-                further_kv_device_bytes,
                 graphs,
                 gpu_cc,
             } => ExecutorConfig::Cuda {
                 kernels_dir: PathBuf::from(kernels_dir),
                 kv_device_bytes,
-                further_kv_device_bytes,
                 graphs: match graphs {
                     eidola_common::engine_deployment::CudaGraphs::On => {
                         eidola_engine_cuda::mimo::CudaGraphs::On
