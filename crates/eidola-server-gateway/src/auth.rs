@@ -10,38 +10,9 @@ use eidola_common::refund_key::REFUND_KEY_BYTES;
 use eidola_common::spend_credentials::{
     ACT_L, CredentialWire, CredentialsError, DecodedCredential, decode_credentials,
 };
-use serde::Serialize;
-use utoipa::ToSchema;
 
 use crate::credentials::ACT_TOKEN_TYPE;
 use crate::error::ServerError;
-
-/// Result of successful token validation.
-#[derive(Debug, Clone)]
-pub struct AuthContext {
-    /// The authorization method that was used.
-    pub method: AuthMethod,
-}
-
-/// Supported authorization methods.
-#[derive(Debug, Clone, Serialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum AuthMethod {
-    /// Anonymous credential for privacy-preserving usage.
-    AnonymousCredential,
-    /// No authentication (development only).
-    None,
-}
-
-impl AuthMethod {
-    /// Whether requests using this method are linkable across requests.
-    pub fn linkable(&self) -> bool {
-        match self {
-            AuthMethod::AnonymousCredential => false,
-            AuthMethod::None => false,
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // ACT spends presented in the request body
@@ -195,15 +166,4 @@ fn parse_token(credential: &DecodedCredential) -> Result<ActSpend, ServerError> 
         spend_proof,
         refund_key: RefundKey::from_bytes(credential.refund_key),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_auth_method_linkable() {
-        assert!(!AuthMethod::AnonymousCredential.linkable());
-        assert!(!AuthMethod::None.linkable());
-    }
 }

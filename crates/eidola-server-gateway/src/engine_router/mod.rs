@@ -63,7 +63,7 @@ use tinfoil_verifier::AllowedMeasurement;
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
-use crate::backend::{BackendMeta, BackendStreamEvent, TeeType};
+use crate::backend::{BackendMeta, BackendStreamEvent};
 use crate::db::EnginePlacementRow;
 use crate::engine_trust::protocol::{
     EngineToken, ValidatedRequest, engine_request_headers, engine_wire_body,
@@ -89,10 +89,6 @@ pub use breaker::BreakerConfig;
 use breaker::{Breaker, Probed};
 use labels::NodeLabels;
 use placement::PlacementSource;
-
-/// The provider name an engine-served response carries in its privacy
-/// metadata (`eidola-engine-tee`).
-pub const PROVIDER: &str = "eidola-engine";
 
 /// A pinned model as the router serves it.
 pub struct EngineModel {
@@ -1277,7 +1273,6 @@ async fn relay_stream(
         in_flight.failed(&breaker);
         Err(e)
     };
-    let mut backend_model = model.clone();
     loop {
         // The handler dropping its receiver (the client went away, or the
         // request reached its deadline) ends the relay at once, even while
@@ -1368,13 +1363,7 @@ async fn relay_stream(
                         while let Some(Ok(_)) = stream.next().await {}
                     })
                     .await;
-                    let meta = BackendMeta {
-                        provider: PROVIDER.to_string(),
-                        chat_id,
-                        backend_model,
-                        tee_type: Some(TeeType::EidolaEngine),
-                        usage,
-                    };
+                    let meta = BackendMeta { chat_id, usage };
                     let _ = tx.send(Ok(BackendStreamEvent::Done(meta, ended_at))).await;
                     return;
                 }
@@ -1384,7 +1373,6 @@ async fn relay_stream(
                     if chat_id.is_none() {
                         chat_id = Some(chunk.id.clone());
                     }
-                    backend_model.clone_from(&chunk.model);
                     if chunk.usage.is_some() {
                         usage.clone_from(&chunk.usage);
                     }
