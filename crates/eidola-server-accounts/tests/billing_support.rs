@@ -12,8 +12,8 @@ use axum::{
     response::IntoResponse,
 };
 use base64::Engine;
-use deadpool_postgres::Pool;
 use eidola_billing::stripe::StripeClient;
+use eidola_postgres::test_support::TestDatabase;
 use eidola_server_accounts::AppState;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -21,53 +21,19 @@ use uuid::Uuid;
 
 const ACCOUNT_SECRET: &str = "billing-boundary-secret";
 
-struct TestDb {
-    pool: Pool,
-    admin: tokio_postgres::Client,
-    schema: String,
+struct TestDb(TestDatabase);
+
+impl std::ops::Deref for TestDb {
+    type Target = TestDatabase;
+
+    fn deref(&self) -> &TestDatabase {
+        &self.0
+    }
 }
 
 impl TestDb {
     async fn new() -> Self {
-        let url = std::env::var("BILLING_TEST_DATABASE_URL")
-            .expect("set BILLING_TEST_DATABASE_URL to a dedicated test database");
-        let tls = eidola_billing::connection::tls_connector(
-            std::env::var("DATABASE_SSL_CERT").ok().as_deref(),
-        )
-        .unwrap();
-        let (admin, connection) = eidola_billing::connection::parse_database_url(&url)
-            .unwrap()
-            .connect(tls.clone())
-            .await
-            .unwrap();
-        tokio::spawn(async move { connection.await.unwrap() });
-        // Extensions are shared by schemas. Install once outside the isolated
-        // schema so cleaning one test cannot remove another test's extension.
-        admin
-            .batch_execute("SELECT pg_advisory_lock(812441); CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public; SELECT pg_advisory_unlock(812441)")
-            .await.unwrap();
-        let schema = format!("billing_boundary_{}", Uuid::new_v4().simple());
-        admin
-            .batch_execute(&format!("CREATE SCHEMA {schema}"))
-            .await
-            .unwrap();
-        let mut config = eidola_billing::connection::parse_database_url(&url).unwrap();
-        config.options(format!("-c search_path={schema},public"));
-        let pool = eidola_billing::connection::pool_builder(config, tls)
-            .max_size(8)
-            .build()
-            .unwrap();
-        pool.get()
-            .await
-            .unwrap()
-            .batch_execute(eidola_schema::SCHEMA)
-            .await
-            .unwrap();
-        Self {
-            pool,
-            admin,
-            schema,
-        }
+        Self(TestDatabase::new(eidola_schema::SCHEMA).await)
     }
 
     fn state(&self, stripe: Option<StripeClient>) -> AppState {
@@ -82,14 +48,6 @@ impl TestDb {
             &[&id,&hash,&customer,&state],
         ).await.unwrap();
         id
-    }
-
-    async fn finish(self) {
-        self.pool.close();
-        self.admin
-            .batch_execute(&format!("DROP SCHEMA {} CASCADE", self.schema))
-            .await
-            .unwrap();
     }
 }
 
@@ -234,7 +192,6 @@ async fn acceptance_is_bound_to_the_exact_document_version_and_keeps_history() {
         accepted
     );
     drop(c);
-    fixture.finish().await;
 }
 
 #[derive(Debug, Clone)]
@@ -388,7 +345,6 @@ async fn repair_is_durable_without_stripe_and_survives_terms_closure_and_gateway
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get::<_, String>(0), "billing.account.reconcile");
     assert_eq!(rows[0].get::<_, String>(1), own.to_string());
-    db.finish().await;
 }
 
 #[tokio::test]
@@ -413,7 +369,6 @@ async fn repair_rejects_caller_chosen_effects_without_enqueuing_work() {
         .unwrap()
         .get(0);
     assert_eq!(count, 0);
-    db.finish().await;
 }
 
 #[tokio::test]
@@ -443,7 +398,6 @@ async fn repair_and_status_require_account_authentication() {
         .unwrap()
         .get(0);
     assert_eq!(count, 0);
-    db.finish().await;
 }
 
 #[tokio::test]
@@ -465,7 +419,6 @@ async fn failed_durable_repair_write_is_not_accepted() {
         .await
         .unwrap();
     assert!(response.status().is_server_error());
-    db.finish().await;
 }
 
 fn checkout_request(account: Uuid) -> Request<Body> {
@@ -494,6 +447,36 @@ fn checkout_provider() -> HashMap<String, Value> {
     responses
 }
 
+/// Every price offered is one checkout accepts.
+#[tokio::test]
+#[ignore = "requires BILLING_TEST_DATABASE_URL"]
+async fn a_price_checkout_would_refuse_is_not_listed() {
+    let db = TestDb::new().await;
+    let price = |id: &str, credits: &str| {
+        json!({"id":id,"active":true,"currency":"usd","unit_amount":1500,"type":"one_time",
+            "recurring":null,"lookup_key":null,
+            "product":{"id":"prod_1","name":"Credits","description":null,"metadata":{"credits":credits}}})
+    };
+    let (stripe, _) = stripe(HashMap::from([(
+        "/prices".into(),
+        json!({"data":[price("price_zero","0"),price("price_1","20000000"),price("price_debt","-1")],
+            "has_more":false}),
+    )]))
+    .await;
+    let response = router(db.state(Some(stripe)))
+        .oneshot(Request::get("/v1/prices").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let listed = response_json(response, StatusCode::OK).await;
+    let ids: Vec<_> = listed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|price| price["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["price_1"]);
+}
+
 #[tokio::test]
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn checkout_reports_active_account_work_as_retryable_without_calling_stripe() {
@@ -518,7 +501,6 @@ async fn checkout_reports_active_account_work_as_retryable_without_calling_strip
         checkout["checkout_url"],
         "https://checkout.stripe.test/session"
     );
-    db.finish().await;
 }
 
 #[tokio::test]
@@ -572,7 +554,6 @@ async fn checkout_snapshots_the_selected_grant_and_closure_refuses_new_checkout(
     let response = app.oneshot(checkout_request(own)).await.unwrap();
     assert_eq!(response.status(), StatusCode::CONFLICT);
     assert_eq!(provider.requests.lock().unwrap().len(), calls);
-    db.finish().await;
 }
 
 #[tokio::test]
@@ -672,7 +653,6 @@ async fn late_invoice_payment_records_cash_and_original_expiry_without_spendable
     assert_eq!(again["requested_generation"], 2);
     assert_eq!(again["completed_generation"], 1);
     assert_eq!(again["report"], status["report"]);
-    db.finish().await;
 }
 
 /// The account's `terms_outstanding` and `terms_upcoming`.
@@ -851,5 +831,77 @@ async fn a_dated_version_holds_existing_accounts_from_the_earliest_date_they_ski
         (json!(["privacy_policy", "terms_of_service"]), json!([]))
     );
     drop(c);
-    fixture.finish().await;
+}
+
+/// Send `method path` as `account`, and return its answer with the paths
+/// Stripe was asked for meanwhile, in order.
+async fn asked(
+    app: &axum::Router,
+    provider: &Provider,
+    account: Uuid,
+    (method, path): (&str, &str),
+    status: StatusCode,
+) -> (Value, Vec<String>) {
+    provider.requests.lock().unwrap().clear();
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("authorization", auth(account))
+        .body(Body::empty())
+        .unwrap();
+    let answer = response_json(app.clone().oneshot(request).await.unwrap(), status).await;
+    let requests = provider.requests.lock().unwrap();
+    let paths = requests
+        .iter()
+        .map(|r| format!("{} {}", r.method, r.uri.split('?').next().unwrap()))
+        .collect();
+    (answer, paths)
+}
+
+/// Reading the subscription asks Stripe for nothing but the subscription: a
+/// portal session is a write, and its latency would hold up the answer. The
+/// portal asks Stripe about a subscription only when no recorded payment
+/// already shows a relationship to manage.
+#[tokio::test]
+#[ignore = "requires BILLING_TEST_DATABASE_URL"]
+async fn the_subscription_read_and_the_portal_ask_stripe_for_no_more_than_they_need() {
+    const READ: (&str, &str) = ("GET", "/v1/account/subscription");
+    const PORTAL: (&str, &str) = ("POST", "/v1/account/portal");
+    let db = TestDb::new().await;
+    let mut responses = empty_provider();
+    responses.insert(
+        "/billing_portal/sessions".into(),
+        json!({"url":"https://billing.stripe.test/session"}),
+    );
+    let (stripe, provider) = stripe(responses).await;
+    let app = router(db.state(Some(stripe)));
+
+    let new = db.account("cus_new", "open").await;
+    let (answer, paths) = asked(&app, &provider, new, READ, StatusCode::OK).await;
+    assert_eq!(answer["state"], "none");
+    assert_eq!(paths, ["GET /subscriptions"]);
+    let (_, paths) = asked(&app, &provider, new, PORTAL, StatusCode::NOT_FOUND).await;
+    assert_eq!(paths, ["GET /subscriptions"]);
+
+    let paid = db.account("cus_paid", "open").await;
+    db.pool
+        .get()
+        .await
+        .unwrap()
+        .execute(
+            "WITH operation AS (INSERT INTO billing_operation(account_id,kind,reason) \
+                 VALUES ($1,'purchase','test') RETURNING id) \
+             INSERT INTO billing_purchase(id,account_id,operation_id,currency,paid_minor,credits, \
+                 expires_at,purchased_at,kind) \
+             SELECT 'free',$1,id,'usd',0,100,now()+interval '1 day',now(),'purchase' FROM operation",
+            &[&paid],
+        )
+        .await
+        .unwrap();
+    let (answer, paths) = asked(&app, &provider, paid, READ, StatusCode::OK).await;
+    assert_eq!(answer["state"], "inactive");
+    assert_eq!(paths, ["GET /subscriptions"]);
+    let (answer, paths) = asked(&app, &provider, paid, PORTAL, StatusCode::OK).await;
+    assert_eq!(answer["portal_url"], "https://billing.stripe.test/session");
+    assert_eq!(paths, ["POST /billing_portal/sessions"]);
 }

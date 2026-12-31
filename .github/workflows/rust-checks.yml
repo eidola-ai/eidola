@@ -421,7 +421,7 @@ jobs:
           # Each package's test executables, as "<package dir><TAB><executable>".
           tests="$RUNNER_TEMP/billing-tests.tsv"
           : > "$tests"
-          for package in eidola-schema eidola-billing eidola-billing-worker eidola-server-accounts eidola-server-gateway eidola-loadtest; do
+          for package in eidola-postgres eidola-schema eidola-billing eidola-billing-worker eidola-server-accounts eidola-server-gateway eidola-loadtest; do
             id="$(cargo metadata --no-deps --format-version 1 \
               | jq -r --arg name "$package" '.packages[] | select(.name == $name) | .id')"
             jq -r --arg id "$id" \

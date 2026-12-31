@@ -13,21 +13,17 @@ use std::future::{Future, IntoFuture};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, MatchedPath, Request, State};
-use axum::http::{HeaderMap, Method, StatusCode, header};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{StatusCode, header};
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use eidola_billing::BillingError;
 use eidola_billing::runtime::DatabaseHealth;
 use eidola_billing::store::Store;
 use eidola_billing::stripe::StripeClient;
 use eidola_common::issuance_authorization::AuthorizationKey;
-use eidola_telemetry::trace::Traceparent;
-use opentelemetry::trace::{SpanContext, TraceContextExt};
+use eidola_telemetry::http::{RequestMetrics, observe};
 use tokio::net::TcpListener;
-use tracing::Instrument;
-use tracing_opentelemetry::OpenTelemetrySpanExt;
 use utoipa::OpenApi;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -38,7 +34,6 @@ mod body;
 pub mod credentials;
 pub mod db;
 pub mod error;
-pub mod helpers;
 pub mod telemetry;
 pub mod terms;
 pub mod webhooks;
@@ -54,6 +49,8 @@ pub struct AppState {
 
 pub struct AppStateInner {
     pub db_pool: deadpool_postgres::Pool,
+    /// Billing over the same pool.
+    pub billing: Store,
     /// Absent: the Stripe-backed endpoints answer `503`.
     pub stripe: Option<StripeClient>,
     /// Absent: issuance answers `503` (stored authorizations are still
@@ -78,14 +75,14 @@ impl AppState {
         // Built here, so no issuance check waits for the one build.
         credentials::params();
         let database = Arc::new(DatabaseHealth::new());
+        let billing = Store::new(db_pool.clone());
         let webhooks = webhook_secret
-            .map(|secret| {
-                webhooks::Receiver::new(Store::new(db_pool.clone()), secret, database.clone())
-            })
+            .map(|secret| webhooks::Receiver::new(billing.clone(), secret, database.clone()))
             .transpose()?;
         Ok(Self {
             inner: Arc::new(AppStateInner {
                 db_pool,
+                billing,
                 stripe,
                 issuance_key,
                 webhooks,
@@ -140,7 +137,10 @@ pub fn app(state: AppState) -> axum::Router {
             }),
         )
         .route("/v1/webhooks/stripe", post(webhooks::stripe_webhook))
-        .route_layer(axum::middleware::from_fn(measure))
+        .route_layer(axum::middleware::from_fn_with_state(
+            RequestMetrics::new(telemetry::metrics::REQUEST_BUCKETS),
+            observe,
+        ))
         .layer(axum::middleware::map_request(body::one_buffer))
         .layer(DefaultBodyLimit::max(body::MAX_BODY_BYTES))
         .with_state(state)
@@ -200,10 +200,9 @@ async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn readiness(state: &AppState) -> StatusCode {
     // Bound the complete check, including waiting for a connection.
-    let store = Store::new(state.db_pool.clone());
     let check = async {
-        store.check_ingress_protocol().await?;
-        store.check_schema().await
+        state.billing.check_ingress_protocol().await?;
+        state.billing.check_schema().await
     };
     let result = tokio::time::timeout(Duration::from_secs(2), check)
         .await
@@ -217,65 +216,6 @@ async fn readiness(state: &AppState) -> StatusCode {
     }
 }
 
-/// Time each routed request under its matched route template, which is fixed
-/// in code, inside an `http.request` span that is exported only when the
-/// request carries a sampled `traceparent` (`telemetry`).
-async fn measure(request: Request, next: Next) -> Response {
-    let method = match *request.method() {
-        Method::GET => "GET",
-        Method::POST => "POST",
-        _ => "other",
-    };
-    let route = request
-        .extensions()
-        .get::<MatchedPath>()
-        .map(|path| path.as_str().to_string())
-        .unwrap_or_else(|| "unmatched".to_string());
-
-    let span = tracing::info_span!(
-        "http.request",
-        otel.kind = "server",
-        http.request.method = method,
-        http.route = %route,
-        http.response.status_code = tracing::field::Empty,
-        otel.status_code = tracing::field::Empty,
-    );
-    // Before the handler runs: the first child span started under this one
-    // causes it to be built, fixing its sampled flag.
-    if let Some(parent) = requested_trace_parent(request.headers()) {
-        // Fails only when no OpenTelemetry layer is installed, when nothing
-        // is exported anyway.
-        let _ = span.set_parent(opentelemetry::Context::new().with_remote_span_context(parent));
-    }
-
-    async move {
-        let started = std::time::Instant::now();
-        let response = next.run(request).await;
-        let status = response.status().as_u16();
-        let span = tracing::Span::current();
-        span.record("http.response.status_code", status);
-        // A server error fails the span (OpenTelemetry's HTTP conventions),
-        // without the ERROR event that would otherwise be the way to say so.
-        if response.status().is_server_error() {
-            span.record("otel.status_code", "error");
-        }
-        telemetry::metrics::http_request(method, route, status, started.elapsed());
-        response
-    }
-    .instrument(span)
-    .await
-}
-
-/// The sampled remote parent a request asked to be traced under, or `None`
-/// (`eidola_telemetry::trace::Traceparent` decides), counting every
-/// `traceparent` received.
-fn requested_trace_parent(headers: &HeaderMap) -> Option<SpanContext> {
-    let lines = headers.get_all("traceparent");
-    let read = Traceparent::read(lines.iter().map(|line| line.as_bytes()))?;
-    telemetry::metrics::traceparent_received(read.outcome());
-    read.sampled_parent()
-}
-
 /// Check the database admits this build, then serve until `shutdown`,
 /// allowing active requests [`SHUTDOWN_GRACE`] to finish. A shutdown during
 /// the startup check ends it at once. Unacknowledged webhook deliveries
@@ -286,11 +226,10 @@ pub async fn serve(
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), BillingError> {
     tokio::pin!(shutdown);
-    let store = Store::new(state.db_pool.clone());
     tokio::select! {
         biased;
         () = &mut shutdown => return Ok(()),
-        result = store.check_ingress_protocol() => result?,
+        result = state.billing.check_ingress_protocol() => result?,
     }
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let server = axum::serve(listener, app(state))

@@ -15,7 +15,9 @@
 //! explicitly ([`OtlpConfig`]). What a server records — its instruments and
 //! which signals it exports — stays with that server; this crate builds the
 //! exporters and providers, and holds the one rule by which any server
-//! exports a trace ([`trace`]).
+//! exports a trace ([`trace`]). `server` starts a server's telemetry and
+//! `http` observes its requests, each under a feature of its name: the
+//! inference node, whose log policy is measured with it, takes neither.
 
 mod deployment;
 
@@ -29,6 +31,10 @@ use opentelemetry_sdk::Resource;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
 
+#[cfg(feature = "http")]
+pub mod http;
+#[cfg(feature = "server")]
+pub mod server;
 pub mod trace;
 
 /// How often metrics are exported: each export covers this interval, so it is the

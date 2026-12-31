@@ -12,7 +12,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use eidola_server_gateway::handlers::LoggedJson;
+use eidola_server_gateway::body::LoggedJson;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct Counting;

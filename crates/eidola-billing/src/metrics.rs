@@ -19,7 +19,7 @@ use std::time::Duration;
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Gauge, Histogram};
 
-use crate::service::{BILLING_EVENT_TYPES, LOCAL_JOB_KINDS};
+use crate::observation::PurchaseKind;
 use crate::store::{Applied, Backlog};
 
 fn meter() -> opentelemetry::metrics::Meter {
@@ -46,15 +46,12 @@ pub fn currency_label(currency: &str) -> &'static str {
 /// An inbox kind as a label: a supported Stripe event type or local job
 /// kind, else `unsupported`.
 pub fn job_type_label(kind: &str) -> &'static str {
-    BILLING_EVENT_TYPES
-        .iter()
-        .chain(LOCAL_JOB_KINDS)
-        .copied()
+    crate::inbox::kinds()
         .find(|known| *known == kind)
         .unwrap_or("unsupported")
 }
 
-/// Stripe API calls, by `operation` (`stripe::STRIPE_OPERATIONS`), `status`
+/// Stripe API calls, by `operation` (`stripe::Operation`), `status`
 /// (`2xx`; `400`, `401`, `402`, `403`, `404`, `409` or `429`; else `4xx`,
 /// `5xx` or `other`; `timeout` or `network` when no response arrived) and
 /// `error_type` (`none` for a success or no response, else Stripe's error
@@ -78,11 +75,12 @@ static STRIPE_REQUEST_DURATION: LazyLock<Histogram<f64>> = LazyLock::new(|| {
 });
 
 pub(crate) fn stripe_request(
-    operation: &'static str,
+    operation: crate::stripe::Operation,
     status: &'static str,
     error_type: &'static str,
     elapsed: Duration,
 ) {
+    let operation = operation.label();
     STRIPE_REQUESTS.add(
         1,
         &[
@@ -104,7 +102,8 @@ pub(crate) fn stripe_request(
 /// and `outcome`: `completed`, or the failure category the job is left
 /// pending with (`requires_review`, `provider_unavailable`,
 /// `provider_rejected`, `database_unavailable`, `conflict`, `not_found`,
-/// `invalid`, `parse`, `unsupported_kind`, `unsupported_protocol`).
+/// `invalid`, `parse`, `busy`, `schema_behind`, `protocol_unconfigured`,
+/// `protocol_incompatible`, `unsupported_kind`, `unsupported_protocol`).
 static JOBS: LazyLock<Counter<u64>> = LazyLock::new(|| {
     meter()
         .u64_counter("billing.jobs")
@@ -192,14 +191,13 @@ static DISPUTES: LazyLock<Counter<u64>> = LazyLock::new(|| {
         .build()
 });
 
-/// Count what one commit changed. `renewal` says which purchases are a
-/// subscription's later periods.
-pub(crate) fn applied(applied: &Applied, renewal: impl Fn(&str) -> bool) {
+/// Count what one commit changed.
+pub(crate) fn applied(applied: &Applied) {
     for purchase in &applied.purchases {
-        let sale = match purchase.kind.as_str() {
-            "purchase" => "one_time",
-            _ if renewal(&purchase.id) => "subscription_renewal",
-            _ => "subscription_start",
+        let sale = match purchase.kind {
+            PurchaseKind::OneTime => "one_time",
+            PurchaseKind::SubscriptionStart => "subscription_start",
+            PurchaseKind::SubscriptionRenewal => "subscription_renewal",
         };
         let labels = [
             KeyValue::new("sale", sale),
@@ -212,7 +210,7 @@ pub(crate) fn applied(applied: &Applied, renewal: impl Fn(&str) -> bool) {
         REFUNDS.add(
             1,
             &[
-                KeyValue::new("status", *status),
+                KeyValue::new("status", status.as_str()),
                 KeyValue::new("origin", if *ours { "operation" } else { "external" }),
             ],
         );
@@ -294,11 +292,9 @@ static REVIEW_OPEN: LazyLock<Gauge<u64>> = LazyLock::new(|| {
 /// Record the backlog gauges, every label value included, zeros for what is
 /// absent, so a cleared backlog reads zero rather than its last value.
 pub fn backlog(backlog: &Backlog) {
-    let mut work: Vec<(&'static str, u64, u64, f64)> = BILLING_EVENT_TYPES
-        .iter()
-        .chain(LOCAL_JOB_KINDS)
-        .chain(&["unsupported"])
-        .map(|kind| (*kind, 0, 0, 0.0))
+    let mut work: Vec<(&'static str, u64, u64, f64)> = crate::inbox::kinds()
+        .chain(["unsupported"])
+        .map(|kind| (kind, 0, 0, 0.0))
         .collect();
     for (kind, pending, failing, age) in &backlog.work {
         let label = job_type_label(kind);
@@ -345,61 +341,6 @@ pub fn backlog(backlog: &Backlog) {
         backlog.jobs_needing_review,
         &[KeyValue::new("source", "job")],
     );
-}
-
-/// Buckets for a database pool checkout, in seconds: a pooled connection's
-/// recycling check is a round trip, a new one a TCP and TLS handshake; the
-/// upper end is time spent waiting for a free slot.
-const CHECKOUT_BUCKETS: &[f64] = &[
-    0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
-];
-
-/// How long checking a connection out of the database pool took, by
-/// `outcome` (`ok`, `error`, or `canceled` when the caller stopped waiting):
-/// the wait for a free slot plus the connection's recycling check or
-/// handshake (`connection::checkout`).
-static DB_POOL_CHECKOUT_DURATION: LazyLock<Histogram<f64>> = LazyLock::new(|| {
-    meter()
-        .f64_histogram("db.pool.checkout.duration")
-        .with_description("Time to check a connection out of the database pool")
-        .with_unit("s")
-        .with_boundaries(CHECKOUT_BUCKETS.to_vec())
-        .build()
-});
-
-pub(crate) fn db_pool_checkout(elapsed: Duration, outcome: &'static str) {
-    DB_POOL_CHECKOUT_DURATION.record(elapsed.as_secs_f64(), &[KeyValue::new("outcome", outcome)]);
-}
-
-/// Register the observable gauges read from `pool` at each export, named as
-/// the gateway names its own: `db.pool.connections{state=in_use|idle}`,
-/// `db.pool.waiting` (checkouts waiting for a connection) and
-/// `db.pool.max_size`. Connections detached from the pool to hold a session
-/// lock are not counted.
-pub fn register_db_pool(pool: deadpool_postgres::Pool) {
-    let max_size = pool.clone();
-    meter()
-        .u64_observable_gauge("db.pool.max_size")
-        .with_description("Most connections the database pool may hold")
-        .with_callback(move |gauge| gauge.observe(max_size.status().max_size as u64, &[]))
-        .build();
-    let connections = pool.clone();
-    meter()
-        .u64_observable_gauge("db.pool.connections")
-        .with_description("Database pool connections, by state")
-        .with_callback(move |gauge| {
-            let status = connections.status();
-            let idle = status.available as u64;
-            let in_use = status.size.saturating_sub(status.available) as u64;
-            gauge.observe(in_use, &[KeyValue::new("state", "in_use")]);
-            gauge.observe(idle, &[KeyValue::new("state", "idle")]);
-        })
-        .build();
-    meter()
-        .u64_observable_gauge("db.pool.waiting")
-        .with_description("Checkouts waiting for a database pool connection")
-        .with_callback(move |gauge| gauge.observe(pool.status().waiting as u64, &[]))
-        .build();
 }
 
 #[cfg(test)]

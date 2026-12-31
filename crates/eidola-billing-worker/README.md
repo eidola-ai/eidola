@@ -47,7 +47,7 @@ v1.charge.dispute.funds_withdrawn
 v1.charge.dispute.funds_reinstated
 ```
 
-`STRIPE_WEBHOOK_SECRET` is that destination's signing secret (`whsec_…`); every destination has its own. Retire any snapshot destination pointed at this endpoint: its deliveries are refused, and they fail visibly in Stripe's delivery log rather than being processed. The list is `BILLING_EVENT_TYPES` in the shared billing crate, which `compose.yaml`'s stripe-cli forwards for local development.
+`STRIPE_WEBHOOK_SECRET` is that destination's signing secret (`whsec_…`); every destination has its own. Retire any snapshot destination pointed at this endpoint: its deliveries are refused, and they fail visibly in Stripe's delivery log rather than being processed. The list is `STRIPE_EVENTS` in the shared billing crate, which `compose.yaml`'s stripe-cli forwards for local development.
 
 The worker needs the database settings and `STRIPE_API_KEY`, but no webhook secret. It opens no HTTP listener. Its timer retries pending database work, including webhook observations, account repair requests, and interrupted refunds/closures; it never periodically scans Stripe accounts. Each process handles one batch at a time. Scale worker containers for parallel accounts. Database locks coordinate duplicate deliveries, multiple workers, and direct support commands; durable operation identities and Stripe idempotency remain necessary when a process loses a provider response.
 

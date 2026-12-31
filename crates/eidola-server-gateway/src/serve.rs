@@ -17,6 +17,7 @@ use eidola_server_gateway::AppState;
 use eidola_server_gateway::backend::Catalog;
 use eidola_server_gateway::credentials;
 use eidola_server_gateway::telemetry;
+use eidola_telemetry::http::{RequestMetrics, observe};
 
 /// Server configuration.
 struct Config {
@@ -106,11 +107,7 @@ impl Config {
 
         // A refresh period drives a detached loop where zero is a
         // live-process failure (a panicked ticker), so it is refused here.
-        let engine_placement_refresh = eidola_server_gateway::helpers::refresh_secs_from_env(
-            env,
-            "ENGINE_PLACEMENT_REFRESH_SECS",
-            30,
-        )?;
+        let engine_placement_refresh = env.refresh_secs("ENGINE_PLACEMENT_REFRESH_SECS", 30)?;
 
         let proof_verification_threads = match env
             .var("PROOF_VERIFICATION_THREADS")
@@ -169,26 +166,39 @@ pub async fn run(
     let otel_guard = telemetry::init(&env);
     info!(target: "eidola_server_gateway", "Environment variable prefix: {:?}", env.prefix());
 
-    // Load configuration
-    let config = Config::load(&env).await.map_err(|e| {
-        error!(target: "eidola_server_gateway", "Configuration error: {}", e);
-        e
-    })?;
+    let result = start(&env, engine_setup).await;
+    if let Err(e) = &result {
+        error!(target: "eidola_server_gateway", "gateway stopped: {e}");
+    }
+    // The global subscriber and meter provider hold the exporters until the
+    // process ends, so nothing buffered leaves unless it is flushed here.
+    if let Some(guard) = otel_guard {
+        guard.shutdown();
+    }
+    result
+}
+
+/// Configure and serve until shutdown. A failure is returned, not logged:
+/// [`run`] logs it once, before telemetry is flushed.
+async fn start(
+    env: &Env,
+    engine_setup: Option<EngineSetup>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let config = Config::load(env)
+        .await
+        .map_err(|e| format!("Configuration error: {e}"))?;
 
     info!(target: "eidola_server_gateway", "Starting Eidola server on {}", config.bind_addr);
 
     // Create database connection pool
-    let db_pool = eidola_server_gateway::db::create_pool(
+    let db_pool = eidola_postgres::create_pool(
         &config.database_url,
         config.database_password.as_deref(),
         config.database_ssl_cert.as_deref(),
         config.database_pool_size,
     )
-    .map_err(|e| {
-        error!(target: "eidola_server_gateway", "Database pool error: {}", e);
-        e
-    })?;
-    telemetry::metrics::register_db_pool(db_pool.clone());
+    .map_err(|e| format!("Database pool error: {e}"))?;
+    eidola_postgres::metrics::register_pool(db_pool.clone());
 
     if config.accounts_base_url.is_none() {
         warn!(target: "eidola_server_gateway",
@@ -233,21 +243,16 @@ pub async fn run(
         Some(token) if !eidola_server_gateway::engine_trust::PINNED_MODELS.is_empty() => {
             use eidola_server_gateway::engine_router::{self, placement};
             let token = eidola_server_gateway::engine_trust::protocol::EngineToken::new(token)
-                .map_err(|e| {
-                    error!(target: "eidola_server_gateway", "ENGINE_TOKEN: {e}");
-                    e.to_string()
-                })?;
+                .map_err(|e| format!("ENGINE_TOKEN: {e}"))?;
             let setup = match engine_setup {
                 Some(setup) => setup,
                 None => {
                     let models = engine_router::EngineModel::compiled()?;
-                    let mut tls_roots = rustls::RootCertStore::empty();
-                    tls_roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
                     EngineSetup {
                         models,
                         clients: engine_router::attesting_client_factory(
                             engine_router::AttestationRoots {
-                                tls_roots,
+                                tls_roots: eidola_tls::webpki_roots(),
                                 trusted_ark_der: None,
                                 trusted_ask_der: None,
                             },
@@ -287,10 +292,7 @@ pub async fn run(
     // an override that names no served model, or does not fit its pricing,
     // refuses the boot rather than being ignored.
     let pricing_overrides = env.var("PRICING_OVERRIDES").filter(|s| !s.is_empty());
-    let catalog = Catalog::new(pricing_overrides.as_deref()).map_err(|e| {
-        error!(target: "eidola_server_gateway", "{e}");
-        e
-    })?;
+    let catalog = Catalog::new(pricing_overrides.as_deref())?;
 
     // Create shared state
     let state = AppState::new(
@@ -319,10 +321,7 @@ pub async fn run(
         eidola_server_gateway::db::MAX_CLOCK_SKEW,
     )
     .await
-    .map_err(|e| {
-        error!(target: "eidola_server_gateway", "Database clock skew check failed: {}", e);
-        e.to_string()
-    })?;
+    .map_err(|e| format!("Database clock skew check failed: {e}"))?;
 
     // Provision issuer keys on boot and start periodic rotation task.
     match credentials::ensure_keys(
@@ -348,10 +347,7 @@ pub async fn run(
 
     // Keep the database connection pool warm and prevent serverless Postgres
     // (e.g. Neon) from autosuspending the compute during quiet periods.
-    eidola_server_gateway::db::spawn_keepalive(
-        state.db_pool.clone(),
-        std::time::Duration::from_secs(60),
-    );
+    eidola_postgres::spawn_keepalive(state.db_pool.clone(), std::time::Duration::from_secs(60));
 
     // Build the router with OpenAPI integration
     let live_spends = state.live_spends.clone();
@@ -370,18 +366,15 @@ pub async fn run(
     );
     // Every response shaped, refusals and 404s included (`padding::shape`);
     // observed outside that, so the metrics see what the client got.
-    let app = eidola_server_gateway::padding::shape(router).layer(axum::middleware::from_fn(
-        eidola_server_gateway::middleware::observe,
-    ));
+    let app =
+        eidola_server_gateway::padding::shape(router).layer(axum::middleware::from_fn_with_state(
+            RequestMetrics::new(telemetry::metrics::LATENCY_BUCKETS),
+            observe,
+        ));
 
     let listener = TcpListener::bind(config.bind_addr).await?;
     info!(target: "eidola_server_gateway", "Listening on http://{}", config.bind_addr);
     eidola_server_gateway::shutdown::serve(listener, app, live_spends, shutdown_signal()).await?;
-
-    // Flush OTel data before exiting.
-    if let Some(guard) = otel_guard {
-        guard.shutdown();
-    }
 
     Ok(())
 }

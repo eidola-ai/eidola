@@ -70,16 +70,15 @@ async fn run(env: &Env) -> Result<(), String> {
     let terms_seed = terms::seed_from_env(env)?;
     let terms_feed_base_url =
         optional(env, "TERMS_FEED_BASE_URL").map(|s| s.trim_end_matches('/').to_string());
-    let terms_refresh =
-        eidola_server_accounts::helpers::refresh_secs_from_env(env, "TERMS_REFRESH_SECS", 600)?;
+    let terms_refresh = env.refresh_secs("TERMS_REFRESH_SECS", 600)?;
 
-    let pool = eidola_billing::connection::create_pool(
+    let pool = eidola_postgres::create_pool(
         &database_url,
         optional(env, "DATABASE_PASSWORD").as_deref(),
         optional(env, "DATABASE_SSL_CERT").as_deref(),
         env.database_pool_size()?,
     )?;
-    eidola_billing::metrics::register_db_pool(pool.clone());
+    eidola_postgres::metrics::register_pool(pool.clone());
 
     let stripe = optional(env, "STRIPE_API_KEY").map(StripeClient::new);
     if stripe.is_none() {
@@ -151,7 +150,7 @@ async fn run(env: &Env) -> Result<(), String> {
     }
 
     credentials::spawn_issuance_pruning(pool.clone());
-    db::spawn_keepalive(pool.clone(), std::time::Duration::from_secs(60));
+    eidola_postgres::spawn_keepalive(pool.clone(), std::time::Duration::from_secs(60));
 
     let state =
         AppState::new(pool, stripe, issuance_key, webhook_secret).map_err(|e| e.to_string())?;

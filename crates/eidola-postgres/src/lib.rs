@@ -1,13 +1,19 @@
-//! Database connections use the caller's PostgreSQL identity and verified TLS.
+//! How Eidola's servers reach PostgreSQL: the gateway, the account service and
+//! the billing worker.
 //!
+//! Connections use the caller's PostgreSQL identity and verified TLS.
 //! Every connection is TLS, with the server's certificate chain and hostname
 //! verified: there is no plaintext mode, for production, development or
 //! tests. A database whose certificate does not chain to a WebPKI root is
 //! trusted through `DATABASE_SSL_CERT`, which is how a local development
 //! database and the test database are reached (`scripts/dev-postgres-tls.sh`).
+//!
+//! What a service asks the database stays with the service, and so does the
+//! schema migration it needs.
+//!
+//! A service that links this crate names `eidola_postgres` in its log filter.
 
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use deadpool_postgres::{
@@ -17,12 +23,15 @@ use deadpool_postgres::{
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use tokio_postgres::config::SslMode;
+use tokio_postgres::error::SqlState;
 use tokio_postgres_rustls::MakeRustlsConnect;
 
+pub mod metrics;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+
 /// Create a connection pool of at most `max_size` connections from a
-/// PostgreSQL connection string. The store detaches up to eight more from it
-/// to hold session locks (`Store::claim_event` and reconciliation), outside
-/// that bound.
+/// PostgreSQL connection string.
 pub fn create_pool(
     database_url: &str,
     database_password: Option<&str>,
@@ -94,8 +103,8 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 pub const RECYCLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The server's limit on each statement, `statement_timeout`, set on every
-/// connection. A statement that may rightly take longer, such as pruning,
-/// sets its own limit for its transaction (`SET LOCAL`).
+/// connection. A statement that may rightly take longer sets its own limit for
+/// its transaction (`SET LOCAL`).
 pub const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// TCP keepalive on every connection: the first probe after this long without
@@ -149,7 +158,7 @@ pub async fn checkout(pool: &Pool) -> Result<Object, PoolError> {
             .await
             .unwrap_or(Err(PoolError::Timeout(TimeoutType::Wait)))
     };
-    timed(get, crate::metrics::db_pool_checkout).await
+    timed(get, metrics::pool_checkout).await
 }
 
 /// Await a pool checkout, recording its duration through `record` exactly
@@ -218,8 +227,7 @@ pub fn parse_database_url(database_url: &str) -> Result<tokio_postgres::Config, 
 /// roots, plus the roots in `database_ssl_cert` (PEM) when given. The extra
 /// roots are trusted alongside the WebPKI's, not instead of them.
 pub fn tls_connector(database_ssl_cert: Option<&str>) -> Result<MakeRustlsConnect, String> {
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut root_store = eidola_tls::webpki_roots();
 
     if let Some(database_ssl_cert) = database_ssl_cert.filter(|value| !value.is_empty()) {
         let certificates = CertificateDer::pem_slice_iter(database_ssl_cert.as_bytes())
@@ -241,17 +249,80 @@ pub fn tls_connector(database_ssl_cert: Option<&str>) -> Result<MakeRustlsConnec
         }
     }
 
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(eidola_tls::provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("database TLS configuration: {e}"))?
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
-    Ok(MakeRustlsConnect::new(config))
+    Ok(MakeRustlsConnect::new(eidola_tls::client_config_with(
+        root_store,
+    )))
+}
+
+/// Whether the database has had schema migration `number`, or a later one. A
+/// database that has no record of migrations, or whose record this role may
+/// not read, is taken not to have.
+pub async fn has_migration(
+    client: &tokio_postgres::Client,
+    number: i64,
+) -> Result<bool, tokio_postgres::Error> {
+    let newest = client
+        .query_one("SELECT max(number) FROM schema_migration", &[])
+        .await;
+    match newest {
+        Ok(row) => Ok(row.get::<_, Option<i64>>(0) >= Some(number)),
+        Err(e)
+            if matches!(
+                e.code(),
+                Some(&SqlState::UNDEFINED_TABLE | &SqlState::INSUFFICIENT_PRIVILEGE)
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Log-safe rendering of a `tokio_postgres` error: its `Display` (a fixed
+/// string per error kind — "db error", "connection closed", …) plus the
+/// SQLSTATE code when one exists. Never its `Debug`: that prints the
+/// server-authored message and DETAIL, and Postgres quotes row values
+/// there — a unique-violation DETAIL carries the conflicting key's
+/// values verbatim. The SQLSTATE alone (23505 unique_violation, 23514
+/// check_violation, …) names the failure class from a bounded vocabulary
+/// without carrying any value.
+pub fn error_summary(e: &tokio_postgres::Error) -> String {
+    match e.code() {
+        Some(code) => format!("{e} (sqlstate {})", code.code()),
+        None => e.to_string(),
+    }
+}
+
+/// Spawn a background task that issues `SELECT 1` against the pool on a
+/// fixed interval. This serves two purposes when running against a
+/// serverless Postgres like Neon: it keeps the upstream compute from
+/// autosuspending during quiet periods, and it ensures the pool always
+/// has at least one warm, recently-validated connection so the first
+/// real request after an idle stretch does not pay a cold-start penalty.
+pub fn spawn_keepalive(pool: Pool, interval: Duration) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Skip the immediate first tick: startup already touches the pool.
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            match checkout(&pool).await {
+                Ok(client) => {
+                    if let Err(e) = client.execute("SELECT 1", &[]).await {
+                        tracing::warn!("db keepalive query failed: {}", error_summary(&e));
+                    }
+                }
+                Err(e) => tracing::warn!("db keepalive pool checkout failed: {e}"),
+            }
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::HoldingProxy;
 
     thread_local! {
         static RECORDED: std::cell::RefCell<Vec<&'static str>> =
@@ -280,107 +351,6 @@ mod tests {
         );
     }
 
-    /// A TCP proxy in front of the test database that can hold every byte, both
-    /// ways and on new connections, until released: a database that has stopped
-    /// answering while its TCP still acknowledges (a hung server, or a partition
-    /// behind a proxy). Nothing on the TCP level notices such a database, so
-    /// only the time limits above can.
-    struct HoldingProxy {
-        port: u16,
-        upstream: tokio_postgres::Config,
-        held: tokio::sync::watch::Sender<bool>,
-    }
-
-    impl HoldingProxy {
-        /// A proxy to the database `database_url` names, passing traffic.
-        async fn start(database_url: &str) -> Self {
-            use tokio::net::{TcpListener, TcpStream};
-
-            let upstream = parse_database_url(database_url).unwrap();
-            let host = match &upstream.get_hosts()[0] {
-                tokio_postgres::config::Host::Tcp(host) => host.clone(),
-                #[cfg(unix)]
-                tokio_postgres::config::Host::Unix(_) => panic!("the test database must be on TCP"),
-            };
-            let port = upstream.get_ports().first().copied().unwrap_or(5432);
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let (held, gate) = tokio::sync::watch::channel(false);
-            let proxy = Self {
-                port: listener.local_addr().unwrap().port(),
-                upstream,
-                held,
-            };
-            tokio::spawn(async move {
-                while let Ok((inbound, _)) = listener.accept().await {
-                    let (host, mut gate) = (host.clone(), gate.clone());
-                    tokio::spawn(async move {
-                        if gate.wait_for(|held| !*held).await.is_err() {
-                            return;
-                        }
-                        let Ok(outbound) = TcpStream::connect((host.as_str(), port)).await else {
-                            return;
-                        };
-                        let (from_client, to_client) = inbound.into_split();
-                        let (from_server, to_server) = outbound.into_split();
-                        tokio::join!(
-                            Self::pipe(from_client, to_server, gate.clone()),
-                            Self::pipe(from_server, to_client, gate),
-                        );
-                    });
-                }
-            });
-            proxy
-        }
-
-        async fn pipe(
-            mut from: tokio::net::tcp::OwnedReadHalf,
-            mut to: tokio::net::tcp::OwnedWriteHalf,
-            mut gate: tokio::sync::watch::Receiver<bool>,
-        ) {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-            let mut buffer = vec![0; 16 * 1024];
-            while let Ok(read @ 1..) = from.read(&mut buffer).await {
-                if gate.wait_for(|held| !*held).await.is_err()
-                    || to.write_all(&buffer[..read]).await.is_err()
-                {
-                    return;
-                }
-            }
-        }
-
-        /// A connection string for the database through this proxy: to the
-        /// proxy's address, with the database's host name for TLS.
-        fn url(&self) -> String {
-            let host = match &self.upstream.get_hosts()[0] {
-                tokio_postgres::config::Host::Tcp(host) => host.clone(),
-                #[cfg(unix)]
-                tokio_postgres::config::Host::Unix(_) => unreachable!(),
-            };
-            let mut url = format!(
-                "host={host} hostaddr=127.0.0.1 port={} user={} dbname={} sslmode=require",
-                self.port,
-                self.upstream.get_user().unwrap(),
-                self.upstream
-                    .get_dbname()
-                    .or(self.upstream.get_user())
-                    .unwrap(),
-            );
-            if let Some(password) = self.upstream.get_password() {
-                url.push_str(&format!(
-                    " password='{}'",
-                    std::str::from_utf8(password).unwrap()
-                ));
-            }
-            url
-        }
-
-        /// Hold every byte from now on, or pass them again.
-        fn hold(&self, held: bool) {
-            self.held.send_replace(held);
-        }
-    }
-
     /// **Every wait on the database is bounded**, against Postgres: a
     /// statement the server takes too long over is cancelled by the server
     /// at [`STATEMENT_TIMEOUT`], and a checkout from a database that has
@@ -395,7 +365,7 @@ mod tests {
         let pool = create_pool(
             &proxy.url(),
             None,
-            std::env::var("DATABASE_SSL_CERT").ok().as_deref(),
+            crate::test_support::ssl_cert().as_deref(),
             NonZeroUsize::new(POOLED).unwrap(),
         )
         .unwrap();

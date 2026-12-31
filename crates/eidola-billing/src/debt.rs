@@ -11,9 +11,7 @@ use tokio_postgres::types::ToSql;
 use uuid::Uuid;
 
 use crate::BillingError;
-
-/// Locks the account row, which every balance mutation holds until it commits.
-const LOCK_ACCOUNT: &str = "SELECT 1 FROM account WHERE id = $1 FOR UPDATE";
+use crate::balance::LOCK_ACCOUNT;
 
 /// A dispute to collect for (`$1`), with its purchase's account and currency.
 const COLLECTION: &str = "\

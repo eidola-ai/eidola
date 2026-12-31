@@ -6,16 +6,21 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod support;
+
 use axum::extract::{FromRequest, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Form, Json, Router};
 use deadpool_postgres::Pool;
 use eidola_billing::BillingError;
+use eidola_billing::observation::{AccountState, RefundState};
 use eidola_billing::service::BillingService;
-use eidola_billing::store::{RefundRequest, Store};
+use eidola_billing::store::{RefundAmount, RefundRequest, Store};
 use eidola_billing::stripe::StripeClient;
+use eidola_postgres::test_support::TestDatabase;
 use serde_json::{Value, json};
+use support::Locked as _;
 use uuid::Uuid;
 
 #[derive(Default)]
@@ -128,8 +133,7 @@ async fn serve(State(state): State<Arc<Mutex<Provider>>>, request: Request) -> R
 
 struct Fixture {
     account: Uuid,
-    schema: String,
-    admin: tokio_postgres::Client,
+    database: TestDatabase,
     pool: Pool,
     service: Arc<BillingService>,
     stripe: StripeClient,
@@ -137,36 +141,17 @@ struct Fixture {
     http: tokio::task::JoinHandle<()>,
 }
 
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.http.abort();
+    }
+}
+
 impl Fixture {
     async fn new() -> Self {
-        let url = std::env::var("BILLING_TEST_DATABASE_URL")
-            .expect("set isolated BILLING_TEST_DATABASE_URL");
-        let tls = eidola_billing::connection::tls_connector(
-            std::env::var("DATABASE_SSL_CERT").ok().as_deref(),
-        )
-        .unwrap();
-        let (admin, connection) = eidola_billing::connection::parse_database_url(&url)
-            .unwrap()
-            .connect(tls.clone())
-            .await
-            .unwrap();
-        tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        let schema = format!("billing_service_{}", Uuid::new_v4().simple());
-        admin
-            .batch_execute(&format!("CREATE SCHEMA {schema}"))
-            .await
-            .unwrap();
-        let mut config = eidola_billing::connection::parse_database_url(&url).unwrap();
-        config.options(format!("-c search_path={schema},public"));
-        config.application_name(&schema);
-        let pool = eidola_billing::connection::pool_builder(config, tls)
-            .max_size(8)
-            .build()
-            .unwrap();
+        let database = TestDatabase::new(eidola_schema::SCHEMA).await;
+        let pool = database.pool.clone();
         let c = pool.get().await.unwrap();
-        c.batch_execute(eidola_schema::SCHEMA).await.unwrap();
         let account = Uuid::new_v4();
         c.execute(
             "INSERT INTO account(id,secret_hash,stripe_customer_id) VALUES($1,'test','cus_1')",
@@ -196,8 +181,7 @@ impl Fixture {
         service.reconcile_account(account).await.unwrap();
         Self {
             account,
-            schema,
-            admin,
+            database,
             pool,
             service,
             stripe,
@@ -211,8 +195,7 @@ impl Fixture {
             id: Uuid::new_v4(),
             account_id: self.account,
             purchase_id: "cs_1".into(),
-            credits: 1_000_000,
-            cash_minor: None,
+            amount: RefundAmount::Credits(1_000_000),
             reason: "support case".into(),
         }
     }
@@ -221,15 +204,6 @@ impl Fixture {
         eidola_billing::balance::available_balance(&self.pool.get().await.unwrap(), self.account)
             .await
             .unwrap()
-    }
-
-    async fn close(self) {
-        self.http.abort();
-        self.pool.close();
-        self.admin
-            .batch_execute(&format!("DROP SCHEMA {} CASCADE", self.schema))
-            .await
-            .unwrap();
     }
 }
 
@@ -248,13 +222,12 @@ async fn a_lost_refund_response_is_recovered_without_a_second_payment() {
             .await
             .unwrap()
             .state,
-        "submitting"
+        RefundState::Submitting
     );
     let operation = f.service.resume_refund(request.id).await.unwrap();
-    assert_eq!(operation.state, "succeeded");
+    assert_eq!(operation.state, RefundState::Succeeded);
     assert_eq!(f.provider.lock().unwrap().posts.len(), 1);
     assert_eq!(f.balance().await, 1_000_000);
-    f.close().await;
 }
 
 #[tokio::test]
@@ -280,7 +253,7 @@ async fn a_rejected_retry_cannot_resolve_an_earlier_unknown_refund() {
             .await
             .unwrap()
             .state,
-        "submitting"
+        RefundState::Submitting
     );
     assert!(f.service.release_refund(request.id).await.is_err());
     assert!(
@@ -300,11 +273,10 @@ async fn a_rejected_retry_cannot_resolve_an_earlier_unknown_refund() {
     f.provider.lock().unwrap().refunds = delayed;
     assert_eq!(
         f.service.resume_refund(request.id).await.unwrap().state,
-        "succeeded"
+        RefundState::Succeeded
     );
     assert_eq!(f.provider.lock().unwrap().posts.len(), 2);
     assert_eq!(f.balance().await, 1_000_000);
-    f.close().await;
 }
 
 #[tokio::test]
@@ -324,16 +296,15 @@ async fn a_rejected_first_submission_can_release_its_refund_hold() {
             .await
             .unwrap()
             .state,
-        "failed"
+        RefundState::Failed
     );
     assert_eq!(f.balance().await, 1_000_000);
     assert_eq!(
         f.service.release_refund(request.id).await.unwrap().state,
-        "released"
+        RefundState::Released
     );
     assert_eq!(f.balance().await, 2_000_000);
     assert!(f.provider.lock().unwrap().refunds.is_empty());
-    f.close().await;
 }
 
 #[tokio::test]
@@ -355,7 +326,6 @@ async fn account_repair_finishes_an_approved_intent_but_creates_no_new_one() {
         1
     );
     assert_eq!(f.balance().await, 1_000_000);
-    f.close().await;
 }
 
 #[tokio::test]
@@ -365,10 +335,9 @@ async fn releasing_a_prepared_refund_never_submits_it_first() {
     let request = f.request();
     f.service.store().prepare_refund(&request).await.unwrap();
     let released = f.service.release_refund(request.id).await.unwrap();
-    assert_eq!(released.state, "released");
+    assert_eq!(released.state, RefundState::Released);
     assert_eq!(f.provider.lock().unwrap().posts.len(), 0);
     assert_eq!(f.balance().await, 2_000_000);
-    f.close().await;
 }
 
 #[tokio::test]
@@ -387,7 +356,6 @@ async fn an_uncertain_old_attempt_is_not_resubmitted_after_key_retention() {
     ));
     assert_eq!(f.provider.lock().unwrap().posts.len(), 0);
     assert_eq!(f.balance().await, 1_000_000);
-    f.close().await;
 }
 
 #[tokio::test]
@@ -395,13 +363,11 @@ async fn an_uncertain_old_attempt_is_not_resubmitted_after_key_retention() {
 async fn cash_only_refund_does_not_cancel_account_credits() {
     let f = Fixture::new().await;
     let mut request = f.request();
-    request.credits = 0;
-    request.cash_minor = Some(300);
+    request.amount = RefundAmount::CashOnly(300);
     f.service.submit_refund(&request).await.unwrap();
     f.service.reconcile_account(f.account).await.unwrap();
     assert_eq!(f.balance().await, 2_000_000);
     assert_eq!(f.provider.lock().unwrap().posts.len(), 1);
-    f.close().await;
 }
 
 #[tokio::test]
@@ -414,7 +380,7 @@ async fn repair_resumes_closure_and_refunds_payments_arriving_after_it() {
     assert_eq!(f.provider.lock().unwrap().cancellations, 1);
     assert_eq!(
         f.service.store().account_state(f.account).await.unwrap(),
-        "closed"
+        AccountState::Closed
     );
     assert_eq!(f.balance().await, 0);
     f.provider.lock().unwrap().purchases = 2;
@@ -423,9 +389,8 @@ async fn repair_resumes_closure_and_refunds_payments_arriving_after_it() {
     assert_eq!(f.balance().await, 0);
     assert_eq!(
         f.service.store().account_state(f.account).await.unwrap(),
-        "closed"
+        AccountState::Closed
     );
-    f.close().await;
 }
 
 #[tokio::test]
@@ -449,7 +414,6 @@ async fn a_canceled_reconciliation_releases_its_database_lock() {
     })
     .await
     .unwrap();
-    f.close().await;
 }
 
 #[tokio::test]
@@ -463,12 +427,11 @@ async fn durable_jobs_finish_work_started_by_an_operator_who_disappeared() {
     assert_eq!(report.failed, 0);
     assert_eq!(
         f.service.store().account_state(f.account).await.unwrap(),
-        "closed"
+        AccountState::Closed
     );
     assert_eq!(f.provider.lock().unwrap().cancellations, 1);
     assert_eq!(f.provider.lock().unwrap().posts.len(), 1);
     assert_eq!(f.service.drain_events(32).await.unwrap().processed, 0);
-    f.close().await;
 }
 
 #[tokio::test]
@@ -479,7 +442,7 @@ async fn a_known_pending_refund_waits_for_observation_without_background_polling
     let request = f.request();
     assert_eq!(
         f.service.submit_refund(&request).await.unwrap().state,
-        "pending"
+        RefundState::Pending
     );
     assert_eq!(f.service.drain_events(32).await.unwrap().processed, 0);
     f.provider.lock().unwrap().refunds[0]["status"] = json!("succeeded");
@@ -491,10 +454,9 @@ async fn a_known_pending_refund_waits_for_observation_without_background_polling
             .await
             .unwrap()
             .state,
-        "succeeded"
+        RefundState::Succeeded
     );
     assert_eq!(f.provider.lock().unwrap().posts.len(), 1);
-    f.close().await;
 }
 
 #[tokio::test]
@@ -508,11 +470,10 @@ async fn recording_an_alternate_payout_never_creates_a_stripe_refund() {
         .confirm_external_refund(request.id, "case-123-payment")
         .await
         .unwrap();
-    assert_eq!(operation.state, "succeeded");
+    assert_eq!(operation.state, RefundState::Succeeded);
     f.service.reconcile_account(f.account).await.unwrap();
     assert_eq!(f.provider.lock().unwrap().posts.len(), 0);
     assert_eq!(f.balance().await, 1_000_000);
-    f.close().await;
 }
 
 #[tokio::test]
@@ -520,7 +481,7 @@ async fn recording_an_alternate_payout_never_creates_a_stripe_refund() {
 async fn an_alternate_payout_survives_reconciliation_and_resumes_closure() {
     let f = Fixture::new().await;
     let mut request = f.request();
-    request.credits = 2_000_000;
+    request.amount = RefundAmount::Credits(2_000_000);
     f.provider.lock().unwrap().refund_pending = true;
     f.service.submit_refund(&request).await.unwrap();
     f.provider.lock().unwrap().refunds[0]["status"] = json!("failed");
@@ -552,7 +513,7 @@ async fn an_alternate_payout_survives_reconciliation_and_resumes_closure() {
     assert_eq!(f.service.drain_events(100).await.unwrap().failed, 0);
     assert_eq!(
         f.service.store().account_state(f.account).await.unwrap(),
-        "closed"
+        AccountState::Closed
     );
     f.service.reconcile_account(f.account).await.unwrap();
     assert_eq!(
@@ -562,7 +523,7 @@ async fn an_alternate_payout_survives_reconciliation_and_resumes_closure() {
             .await
             .unwrap()
             .state,
-        "succeeded"
+        RefundState::Succeeded
     );
     assert!(f.service.release_refund(request.id).await.is_err());
     assert!(
@@ -573,7 +534,6 @@ async fn an_alternate_payout_survives_reconciliation_and_resumes_closure() {
     );
     assert_eq!(f.provider.lock().unwrap().posts.len(), 1);
     assert_eq!(f.balance().await, 0);
-    f.close().await;
 }
 
 #[tokio::test]
@@ -581,7 +541,7 @@ async fn an_alternate_payout_survives_reconciliation_and_resumes_closure() {
 async fn releasing_a_hold_reopens_a_completed_closure_job() {
     let f = Fixture::new().await;
     let mut request = f.request();
-    request.credits = 2_000_000;
+    request.amount = RefundAmount::Credits(2_000_000);
     f.provider.lock().unwrap().refund_pending = true;
     f.service.submit_refund(&request).await.unwrap();
     f.provider.lock().unwrap().refunds[0]["status"] = json!("failed");
@@ -601,7 +561,7 @@ async fn releasing_a_hold_reopens_a_completed_closure_job() {
     assert_eq!(f.service.drain_events(100).await.unwrap().failed, 0);
     assert_eq!(
         f.service.store().account_state(f.account).await.unwrap(),
-        "closed"
+        AccountState::Closed
     );
     assert_eq!(
         f.service
@@ -610,11 +570,10 @@ async fn releasing_a_hold_reopens_a_completed_closure_job() {
             .await
             .unwrap()
             .state,
-        "released"
+        RefundState::Released
     );
     assert_eq!(f.provider.lock().unwrap().posts.len(), 2);
     assert_eq!(f.balance().await, 0);
-    f.close().await;
 }
 
 #[tokio::test]
@@ -636,9 +595,9 @@ async fn losing_the_database_lock_prevents_an_old_provider_response_from_overwri
         .unwrap();
     // Simulate a database disconnect while the old caller waits on Stripe.
     // The provider's status then changes and another worker observes it.
-    let killed = f.admin.query(
-        "SELECT pg_terminate_backend(a.pid) FROM pg_stat_activity a JOIN pg_locks l ON l.pid=a.pid \
-         WHERE a.application_name=$1 AND l.locktype='advisory' AND l.granted", &[&f.schema]
+    let killed = f.database.admin.query(
+        "SELECT pg_terminate_backend(a.pid,10000) FROM pg_stat_activity a JOIN pg_locks l ON l.pid=a.pid \
+         WHERE a.application_name=$1 AND l.locktype='advisory' AND l.granted", &[&f.database.schema]
     ).await.unwrap();
     assert_eq!(killed.len(), 1);
     f.provider.lock().unwrap().refunds[0]["status"] = json!("failed");
@@ -647,10 +606,9 @@ async fn losing_the_database_lock_prevents_an_old_provider_response_from_overwri
     assert!(old.await.unwrap().is_err());
     assert_eq!(
         f.service.store().get_refund(id).await.unwrap().state,
-        "failed"
+        RefundState::Failed
     );
     assert_eq!(f.balance().await, 1_000_000);
-    f.close().await;
 }
 
 #[tokio::test]
@@ -708,7 +666,15 @@ async fn separate_workers_do_not_duplicate_a_claim_and_a_later_repair_is_not_los
         (pending.requested_generation, pending.completed_generation),
         (2, 1)
     );
-    assert_eq!(second.drain_events(32).await.unwrap().completed, 1);
+    // The server frees the first worker's lock only once it sees that worker's
+    // connection close, so the job may be unclaimable for a moment.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while second.drain_events(32).await.unwrap().completed == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     let complete = f
         .service
         .store()
@@ -721,7 +687,6 @@ async fn separate_workers_do_not_duplicate_a_claim_and_a_later_repair_is_not_los
     );
     assert_eq!(complete.report.unwrap().purchases, 1);
     assert_eq!(f.provider.lock().unwrap().snapshot_reads, before + 2);
-    f.close().await;
 }
 
 #[tokio::test]
@@ -771,7 +736,6 @@ async fn a_thin_event_reconciles_its_related_objects_account_and_a_snapshot_kind
     assert_eq!(rows[1].get::<_, Option<String>>(2), None);
     // Only an account repair keeps a report.
     assert!(rows.iter().all(|row| row.get::<_, bool>(3)));
-    f.close().await;
 }
 
 #[tokio::test]
@@ -828,7 +792,6 @@ async fn unsupported_work_remains_pending_and_visible_without_provider_calls() {
         assert_eq!(row.get::<_, i64>(2), 0);
     }
     assert_eq!(f.provider.lock().unwrap().snapshot_reads, before);
-    f.close().await;
 }
 
 #[tokio::test]
@@ -875,7 +838,7 @@ async fn incompatible_executors_refuse_before_provider_calls_while_v1_producers_
     );
     assert_eq!(
         f.service.store().account_state(f.account).await.unwrap(),
-        "open"
+        AccountState::Open
     );
     assert_eq!(f.provider.lock().unwrap().snapshot_reads, before);
     assert!(f.provider.lock().unwrap().posts.is_empty());
@@ -902,5 +865,4 @@ async fn incompatible_executors_refuse_before_provider_calls_while_v1_producers_
             .is_err()
     );
     assert!(f.service.store().lock_checkout(f.account).await.is_err());
-    f.close().await;
 }

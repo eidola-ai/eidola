@@ -20,6 +20,7 @@ use std::time::Duration;
 use anonymous_credits::p384::{IssuanceRequest, Params, Scalar, credit_to_scalar};
 use axum::Json;
 use axum::extract::State;
+use eidola_billing::issuance::{self, IssuanceKeyState, IssuanceRecord, StoredIssuance};
 use eidola_common::issuance_authorization::{
     AuthorizationKey, decode_hex_32, decode_issuance_request, issuance_request_digest,
 };
@@ -31,8 +32,9 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::BasicAuth;
-use crate::db::{self, IssuanceKeyState, IssuanceRecord, StoredIssuance};
+use crate::db;
 use crate::error::{ErrorResponse, ServerError};
+use crate::telemetry::metrics::{self, IssuanceOutcome};
 
 /// Request body for `POST /v1/account/credentials`.
 #[derive(Deserialize, ToSchema)]
@@ -106,16 +108,16 @@ fn replay(
     key: &AuthorizationKey,
     stored: StoredIssuance,
     digest: &[u8; 32],
-    outcome: &mut &'static str,
+    outcome: &mut IssuanceOutcome,
 ) -> Result<Json<IssueCredentialsResponse>, ServerError> {
     if stored.request_digest.as_slice() != digest.as_slice() {
-        *outcome = "mismatch";
+        *outcome = IssuanceOutcome::Mismatch;
         return Err(ServerError::Conflict {
             message: "this idempotency key was already used for a different issuance request"
                 .to_string(),
         });
     }
-    *outcome = "replayed";
+    *outcome = IssuanceOutcome::Replayed;
     answer(
         key,
         digest,
@@ -285,12 +287,12 @@ pub async fn issue_credentials(
 ) -> Result<Json<IssueCredentialsResponse>, ServerError> {
     // Counted, never logged: a timestamped line per issuance could be matched
     // by time against the anonymous spends that follow.
-    let mut outcome = "invalid";
+    let mut outcome = IssuanceOutcome::Invalid;
     let result = issue(&state, account_id, request, &mut outcome).await;
-    crate::telemetry::metrics::credential_issuance(outcome);
+    metrics::credential_issuance(outcome);
     // Only the attempt that debited; a replay debits nothing.
-    if let (Ok(Json(issued)), "issued") = (&result, outcome) {
-        crate::telemetry::metrics::credential_debited(issued.credits);
+    if let (Ok(Json(issued)), IssuanceOutcome::Issued) = (&result, outcome) {
+        metrics::credential_debited(issued.credits);
     }
     result
 }
@@ -301,7 +303,7 @@ async fn issue(
     state: &AppState,
     account_id: Uuid,
     request: IssueCredentialsRequest,
-    outcome: &mut &'static str,
+    outcome: &mut IssuanceOutcome,
 ) -> Result<Json<IssueCredentialsResponse>, ServerError> {
     if request.credits <= 0 {
         return Err(ServerError::BadRequest {
@@ -336,14 +338,14 @@ async fn issue(
 
     // Every answer, a retry's too, carries an authorization made now.
     let Some(authorization_key) = state.issuance_key.as_ref() else {
-        *outcome = "unconfigured";
+        *outcome = IssuanceOutcome::Unconfigured;
         return Err(ServerError::ServiceUnavailable(
             "credential issuance is not configured".to_string(),
         ));
     };
 
     let digest = issuance_request_digest(&issuance_cbor, request.credits, &request.issuer_key_id);
-    *outcome = "failed";
+    *outcome = IssuanceOutcome::Failed;
 
     // The lookups before the proof check share one connection, and the terms
     // gate and the debit after it another, so none is held while the proof is
@@ -355,7 +357,7 @@ async fn issue(
     // was stored, whatever has changed since: the terms in force, the current
     // key.
     if let Some(stored) =
-        db::find_credential_issuance(&client, account_id, &idempotency_key).await?
+        issuance::find_credential_issuance(&client, account_id, &idempotency_key).await?
     {
         return replay(authorization_key, stored, &digest, outcome);
     }
@@ -367,7 +369,7 @@ async fn issue(
     // stopped issuing there can never again be debited for, which makes the
     // `409` final for the client and a retry arriving after its stored
     // authorization was pruned safe.
-    match db::resolve_issuance_key(
+    match issuance::resolve_issuance_key(
         &client,
         account_id,
         &idempotency_key,
@@ -379,11 +381,11 @@ async fn issue(
             return replay(authorization_key, stored, &digest, outcome);
         }
         IssuanceKeyState::Retired => {
-            *outcome = "key_retired";
+            *outcome = IssuanceOutcome::KeyRetired;
             return Err(key_retired());
         }
         IssuanceKeyState::Pending => {
-            *outcome = "key_pending";
+            *outcome = IssuanceOutcome::KeyPending;
             return Err(key_pending());
         }
         IssuanceKeyState::Issuing => {}
@@ -404,11 +406,11 @@ async fn issue(
         .await
         .inspect_err(|e| {
             if matches!(e, ServerError::Overloaded(_)) {
-                *outcome = "overloaded";
+                *outcome = IssuanceOutcome::Overloaded;
             }
         })?;
     if !would_sign {
-        *outcome = "invalid";
+        *outcome = IssuanceOutcome::Invalid;
         return Err(ServerError::BadRequest {
             message: "the issuance request's proof does not verify".to_string(),
         });
@@ -423,14 +425,14 @@ async fn issue(
         .await
         .inspect_err(|e| {
             if matches!(e, ServerError::TermsAcceptanceRequired { .. }) {
-                *outcome = "terms_required";
+                *outcome = IssuanceOutcome::TermsRequired;
             }
         })?;
 
     // The decision that debits, under the account lock: an attempt under the
     // same idempotency key that committed meanwhile is found here, and
     // authorized again instead of debited a second time.
-    let issuance_id = match db::record_credential_issuance(
+    let issuance_id = match issuance::record_credential_issuance(
         &client,
         account_id,
         &idempotency_key,
@@ -445,28 +447,28 @@ async fn issue(
             return replay(authorization_key, stored, &digest, outcome);
         }
         IssuanceRecord::Retired => {
-            *outcome = "key_retired";
+            *outcome = IssuanceOutcome::KeyRetired;
             return Err(key_retired());
         }
         IssuanceRecord::Pending => {
-            *outcome = "key_pending";
+            *outcome = IssuanceOutcome::KeyPending;
             return Err(key_pending());
         }
         IssuanceRecord::Closed => {
-            *outcome = "closed";
+            *outcome = IssuanceOutcome::Closed;
             return Err(ServerError::Conflict {
                 message: "account is closing or closed".into(),
             });
         }
         IssuanceRecord::Insufficient => {
-            *outcome = "insufficient";
+            *outcome = IssuanceOutcome::Insufficient;
             return Err(ServerError::PaymentRequired {
                 message: "insufficient balance".to_string(),
             });
         }
     };
 
-    *outcome = "issued";
+    *outcome = IssuanceOutcome::Issued;
     answer(
         authorization_key,
         &digest,
@@ -503,7 +505,7 @@ pub fn spawn_issuance_pruning(pool: deadpool_postgres::Pool) {
         loop {
             let jitter = anonymous_credits::OsRng.next_u64() % PRUNE_JITTER_SECS;
             tokio::time::sleep(PRUNE_INTERVAL + std::time::Duration::from_secs(jitter)).await;
-            match db::prune_expired_issuances(
+            match issuance::prune_retired_issuances(
                 &pool,
                 RETENTION_PAST_ACCEPT,
                 PRUNE_BATCH_BLOCKS,

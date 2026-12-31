@@ -18,22 +18,19 @@ path = "src/main.rs"
 eidola-billing = { path = "../eidola-billing" }
 # `env`: the environment read under `EIDOLA_ENV_PREFIX`, the rule the gateway
 # and the inference node read theirs by.
+eidola-postgres = { path = "../eidola-postgres" }
 eidola-common = { path = "../eidola-common" }
 clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 serde_json = "1"
-eidola-tls = { path = "../eidola-tls" }
+eidola-tls = { path = "../eidola-tls", features = ["client"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-# OTLP metrics and logs for the worker (`telemetry`); the
-# exporters and providers are built by `eidola-telemetry`.
-eidola-telemetry = { path = "../eidola-telemetry" }
-opentelemetry = "0.33"
-opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
-opentelemetry-appender-tracing = "0.33"
+# The log subscriber and the OTLP exporters.
+eidola-telemetry = { path = "../eidola-telemetry", features = ["server"] }
 
 [dev-dependencies]
+eidola-postgres = { path = "../eidola-postgres", features = ["test-support"] }
 eidola-schema = { path = "../eidola-schema" }
 deadpool-postgres = "0.15"
 tokio-postgres = { version = "0.7", features = ["with-uuid-1", "with-serde_json-1"] }

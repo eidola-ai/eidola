@@ -1230,11 +1230,11 @@ impl KeyWindow {
 
     /// A window given as unix seconds.
     pub fn from_unix_secs(issue_from: i64, issue_until: i64, accept_until: i64) -> Self {
-        use eidola_server_gateway::helpers::unix_to_iso;
+        use eidola_common::time::rfc3339;
         Self {
-            issue_from: unix_to_iso(issue_from),
-            issue_until: unix_to_iso(issue_until),
-            accept_until: unix_to_iso(accept_until),
+            issue_from: rfc3339(issue_from),
+            issue_until: rfc3339(issue_until),
+            accept_until: rfc3339(accept_until),
         }
     }
 }

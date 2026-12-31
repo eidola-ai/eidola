@@ -20,7 +20,7 @@ use crate::credentials::LiveSpends;
 
 /// How long the paid requests being served when the gateway is told to stop
 /// are left to end on their own. A request still running then is ended and
-/// settled as one its deadline ended (`handlers::RequestLimit`). A stream
+/// settled as one its deadline ended (`stream::RequestLimit`). A stream
 /// whose client is still reading may finish in this time, and one whose
 /// engine had not answered may be answered.
 pub const DRAIN_END_AFTER: Duration = Duration::from_secs(5);

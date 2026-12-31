@@ -1,17 +1,22 @@
 //! Thin Stripe API client.
 //!
-//! Shared by the gateway and the private support CLI. No gateway privileges
-//! or anonymous credential state are needed here.
+//! Shared by the account service, the billing worker and its support commands.
 //! Uses form-encoded bodies (Stripe's native format) and Bearer auth.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::marker::PhantomData;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use tracing::Instrument as _;
 use uuid::Uuid;
 
-use crate::{BillingError as ServerError, error::parse_error_summary, tls_config};
+use crate::inbox::ObjectKind;
+use crate::observation::{
+    DisputeObservation, DisputeStatus, Purchase, PurchaseKind, RefundObservation, RefundStatus,
+};
+use crate::{BillingError, error::parse_error_summary};
 
 /// The Stripe API version every request pins, via the `Stripe-Version`
 /// header set once as a default on the client.
@@ -32,7 +37,7 @@ use crate::{BillingError as ServerError, error::parse_error_summary, tls_config}
 /// **Bumping this is a review task, not a version bump.** Re-read the
 /// intervening changelogs against every shape this file parses:
 /// [`Subscription`] (+ [`SubscriptionItem`]), [`StripePrice`],
-/// [`StripeProduct`], [`CheckoutSession`], [`CheckoutLineItem`],
+/// [`StripeProduct`], [`CheckoutSession`],
 /// [`Customer`], [`PortalSession`], [`PaidCheckout`], [`PaidInvoice`],
 /// [`InvoiceLine`], [`InvoicePayment`], [`StripeCharge`], [`StripePaymentIntent`],
 /// [`StripeRefund`] and [`StripeDispute`] (including their status enums).
@@ -90,11 +95,13 @@ pub struct SubscriptionItem {
 /// "no subscription" by one and "already subscribed" by the other.
 pub const IN_FORCE_SUBSCRIPTION_STATUSES: &[&str] = &["active", "trialing", "past_due"];
 
-/// Page size for the subscription walk — Stripe's maximum, so the answer
-/// takes one round trip for any customer who is not pathological.
-const SUBSCRIPTION_PAGE_SIZE: &str = "100";
+/// Stripe's largest page, so a list takes as few round trips as it can.
+const PAGE_SIZE: &str = "100";
 
-/// How far the walk will go before refusing to answer. At 100 per page this
+/// The most pages of any list read before giving up on it.
+const MAX_LIST_PAGES: usize = 100;
+
+/// How far the subscription walk will go before refusing to answer. At 100 per page this
 /// is a thousand non-canceled subscriptions on one customer, which our own
 /// checkout guard makes unreachable; the cap exists so a third party can
 /// never hold a request open indefinitely, not as a budget we expect to
@@ -221,25 +228,18 @@ pub struct StripePrice {
     pub lookup_key: Option<String>,
 }
 
-/// Minimal price representation (just enough to determine checkout mode).
-#[derive(Debug, Deserialize)]
-pub struct StripePriceMinimal {
-    #[serde(default)]
-    pub recurring: Option<StripeRecurring>,
-}
-
-/// A price nested inside a checkout line item.
-#[derive(Debug, Deserialize)]
-pub struct CheckoutLineItemPrice {
-    /// Product ID (string when not expanded).
-    pub product: String,
-}
-
-/// A single line item from a checkout session.
-#[derive(Debug, Deserialize)]
-pub struct CheckoutLineItem {
-    pub id: String,
-    pub price: CheckoutLineItemPrice,
+impl StripePrice {
+    /// The credits a checkout of this price grants, or `None` for a price that
+    /// cannot be sold: inactive, without a fixed amount, or whose product names
+    /// no positive credit amount. The price list and checkout both ask this, so
+    /// no price is offered that checkout then refuses.
+    pub fn sellable_credits(&self) -> Option<i64> {
+        if !self.active || self.unit_amount.is_none_or(|amount| amount < 0) {
+            return None;
+        }
+        let credits = self.product.metadata.get("credits")?.parse().ok()?;
+        (credits > 0).then_some(credits)
+    }
 }
 
 /// Parameters for creating a Stripe Checkout Session.
@@ -266,47 +266,10 @@ pub struct CheckoutParams<'a> {
 /// Unsupported historical purchases are review items, not invented grants.
 #[derive(Debug, Default)]
 pub struct AccountSnapshot {
-    pub purchases: Vec<PurchaseSnapshot>,
-    pub refunds: Vec<RefundSnapshot>,
-    pub disputes: Vec<DisputeSnapshot>,
+    pub purchases: Vec<Purchase>,
+    pub refunds: Vec<RefundObservation>,
+    pub disputes: Vec<DisputeObservation>,
     pub review: Vec<ReviewItem>,
-}
-
-#[derive(Debug, Clone)]
-pub struct PurchaseSnapshot {
-    pub id: String,
-    pub charge_id: Option<String>,
-    pub payment_intent: Option<String>,
-    pub invoice_id: Option<String>,
-    pub currency: String,
-    pub paid_minor: i64,
-    pub credits: i64,
-    pub expires_at: SystemTime,
-    pub purchased_at: SystemTime,
-    pub kind: String,
-    /// A subscription's later period (`billing_reason: subscription_cycle`),
-    /// as opposed to a one-time purchase or a subscription's first period.
-    /// Stored nowhere; it only classifies the sale for metrics.
-    pub renewal: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct RefundSnapshot {
-    pub id: String,
-    pub charge_id: String,
-    pub amount: i64,
-    pub currency: String,
-    pub status: String,
-    pub operation_id: Option<Uuid>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DisputeSnapshot {
-    pub id: String,
-    pub charge_id: String,
-    pub amount: i64,
-    pub currency: String,
-    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -524,9 +487,72 @@ object_id!(
     StripeRefund,
     StripeDispute,
     StripePrice,
-    CheckoutLineItem,
     Subscription
 );
+
+/// A walk over a paginated list. It ends only on Stripe's word that nothing
+/// is left; one that cannot get there is an error, so a caller never takes a
+/// prefix for the list.
+struct Pages<'a, T> {
+    client: &'a StripeClient,
+    operation: Operation,
+    path: &'a str,
+    filters: &'a [(&'a str, &'a str)],
+    remaining: usize,
+    seen: HashSet<String>,
+    state: Walk,
+    rows: PhantomData<T>,
+}
+
+enum Walk {
+    /// The next page starts after this object, or is the first.
+    From(Option<String>),
+    /// Stripe reported more results on a page that carried none.
+    NoCursor,
+    Finished,
+}
+
+impl<T: serde::de::DeserializeOwned + ObjectId> Pages<'_, T> {
+    /// The next page, or `None` once the whole list has been seen.
+    async fn next(&mut self) -> Result<Option<Vec<T>>, BillingError> {
+        let after = match std::mem::replace(&mut self.state, Walk::Finished) {
+            Walk::From(after) => after,
+            Walk::NoCursor => {
+                return Err(BillingError::ServiceUnavailable(
+                    "stripe pagination reported more results with no cursor".into(),
+                ));
+            }
+            Walk::Finished => return Ok(None),
+        };
+        if self.remaining == 0 {
+            return Err(BillingError::ServiceUnavailable(
+                "stripe pagination safety bound reached".into(),
+            ));
+        }
+        self.remaining -= 1;
+        let mut query = self.filters.to_vec();
+        query.push(("limit", PAGE_SIZE));
+        if let Some(id) = after.as_deref() {
+            query.push(("starting_after", id));
+        }
+        let request = self.client.request(Method::GET, self.path).query(&query);
+        let page: ListResponse<T> = self.client.response(self.operation, request).await?;
+        for item in &page.data {
+            if !self.seen.insert(item.object_id().to_owned()) {
+                return Err(BillingError::ServiceUnavailable(
+                    "stripe pagination repeated an object".into(),
+                ));
+            }
+        }
+        if page.has_more {
+            self.state = match page.data.last() {
+                Some(last) => Walk::From(Some(last.object_id().to_owned())),
+                None => Walk::NoCursor,
+            };
+        }
+        Ok(Some(page.data))
+    }
+}
 
 #[derive(Clone)]
 pub struct StripeClient {
@@ -548,7 +574,7 @@ impl StripeClient {
         );
 
         let client = reqwest::Client::builder()
-            .tls_backend_preconfigured(tls_config())
+            .tls_backend_preconfigured(eidola_tls::client_config())
             .default_headers(headers)
             .connect_timeout(Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(30))
@@ -564,26 +590,15 @@ impl StripeClient {
     }
 
     /// Create a Stripe customer linked to an account.
-    pub async fn create_customer(&self, account_id: Uuid) -> Result<String, ServerError> {
-        let (status, body) = self
-            .send(
-                "customers.create",
-                self.client
-                    .post(format!("{}/customers", self.base_url))
-                    .bearer_auth(&self.api_key)
+    pub async fn create_customer(&self, account_id: Uuid) -> Result<String, BillingError> {
+        let customer: Customer = self
+            .response(
+                Operation::CustomersCreate,
+                self.request(Method::POST, "/customers")
                     .header("Idempotency-Key", format!("eidola-customer-{account_id}"))
                     .form(&[("metadata[account_id]", account_id.to_string())]),
             )
             .await?;
-
-        if !status.is_success() {
-            return Err(stripe_error(status, &body));
-        }
-
-        let customer: Customer = serde_json::from_slice(&body).map_err(|e| {
-            ServerError::Parse(format!("stripe customer: {}", parse_error_summary(&e)))
-        })?;
-
         Ok(customer.id)
     }
 
@@ -607,141 +622,39 @@ impl StripeClient {
     pub async fn in_force_subscription(
         &self,
         customer_id: &str,
-    ) -> Result<Option<Subscription>, ServerError> {
-        let mut starting_after: Option<String> = None;
-
-        for _ in 0..MAX_SUBSCRIPTION_PAGES {
-            let page = self
-                .subscription_page(customer_id, starting_after.as_deref())
-                .await?;
-
-            // Stripe pages by the id of the last item seen, so the cursor is
-            // read before the page is consumed by the search.
-            let cursor = page.data.last().map(|s| s.id.clone());
-
-            if let Some(sub) = page.data.into_iter().find(|s| s.is_in_force()) {
-                return Ok(Some(sub));
-            }
-
-            match (page.has_more, cursor) {
-                // The whole list has been seen and none of it is in force.
-                (false, _) => return Ok(None),
-                // More pages, and somewhere to resume from.
-                (true, Some(id)) => starting_after = Some(id),
-                // "More results exist" handed back with nothing to page
-                // from. The walk cannot continue and it has not finished —
-                // so this is an incomplete walk, and answering `None` about
-                // one is the very claim this method exists to stop making.
-                // It refuses, exactly as the page cap below does. Stripe
-                // does not do this; the arm exists so a surprise cannot
-                // spin, and stopping the spin is not a licence to guess.
-                (true, None) => {
-                    return Err(ServerError::ServiceUnavailable(
-                        "stripe: a page of a customer's subscriptions reported \
-                         more results but carried none"
-                            .to_string(),
-                    ));
-                }
-            }
-        }
-
-        // The cap is not a page budget we are willing to answer inside — a
-        // walk that ran out of pages has seen only a prefix, and "no
-        // subscription" said about a prefix is exactly the claim this method
-        // exists to stop making. Refusing means the client shows "couldn't
-        // check" and checkout declines to sell a second subscription it
-        // cannot rule out.
-        Err(ServerError::ServiceUnavailable(format!(
-            "stripe: a customer's subscriptions did not fit in \
-             {MAX_SUBSCRIPTION_PAGES} pages"
-        )))
-    }
-
-    /// One page of a customer's subscriptions, in Stripe's own order.
-    /// Private: a page is not an answer (see [`Self::in_force_subscription`]).
-    async fn subscription_page(
-        &self,
-        customer_id: &str,
-        starting_after: Option<&str>,
-    ) -> Result<ListResponse<Subscription>, ServerError> {
+    ) -> Result<Option<Subscription>, BillingError> {
         // No `status`: Stripe's default for this endpoint is every
         // subscription that has not been canceled, which is the smallest set
         // that can still contain an in-force one. Asking for `status=all`
         // would pad the pages with a customer's whole cancellation history
         // and make the walk longer for no answer it could change.
-        let mut query: Vec<(&str, &str)> =
-            vec![("customer", customer_id), ("limit", SUBSCRIPTION_PAGE_SIZE)];
-        if let Some(cursor) = starting_after {
-            query.push(("starting_after", cursor));
+        let filters = [("customer", customer_id)];
+        let mut pages = self.pages::<Subscription>(
+            Operation::SubscriptionsList,
+            "/subscriptions",
+            &filters,
+            MAX_SUBSCRIPTION_PAGES,
+        );
+        // A walk that cannot finish refuses. Said about a prefix, "no
+        // subscription" is exactly the claim this method exists to stop
+        // making: refusing means the client shows "couldn't check" and
+        // checkout declines to sell a second subscription it cannot rule out.
+        while let Some(page) = pages.next().await? {
+            if let Some(subscription) = page.into_iter().find(Subscription::is_in_force) {
+                return Ok(Some(subscription));
+            }
         }
-
-        let (status, body) = self
-            .send(
-                "subscriptions.list",
-                self.client
-                    .get(format!("{}/subscriptions", self.base_url))
-                    .bearer_auth(&self.api_key)
-                    .query(&query),
-            )
-            .await?;
-
-        if !status.is_success() {
-            return Err(stripe_error(status, &body));
-        }
-
-        serde_json::from_slice(&body).map_err(|e| {
-            ServerError::Parse(format!("stripe subscriptions: {}", parse_error_summary(&e)))
-        })
+        Ok(None)
     }
 
     /// List active prices with expanded product info.
-    pub async fn list_prices(&self) -> Result<Vec<StripePrice>, ServerError> {
+    pub async fn list_prices(&self) -> Result<Vec<StripePrice>, BillingError> {
         self.list_all(
-            "prices.list",
+            Operation::PricesList,
             "/prices",
             &[("active", "true"), ("expand[]", "data.product")],
         )
         .await
-    }
-
-    /// Fetch a single price to determine its type (recurring vs one-time).
-    pub async fn get_price(&self, price_id: &str) -> Result<StripePriceMinimal, ServerError> {
-        validate_id(price_id)?;
-        let (status, body) = self
-            .send(
-                "prices.retrieve",
-                self.client
-                    .get(format!("{}/prices/{}", self.base_url, price_id))
-                    .bearer_auth(&self.api_key),
-            )
-            .await?;
-
-        if !status.is_success() {
-            return Err(stripe_error(status, &body));
-        }
-
-        serde_json::from_slice(&body)
-            .map_err(|e| ServerError::Parse(format!("stripe price: {}", parse_error_summary(&e))))
-    }
-
-    /// Fetch a single product by ID.
-    pub async fn get_product(&self, product_id: &str) -> Result<StripeProduct, ServerError> {
-        validate_id(product_id)?;
-        let (status, body) = self
-            .send(
-                "products.retrieve",
-                self.client
-                    .get(format!("{}/products/{}", self.base_url, product_id))
-                    .bearer_auth(&self.api_key),
-            )
-            .await?;
-
-        if !status.is_success() {
-            return Err(stripe_error(status, &body));
-        }
-
-        serde_json::from_slice(&body)
-            .map_err(|e| ServerError::Parse(format!("stripe product: {}", parse_error_summary(&e))))
     }
 
     /// The customer a charge was made for, if any. A Dispute carries only
@@ -750,24 +663,11 @@ impl StripeClient {
     pub async fn get_charge_customer(
         &self,
         charge_id: &str,
-    ) -> Result<Option<String>, ServerError> {
+    ) -> Result<Option<String>, BillingError> {
         validate_id(charge_id)?;
-        let (status, body) = self
-            .send(
-                "charges.retrieve",
-                self.client
-                    .get(format!("{}/charges/{}", self.base_url, charge_id))
-                    .bearer_auth(&self.api_key),
-            )
+        let charge: StripeChargeCustomer = self
+            .get(Operation::ChargesRetrieve, &format!("/charges/{charge_id}"))
             .await?;
-
-        if !status.is_success() {
-            return Err(stripe_error(status, &body));
-        }
-
-        let charge: StripeChargeCustomer = serde_json::from_slice(&body).map_err(|e| {
-            ServerError::Parse(format!("stripe charge: {}", parse_error_summary(&e)))
-        })?;
         Ok(charge.customer)
     }
 
@@ -781,9 +681,9 @@ impl StripeClient {
     pub async fn create_checkout_session(
         &self,
         params: &CheckoutParams<'_>,
-    ) -> Result<String, ServerError> {
+    ) -> Result<String, BillingError> {
         if params.credits <= 0 || !matches!(params.mode, "payment" | "subscription") {
-            return Err(ServerError::Invalid("invalid checkout grant".into()));
+            return Err(BillingError::Invalid("invalid checkout grant".into()));
         }
         validate_id(params.price_id)?;
         validate_id(params.customer_id)?;
@@ -845,41 +745,16 @@ impl StripeClient {
             form.push((key, desc));
         }
 
-        let (status, body) = self
-            .send(
-                "checkout_sessions.create",
-                self.client
-                    .post(format!("{}/checkout/sessions", self.base_url))
-                    .bearer_auth(&self.api_key)
-                    .form(&form),
+        let session: CheckoutSession = self
+            .response(
+                Operation::CheckoutSessionsCreate,
+                self.request(Method::POST, "/checkout/sessions").form(&form),
             )
             .await?;
 
-        if !status.is_success() {
-            return Err(stripe_error(status, &body));
-        }
-
-        let session: CheckoutSession = serde_json::from_slice(&body).map_err(|e| {
-            ServerError::Parse(format!("stripe checkout: {}", parse_error_summary(&e)))
-        })?;
-
         session
             .url
-            .ok_or_else(|| ServerError::Parse("stripe checkout session missing url".to_string()))
-    }
-
-    /// List line items for a checkout session (price expanded to get product ID).
-    pub async fn list_checkout_line_items(
-        &self,
-        session_id: &str,
-    ) -> Result<Vec<CheckoutLineItem>, ServerError> {
-        validate_id(session_id)?;
-        self.list_all(
-            "checkout_line_items.list",
-            &format!("/checkout/sessions/{session_id}/line_items"),
-            &[("expand[]", "data.price")],
-        )
-        .await
+            .ok_or_else(|| BillingError::Parse("stripe checkout session missing url".to_string()))
     }
 
     /// Create a Stripe billing portal session and return the portal URL.
@@ -887,32 +762,28 @@ impl StripeClient {
         &self,
         customer_id: &str,
         return_url: &str,
-    ) -> Result<String, ServerError> {
-        let (status, body) = self
-            .send(
-                "billing_portal_sessions.create",
-                self.client
-                    .post(format!("{}/billing_portal/sessions", self.base_url))
-                    .bearer_auth(&self.api_key)
+    ) -> Result<String, BillingError> {
+        let session: PortalSession = self
+            .response(
+                Operation::BillingPortalSessionsCreate,
+                self.request(Method::POST, "/billing_portal/sessions")
                     .form(&[("customer", customer_id), ("return_url", return_url)]),
             )
             .await?;
-
-        if !status.is_success() {
-            return Err(stripe_error(status, &body));
-        }
-
-        let session: PortalSession = serde_json::from_slice(&body).map_err(|e| {
-            ServerError::Parse(format!("stripe portal: {}", parse_error_summary(&e)))
-        })?;
-
         Ok(session.url)
     }
 }
 
 impl StripeClient {
-    /// Send one request, counted and timed under `operation` (a fixed name
-    /// from [`STRIPE_OPERATIONS`]), and read its whole body. A 401 or 403 is
+    /// A request for `path` under the API's base URL, with the API key.
+    fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
+        self.client
+            .request(method, format!("{}{path}", self.base_url))
+            .bearer_auth(&self.api_key)
+    }
+
+    /// Send one request, counted and timed under `operation`, and read its
+    /// whole body. A 401 or 403 is
     /// reported once per operation ([`report_rejected_key`]).
     ///
     /// Each request runs in a `stripe.request` span carrying only the
@@ -921,12 +792,12 @@ impl StripeClient {
     /// the account service exports it only within a requested trace.
     async fn send(
         &self,
-        operation: &'static str,
+        operation: Operation,
         request: reqwest::RequestBuilder,
-    ) -> Result<(reqwest::StatusCode, Vec<u8>), ServerError> {
+    ) -> Result<(reqwest::StatusCode, Vec<u8>), BillingError> {
         let span = tracing::info_span!(
             "stripe.request",
-            stripe.operation = operation,
+            stripe.operation = operation.label(),
             otel.status_code = tracing::field::Empty,
         );
         let started = std::time::Instant::now();
@@ -966,14 +837,15 @@ impl StripeClient {
                 crate::metrics::stripe_request(operation, status, "none", elapsed);
             }
         }
-        result.map_err(|e| ServerError::Network(format!("stripe: {}", e.without_url())))
+        result.map_err(|e| BillingError::Network(format!("stripe: {}", e.without_url())))
     }
 
+    /// Send one request and read its answer, or the error its refusal is.
     async fn response<T: serde::de::DeserializeOwned>(
         &self,
-        operation: &'static str,
+        operation: Operation,
         request: reqwest::RequestBuilder,
-    ) -> Result<T, ServerError> {
+    ) -> Result<T, BillingError> {
         let (status, body) = self.send(operation, request).await?;
         if !status.is_success() {
             // Only an explicit provider rejection can settle a write as
@@ -986,7 +858,7 @@ impl StripeClient {
             if matches!(status.as_u16(), 401 | 403 | 404)
                 || (status.as_u16() == 400 && invalid_request)
             {
-                return Err(ServerError::ProviderRejected(format!(
+                return Err(BillingError::ProviderRejected(format!(
                     "stripe HTTP {}",
                     status.as_u16()
                 )));
@@ -994,109 +866,88 @@ impl StripeClient {
             return Err(stripe_error(status, &body));
         }
         serde_json::from_slice(&body)
-            .map_err(|e| ServerError::Parse(format!("stripe: {}", parse_error_summary(&e))))
+            .map_err(|e| BillingError::Parse(format!("stripe: {}", parse_error_summary(&e))))
     }
 
     async fn get<T: serde::de::DeserializeOwned>(
         &self,
-        operation: &'static str,
+        operation: Operation,
         path: &str,
-    ) -> Result<T, ServerError> {
-        self.response(
-            operation,
-            self.client
-                .get(format!("{}{}", self.base_url, path))
-                .bearer_auth(&self.api_key),
-        )
-        .await
+    ) -> Result<T, BillingError> {
+        self.response(operation, self.request(Method::GET, path))
+            .await
     }
 
-    /// A list is complete or it fails. Repeated cursors, empty nonterminal
-    /// pages and the safety bound never become a partial authoritative answer.
+    /// Walk a list, at most `limit` pages of it.
+    fn pages<'a, T>(
+        &'a self,
+        operation: Operation,
+        path: &'a str,
+        filters: &'a [(&'a str, &'a str)],
+        limit: usize,
+    ) -> Pages<'a, T> {
+        Pages {
+            client: self,
+            operation,
+            path,
+            filters,
+            remaining: limit,
+            seen: HashSet::new(),
+            state: Walk::From(None),
+            rows: PhantomData,
+        }
+    }
+
+    /// A whole list, or an error: never a prefix of one.
     async fn list_all<T: serde::de::DeserializeOwned + ObjectId>(
         &self,
-        operation: &'static str,
+        operation: Operation,
         path: &str,
         filters: &[(&str, &str)],
-    ) -> Result<Vec<T>, ServerError> {
+    ) -> Result<Vec<T>, BillingError> {
+        let mut pages = self.pages(operation, path, filters, MAX_LIST_PAGES);
         let mut rows = Vec::new();
-        let mut cursor: Option<String> = None;
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..100 {
-            let mut query = filters.to_vec();
-            query.push(("limit", "100"));
-            if let Some(id) = cursor.as_deref() {
-                query.push(("starting_after", id));
-            }
-            let page: ListResponse<T> = self
-                .response(
-                    operation,
-                    self.client
-                        .get(format!("{}{}", self.base_url, path))
-                        .bearer_auth(&self.api_key)
-                        .query(&query),
-                )
-                .await?;
-            let next = page.data.last().map(|item| item.object_id().to_owned());
-            for item in &page.data {
-                if !seen.insert(item.object_id().to_owned()) {
-                    return Err(ServerError::ServiceUnavailable(
-                        "stripe pagination repeated an object".into(),
-                    ));
-                }
-            }
-            rows.extend(page.data);
-            if !page.has_more {
-                return Ok(rows);
-            }
-            cursor = Some(next.ok_or_else(|| {
-                ServerError::ServiceUnavailable(
-                    "stripe pagination reported more results with no cursor".into(),
-                )
-            })?);
+        while let Some(page) = pages.next().await? {
+            rows.extend(page);
         }
-        Err(ServerError::ServiceUnavailable(
-            "stripe pagination safety bound reached".into(),
-        ))
+        Ok(rows)
     }
 
-    pub async fn get_price_expanded(&self, id: &str) -> Result<StripePrice, ServerError> {
+    pub async fn get_price_expanded(&self, id: &str) -> Result<StripePrice, BillingError> {
         validate_id(id)?;
         self.response(
-            "prices.retrieve",
-            self.client
-                .get(format!("{}/prices/{id}", self.base_url))
-                .bearer_auth(&self.api_key)
+            Operation::PricesRetrieve,
+            self.request(Method::GET, &format!("/prices/{id}"))
                 .query(&[("expand[]", "product")]),
         )
         .await
     }
 
-    pub async fn get_checkout(&self, id: &str) -> Result<PaidCheckout, ServerError> {
+    pub async fn get_checkout(&self, id: &str) -> Result<PaidCheckout, BillingError> {
         validate_id(id)?;
         self.get(
-            "checkout_sessions.retrieve",
+            Operation::CheckoutSessionsRetrieve,
             &format!("/checkout/sessions/{id}"),
         )
         .await
     }
 
-    pub async fn get_invoice(&self, id: &str) -> Result<PaidInvoice, ServerError> {
+    pub async fn get_invoice(&self, id: &str) -> Result<PaidInvoice, BillingError> {
         validate_id(id)?;
-        self.get("invoices.retrieve", &format!("/invoices/{id}"))
+        self.get(Operation::InvoicesRetrieve, &format!("/invoices/{id}"))
             .await
     }
 
-    pub async fn get_charge(&self, id: &str) -> Result<StripeCharge, ServerError> {
+    pub async fn get_charge(&self, id: &str) -> Result<StripeCharge, BillingError> {
         validate_id(id)?;
-        self.get("charges.retrieve", &format!("/charges/{id}"))
+        self.get(Operation::ChargesRetrieve, &format!("/charges/{id}"))
             .await
     }
 
-    pub async fn get_payment_intent(&self, id: &str) -> Result<StripePaymentIntent, ServerError> {
+    pub async fn get_payment_intent(&self, id: &str) -> Result<StripePaymentIntent, BillingError> {
         validate_id(id)?;
         self.get(
-            "payment_intents.retrieve",
+            Operation::PaymentIntentsRetrieve,
             &format!("/payment_intents/{id}"),
         )
         .await
@@ -1105,11 +956,11 @@ impl StripeClient {
     pub async fn list_paid_checkouts(
         &self,
         customer: &str,
-    ) -> Result<Vec<PaidCheckout>, ServerError> {
+    ) -> Result<Vec<PaidCheckout>, BillingError> {
         validate_id(customer)?;
         Ok(self
             .list_all::<PaidCheckout>(
-                "checkout_sessions.list",
+                Operation::CheckoutSessionsList,
                 "/checkout/sessions",
                 &[("customer", customer), ("status", "complete")],
             )
@@ -1125,10 +976,10 @@ impl StripeClient {
     pub async fn list_paid_invoices(
         &self,
         customer: &str,
-    ) -> Result<Vec<PaidInvoice>, ServerError> {
+    ) -> Result<Vec<PaidInvoice>, BillingError> {
         validate_id(customer)?;
         self.list_all(
-            "invoices.list",
+            Operation::InvoicesList,
             "/invoices",
             &[("customer", customer), ("status", "paid")],
         )
@@ -1138,10 +989,10 @@ impl StripeClient {
     pub async fn list_invoice_payments(
         &self,
         invoice: &str,
-    ) -> Result<Vec<InvoicePayment>, ServerError> {
+    ) -> Result<Vec<InvoicePayment>, BillingError> {
         validate_id(invoice)?;
         self.list_all(
-            "invoice_payments.list",
+            Operation::InvoicePaymentsList,
             "/invoice_payments",
             &[("invoice", invoice), ("status", "paid")],
         )
@@ -1151,40 +1002,43 @@ impl StripeClient {
     pub async fn list_subscriptions(
         &self,
         customer: &str,
-    ) -> Result<Vec<Subscription>, ServerError> {
+    ) -> Result<Vec<Subscription>, BillingError> {
         validate_id(customer)?;
         self.list_all(
-            "subscriptions.list",
+            Operation::SubscriptionsList,
             "/subscriptions",
             &[("customer", customer), ("status", "all")],
         )
         .await
     }
 
-    pub async fn list_refunds(&self, charge: &str) -> Result<Vec<RefundSnapshot>, ServerError> {
+    pub async fn list_refunds(&self, charge: &str) -> Result<Vec<RefundObservation>, BillingError> {
         validate_id(charge)?;
-        self.list_all::<StripeRefund>("refunds.list", "/refunds", &[("charge", charge)])
+        self.list_all::<StripeRefund>(Operation::RefundsList, "/refunds", &[("charge", charge)])
             .await?
             .into_iter()
             .map(|refund| {
                 if refund.charge.as_str() != charge {
                     return Err(malformed("refund charge mismatch"));
                 }
-                refund_snapshot(refund)
+                refund_observation(refund)
             })
             .collect()
     }
 
-    pub async fn list_disputes(&self, charge: &str) -> Result<Vec<DisputeSnapshot>, ServerError> {
+    pub async fn list_disputes(
+        &self,
+        charge: &str,
+    ) -> Result<Vec<DisputeObservation>, BillingError> {
         validate_id(charge)?;
-        self.list_all::<StripeDispute>("disputes.list", "/disputes", &[("charge", charge)])
+        self.list_all::<StripeDispute>(Operation::DisputesList, "/disputes", &[("charge", charge)])
             .await?
             .into_iter()
             .map(|dispute| {
                 if dispute.charge.as_str() != charge {
                     return Err(malformed("dispute charge mismatch"));
                 }
-                dispute_snapshot(dispute)
+                dispute_observation(dispute)
             })
             .collect()
     }
@@ -1197,19 +1051,17 @@ impl StripeClient {
         amount_minor: i64,
         operation_id: Uuid,
         idempotency_key: &str,
-    ) -> Result<RefundSnapshot, ServerError> {
+    ) -> Result<RefundObservation, BillingError> {
         validate_id(charge)?;
         if amount_minor <= 0 || idempotency_key.is_empty() || idempotency_key.len() > 255 {
-            return Err(ServerError::Invalid("invalid refund intent".into()));
+            return Err(BillingError::Invalid("invalid refund intent".into()));
         }
         let amount = amount_minor.to_string();
         let operation = operation_id.to_string();
         let refund: StripeRefund = self
             .response(
-                "refunds.create",
-                self.client
-                    .post(format!("{}/refunds", self.base_url))
-                    .bearer_auth(&self.api_key)
+                Operation::RefundsCreate,
+                self.request(Method::POST, "/refunds")
                     .header("Idempotency-Key", idempotency_key)
                     .form(&[
                         ("charge", charge),
@@ -1218,9 +1070,9 @@ impl StripeClient {
                     ]),
             )
             .await?;
-        let refund = refund_snapshot(refund)?;
+        let refund = refund_observation(refund)?;
         if refund.charge_id != charge
-            || refund.amount != amount_minor
+            || refund.amount_minor != amount_minor
             || refund.operation_id != Some(operation_id)
         {
             return Err(malformed("refund response does not match its intent"));
@@ -1228,16 +1080,14 @@ impl StripeClient {
         Ok(refund)
     }
 
-    pub async fn cancel_subscription(&self, id: &str) -> Result<(), ServerError> {
+    pub async fn cancel_subscription(&self, id: &str) -> Result<(), BillingError> {
         validate_id(id)?;
         // DELETE is idempotent by definition; Stripe ignores idempotency keys
         // on it. Do not prorate or generate another invoice during closure.
         let _: serde_json::Value = self
             .response(
-                "subscriptions.cancel",
-                self.client
-                    .delete(format!("{}/subscriptions/{id}", self.base_url))
-                    .bearer_auth(&self.api_key)
+                Operation::SubscriptionsCancel,
+                self.request(Method::DELETE, &format!("/subscriptions/{id}"))
                     .form(&[("invoice_now", "false"), ("prorate", "false")]),
             )
             .await?;
@@ -1248,39 +1098,29 @@ impl StripeClient {
     /// account from the stored customer binding, never from webhook metadata.
     pub async fn event_customer(
         &self,
-        object_kind: &str,
+        object: ObjectKind,
         id: &str,
-    ) -> Result<Option<String>, ServerError> {
+    ) -> Result<Option<String>, BillingError> {
         validate_id(id)?;
-        let customer = match object_kind {
-            "charge" => self.get_charge_customer(id).await?,
-            "checkout.session" => self
+        let customer = match object {
+            ObjectKind::Charge => self.get_charge_customer(id).await?,
+            ObjectKind::CheckoutSession => self
                 .get_checkout(id)
                 .await?
                 .customer
                 .map(|v| v.as_str().to_owned()),
-            "invoice" => Some(self.get_invoice(id).await?.customer.as_str().to_owned()),
-            "payment_intent" => self
-                .get_payment_intent(id)
-                .await?
-                .customer
-                .map(|v| v.as_str().to_owned()),
-            "refund" => {
+            ObjectKind::Invoice => Some(self.get_invoice(id).await?.customer.as_str().to_owned()),
+            ObjectKind::Refund => {
                 let refund: StripeRefund = self
-                    .get("refunds.retrieve", &format!("/refunds/{id}"))
+                    .get(Operation::RefundsRetrieve, &format!("/refunds/{id}"))
                     .await?;
                 self.get_charge_customer(refund.charge.as_str()).await?
             }
-            "dispute" => {
+            ObjectKind::Dispute => {
                 let dispute: StripeDispute = self
-                    .get("disputes.retrieve", &format!("/disputes/{id}"))
+                    .get(Operation::DisputesRetrieve, &format!("/disputes/{id}"))
                     .await?;
                 self.get_charge_customer(dispute.charge.as_str()).await?
-            }
-            _ => {
-                return Err(ServerError::Invalid(
-                    "unsupported billing event object".into(),
-                ));
             }
         };
         Ok(customer)
@@ -1291,11 +1131,15 @@ impl StripeClient {
     pub async fn fetch_account_snapshot(
         &self,
         customer: &str,
-    ) -> Result<AccountSnapshot, ServerError> {
+    ) -> Result<AccountSnapshot, BillingError> {
         validate_id(customer)?;
         let mut snapshot = AccountSnapshot::default();
         let charges: Vec<StripeCharge> = self
-            .list_all("charges.list", "/charges", &[("customer", customer)])
+            .list_all(
+                Operation::ChargesList,
+                "/charges",
+                &[("customer", customer)],
+            )
             .await?;
         let mut charge_map = HashMap::new();
         for charge in charges {
@@ -1321,7 +1165,7 @@ impl StripeClient {
                 .await
             {
                 Ok(purchase) => snapshot.purchases.push(purchase),
-                Err(ServerError::RequiresReview(reason)) => snapshot.review.push(ReviewItem {
+                Err(BillingError::RequiresReview(reason)) => snapshot.review.push(ReviewItem {
                     object_id: id,
                     reason,
                 }),
@@ -1346,7 +1190,7 @@ impl StripeClient {
                     }
                     snapshot.purchases.push(purchase);
                 }
-                Err(ServerError::RequiresReview(reason)) => snapshot.review.push(ReviewItem {
+                Err(BillingError::RequiresReview(reason)) => snapshot.review.push(ReviewItem {
                     object_id: id,
                     reason,
                 }),
@@ -1403,7 +1247,7 @@ impl StripeClient {
         amount: i64,
         currency: &str,
         charges: &'a HashMap<String, StripeCharge>,
-    ) -> Result<&'a StripeCharge, ServerError> {
+    ) -> Result<&'a StripeCharge, BillingError> {
         let intent = self.get_payment_intent(payment_intent).await?;
         if intent.customer.as_ref().map(StripeId::as_str) != Some(customer)
             || intent.id != payment_intent
@@ -1438,7 +1282,7 @@ impl StripeClient {
         customer: &str,
         checkout: PaidCheckout,
         charges: &HashMap<String, StripeCharge>,
-    ) -> Result<PurchaseSnapshot, ServerError> {
+    ) -> Result<Purchase, BillingError> {
         if checkout.customer.as_ref().map(StripeId::as_str) != Some(customer)
             || checkout.status.as_deref() != Some("complete")
         {
@@ -1478,7 +1322,7 @@ impl StripeClient {
         let expires_at = purchased_at
             .checked_add(Duration::from_secs(365 * 24 * 3600))
             .ok_or_else(|| malformed("purchase expiry overflow"))?;
-        Ok(PurchaseSnapshot {
+        Ok(Purchase {
             id: checkout.id,
             charge_id,
             payment_intent,
@@ -1488,8 +1332,7 @@ impl StripeClient {
             credits,
             expires_at,
             purchased_at,
-            kind: "purchase".into(),
-            renewal: false,
+            kind: PurchaseKind::OneTime,
         })
     }
 
@@ -1498,7 +1341,7 @@ impl StripeClient {
         customer: &str,
         invoice: PaidInvoice,
         charges: &HashMap<String, StripeCharge>,
-    ) -> Result<PurchaseSnapshot, ServerError> {
+    ) -> Result<Purchase, BillingError> {
         if invoice.customer.as_str() != customer || invoice.status != "paid" {
             return Err(malformed("invoice owner or status mismatch"));
         }
@@ -1523,7 +1366,7 @@ impl StripeClient {
         let (credits, price) = grant_terms(&subscription.metadata, "billing_period")?;
         let lines = if invoice.lines.has_more {
             self.list_all::<InvoiceLine>(
-                "invoice_lines.list",
+                Operation::InvoiceLinesList,
                 &format!("/invoices/{}/lines", invoice.id),
                 &[],
             )
@@ -1595,8 +1438,12 @@ impl StripeClient {
                 .await?;
             (Some(charge.id.clone()), Some(intent.to_owned()))
         };
-        let renewal = invoice.billing_reason.as_deref() == Some("subscription_cycle");
-        Ok(PurchaseSnapshot {
+        let kind = if invoice.billing_reason.as_deref() == Some("subscription_cycle") {
+            PurchaseKind::SubscriptionRenewal
+        } else {
+            PurchaseKind::SubscriptionStart
+        };
+        Ok(Purchase {
             id: invoice.id.clone(),
             charge_id,
             payment_intent,
@@ -1606,32 +1453,31 @@ impl StripeClient {
             credits,
             expires_at,
             purchased_at,
-            kind: "subscription_renewal".into(),
-            renewal,
+            kind,
         })
     }
 }
 
-fn validate_id(id: &str) -> Result<(), ServerError> {
+fn validate_id(id: &str) -> Result<(), BillingError> {
     if id.is_empty()
         || id.len() > 255
         || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
-        return Err(ServerError::Invalid(
+        return Err(BillingError::Invalid(
             "invalid Stripe object identifier".into(),
         ));
     }
     Ok(())
 }
 
-fn validate_money(amount: i64, currency: &str) -> Result<(), ServerError> {
+fn validate_money(amount: i64, currency: &str) -> Result<(), BillingError> {
     if amount < 0 || currency.len() != 3 || !currency.bytes().all(|b| b.is_ascii_lowercase()) {
         return Err(malformed("invalid payment amount or currency"));
     }
     Ok(())
 }
 
-fn timestamp(value: i64) -> Result<SystemTime, ServerError> {
+fn timestamp(value: i64) -> Result<SystemTime, BillingError> {
     let value: u64 = value
         .try_into()
         .map_err(|_| malformed("invalid provider timestamp"))?;
@@ -1640,17 +1486,17 @@ fn timestamp(value: i64) -> Result<SystemTime, ServerError> {
         .ok_or_else(|| malformed("invalid provider timestamp"))
 }
 
-fn malformed(reason: &str) -> ServerError {
-    ServerError::Parse(reason.into())
+fn malformed(reason: &str) -> BillingError {
+    BillingError::Parse(reason.into())
 }
-fn review(reason: &str) -> ServerError {
-    ServerError::RequiresReview(reason.into())
+fn review(reason: &str) -> BillingError {
+    BillingError::RequiresReview(reason.into())
 }
 
 fn grant_terms<'a>(
     metadata: &'a HashMap<String, String>,
     expiry: &str,
-) -> Result<(i64, &'a str), ServerError> {
+) -> Result<(i64, &'a str), BillingError> {
     if metadata.get("eidola_schema").map(String::as_str) != Some("1")
         || metadata.get("eidola_expiry").map(String::as_str) != Some(expiry)
     {
@@ -1668,87 +1514,86 @@ fn grant_terms<'a>(
     Ok((credits, price))
 }
 
-fn refund_snapshot(refund: StripeRefund) -> Result<RefundSnapshot, ServerError> {
+fn refund_observation(refund: StripeRefund) -> Result<RefundObservation, BillingError> {
     validate_money(refund.amount, &refund.currency)?;
-    if refund.amount == 0
-        || !matches!(
-            refund.status.as_str(),
-            "pending" | "requires_action" | "succeeded" | "failed" | "canceled"
-        )
-    {
-        return Err(malformed("unknown refund status or zero refund"));
-    }
+    let status = RefundStatus::parse(&refund.status)
+        .filter(|_| refund.amount > 0)
+        .ok_or_else(|| malformed("unknown refund status or zero refund"))?;
     let operation_id = refund
         .metadata
         .get("eidola_operation")
         .and_then(|v| Uuid::parse_str(v).ok());
-    Ok(RefundSnapshot {
+    Ok(RefundObservation {
         id: refund.id,
         charge_id: refund.charge.as_str().to_owned(),
-        amount: refund.amount,
+        amount_minor: refund.amount,
         currency: refund.currency,
-        status: refund.status,
+        status,
         operation_id,
     })
 }
 
-fn dispute_snapshot(dispute: StripeDispute) -> Result<DisputeSnapshot, ServerError> {
+fn dispute_observation(dispute: StripeDispute) -> Result<DisputeObservation, BillingError> {
     validate_money(dispute.amount, &dispute.currency)?;
-    if dispute.amount == 0
-        || !matches!(
-            dispute.status.as_str(),
-            "needs_response"
-                | "under_review"
-                | "won"
-                | "lost"
-                | "warning_needs_response"
-                | "warning_under_review"
-                | "warning_closed"
-        )
-    {
-        return Err(malformed("unknown dispute status or zero dispute"));
-    }
-    Ok(DisputeSnapshot {
+    let status = DisputeStatus::parse(&dispute.status)
+        .filter(|_| dispute.amount > 0)
+        .ok_or_else(|| malformed("unknown dispute status or zero dispute"))?;
+    Ok(DisputeObservation {
         id: dispute.id,
         charge_id: dispute.charge.as_str().to_owned(),
-        amount: dispute.amount,
+        amount_minor: dispute.amount,
         currency: dispute.currency,
-        status: dispute.status,
+        status,
     })
 }
 
-/// Every `operation` a Stripe request is counted under: the API resource and
-/// verb, which is also how a restricted key's permissions are named. A
-/// request names its operation as a literal at its call site;
-/// `every_stripe_operation_is_listed` holds this list to those literals.
-pub const STRIPE_OPERATIONS: &[&str] = &[
-    "billing_portal_sessions.create",
-    "charges.list",
-    "charges.retrieve",
-    "checkout_line_items.list",
-    "checkout_sessions.create",
-    "checkout_sessions.list",
-    "checkout_sessions.retrieve",
-    "customers.create",
-    "disputes.list",
-    "disputes.retrieve",
-    "invoice_lines.list",
-    "invoice_payments.list",
-    "invoices.list",
-    "invoices.retrieve",
-    "payment_intents.retrieve",
-    "prices.list",
-    "prices.retrieve",
-    "products.retrieve",
-    "refunds.create",
-    "refunds.list",
-    "refunds.retrieve",
-    "subscriptions.cancel",
-    "subscriptions.list",
-];
+macro_rules! operations {
+    ($($name:ident = $label:literal,)*) => {
+        /// What a Stripe request asks for, by API resource and verb, which is
+        /// also how a restricted key's permissions are named: the key needs
+        /// every one of these.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        pub enum Operation {
+            $($name,)*
+        }
+
+        impl Operation {
+            /// The `operation` label requests are counted under.
+            pub const fn label(self) -> &'static str {
+                match self {
+                    $(Self::$name => $label,)*
+                }
+            }
+        }
+    };
+}
+
+operations! {
+    BillingPortalSessionsCreate = "billing_portal_sessions.create",
+    ChargesList = "charges.list",
+    ChargesRetrieve = "charges.retrieve",
+    CheckoutSessionsCreate = "checkout_sessions.create",
+    CheckoutSessionsList = "checkout_sessions.list",
+    CheckoutSessionsRetrieve = "checkout_sessions.retrieve",
+    CustomersCreate = "customers.create",
+    DisputesList = "disputes.list",
+    DisputesRetrieve = "disputes.retrieve",
+    InvoiceLinesList = "invoice_lines.list",
+    InvoicePaymentsList = "invoice_payments.list",
+    InvoicesList = "invoices.list",
+    InvoicesRetrieve = "invoices.retrieve",
+    PaymentIntentsRetrieve = "payment_intents.retrieve",
+    PricesList = "prices.list",
+    PricesRetrieve = "prices.retrieve",
+    RefundsCreate = "refunds.create",
+    RefundsList = "refunds.list",
+    RefundsRetrieve = "refunds.retrieve",
+    SubscriptionsCancel = "subscriptions.cancel",
+    SubscriptionsList = "subscriptions.list",
+}
 
 /// The operations Stripe has refused with 401 or 403 in this process.
-static REJECTED_OPERATIONS: std::sync::Mutex<std::collections::BTreeSet<&'static str>> =
+static REJECTED_OPERATIONS: std::sync::Mutex<std::collections::BTreeSet<Operation>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Says once per operation per process, at `error`, that Stripe refused the
@@ -1756,7 +1601,7 @@ static REJECTED_OPERATIONS: std::sync::Mutex<std::collections::BTreeSet<&'static
 /// fails until the key is fixed, and each failure alone reads as a provider
 /// error. Naming the operation identifies the permission a restricted key
 /// lacks. Returns whether it logged.
-fn report_rejected_key(operation: &'static str, status: reqwest::StatusCode) -> bool {
+fn report_rejected_key(operation: Operation, status: reqwest::StatusCode) -> bool {
     if !matches!(status.as_u16(), 401 | 403)
         || !REJECTED_OPERATIONS
             .lock()
@@ -1765,6 +1610,7 @@ fn report_rejected_key(operation: &'static str, status: reqwest::StatusCode) -> 
     {
         return false;
     }
+    let operation = operation.label();
     tracing::error!(
         operation,
         status = status.as_u16(),
@@ -1812,7 +1658,7 @@ fn stripe_error_type(body: &[u8]) -> &'static str {
     }
 }
 
-/// Parse a Stripe error response into a ServerError.
+/// Parse a Stripe error response into a BillingError.
 ///
 /// The body is Stripe-authored: its `message` is free text that can quote
 /// ids and customer-facing detail, and this error's `Display` reaches the
@@ -1820,13 +1666,13 @@ fn stripe_error_type(body: &[u8]) -> &'static str {
 /// resolution of Stripe's `type` classifier are carried, never the raw
 /// body. Operators diagnose the specifics in the Stripe dashboard, which
 /// holds the authoritative request log anyway.
-fn stripe_error(status: reqwest::StatusCode, body: &[u8]) -> ServerError {
+fn stripe_error(status: reqwest::StatusCode, body: &[u8]) -> BillingError {
     let status = status.as_u16();
     match stripe_error_type(body) {
-        "unparseable" => ServerError::Network(format!(
+        "unparseable" => BillingError::Network(format!(
             "stripe error (HTTP {status}): unparseable error body"
         )),
-        label => ServerError::Network(format!("stripe error (HTTP {status}): {label}")),
+        label => BillingError::Network(format!("stripe error (HTTP {status}): {label}")),
     }
 }
 
@@ -1859,30 +1705,30 @@ mod tests {
     #[test]
     fn a_rejected_key_is_reported_once_per_operation() {
         assert!(!report_rejected_key(
-            "refunds.create",
+            Operation::RefundsCreate,
             reqwest::StatusCode::INTERNAL_SERVER_ERROR
         ));
         assert!(!report_rejected_key(
-            "refunds.create",
+            Operation::RefundsCreate,
             reqwest::StatusCode::NOT_FOUND
         ));
-        report_rejected_key("refunds.create", reqwest::StatusCode::UNAUTHORIZED);
+        report_rejected_key(Operation::RefundsCreate, reqwest::StatusCode::UNAUTHORIZED);
         assert!(
             REJECTED_OPERATIONS
                 .lock()
                 .unwrap()
-                .contains("refunds.create")
+                .contains(&Operation::RefundsCreate)
         );
         assert!(!report_rejected_key(
-            "refunds.create",
+            Operation::RefundsCreate,
             reqwest::StatusCode::FORBIDDEN
         ));
         assert!(!report_rejected_key(
-            "refunds.create",
+            Operation::RefundsCreate,
             reqwest::StatusCode::UNAUTHORIZED
         ));
         assert!(report_rejected_key(
-            "subscriptions.cancel",
+            Operation::SubscriptionsCancel,
             reqwest::StatusCode::FORBIDDEN
         ));
     }
@@ -1906,29 +1752,25 @@ mod tests {
         assert_eq!(stripe_error_type(b"<html>"), "unparseable");
     }
 
-    /// Every operation a request names is listed, and every listed one is
-    /// named by a request: the list is the label's whole domain.
     #[test]
-    fn every_stripe_operation_is_listed() {
-        let source = include_str!("stripe.rs");
-        let source = &source[..source.find("#[cfg(test)]").unwrap()];
-        // Everything but the list itself.
-        let list_start = source.find("pub const STRIPE_OPERATIONS").unwrap();
-        let list_end = list_start + source[list_start..].find("];").unwrap();
-        let calls = [&source[..list_start], &source[list_end..]].concat();
-        let mut named = std::collections::BTreeSet::new();
-        for literal in calls.split('"').skip(1).step_by(2) {
-            if let Some((resource, verb)) = literal.split_once('.')
-                && matches!(verb, "create" | "list" | "retrieve" | "cancel")
-                && resource
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b == b'_')
-            {
-                named.insert(literal);
-            }
+    fn a_price_is_sellable_only_with_a_fixed_amount_and_positive_credits() {
+        let price = |active: bool, unit_amount: Option<i64>, credits: &str| {
+            serde_json::from_value::<StripePrice>(serde_json::json!({
+                "id": "price_1", "active": active, "currency": "usd",
+                "unit_amount": unit_amount, "type": "one_time",
+                "product": {"id": "prod_1", "name": "Credits", "metadata": {"credits": credits}},
+            }))
+            .unwrap()
+            .sellable_credits()
+        };
+        assert_eq!(price(true, Some(500), "1000"), Some(1000));
+        assert_eq!(price(true, Some(0), "1000"), Some(1000));
+        for credits in ["0", "-5", "", "many"] {
+            assert_eq!(price(true, Some(500), credits), None, "{credits}");
         }
-        let listed: std::collections::BTreeSet<_> = STRIPE_OPERATIONS.iter().copied().collect();
-        assert_eq!(named, listed);
+        assert_eq!(price(true, None, "1000"), None);
+        assert_eq!(price(true, Some(-1), "1000"), None);
+        assert_eq!(price(false, Some(500), "1000"), None);
     }
 
     fn sub(status: &str) -> Subscription {
@@ -2180,7 +2022,7 @@ mod tests {
 
         let err = client.in_force_subscription("cus_1").await.unwrap_err();
         assert!(
-            matches!(err, ServerError::ServiceUnavailable(_)),
+            matches!(err, BillingError::ServiceUnavailable(_)),
             "expected a refusal, got {err:?}"
         );
         assert_eq!(stub.calls.load(Ordering::SeqCst), MAX_SUBSCRIPTION_PAGES);
@@ -2200,7 +2042,7 @@ mod tests {
 
         let err = client.in_force_subscription("cus_1").await.unwrap_err();
         assert!(
-            matches!(err, ServerError::ServiceUnavailable(_)),
+            matches!(err, BillingError::ServiceUnavailable(_)),
             "expected a refusal, got {err:?}"
         );
         // Refusing on the spot: no cursor means nothing to retry with, so it
@@ -2306,7 +2148,7 @@ mod tests {
 
         let err = client.in_force_subscription("cus_1").await.unwrap_err();
         assert!(
-            matches!(err, ServerError::Parse(_)),
+            matches!(err, BillingError::Parse(_)),
             "expected the missing field to fail the parse, got {err:?}"
         );
     }
@@ -2369,7 +2211,7 @@ mod tests {
         let omitted = stub_charge(serde_json::json!({ "id": "ch_1", "object": "charge" })).await;
         let err = omitted.get_charge_customer("ch_1").await.unwrap_err();
         assert!(
-            matches!(err, ServerError::Parse(_)),
+            matches!(err, BillingError::Parse(_)),
             "expected the omitted field to fail the parse, got {err:?}"
         );
     }
@@ -2559,7 +2401,7 @@ mod reconciliation_tests {
         assert!(snapshot.purchases.is_empty());
         assert_eq!(snapshot.review[0].reason, "grant_snapshot_missing");
         assert_eq!(snapshot.refunds[0].id, "re_1");
-        assert_eq!(snapshot.disputes[0].status, "won");
+        assert_eq!(snapshot.disputes[0].status, DisputeStatus::Won);
     }
 
     #[tokio::test]
@@ -2707,7 +2549,7 @@ mod reconciliation_tests {
             .await
             .unwrap();
         assert_eq!(refund.operation_id, Some(operation));
-        assert_eq!(refund.status, "pending");
+        assert_eq!(refund.status, RefundStatus::Pending);
         let requests = stub.requests.lock().unwrap();
         assert_eq!(requests[0].method, "POST");
         assert_eq!(requests[0].headers["idempotency-key"], "durable_attempt_1");
@@ -2740,8 +2582,32 @@ mod reconciliation_tests {
                 .create_refund("ch_1", 300, Uuid::new_v4(), "attempt")
                 .await
                 .unwrap_err();
-            assert!(!matches!(error, ServerError::ProviderRejected(_)));
+            assert!(!matches!(error, BillingError::ProviderRejected(_)));
             assert!(!error.to_string().contains("secret customer details"));
+        }
+    }
+
+    /// A refusal is the same error whichever call met it. The stub answers
+    /// every path with Stripe's 404.
+    #[tokio::test]
+    async fn every_call_reports_a_refusal_as_one() {
+        let (stripe, _) = stub(HashMap::new()).await;
+        let refused = [
+            stripe.create_customer(Uuid::new_v4()).await.err(),
+            stripe.in_force_subscription("cus_1").await.err(),
+            stripe.list_prices().await.err(),
+            stripe.get_price_expanded("price_1").await.err(),
+            stripe.get_charge_customer("ch_1").await.err(),
+            stripe
+                .create_portal_session("cus_1", "https://eidola.ai")
+                .await
+                .err(),
+        ];
+        for error in refused {
+            assert!(
+                matches!(error, Some(BillingError::ProviderRejected(_))),
+                "{error:?}"
+            );
         }
     }
 
@@ -2793,9 +2659,9 @@ mod reconciliation_tests {
         assert!(validate_id("ch_1?customer=cus_other").is_err());
         let mut value = refund();
         value["status"] = json!("new_provider_state");
-        assert!(refund_snapshot(serde_json::from_value(value).unwrap()).is_err());
+        assert!(refund_observation(serde_json::from_value(value).unwrap()).is_err());
         let mut value = dispute();
         value["status"] = json!("new_provider_state");
-        assert!(dispute_snapshot(serde_json::from_value(value).unwrap()).is_err());
+        assert!(dispute_observation(serde_json::from_value(value).unwrap()).is_err());
     }
 }

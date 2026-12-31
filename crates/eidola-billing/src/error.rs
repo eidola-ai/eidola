@@ -11,6 +11,15 @@ pub enum BillingError {
     Parse(String),
     ServiceUnavailable(String),
     ProviderRejected(String),
+    /// As much billing work as this process admits is already running.
+    Busy,
+    /// The database has not had a migration this build needs, or this role
+    /// cannot read which it has had.
+    SchemaBehind,
+    /// The database names no billing protocol (`billing_protocol` is empty).
+    ProtocolUnconfigured,
+    /// The database's billing protocol is not the one this build speaks.
+    ProtocolIncompatible,
 }
 
 impl std::fmt::Display for BillingError {
@@ -25,6 +34,12 @@ impl std::fmt::Display for BillingError {
             Self::Parse(s) => ("billing response", s),
             Self::ServiceUnavailable(s) => ("billing unavailable", s),
             Self::ProviderRejected(s) => ("billing provider refused", s),
+            Self::Busy => return f.write_str("billing is busy"),
+            Self::SchemaBehind => {
+                return f.write_str("the database lacks a schema migration this build needs");
+            }
+            Self::ProtocolUnconfigured => return f.write_str("billing protocol is not configured"),
+            Self::ProtocolIncompatible => return f.write_str("billing protocol is incompatible"),
         };
         write!(f, "{kind}: {detail}")
     }
@@ -32,37 +47,9 @@ impl std::fmt::Display for BillingError {
 
 impl std::error::Error for BillingError {}
 
-/// The database names no billing protocol (`billing_protocol` is empty).
-pub(crate) const PROTOCOL_UNCONFIGURED: &str = "billing protocol is not configured";
-/// The database's billing protocol is not the one this build speaks.
-pub(crate) const PROTOCOL_INCOMPATIBLE: &str = "billing protocol is incompatible";
-
-/// The database has not had a migration this build needs, or this role cannot
-/// read which it has had.
-pub(crate) const SCHEMA_BEHIND: &str = "the database lacks a schema migration this build needs";
-
 impl BillingError {
-    /// Whether this error is the database's schema being older than this build
-    /// needs ([`crate::store::Store::check_schema`]).
-    pub fn schema_behind(&self) -> bool {
-        matches!(self, Self::ServiceUnavailable(message) if message == SCHEMA_BEHIND)
-    }
-
-    /// Why the database's billing protocol refused this process, when that is
-    /// what this error is: `not_configured` or `incompatible`.
-    pub fn protocol_refusal(&self) -> Option<&'static str> {
-        match self {
-            Self::ServiceUnavailable(message) if message == PROTOCOL_UNCONFIGURED => {
-                Some("not_configured")
-            }
-            Self::ServiceUnavailable(message) if message == PROTOCOL_INCOMPATIBLE => {
-                Some("incompatible")
-            }
-            _ => None,
-        }
-    }
-
-    /// A fixed name for this error's kind, for a label or a log line.
+    /// A fixed name for this error's kind, for a metric label or an inbox
+    /// row's `last_error`.
     pub fn class(&self) -> &'static str {
         match self {
             Self::Invalid(_) => "invalid",
@@ -74,6 +61,10 @@ impl BillingError {
             Self::Parse(_) => "parse",
             Self::ServiceUnavailable(_) => "provider_unavailable",
             Self::ProviderRejected(_) => "provider_rejected",
+            Self::Busy => "busy",
+            Self::SchemaBehind => "schema_behind",
+            Self::ProtocolUnconfigured => "protocol_unconfigured",
+            Self::ProtocolIncompatible => "protocol_incompatible",
         }
     }
 }

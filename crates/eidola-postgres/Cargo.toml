@@ -1,0 +1,28 @@
+[package]
+name = "eidola-postgres"
+# Never the release version: a server image links this crate, and its
+# bytes must not move with a client-only release
+# (scripts/check-server-crate-versions.py).
+version = "0.0.0"
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+license = "AGPL-3.0-only"
+
+[features]
+# What tests of a service need around a real database (`test_support`): for
+# dev-dependencies only.
+test-support = []
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+tokio-postgres = "0.7"
+deadpool-postgres = "0.15"
+tokio-postgres-rustls = "0.14.0"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-pki-types = "1"
+eidola-tls = { path = "../eidola-tls", features = ["client"] }
+tracing = "0.1"
+# Instruments (`metrics`); no-ops unless the process installed a meter provider.
+opentelemetry = "0.33"

@@ -159,14 +159,6 @@ const OID_SNP_SPL: &str = "1.3.6.1.4.1.3704.1.3.3";
 const OID_UCODE_SPL: &str = "1.3.6.1.4.1.3704.1.3.8";
 const OID_HWID: &str = "1.3.6.1.4.1.3704.1.4";
 
-fn tls_config() -> rustls::ClientConfig {
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth()
-}
-
 #[derive(Clone)]
 struct AppState {
     fresh: Arc<FreshBuilder>,
@@ -1403,7 +1395,7 @@ pub async fn start_with_tls(
         upstream_url: upstream_url.clone(),
         proxy_client: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .tls_backend_preconfigured(tls_config())
+            .tls_backend_preconfigured(eidola_tls::client_config())
             .build()?,
         attestations: attestations.clone(),
     };

@@ -4,14 +4,20 @@
 use std::num::NonZeroU32;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod support;
+
 use deadpool_postgres::Pool;
 use eidola_billing::issuance::{
     IssuanceRecord, PruneBatch, prune_issuance_batch, prune_retired_issuances,
     record_credential_issuance,
 };
-use eidola_billing::store::{
-    DisputeObservation, Purchase, RefundObservation, RefundRequest, Store,
+use eidola_billing::observation::{
+    AccountState, DisputeObservation, DisputeStatus, Purchase, PurchaseKind, RefundObservation,
+    RefundState, RefundStatus,
 };
+use eidola_billing::store::{RefundAmount, RefundRequest, Store};
+use eidola_postgres::test_support::TestDatabase;
+use support::Locked as _;
 use uuid::Uuid;
 
 struct Fixture {
@@ -19,6 +25,7 @@ struct Fixture {
     store: Store,
     account: Uuid,
     key: String,
+    database: TestDatabase,
 }
 
 fn now() -> SystemTime {
@@ -32,31 +39,8 @@ fn now() -> SystemTime {
 }
 
 async fn fixture() -> Fixture {
-    let url = std::env::var("BILLING_TEST_DATABASE_URL")
-        .expect("BILLING_TEST_DATABASE_URL must name a disposable PostgreSQL database");
-    let tls = eidola_billing::connection::tls_connector(
-        std::env::var("DATABASE_SSL_CERT").ok().as_deref(),
-    )
-    .unwrap();
-    let (root, connection) = eidola_billing::connection::parse_database_url(&url)
-        .unwrap()
-        .connect(tls.clone())
-        .await
-        .unwrap();
-    tokio::spawn(async move { connection.await.unwrap() });
-    let schema = format!("billing_test_{}", Uuid::new_v4().simple());
-    root.batch_execute(&format!(
-        "CREATE SCHEMA {schema}; SET search_path TO {schema}"
-    ))
-    .await
-    .unwrap();
-    root.batch_execute(eidola_schema::SCHEMA).await.unwrap();
-    let mut config = eidola_billing::connection::parse_database_url(&url).unwrap();
-    config.options(format!("-c search_path={schema}"));
-    let pool = eidola_billing::connection::pool_builder(config, tls)
-        .max_size(8)
-        .build()
-        .unwrap();
+    let database = TestDatabase::new(eidola_schema::SCHEMA).await;
+    let (pool, root) = (database.pool.clone(), &database.admin);
     let account = Uuid::new_v4();
     root.execute(
         "INSERT INTO account(id,secret_hash,stripe_customer_id) VALUES($1,'test secret hash',$2)",
@@ -72,13 +56,13 @@ async fn fixture() -> Fixture {
         pool,
         account,
         key,
+        database,
     }
 }
 
-fn purchase(f: &Fixture, name: &str, credits: i64, paid: i64) -> Purchase {
+fn purchase(name: &str, credits: i64, paid: i64) -> Purchase {
     Purchase {
         id: format!("{name}_{}", Uuid::new_v4()),
-        account_id: f.account,
         charge_id: if paid > 0 {
             Some(format!("ch_{}", Uuid::new_v4()))
         } else {
@@ -91,17 +75,16 @@ fn purchase(f: &Fixture, name: &str, credits: i64, paid: i64) -> Purchase {
         credits,
         purchased_at: now(),
         expires_at: now() + Duration::from_secs(86400),
-        kind: "purchase".into(),
+        kind: PurchaseKind::OneTime,
     }
 }
 
-fn refund(f: &Fixture, p: &Purchase, credits: i64, cash: Option<i64>) -> RefundRequest {
+fn refund(f: &Fixture, p: &Purchase, amount: RefundAmount) -> RefundRequest {
     RefundRequest {
         id: Uuid::new_v4(),
         account_id: f.account,
         purchase_id: p.id.clone(),
-        credits,
-        cash_minor: cash,
+        amount,
         reason: "support case".into(),
     }
 }
@@ -112,7 +95,7 @@ fn dispute(p: &Purchase, amount: i64, status: &str) -> DisputeObservation {
         charge_id: p.charge_id.clone().unwrap(),
         amount_minor: amount,
         currency: p.currency.clone(),
-        status: status.into(),
+        status: DisputeStatus::parse(status).unwrap(),
     }
 }
 
@@ -147,11 +130,11 @@ async fn issue(f: &Fixture, amount: i64, id: u8) -> &'static str {
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn an_issuance_records_every_allocation_and_retries_and_prunes_as_one() {
     let f = fixture().await;
-    let a = purchase(&f, "a", 1000, 100);
-    let mut b = purchase(&f, "b", 1000, 200);
+    let a = purchase("a", 1000, 100);
+    let mut b = purchase("b", 1000, 200);
     b.expires_at = a.expires_at;
-    f.store.record_purchase(&a).await.unwrap();
-    f.store.record_purchase(&b).await.unwrap();
+    f.store.record_purchase(f.account, &a).await.unwrap();
+    f.store.record_purchase(f.account, &b).await.unwrap();
     assert_eq!(issue(&f, 1500, 7).await, "issued");
     let c = f.pool.get().await.unwrap();
     let read = "SELECT ci.issuance_id, ci.credits, cl.purchase_id, cl.credential_credits \
@@ -271,8 +254,8 @@ async fn an_issuance_records_every_allocation_and_retries_and_prunes_as_one() {
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn a_purchase_operation_must_belong_to_its_account() {
     let f = fixture().await;
-    let p = purchase(&f, "purchase", 1000, 100);
-    f.store.record_purchase(&p).await.unwrap();
+    let p = purchase("purchase", 1000, 100);
+    f.store.record_purchase(f.account, &p).await.unwrap();
     let c = f.pool.get().await.unwrap();
     let other = Uuid::new_v4();
     c.execute(
@@ -335,12 +318,12 @@ async fn closure_request_timestamp_is_required_and_survives_completion() {
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn purchase_identity_not_event_delivery_controls_grants() {
     let f = fixture().await;
-    let p = purchase(&f, "purchase", 1000, 100);
-    assert!(f.store.record_purchase(&p).await.unwrap());
-    assert!(!f.store.record_purchase(&p).await.unwrap());
+    let p = purchase("purchase", 1000, 100);
+    assert!(f.store.record_purchase(f.account, &p).await.unwrap());
+    assert!(!f.store.record_purchase(f.account, &p).await.unwrap());
     let mut changed = p.clone();
     changed.credits = 2000;
-    assert!(f.store.record_purchase(&changed).await.is_err());
+    assert!(f.store.record_purchase(f.account, &changed).await.is_err());
     assert_eq!(balance(&f).await, 1000);
 }
 
@@ -348,20 +331,20 @@ async fn purchase_identity_not_event_delivery_controls_grants() {
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn equal_expiries_keep_purchase_prices_and_issuance_provenance() {
     let f = fixture().await;
-    let a = purchase(&f, "a", 1000, 100);
-    let mut b = purchase(&f, "b", 1000, 200);
+    let a = purchase("a", 1000, 100);
+    let mut b = purchase("b", 1000, 200);
     b.expires_at = a.expires_at;
-    f.store.record_purchase(&a).await.unwrap();
-    f.store.record_purchase(&b).await.unwrap();
+    f.store.record_purchase(f.account, &a).await.unwrap();
+    f.store.record_purchase(f.account, &b).await.unwrap();
     assert_eq!(issue(&f, 500, 1).await, "issued");
     let ra = f
         .store
-        .prepare_refund(&refund(&f, &a, 500, None))
+        .prepare_refund(&refund(&f, &a, RefundAmount::Credits(500)))
         .await
         .unwrap();
     let rb = f
         .store
-        .prepare_refund(&refund(&f, &b, 1000, None))
+        .prepare_refund(&refund(&f, &b, RefundAmount::Credits(1000)))
         .await
         .unwrap();
     assert_eq!(ra.amount_minor, 50);
@@ -373,9 +356,9 @@ async fn equal_expiries_keep_purchase_prices_and_issuance_provenance() {
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn refund_reservation_and_issuance_cannot_spend_one_balance_twice() {
     let f = fixture().await;
-    let p = purchase(&f, "purchase", 1000, 100);
-    f.store.record_purchase(&p).await.unwrap();
-    let request = refund(&f, &p, 1000, None);
+    let p = purchase("purchase", 1000, 100);
+    f.store.record_purchase(f.account, &p).await.unwrap();
+    let request = refund(&f, &p, RefundAmount::Credits(1000));
     let (held, minted) = tokio::join!(f.store.prepare_refund(&request), issue(&f, 1000, 1));
     assert_eq!(held.is_ok(), minted == "insufficient");
     assert!(minted == "issued" || minted == "insufficient");
@@ -388,14 +371,39 @@ async fn refund_reservation_and_issuance_cannot_spend_one_balance_twice() {
     }
 }
 
+/// A failed lookup of the operation is reported as itself, not taken for an
+/// operation that does not exist yet.
+#[tokio::test]
+#[ignore = "requires BILLING_TEST_DATABASE_URL"]
+async fn a_failed_refund_lookup_is_not_an_unknown_refund() {
+    let f = fixture().await;
+    let p = purchase("purchase", 100, 1000);
+    f.store.record_purchase(f.account, &p).await.unwrap();
+    f.pool
+        .get()
+        .await
+        .unwrap()
+        .batch_execute("ALTER TABLE billing_refund_operation RENAME TO renamed")
+        .await
+        .unwrap();
+    let error = f
+        .store
+        .prepare_refund(&refund(&f, &p, RefundAmount::Credits(10)))
+        .await
+        .unwrap_err();
+    // undefined_table, not the in_failed_sql_transaction a later statement
+    // would answer.
+    assert_eq!(error.to_string(), "billing database: 42P01");
+}
+
 #[tokio::test]
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn failed_refunds_keep_holds_and_expired_entitlements_can_retry() {
     let f = fixture().await;
-    let mut p = purchase(&f, "purchase", 1000, 100);
+    let mut p = purchase("purchase", 1000, 100);
     p.expires_at = now() + Duration::from_secs(2);
-    f.store.record_purchase(&p).await.unwrap();
-    let r = refund(&f, &p, 1000, None);
+    f.store.record_purchase(f.account, &p).await.unwrap();
+    let r = refund(&f, &p, RefundAmount::Credits(1000));
     f.store.prepare_refund(&r).await.unwrap();
     f.store.mark_submitted(r.id).await.unwrap();
     assert!(f.store.release_refund(r.id).await.is_err());
@@ -404,10 +412,13 @@ async fn failed_refunds_keep_holds_and_expired_entitlements_can_retry() {
         charge_id: p.charge_id.clone().unwrap(),
         amount_minor: 100,
         currency: "usd".into(),
-        status: "failed".into(),
+        status: RefundStatus::Failed,
         operation_id: Some(r.id),
     };
-    f.store.observe_refund(&observation).await.unwrap();
+    f.store
+        .observe_refund(f.account, &observation)
+        .await
+        .unwrap();
     assert_eq!(balance(&f).await, 0);
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(f.store.release_refund(r.id).await.is_err());
@@ -417,43 +428,61 @@ async fn failed_refunds_keep_holds_and_expired_entitlements_can_retry() {
         .retry_refund(r.id, next, "retry failed payment")
         .await
         .unwrap();
-    assert_eq!(retry.state, "prepared");
+    assert_eq!(retry.state, RefundState::Prepared);
     assert_eq!(retry.credits, 1000);
     assert_eq!(retry.amount_minor, 100);
-    f.store.observe_refund(&observation).await.unwrap(); // old failure cannot regress supersession
-    assert_eq!(f.store.get_refund(r.id).await.unwrap().state, "superseded");
+    f.store
+        .observe_refund(f.account, &observation)
+        .await
+        .unwrap(); // old failure cannot regress supersession
+    assert_eq!(
+        f.store.get_refund(r.id).await.unwrap().state,
+        RefundState::Superseded
+    );
     f.store
         .confirm_external_refund(next, "bank transfer case 123")
         .await
         .unwrap();
-    assert_eq!(f.store.get_refund(next).await.unwrap().state, "succeeded");
+    assert_eq!(
+        f.store.get_refund(next).await.unwrap().state,
+        RefundState::Succeeded
+    );
 }
 
 #[tokio::test]
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn alternate_payouts_preserve_settlement_and_count_unexpected_provider_returns() {
     let f = fixture().await;
-    let p = purchase(&f, "purchase", 1000, 100);
-    f.store.record_purchase(&p).await.unwrap();
-    let r = refund(&f, &p, 500, None);
+    let p = purchase("purchase", 1000, 100);
+    f.store.record_purchase(f.account, &p).await.unwrap();
+    let r = refund(&f, &p, RefundAmount::Credits(500));
     f.store.prepare_refund(&r).await.unwrap();
     let mut observation = RefundObservation {
         id: "re_failed".into(),
         charge_id: p.charge_id.clone().unwrap(),
         amount_minor: 50,
         currency: "usd".into(),
-        status: "failed".into(),
+        status: RefundStatus::Failed,
         operation_id: Some(r.id),
     };
-    f.store.observe_refund(&observation).await.unwrap();
+    f.store
+        .observe_refund(f.account, &observation)
+        .await
+        .unwrap();
     f.store
         .confirm_external_refund(r.id, "bank-transfer")
         .await
         .unwrap();
-    for status in ["failed", "canceled"] {
-        observation.status = status.into();
-        f.store.observe_refund(&observation).await.unwrap();
-        assert_eq!(f.store.get_refund(r.id).await.unwrap().state, "succeeded");
+    for status in [RefundStatus::Failed, RefundStatus::Canceled] {
+        observation.status = status;
+        f.store
+            .observe_refund(f.account, &observation)
+            .await
+            .unwrap();
+        assert_eq!(
+            f.store.get_refund(r.id).await.unwrap().state,
+            RefundState::Succeeded
+        );
         assert!(f.store.release_refund(r.id).await.is_err());
         assert!(
             f.store
@@ -462,10 +491,16 @@ async fn alternate_payouts_preserve_settlement_and_count_unexpected_provider_ret
                 .is_err()
         );
     }
-    for status in ["pending", "succeeded"] {
-        observation.status = status.into();
-        f.store.observe_refund(&observation).await.unwrap();
-        assert_eq!(f.store.get_refund(r.id).await.unwrap().state, "succeeded");
+    for status in [RefundStatus::Pending, RefundStatus::Succeeded] {
+        observation.status = status;
+        f.store
+            .observe_refund(f.account, &observation)
+            .await
+            .unwrap();
+        assert_eq!(
+            f.store.get_refund(r.id).await.unwrap().state,
+            RefundState::Succeeded
+        );
         assert!(
             f.store
                 .review_issues(f.account)
@@ -478,7 +513,7 @@ async fn alternate_payouts_preserve_settlement_and_count_unexpected_provider_ret
         // whole original payment, despite naming the same operation.
         assert!(
             f.store
-                .prepare_refund(&refund(&f, &p, 0, Some(1)))
+                .prepare_refund(&refund(&f, &p, RefundAmount::CashOnly(1)))
                 .await
                 .is_err()
         );
@@ -490,28 +525,28 @@ async fn alternate_payouts_preserve_settlement_and_count_unexpected_provider_ret
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn outside_refunds_are_cash_observations_without_credit_clawback() {
     let f = fixture().await;
-    let p = purchase(&f, "purchase", 1000, 100);
-    f.store.record_purchase(&p).await.unwrap();
+    let p = purchase("purchase", 1000, 100);
+    f.store.record_purchase(f.account, &p).await.unwrap();
     let r = RefundObservation {
         id: "re_external".into(),
         charge_id: p.charge_id.clone().unwrap(),
         amount_minor: 100,
         currency: "usd".into(),
-        status: "succeeded".into(),
+        status: RefundStatus::Succeeded,
         operation_id: None,
     };
-    f.store.observe_refund(&r).await.unwrap();
-    f.store.observe_refund(&r).await.unwrap();
+    f.store.observe_refund(f.account, &r).await.unwrap();
+    f.store.observe_refund(f.account, &r).await.unwrap();
     assert_eq!(balance(&f).await, 1000);
     assert!(
         f.store
-            .prepare_refund(&refund(&f, &p, 0, Some(1)))
+            .prepare_refund(&refund(&f, &p, RefundAmount::CashOnly(1)))
             .await
             .is_err()
     );
     assert_eq!(
         f.store
-            .prepare_refund(&refund(&f, &p, 1000, None))
+            .prepare_refund(&refund(&f, &p, RefundAmount::Credits(1000)))
             .await
             .unwrap()
             .amount_minor,
@@ -524,28 +559,28 @@ async fn outside_refunds_are_cash_observations_without_credit_clawback() {
 async fn partial_refund_then_partial_or_full_dispute_never_deducts_twice() {
     for disputed in [80, 100] {
         let f = fixture().await;
-        let p = purchase(&f, "purchase", 1000, 100);
-        f.store.record_purchase(&p).await.unwrap();
-        let request = refund(&f, &p, 200, None);
+        let p = purchase("purchase", 1000, 100);
+        f.store.record_purchase(f.account, &p).await.unwrap();
+        let request = refund(&f, &p, RefundAmount::Credits(200));
         let op = f.store.prepare_refund(&request).await.unwrap();
         let r = RefundObservation {
             id: "re_partial".into(),
             charge_id: p.charge_id.clone().unwrap(),
             amount_minor: 20,
             currency: "usd".into(),
-            status: "succeeded".into(),
+            status: RefundStatus::Succeeded,
             operation_id: Some(op.id),
         };
-        f.store.observe_refund(&r).await.unwrap();
+        f.store.observe_refund(f.account, &r).await.unwrap();
         let d = dispute(&p, disputed, "needs_response");
-        f.store.reconcile_dispute(&d).await.unwrap();
+        f.store.observe_dispute(f.account, &d).await.unwrap();
         assert_eq!(balance(&f).await, 0);
         assert!(f.store.debts(f.account).await.unwrap().is_empty());
-        f.store.reconcile_dispute(&d).await.unwrap();
+        f.store.observe_dispute(f.account, &d).await.unwrap();
         assert_eq!(balance(&f).await, 0);
         let mut won = d;
-        won.status = "won".into();
-        f.store.reconcile_dispute(&won).await.unwrap();
+        won.status = DisputeStatus::Won;
+        f.store.observe_dispute(f.account, &won).await.unwrap();
         assert_eq!(balance(&f).await, 800);
     }
 }
@@ -554,23 +589,23 @@ async fn partial_refund_then_partial_or_full_dispute_never_deducts_twice() {
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn pending_goodwill_refund_does_not_reduce_a_chargeback() {
     let f = fixture().await;
-    let p = purchase(&f, "purchase", 1000, 100);
-    f.store.record_purchase(&p).await.unwrap();
+    let p = purchase("purchase", 1000, 100);
+    f.store.record_purchase(f.account, &p).await.unwrap();
     let r = RefundObservation {
         id: "re_pending".into(),
         charge_id: p.charge_id.clone().unwrap(),
         amount_minor: 20,
         currency: "usd".into(),
-        status: "pending".into(),
+        status: RefundStatus::Pending,
         operation_id: None,
     };
-    f.store.observe_refund(&r).await.unwrap();
+    f.store.observe_refund(f.account, &r).await.unwrap();
     let d = dispute(&p, 100, "needs_response");
-    f.store.reconcile_dispute(&d).await.unwrap();
+    f.store.observe_dispute(f.account, &d).await.unwrap();
     assert_eq!(balance(&f).await, 0);
     let mut failed = r;
-    failed.status = "failed".into();
-    f.store.observe_refund(&failed).await.unwrap();
+    failed.status = RefundStatus::Failed;
+    f.store.observe_refund(f.account, &failed).await.unwrap();
     assert_eq!(balance(&f).await, 0);
 }
 
@@ -578,31 +613,39 @@ async fn pending_goodwill_refund_does_not_reduce_a_chargeback() {
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn cash_debt_survives_original_expiry_uses_other_lot_prices_and_leaves_free_credits() {
     let f = fixture().await;
-    let p = purchase(&f, "purchase", 1000, 100);
-    f.store.record_purchase(&p).await.unwrap();
+    let p = purchase("purchase", 1000, 100);
+    f.store.record_purchase(f.account, &p).await.unwrap();
     assert_eq!(issue(&f, 1000, 1).await, "issued");
     let mut d = dispute(&p, 100, "lost");
-    f.store.reconcile_dispute(&d).await.unwrap();
+    f.store.observe_dispute(f.account, &d).await.unwrap();
     assert_eq!(balance(&f).await, -1000);
-    let b = purchase(&f, "premium", 1000, 200);
-    f.store.record_purchase(&b).await.unwrap();
+    let b = purchase("premium", 1000, 200);
+    f.store.record_purchase(f.account, &b).await.unwrap();
     assert_eq!(balance(&f).await, 500);
     assert!(f.store.debts(f.account).await.unwrap().is_empty());
     assert_eq!(issue(&f, 500, 2).await, "issued");
-    d.status = "won".into();
-    f.store.reconcile_dispute(&d).await.unwrap();
+    d.status = DisputeStatus::Won;
+    f.store.observe_dispute(f.account, &d).await.unwrap();
     assert_eq!(balance(&f).await, 500);
     let fresh = fixture().await;
-    let p = purchase(&fresh, "payment", 1000, 100);
-    fresh.store.record_purchase(&p).await.unwrap();
+    let p = purchase("payment", 1000, 100);
+    fresh
+        .store
+        .record_purchase(fresh.account, &p)
+        .await
+        .unwrap();
     issue(&fresh, 1000, 1).await;
     fresh
         .store
-        .reconcile_dispute(&dispute(&p, 100, "lost"))
+        .observe_dispute(fresh.account, &dispute(&p, 100, "lost"))
         .await
         .unwrap();
-    let free = purchase(&fresh, "free", 77, 0);
-    fresh.store.record_purchase(&free).await.unwrap();
+    let free = purchase("free", 77, 0);
+    fresh
+        .store
+        .record_purchase(fresh.account, &free)
+        .await
+        .unwrap();
     assert_eq!(balance(&fresh).await, 77);
     assert_eq!(issue(&fresh, 77, 2).await, "issued");
     assert_eq!(balance(&fresh).await, -1000);
@@ -612,18 +655,18 @@ async fn cash_debt_survives_original_expiry_uses_other_lot_prices_and_leaves_fre
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn reversal_preserves_expiry_and_won_before_created_creates_no_credit() {
     let f = fixture().await;
-    let mut p = purchase(&f, "purchase", 1000, 100);
+    let mut p = purchase("purchase", 1000, 100);
     p.expires_at = now() + Duration::from_secs(2);
-    f.store.record_purchase(&p).await.unwrap();
+    f.store.record_purchase(f.account, &p).await.unwrap();
     let won = dispute(&p, 100, "won");
-    f.store.reconcile_dispute(&won).await.unwrap();
+    f.store.observe_dispute(f.account, &won).await.unwrap();
     assert_eq!(balance(&f).await, 1000);
     let mut d = dispute(&p, 100, "lost");
-    f.store.reconcile_dispute(&d).await.unwrap();
+    f.store.observe_dispute(f.account, &d).await.unwrap();
     assert_eq!(balance(&f).await, 0);
     tokio::time::sleep(Duration::from_secs(3)).await;
-    d.status = "won".into();
-    f.store.reconcile_dispute(&d).await.unwrap();
+    d.status = DisputeStatus::Won;
+    f.store.observe_dispute(f.account, &d).await.unwrap();
     assert_eq!(balance(&f).await, 0);
 }
 
@@ -631,14 +674,14 @@ async fn reversal_preserves_expiry_and_won_before_created_creates_no_credit() {
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn purchase_and_chargeback_apply_atomically_and_validation_rolls_back() {
     let f = fixture().await;
-    let p = purchase(&f, "purchase", 1000, 100);
+    let p = purchase("purchase", 1000, 100);
     let d = dispute(&p, 100, "lost");
     f.store
         .apply_observations(f.account, std::slice::from_ref(&p), &[], &[d])
         .await
         .unwrap();
     assert_eq!(balance(&f).await, 0);
-    let q = purchase(&f, "invalid", 1000, 100);
+    let q = purchase("invalid", 1000, 100);
     let mut invalid = dispute(&q, 100, "lost");
     invalid.currency = "eur".into();
     assert!(
@@ -647,7 +690,13 @@ async fn purchase_and_chargeback_apply_atomically_and_validation_rolls_back() {
             .await
             .is_err()
     );
-    assert!(f.store.get_purchase(&q.id).await.is_err());
+    assert!(
+        !f.store
+            .list_purchases(f.account)
+            .await
+            .unwrap()
+            .contains(&q)
+    );
     assert_eq!(balance(&f).await, 0);
 }
 
@@ -655,13 +704,13 @@ async fn purchase_and_chargeback_apply_atomically_and_validation_rolls_back() {
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn unmatched_cash_is_recorded_without_blocking_unrelated_purchases() {
     let f = fixture().await;
-    let p = purchase(&f, "known", 1000, 100);
+    let p = purchase("known", 1000, 100);
     let r = RefundObservation {
         id: "re_unknown".into(),
         charge_id: "ch_unknown".into(),
         amount_minor: 100,
         currency: "usd".into(),
-        status: "succeeded".into(),
+        status: RefundStatus::Succeeded,
         operation_id: None,
     };
     f.store
@@ -686,14 +735,11 @@ async fn unmatched_cash_is_recorded_without_blocking_unrelated_purchases() {
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn closing_freezes_refund_eligibility_and_keeps_idempotent_issuance_recovery() {
     let f = fixture().await;
-    let mut p = purchase(&f, "purchase", 1000, 100);
+    let mut p = purchase("purchase", 1000, 100);
     p.expires_at = now() + Duration::from_secs(2);
-    f.store.record_purchase(&p).await.unwrap();
+    f.store.record_purchase(f.account, &p).await.unwrap();
     assert_eq!(issue(&f, 100, 1).await, "issued");
-    f.store
-        .begin_close_with_reason(f.account, "support closure")
-        .await
-        .unwrap();
+    f.store.begin_close(f.account).await.unwrap();
     assert_eq!(issue(&f, 100, 1).await, "stored");
     assert_eq!(issue(&f, 100, 2).await, "closed");
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -701,7 +747,7 @@ async fn closing_freezes_refund_eligibility_and_keeps_idempotent_issuance_recove
         f.store.list_refundable_purchases(f.account).await.unwrap()[0].1,
         900
     );
-    let r = refund(&f, &p, 900, None);
+    let r = refund(&f, &p, RefundAmount::Credits(900));
     f.store.prepare_refund(&r).await.unwrap();
     assert!(f.store.finalize_close(f.account).await.is_err());
     f.store
@@ -709,14 +755,54 @@ async fn closing_freezes_refund_eligibility_and_keeps_idempotent_issuance_recove
         .await
         .unwrap();
     f.store.finalize_close(f.account).await.unwrap();
-    assert_eq!(f.store.account_state(f.account).await.unwrap(), "closed");
-    let late = purchase(&f, "late", 500, 50);
-    f.store.record_purchase(&late).await.unwrap();
+    assert_eq!(
+        f.store.account_state(f.account).await.unwrap(),
+        AccountState::Closed
+    );
+    let late = purchase("late", 500, 50);
+    f.store.record_purchase(f.account, &late).await.unwrap();
     assert_eq!(issue(&f, 100, 3).await, "closed");
     assert_eq!(
         f.store.list_refundable_purchases(f.account).await.unwrap()[0].1,
         500
     );
+}
+
+/// Every change is made on the connection holding the account's lock: with it
+/// gone, another worker may hold the lock, and this one can write nothing.
+#[tokio::test]
+#[ignore = "requires BILLING_TEST_DATABASE_URL"]
+async fn a_guard_that_lost_its_lock_changes_nothing() {
+    let f = fixture().await;
+    let p = purchase("purchase", 1000, 100);
+    f.store.record_purchase(f.account, &p).await.unwrap();
+    let mut guard = f.store.lock_reconciliation(f.account).await.unwrap();
+    let ended: i64 = f
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT count(pg_terminate_backend(pid,5000)) FROM pg_locks \
+             WHERE locktype='advisory' AND classid=hashtext('eidola-billing-reconciliation')::oid \
+             AND objid=hashtext($1)::oid",
+            &[&f.account.to_string()],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(ended, 1);
+
+    let r = refund(&f, &p, RefundAmount::Credits(500));
+    assert!(guard.prepare_refund(&r).await.is_err());
+    assert!(guard.begin_close("lost lock").await.is_err());
+    assert!(guard.finalize_close().await.is_err());
+    assert!(f.store.list_refunds(f.account).await.unwrap().is_empty());
+    assert_eq!(
+        f.store.account_state(f.account).await.unwrap(),
+        AccountState::Open
+    );
+    assert_eq!(balance(&f).await, 1000);
 }
 
 #[tokio::test]
@@ -737,10 +823,8 @@ async fn guard_cancellation_releases_database_lock_and_pool_capacity() {
         }
     }
     let mut next = next.expect("dropping a guard closes its lock connection");
-    let p = purchase(&f, "purchase", 1000, 100);
-    next.apply_observations(f.account, &[p], &[], &[])
-        .await
-        .unwrap();
+    let p = purchase("purchase", 1000, 100);
+    next.apply_observations(&[p], &[], &[]).await.unwrap();
     assert_eq!(balance(&f).await, 1000);
     next.release().await.unwrap();
 }
@@ -750,12 +834,12 @@ async fn guard_cancellation_releases_database_lock_and_pool_capacity() {
 async fn partial_rounding_is_cumulative_and_can_cancel_credits_after_all_cash_returned() {
     for (credits, paid, expected) in [(2, 1, vec![1, 0]), (3, 100, vec![33, 34, 33])] {
         let f = fixture().await;
-        let p = purchase(&f, "tiny", credits, paid);
-        f.store.record_purchase(&p).await.unwrap();
+        let p = purchase("tiny", credits, paid);
+        f.store.record_purchase(f.account, &p).await.unwrap();
         for cash in expected {
             let op = f
                 .store
-                .prepare_refund(&refund(&f, &p, 1, None))
+                .prepare_refund(&refund(&f, &p, RefundAmount::Credits(1)))
                 .await
                 .unwrap();
             assert_eq!(op.amount_minor, cash);
@@ -763,11 +847,11 @@ async fn partial_rounding_is_cumulative_and_can_cancel_credits_after_all_cash_re
         assert_eq!(balance(&f).await, 0);
     }
     let f = fixture().await;
-    let p = purchase(&f, "goodwill", 1000, 100);
-    f.store.record_purchase(&p).await.unwrap();
+    let p = purchase("goodwill", 1000, 100);
+    f.store.record_purchase(f.account, &p).await.unwrap();
     let op = f
         .store
-        .prepare_refund(&refund(&f, &p, 0, Some(100)))
+        .prepare_refund(&refund(&f, &p, RefundAmount::CashOnly(100)))
         .await
         .unwrap();
     f.store
@@ -778,11 +862,11 @@ async fn partial_rounding_is_cumulative_and_can_cancel_credits_after_all_cash_re
     f.store.begin_close(f.account).await.unwrap();
     let cancel = f
         .store
-        .prepare_refund(&refund(&f, &p, 1000, None))
+        .prepare_refund(&refund(&f, &p, RefundAmount::Credits(1000)))
         .await
         .unwrap();
     assert_eq!(cancel.amount_minor, 0);
-    assert_eq!(cancel.state, "succeeded");
+    assert_eq!(cancel.state, RefundState::Succeeded);
     f.store.finalize_close(f.account).await.unwrap();
     assert_eq!(balance(&f).await, 0);
 }
@@ -791,25 +875,25 @@ async fn partial_rounding_is_cumulative_and_can_cancel_credits_after_all_cash_re
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn dispute_reversal_services_other_debt_before_restored_credits_can_issue() {
     let f = fixture().await;
-    let a = purchase(&f, "a", 1000, 100);
-    let b = purchase(&f, "b", 1000, 100);
-    f.store.record_purchase(&a).await.unwrap();
-    f.store.record_purchase(&b).await.unwrap();
+    let a = purchase("a", 1000, 100);
+    let b = purchase("b", 1000, 100);
+    f.store.record_purchase(f.account, &a).await.unwrap();
+    f.store.record_purchase(f.account, &b).await.unwrap();
     assert_eq!(issue(&f, 1000, 1).await, "issued");
     let mut d1 = dispute(&a, 100, "lost");
     let mut d2 = dispute(&b, 100, "lost");
-    f.store.reconcile_dispute(&d1).await.unwrap();
-    f.store.reconcile_dispute(&d2).await.unwrap();
+    f.store.observe_dispute(f.account, &d1).await.unwrap();
+    f.store.observe_dispute(f.account, &d2).await.unwrap();
     assert_eq!(balance(&f).await, -1000);
-    d1.status = "won".into();
-    f.store.reconcile_dispute(&d1).await.unwrap();
+    d1.status = DisputeStatus::Won;
+    f.store.observe_dispute(f.account, &d1).await.unwrap();
     assert_eq!(balance(&f).await, 0);
     assert_eq!(issue(&f, 1, 2).await, "insufficient");
-    d2.status = "won".into();
-    f.store.reconcile_dispute(&d2).await.unwrap();
+    d2.status = DisputeStatus::Won;
+    f.store.observe_dispute(f.account, &d2).await.unwrap();
     assert_eq!(balance(&f).await, 1000);
-    f.store.reconcile_dispute(&d1).await.unwrap();
-    f.store.reconcile_dispute(&d2).await.unwrap();
+    f.store.observe_dispute(f.account, &d1).await.unwrap();
+    f.store.observe_dispute(f.account, &d2).await.unwrap();
     assert_eq!(balance(&f).await, 1000);
 }
 
@@ -817,11 +901,11 @@ async fn dispute_reversal_services_other_debt_before_restored_credits_can_issue(
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn durable_local_intents_and_provider_retries_survive_process_loss() {
     let f = fixture().await;
-    let p = purchase(&f, "purchase", 1000, 100);
-    f.store.record_purchase(&p).await.unwrap();
+    let p = purchase("purchase", 1000, 100);
+    f.store.record_purchase(f.account, &p).await.unwrap();
     let op = f
         .store
-        .prepare_refund(&refund(&f, &p, 100, None))
+        .prepare_refund(&refund(&f, &p, RefundAmount::Credits(100)))
         .await
         .unwrap();
     let pending = f.store.pending_events(100).await.unwrap();
@@ -1042,17 +1126,17 @@ async fn a_hot_repair_returns_to_the_back_of_due_work_after_each_generation() {
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn chargebacks_offset_closure_refunds_even_after_frozen_credits_expire() {
     let f = fixture().await;
-    let mut a = purchase(&f, "a", 1000, 100);
-    let mut b = purchase(&f, "b", 1000, 100);
+    let mut a = purchase("a", 1000, 100);
+    let mut b = purchase("b", 1000, 100);
     a.expires_at = now() + Duration::from_secs(2);
     b.expires_at = a.expires_at;
-    f.store.record_purchase(&a).await.unwrap();
-    f.store.record_purchase(&b).await.unwrap();
+    f.store.record_purchase(f.account, &a).await.unwrap();
+    f.store.record_purchase(f.account, &b).await.unwrap();
     issue(&f, 1000, 1).await;
     f.store.begin_close(f.account).await.unwrap();
     tokio::time::sleep(Duration::from_secs(3)).await;
     f.store
-        .reconcile_dispute(&dispute(&a, 100, "lost"))
+        .observe_dispute(f.account, &dispute(&a, 100, "lost"))
         .await
         .unwrap();
     assert!(
@@ -1070,10 +1154,10 @@ async fn chargebacks_offset_closure_refunds_even_after_frozen_credits_expire() {
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn late_collected_invoices_keep_actual_expiry_and_are_refundable_after_closure() {
     let f = fixture().await;
-    let mut expired = purchase(&f, "late_invoice", 1000, 100);
-    expired.kind = "subscription_renewal".into();
+    let mut expired = purchase("late_invoice", 1000, 100);
+    expired.kind = PurchaseKind::SubscriptionRenewal;
     expired.expires_at = now() - Duration::from_secs(86400);
-    f.store.record_purchase(&expired).await.unwrap();
+    f.store.record_purchase(f.account, &expired).await.unwrap();
     assert_eq!(balance(&f).await, 0);
     assert!(
         f.store
@@ -1084,11 +1168,11 @@ async fn late_collected_invoices_keep_actual_expiry_and_are_refundable_after_clo
     );
     f.store.begin_close(f.account).await.unwrap();
     f.store.finalize_close(f.account).await.unwrap();
-    let mut late = purchase(&f, "late_after_close", 1000, 100);
-    late.kind = "subscription_renewal".into();
+    let mut late = purchase("late_after_close", 1000, 100);
+    late.kind = PurchaseKind::SubscriptionRenewal;
     late.purchased_at = SystemTime::now();
     late.expires_at = now() - Duration::from_secs(3600);
-    f.store.record_purchase(&late).await.unwrap();
+    f.store.record_purchase(f.account, &late).await.unwrap();
     assert_eq!(balance(&f).await, 0);
     assert_eq!(
         f.store.list_refundable_purchases(f.account).await.unwrap()[0].1,
@@ -1096,7 +1180,7 @@ async fn late_collected_invoices_keep_actual_expiry_and_are_refundable_after_clo
     );
     let op = f
         .store
-        .prepare_refund(&refund(&f, &late, 1000, None))
+        .prepare_refund(&refund(&f, &late, RefundAmount::Credits(1000)))
         .await
         .unwrap();
     assert_eq!(op.amount_minor, 100);
@@ -1106,14 +1190,14 @@ async fn late_collected_invoices_keep_actual_expiry_and_are_refundable_after_clo
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn dispute_received_before_purchase_is_attached_before_grant_becomes_visible() {
     let f = fixture().await;
-    let p = purchase(&f, "delayed", 1000, 100);
+    let p = purchase("delayed", 1000, 100);
     let d = dispute(&p, 100, "lost");
     f.store
         .apply_observations(f.account, &[], &[], &[d])
         .await
         .unwrap();
     assert_eq!(balance(&f).await, 0);
-    f.store.record_purchase(&p).await.unwrap();
+    f.store.record_purchase(f.account, &p).await.unwrap();
     assert_eq!(balance(&f).await, 0);
     let pending: i64 = f
         .pool
@@ -1138,14 +1222,14 @@ async fn dispute_received_before_purchase_is_attached_before_grant_becomes_visib
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn a_commit_reports_only_what_it_changed() {
     let f = fixture().await;
-    let p = purchase(&f, "purchase", 1000, 100);
+    let p = purchase("purchase", 1000, 100);
     let mut d = dispute(&p, 40, "needs_response");
     let mut r = RefundObservation {
         id: format!("re_{}", Uuid::new_v4()),
         charge_id: p.charge_id.clone().unwrap(),
         amount_minor: 10,
         currency: "usd".into(),
-        status: "pending".into(),
+        status: RefundStatus::Pending,
         operation_id: None,
     };
     let applied = f
@@ -1160,7 +1244,7 @@ async fn a_commit_reports_only_what_it_changed() {
         .unwrap();
     assert_eq!(applied.purchases.len(), 1);
     assert_eq!(applied.purchases[0].paid_minor, 100);
-    assert_eq!(applied.refunds, vec![("pending", false)]);
+    assert_eq!(applied.refunds, vec![(RefundStatus::Pending, false)]);
     assert_eq!(applied.disputes, vec!["opened"]);
 
     let applied = f
@@ -1177,14 +1261,14 @@ async fn a_commit_reports_only_what_it_changed() {
     assert!(applied.refunds.is_empty());
     assert!(applied.disputes.is_empty());
 
-    r.status = "succeeded".into();
-    d.status = "lost".into();
+    r.status = RefundStatus::Succeeded;
+    d.status = DisputeStatus::Lost;
     let applied = f
         .store
         .apply_observations(f.account, &[], &[r], &[d])
         .await
         .unwrap();
-    assert_eq!(applied.refunds, vec![("succeeded", false)]);
+    assert_eq!(applied.refunds, vec![(RefundStatus::Succeeded, false)]);
     assert_eq!(applied.disputes, vec!["lost"]);
 }
 
@@ -1200,10 +1284,10 @@ async fn the_backlog_is_read_in_aggregate() {
             .await
             .unwrap()
     );
-    let p = purchase(&f, "purchase", 1000, 100);
-    f.store.record_purchase(&p).await.unwrap();
+    let p = purchase("purchase", 1000, 100);
+    f.store.record_purchase(f.account, &p).await.unwrap();
     f.store
-        .prepare_refund(&refund(&f, &p, 100, None))
+        .prepare_refund(&refund(&f, &p, RefundAmount::Credits(100)))
         .await
         .unwrap();
     let backlog = f.store.backlog().await.unwrap();
@@ -1257,17 +1341,7 @@ async fn issuance_pruning_runs_in_bounded_batches_one_session_at_a_time() {
         ))
         .await
         .unwrap();
-    let url = std::env::var("BILLING_TEST_DATABASE_URL").unwrap();
-    let tls = eidola_billing::connection::tls_connector(
-        std::env::var("DATABASE_SSL_CERT").ok().as_deref(),
-    )
-    .unwrap();
-    let mut config = eidola_billing::connection::parse_database_url(&url).unwrap();
-    config.options(format!("-c search_path={schema} -c role={role}"));
-    let accounts = eidola_billing::connection::pool_builder(config, tls)
-        .max_size(2)
-        .build()
-        .unwrap();
+    let accounts = f.database.pool_as(&role);
 
     // A retired key and a live one, their issuances interleaved in the heap.
     let retired: String = admin
