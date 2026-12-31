@@ -43,6 +43,7 @@ pub mod tools;
 pub mod tor;
 pub mod transport;
 pub mod trust_root;
+pub mod trust_update;
 pub mod updater;
 pub mod updates;
 pub mod utility;
@@ -108,6 +109,7 @@ pub use subspaces::{
     SpawnRefusal, SpawnedSubspace, SubspaceInfo,
 };
 pub use tor::{TorBlockReason, TorFailure, TorState};
+pub use trust_update::{Override, TrustUpdate, TrustUpdated};
 use utility::clip_middle;
 
 // ============================================================================
