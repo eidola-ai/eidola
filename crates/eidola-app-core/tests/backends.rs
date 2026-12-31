@@ -449,7 +449,7 @@ fn openai_backend_chat_sends_bearer_no_spend_and_records_backend() {
             .expect("tree");
         let inference = tree
             .iter()
-            .find(|n| n.action_type == "inference")
+            .find(|n| n.action_type == eidola_app_core::ActionType::Inference)
             .expect("inference node");
         assert_eq!(inference.model.as_deref(), Some("qwen3-8b@my-vllm"));
         assert_eq!(inference.credits_consumed, None);

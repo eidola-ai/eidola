@@ -13,7 +13,6 @@ nav-back = Back
 # The copy verb beside a value, and its accessible name — the same verb with
 # the subject its row supplies ($label), so a screen reader hears which.
 nav-copy = Copy
-nav-copy-label = Copy { $label }
 
 # The app started but its shell would not confirm this version, so nothing done
 # now would be kept. $reason is why, in whole sentences.

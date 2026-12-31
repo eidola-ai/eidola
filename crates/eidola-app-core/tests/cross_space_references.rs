@@ -91,7 +91,10 @@ fn agent_id(core: &AppCore, space: &str) -> String {
         .block_on(core.list_space_participants(space.to_string()))
         .expect("participants")
         .into_iter()
-        .find(|p| p.kind == "agent" && p.model_ref.as_deref() == Some(MODEL))
+        .find(|p| {
+            p.kind == eidola_app_core::ParticipantKind::Agent
+                && p.model_ref.as_deref() == Some(MODEL)
+        })
         .expect("an agent for the model")
         .id
 }
@@ -104,7 +107,7 @@ fn any_agent_id(core: &AppCore, space: &str) -> String {
         .block_on(core.list_space_participants(space.to_string()))
         .expect("participants")
         .into_iter()
-        .find(|p| p.kind == "agent")
+        .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
         .expect("an agent")
         .id
 }
@@ -983,7 +986,7 @@ fn quoting_a_thinking_block_is_refused() {
             .expect("tree");
         let inference = tree
             .iter()
-            .find(|n| n.action_type == "inference")
+            .find(|n| n.action_type == eidola_app_core::ActionType::Inference)
             .expect("an inference");
         let thinking = inference
             .blocks
@@ -1172,7 +1175,7 @@ fn a_share_whose_grant_is_refused_shares_nothing() {
             still.scope, "space",
             "the irreversible half must not land alone"
         );
-        assert_eq!(still.source, "owned");
+        assert_eq!(still.source, eidola_app_core::ParticipantSource::Owned);
     });
 }
 
@@ -1205,7 +1208,10 @@ fn a_grant_naming_the_home_space_is_satisfied_by_the_promotion() {
             .into_iter()
             .find(|p| p.id == agent)
             .expect("still a member of its home space");
-        assert_eq!(member.source, "referenced");
+        assert_eq!(
+            member.source,
+            eidola_app_core::ParticipantSource::Referenced
+        );
     });
 }
 
@@ -1422,7 +1428,7 @@ fn an_agent_that_left_can_be_invited_back() {
             .find(|p| p.id == agent)
             .expect("a member again");
         assert_eq!(back.role, "observer");
-        assert_eq!(back.source, "referenced");
+        assert_eq!(back.source, eidola_app_core::ParticipantSource::Referenced);
         assert_eq!(
             roster.iter().filter(|p| p.id == agent).count(),
             1,
@@ -1670,7 +1676,7 @@ fn a_cross_space_quote_carries_its_authors_kind_beside_its_label() {
             .block_on(core.get_space_tree(source_space.clone()))
             .expect("tree")
             .into_iter()
-            .find(|n| n.participant.kind == "agent")
+            .find(|n| n.participant.kind == eidola_app_core::ParticipantKind::Agent)
             .expect("the agent's answer");
         let answer_text = answer.blocks[0].text.clone().expect("text");
         let passage: String = answer_text.chars().take(12).collect();
@@ -1704,7 +1710,8 @@ fn a_cross_space_quote_carries_its_authors_kind_beside_its_label() {
             "the source space's effective label for the quoted author"
         );
         assert_eq!(
-            named.antecedent_author_kind, "agent",
+            named.antecedent_author_kind,
+            eidola_app_core::ParticipantKind::Agent,
             "and the kind it is a label *of* — the antecedent's, not the \
              referencing post's (whose author is the human)"
         );
@@ -1717,7 +1724,7 @@ fn a_cross_space_quote_carries_its_authors_kind_beside_its_label() {
             .block_on(core.get_space_tree(source_space.clone()))
             .expect("tree")
             .into_iter()
-            .find(|n| n.participant.kind == "human")
+            .find(|n| n.participant.kind == eidola_app_core::ParticipantKind::Human)
             .expect("my own opening post");
         core.runtime()
             .block_on(core.set_space_participant_override(
@@ -1763,7 +1770,8 @@ fn a_cross_space_quote_carries_its_authors_kind_beside_its_label() {
             unnamed.antecedent_author_label
         );
         assert_eq!(
-            unnamed.antecedent_author_kind, "human",
+            unnamed.antecedent_author_kind,
+            eidola_app_core::ParticipantKind::Human,
             "the kind is what is left to name them with, and it still arrives"
         );
     });
@@ -1798,7 +1806,7 @@ fn an_incoming_reference_carries_its_referrers_author_identity() {
             .block_on(core.get_space_tree(source_space.clone()))
             .expect("tree")
             .into_iter()
-            .find(|n| n.participant.kind == "agent")
+            .find(|n| n.participant.kind == eidola_app_core::ParticipantKind::Agent)
             .expect("the agent's answer");
         let answer_text = answer.blocks[0].text.clone().expect("text");
         let passage: String = answer_text.chars().take(12).collect();
@@ -1822,7 +1830,7 @@ fn an_incoming_reference_carries_its_referrers_author_identity() {
             .block_on(core.get_space_tree(elsewhere.space_id.clone()))
             .expect("tree")
             .into_iter()
-            .find(|n| n.participant.kind == "human")
+            .find(|n| n.participant.kind == eidola_app_core::ParticipantKind::Human)
             .expect("the human's post there")
             .participant
             .label;
@@ -1856,7 +1864,8 @@ fn an_incoming_reference_carries_its_referrers_author_identity() {
             "not the quoted conversation's — the two are different rooms"
         );
         assert_eq!(
-            incoming[0].author_kind, "human",
+            incoming[0].author_kind,
+            eidola_app_core::ParticipantKind::Human,
             "the *referrer's* kind — not the quoted post's, whose author is the agent"
         );
         assert_eq!(
@@ -1875,7 +1884,10 @@ fn an_incoming_reference_carries_its_referrers_author_identity() {
             ))
             .expect("filtered");
         assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].author_kind, "human");
+        assert_eq!(
+            filtered[0].author_kind,
+            eidola_app_core::ParticipantKind::Human
+        );
         assert_eq!(filtered[0].author_label, quoting_human_label);
 
         // Now the state where the label says nothing: the **quoting** space
@@ -1903,7 +1915,8 @@ fn an_incoming_reference_carries_its_referrers_author_identity() {
             unnamed[0].author_label
         );
         assert_eq!(
-            unnamed[0].author_kind, "human",
+            unnamed[0].author_kind,
+            eidola_app_core::ParticipantKind::Human,
             "the kind is what is left to name them with, and it still arrives"
         );
 
@@ -1931,7 +1944,8 @@ fn an_incoming_reference_carries_its_referrers_author_identity() {
             .expect("reverse index");
         assert_eq!(both.len(), 2, "two posts quote the answer now");
         assert!(
-            both.iter().all(|r| r.author_kind == "human"),
+            both.iter()
+                .all(|r| r.author_kind == eidola_app_core::ParticipantKind::Human),
             "one author, twice — which is why the author cannot be the discriminator"
         );
         let mut titles: Vec<_> = both.iter().map(|r| r.space_title.clone()).collect();

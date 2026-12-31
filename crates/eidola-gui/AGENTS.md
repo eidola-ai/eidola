@@ -26,7 +26,7 @@ Native gpui client. Read root `AGENTS.md`, `crates/eidola-app-core/AGENTS.md`, a
 ## Theme — Circadian (`src/theme.rs`, `crates/eidola-theme`)
 
 - Shared palettes (Day `#ffffff`, Night `#15191e`, solar tints), schedule, and `prose_style` live in wasm-compatible `crates/eidola-theme`; `src/solar.rs` reads tzdb.
-- Six static Newsreader TTFs (gpui macOS ignores variable-font weight axes). `theme::install` sets `ImageSources::EmbeddedOnly`.
+- Six static Newsreader TTFs (gpui macOS ignores variable-font weight axes).
 - `font_scale` scales `UI_FONT_SIZE` and `prose_style`; single-line `Input`s need `.py(theme::INPUT_PY)`.
 - `apply` syncs `NSAppearance`; `observe_window_appearance` defers a tick for GNOME portal `RefCell` safety.
 

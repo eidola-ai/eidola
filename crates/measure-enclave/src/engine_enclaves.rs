@@ -309,6 +309,11 @@ impl serde::Serialize for SortedKeys<'_> {
 /// The single `eidola-server-engine` container's env, as name → value.
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
+    use eidola_common::architecture::Architecture;
+    use eidola_common::engine_deployment::env;
+    use eidola_common::test_fixtures::{DeploymentFixture, FixtureTee, edit};
     use igvm_defs::IgvmPageDataFlags;
     use sha2::{Digest, Sha256};
 
@@ -317,76 +322,21 @@ mod tests {
 
     const PATH: &str = "deploy/engine/fixture-model/tdx-a/tinfoil-config.yml";
 
-    fn config(manifest_sha: &str) -> String {
-        format!(
-            r#"cvm-version: 0.0.0-test+gpu@sha256:{manifest_sha}
-cpus: 16
-memory: 65536
-gpus: 8
-models:
-  - name: "weights"
-    repo: "example/fixture-model@4444444444444444444444444444444444444444"
-    mpk: "{root}_17419419648_3892cd2f-a06e-5aee-8276-93140b9f06ec"
-    schema: 2
-shim:
-  upstream-port: 8080
-  paths:
-    - /*
-containers:
-  - name: "eidola-server-engine"
-    image: "ghcr.io/eidola-ai/eidola-server-engine@sha256:{digest}"
-    runtime: nvidia
-    gpus: all
-    models: ["weights"]
-    secrets:
-      - ENGINE_GATEWAY_TOKEN
-      - ENGINE_OTEL_EXPORTER_OTLP_ENDPOINT
-      - ENGINE_OTEL_EXPORTER_OTLP_HEADERS
-    env:
-      - EIDOLA_ENV_PREFIX: "ENGINE_"
-      - ENGINE_MODEL_ID: "{weights}"
-      - ENGINE_WEIGHTS_DIR: "/tinfoil/models/weights"
-      - ENGINE_WEIGHTS_SHA256: "{weights}"
-      - ENGINE_WEIGHTS_STORAGE: "verified-readonly"
-      - ENGINE_EXECUTOR: "cuda"
-      - ENGINE_BIND_ADDR: "0.0.0.0:8080"
-      - ENGINE_KV_BLOCK_SIZE: "16"
-      - ENGINE_KV_DEVICE_BYTES: "68719476736"
-      - ENGINE_KERNELS_DIR: "/opt/eidola/kernels"
-      - ENGINE_CUDA_GRAPHS: "on"
-      - ENGINE_GPU_CC: "required"
-      - ENGINE_MAX_MODEL_LEN: "131072"
-      - ENGINE_MAX_SEQS: "64"
-      - ENGINE_MAX_BATCHED_TOKENS: "8192"
-      - ENGINE_MAX_PREFILL_CHUNK: "4096"
-      - ENGINE_DRAFT_TOKENS: "3"
-      - ENGINE_MAX_REQUESTS: "8"
-      - ENGINE_PREFIX_CACHE: "true"
-      - ENGINE_CACHE_IDLE_TTL_SECS: "900"
-      - ENGINE_CACHE_MAX_AGE_SECS: "7200"
-      - ENGINE_KV_HOST_BYTES: "34359738368"
-"#,
-            digest = "2".repeat(64),
-            weights = "3".repeat(64),
-            root = "5".repeat(64),
-        )
+    /// The deployment the tests measure, pinning the release manifest that
+    /// hashes to `manifest_sha`. Its sidecar is [`SIDECAR`].
+    fn fixture(manifest_sha: &str) -> DeploymentFixture {
+        DeploymentFixture {
+            manifest_sha256: manifest_sha.into(),
+            gpus: 8,
+            ..DeploymentFixture::cuda(Architecture::MimoV26Flash)
+        }
     }
 
-    const SIDECAR: &str = r#"{
-        "architecture": "MimoV26Flash",
-        "weights": {"repo": "example/fixture-model", "revision": "4444444444444444444444444444444444444444"},
-        "expected_gpus": 8,
-        "tdx": {
-            "platform_endorsements": {
-                "release": "platform-v0.1.11",
-                "sha256": "ba0ccfbe8fb8a92d77a072ffeab362dc4b67faa0c88e7114eee7939ad9dd9548",
-                "policy": "tdx-b300-prod"
-            },
-            "dynamic_platform": "true",
-            "cached_keys": "true",
-            "smt_enabled": "false"
-        }
-    }"#;
+    fn config(manifest_sha: &str) -> String {
+        fixture(manifest_sha).config_yaml()
+    }
+
+    static SIDECAR: LazyLock<String> = LazyLock::new(|| fixture("").sidecar_json());
 
     /// Reads the committed tree as the tool's binary does, with the
     /// endorsement releases from the test fixtures.
@@ -480,8 +430,11 @@ containers:
 
     /// [`SIDECAR`] on SEV-SNP: `sev_snp` in place of the TDX machines.
     fn snp_sidecar() -> String {
-        let tdx_at = SIDECAR.find("\"tdx\"").unwrap();
-        format!("{}\"sev_snp\": {{}}\n    }}", &SIDECAR[..tdx_at])
+        DeploymentFixture {
+            tee: FixtureTee::SevSnp,
+            ..fixture("")
+        }
+        .sidecar_json()
     }
 
     /// An SEV-SNP deployment's entry is the identity the gateway's own pin
@@ -509,20 +462,11 @@ containers:
         release["igvm"]["snp_launch"]["measurement"] = digest.clone().into();
         let release = serde_json::to_vec(&release).unwrap();
         let release_sha = hex::encode(Sha256::digest(&release));
-        let cpu = config(&release_sha)
-            .replace("0.0.0-test+gpu@", "0.0.0-test@")
-            .replace("gpus: 8\n", "")
-            .replace("    runtime: nvidia\n", "")
-            .replace("    gpus: all\n", "")
-            .replace("ENGINE_EXECUTOR: \"cuda\"", "ENGINE_EXECUTOR: \"cpu\"")
-            .replace(
-                "      - ENGINE_KV_DEVICE_BYTES: \"68719476736\"\n",
-                "      - ENGINE_KV_BLOCKS: \"4096\"\n",
-            )
-            .replace("      - ENGINE_KERNELS_DIR: \"/opt/eidola/kernels\"\n", "")
-            .replace("      - ENGINE_CUDA_GRAPHS: \"on\"\n", "")
-            .replace("      - ENGINE_GPU_CC: \"required\"\n", "");
-        let sidecar = snp_sidecar().replace("\"expected_gpus\": 8,", "");
+        let deployment = DeploymentFixture {
+            manifest_sha256: release_sha,
+            ..DeploymentFixture::cpu(Architecture::MimoV26Flash)
+        };
+        let (cpu, sidecar) = (deployment.config_yaml(), deployment.sidecar_json());
         const CPU_MANIFEST: &str =
             "releases/trust/cvm-releases/v0.0.0-test/tinfoil-inference-v0.0.0-test-manifest.json";
         let read = |path: &str| {
@@ -579,7 +523,7 @@ containers:
             )
         };
         assert_eq!(
-            files(&good, SIDECAR).unwrap(),
+            files(&good, &SIDECAR).unwrap(),
             ReleaseFiles {
                 tag: "v0.0.0-test".into(),
                 manifest: MANIFEST.into(),
@@ -588,7 +532,7 @@ containers:
             }
         );
         let other = config(&"ab".repeat(32));
-        let err = files(&other, SIDECAR).unwrap_err();
+        let err = files(&other, &SIDECAR).unwrap_err();
         assert!(format!("{err:#}").contains("not the pinned"), "{err:#}");
         // An SEV-SNP deployment launches the release's SEV-SNP image.
         assert_eq!(
@@ -624,31 +568,36 @@ containers:
             .unwrap()
         };
         const OTHER: &str = "deploy/engine/fixture-model/tdx-b/tinfoil-config.yml";
-        let two = |b: Entry| render(vec![entry(PATH, &good, SIDECAR), b]);
+        let two = |b: Entry| render(vec![entry(PATH, &good, &SIDECAR), b]);
 
-        let rendered = two(entry(OTHER, &good, SIDECAR)).unwrap();
+        let rendered = two(entry(OTHER, &good, &SIDECAR)).unwrap();
         let parsed: Value = serde_json::from_str(&rendered).unwrap();
         assert_eq!(parsed["models"][&"3".repeat(64)][1]["config"], OTHER);
 
         // Other weights are another model: filed under their own hash.
-        let other_weights = good.replace(&"3".repeat(64), &"6".repeat(64));
-        let rendered = two(entry(OTHER, &other_weights, SIDECAR)).unwrap();
+        let mut other_weights = fixture(&release_sha);
+        other_weights.weights.sha256 = "6".repeat(64);
+        let other_weights = other_weights.config_yaml();
+        let rendered = two(entry(OTHER, &other_weights, &SIDECAR)).unwrap();
         let parsed: Value = serde_json::from_str(&rendered).unwrap();
         assert_eq!(parsed["models"][&"3".repeat(64)][0]["config"], PATH);
         assert_eq!(parsed["models"][&"6".repeat(64)][0]["config"], OTHER);
 
-        let other_revision = SIDECAR.replace(&"4".repeat(40), &"7".repeat(40));
-        let other_pack = good.replace(&"4".repeat(40), &"7".repeat(40));
-        let err = two(entry(OTHER, &other_pack, &other_revision))
-            .unwrap_err()
-            .to_string();
+        let mut other_revision = fixture(&release_sha);
+        other_revision.weights.revision = "7".repeat(40);
+        let err = two(entry(
+            OTHER,
+            &other_revision.config_yaml(),
+            &other_revision.sidecar_json(),
+        ))
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("weights provenance differs"), "{err}");
 
-        let other_cache = good.replace(
-            "CACHE_MAX_AGE_SECS: \"7200\"",
-            "CACHE_MAX_AGE_SECS: \"3600\"",
-        );
-        let err = two(entry(OTHER, &other_cache, SIDECAR))
+        let other_cache = fixture(&release_sha)
+            .with_env(env::CACHE_MAX_AGE_SECS, "3600")
+            .config_yaml();
+        let err = two(entry(OTHER, &other_cache, &SIDECAR))
             .unwrap_err()
             .to_string();
         assert!(
@@ -656,10 +605,11 @@ containers:
             "{err}"
         );
         // Without the cache the host tier must be 0 too.
-        let no_cache = good
-            .replace("PREFIX_CACHE: \"true\"", "PREFIX_CACHE: \"false\"")
-            .replace("KV_HOST_BYTES: \"34359738368\"", "KV_HOST_BYTES: \"0\"");
-        let err = two(entry(OTHER, &no_cache, SIDECAR))
+        let no_cache = fixture(&release_sha)
+            .with_env(env::PREFIX_CACHE, "false")
+            .with_env(env::KV_HOST_BYTES, "0")
+            .config_yaml();
+        let err = two(entry(OTHER, &no_cache, &SIDECAR))
             .unwrap_err()
             .to_string();
         assert!(err.contains("prompt_cache differs"), "{err}");
@@ -700,15 +650,16 @@ containers:
         let good = config(&release_sha);
 
         // A pinned node is named by its weights hash.
-        let named = good.replace(
+        let named = edit(
+            &good,
             &format!("ENGINE_MODEL_ID: \"{}\"", "3".repeat(64)),
             "ENGINE_MODEL_ID: \"fixture-model\"",
         );
-        assert!(entry(&named, SIDECAR).contains("named by its weights hash"));
+        assert!(entry(&named, &SIDECAR).contains("named by its weights hash"));
         // The sidecar names an architecture the engine implements.
-        let pro = SIDECAR.replace("MimoV26Flash", "MimoV26Pro");
+        let pro = edit(&SIDECAR, "MimoV26Flash", "MimoV26Pro");
         assert!(entry(&good, &pro).contains("not implemented"));
-        let unknown = SIDECAR.replace("MimoV26Flash", "Llama");
+        let unknown = edit(&SIDECAR, "MimoV26Flash", "Llama");
         assert!(entry(&good, &unknown).contains("not one the engine knows"));
         let no_tee = r#"{
             "architecture": "MimoV26Flash",
@@ -716,10 +667,10 @@ containers:
             "expected_gpus": 8
         }"#;
         assert!(entry(&good, no_tee).contains("exactly one TEE"));
-        let unpinned = good.replace(&format!("@sha256:{release_sha}"), "");
-        assert!(entry(&unpinned, SIDECAR).contains("pin its release manifest"));
-        let other_release = good.replace(&release_sha, &"ab".repeat(32));
-        assert!(entry(&other_release, SIDECAR).contains("not the pinned"));
+        let unpinned = edit(&good, &format!("@sha256:{release_sha}"), "");
+        assert!(entry(&unpinned, &SIDECAR).contains("pin its release manifest"));
+        let other_release = edit(&good, &release_sha, &"ab".repeat(32));
+        assert!(entry(&other_release, &SIDECAR).contains("not the pinned"));
         // The manifest is the vendored one, read where the gateway's build
         // reads it, and must state the MRTD the image measures to.
         let unvendored = deployment_entry(&DeploymentInputs {
@@ -784,77 +735,77 @@ containers:
                 "unknown field `mr_seam`",
             ),
         ] {
-            let sidecar = SIDECAR.replace(from, to);
-            assert_ne!(sidecar, SIDECAR, "{name}: the edit applied");
+            let sidecar = edit(&SIDECAR, from, to);
             let err = entry(&good, &sidecar);
             assert!(err.contains(needle), "{name}: {err}");
         }
 
         // A CUDA deployment that asks for no GPU evidence, or a different
         // count than it attaches.
-        let no_gpus = SIDECAR.replace("\"expected_gpus\": 8,", "");
+        let no_gpus = edit(&SIDECAR, "\"expected_gpus\": 8,", "");
         assert!(entry(&good, &no_gpus).contains("expected_gpus must be 8"));
-        let zero_gpus = SIDECAR.replace("\"expected_gpus\": 8", "\"expected_gpus\": 0");
+        let zero_gpus = edit(&SIDECAR, "\"expected_gpus\": 8", "\"expected_gpus\": 0");
         assert!(entry(&good, &zero_gpus).contains("expected_gpus must be 8"));
-        let unstated = good.replace("gpus: 8\n", "");
-        assert!(entry(&unstated, SIDECAR).contains("needs the config to attach GPUs"));
-        let nine = good.replace("gpus: 8\n", "gpus: 9\n");
-        assert!(entry(&nine, SIDECAR).contains("gpus must be between 0 and 8"));
+        let unstated = edit(&good, "gpus: 8\n", "");
+        assert!(entry(&unstated, &SIDECAR).contains("needs the config to attach GPUs"));
+        let nine = edit(&good, "gpus: 8\n", "gpus: 9\n");
+        assert!(entry(&nine, &SIDECAR).contains("gpus must be between 0 and 8"));
 
         // The CPU image under the cuda executor, and the node's GPU
         // confidential-computing check switched off.
-        let cpu_image = good.replace("0.0.0-test+gpu@", "0.0.0-test@");
-        assert_ne!(cpu_image, good);
-        assert!(entry(&cpu_image, SIDECAR).contains("is not a GPU image"));
-        let no_cc = good.replace("GPU_CC: \"required\"", "GPU_CC: \"not-required\"");
-        assert_ne!(no_cc, good);
-        assert!(entry(&no_cc, SIDECAR).contains("ENGINE_GPU_CC is \"not-required\""));
+        let cpu_image = edit(&good, "0.0.0-test+gpu@", "0.0.0-test@");
+        assert!(entry(&cpu_image, &SIDECAR).contains("is not a GPU image"));
+        let no_cc = edit(&good, "GPU_CC: \"required\"", "GPU_CC: \"not-required\"");
+        assert!(entry(&no_cc, &SIDECAR).contains("ENGINE_GPU_CC is \"not-required\""));
 
         // A companion container, or an engine named by a tag.
         let companion = format!(
             "{good}  - name: \"sidecar\"\n    image: \"ghcr.io/example/sidecar:latest\"\n    env: []\n"
         );
-        assert!(entry(&companion, SIDECAR).contains("exactly one container"));
+        assert!(entry(&companion, &SIDECAR).contains("exactly one container"));
         // A key an engine deployment does not need.
-        let entrypoint = good.replace(
+        let entrypoint = edit(
+            &good,
             "    runtime: nvidia\n",
             "    runtime: nvidia\n    entrypoint: [\"/bin/sh\"]\n",
         );
-        assert!(entry(&entrypoint, SIDECAR).contains("unknown field `entrypoint`"));
-        let no_runtime = good.replace("    runtime: nvidia\n", "");
-        assert!(entry(&no_runtime, SIDECAR).contains("runtime: nvidia"));
+        assert!(entry(&entrypoint, &SIDECAR).contains("unknown field `entrypoint`"));
+        let no_runtime = edit(&good, "    runtime: nvidia\n", "");
+        assert!(entry(&no_runtime, &SIDECAR).contains("runtime: nvidia"));
         // Another secret, a partial shim, an ungranted pack.
-        let extra_secret = good.replace(
+        let extra_secret = edit(
+            &good,
             "      - ENGINE_GATEWAY_TOKEN\n",
             "      - ENGINE_GATEWAY_TOKEN\n      - ENGINE_RUST_LOG\n",
         );
-        assert!(entry(&extra_secret, SIDECAR).contains("secrets must be exactly"));
-        let partial = good.replace("    - /*\n", "    - /v1/chat/completions\n");
-        assert!(entry(&partial, SIDECAR).contains("shim.paths must expose"));
-        let ungranted = good.replace("    models: [\"weights\"]\n", "");
-        assert!(entry(&ungranted, SIDECAR).contains("granted exactly the weights pack"));
+        assert!(entry(&extra_secret, &SIDECAR).contains("secrets must be exactly"));
+        let partial = edit(&good, "    - /*\n", "    - /v1/chat/completions\n");
+        assert!(entry(&partial, &SIDECAR).contains("shim.paths must expose"));
+        let ungranted = edit(&good, "    models: [\"weights\"]\n", "");
+        assert!(entry(&ungranted, &SIDECAR).contains("granted exactly the weights pack"));
         // A variable the node does not read, and a VM shape the platform
         // refuses.
-        let ambient = good.replace(
+        let ambient = edit(
+            &good,
             "      - ENGINE_MODEL_ID",
             "      - TOKIO_WORKER_THREADS: \"0\"\n      - ENGINE_MODEL_ID",
         );
-        assert!(entry(&ambient, SIDECAR).contains("may not set \"TOKIO_WORKER_THREADS\""));
-        let none = good.replace("memory: 65536", "memory: 0");
-        assert!(entry(&none, SIDECAR).contains("cpus and memory must be positive"));
-        let tagged = good.replace(&format!("@sha256:{}", "2".repeat(64)), ":v1");
-        assert!(entry(&tagged, SIDECAR).contains("exactly one container"));
+        assert!(entry(&ambient, &SIDECAR).contains("may not set \"TOKIO_WORKER_THREADS\""));
+        let none = edit(&good, "memory: 65536", "memory: 0");
+        assert!(entry(&none, &SIDECAR).contains("cpus and memory must be positive"));
+        let tagged = edit(&good, &format!("@sha256:{}", "2".repeat(64)), ":v1");
+        assert!(entry(&tagged, &SIDECAR).contains("exactly one container"));
 
         // The generator runs the gateway's whole deployment check: a variable
         // the node requires, missing, is refused here as it is there.
         for name in ["ENGINE_BIND_ADDR", "ENGINE_MAX_REQUESTS"] {
             let line = good.lines().find(|l| l.contains(name)).unwrap();
-            let missing = good.replace(&format!("{line}\n"), "");
-            let err = entry(&missing, SIDECAR);
+            let missing = edit(&good, &format!("{line}\n"), "");
+            let err = entry(&missing, &SIDECAR);
             assert!(err.contains(&format!("{name} is not set")), "{name}: {err}");
         }
         // And a weights pack whose layout it does not state.
-        let no_schema = good.replace("    schema: 2\n", "");
-        assert!(entry(&no_schema, SIDECAR).contains("schema must be one of"));
+        let no_schema = edit(&good, "    schema: 2\n", "");
+        assert!(entry(&no_schema, &SIDECAR).contains("schema must be one of"));
     }
 }

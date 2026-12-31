@@ -12,7 +12,7 @@
 //!   (the server refuses a second); one-time top-ups stay. Only an answered,
 //!   affirmative read narrows anything.
 //! - Back from the browser, the balance is read again
-//!   (`AccountStore::returned_to_foreground`).
+//!   (`AccountFlow::returned_to_foreground`).
 
 use eidola_app_core::error::AppError;
 use eidola_app_core::{CheckoutMint, PriceCadence, PriceInfo, SubscriptionState};
@@ -23,9 +23,9 @@ use gpui::{
 };
 use gpui_component::ActiveTheme as _;
 
+use super::account_flow::{EIDOLA_BACKEND, answer};
 use super::account_view::format_credits;
-use super::i18n::{fmt, msg};
-use super::loadable::Loadable;
+use super::i18n::{fmt, msg, shared};
 use super::nav::{Dest, NavEvent};
 use super::shell_copy;
 use super::stores::Stores;
@@ -35,6 +35,7 @@ use super::widgets::{
 };
 use super::{GUTTER, scaled};
 use crate::protocol::ShellError;
+use eidola_gui_common::loadable::Loadable;
 use eidola_gui_common::probe::Probe as _;
 
 /// The plans a surface may offer: with a subscription in force, the
@@ -70,11 +71,12 @@ impl EventEmitter<NavEvent> for PurchaseView {}
 impl PurchaseView {
     pub fn new(stores: Stores, cx: &mut Context<Self>) -> Self {
         cx.observe(&stores.account, |_, _, cx| cx.notify()).detach();
-        stores.account.update(cx, |a, cx| {
-            a.refresh_prices(cx);
-            a.refresh_subscription(cx);
-            a.refresh_balances(cx);
-        });
+        cx.observe(&stores.shared.config, |_, _, cx| cx.notify())
+            .detach();
+        stores
+            .account
+            .update(cx, |a, cx| a.refresh_prices(EIDOLA_BACKEND, cx));
+        stores.refresh_standing(cx);
         Self {
             stores,
             scroll: ScrollHandle::new(),
@@ -91,9 +93,13 @@ impl PurchaseView {
         }
         self.pending = Some(price_id.clone());
         self.failure = None;
-        let mint = self.stores.account.read(cx).request_checkout(price_id);
+        let mint = self
+            .stores
+            .account
+            .read(cx)
+            .request_checkout(EIDOLA_BACKEND, price_id);
         self.task = Some(cx.spawn(async move |this, cx| {
-            let result = mint.await;
+            let result = answer(mint).await;
             this.update(cx, |this, cx| this.land(result, cx)).ok();
         }));
         cx.notify();
@@ -102,13 +108,14 @@ impl PurchaseView {
     fn land(&mut self, result: Result<CheckoutMint, AppError>, cx: &mut Context<Self>) {
         match result {
             Ok(mint)
-                if self
-                    .stores
-                    .account
-                    .read(cx)
-                    .mint_is_current(&mint.minted_for) =>
+                if self.stores.account.read(cx).mint_is_current(
+                    EIDOLA_BACKEND,
+                    &mint.minted_for,
+                    None,
+                ) =>
             {
                 let open = self.stores.host.open_external(mint.url);
+                let minted_for = mint.minted_for;
                 self.task = Some(cx.spawn(async move |this, cx| {
                     let opened = open.await;
                     this.update(cx, |this, cx| {
@@ -117,7 +124,9 @@ impl PurchaseView {
                         match opened {
                             Ok(()) => {
                                 this.opened = true;
-                                this.stores.account.update(cx, |a, _| a.checkout_opened());
+                                this.stores
+                                    .account_flow
+                                    .update(cx, |f, _| f.checkout_opened(minted_for));
                             }
                             Err(e) => this.failure = Some(CheckoutFailure::Shell(e)),
                         }
@@ -139,13 +148,13 @@ impl PurchaseView {
 /// A price's own line: what it costs and how often, in the reader's words.
 fn price_line(price: &PriceInfo, cx: &App) -> SharedString {
     if price.amount.is_none() {
-        return msg::plans_free(cx);
+        return shared::plans_free(cx);
     }
     let amount = price.amount_display.clone();
     match &price.cadence {
         PriceCadence::OneTime => amount.into(),
         PriceCadence::Every { interval, count } => {
-            msg::plans_price_cadence(cx, *count, interval.clone(), amount)
+            shared::plans_price_cadence(cx, *count, interval.clone(), amount)
         }
     }
 }
@@ -154,9 +163,9 @@ fn price_line(price: &PriceInfo, cx: &App) -> SharedString {
 fn credits_line(price: &PriceInfo, cx: &App) -> SharedString {
     let credits = format_credits(cx, price.credits);
     let line = if price.cadence == PriceCadence::OneTime {
-        msg::plans_credits_one_time(cx, price.credits, credits)
+        shared::plans_credits_one_time(cx, price.credits, credits)
     } else {
-        msg::plans_credits_recurring(cx, price.credits, credits)
+        shared::plans_credits_recurring(cx, price.credits, credits)
     };
     match price
         .product_description
@@ -164,7 +173,7 @@ fn credits_line(price: &PriceInfo, cx: &App) -> SharedString {
         .filter(|d| !d.trim().is_empty())
     {
         Some(description) => {
-            msg::plans_credits_described(cx, line.to_string(), description.to_string())
+            shared::plans_credits_described(cx, line.to_string(), description.to_string())
         }
         None => line,
     }
@@ -173,13 +182,16 @@ fn credits_line(price: &PriceInfo, cx: &App) -> SharedString {
 impl Render for PurchaseView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let account = self.stores.account.read(cx);
-        let prices = account.prices().clone();
+        let prices = account.prices(EIDOLA_BACKEND).clone();
         let subscribed = account
-            .subscription()
+            .subscription(EIDOLA_BACKEND)
             .value()
             .is_some_and(|s| s.state == SubscriptionState::Active);
-        let has_account = account.has_account();
-        let balance = account.balances().value().map(|b| b.available);
+        let has_account = self.stores.has_account(cx);
+        let balance = account
+            .balances(EIDOLA_BACKEND)
+            .value()
+            .map(|b| b.available);
         let theme = cx.theme().clone();
         let back = Box::new(cx.listener(|_, _, _, cx| cx.emit(NavEvent::Back)));
 
@@ -202,7 +214,7 @@ impl Render for PurchaseView {
                 body = body.child(value_row(
                     "purchase/balance",
                     msg::account_balance(cx),
-                    msg::account_credits(cx, available, format_credits(cx, available)),
+                    shared::wallet_pane_credits(cx, available, format_credits(cx, available)),
                     false,
                     cx,
                 ));
@@ -210,12 +222,12 @@ impl Render for PurchaseView {
             if subscribed {
                 body = body.child(note(msg::purchase_subscribed_note(cx), cx));
             }
-            body = body.child(section(msg::plans_list(cx), cx));
+            body = body.child(section(shared::plans_list(cx), cx));
             match &prices {
                 Loadable::NotLoaded | Loadable::Loading => {
                     body = body.child(status_note(
                         "purchase/loading",
-                        msg::purchase_loading(cx),
+                        shared::account_plans_loading(cx),
                         cx,
                     ));
                 }
@@ -235,7 +247,9 @@ impl Render for PurchaseView {
                             Pill::Secondary,
                             true,
                             Box::new(cx.listener(|this, _, _, cx| {
-                                this.stores.account.update(cx, |a, cx| a.refresh_prices(cx))
+                                this.stores
+                                    .account
+                                    .update(cx, |a, cx| a.refresh_prices(EIDOLA_BACKEND, cx))
                             })),
                             cx,
                         )));
@@ -246,9 +260,9 @@ impl Render for PurchaseView {
                     if plans.is_empty() {
                         body = body.child(note(
                             if subscribed {
-                                msg::purchase_none_topups(cx)
+                                shared::account_plans_none_topups(cx)
                             } else {
-                                msg::purchase_none(cx)
+                                shared::onboarding_purchase_none_plans(cx)
                             },
                             cx,
                         ));
@@ -257,7 +271,7 @@ impl Render for PurchaseView {
                         let pending = self.pending.as_deref() == Some(price.id.as_str());
                         let busy = self.pending.is_some();
                         let line = if pending {
-                            msg::plans_opening_checkout(cx)
+                            shared::plans_opening_checkout(cx)
                         } else {
                             price_line(price, cx)
                         };
@@ -322,7 +336,7 @@ impl Render for PurchaseView {
             if self.pending.is_some() {
                 body = body.child(spoken_status(
                     "purchase/opening",
-                    msg::plans_opening_checkout(cx),
+                    shared::plans_opening_checkout(cx),
                 ));
             }
             // A checkout refused for want of the terms: the way to agree is
@@ -353,7 +367,7 @@ impl Render for PurchaseView {
                     )));
             } else if let Some(failure) = &self.failure {
                 let text = match failure {
-                    CheckoutFailure::StaleMint => msg::account_stale_mint(cx),
+                    CheckoutFailure::StaleMint => shared::onboarding_checkout_stale_mint(cx),
                     CheckoutFailure::Refused(e) => msg::account_door_failed(
                         cx,
                         eidola_gui_common::error_copy::text(e, cx).to_string(),

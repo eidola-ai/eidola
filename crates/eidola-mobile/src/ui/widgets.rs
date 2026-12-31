@@ -24,7 +24,7 @@ use gpui_component::{ActiveTheme as _, Icon};
 use gpui_kit_assets::IconName;
 use gpui_markdown_editor::{MarkdownEditor, MarkdownEditorEvent, MarkdownEditorState};
 
-use super::i18n::msg;
+use super::i18n::{msg, shared};
 use super::theme;
 use super::{GUTTER, HEADER_HEIGHT, TOUCH, scaled};
 use eidola_gui_common::editor_words;
@@ -374,7 +374,7 @@ pub fn copy_row_spoken(
 ) -> impl IntoElement {
     let copied = cx.try_global::<Copied>().is_some_and(|c| c.key == key);
     let theme = cx.theme();
-    let copy_label = msg::nav_copy_label(cx, label.to_string());
+    let copy_label = shared::onboarding_copy_label(cx, label.to_string());
     div()
         .px(GUTTER)
         .py(px(8.))
@@ -660,9 +660,9 @@ impl Prose {
 
     /// What the page is called: its first line, which is a heading.
     pub fn title(&self) -> SharedString {
-        eidola_gui_common::space_view::minimap::spoken_text(
+        eidola_gui_common::space_view::spoken::spoken_text(
             self.shown.lines().next().unwrap_or_default(),
-            &[],
+            &Default::default(),
         )
         .into()
     }

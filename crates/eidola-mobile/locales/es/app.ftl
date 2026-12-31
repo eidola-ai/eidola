@@ -4,7 +4,6 @@ app-start-failed-detail = { $reason }
 
 nav-back = Atrás
 nav-copy = Copiar
-nav-copy-label = Copiar { $label }
 app-confirm-failed = El shell que rodea esta app no confirmó esta versión, así que nada de lo que hagas ahora se conservaría. { $reason }
 nav-copied = Copiado
 nav-labelled = { $label }: { $value }

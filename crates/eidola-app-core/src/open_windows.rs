@@ -208,19 +208,10 @@ impl Inner {
             return Ok(true);
         }
         let conn = self.db_conn().await?;
-        db::begin_write(&conn).await?;
-        match save_body(&conn, windows).await {
-            Ok(complete) => {
-                conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-                // One left out is worth sending again as it stands.
-                *newest = if complete { revision } else { revision - 1 };
-                Ok(complete)
-            }
-            Err(e) => {
-                let _ = conn.execute("ROLLBACK", ()).await;
-                Err(e)
-            }
-        }
+        let complete = db::write_tx(&conn, save_body(&conn, windows)).await?;
+        // One left out is worth sending again as it stands.
+        *newest = if complete { revision } else { revision - 1 };
+        Ok(complete)
     }
 }
 

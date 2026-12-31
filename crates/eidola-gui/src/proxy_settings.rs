@@ -32,25 +32,26 @@ use eidola_app_core::proxy::{
 };
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
-    div, prelude::FluentBuilder, px,
+    IntoElement, ParentElement, Render, SharedString, Styled, Window, div, prelude::FluentBuilder,
+    px,
 };
 use gpui_component::h_flex;
 use gpui_component::{
-    ActiveTheme, Sizable, StyledExt,
+    ActiveTheme, Sizable,
     input::{Input, InputState},
     switch::Switch,
     v_flex,
 };
 
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::net::SocketAddr;
 
 use crate::error_copy;
 use crate::i18n::msg;
 use crate::participants::{ghost_button, ghost_button_labeled, load_error_panel};
 use crate::probe::{Probe as _, readable};
+use crate::settings_kit::{
+    FocusSlots, Refusal, field_row, loading_line, notice_band, refusal_band, section_header,
+};
 use crate::stores::proxy::{ListenFailure, ProxyOp};
 use crate::stores::{BackendsStore, ProxyStore, Stores};
 
@@ -95,7 +96,7 @@ pub struct ProxySettingsView {
     /// One handle per subtree of this pane that a verb can unmount from under
     /// the keyboard — see [`ProxySettingsView::slot`]. Interior-mutable because
     /// the row builders are `&self` (the Local pane's `row_focus` shape).
-    slot_focus: RefCell<HashMap<String, FocusHandle>>,
+    slots: FocusSlots,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -125,7 +126,7 @@ impl ProxySettingsView {
             focus_handle: cx.focus_handle(),
             binding_edit: None,
             key_label,
-            slot_focus: RefCell::new(HashMap::new()),
+            slots: FocusSlots::default(),
             _subscriptions,
         }
     }
@@ -134,7 +135,7 @@ impl ProxySettingsView {
     /// painted. `None` before that — the slots are minted lazily by `render`.
     #[doc(hidden)]
     pub fn slot_focus_for_test(&self, key: &str) -> Option<FocusHandle> {
-        self.slot_focus.borrow().get(key).cloned()
+        self.slots.get(key)
     }
 
     /// Test seam: the slot key a key row's Revoke verb lives in.
@@ -183,7 +184,8 @@ impl ProxySettingsView {
     /// Abandon the edit. The keyboard goes back to the pane, because the fields
     /// this unmounts are where it was.
     pub fn cancel_binding_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.hand_back_focus_from(BINDING_SLOT, window, cx);
+        self.slots
+            .hand_back(BINDING_SLOT, &self.focus_handle, window, cx);
         self.binding_edit = None;
         cx.notify();
     }
@@ -215,7 +217,8 @@ impl ProxySettingsView {
         };
         self.proxy
             .update(cx, |s, cx| s.set_binding(address, port, cx));
-        self.hand_back_focus_from(BINDING_SLOT, window, cx);
+        self.slots
+            .hand_back(BINDING_SLOT, &self.focus_handle, window, cx);
         self.binding_edit = None;
         cx.notify();
     }
@@ -246,7 +249,8 @@ impl ProxySettingsView {
         }
         // The verb is replaced by "Generating…" the moment this lands, so the
         // press takes its own control away.
-        self.hand_back_focus_from(CREATE_SLOT, window, cx);
+        self.slots
+            .hand_back(CREATE_SLOT, &self.focus_handle, window, cx);
         self.proxy.update(cx, |s, cx| s.create_key(label, cx));
         self.key_label
             .update(cx, |s, cx| s.set_value(String::new(), window, cx));
@@ -257,7 +261,8 @@ impl ProxySettingsView {
     /// label is what tells a reader which tool lost access) and loses the only
     /// tab stop in it, so the press unmounts the control that made it.
     pub fn revoke_key(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.hand_back_focus_from(&key_slot(&id), window, cx);
+        self.slots
+            .hand_back(&key_slot(&id), &self.focus_handle, window, cx);
         self.proxy.update(cx, |s, cx| s.revoke_key(id, cx));
         cx.notify();
     }
@@ -281,44 +286,10 @@ impl ProxySettingsView {
     /// Acknowledge the generated key. **The value goes with the press** — only
     /// its digest was ever stored, so nothing can bring it back.
     pub fn dismiss_minted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.hand_back_focus_from(MINTED_SLOT, window, cx);
+        self.slots
+            .hand_back(MINTED_SLOT, &self.focus_handle, window, cx);
         self.proxy.update(cx, |s, cx| s.dismiss_minted(cx));
         cx.notify();
-    }
-
-    /// The focus handle for one subtree that can disappear under the keyboard,
-    /// minted on first use.
-    ///
-    /// Every verb in this pane whose press removes the verb needs one: the
-    /// question a handback has to ask is whether **the subtree that is about to
-    /// stop being painted** was holding the keyboard, and nothing smaller can
-    /// answer it (a probed button rides gpui's implicit handle, which this code
-    /// never receives). Keyed by a string so a per-key row gets its own.
-    fn slot(&self, key: &str, cx: &App) -> FocusHandle {
-        self.slot_focus
-            .borrow_mut()
-            .entry(key.to_string())
-            .or_insert_with(|| cx.focus_handle())
-            .clone()
-    }
-
-    /// Put the keyboard back on the pane when the subtree named by `key` — the
-    /// one this verb is about to unmount — is where it was.
-    ///
-    /// **The question is about the disappearing subtree, not the pane.** Asking
-    /// whether the *pane* contains focus is true for every control in it,
-    /// including the one being activated, so the helper declined exactly when
-    /// it was needed: Save, Cancel and Done each ran from the keyboard, found
-    /// "the pane has it", moved nothing, and then removed the editor or the
-    /// banner around the focused control — leaving the window on a handle
-    /// nobody paints, with Tab restarting from the window root. Asked of the
-    /// subtree, a reader working *elsewhere in the pane* still keeps their
-    /// caret, which is the property the original predicate was reaching for.
-    fn hand_back_focus_from(&self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.slot(key, cx).contains_focused(window, cx) {
-            return;
-        }
-        self.focus_handle.focus(window, cx);
     }
 
     /// Re-read the proxy's state. **Every door into this is a verb that
@@ -326,7 +297,7 @@ impl ProxySettingsView {
     /// loading line, a stale strip stands down over its rows — so the press
     /// hands the keyboard back from whichever surface carried it.
     fn refresh(&mut self, slot: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.hand_back_focus_from(slot, window, cx);
+        self.slots.hand_back(slot, &self.focus_handle, window, cx);
         self.proxy.update(cx, |s, cx| s.refresh(cx));
         cx.notify();
     }
@@ -334,7 +305,8 @@ impl ProxySettingsView {
     /// Re-read the **backend registry**, whose read is its own and can fail
     /// while the proxy's settings answer perfectly well.
     fn refresh_backends(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.hand_back_focus_from(BACKENDS_RETRY_SLOT, window, cx);
+        self.slots
+            .hand_back(BACKENDS_RETRY_SLOT, &self.focus_handle, window, cx);
         self.backends.update(cx, |s, cx| s.refresh(cx));
         cx.notify();
     }
@@ -350,7 +322,7 @@ impl ProxySettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.hand_back_focus_from(band, window, cx);
+        self.slots.hand_back(band, &self.focus_handle, window, cx);
         self.proxy.update(cx, |s, cx| s.clear_op_error(&op, cx));
         cx.notify();
     }
@@ -397,41 +369,21 @@ impl ProxySettingsView {
         cx: &Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let message = error_copy::text(self.proxy.read(cx).op_error(&op)?, cx);
-        let theme = cx.theme();
         let band = format!("{probe_base}/error");
-        let dismiss = format!("{band}/dismiss");
-        let slot = band.clone();
-        Some(
-            h_flex()
-                .id(SharedString::from(band.clone()))
-                .track_focus(&self.slot(&band, cx))
-                .probe(
-                    band.clone(),
-                    gpui::Role::Alert,
-                    msg::proxy_error_about(cx, subject.to_string(), message.to_string()),
-                )
-                .w_full()
-                .gap_2()
-                .items_start()
-                .child(div().flex_1().min_w_0().child(notice_band(message, cx)))
-                .child(
-                    div()
-                        .id(SharedString::from(dismiss.clone()))
-                        .probe(
-                            dismiss,
-                            gpui::Role::Button,
-                            msg::proxy_error_dismiss_name(cx, subject.to_string()),
-                        )
-                        .cursor_pointer()
-                        .text_color(theme.muted_foreground)
-                        .hover(|s| s.text_color(theme.foreground))
-                        .child("×")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.dismiss_refusal(op.clone(), &slot, window, cx)
-                        })),
-                )
-                .into_any_element(),
-        )
+        let refusal = Refusal {
+            focus: self.slots.slot(&band, cx),
+            label: msg::proxy_error_about(cx, subject.to_string(), message.to_string()),
+            dismiss_label: msg::proxy_error_dismiss_name(cx, subject.to_string()),
+            message: notice_band(message, cx).into_any_element(),
+            probe: band.clone(),
+        };
+        Some(refusal_band(
+            refusal,
+            cx,
+            cx.listener(move |this, _, window, cx| {
+                this.dismiss_refusal(op.clone(), &band, window, cx)
+            }),
+        ))
     }
 }
 
@@ -490,7 +442,7 @@ impl Render for ProxySettingsView {
                 // failure returns early, so no frame can paint both.
                 div()
                     .id("proxy-retry-slot")
-                    .track_focus(&self.slot(RETRY_SLOT, cx))
+                    .track_focus(&self.slots.slot(RETRY_SLOT, cx))
                     .child(load_error_panel(
                         "settings/proxy/retry",
                         msg::proxy_failed(cx),
@@ -631,7 +583,7 @@ impl Render for ProxySettingsView {
                 col = col.child(
                     div()
                         .id("proxy-backends-retry-slot")
-                        .track_focus(&self.slot(BACKENDS_RETRY_SLOT, cx))
+                        .track_focus(&self.slots.slot(BACKENDS_RETRY_SLOT, cx))
                         .child(load_error_panel(
                             "settings/proxy/backends/retry",
                             msg::proxy_backends_failed(cx),
@@ -764,7 +716,7 @@ impl Render for ProxySettingsView {
                 col = col.child(
                     div()
                         .id("proxy-keys-retry-slot")
-                        .track_focus(&self.slot(RETRY_SLOT, cx))
+                        .track_focus(&self.slots.slot(RETRY_SLOT, cx))
                         .child(load_error_panel(
                             "settings/proxy/keys/retry",
                             msg::proxy_keys_failed(cx),
@@ -838,7 +790,7 @@ impl Render for ProxySettingsView {
                 .id("proxy-key-create-row")
                 // Generate is replaced by the reason it is unavailable, so the
                 // press unmounts its own control; the row it stands in stays.
-                .track_focus(&self.slot(CREATE_SLOT, cx))
+                .track_focus(&self.slots.slot(CREATE_SLOT, cx))
                 .w_full()
                 .gap_2()
                 .child(
@@ -996,7 +948,7 @@ impl ProxySettingsView {
             // keyboard is, and the pane around it survives either press.
             Some(edit) => h_flex()
                 .id("proxy-binding-editor")
-                .track_focus(&self.slot(BINDING_SLOT, cx))
+                .track_focus(&self.slots.slot(BINDING_SLOT, cx))
                 .gap_2()
                 .items_center()
                 .child(
@@ -1128,7 +1080,7 @@ impl ProxySettingsView {
         let strict_name = msg::proxy_key_strict_fields_name(cx, label.to_string());
         h_flex()
             .id(SharedString::from(format!("proxy-key-row-{index}")))
-            .track_focus(&self.slot(&key_slot(&key.id), cx))
+            .track_focus(&self.slots.slot(&key_slot(&key.id), cx))
             .w_full()
             .gap_2()
             .items_center()
@@ -1246,7 +1198,7 @@ impl ProxySettingsView {
         // the keys strip can stand at once.
         h_flex()
             .id(probe_name)
-            .track_focus(&self.slot(probe_name, cx))
+            .track_focus(&self.slots.slot(probe_name, cx))
             .gap_2()
             .items_center()
             .child(
@@ -1281,7 +1233,7 @@ impl ProxySettingsView {
             .id("proxy-key-minted")
             // Done takes this banner away, and its Copy verb is a tab stop in
             // it too — so the banner is the subtree the handback asks about.
-            .track_focus(&self.slot(MINTED_SLOT, cx))
+            .track_focus(&self.slots.slot(MINTED_SLOT, cx))
             // The key is what this surface is for, so it is the node's value —
             // a reader who cannot see it must still be able to hear it. It is
             // not announced: only the note is, so no key is spoken unasked.
@@ -1338,69 +1290,4 @@ impl ProxySettingsView {
                     )),
             )
     }
-}
-
-/// A read that has not answered, said plainly.
-///
-/// The Participants section's idiom: a cell in flight renders a quiet line, not
-/// the empty state it will not necessarily land on. It carries its own `Label`
-/// node, because the sentence *is* what the surface says here.
-fn loading_line(probe_name: &'static str, message: SharedString, cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    div()
-        .id(probe_name)
-        .probe(probe_name, gpui::Role::Label, message.clone())
-        .text_xs()
-        .text_color(theme.muted_foreground)
-        .child(message)
-}
-
-/// A danger band whose message **wraps**.
-///
-/// `participants::error_banner` lays its label out in an `h_flex` with no
-/// width discipline, which is right for the one-line refusals every other pane
-/// puts in it and wrong for a sentence: this pane's bands are a whole
-/// explanation each, and an unwrapped one runs off the edge of the panel.
-/// Written locally rather than by widening the shared helper, because the
-/// helper's callers are sized around its current shape and a sentence is this
-/// surface's problem.
-fn notice_band(message: SharedString, cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    div()
-        .w_full()
-        .max_w(px(520.))
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .bg(theme.danger.opacity(0.08))
-        .text_color(theme.danger)
-        .text_xs()
-        .child(message)
-}
-
-fn section_header(label: SharedString, cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    div()
-        .text_color(theme.muted_foreground)
-        .text_sm()
-        .font_medium()
-        .child(readable(label))
-}
-
-fn field_row<C: IntoElement>(label: SharedString, cx: &App, child: C) -> impl IntoElement {
-    let theme = cx.theme();
-    h_flex()
-        .w_full()
-        .gap_4()
-        .py_1()
-        .items_start()
-        .child(
-            div()
-                .w(px(144.))
-                .flex_none()
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child(label),
-        )
-        .child(div().flex_1().min_w_0().child(child))
 }

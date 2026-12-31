@@ -591,6 +591,7 @@ fn paste_into_a_cell_stays_in_the_cell() {
 
 mod spec {
     use super::*;
+    use gpui_markdown_editor::render::FrontMatter;
     use gpui_markdown_editor::syntax::SyntaxNode;
     use gpui_markdown_editor::{BlockKind, RenderSpec, parse};
 
@@ -599,7 +600,12 @@ mod spec {
     }
 
     fn render_readonly(state: &EditorState, tree: &[SyntaxNode]) -> RenderSpec {
-        gpui_markdown_editor::render::render_readonly(state, tree, &EmbedMap::default())
+        gpui_markdown_editor::render::render_readonly(
+            state,
+            tree,
+            &EmbedMap::default(),
+            FrontMatter::Show,
+        )
     }
 
     fn table_block(spec: &gpui_markdown_editor::RenderSpec) -> &gpui_markdown_editor::RenderBlock {

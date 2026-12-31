@@ -416,23 +416,31 @@ fn the_account_steps_turn_the_gateway_on_and_off_again(cx: &mut TestAppContext) 
             .any(|b| b.id == "eidola" && b.enabled)
     };
 
-    stores.account.update(cx, |a, cx| a.refresh_terms(cx));
+    stores
+        .account
+        .update(cx, |a, cx| a.refresh_terms("eidola", cx));
     wait_until(cx, "the terms read settles", |cx| {
-        stores.account.read_with(cx, |a, _| !a.terms().is_loading())
+        stores
+            .account
+            .read_with(cx, |a, _| !a.terms("eidola").is_loading())
     });
     assert!(enabled(&core), "the account steps turned the backend on");
     assert!(count() > 0, "the terms read reached the gateway");
 
-    stores.account.update(cx, |a, cx| a.leave_account_steps(cx));
+    stores
+        .account
+        .read_with(cx, |a, _| a.leave_account_setup("eidola"));
     wait_until(cx, "the backend is off again", |_| !enabled(&core));
 
     // Left while the read is still on its way: it stays off once both land.
     stores.account.update(cx, |a, cx| {
-        a.refresh_terms(cx);
-        a.leave_account_steps(cx);
+        a.refresh_terms("eidola", cx);
+        a.leave_account_setup("eidola");
     });
     wait_until(cx, "the read settles", |cx| {
-        stores.account.read_with(cx, |a, _| !a.terms().is_loading())
+        stores
+            .account
+            .read_with(cx, |a, _| !a.terms("eidola").is_loading())
     });
     std::thread::sleep(Duration::from_millis(100));
     cx.run_until_parked();
@@ -445,16 +453,19 @@ fn the_account_steps_turn_the_gateway_on_and_off_again(cx: &mut TestAppContext) 
 #[gpui::test]
 fn the_wallet_store_notifies_when_a_deadline_passes(cx: &mut TestAppContext) {
     use eidola_app_core::wallet_expiry::{KeyValue, WalletExpiry};
+    use eidola_gui_common::loadable::Loadable;
     let model = Model::start(Duration::ZERO);
     let (stores, _dir) = stores(cx, &model);
 
-    stores.wallet.update(cx, |w, cx| w.refresh(cx));
+    stores.wallet.update(cx, |w, cx| w.refresh("eidola", cx));
     wait_until(cx, "the wallet read settles", |cx| {
-        stores.wallet.read_with(cx, |w, _| w.expiry().is_some())
+        stores
+            .wallet
+            .read_with(cx, |w, _| w.expiry("eidola").has_value())
     });
     stores.wallet.read_with(cx, |w, _| {
         assert_eq!(
-            w.expiry(),
+            w.expiry("eidola").value(),
             Some(&WalletExpiry::default()),
             "an empty profile holds nothing"
         );
@@ -463,7 +474,8 @@ fn the_wallet_store_notifies_when_a_deadline_passes(cx: &mut TestAppContext) {
     let imminent = eidola_app_core::now_ms() + 1_500;
     stores.wallet.update(cx, |w, cx| {
         w.set_expiry_for_test(
-            WalletExpiry {
+            "eidola",
+            Loadable::loaded(WalletExpiry {
                 keys: vec![KeyValue {
                     issuer_key_id: "k".into(),
                     spend_until: imminent,
@@ -471,7 +483,7 @@ fn the_wallet_store_notifies_when_a_deadline_passes(cx: &mut TestAppContext) {
                     settling: 0,
                     converting: 0,
                 }],
-            },
+            }),
             cx,
         )
     });
@@ -485,7 +497,7 @@ fn the_wallet_store_notifies_when_a_deadline_passes(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(notified.get() > 0, "the deadline passed without a notify");
     stores.wallet.read_with(cx, |w, _| {
-        let expiry = w.expiry().unwrap();
+        let expiry = w.expiry("eidola").value().unwrap();
         assert_eq!(expiry.upcoming(eidola_app_core::now_ms()).count(), 0);
         assert_eq!(
             expiry.lapsed_total(eidola_app_core::now_ms()).credits,
@@ -524,7 +536,10 @@ fn the_onboarding_screen_going_away_leaves_the_account_steps(cx: &mut TestAppCon
         OnboardingView::new(stores.clone(), OnboardingStart::AcceptTerms, window, cx)
     });
     wait_until(cx, "the screen's terms read turns the gateway on", |cx| {
-        enabled(&core) && stores.account.read_with(cx, |a, _| !a.terms().is_loading())
+        enabled(&core)
+            && stores
+                .account
+                .read_with(cx, |a, _| !a.terms("eidola").is_loading())
     });
 
     window
@@ -549,25 +564,29 @@ fn a_refused_link_leaves_nothing_with_no_screen_holding_it(cx: &mut TestAppConte
         .block_on(core.set_base_url("eidola", "https://127.0.0.1:1".into()))
         .unwrap();
 
-    assert!(
-        stores
-            .account
-            .update(cx, |a, cx| a.link("acct_test".into(), "secret".into(), cx))
-    );
+    assert!(stores.account_flow.update(cx, |a, cx| a.link(
+        "acct_test".into(),
+        "secret".into(),
+        cx
+    )));
     // Neither another link nor a creation starts while it runs.
-    assert!(stores.account.update(cx, |a, cx| !a.link(
+    assert!(stores.account_flow.update(cx, |a, cx| !a.link(
         "acct_other".into(),
         "secret".into(),
         cx
     )));
-    assert!(stores.account.update(cx, |a, cx| !a.create(Vec::new(), cx)));
+    assert!(
+        stores
+            .account_flow
+            .update(cx, |a, cx| !a.create(Vec::new(), cx))
+    );
 
     wait_until(cx, "the link settles", |cx| {
-        stores.account.read_with(cx, |a, _| !a.linking())
+        stores.account_flow.read_with(cx, |a, _| !a.linking())
     });
     assert!(
         stores
-            .account
+            .account_flow
             .read_with(cx, |a, _| matches!(a.link_outcome(), Some(Err(_)))),
         "the refusal is not reported"
     );

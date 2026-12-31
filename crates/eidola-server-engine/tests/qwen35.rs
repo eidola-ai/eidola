@@ -9,14 +9,12 @@ mod common;
 
 use std::sync::Arc;
 
-use base64::Engine as _;
+use common::api_suite::*;
 use common::*;
 use eidola_common::architecture::Architecture;
-use eidola_common::engine_protocol::{CachedPrefix, declared_prompt};
+use eidola_common::engine_protocol::declared_prompt;
 use eidola_common::prompt_rules::PromptFormat;
-use eidola_engine::engine::{CacheScope, Engine, FinishReason, Request, SchedulerConfig};
-use eidola_engine::kv::CachePolicy;
-use eidola_engine::sampling::SamplingParams;
+use eidola_engine::engine::FinishReason;
 use eidola_engine::spec::Bucket;
 use eidola_engine_chat::{
     ChatDelta, ChatInput, OutputConfig, OutputParser, PrefixedCallIds, StopCause,
@@ -26,13 +24,6 @@ use eidola_engine_model::qwen::{QwenModel, WeightFormat};
 use eidola_server_engine::model::{GenerationDefaults, LoadedModel, Served};
 use eidola_server_engine::pipeline::qwen_options;
 use serde_json::{Value, json};
-
-const LONG_TEXT: &str = "The quick brown fox jumps over the lazy dog while the five boxing \
-    wizards jump quickly, and a wizard's job is to vex chumps quickly in fog. Pack my box \
-    with five dozen liquor jugs; how vexingly quick daft zebras jump!";
-
-/// The dev model's window in tokens (`common`'s `MAX_MODEL_LEN`).
-const WINDOW: u64 = 1_024;
 
 /// The node's KV block (`common`'s `KV_BLOCK_SIZE`).
 const BLOCK: usize = 16;
@@ -44,16 +35,6 @@ fn reference(model: &LoadedModel) -> Arc<QwenModel> {
     }
 }
 
-/// A greedy request for `messages`.
-fn body(messages: Value, max_tokens: u32) -> Value {
-    json!({
-        "model": QWEN35_MODEL_ID,
-        "messages": messages,
-        "max_completion_tokens": max_tokens,
-        "temperature": 0.0,
-    })
-}
-
 fn user(text: &str) -> Value {
     json!({"role": "user", "content": text})
 }
@@ -61,7 +42,7 @@ fn user(text: &str) -> Value {
 /// The prompt (text and tokens) the template renders for `messages` with the node's
 /// options, rendered here (not by the node), request data never a control token.
 fn prompt(messages: &Value) -> (String, Vec<u32>) {
-    let model = qwen35_loaded();
+    let model = QWEN35.loaded();
     let template = model.qwen_template();
     let input = ChatInput::from_json(&messages.to_string(), None).unwrap();
     let prompt = template.render_prompt(&input, &qwen_options(None)).unwrap();
@@ -71,7 +52,7 @@ fn prompt(messages: &Value) -> (String, Vec<u32>) {
 
 /// Greedy generation through the engine core and the CPU executor, without speculation.
 fn direct_greedy(prompt: Vec<u32>, max_tokens: u32) -> (Vec<u32>, FinishReason) {
-    let model = qwen35_loaded();
+    let model = QWEN35.loaded();
     let exec = QwenCpuExecutor::new(
         reference(&model),
         QwenCpuExecutorConfig {
@@ -91,41 +72,7 @@ fn direct_greedy(prompt: Vec<u32>, max_tokens: u32) -> (Vec<u32>, FinishReason) 
             record: false,
         },
     );
-    let mut engine = Engine::new(
-        exec,
-        SchedulerConfig {
-            max_batched_tokens: 256,
-            max_seqs: 4,
-            max_prefill_chunk: 256,
-            eos_token_ids: model.tokenizer().eos_token_ids().to_vec(),
-            speculative: false,
-            cache: CachePolicy::default(),
-            sweep_interval_ms: 1000,
-        },
-    )
-    .unwrap();
-    engine
-        .submit(Request {
-            id: 1,
-            prompt,
-            sampling: SamplingParams::greedy(),
-            max_tokens,
-            required_cached_tokens: 0,
-            generated_spans: Vec::new(),
-            stop_token_ids: Vec::new(),
-            cache: CacheScope::Private,
-        })
-        .unwrap();
-    let mut out = Vec::new();
-    for now in 0.. {
-        for ev in engine.step(now).unwrap() {
-            out.extend(ev.tokens);
-            if let Some(f) = ev.finish {
-                return (out, f);
-            }
-        }
-    }
-    unreachable!()
+    engine_greedy(exec, model.tokenizer().eos_token_ids(), prompt, max_tokens)
 }
 
 /// What the format's output parser makes of `tokens`, thinking off (the node's default).
@@ -139,7 +86,7 @@ fn expected_output_thinking(
     finish: FinishReason,
     enable_thinking: Option<bool>,
 ) -> (ChatDelta, &'static str) {
-    let model = qwen35_loaded();
+    let model = QWEN35.loaded();
     let mut parser = OutputParser::new(
         OutputConfig::qwen3_5(enable_thinking, None),
         PrefixedCallIds("c".into()),
@@ -165,28 +112,7 @@ fn expected_output_thinking(
     (all, reason.as_str())
 }
 
-fn text_of(message: &Value, key: &str) -> String {
-    message[key].as_str().unwrap_or("").to_string()
-}
-
-fn usage(v: &Value, member: &str) -> u64 {
-    v["usage"][member].as_u64().unwrap()
-}
-
-fn key(byte: u8) -> String {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([byte; 32])
-}
-
-fn declaring(mut b: Value, prefix: CachedPrefix) -> Value {
-    b["cached_prefix"] = prefix.to_value();
-    b
-}
-
-fn cached(v: &Value) -> u64 {
-    v["usage"]["prompt_tokens_details"]["cached_tokens"]
-        .as_u64()
-        .unwrap()
-}
+api_suite!(&QWEN35, continues: false);
 
 // ---------------------------------------------------------------------------------------
 // The served model.
@@ -198,7 +124,7 @@ fn cached(v: &Value) -> u64 {
 /// card's sampling defaults (the checkpoints ship no generation config).
 #[test]
 fn the_dev_model_is_qwen35() {
-    let model = qwen35_loaded();
+    let model = QWEN35.loaded();
     assert_eq!(model.architecture(), Architecture::Qwen35Dense2B);
     assert_eq!(model.codec().format(), PromptFormat::Qwen35);
     let config = model.qwen_config().unwrap();
@@ -214,7 +140,7 @@ fn the_dev_model_is_qwen35() {
     let d = model.defaults();
     assert_eq!((d.temperature, d.top_p, d.top_k), (1.0, 1.0, 20));
     assert!(
-        !qwen35_model_dir().join("generation_config.json").exists(),
+        !QWEN35.dir().join("generation_config.json").exists(),
         "the dev model ships no generation config, as the checkpoints do not"
     );
 }
@@ -225,7 +151,7 @@ fn the_dev_model_is_qwen35() {
 /// default 20.
 #[test]
 fn a_request_samples_at_the_model_cards_defaults() {
-    let model = qwen35_loaded();
+    let model = QWEN35.loaded();
     let sampling = |extra: &str| {
         let body = format!(
             r#"{{"model": "m", "messages": [{{"role": "user", "content": "hi"}}], {extra}"max_completion_tokens": 1, "stream": true, "stream_options": {{"include_usage": true}}}}"#
@@ -265,23 +191,13 @@ fn a_request_samples_at_the_model_cards_defaults() {
 /// one MTP layer), parsed with thinking off: all of it is the answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plain_chat_is_what_the_engine_computes() {
-    let node = TestNode::start_qwen35(&[]).await;
     let messages = json!([user(LONG_TEXT)]);
     let (_, ids) = prompt(&messages);
     let (tokens, finish) = direct_greedy(ids.clone(), 12);
-    let (expected, reason) = expected_output(&tokens, finish);
-    assert_eq!(expected.reasoning_content, "");
-
-    let (status, v) = node.chat_json(&body(messages, 12)).await;
-    assert_eq!(status, 200, "{v}");
-    let message = &v["choices"][0]["message"];
-    assert_eq!(text_of(message, "reasoning_content"), "");
-    assert_eq!(text_of(message, "content"), expected.content);
-    assert_eq!(v["choices"][0]["finish_reason"], reason);
-    assert_eq!(usage(&v, "prompt_tokens"), ids.len() as u64);
-    assert_eq!(usage(&v, "completion_tokens"), tokens.len() as u64);
-    assert_eq!(v["model"], QWEN35_MODEL_ID);
-    assert!(node.stats().drafted > 0, "the node drafts");
+    let expected = expected_output(&tokens, finish);
+    assert_eq!(expected.0.reasoning_content, "");
+    api_suite::a_plain_chat_is_what_the_engine_computes(&QWEN35, messages, &ids, &tokens, expected)
+        .await;
 }
 
 /// A request that sets no thinking setting is rendered at Qwen3.5's template default:
@@ -294,8 +210,10 @@ async fn every_prompt_answers_without_thinking() {
         text.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"),
         "{text:?}"
     );
-    let node = TestNode::start_qwen35(&[]).await;
-    let events = node.chat_stream(&body(json!([user(LONG_TEXT)]), 6)).await;
+    let node = QWEN35.start(&[]).await;
+    let events = node
+        .chat_stream(&QWEN35.body(json!([user(LONG_TEXT)]), 6))
+        .await;
     let chunks: Vec<Value> = events[..events.len() - 1]
         .iter()
         .map(|e| serde_json::from_str(e).unwrap())
@@ -310,7 +228,7 @@ async fn every_prompt_answers_without_thinking() {
 /// the output from inside it; `none` is the template's default.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reasoning_effort_turns_thinking_on() {
-    let model = qwen35_loaded();
+    let model = QWEN35.loaded();
     let template = model.qwen_template();
     let messages = json!([user(LONG_TEXT)]);
     let input = ChatInput::from_json(&messages.to_string(), None).unwrap();
@@ -322,8 +240,8 @@ async fn a_reasoning_effort_turns_thinking_on() {
     let (tokens, finish) = direct_greedy(ids.clone(), 12);
     let (expected, reason) = expected_output_thinking(&tokens, finish, Some(true));
 
-    let node = TestNode::start_qwen35(&[]).await;
-    let mut request = body(messages.clone(), 12);
+    let node = QWEN35.start(&[]).await;
+    let mut request = QWEN35.body(messages.clone(), 12);
     request["reasoning_effort"] = json!("low");
     let (status, v) = node.chat_json(&request).await;
     assert_eq!(status, 200, "{v}");
@@ -341,7 +259,7 @@ async fn a_reasoning_effort_turns_thinking_on() {
     assert_eq!(status, 200, "{v}");
     assert_eq!(usage(&v, "prompt_tokens"), prompt_of_default(&messages));
 
-    let mut enable_on = body(messages.clone(), 12);
+    let mut enable_on = QWEN35.body(messages.clone(), 12);
     enable_on["enable_thinking"] = json!(true);
     let (status, v) = node.chat_json(&enable_on).await;
     assert_eq!(status, 200, "{v}");
@@ -354,7 +272,7 @@ async fn a_reasoning_effort_turns_thinking_on() {
     assert_eq!(v["choices"][0]["finish_reason"], reason);
     assert_eq!(usage(&v, "prompt_tokens"), ids.len() as u64);
 
-    let mut enable_off = body(messages.clone(), 12);
+    let mut enable_off = QWEN35.body(messages.clone(), 12);
     enable_off["enable_thinking"] = json!(false);
     let (status, v) = node.chat_json(&enable_off).await;
     assert_eq!(status, 200, "{v}");
@@ -429,9 +347,9 @@ fn first_turn_where(pick: impl Fn(usize) -> bool) -> Value {
 /// one and its output.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tool_round_declaring_the_last_prompt_is_served() {
-    let node = TestNode::start_qwen35(&[]).await;
+    let node = QWEN35.start(&[]).await;
     let messages = first_turn_where(|n| n > 256);
-    let mut first = body(messages.clone(), 6);
+    let mut first = QWEN35.body(messages.clone(), 6);
     first["cache_key"] = key(1).into();
     let (status, answer) = node.chat_json(&first).await;
     assert_eq!(status, 200, "{answer}");
@@ -439,7 +357,7 @@ async fn a_tool_round_declaring_the_last_prompt_is_served() {
     let mut round = messages.as_array().unwrap().clone();
     round.push(json!({"role": "assistant", "content": content, "tool_calls": [bash("ls")]}));
     round.push(json!({"role": "tool", "tool_call_id": "call_1", "content": "a.txt"}));
-    let mut next = body(Value::Array(round), 6);
+    let mut next = QWEN35.body(Value::Array(round), 6);
     next["cache_key"] = key(1).into();
     let added = (content.len() + 40) as u64;
     let prefix = declared_prompt(usage(&answer, "prompt_tokens"), added, 2, WINDOW).unwrap();
@@ -462,10 +380,10 @@ async fn a_tool_round_declaring_the_last_prompt_is_served() {
 /// which is served.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_user_turns_declaration_holds_unless_the_last_block_ends_in_the_header() {
-    let node = TestNode::start_qwen35(&[]).await;
+    let node = QWEN35.start(&[]).await;
     for (byte, served) in [(2u8, true), (3, false)] {
         let messages = first_turn_where(|n| n > 256 && ((n - 1) % BLOCK >= 3) == served);
-        let mut first = body(messages.clone(), 6);
+        let mut first = QWEN35.body(messages.clone(), 6);
         first["cache_key"] = key(byte).into();
         let (status, answer) = node.chat_json(&first).await;
         assert_eq!(status, 200, "{answer}");
@@ -474,7 +392,7 @@ async fn a_new_user_turns_declaration_holds_unless_the_last_block_ends_in_the_he
         let mut turn = messages.as_array().unwrap().clone();
         turn.push(json!({"role": "assistant", "content": content}));
         turn.push(user(question));
-        let mut next = body(Value::Array(turn), 6);
+        let mut next = QWEN35.body(Value::Array(turn), 6);
         next["cache_key"] = key(byte).into();
         let added = (content.len() + question.len()) as u64;
         let prefix = declared_prompt(usage(&answer, "prompt_tokens"), added, 2, WINDOW).unwrap();
@@ -501,9 +419,9 @@ async fn a_new_user_turns_declaration_holds_unless_the_last_block_ends_in_the_he
 /// undeclared, the request is served.
 #[tokio::test(flavor = "multi_thread")]
 async fn after_a_long_tool_loop_a_new_user_turns_declaration_is_refused() {
-    let node = TestNode::start_qwen35(&[]).await;
+    let node = QWEN35.start(&[]).await;
     let messages = json!([user("List the files.")]);
-    let mut first = body(messages.clone(), 4);
+    let mut first = QWEN35.body(messages.clone(), 4);
     first["cache_key"] = key(4).into();
     let (status, answer) = node.chat_json(&first).await;
     assert_eq!(status, 200, "{answer}");
@@ -511,7 +429,7 @@ async fn after_a_long_tool_loop_a_new_user_turns_declaration_is_refused() {
     let mut turn = messages.as_array().unwrap().clone();
     turn.push(json!({"role": "assistant", "content": content, "tool_calls": [bash("ls")]}));
     turn.push(json!({"role": "tool", "tool_call_id": "call_1", "content": LONG_TEXT.repeat(8)}));
-    let mut round = body(Value::Array(turn.clone()), 4);
+    let mut round = QWEN35.body(Value::Array(turn.clone()), 4);
     round["cache_key"] = key(4).into();
     let (status, last) = node.chat_json(&round).await;
     assert_eq!(status, 200, "{last}");
@@ -523,7 +441,7 @@ async fn after_a_long_tool_loop_a_new_user_turns_declaration_is_refused() {
     let reply = text_of(&last["choices"][0]["message"], "content");
     turn.push(json!({"role": "assistant", "content": reply}));
     turn.push(user("Thanks. And their sizes?"));
-    let mut next = body(Value::Array(turn), 4);
+    let mut next = QWEN35.body(Value::Array(turn), 4);
     next["cache_key"] = key(4).into();
     let prefix = declared_prompt(last_prompt, (reply.len() + 30) as u64, 2, WINDOW).unwrap();
     let (status, v) = node.chat_json(&declaring(next.clone(), prefix)).await;
@@ -537,22 +455,12 @@ async fn after_a_long_tool_loop_a_new_user_turns_declaration_is_refused() {
 // Refusals.
 // ---------------------------------------------------------------------------------------
 
-/// The node's strict subset refuses the template switches as for any model, and a
-/// history call whose arguments are the empty string is refused (the template raises on
-/// it); images are refused, the model being served text only.
+/// A history call whose arguments are the empty string is refused: the template raises
+/// on it.
 #[tokio::test(flavor = "multi_thread")]
-async fn what_the_format_does_not_have_is_refused() {
-    let node = TestNode::start_qwen35(&[]).await;
-    for (field, value) in [
-        ("reasoning_effort", json!("max")),
-        ("chat_template_kwargs", json!({"enable_thinking": true})),
-    ] {
-        let mut b = body(json!([user("hi")]), 2);
-        b[field] = value;
-        let (status, v) = node.chat_json(&b).await;
-        assert_eq!(status, 400, "{field}: {v}");
-    }
-    let empty_arguments = body(
+async fn a_past_call_with_empty_arguments_is_refused() {
+    let node = QWEN35.start(&[]).await;
+    let empty_arguments = QWEN35.body(
         json!([
             user("hi"),
             {"role": "assistant", "content": "", "tool_calls": [{"id": "c", "type": "function",
@@ -563,23 +471,17 @@ async fn what_the_format_does_not_have_is_refused() {
     );
     let (status, v) = node.chat_json(&empty_arguments).await;
     assert_eq!(status, 400, "{v}");
-    let image = body(
-        json!([{"role": "user", "content": [{"type": "image", "image": "x"}]}]),
-        2,
-    );
-    let (status, v) = node.chat_json(&image).await;
-    assert_eq!(status, 400, "{v}");
 }
 
 /// A released Qwen3.5 of another size is refused, after the hash and before any weight
 /// is read, even on a `dev-writable` node: the Qwen3.5 dev model's directory with the
 /// configuration of `Qwen/Qwen3.5-4B` (revision `851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a`,
 /// `tests/data/qwen3.5-4b.config.json`, byte for byte) in place of its own. The dev model
-/// itself boots (`boot_verifies_the_qwen35_weights_and_its_template`).
+/// itself boots (`boot_verifies_the_weights`).
 #[test]
 fn a_released_shape_of_another_size_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
-    for entry in std::fs::read_dir(qwen35_model_dir()).unwrap() {
+    for entry in std::fs::read_dir(QWEN35.dir()).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name();
         if !name.to_string_lossy().starts_with('.') {
@@ -602,35 +504,12 @@ fn a_released_shape_of_another_size_is_refused() {
     assert!(e.to_string().contains("neither Qwen3.5-2B"), "{e}");
 }
 
-/// A full boot from the directory (the weights hash, `config.json` read as Qwen3.5, the
-/// pinned template and tokenizer, no generation config), and a Qwen3.5 directory holding
-/// Qwen3.8's template refused after the hash.
+/// A Qwen3.5 directory holding Qwen3.8's template is refused after the hash.
 #[test]
-fn boot_verifies_the_qwen35_weights_and_its_template() {
-    let config = config_from(&qwen35_env_map()).unwrap();
-    let node = boot_without_swap(config).unwrap();
-    assert_eq!(node.weights_hash, qwen35_weights_hash());
-
-    let tmp = tempfile::tempdir().unwrap();
-    for entry in std::fs::read_dir(qwen35_model_dir()).unwrap() {
-        let entry = entry.unwrap();
-        let name = entry.file_name();
-        if !name.to_string_lossy().starts_with('.') {
-            std::fs::copy(entry.path(), tmp.path().join(&name)).unwrap();
-        }
-    }
-    std::fs::copy(
-        qwen_model_dir().join("chat_template.jinja"),
-        tmp.path().join("chat_template.jinja"),
-    )
-    .unwrap();
-    let hash = fixture::weights_hash_of(tmp.path());
-    let e = LoadedModel::load(
-        tmp.path(),
-        &hash,
-        eidola_server_engine::config::WeightsStorage::DevWritable,
-        eidola_server_engine::config::ExecutorKind::Cpu,
-    )
-    .unwrap_err();
-    assert!(e.to_string().contains("chat template"), "{e}");
+fn another_models_template_is_refused() {
+    let dir = copy_of(&QWEN35, None);
+    let template = "chat_template.jinja";
+    std::fs::copy(QWEN.dir().join(template), dir.path().join(template)).unwrap();
+    let e = load_refused(dir.path());
+    assert!(e.contains("chat template"), "{e}");
 }

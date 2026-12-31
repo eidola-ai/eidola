@@ -32,6 +32,7 @@
 //! through any of these surfaces — the structural reply is the thread, not an
 //! annotation on it.
 
+use eidola_app_core::ParticipantKind;
 use std::ops::Range;
 
 use gpui::{
@@ -478,43 +479,6 @@ pub(crate) fn flow_mark(cell: std::rc::Rc<std::cell::Cell<f32>>) -> impl IntoEle
     .h_0()
 }
 
-/// Drop a post's **recognized** embed blocks from a text preview, leaving its
-/// own prose. Used wherever a post's content is summarized as chrome (the
-/// highlight picker's rows): the `{{ embed N }}` marker is rendered content,
-/// never a string a user should read, so a preview that quoted it back would
-/// leak the wire format into the UI.
-///
-/// Recognition is the editor's own `embed_blocks` over the post's embed map —
-/// the same set that renders as quote blocks, so a marker the author defused
-/// (fenced) or one with no mapping stays in the preview as the literal text it
-/// literally is.
-pub(crate) fn strip_embed_blocks(
-    content: &str,
-    references: &[eidola_app_core::PostReference],
-) -> String {
-    let map = gpui_markdown_editor::EmbedMap::new(
-        references
-            .iter()
-            .filter_map(|r| Some((u64::try_from(r.ordinal).ok()?, r.snippet.clone()?))),
-    );
-    strip_embeds(content, &map)
-}
-
-/// [`strip_embed_blocks`], for text whose references are a draft's.
-pub(crate) fn strip_embeds(content: &str, map: &gpui_markdown_editor::EmbedMap) -> String {
-    if map.is_empty() {
-        return content.to_string();
-    }
-    let mut out = content.to_string();
-    for block in gpui_markdown_editor::embed::embed_blocks(content, map)
-        .into_iter()
-        .rev()
-    {
-        out.replace_range(block.range, "");
-    }
-    out
-}
-
 /// Drop the recognized `{{ embed N }}` blocks for `removed` ordinals from an
 /// edited body, closing the paragraph gap each one leaves behind.
 ///
@@ -582,8 +546,8 @@ pub(crate) fn footnote_snippet(text: &str) -> String {
     snippet_to(text, 96)
 }
 
-/// [`footnote_snippet`] with an explicit budget — the minimap's a11y labels
-/// take a shorter one.
+/// [`footnote_snippet`] with an explicit budget: the minimap's labels take a
+/// shorter one.
 pub(crate) fn snippet_to(text: &str, max: usize) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() <= max {
@@ -2245,7 +2209,7 @@ impl SpaceView {
     /// persisted (Codex review, PR #292). For an ordinary name the pass is
     /// identity, which is why it can be applied unconditionally to the kind
     /// rather than guessed at per label. The kind is the rail's reading of the
-    /// gutter's `role == "assistant"`: an agent authors inferences.
+    /// gutter's `role == PostRole::Assistant`: an agent authors inferences.
     ///
     /// **[`elsewhere`] only when nothing names anyone.** A per-space override of
     /// `''` is "override to empty" under the schema's NULL-inherits rule, so an
@@ -2259,7 +2223,7 @@ impl SpaceView {
     ) -> SharedString {
         self.author_byline(
             &reference.antecedent_action_id,
-            &reference.antecedent_author_kind,
+            reference.antecedent_author_kind,
             &reference.antecedent_author_label,
             cx,
         )
@@ -2271,7 +2235,7 @@ impl SpaceView {
     fn draft_reference_byline(&self, r: &super::PendingReference, cx: &gpui::App) -> SharedString {
         let action_id = &r.spec.antecedent_action_id;
         match &r.author {
-            Some((kind, label)) => self.author_byline(action_id, kind, label, cx),
+            Some((kind, label)) => self.author_byline(action_id, *kind, label, cx),
             None => self
                 .posts
                 .iter()
@@ -2285,7 +2249,7 @@ impl SpaceView {
     pub(crate) fn author_byline(
         &self,
         action_id: &str,
-        kind: &str,
+        kind: ParticipantKind,
         label: &str,
         cx: &gpui::App,
     ) -> SharedString {
@@ -2296,7 +2260,7 @@ impl SpaceView {
             .filter(|byline| !byline.trim().is_empty())
             .or_else(|| {
                 Author::of(kind, label).name(cx).map(|byline| {
-                    if kind == "agent" {
+                    if kind == ParticipantKind::Agent {
                         self.model_display(&byline, cx).0
                     } else {
                         byline
@@ -2756,7 +2720,7 @@ impl SpaceView {
             .iter()
             .find(|p| p.action_id.as_deref() == Some(reference.action_id.as_str()))
         {
-            let head = footnote_snippet(&strip_embed_blocks(&p.content, &p.references));
+            let head = footnote_snippet(&self.spoken_post(p));
             return if head.is_empty() {
                 p.byline.clone()
             } else {
@@ -2769,9 +2733,9 @@ impl SpaceView {
             .as_deref()
             .map(str::trim)
             .filter(|t| !t.is_empty());
-        match Author::of(&reference.author_kind, &reference.author_label).name(cx) {
+        match Author::of(reference.author_kind, &reference.author_label).name(cx) {
             Some(byline) => {
-                let byline = if reference.author_kind == "agent" {
+                let byline = if reference.author_kind == ParticipantKind::Agent {
                     self.model_display(&byline, cx).0
                 } else {
                     byline
@@ -3232,35 +3196,6 @@ mod tests {
         // A body that is *only* a marker empties out — `commit_edit` treats an
         // empty submission as a no-op rather than persisting a blank post.
         assert_eq!(strip_removed_markers("{{ embed 1 }}", &[1]), "");
-    }
-
-    #[test]
-    fn strip_embed_blocks_elides_only_recognized_markers() {
-        let r = |ordinal: i64, snippet: Option<&str>| eidola_app_core::PostReference {
-            antecedent_action_id: "x".into(),
-            ordinal,
-            content_block_id: Some("b".into()),
-            range_start: Some(0),
-            range_end: Some(4),
-            annotation: None,
-            delegation_end: None,
-            snippet: snippet.map(String::from),
-            antecedent_author_label: "Ada".into(),
-            antecedent_author_kind: "agent".into(),
-        };
-        // A mapped marker standing as its own paragraph is elided.
-        let doc = "before\n\n{{ embed 1 }}\n\nafter";
-        assert_eq!(
-            footnote_snippet(&strip_embed_blocks(doc, &[r(1, Some("quoted"))])),
-            "before after"
-        );
-        // An *unmapped* ordinal is literal text everywhere — including here.
-        assert!(strip_embed_blocks(doc, &[r(2, Some("quoted"))]).contains("{{ embed 1 }}"));
-        // So is one the author defused inside a fence.
-        let fenced = "before\n\n```\n{{ embed 1 }}\n```\n\nafter";
-        assert!(strip_embed_blocks(fenced, &[r(1, Some("quoted"))]).contains("{{ embed 1 }}"));
-        // No references at all: untouched.
-        assert_eq!(strip_embed_blocks(doc, &[]), doc);
     }
 
     #[test]

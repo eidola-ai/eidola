@@ -5,6 +5,8 @@
 mod a11y;
 #[path = "../support/backing.rs"]
 mod backing;
+#[path = "../support/fixtures.rs"]
+mod fixtures;
 #[path = "../support/panes.rs"]
 mod panes;
 #[path = "../support/tab.rs"]

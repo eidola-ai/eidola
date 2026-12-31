@@ -14,6 +14,7 @@ use gpui::{
     AnyWindowHandle, AppContext, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
     TestAppContext, VisualTestContext, point, px, size,
 };
+use gpui_markdown_editor::render::FrontMatter;
 use gpui_markdown_editor::{
     BlockKind, EditorEvent, EditorState, EmbedChromeCounts, EmbedMap, MarkdownEditor,
     MarkdownEditorState, Selection, embed_marker,
@@ -479,7 +480,8 @@ fn readonly_editor_promotes_embeds_and_refuses_mutation(_cx: &mut TestAppContext
     // The readonly render spec promotes exactly like the editable one (the
     // GUI's post view is a disabled editor).
     let tree = gpui_markdown_editor::parse(&state.markdown);
-    let spec = gpui_markdown_editor::render::render_readonly(&state, &tree, &embeds);
+    let spec =
+        gpui_markdown_editor::render::render_readonly(&state, &tree, &embeds, FrontMatter::Show);
     assert!(
         spec.blocks
             .iter()
@@ -652,15 +654,10 @@ fn set_embeds_snaps_a_selection_inside_a_newly_mapped_marker(cx: &mut TestAppCon
 // ---------------------------------------------------------------------------
 // Embedded markdown fidelity — real layout
 //
-// `layout_embed` re-renders the mapped content readonly and stacks it inside
-// the quote container. Constructs whose visual is *chrome* rather than shaped
-// text (list markers, code-block panels, typeset math) have to be re-emitted
-// there explicitly, and originally weren't: an embedded list rendered as bare
-// indented paragraphs — no bullets, no numbers, no checkboxes. These pin the
-// chrome via `debug_embed_content`, which reports what the container actually
-// painted. Everything that *is* shaped text (headings, emphasis, links,
-// tables, blockquotes, hard breaks) already rode the shared shaping path and
-// is covered by the visual corpus in `tests/visual/cases.rs`.
+// An embed lays its content's blocks out as a document's are and draws them
+// inside a quote. These pin what of that is not a line of text (list markers,
+// code panels, typeset math), through `debug_embed_content`; the visual corpus
+// in `tests/visual/cases.rs` covers how it looks.
 // ---------------------------------------------------------------------------
 
 /// Open a window over a document that is nothing but a mapped embed of

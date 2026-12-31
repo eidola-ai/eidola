@@ -160,9 +160,9 @@ pub fn parse(markdown: &str) -> Vec<SyntaxNode> {
     walker.finish()
 }
 
-/// The YAML (`---`) or TOML (`+++`) frontmatter opening `markdown`, projected
-/// to a closed [`NodeKind::CodeBlock`] so it inherits verbatim editing and
-/// exemption from soft-break promotion.
+/// The YAML (`---`) or TOML (`+++`) frontmatter opening `markdown`, as a
+/// closed [`NodeKind::CodeBlock`] marked `front_matter`, so it inherits
+/// verbatim editing and exemption from soft-break promotion.
 ///
 /// Pulldown stays the authority on what parses as a metadata block — closed,
 /// non-empty, no blank first line — but it recognizes one at any block
@@ -199,6 +199,7 @@ fn frontmatter(markdown: &str, opts: Options) -> Option<SyntaxNode> {
             content_range: content_range.clone(),
             delimiter_ranges: vec![0..content_start - 1, closer_start..range.end],
             info_string_range: None,
+            front_matter: true,
         },
         0..end,
     );
@@ -817,6 +818,7 @@ impl<'a> Walker<'a> {
                 content_range,
                 delimiter_ranges: vec![opener_fence, closer],
                 info_string_range,
+                front_matter: false,
             }
         } else {
             // Unterminated — one delimiter (the opener fence) and
@@ -827,6 +829,7 @@ impl<'a> Walker<'a> {
                 content_range,
                 delimiter_ranges: vec![opener_fence],
                 info_string_range,
+                front_matter: false,
             }
         }
     }
@@ -1232,6 +1235,7 @@ mod tests {
             content_range,
             delimiter_ranges,
             info_string_range,
+            ..
         } = &nodes[0].kind
         else {
             panic!("{:?}", nodes[0].kind);
@@ -1369,6 +1373,7 @@ mod tests {
                 content_range,
                 delimiter_ranges,
                 info_string_range,
+                ..
             } => {
                 assert_eq!(lang.as_deref(), Some("rust"));
                 assert_eq!(&src[content_range.clone()], "fn x() {}\n");
@@ -1394,6 +1399,7 @@ mod tests {
                 content_range,
                 delimiter_ranges,
                 info_string_range,
+                ..
             } => {
                 assert_eq!(lang.as_deref(), Some(""));
                 assert_eq!(&src[content_range.clone()], "plain\n");
@@ -1415,6 +1421,7 @@ mod tests {
                 content_range,
                 delimiter_ranges,
                 info_string_range,
+                ..
             } => {
                 assert_eq!(lang.as_deref(), Some("js"));
                 assert_eq!(&src[content_range.clone()], "let x = 1;\n");
@@ -1441,6 +1448,7 @@ mod tests {
                 content_range,
                 delimiter_ranges,
                 info_string_range,
+                ..
             } => {
                 assert_eq!(lang.as_deref(), Some("rust"));
                 assert_eq!(&src[content_range.clone()], "fn x() {}\n");

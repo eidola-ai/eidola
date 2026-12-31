@@ -3,8 +3,8 @@
 //!
 //! - [`app`]: boot, the screen stack ([`nav`]), the frame that avoids the
 //!   notch and keyboard, and the bundle's confirmation after its first frame.
-//! - [`stores`]: the shared GUI's Library/Space entities, together with
-//!   mobile [`account_store`] and [`update_store`] services.
+//! - [`stores`]: the shared GUI's entities, together with the mobile
+//!   [`account_flow`] and [`update_store`] services.
 //! - [`host`]: what the interface asks of the shell and the page.
 //! - [`library`], [`conversation_view`]: navigation around the shared SpaceView.
 //! - [`onboarding`], [`settings`], [`account_view`], [`purchase`],
@@ -26,7 +26,7 @@
 //! is wasm32.
 
 pub mod about;
-pub mod account_store;
+pub mod account_flow;
 pub mod account_view;
 pub mod app;
 pub mod appearance;
@@ -34,7 +34,6 @@ pub mod conversation_view;
 pub mod host;
 pub mod i18n;
 pub mod library;
-pub mod loadable;
 pub mod nav;
 pub mod onboarding;
 pub mod purchase;

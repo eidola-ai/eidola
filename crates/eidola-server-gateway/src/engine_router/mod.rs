@@ -63,7 +63,7 @@ use tinfoil_verifier::AllowedMeasurement;
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
-use crate::backend::{BackendMeta, BackendStreamEvent, TeeType};
+use crate::backend::{BackendMeta, BackendStreamEvent};
 use crate::db::EnginePlacementRow;
 use crate::engine_trust::protocol::{
     EngineToken, ValidatedRequest, engine_request_headers, engine_wire_body,
@@ -90,24 +90,22 @@ use breaker::{Breaker, Probed};
 use labels::NodeLabels;
 use placement::PlacementSource;
 
-/// The provider name an engine-served response carries in its privacy
-/// metadata (`eidola-engine-tee`).
-pub const PROVIDER: &str = "eidola-engine";
-
 /// A pinned model as the router serves it.
 pub struct EngineModel {
     // Set only by the explicitly built local_gateway example's constructor.
     #[cfg(feature = "local-dev")]
     development: bool,
     pinned: PinnedModel,
-    /// The config hash of every accepted deployment.
-    deployments: Vec<String>,
-    /// Each accepted deployment's `deployment` log label, in the order of
-    /// `deployments` ([`labels::deployment_label`]).
-    deployment_labels: Vec<String>,
-    /// Every accepted deployment's pin: what each upstream's client attests
-    /// against.
-    pins: Vec<AllowedMeasurement>,
+    deployments: Vec<ModelDeployment>,
+}
+
+/// One accepted deployment of a model.
+struct ModelDeployment {
+    config_sha256: String,
+    /// Its `deployment` log label ([`labels::deployment_label`]).
+    label: String,
+    /// One of the pins each upstream's client attests against.
+    pin: AllowedMeasurement,
 }
 
 impl EngineModel {
@@ -124,12 +122,14 @@ impl EngineModel {
                     #[cfg(feature = "local-dev")]
                     development: false,
                     pinned: *pinned,
-                    deployments: accepted.iter().map(|d| d.config_sha256.clone()).collect(),
-                    deployment_labels: accepted
-                        .iter()
-                        .map(|d| labels::deployment_label(Some(&d.config), &d.config_sha256))
+                    deployments: accepted
+                        .into_iter()
+                        .map(|d| ModelDeployment {
+                            label: labels::deployment_label(Some(&d.config), &d.config_sha256),
+                            config_sha256: d.config_sha256,
+                            pin: d.pin,
+                        })
                         .collect(),
-                    pins: accepted.into_iter().map(|d| d.pin).collect(),
                 })
             })
             .collect()
@@ -145,12 +145,14 @@ impl EngineModel {
             #[cfg(feature = "local-dev")]
             development: false,
             pinned,
-            deployments: deployments.iter().map(|(d, _)| d.clone()).collect(),
-            deployment_labels: deployments
-                .iter()
-                .map(|(d, _)| labels::deployment_label(None, d))
+            deployments: deployments
+                .into_iter()
+                .map(|(config_sha256, pin)| ModelDeployment {
+                    label: labels::deployment_label(None, &config_sha256),
+                    config_sha256,
+                    pin,
+                })
                 .collect(),
-            pins: deployments.into_iter().map(|(_, p)| p).collect(),
         }
     }
 
@@ -175,11 +177,10 @@ impl EngineModel {
     fn deployment_label(&self, config_sha256: &str) -> String {
         self.deployments
             .iter()
-            .zip(&self.deployment_labels)
-            .find(|(d, _)| *d == config_sha256)
+            .find(|d| d.config_sha256 == config_sha256)
             .map_or_else(
                 || labels::deployment_label(None, config_sha256),
-                |(_, label)| label.clone(),
+                |d| d.label.clone(),
             )
     }
 }
@@ -611,11 +612,14 @@ impl EngineRouter {
     /// again. Rows by reason are the `engine.placement.rows` gauge.
     pub async fn apply_placement(&self, rows: &[EnginePlacementRow]) {
         let mut report = self.inner.placement.lock().await;
-        let (candidates, mut skipped) = placement::admissible(rows, |model| {
-            self.inner
-                .models
-                .get(model)
-                .map(|m| m.deployments.as_slice())
+        let (candidates, mut skipped) = placement::admissible(rows, |model, deployment| {
+            let model = self.inner.models.get(model)?;
+            Some(
+                model
+                    .deployments
+                    .iter()
+                    .any(|d| d.config_sha256 == deployment),
+            )
         });
         let current = self.inner.upstreams.load_full();
         let mut next: BTreeMap<String, Vec<Arc<Upstream>>> = BTreeMap::new();
@@ -636,7 +640,7 @@ impl EngineRouter {
                     continue;
                 }
                 let spec = ClientSpec {
-                    pins: model.pins.clone(),
+                    pins: model.deployments.iter().map(|d| d.pin.clone()).collect(),
                     base_url: placement.base_url.clone(),
                 };
                 match (self.inner.factory)(spec).await {
@@ -1277,7 +1281,6 @@ async fn relay_stream(
         in_flight.failed(&breaker);
         Err(e)
     };
-    let mut backend_model = model.clone();
     loop {
         // The handler dropping its receiver (the client went away, or the
         // request reached its deadline) ends the relay at once, even while
@@ -1368,13 +1371,7 @@ async fn relay_stream(
                         while let Some(Ok(_)) = stream.next().await {}
                     })
                     .await;
-                    let meta = BackendMeta {
-                        provider: PROVIDER.to_string(),
-                        chat_id,
-                        backend_model,
-                        tee_type: Some(TeeType::EidolaEngine),
-                        usage,
-                    };
+                    let meta = BackendMeta { chat_id, usage };
                     let _ = tx.send(Ok(BackendStreamEvent::Done(meta, ended_at))).await;
                     return;
                 }
@@ -1384,7 +1381,6 @@ async fn relay_stream(
                     if chat_id.is_none() {
                         chat_id = Some(chunk.id.clone());
                     }
-                    backend_model.clone_from(&chunk.model);
                     if chunk.usage.is_some() {
                         usage.clone_from(&chunk.usage);
                     }

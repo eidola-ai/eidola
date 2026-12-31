@@ -323,7 +323,7 @@ fn a_dated_version_is_noted_until_it_is_agreed_to(cx: &mut TestAppContext) {
         phone
             .stores
             .account
-            .read_with(cx, |a, _| !a.subscription().is_loading())
+            .read_with(cx, |a, _| !a.subscription("eidola").is_loading())
     });
     // The Settings list says it, soonest first, asking nothing.
     let asked = phone.asked();

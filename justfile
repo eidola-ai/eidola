@@ -198,6 +198,10 @@ engine-platform-endorsements tag:
 engine:
     nix build .#llama-server -o crates/eidola-gui/build/llama-server
 
+# Update the llama.cpp pin locally to the latest stable release (requires gh and Nix)
+update-llama-cpp:
+    python3 -I scripts/update-llama-cpp.py
+
 # --- Mobile app and shells (mobile/AGENTS.md, crates/eidola-mobile/AGENTS.md) ---
 
 # Build the app bundle the shells embed (--self-test, --dev-backend URL, --out DIR)
@@ -427,9 +431,9 @@ test-webhook-smoke:
 
 # --- Codegen ---
 
-# Regenerate OpenAPI spec
+# Regenerate every server's OpenAPI spec
 update-openapi:
-    ./scripts/update-gateway-openapi.sh
+    cargo run -q -p generate-openapi -- crates
 
 # Regenerate every identity asset from the brand geometry (macOS only —
 # the .icns needs iconutil; Assets.car needs actool + ictool). See

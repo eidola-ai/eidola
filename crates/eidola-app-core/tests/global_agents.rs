@@ -83,7 +83,10 @@ fn agent_id(core: &AppCore, space: &str) -> String {
         .block_on(core.list_space_participants(space.to_string()))
         .expect("participants")
         .into_iter()
-        .find(|p| p.kind == "agent" && p.model_ref.as_deref() == Some(MODEL))
+        .find(|p| {
+            p.kind == eidola_app_core::ParticipantKind::Agent
+                && p.model_ref.as_deref() == Some(MODEL)
+        })
         .expect("an agent for the model")
         .id
 }
@@ -310,7 +313,7 @@ fn turns_in_two_spaces_resolve_the_same_participant() {
         for space in [&space_a, &space_b] {
             let inference = actions(&core, space)
                 .into_iter()
-                .find(|a| a.action_type == "inference")
+                .find(|a| a.action_type == eidola_app_core::ActionType::Inference)
                 .unwrap_or_else(|| panic!("an inference in {space}"));
             assert_eq!(
                 (
@@ -467,7 +470,8 @@ fn a_global_agents_new_core_block_resides_in_its_notebook() {
         assert!(
             actions(&core, &notebook)
                 .iter()
-                .any(|a| a.action_type == "memory" && a.participant_id == agent),
+                .any(|a| a.action_type == eidola_app_core::ActionType::Memory
+                    && a.participant_id == agent),
             "the revision is a real action in the notebook"
         );
         // …and it is still loaded in the ordinary space, by the loading rule.
@@ -1520,7 +1524,8 @@ fn a_promotion_mid_turn_does_not_strand_a_memory_write() {
         assert!(
             actions(&core, &notebook)
                 .iter()
-                .any(|a| a.action_type == "memory" && a.participant_scope == "global")
+                .any(|a| a.action_type == eidola_app_core::ActionType::Memory
+                    && a.participant_scope == "global")
         );
     });
 }
@@ -1739,7 +1744,7 @@ fn a_persona_travels_into_the_promoting_transaction() {
         // that same row rather than a stale copy pinned over it.
         let after = member(&core, &space, &agent).expect("still a member");
         assert_eq!(after.scope, "global");
-        assert_eq!(after.source, "referenced");
+        assert_eq!(after.source, eidola_app_core::ParticipantSource::Referenced);
         assert_eq!(after.label, "Cartographer");
         assert_eq!(
             after.system_prompt.as_deref(),
@@ -1785,7 +1790,7 @@ fn a_persona_travels_into_the_promoting_transaction() {
             .block_on(core.list_space_participants(space_b.clone()))
             .expect("participants")
             .into_iter()
-            .find(|p| p.kind == "agent")
+            .find(|p| p.kind == eidola_app_core::ParticipantKind::Agent)
             .expect("the default template's agent")
             .id;
         let before_b = member(&core, &space_b, &agent_b).expect("member");
@@ -2009,7 +2014,7 @@ fn agent_byline(core: &AppCore, space: &str) -> String {
         .block_on(core.get_space_tree(space.to_string()))
         .expect("tree")
         .into_iter()
-        .find(|n| n.action_type == "inference")
+        .find(|n| n.action_type == eidola_app_core::ActionType::Inference)
         .expect("the agent answered once")
         .participant
         .label

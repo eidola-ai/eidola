@@ -16,7 +16,7 @@
 //! # A block is an item
 //!
 //! Storage mirrors the task-27 branch-summary precedent exactly. A memory block
-//! is an **item**; each revision is a generation ([`db::MEMORY_ACTION_TYPE`],
+//! is an **item**; each revision is a generation ([`crate::ActionType::Memory`],
 //! superseding the item's tip), so the existing generation machinery supplies
 //! append-only revision history, a diffable trail for the inspector, and —
 //! because every generation records its author — a **structural** distinction
@@ -78,7 +78,7 @@
 //! byte-identical requests. Attachment then rides the same learned capability
 //! gate the navigation tools do — no backend kind is excluded. A turn that
 //! discovers its endpoint rejects `tools` withdraws `remember` with the rest
-//! (`withdraw_auto_tools`) and retries with the system message a turn without
+//! (`TurnPrep::withdraw_turn_tools`) and retries with the system message a turn without
 //! them composes: [`MEMORY_NOTE`] goes with the tool, as the navigation note
 //! goes with the navigation tools, so no note promises what the request no
 //! longer offers. Such a turn still *reads* its memory; only the revision is
@@ -194,11 +194,6 @@ pub(crate) enum MemoryRefusal {
     /// durable and its notebook is archived, so the write is refused rather
     /// than landing behind the retirement.
     OwnerRetired,
-    /// The annotation claims the reserved delegation-ending namespace. A
-    /// provenance annotation is a person's — or an agent's — own note about
-    /// the source it names, written into the same column a delegation's ending
-    /// rides, and readers tell the two apart by prefix alone.
-    ReservedAnnotation,
     /// The owner already holds a block of this name about **another** space —
     /// one this turn does not load. Names are unique per owner, so writing it
     /// here could only overwrite notes about somewhere else, which the model
@@ -236,12 +231,6 @@ impl std::fmt::Display for MemoryRefusal {
                 f,
                 "that is {bytes} bytes; one block holds at most {MAX_MEMORY_BLOCK_BYTES}. Keep \
                  only what stays true and write it shorter"
-            ),
-            Self::ReservedAnnotation => write!(
-                f,
-                "an annotation may not begin with `{}` — that prefix is reserved for the app's own \
-                 record of how a delegated conversation ended. Say it in your own words instead",
-                crate::subspace_driver::DELEGATION_END_PREFIX
             ),
             Self::NameHeldElsewhere { name } => write!(
                 f,
@@ -549,19 +538,6 @@ impl Inner {
             Ok(t) => t,
             Err(r) => return Ok(MemoryOutcome::Refused(r)),
         };
-        // Provenance annotations ride the same `action_antecedent.annotation`
-        // column a delegation's ending does, and readers tell the two apart by
-        // prefix alone — so no door that takes one from outside may write into
-        // that namespace (see `subspace_driver::is_reserved_annotation`).
-        // Refused as a value, before anything is read, like the two above.
-        if req
-            .annotation
-            .as_deref()
-            .is_some_and(crate::subspace_driver::is_reserved_annotation)
-        {
-            return Ok(MemoryOutcome::Refused(MemoryRefusal::ReservedAnnotation));
-        }
-
         let conn = self.db_conn().await?;
         let _gate = self.memory_gate.lock().await;
 
@@ -661,11 +637,10 @@ impl Inner {
         // read-then-write window; asked in there, no retirement can commit
         // between the question and the answer, and a refusal leaves nothing at
         // all (Codex review, PR #279). And the transaction reserves the
-        // writer before that read (`db::begin_write`): a deferred one would
+        // writer before that read (`db::write_tx`): a deferred one would
         // read, lose the race to a retirement committing meanwhile, and fail
         // its first write on a stale snapshot rather than wait its turn.
-        db::begin_write(&conn).await?;
-        let written: Result<Option<usize>, AppError> = async {
+        let written = db::write_tx(&conn, async {
             if !db::participant_is_live(&conn, owner_participant_id).await? {
                 return Ok(None);
             }
@@ -673,26 +648,21 @@ impl Inner {
                 &conn,
                 &db::ActionEntry {
                     id: action_id.clone(),
-                    space_id: residence.clone(),
-                    // The **author** of this generation — which in v1 is always
-                    // the owner, and is the field a later human correction would
-                    // differ in.
-                    participant_id: owner_participant_id.to_string(),
                     item_id: item_id.clone(),
                     supersedes_action_id: supersedes,
-                    action_type: db::MEMORY_ACTION_TYPE.to_string(),
-                    status: "complete".to_string(),
                     // The block's name as of this revision — readable in the
                     // Record without a join. The `memory_block` row is the
                     // authority.
                     intent: Some(name.clone()),
-                    model: None,
-                    input_tokens: None,
-                    output_tokens: None,
-                    credits_consumed: None,
-                    truncated: false,
-                    resumable: false,
-                    created_at: now,
+                    ..db::ActionEntry::new(
+                        crate::ActionType::Memory,
+                        residence.clone(),
+                        // The **author** of this generation — which in v1 is always
+                        // the owner, and is the field a later human correction would
+                        // differ in.
+                        owner_participant_id.to_string(),
+                        now,
+                    )
                 },
             )
             .await?;
@@ -717,6 +687,7 @@ impl Inner {
                     None,
                     None,
                     req.annotation.as_deref(),
+                    None,
                 )
                 .await?;
             }
@@ -745,21 +716,10 @@ impl Inner {
                 }
             };
             Ok(Some(blocks))
-        }
-        .await;
-        let blocks = match written {
-            Ok(Some(blocks)) => {
-                conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-                blocks
-            }
-            Ok(None) => {
-                let _ = conn.execute("ROLLBACK", ()).await;
-                return Ok(MemoryOutcome::Refused(MemoryRefusal::OwnerRetired));
-            }
-            Err(e) => {
-                let _ = conn.execute("ROLLBACK", ()).await;
-                return Err(e);
-            }
+        })
+        .await?;
+        let Some(blocks) = written else {
+            return Ok(MemoryOutcome::Refused(MemoryRefusal::OwnerRetired));
         };
 
         // A durable commit — the residence space's trail gained an action.

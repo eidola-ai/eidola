@@ -8,7 +8,7 @@ Shared Rust core for GUI, CLI, and wasm32 mobile (no FFI).
 - Follow `crates/eidola-gui/STATE.md` (1:1 `Change`↔store; emit after commit; `ChangeOrigin` + `seq`; `Account`/`Wallet` per backend).
 - Schema change: edit `schema/schema.sql` and add `schema/migrations/NNNN_name.sql` plus its line in `db::MIGRATIONS`; merged migrations never change, and `src/db/migration_tests.rs` checks the replay equals `schema.sql` and carries a populated profile. Upgrade, backup, combining and pruning rules: `schema/README.md`.
 - `db::connect()` enables `PRAGMA foreign_keys = ON` + `busy_timeout`; profile files are `0700`/`0600`.
-- Use `BEGIN IMMEDIATE` (`db::begin_write`) for read-then-write txns; derive scope echoes in `INSERT`.
+- Run a read-then-write txn through `db::write_tx` (`BEGIN IMMEDIATE`); derive scope echoes in `INSERT`.
 - Chat-path changes must extend `tests/chat_path.rs` / `tests/participants_orchestration.rs` and `tests/bus.rs`.
 
 ## Targets, features, and host storage
@@ -36,7 +36,7 @@ Shared Rust core for GUI, CLI, and wasm32 mobile (no FFI).
 
 ## Turns, prefix cache, and direct engines
 
-- `chat`/`chat_stream` post first; `RegenerationGuard` enforces one regen/continue per item before spend.
+- `chat_stream` posts first; `RegenerationGuard` enforces one regen/continue per item before spend.
 - Completions refuse redirects; enforce `peer_read` ceilings while reading; fail `over_ceiling`.
 - Pin `wire_model` to `tag@sha256:<hex>` (continuations pin `model_sha256`); never substitute stale models.
 - Eidola turns auto-continue to the declared output ceiling as one generation.

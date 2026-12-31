@@ -111,11 +111,11 @@ pub struct SkippedRow {
 }
 
 /// The candidate rows per model, in the order given, and every row skipped
-/// with its reason. `accepted(model)` is the set of config hashes this build
-/// pins for the model, `None` when it pins no such model.
-pub fn admissible<'a>(
+/// with its reason. `pins(model, deployment)` is whether this build pins that
+/// config hash for the model, `None` when it pins no such model.
+pub fn admissible(
     rows: &[EnginePlacementRow],
-    accepted: impl Fn(&str) -> Option<&'a [String]>,
+    pins: impl Fn(&str, &str) -> Option<bool>,
 ) -> (BTreeMap<String, Vec<Placement>>, Vec<SkippedRow>) {
     let mut out: BTreeMap<String, Vec<Placement>> = BTreeMap::new();
     let mut skipped = Vec::new();
@@ -131,13 +131,16 @@ pub fn admissible<'a>(
             skip(Skipped::Disabled);
             continue;
         }
-        let Some(deployments) = accepted(&row.model_id) else {
-            skip(Skipped::UnpinnedModel);
-            continue;
-        };
-        if !deployments.contains(&row.deployment) {
-            skip(Skipped::UnpinnedDeployment);
-            continue;
+        match pins(&row.model_id, &row.deployment) {
+            Some(true) => {}
+            Some(false) => {
+                skip(Skipped::UnpinnedDeployment);
+                continue;
+            }
+            None => {
+                skip(Skipped::UnpinnedModel);
+                continue;
+            }
         }
         let Some(base_url) = normalize_base_url(&row.base_url) else {
             skip(Skipped::InvalidUrl);
@@ -267,8 +270,7 @@ mod tests {
     /// rows for one URL wins.
     #[test]
     fn only_enabled_rows_for_pinned_deployments_are_used() {
-        let accepted = vec![PINNED.to_string()];
-        let lookup = |m: &str| (m == "pinned-model").then_some(accepted.as_slice());
+        let lookup = |m: &str, d: &str| (m == "pinned-model").then_some(d == PINNED);
         let rows = [
             row("pinned-model", PINNED, "https://a.test/", true),
             row("pinned-model", PINNED, "https://b.test", false),
@@ -312,8 +314,7 @@ mod tests {
     /// usable row and when it gets one again.
     #[test]
     fn placement_conditions_are_reported_once_per_change() {
-        let accepted = vec![PINNED.to_string()];
-        let lookup = |m: &str| (m == "pinned-model").then_some(accepted.as_slice());
+        let lookup = |m: &str, d: &str| (m == "pinned-model").then_some(d == PINNED);
         let pinned = ["pinned-model".to_string()];
         let mut report = PlacementReport::default();
 

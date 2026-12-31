@@ -1040,14 +1040,18 @@ CREATE TABLE action_antecedent (
     antecedent_action_id    TEXT NOT NULL REFERENCES action(id),
     ordinal                 INTEGER NOT NULL,
 
-    relation                TEXT NOT NULL CHECK (relation IN (
+    relation                TEXT NOT NULL DEFAULT 'reply' CHECK (relation IN (
                                 'reply', 'reference'
-                            )) DEFAULT 'reply',
+                            )),
 
     content_block_id        TEXT REFERENCES content_block(id),
     range_start             INTEGER,
     range_end               INTEGER,
+    -- What the author wrote about the passage.
     annotation              TEXT,
+    -- On a delegation's report: how the delegated conversation stopped
+    -- (DelegationEnd's stored form). NULL on every other edge.
+    delegation_end          TEXT,
 
     PRIMARY KEY (action_id, ordinal),
 

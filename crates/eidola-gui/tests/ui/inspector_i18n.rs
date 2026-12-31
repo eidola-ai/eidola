@@ -157,12 +157,17 @@ fn model(id: &str) -> ModelInfo {
     }
 }
 
-fn participant(id: &str, kind: &str, label: &str, model_ref: Option<&str>) -> ParticipantInfo {
+fn participant(
+    id: &str,
+    kind: eidola_app_core::ParticipantKind,
+    label: &str,
+    model_ref: Option<&str>,
+) -> ParticipantInfo {
     ParticipantInfo {
         id: id.into(),
         scope: "space".into(),
-        source: "owned".into(),
-        kind: kind.into(),
+        source: eidola_app_core::ParticipantSource::Owned,
+        kind,
         label: label.into(),
         model_ref: model_ref.map(str::to_string),
         model_notices: Vec::new(),
@@ -178,15 +183,25 @@ fn participant(id: &str, kind: &str, label: &str, model_ref: Option<&str>) -> Pa
 /// Every piece of data here is a proper name or a figure, so any English word
 /// a scene shows came from the interface.
 fn fixture() -> StoresStub {
-    let mut shared = participant("p-sofia", "agent", "Sofia", None);
-    shared.source = "referenced".into();
+    let mut shared = participant(
+        "p-sofia",
+        eidola_app_core::ParticipantKind::Agent,
+        "Sofia",
+        None,
+    );
+    shared.source = eidola_app_core::ParticipantSource::Referenced;
     shared.scope = "global".into();
     StoresStub {
         models: vec![model("gemma4-31b"), model("kimi-k2-6")],
         participants: Some((
             "demo".into(),
             vec![
-                participant("p-ada", "agent", "Ada", Some("gemma4-31b")),
+                participant(
+                    "p-ada",
+                    eidola_app_core::ParticipantKind::Agent,
+                    "Ada",
+                    Some("gemma4-31b"),
+                ),
                 shared,
             ],
         )),
@@ -235,7 +250,7 @@ fn fixture() -> StoresStub {
             }],
             referenced: vec![TemplateReferencedParticipant {
                 id: HUMAN_PARTICIPANT_ID.into(),
-                kind: "agent".into(),
+                kind: eidola_app_core::ParticipantKind::Agent,
                 label: "Sofia".into(),
                 model_ref: None,
                 system_prompt: None,

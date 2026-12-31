@@ -26,6 +26,7 @@ use eidola_app_core::proxy::{
 };
 use gpui::{Context, Task};
 
+use super::write_queue::{Landing, WriteQueue};
 use crate::bridge::bridge;
 use crate::loadable::Loadable;
 use crate::proxy::ProxyHandle;
@@ -125,18 +126,6 @@ impl SettingsEdit {
     }
 }
 
-/// Whether a landing operation is still the one its slot is waiting for.
-///
-/// A superseded op is chained ahead of its successor, so it lands first — and
-/// it still has one thing to say even though it reports nothing: whether its
-/// write reached the database, which is what its successor's rollback has to
-/// restore to (see [`ProxyStore::settle_settings`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Landing {
-    Current,
-    Superseded,
-}
-
 pub struct ProxyStore {
     app_core: Option<Arc<AppCore>>,
     settings: Loadable<ProxySettings>,
@@ -146,14 +135,9 @@ pub struct ProxyStore {
     /// Supersede slots for the two reads.
     settings_task: Option<Task<()>>,
     keys_task: Option<Task<()>>,
-    /// Keyed per-operation slots — the pane offers several verbs at once
-    /// (a toggle, a per-backend checkbox, a per-key revoke), and a store-wide
-    /// slot would drop one of them. Two writes on the **same** key are
-    /// **chained**, not replaced; the generation beside each task is what tells
-    /// a settling op whether it is still the current one. See
-    /// [`Self::start_op`].
-    op_tasks: HashMap<ProxyOp, (u64, Task<()>)>,
-    next_op_gen: u64,
+    /// Keyed by control: the pane offers several verbs at once (a toggle, a
+    /// per-backend checkbox, a per-key revoke).
+    writes: WriteQueue<ProxyOp>,
     /// **Keyed exactly as the slots are**, so two refused controls both stand,
     /// a write to one clears only its own report, and each is dismissed on its
     /// own (`AgentsStore`'s keyed reports). One shared slot let the last
@@ -199,8 +183,7 @@ impl ProxyStore {
             keys: Loadable::NotLoaded,
             settings_task: None,
             keys_task: None,
-            op_tasks: HashMap::new(),
-            next_op_gen: 0,
+            writes: WriteQueue::default(),
             op_errors: HashMap::new(),
             restore: HashMap::new(),
             key_restore: HashMap::new(),
@@ -226,8 +209,7 @@ impl ProxyStore {
             handle: ProxyHandle::default(),
             settings_task: None,
             keys_task: None,
-            op_tasks: HashMap::new(),
-            next_op_gen: 0,
+            writes: WriteQueue::default(),
             op_errors: HashMap::new(),
             restore: HashMap::new(),
             key_restore: HashMap::new(),
@@ -338,7 +320,7 @@ impl ProxyStore {
     /// and the one honest thing a test can wait on: the database row moves
     /// before the continuation that adopts it does.
     pub fn writing(&self) -> bool {
-        !self.op_tasks.is_empty()
+        !self.writes.is_empty()
     }
 
     /// Why nothing is listening, when the reader asked for something to be.
@@ -381,14 +363,14 @@ impl ProxyStore {
     /// predicate decides the press *and* whether the control is painted at all,
     /// so an accepted press and an offered verb cannot disagree.
     pub fn can_create_key(&self) -> bool {
-        self.minted.is_none() && !self.op_tasks.contains_key(&ProxyOp::CreateKey)
+        self.minted.is_none() && !self.writes.contains(&ProxyOp::CreateKey)
     }
 
     /// Whether a key is being generated right now — the pending half of
     /// [`Self::can_create_key`], which the pane words differently from the
     /// unacknowledged half.
     pub fn create_key_pending(&self) -> bool {
-        self.op_tasks.contains_key(&ProxyOp::CreateKey)
+        self.writes.contains(&ProxyOp::CreateKey)
     }
 
     /// Acknowledge the generated key. **The value is gone after this** — only
@@ -410,20 +392,14 @@ impl ProxyStore {
     /// Re-read the settings and the key listing, then bring the listener into
     /// line with what the settings say.
     ///
-    /// **A refresh defers to a write in flight.** Every write emits its own
-    /// `Change::Proxy`, which comes back through the bus as a refresh — so a
-    /// read issued while a *second* write is still travelling reads the
-    /// database between the two and lands after the second settled, replacing
-    /// what the reader last asked for with the value they took back. The
-    /// deferral loses nothing, because the last write of a batch always takes
-    /// the resolving read on its way out (`start_op`): "applied last" is not
-    /// "read last", and issuing the read once `op_tasks` is empty is what makes
-    /// the difference a property of *when* it is taken.
+    /// **Dropped while a write is in flight**: every write emits its own
+    /// `Change::Proxy`, which comes back through the bus as a refresh, and the
+    /// last write of a batch issues the read (see [`super::write_queue`]).
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let Some(core) = self.app_core.clone() else {
             return;
         };
-        if !self.op_tasks.is_empty() {
+        if !self.writes.is_empty() {
             return;
         }
         self.settings = std::mem::take(&mut self.settings).to_loading();
@@ -774,73 +750,38 @@ impl ProxyStore {
         );
     }
 
-    /// Start a keyed operation, **chained behind any predecessor on that key**.
-    ///
-    /// Dropping a predecessor's `Task` cancels only its gpui half — `bridge`
-    /// leaves the core write running — so a superseded write could reach the
-    /// database *after* its successor, or, unpolled, never run at all. Here that
-    /// is not hypothetical: two presses of the enable switch, or a binding
-    /// change over a switch still settling, are one keyboard's work apart, and
-    /// the column each writes is the one the pane then reads back. Owning the
-    /// predecessor and awaiting it makes the successor start strictly after that
-    /// round trip, so last-wins is true by sequencing rather than by hope
-    /// (`AgentsStore::write_then_settle`'s rule, and app-core's column-partial
-    /// write is the other half — two *different* columns never contend at all).
-    ///
-    /// **Only the current generation reports.** A superseded op removes no slot
-    /// — the slot is its successor's by then, and dropping it would cancel the
-    /// very write it just sequenced — and records no refusal, since its
-    /// successor's start already cleared the key's report and the outcome the
-    /// reader waits on is the newer one's. It still lands, as
-    /// [`Landing::Superseded`], because whether its write reached the database
-    /// is what the chain's rollback has to restore to.
-    fn start_op<T, Fut>(
+    /// Start a write in its control's slot. The two reads are the queue's to
+    /// give back: dropped here, issued again by the last write to land.
+    fn start_op<T: 'static, Fut>(
         &mut self,
         op_key: ProxyOp,
         cx: &mut Context<Self>,
         op: impl FnOnce(Arc<AppCore>) -> Fut + 'static,
         settle: impl FnOnce(&mut Self, Landing, T, &mut Context<Self>) + 'static,
     ) where
-        T: 'static,
-        Fut: std::future::Future<Output = T> + 'static,
+        Fut: Future<Output = T> + 'static,
     {
         let Some(core) = self.begin_op(&op_key) else {
             return;
         };
-        // Take over the read for the duration of the write: a refresh already
-        // travelling would otherwise land after this settles, carrying a
-        // snapshot from before the write. The debt is discharged below, where
-        // the last write of the batch issues the resolving read.
         self.settings_task = None;
         self.keys_task = None;
-        self.next_op_gen += 1;
-        let generation = self.next_op_gen;
-        let previous = self.op_tasks.remove(&op_key).map(|(_, task)| task);
-        let slot = op_key.clone();
-        let task = cx.spawn(async move |this, cx| {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            let result = op(core).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.op_tasks.get(&slot).map(|(g, _)| *g) != Some(generation) {
-                    settle(this, Landing::Superseded, result, cx);
+        self.writes.push(
+            op_key,
+            |this| &mut this.writes,
+            cx,
+            async move { op(core).await },
+            move |this, landing, result, cx| {
+                settle(this, landing, result, cx);
+                if landing == Landing::Superseded {
                     return;
                 }
-                this.op_tasks.remove(&slot);
-                settle(this, Landing::Current, result, cx);
-                // **The resolving read is taken after the last write.** Every
-                // op adopts or reports its own outcome; only once nothing is
-                // still writing does the store ask the database what it now
-                // says — and `refresh` re-arms the rule, since a write starting
-                // during that read defers it again.
-                if this.op_tasks.is_empty() {
+                if this.writes.is_empty() {
                     this.refresh(cx);
                 }
                 cx.notify();
-            });
-        });
-        self.op_tasks.insert(op_key, (generation, task));
+            },
+        );
         cx.notify();
     }
 
@@ -915,7 +856,7 @@ impl ProxyStore {
             (Landing::Superseded, Err(_)) => return,
             (Landing::Current, Ok(settings)) => {
                 self.restore.remove(&op);
-                if self.op_tasks.is_empty() {
+                if self.writes.is_empty() {
                     self.settings = Loadable::loaded(settings);
                 }
             }

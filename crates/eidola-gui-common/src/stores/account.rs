@@ -1,22 +1,25 @@
 //! `AccountStore` — balances, prices, the required-terms snapshot, and
-//! account lifecycle (create / reset / checkout). Per
-//! `crates/eidola-gui/STATE.md` the checkout *poll* is
-//! view-owned (it dies with its window); its result lands here via the bus.
+//! account lifecycle (create / link / reset / checkout).
 //!
 //! **A change at one gateway is answered at that gateway alone**
 //! ([`AccountStore::on_account_changed`]): `Change::Account(backend)` names
 //! it, and only a gateway a surface has read is read again.
+//!
+//! **What describes an account does not outlive it.** The balance, the
+//! subscription, an acceptance of the terms and a refused reset go the moment
+//! the gateway's credentials are not the ones they were read under, whoever
+//! changed them ([`AccountStore::on_config_changed`]). Prices and the terms'
+//! documents are public, and stay.
 //!
 //! Two method shapes, distinguished by who owns the task:
 //!
 //! - `refresh_balances` / `refresh_prices` / `refresh_terms` —
 //!   **fire-and-notify** supersede
 //!   slots. The store owns the task; callers observe the `Loadable`.
-//! - `request_checkout` / `request_account_create` / `request_balances` —
-//!   **awaitable**. They return a `oneshot::Receiver`; the *caller* awaits it
-//!   inside the caller's own slot, so the work dies with the caller (a
-//!   checkout poll dies with its window). The durable write still happens
-//!   core-side and the bus still emits.
+//! - `request_checkout` / `request_account_create` / `request_verify_account`
+//!   — **awaitable**. They return a `oneshot::Receiver`; the *caller* awaits it
+//!   inside the caller's own slot, so the answer dies with the caller. The
+//!   durable write still happens core-side and the bus still emits.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -50,6 +53,8 @@ pub struct AccountStore {
 /// One gateway's account surface.
 #[derive(Default)]
 struct Cells {
+    /// The account these cells describe ([`AppCore::account_fingerprint`]).
+    account: Option<String>,
     balances: Loadable<BalancesResult>,
     prices: Loadable<Vec<PriceInfo>>,
     /// The account's subscription standing. Core-side this is a live read
@@ -77,6 +82,7 @@ struct Cells {
     subscription_task: Option<Task<()>>,
     terms_task: Option<Task<()>>,
     acceptance_task: Option<Task<()>>,
+    reset_task: Option<Task<()>>,
     /// The last account-lifecycle write error (today: reset), or `None`.
     /// Honest-states rule: a failed Settings button must say so. Cleared at the
     /// start of the next attempt and on success; rendered by `AccountView`.
@@ -162,7 +168,15 @@ impl AccountStore {
     }
 
     fn cells(&mut self, backend: &str) -> &mut Cells {
-        self.accounts.entry(backend.to_string()).or_default()
+        self.accounts
+            .entry(backend.to_string())
+            .or_insert_with(|| Cells {
+                account: self
+                    .app_core
+                    .as_ref()
+                    .and_then(|c| c.account_fingerprint(backend)),
+                ..Cells::default()
+            })
     }
 
     // -- Reads --------------------------------------------------------------
@@ -204,6 +218,23 @@ impl AccountStore {
             .get(backend)
             .map(|c| &c.acceptance)
             .unwrap_or(&EMPTY.acceptance)
+    }
+
+    /// Whether an acceptance is on its way to `backend`.
+    pub fn accepting(&self, backend: &str) -> bool {
+        self.accounts
+            .get(backend)
+            .is_some_and(|c| c.acceptance_task.is_some())
+    }
+
+    /// A new agreement page opens: the last one's outcome is not its own. One
+    /// still on its way stays.
+    pub fn forget_acceptance(&mut self, backend: &str, cx: &mut Context<Self>) {
+        let cells = self.cells(backend);
+        if cells.acceptance_task.is_none() {
+            cells.acceptance = Loadable::NotLoaded;
+            cx.notify();
+        }
     }
 
     /// True while either cell is doing an initial load — the panes' "Loading…"
@@ -448,37 +479,67 @@ impl AccountStore {
         cx.notify();
     }
 
-    /// Drop everything this store holds that describes *a particular
-    /// account* of `backend`, so an identity switch can never leave one
-    /// account's answer on screen under another's name.
-    ///
-    /// The subscription is the whole set today: prices are a public catalog,
-    /// and balances are written from the verified account's own response
-    /// (or cleared beside this on reset). Clearing rather than refreshing is
-    /// deliberate — showing nothing while a surface re-reads is honest,
-    /// where showing the previous account's standing is not, and on a
-    /// billing surface that is the difference that matters.
-    pub fn forget_account_scoped_state(&mut self, backend: &str, cx: &mut Context<Self>) {
+    /// Answer `Change::Config`, which every account write emits: where the
+    /// credentials are not the ones a gateway's cells were read under, drop
+    /// what described the account they named. Local; nothing is asked of a
+    /// gateway.
+    pub fn on_config_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(core) = self.app_core.clone() else {
+            return;
+        };
+        let moved: Vec<String> = self
+            .accounts
+            .iter()
+            .filter(|(backend, cells)| core.account_fingerprint(backend) != cells.account)
+            .map(|(backend, _)| backend.clone())
+            .collect();
+        for backend in moved {
+            self.forget_account_scoped_state(&backend, cx);
+        }
+    }
+
+    /// Drop everything this store holds that describes *a particular account*
+    /// of `backend`. Cleared rather than marked stale: a surface that shows
+    /// nothing while the next account is read is honest, and one that shows
+    /// the last account's balance or subscription under the next one's name is
+    /// not.
+    fn forget_account_scoped_state(&mut self, backend: &str, cx: &mut Context<Self>) {
+        let account = self
+            .app_core
+            .as_ref()
+            .and_then(|c| c.account_fingerprint(backend));
         let cells = self.cells(backend);
+        cells.account = account;
+        cells.balances = Loadable::NotLoaded;
+        cells.balances_task = None;
+        cells.documents_wanted = false;
         cells.subscription = Loadable::NotLoaded;
         cells.subscription_task = None;
+        cells.acceptance = Loadable::NotLoaded;
+        cells.acceptance_task = None;
+        cells.account_op_error = None;
         cx.notify();
     }
 
     /// `backend`'s configured account is now a *different* account: drop what
-    /// the old one owned and read the new one's standing.
+    /// the old one owned and read the new one's standing. `balances` is what
+    /// the check that linked it read, when there was one.
     ///
     /// **Called on the commit, never on the attempt.** Creating and linking
-    /// both refuse outright when credentials already exist, so clearing when
-    /// the request went out blanked the cell for an operation that never
-    /// happened — an Account pane already open then lost its billing section
-    /// entirely, with no error branch to put it back. Clearing *and*
-    /// refreshing together is the point: a bare refresh would leave the
-    /// previous account's value on screen as `Loaded { stale }` while the
-    /// new read is in flight, which on a billing surface is the wrong
-    /// account's answer wearing the right account's name.
-    pub fn account_identity_changed(&mut self, backend: &str, cx: &mut Context<Self>) {
+    /// both refuse outright when credentials already exist, so an attempt may
+    /// change nothing, and an Account pane already open has to keep what it
+    /// shows.
+    pub fn account_identity_changed(
+        &mut self,
+        backend: &str,
+        balances: Option<BalancesResult>,
+        cx: &mut Context<Self>,
+    ) {
         self.forget_account_scoped_state(backend, cx);
+        match balances {
+            Some(balances) => self.cells(backend).balances = Loadable::loaded(balances),
+            None => self.refresh_balances(backend, cx),
+        }
         self.refresh_subscription(backend, cx);
     }
 
@@ -539,11 +600,9 @@ impl AccountStore {
         cx.notify();
     }
 
-    /// Directly set `backend`'s balances snapshot (used by the view-owned
-    /// checkout poll, which fetches balances inside its own window task and
-    /// writes the result back here — outside the bus, since the poll is the
-    /// initiator).
-    pub fn set_balances(
+    /// Test-only: seat `backend`'s balance, as a read would.
+    #[doc(hidden)]
+    pub fn set_balances_for_test(
         &mut self,
         backend: &str,
         balances: BalancesResult,
@@ -684,21 +743,6 @@ impl AccountStore {
         Some(rx)
     }
 
-    /// Fetch `backend`'s balances; the caller (checkout poll) awaits inside
-    /// its own loop. `None` on a stub.
-    pub fn request_balances(
-        &self,
-        backend: &str,
-    ) -> Option<oneshot::Receiver<Result<BalancesResult, AppError>>> {
-        let core = self.app_core.clone()?;
-        let backend = backend.to_string();
-        let (tx, rx) = oneshot::channel();
-        crate::bridge::spawn(core.clone(), async move {
-            let _ = tx.send(core.account_balances(&backend).await);
-        });
-        Some(rx)
-    }
-
     // -- Account lifecycle writes ------------------------------------------
 
     /// `backend`'s last account-lifecycle error, if the most recent attempt
@@ -722,32 +766,30 @@ impl AccountStore {
         cx.notify();
     }
 
-    /// Reset `backend`'s account (forget its local keys). A database write,
-    /// waited for on the core's runtime; refreshes the local cells to their
-    /// now-empty state on the next bus tick. A failed reset is stored (the
-    /// honest-states treatment) and rendered.
-    #[cfg(feature = "desktop")]
+    /// Reset `backend`'s account (forget its local keys). The wallet's
+    /// credentials stay: they are spendable without an account. A refusal is
+    /// kept beside the control ([`AccountStore::account_op_error`]).
     pub fn reset_account(&mut self, backend: &str, cx: &mut Context<Self>) {
-        self.cells(backend).account_op_error = None;
-        let Some(core) = self.app_core.clone() else {
-            cx.notify();
+        let app_core = self.app_core.clone();
+        let cells = self.cells(backend);
+        cells.account_op_error = None;
+        cx.notify();
+        let Some(core) = app_core else {
             return;
         };
-        match core.runtime().block_on(core.reset_account(backend)) {
-            Ok(()) => {
-                let cells = self.cells(backend);
-                cells.balances = Loadable::NotLoaded;
-                cells.balances_task = None;
-                // The subscription belonged to the account whose keys were
-                // just forgotten; keeping it on screen would attribute
-                // someone's subscription to nobody.
-                self.forget_account_scoped_state(backend, cx);
-            }
-            Err(e) => {
-                self.cells(backend).account_op_error = Some(e);
-            }
-        }
-        cx.notify();
+        let key = backend.to_string();
+        let backend = key.clone();
+        cells.reset_task = Some(cx.spawn(async move |this, cx| {
+            let result = bridge(core, |c| async move { c.reset_account(&backend).await }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.cells(&key).reset_task = None;
+                match result {
+                    Ok(()) => this.forget_account_scoped_state(&key, cx),
+                    Err(e) => this.cells(&key).account_op_error = Some(e),
+                }
+                cx.notify();
+            });
+        }));
     }
 }
 

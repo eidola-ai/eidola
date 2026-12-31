@@ -477,19 +477,11 @@ impl Inner {
         prior: Option<&db::BranchSummaryRow>,
         summary: &str,
     ) -> Result<bool, AppError> {
-        db::begin_write(conn).await?;
-        let written = Self::write_branch_summary(conn, space_id, model, key, prior, summary).await;
-        match written {
-            Ok(written) => {
-                conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-                Ok(written)
-            }
-            Err(e) => {
-                // Best-effort rollback; the original error is the one to report.
-                let _ = conn.execute("ROLLBACK", ()).await;
-                Err(e)
-            }
-        }
+        db::write_tx(
+            conn,
+            Self::write_branch_summary(conn, space_id, model, key, prior, summary),
+        )
+        .await
     }
 
     /// The writes [`Self::commit_branch_summary`] makes inside its transaction.
@@ -516,20 +508,19 @@ impl Inner {
             conn,
             &db::ActionEntry {
                 id: action_id.clone(),
-                space_id: space_id.to_string(),
-                participant_id: db::SYSTEM_PARTICIPANT_ID.to_string(),
                 item_id,
                 supersedes_action_id: supersedes,
-                action_type: "checkpoint".to_string(),
-                status: "complete".to_string(),
                 intent: Some(db::BRANCH_SUMMARY_INTENT.to_string()),
-                model: Some(model.to_string()),
-                input_tokens: None,
-                output_tokens: None,
-                credits_consumed: None,
-                truncated: false,
-                resumable: false,
-                created_at: now_ms(),
+                generation: Some(db::Generation {
+                    model: model.to_string(),
+                    ..db::Generation::default()
+                }),
+                ..db::ActionEntry::new(
+                    crate::ActionType::Checkpoint,
+                    space_id.to_string(),
+                    db::SYSTEM_PARTICIPANT_ID.to_string(),
+                    now_ms(),
+                )
             },
         )
         .await?;

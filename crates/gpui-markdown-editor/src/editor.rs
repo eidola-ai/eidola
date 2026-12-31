@@ -26,11 +26,12 @@ use gpui::{
 };
 
 use crate::accessibility::Accessibility;
+use crate::edits::Replaced;
 use crate::element::{BlockElement, LaidOutBlock};
 use crate::event::{EditorEvent, MarkdownEditorEvent};
 use crate::formatting::InlineFormat;
 use crate::parser::parse;
-use crate::render::{render, render_readonly};
+use crate::render::{FrontMatter, render, render_readonly};
 use crate::render_spec::RenderSpec;
 use crate::state::{EditorState, Selection};
 use crate::style::MarkdownStyle;
@@ -370,7 +371,7 @@ pub struct MarkdownEditorState {
     /// concerned. Synced from the element's prop each frame, like `disabled`.
     pub(crate) fragment: Option<Range<usize>>,
     /// Host callback invoked when the user clicks a rendered embed block
-    /// (see [`crate::embed`]) — the wave-2 click-to-navigate seam. Synced
+    /// (see [`crate::embed`]) — the click-to-navigate seam. Synced
     /// from the element's `.on_embed_click(..)` prop each frame; the editor
     /// only reports the ordinal, never interprets it.
     pub(crate) on_embed_click: Option<EmbedClickHandler>,
@@ -435,12 +436,9 @@ pub struct MarkdownEditorState {
     /// composition that ends with no `Change` strands a host that skips
     /// `Change` while [`Self::is_composing`] is true.
     marked_range: Option<Range<usize>>,
-    /// Per-block horizontal scroll offset (positive = content scrolled
-    /// left under the visible band). Keyed by block index; entries
-    /// persist across re-renders so a user's scroll position survives
-    /// re-shape. Stale entries (block index no longer present in this
-    /// frame's spec) are harmless — they're simply not read.
-    code_block_scrolls: HashMap<usize, Pixels>,
+    /// How far each code block or table that is wider than the page has been
+    /// scrolled.
+    horizontal_scrolls: HorizontalScrolls,
     /// Persistent "intended visual column" for consecutive Up / Down
     /// arrow presses. When the user crosses a short row (or one that
     /// wraps at a different column), the cursor's source-byte column
@@ -481,12 +479,8 @@ pub struct MarkdownEditorState {
     /// so a table broken by one event keeps its line structure across
     /// the following events while the user repairs it in place.
     table_guard: update::TableGuard,
-    /// The directory a relative image destination resolves against — the
-    /// folder of the file this buffer was opened from. `None` (the default)
-    /// keeps a relative destination an embedded-asset path. Host-supplied
-    /// render-time state, like the embed map: see
-    /// [`set_image_base_dir`](Self::set_image_base_dir).
-    pub(crate) image_base_dir: Option<std::path::PathBuf>,
+    /// See [`set_image_policy`](Self::set_image_policy).
+    pub(crate) image_policy: crate::image::ImagePolicy,
     /// Focus/blur observers that translate gpui focus transitions into
     /// outward [`MarkdownEditorEvent::Focus`]/[`Blur`](MarkdownEditorEvent::Blur).
     /// Held so they live as long as the entity.
@@ -570,14 +564,14 @@ impl MarkdownEditorState {
             frame_input_handler_set: false,
             was_focused: false,
             marked_range: None,
-            code_block_scrolls: HashMap::new(),
+            horizontal_scrolls: HorizontalScrolls::default(),
             intended_x: None,
             wrap_affinity: WrapAffinity::Downstream,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             coalesce_anchor: None,
             table_guard: update::TableGuard::default(),
-            image_base_dir: None,
+            image_policy: crate::image::ImagePolicy::default(),
             _focus_subscriptions,
         }
     }
@@ -668,17 +662,17 @@ impl MarkdownEditorState {
             .find(|b| b.embed_ordinal == Some(ordinal))?;
         let content = block.embed_content.as_ref()?;
         let pieces = content
-            .pieces
+            .texts
             .iter()
             .map(|(text, origin)| (text.to_string(), origin.x.as_f32(), origin.y.as_f32()))
             .collect();
         Some((
             pieces,
             EmbedChromeCounts {
-                code_panels: content.code_panels.len(),
-                math: content.math_origins.len(),
-                rules: content.rules.len(),
-                bars: content.bars.len(),
+                code_panels: content.code_panels,
+                math: content.math,
+                rules: content.rules,
+                bars: content.bars,
             },
         ))
     }
@@ -754,27 +748,14 @@ impl MarkdownEditorState {
     /// one back to where it came from. A no-op when the text is the same.
     pub fn sync_value(&mut self, markdown: impl Into<String>, cx: &mut Context<Self>) {
         let markdown = markdown.into();
-        let old = &self.state.markdown;
-        if *old == markdown {
+        if self.state.markdown == markdown {
             return;
         }
-        let shared = |a: &mut dyn Iterator<Item = (char, char)>| {
-            a.take_while(|(x, y)| x == y)
-                .map(|(x, _)| x.len_utf8())
-                .sum::<usize>()
-        };
-        let prefix = shared(&mut old.chars().zip(markdown.chars()));
-        let suffix = shared(
-            &mut old[prefix..]
-                .chars()
-                .rev()
-                .zip(markdown[prefix..].chars().rev()),
-        );
-        let (old_end, new_end) = (old.len() - suffix, markdown.len() - suffix);
+        let edit = Replaced::latest(&self.state.markdown, &markdown);
         let moved = |offset: usize| match offset {
-            o if o <= prefix => o,
-            o if o >= old_end => o - old_end + new_end,
-            _ => new_end,
+            o if o <= edit.old.start => o,
+            o if o >= edit.old.end => o - edit.old.end + edit.new.end,
+            _ => edit.new.end,
         };
         let selection = match self.state.selection {
             Selection::Cursor(p) => Selection::Cursor(moved(p)),
@@ -813,20 +794,17 @@ impl MarkdownEditorState {
         }
     }
 
-    /// Set the directory a relative image destination (`![](fig.png)`)
-    /// resolves against — a host editing a file on disk passes the file's
-    /// parent so images beside the document load. Render-time state: the
-    /// buffer is untouched, so no [`MarkdownEditorEvent::Change`] is emitted.
-    pub fn set_image_base_dir(&mut self, dir: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
-        if self.image_base_dir != dir {
-            self.image_base_dir = dir;
-            cx.notify();
-        }
+    /// Say which images the document may load: only the app's own until the
+    /// host sets otherwise (see [`crate::image::ImagePolicy`]). Render-time
+    /// state: the buffer is untouched, so no [`MarkdownEditorEvent::Change`]
+    /// is emitted.
+    pub fn set_image_policy(&mut self, policy: crate::image::ImagePolicy, cx: &mut Context<Self>) {
+        self.image_policy = policy;
+        cx.notify();
     }
 
-    /// The directory relative image destinations resolve against, if any.
-    pub fn image_base_dir(&self) -> Option<&std::path::Path> {
-        self.image_base_dir.as_deref()
+    pub fn image_policy(&self) -> &crate::image::ImagePolicy {
+        &self.image_policy
     }
 
     /// Clear the buffer. Convenience for `set_value("")`.
@@ -1072,15 +1050,21 @@ impl MarkdownEditorState {
         self.extend_selection_to(offset, cx);
     }
 
-    pub(crate) fn code_block_scroll(&self, block_index: usize) -> Pixels {
-        self.code_block_scrolls
-            .get(&block_index)
-            .copied()
-            .unwrap_or(px(0.0))
+    /// The horizontal scroll of the block starting at `block_start` in the
+    /// document last rendered (positive = content scrolled left under the
+    /// visible band).
+    pub(crate) fn horizontal_scroll(&self, block_start: usize) -> Pixels {
+        self.horizontal_scrolls
+            .by_start
+            .get(&block_start)
+            .map_or(px(0.0), |(_, offset)| *offset)
     }
 
-    pub(crate) fn set_code_block_scroll(&mut self, block_index: usize, offset: Pixels) {
-        self.code_block_scrolls.insert(block_index, offset);
+    /// Scroll the block at `block`, in the document last rendered.
+    pub(crate) fn set_horizontal_scroll(&mut self, block: &Range<usize>, offset: Pixels) {
+        self.horizontal_scrolls
+            .by_start
+            .insert(block.start, (block.end, offset));
     }
 
     /// This block's horizontal scroll, for tests reaching in from outside the
@@ -1088,8 +1072,8 @@ impl MarkdownEditorState {
     /// its own crate. The diagnostic idiom `debug_line_*_geometry` already
     /// takes.
     #[doc(hidden)]
-    pub fn code_block_scroll_for_test(&self, block_index: usize) -> f32 {
-        self.code_block_scroll(block_index).into()
+    pub fn horizontal_scroll_for_test(&self, block_start: usize) -> f32 {
+        self.horizontal_scroll(block_start).into()
     }
 
     pub fn render_spec(&self) -> RenderSpec {
@@ -1104,11 +1088,12 @@ impl MarkdownEditorState {
         // pixel-identical to a clean rendered reply (used by the space view to
         // render every transcript post through the same editor as the composer).
         if self.disabled {
-            let mut spec = render_readonly(&self.state, tree, &self.embeds);
-            if self.hide_frontmatter {
-                crate::render::hide_frontmatter(&mut spec, &self.state.markdown);
-            }
-            spec
+            let front_matter = if self.hide_frontmatter {
+                FrontMatter::Hide
+            } else {
+                FrontMatter::Show
+            };
+            render_readonly(&self.state, tree, &self.embeds, front_matter)
         } else {
             render(&self.state, tree, &self.embeds)
         }
@@ -1210,15 +1195,15 @@ impl MarkdownEditorState {
         let Some((block, target)) = self.horizontal_reveal_for_range(range) else {
             return false;
         };
-        self.set_code_block_scroll(block, target);
+        self.set_horizontal_scroll(&block, target);
         cx.notify();
         true
     }
 
-    /// The block index and the scroll it would take to bring `range` into that
+    /// The range of a block and the scroll it would take to bring `range` into that
     /// block's horizontal viewport, or `None` when there is nothing to do —
     /// the block wraps, has not painted, or already shows the span.
-    fn horizontal_reveal_for_range(&self, range: &Range<usize>) -> Option<(usize, Pixels)> {
+    fn horizontal_reveal_for_range(&self, range: &Range<usize>) -> Option<(Range<usize>, Pixels)> {
         let mut keys: Vec<usize> = self.last_blocks.keys().copied().collect();
         keys.sort_unstable();
         for k in keys {
@@ -1269,7 +1254,7 @@ impl MarkdownEditorState {
                 return None;
             };
             let target = target.clamp(px(0.0), band.max_scroll);
-            return (target != band.scroll_x).then_some((k, target));
+            return (target != band.scroll_x).then_some((laid_out.source_range.clone(), target));
         }
         None
     }
@@ -2169,7 +2154,7 @@ impl MarkdownEditorState {
         cx: &mut Context<Self>,
     ) {
         // A click on a rendered embed block invokes the host's callback (the
-        // wave-2 click-to-navigate seam). The click still places the caret
+        // click-to-navigate seam). The click still places the caret
         // through the normal path below — the snap machinery resolves it to
         // the marker's edge, since the interior is forbidden.
         if let Some(ordinal) = self.embed_ordinal_at_position(event.position)
@@ -2950,6 +2935,44 @@ impl MarkdownEditor {
     }
 }
 
+/// How far blocks are scrolled, by where each starts in `text`: its end there,
+/// and the offset.
+#[derive(Default)]
+struct HorizontalScrolls {
+    text: std::sync::Arc<str>,
+    by_start: HashMap<usize, (usize, Pixels)>,
+}
+
+impl HorizontalScrolls {
+    /// Read the ranges against `text` from here on: each offset goes with its
+    /// block, and one whose block was replaced is dropped.
+    fn follow(&mut self, text: &std::sync::Arc<str>) {
+        if !self.by_start.is_empty() && self.text != *text {
+            let edit = Replaced::earliest(&self.text, text);
+            let grown = |end: usize| (end + edit.new.len()).saturating_sub(edit.old.len());
+            self.by_start = std::mem::take(&mut self.by_start)
+                .into_iter()
+                .filter_map(|(start, (end, offset))| {
+                    // Where the same words are still in the same place, the
+                    // block is there, whatever a copy of it nearby suggests.
+                    let was = self.text.get(start..end);
+                    if was.is_some() && was == text.get(start..end) {
+                        return Some((start, (end, offset)));
+                    }
+                    let now = edit.moved_block(&(start..end))?;
+                    let end = if edit.old.start >= end {
+                        end
+                    } else {
+                        grown(end)
+                    };
+                    Some((now, (end, offset)))
+                })
+                .collect();
+        }
+        self.text = text.clone();
+    }
+}
+
 impl RenderOnce for MarkdownEditor {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         // Per-frame reset + sync the disabled prop onto the state (so the
@@ -3000,6 +3023,8 @@ impl RenderOnce for MarkdownEditor {
             .retain_blocks(&spec.blocks);
         // One copy of the document per frame, which every block shares.
         let source: std::sync::Arc<str> = self.state.read(cx).state.markdown.as_str().into();
+        self.state
+            .update(cx, |st, _| st.horizontal_scrolls.follow(&source));
         let state = self.state.clone();
         let disabled = self.disabled;
 

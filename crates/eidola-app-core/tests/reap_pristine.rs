@@ -76,7 +76,7 @@ fn owned_agent(core: &AppCore, space_id: &str) -> String {
         .expect("roster");
     members
         .into_iter()
-        .find(|p| p.source == "owned")
+        .find(|p| p.source == eidola_app_core::ParticipantSource::Owned)
         .expect("the default template owns an agent")
         .id
 }
@@ -661,7 +661,7 @@ const STAMP_LEDGER: &[(&str, &str)] = &[
     ),
     ("ensure_space_participant", "stamps before the write"),
     (
-        "update_space_participant_override_if",
+        "update_space_participant_override",
         "stamps before the write",
     ),
     ("leave_space_participant", "stamps before the write"),

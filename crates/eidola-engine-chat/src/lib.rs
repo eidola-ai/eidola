@@ -43,6 +43,8 @@
 //! generated ids themselves.
 
 pub mod args;
+#[cfg(test)]
+mod cpu_time;
 pub mod deepseek;
 pub mod error;
 pub mod format;

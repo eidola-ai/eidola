@@ -43,6 +43,7 @@ pub mod proxy_settings;
 pub mod record;
 pub use eidola_gui_common::scrollbar;
 pub mod settings;
+mod settings_kit;
 pub mod solar;
 pub use eidola_gui_common::space;
 pub use eidola_gui_common::space_view;

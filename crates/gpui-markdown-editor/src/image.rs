@@ -68,51 +68,40 @@ impl LoadedImage {
     }
 }
 
-/// Which image sources [`load`] may resolve: a host-set gpui global,
-/// [`ImageSources::Any`] when unset.
+/// Which images an editor may load, set on it by the host
+/// ([`MarkdownEditorState::set_image_policy`](crate::MarkdownEditorState::set_image_policy)).
 ///
 /// The destination of `![alt](url)` is chosen by whoever wrote the
 /// markdown, and a host that renders text it did not write (a model's
-/// reply, a pasted document) hands that author a fetch of their choosing:
-/// a remote URL is a request whose path can carry anything the author
-/// could see, and a local path is a read of a file of their choosing.
-/// Such a host sets [`ImageSources::EmbeddedOnly`]; a refused source
-/// takes the [`LoadedImage::Failed`] path, so its markdown stays visible
-/// rather than silently vanishing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ImageSources {
-    /// `http(s)`, embedded assets, and filesystem paths (`file://`,
-    /// absolute, or beside the document) through the host's
-    /// [`ImageFiles`].
+/// reply, a pasted document) would hand that author a fetch of their
+/// choosing: a remote URL is a request whose path can carry anything the
+/// author could see, and a local path is a read of a file of their
+/// choosing. So an editor starts closed, and a host opens it for text it
+/// means to follow. A refused source takes the [`LoadedImage::Failed`]
+/// path: its markdown stays visible rather than silently vanishing.
+#[derive(Clone, Debug, Default)]
+pub enum ImagePolicy {
+    /// Only the app's own `AssetSource` (relative paths).
     #[default]
-    Any,
-    /// Only the host's own `AssetSource` (relative paths).
     EmbeddedOnly,
+    /// `http(s)`, embedded assets, and filesystem paths (`file://`,
+    /// absolute, or beside the document).
+    Open {
+        /// The directory a relative destination (`![](fig.png)`) resolves
+        /// against: the folder of a document opened from disk. `None`
+        /// leaves it an embedded asset.
+        base_dir: Option<PathBuf>,
+        read_file: ReadImage,
+    },
 }
 
-impl gpui::Global for ImageSources {}
-
-/// How the host reads an image file the markdown names: a gpui global
-/// called with the resolved path from [`load`], answering as `load` does.
+/// Reads an image file the markdown names, given its resolved path, and
+/// answers as [`load`] does.
 ///
 /// The editor does no filesystem I/O of its own, and gpui's own loader
 /// reads a path whole, whatever it names (`/dev/zero` never ends, and a
-/// FIFO blocks in `open`). So a path is only read by a host that installs
-/// a reader it trusts to bound that; without one, a file image fails and
-/// its markdown stays visible.
-#[derive(Clone, Copy)]
-pub struct ImageFiles(pub fn(&Arc<Path>, &mut Window, &mut App) -> LoadedImage);
-
-impl gpui::Global for ImageFiles {}
-
-impl ImageSources {
-    fn allows(self, resource: &Resource) -> bool {
-        match self {
-            ImageSources::Any => true,
-            ImageSources::EmbeddedOnly => matches!(resource, Resource::Embedded(_)),
-        }
-    }
-}
+/// FIFO blocks in `open`). The host's reader is trusted to bound that.
+pub type ReadImage = fn(&Arc<Path>, &mut Window, &mut App) -> LoadedImage;
 
 /// Resolve `dest_url` through gpui's image cache. Kicks off an
 /// asynchronous load the first time the URL is seen; subsequent
@@ -124,34 +113,37 @@ impl ImageSources {
 /// `dest_url` is classified into a [`Resource`]:
 ///
 /// * `http://…` / `https://…` — fetched via the asset HTTP client.
-/// * `file://…` and absolute filesystem paths — read by the host's
-///   [`ImageFiles`], if it installed one.
-/// * A relative path, when the editor has a `base_dir` (a document
-///   opened from disk — see `MarkdownEditorState::set_image_base_dir`)
-///   — joined onto it and read the same way, so
-///   `![](assets/fig.png)` beside a note finds the file the way every
-///   other markdown viewer does. Percent-escapes are decoded first
+/// * `file://…` and absolute filesystem paths — read by the policy's
+///   [`ReadImage`].
+/// * A relative path, when the policy has a `base_dir` — joined onto it
+///   and read the same way, so `![](assets/fig.png)` beside a note finds
+///   the file the way every other markdown viewer does. Percent-escapes are decoded first
 ///   (`my%20figure.png`), since a link destination cannot carry a raw
 ///   space.
 /// * Anything else — treated as an embedded asset path. Hosting
 ///   applications can ship their own embedded asset source via
 ///   `gpui::AssetSource` to resolve these.
+///
+/// Only an [`ImagePolicy::Open`] policy lets the first three through. The
+/// check comes before the cache, which every editor in the app shares.
 pub fn load(
     dest_url: &str,
-    base_dir: Option<&Path>,
+    policy: &ImagePolicy,
     window: &mut Window,
     cx: &mut App,
 ) -> LoadedImage {
+    let (base_dir, open) = match policy {
+        ImagePolicy::EmbeddedOnly => (None, None),
+        ImagePolicy::Open {
+            base_dir,
+            read_file,
+        } => (base_dir.as_deref(), Some(read_file)),
+    };
     let resource = make_resource(dest_url, base_dir);
-    let policy = cx.try_global::<ImageSources>().copied().unwrap_or_default();
-    if !policy.allows(&resource) {
-        return LoadedImage::Failed;
-    }
-    if let Resource::Path(path) = &resource {
-        return match cx.try_global::<ImageFiles>().copied() {
-            Some(ImageFiles(read)) => read(path, window, cx),
-            None => LoadedImage::Failed,
-        };
+    match (&resource, open) {
+        (Resource::Embedded(_), _) | (Resource::Uri(_), Some(_)) => {}
+        (Resource::Path(path), Some(read)) => return read(path, window, cx),
+        (Resource::Uri(_) | Resource::Path(_), None) => return LoadedImage::Failed,
     }
     match window.use_asset::<ImgResourceLoader>(&resource, cx) {
         Some(Ok(data)) => LoadedImage::Loaded(data),
@@ -393,130 +385,98 @@ mod tests {
         assert_eq!(fit.size.height, px(25.0));
     }
 
-    #[test]
-    fn embedded_only_refuses_every_source_the_markdown_author_picks() {
-        for url in [
-            "https://example.com/x.png?q=secret",
-            "http://127.0.0.1:8765/x.png",
-            "file:///dev/zero",
-            "/dev/zero",
-            "/tmp/pipe.fifo",
-        ] {
-            let resource = make_resource(url, None);
-            assert!(
-                !ImageSources::EmbeddedOnly.allows(&resource),
-                "{url} must be refused under EmbeddedOnly"
-            );
-            assert!(ImageSources::Any.allows(&resource), "{url} under Any");
-        }
-    }
-
-    #[test]
-    fn embedded_only_keeps_the_hosts_own_assets() {
-        for url in [
-            "icons/logo.png",
-            "images/x.svg",
-            "HTTPS://upper-case-is-not-a-scheme",
-        ] {
-            let resource = make_resource(url, None);
-            assert!(matches!(resource, Resource::Embedded(_)), "{url}");
-            assert!(ImageSources::EmbeddedOnly.allows(&resource), "{url}");
-        }
-    }
-
-    /// `load` asks the host's globals before it starts anything: under
-    /// `EmbeddedOnly` a path the markdown names is refused on the first
-    /// frame; under `Any` it goes to the host's file reader, resolved
-    /// against the document's folder, and with no reader it fails.
-    #[gpui::test]
-    fn a_path_goes_only_to_the_hosts_file_reader(cx: &mut gpui::TestAppContext) {
-        let cx = cx.add_empty_window();
-        let base = PathBuf::from("/notes/today");
-        let ask =
-            |url: &str, policy: ImageSources, reader: bool, cx: &mut gpui::VisualTestContext| {
-                let out = std::rc::Rc::new(std::cell::Cell::new(None));
-                let probe = ImageProbe {
-                    url: url.to_string(),
-                    base_dir: base.clone(),
-                    policy,
-                    reader,
-                    refused: out.clone(),
-                };
-                cx.draw(
-                    gpui::point(gpui::px(0.), gpui::px(0.)),
-                    gpui::size(gpui::px(10.), gpui::px(10.)),
-                    |_, cx| {
-                        use gpui::{AppContext as _, ParentElement as _};
-                        gpui::div().child(cx.new(|_| probe))
-                    },
-                );
-                out.get().expect("the probe rendered")
-            };
-
-        READ.with(|r| r.borrow_mut().clear());
-        assert!(
-            ask("fig.png", ImageSources::Any, false, cx),
-            "a path loaded with no reader installed"
-        );
-        assert!(
-            ask("/abs/fig.png", ImageSources::EmbeddedOnly, true, cx),
-            "an absolute path resolved under EmbeddedOnly"
-        );
-        assert!(READ.with(|r| r.borrow().is_empty()), "nothing was read");
-
-        assert!(
-            !ask("/abs/fig.png", ImageSources::Any, true, cx),
-            "the reader's answer stands"
-        );
-        ask("assets/my%20fig.png", ImageSources::Any, true, cx);
-        assert_eq!(
-            READ.with(|r| r.borrow().clone()),
-            [
-                PathBuf::from("/abs/fig.png"),
-                PathBuf::from("/notes/today/assets/my fig.png")
-            ]
-        );
+    fn recording_reader(path: &Arc<Path>, _: &mut Window, _: &mut App) -> LoadedImage {
+        READ.with(|r| r.borrow_mut().push(path.to_path_buf()));
+        LoadedImage::Loading
     }
 
     thread_local! {
         static READ: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    fn recording_reader(path: &Arc<Path>, _: &mut Window, _: &mut App) -> LoadedImage {
-        READ.with(|r| r.borrow_mut().push(path.to_path_buf()));
-        LoadedImage::Loading
-    }
-
-    /// A view that asks `load` for one image on its first frame — the asset
-    /// cache answers only inside a rendering view — and records whether the
-    /// answer was a refusal. A reader, once installed, stays installed.
-    struct ImageProbe {
-        url: String,
-        base_dir: PathBuf,
-        policy: ImageSources,
-        reader: bool,
-        refused: std::rc::Rc<std::cell::Cell<Option<bool>>>,
-    }
-
-    impl gpui::Render for ImageProbe {
-        fn render(
-            &mut self,
-            window: &mut Window,
-            cx: &mut gpui::Context<Self>,
-        ) -> impl gpui::IntoElement {
-            cx.set_global(self.policy);
-            if self.reader {
-                cx.set_global(ImageFiles(recording_reader));
-            }
-            let loaded = load(&self.url, Some(&self.base_dir), window, cx);
-            self.refused
-                .set(Some(matches!(loaded, LoadedImage::Failed)));
-            gpui::div()
+    /// Whether [`load`] refuses each of `urls` on the first frame. The asset
+    /// cache answers only inside a rendering view.
+    fn refused(urls: &[&str], policy: ImagePolicy, cx: &mut gpui::VisualTestContext) -> Vec<bool> {
+        struct Probe {
+            urls: Vec<String>,
+            policy: ImagePolicy,
+            refused: std::rc::Rc<std::cell::RefCell<Vec<bool>>>,
         }
+
+        impl gpui::Render for Probe {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                *self.refused.borrow_mut() = self
+                    .urls
+                    .iter()
+                    .map(|url| load(url, &self.policy, window, cx).is_failed())
+                    .collect();
+                gpui::div()
+            }
+        }
+
+        let out = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let probe = Probe {
+            urls: urls.iter().map(|url| url.to_string()).collect(),
+            policy,
+            refused: out.clone(),
+        };
+        cx.draw(
+            gpui::point(px(0.), px(0.)),
+            size(px(10.), px(10.)),
+            |_, cx| {
+                use gpui::{AppContext as _, ParentElement as _};
+                gpui::div().child(cx.new(|_| probe))
+            },
+        );
+        out.take()
     }
 
-    #[test]
-    fn unset_policy_is_any() {
-        assert_eq!(ImageSources::default(), ImageSources::Any);
+    #[gpui::test]
+    fn an_editor_loads_only_the_apps_own_images_unless_told(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let chosen_by_the_author = [
+            "https://example.com/x.png?q=secret",
+            "http://127.0.0.1:8765/x.png",
+            "file:///dev/zero",
+            "/dev/zero",
+            "/tmp/pipe.fifo",
+        ];
+        assert_eq!(
+            refused(&chosen_by_the_author, ImagePolicy::default(), cx),
+            [true; 5]
+        );
+        assert_eq!(
+            refused(
+                &["icons/logo.png", "images/x.svg"],
+                ImagePolicy::default(),
+                cx
+            ),
+            [false; 2]
+        );
+    }
+
+    #[gpui::test]
+    fn an_open_policy_reads_paths_with_the_hosts_reader(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let policy = ImagePolicy::Open {
+            base_dir: Some("/notes/today".into()),
+            read_file: recording_reader,
+        };
+        assert_eq!(
+            refused(&["/abs/fig.png", "assets/my%20fig.png"], policy, cx),
+            [false; 2],
+            "the reader's answer stands"
+        );
+        assert_eq!(
+            READ.take(),
+            [
+                PathBuf::from("/abs/fig.png"),
+                PathBuf::from("/notes/today/assets/my fig.png")
+            ]
+        );
     }
 }

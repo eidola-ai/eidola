@@ -264,7 +264,7 @@ fn a_wide_code_block_reveals_an_offset_outside_its_clip(cx: &mut TestAppContext)
 
     let (mut vcx, editor) = open_readonly_editor(cx, &markdown);
     assert_eq!(
-        editor.read_with(&vcx, |e, _| e.code_block_scroll_for_test(0)),
+        editor.read_with(&vcx, |e, _| e.horizontal_scroll_for_test(0)),
         0.0,
         "the block starts unscrolled"
     );
@@ -276,7 +276,7 @@ fn a_wide_code_block_reveals_an_offset_outside_its_clip(cx: &mut TestAppContext)
     });
     assert!(!moved, "an offset in plain view is already revealed");
     assert_eq!(
-        editor.read_with(&vcx, |e, _| e.code_block_scroll_for_test(0)),
+        editor.read_with(&vcx, |e, _| e.horizontal_scroll_for_test(0)),
         0.0,
         "…and the band did not move for it"
     );
@@ -286,7 +286,7 @@ fn a_wide_code_block_reveals_an_offset_outside_its_clip(cx: &mut TestAppContext)
         e.reveal_range_horizontally(&(far..far + 7), cx)
     });
     assert!(moved, "the offset past the right edge needed revealing");
-    let scrolled = editor.read_with(&vcx, |e, _| e.code_block_scroll_for_test(0));
+    let scrolled = editor.read_with(&vcx, |e, _| e.horizontal_scroll_for_test(0));
     assert!(
         scrolled > 0.0,
         "the block scrolled to reach it (offset {scrolled})"
@@ -300,10 +300,54 @@ fn a_wide_code_block_reveals_an_offset_outside_its_clip(cx: &mut TestAppContext)
     });
     assert!(!again, "the revealed offset is now inside the band");
     assert_eq!(
-        editor.read_with(&vcx, |e, _| e.code_block_scroll_for_test(0)),
+        editor.read_with(&vcx, |e, _| e.horizontal_scroll_for_test(0)),
         scrolled,
         "…and nothing moved again"
     );
+}
+
+/// The scroll belongs to the block, wherever the document's other blocks put
+/// it, and not to whichever block comes to stand in its place.
+#[gpui::test]
+fn a_blocks_horizontal_scroll_goes_where_the_block_goes(cx: &mut TestAppContext) {
+    let code = |word: &str| format!("```\n{}{word}\n```", "abcdefghij ".repeat(30));
+    let (first, second) = (code("kestrel"), code("merlin"));
+    let markdown = format!("{first}\n\n{second}");
+    let (mut vcx, editor) = open_readonly_editor(cx, &markdown);
+    let at = markdown.find("merlin").unwrap();
+    editor.update(&mut vcx, |e, cx| {
+        assert!(e.reveal_range_horizontally(&(at..at + 6), cx));
+    });
+    vcx.run_until_parked();
+    let start = markdown.rfind("```\nabc").unwrap();
+    let scrolled = editor.read_with(&vcx, |e, _| e.horizontal_scroll_for_test(start));
+    assert!(scrolled > 0.0);
+
+    // A paragraph goes in above both.
+    let with_intro = format!("An introduction.\n\n{markdown}");
+    editor.update(&mut vcx, |e, cx| e.set_value(with_intro.clone(), cx));
+    vcx.run_until_parked();
+    let intro = with_intro.len() - markdown.len();
+    editor.read_with(&vcx, |e, _| {
+        assert_eq!(e.horizontal_scroll_for_test(intro + start), scrolled);
+        assert_eq!(e.horizontal_scroll_for_test(intro), 0.0);
+    });
+
+    // The first block goes, and the second takes its place.
+    editor.update(&mut vcx, |e, cx| e.set_value(second.clone(), cx));
+    vcx.run_until_parked();
+    editor.read_with(&vcx, |e, _| {
+        assert_eq!(e.horizontal_scroll_for_test(0), scrolled);
+    });
+
+    // The scrolled block goes, and the first is where it always was.
+    editor.update(&mut vcx, |e, cx| e.set_value(markdown.clone(), cx));
+    vcx.run_until_parked();
+    editor.update(&mut vcx, |e, cx| e.set_value(first.clone(), cx));
+    vcx.run_until_parked();
+    editor.read_with(&vcx, |e, _| {
+        assert_eq!(e.horizontal_scroll_for_test(0), 0.0);
+    });
 }
 
 /// What has to end up inside the clip is the match's **last** glyph. A target
@@ -325,14 +369,14 @@ fn a_wide_code_block_reveals_the_whole_match_not_its_first_glyph(cx: &mut TestAp
         e.reveal_range_horizontally(&(far..far + 7), cx)
     });
     assert!(moved, "the short span was outside the clip");
-    let short_scroll = short.read_with(&short_cx, |e, _| e.code_block_scroll_for_test(0));
+    let short_scroll = short.read_with(&short_cx, |e, _| e.horizontal_scroll_for_test(0));
 
     let (mut long_cx, long) = open_readonly_editor(cx, &markdown);
     let moved = long.update(&mut long_cx, |e, cx| {
         e.reveal_range_horizontally(&(far..far + 25), cx)
     });
     assert!(moved, "the long span was outside the clip too");
-    let long_scroll = long.read_with(&long_cx, |e, _| e.code_block_scroll_for_test(0));
+    let long_scroll = long.read_with(&long_cx, |e, _| e.horizontal_scroll_for_test(0));
 
     assert!(
         long_scroll > short_scroll,
@@ -366,7 +410,7 @@ fn a_match_at_a_row_boundary_is_revealed_on_the_row_it_starts(cx: &mut TestAppCo
         "the match begins its own row at the content edge — it is already in view"
     );
     assert_eq!(
-        editor.read_with(&vcx, |e, _| e.code_block_scroll_for_test(0)),
+        editor.read_with(&vcx, |e, _| e.horizontal_scroll_for_test(0)),
         0.0,
         "…so the block never scrolled to the previous row's far end"
     );
@@ -545,7 +589,12 @@ fn a_loose_task_item_is_a_task() {
         .collect();
     assert_eq!(tasks, vec![Some(false), Some(true)]);
     // …and its `[ ] ` bytes are the checkbox, not text.
-    let spec = gpui_markdown_editor::render::render_readonly(&state, &tree, &EmbedMap::default());
+    let spec = gpui_markdown_editor::render::render_readonly(
+        &state,
+        &tree,
+        &EmbedMap::default(),
+        gpui_markdown_editor::render::FrontMatter::Show,
+    );
     let one = markdown.find("one").unwrap();
     let block = spec
         .blocks
@@ -554,4 +603,37 @@ fn a_loose_task_item_is_a_task() {
         .expect("the item's block");
     let bracket = markdown.find("[ ]").unwrap();
     assert!(block.has_hidden_range(bracket..bracket + 4), "{block:?}");
+}
+
+#[gpui::test]
+fn a_block_stays_scrolled_as_its_end_moves_and_beside_a_copy(cx: &mut TestAppContext) {
+    let wide = format!("```\n{}kestrel\n", "abcdefghij ".repeat(30));
+    let open = format!("{wide}abc");
+    let (mut vcx, editor) = open_readonly_editor(cx, &open);
+    let at = open.find("kestrel").unwrap();
+    editor.update(&mut vcx, |e, cx| {
+        assert!(e.reveal_range_horizontally(&(at..at + 7), cx));
+    });
+    vcx.run_until_parked();
+    let scrolled = editor.read_with(&vcx, |e, _| e.horizontal_scroll_for_test(0));
+    assert!(scrolled > 0.0);
+
+    // The unclosed block grows at its end, and is then cut back past where
+    // it used to end.
+    let closed = format!("{wide}```");
+    for text in [format!("{open}def"), wide.clone(), closed.clone()] {
+        editor.update(&mut vcx, |e, cx| e.set_value(text.clone(), cx));
+        vcx.run_until_parked();
+        let now = editor.read_with(&vcx, |e, _| e.horizontal_scroll_for_test(0));
+        assert_eq!(now, scrolled, "after {:?}", &text[wide.len()..]);
+    }
+
+    editor.update(&mut vcx, |e, cx| {
+        e.set_value(format!("{closed}\n\n{closed}"), cx)
+    });
+    vcx.run_until_parked();
+    editor.read_with(&vcx, |e, _| {
+        assert_eq!(e.horizontal_scroll_for_test(0), scrolled);
+        assert_eq!(e.horizontal_scroll_for_test(closed.len() + 2), 0.0);
+    });
 }

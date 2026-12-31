@@ -32,6 +32,7 @@ run ./scripts/test-check-rust-toolchain.sh
 run ./scripts/test-weights-hash.sh
 run ./scripts/test-platform-endorsements-drift.sh
 run python3 -I scripts/rebuild-platform-image/test_cvm.py
+run python3 -I scripts/test-update-llama-cpp.py
 
 # Image builds.
 run python3 -I scripts/check-containerfile-fetch.py

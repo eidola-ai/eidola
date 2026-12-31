@@ -120,8 +120,8 @@ tinfoil-verifier = { path = "../tinfoil-verifier", features = ["platform-endorse
 webpki-roots = "1"
 eidola-postgres = { path = "../eidola-postgres", features = ["test-support"] }
 eidola-schema = { path = "../eidola-schema" }
-# The same module, compiled into the crate's tests.
-eidola-common = { path = "../eidola-common", features = ["deployment", "catalog"] }
+# The same module, compiled into the crate's tests, and its fixtures.
+eidola-common = { path = "../eidola-common", features = ["deployment", "catalog", "test-fixtures"] }
 tinfoil-verifier = { path = "../tinfoil-verifier", features = ["platform-endorsements"] }
 # `InMemoryLogExporter`, for the tests of what reaches the vendor.
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }

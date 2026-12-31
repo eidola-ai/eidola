@@ -27,6 +27,7 @@ use eidola_app_core::{
 use gpui::{Context, Task};
 use tokio::sync::oneshot;
 
+use super::write_queue::{Landing, WriteQueue};
 use crate::bridge::bridge;
 use crate::loadable::Loadable;
 
@@ -63,12 +64,9 @@ pub struct BackendsStore {
     /// Refusals, typed, keyed by the control that made them. An operation's
     /// opening clears only its own key's.
     op_errors: HashMap<BackendOp, AppError>,
-    /// Transport writes, keyed by backend id and **chained** per key (the
-    /// `ProxyStore::start_op` rule): the pane offers the choice on every row
-    /// at once, so two rows' writes are independent, and two presses on one
-    /// row land in the order they were made.
-    transport_tasks: HashMap<String, (u64, Task<()>)>,
-    next_transport_gen: u64,
+    /// Transport writes, by backend id: the pane offers the choice on every row
+    /// at once.
+    transport_writes: WriteQueue<String>,
     /// One refusal per backend — **the typed error**, worded at render
     /// (`network_copy`), under the row it was about.
     transport_errors: HashMap<String, AppError>,
@@ -85,8 +83,7 @@ impl BackendsStore {
             task: None,
             op_tasks: HashMap::new(),
             op_errors: HashMap::new(),
-            transport_tasks: HashMap::new(),
-            next_transport_gen: 0,
+            transport_writes: WriteQueue::default(),
             transport_errors: HashMap::new(),
             transport_restore: HashMap::new(),
         }
@@ -104,8 +101,7 @@ impl BackendsStore {
             task: None,
             op_tasks: HashMap::new(),
             op_errors: HashMap::new(),
-            transport_tasks: HashMap::new(),
-            next_transport_gen: 0,
+            transport_writes: WriteQueue::default(),
             transport_errors: HashMap::new(),
             transport_restore: HashMap::new(),
         }
@@ -214,7 +210,7 @@ impl BackendsStore {
         let Some(core) = self.app_core.clone() else {
             return;
         };
-        if !self.transport_tasks.is_empty() {
+        if !self.transport_writes.is_empty() {
             return;
         }
         self.backends = std::mem::take(&mut self.backends).to_loading();
@@ -375,7 +371,7 @@ impl BackendsStore {
 
     /// Whether any transport write is still in flight.
     pub fn transport_writing(&self) -> bool {
-        !self.transport_tasks.is_empty()
+        !self.transport_writes.is_empty()
     }
 
     /// Test seam: stand a transport refusal under one row.
@@ -434,33 +430,25 @@ impl BackendsStore {
         if matches!(self.backends, Loadable::Loading) {
             self.backends = Loadable::NotLoaded;
         }
-        self.next_transport_gen += 1;
-        let generation = self.next_transport_gen;
-        let previous = self.transport_tasks.remove(&id).map(|(_, task)| task);
-        let key = id.clone();
         let edit = (setting.clone(), resolved);
-        let task = cx.spawn(async move |this, cx| {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            let write_id = key.clone();
-            let result = bridge(core, move |c| async move {
+        let key = id.clone();
+        let write_id = id.clone();
+        self.transport_writes.push(
+            id,
+            |this| &mut this.transport_writes,
+            cx,
+            bridge(core, move |c| async move {
                 c.set_backend_transport(write_id, setting).await
-            })
-            .await;
-            let _ = this.update(cx, |this, cx| {
-                let current = this.transport_tasks.get(&key).map(|(g, _)| *g) == Some(generation);
-                if current {
-                    this.transport_tasks.remove(&key);
-                }
+            }),
+            move |this, landing, result, cx| {
+                let current = landing == Landing::Current;
                 this.settle_transport(&key, edit, current, result);
-                if current && this.transport_tasks.is_empty() {
+                if current && this.transport_writes.is_empty() {
                     this.refresh(cx);
                 }
                 cx.notify();
-            });
-        });
-        self.transport_tasks.insert(id, (generation, task));
+            },
+        );
         cx.notify();
     }
 
