@@ -62,5 +62,9 @@ exit 37
         config["providers"]["eidola"]["settings"]["baseURL"],
         "http://127.0.0.1:11437/v1"
     );
+    assert_eq!(
+        config["providers"]["eidola"]["compatibility"],
+        serde_json::json!({ "supportsPromptCacheKey": true })
+    );
     assert_eq!(home.path().read_dir().unwrap().count(), 1);
 }

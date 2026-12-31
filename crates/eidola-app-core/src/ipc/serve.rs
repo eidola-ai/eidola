@@ -811,6 +811,9 @@ async fn answer(
         Call::ProxySetKeyFields(v) => {
             reply::<verb::ProxySetKeyFields>(core.set_proxy_key_strict_fields(v.id, v.strict).await)
         }
+        Call::ProxySetKeyCache(v) => reply::<verb::ProxySetKeyCache>(
+            core.set_proxy_key_auto_prompt_cache(v.id, v.auto).await,
+        ),
         Call::BackendList(_) => {
             let backends = core.list_backends().await;
             reply::<verb::BackendList>(backends.map(|backends| BackendListResult { backends }))

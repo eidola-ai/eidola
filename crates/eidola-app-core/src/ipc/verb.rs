@@ -241,6 +241,10 @@ verbs! {
     #[serde(deny_unknown_fields)]
     ProxySetKeyFields { id: String, strict: bool } = "proxy.set_key_fields" -> bool;
 
+    /// `AppCore::set_proxy_key_auto_prompt_cache`.
+    #[serde(deny_unknown_fields)]
+    ProxySetKeyCache { id: String, auto: bool } = "proxy.set_key_cache" -> bool;
+
     /// `AppCore::list_backends`.
     BackendList {} = "backend.list" -> BackendListResult;
 

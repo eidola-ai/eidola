@@ -26,8 +26,10 @@ Open **Settings → Proxy** in the desktop app:
 Coding agents and similar tools resend a long, growing conversation on every request. For Eidola models whose engines keep a prefix cache, the proxy lets those requests reuse the work already done on their earlier turns, which makes them faster and cheaper:
 
 - **A tool that names a cache** with OpenAI's `prompt_cache_key` field is cached automatically. Eidola never sends the tool's value: it keeps a random key of its own for each tool, model, cache name and way a prompt begins, holds it only in memory, and replaces it on the same schedule as your conversations' keys.
-- **A tool that names none** is cached only if you turn on **Cache automatically** for its key in **Settings → Proxy**. Its requests are then grouped by how each prompt begins.
+- **A tool that names none** is cached only if you turn on **Cache automatically** for its key in **Settings → Proxy**, or run `eidola proxy key cache <id> auto` (`named` turns it off again; `eidola proxy key list` shows each key's ID and setting). Its requests are then grouped by how each prompt begins.
 - A request that repeats what an earlier one sent is priced at the model's cached rate for that part, as your own conversations are.
+
+`eidola launch opencode` has OpenCode name a cache for each session, so a launched agent is cached without that setting.
 
 Requests under one key can be linked to each other by the server that answers them, just as one conversation's turns can ([Privacy guarantees](../privacy-guarantees.md)).
 

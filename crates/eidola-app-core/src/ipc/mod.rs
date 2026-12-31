@@ -1472,6 +1472,10 @@ mod tests {
                 id: "k".into(),
                 strict: true,
             }),
+            Call::from(verb::ProxySetKeyCache {
+                id: "k".into(),
+                auto: true,
+            }),
             Call::from(verb::BackendList {}),
             Call::from(verb::BackendSetEnabled {
                 id: "eidola".into(),
