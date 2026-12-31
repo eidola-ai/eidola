@@ -930,6 +930,7 @@ pub fn arguments_object(params: impl IntoIterator<Item = (String, Json)>) -> Jso
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cpu_time;
 
     fn conv(raw: &str, t: &str) -> String {
         json::dumps_default(&convert_parameter_sglang(raw, t))
@@ -1294,39 +1295,37 @@ mod tests {
             let next = i + 1;
             format!(r##"{{"anyOf":[{{"$ref":"#/$defs/D{next}"}},{{"$ref":"#/$defs/D{next}"}}]}}"##)
         });
-        let started = std::time::Instant::now();
+        let (time, ()) = cpu_time::of(|| {
+            // Property types are resolved once per target: linear, and resolved.
+            let schemas = one_tool(&format!(
+                r##"{{"properties":{{"n":{{"$ref":"#/$defs/D0"}},"m":{{"$ref":"#/$defs/D0"}}}},"$defs":{{{doubling_union}}}}}"##
+            ));
+            assert_eq!(typed(&schemas, "n"), ("integer".to_string(), false));
+            assert_eq!(typed(&schemas, "m"), ("integer".to_string(), false));
 
-        // Property types are resolved once per target: linear, and resolved.
-        let schemas = one_tool(&format!(
-            r##"{{"properties":{{"n":{{"$ref":"#/$defs/D0"}},"m":{{"$ref":"#/$defs/D0"}}}},"$defs":{{{doubling_union}}}}}"##
-        ));
-        assert_eq!(typed(&schemas, "n"), ("integer".to_string(), false));
-        assert_eq!(typed(&schemas, "m"), ("integer".to_string(), false));
-
-        // Properties behind refs expand per use, until the budget ends it.
-        let schemas = one_tool(&format!(
-            r##"{{"properties":{{"n":{{"type":"integer"}},"o":{{"anyOf":[{{"type":"integer"}},{{"type":"null"}}]}}}},
+            // Properties behind refs expand per use, until the budget ends it.
+            let schemas = one_tool(&format!(
+                r##"{{"properties":{{"n":{{"type":"integer"}},"o":{{"anyOf":[{{"type":"integer"}},{{"type":"null"}}]}}}},
                 "allOf":[{{"$ref":"#/$defs/D0"}}],"$defs":{{{doubling}}}}}"##
-        ));
-        assert_eq!(typed(&schemas, "n"), ("integer".to_string(), false));
-        assert_eq!(typed(&schemas, "o"), ("string".to_string(), false));
-        assert_eq!(typed(&schemas, "deep"), ("string".to_string(), false));
+            ));
+            assert_eq!(typed(&schemas, "n"), ("integer".to_string(), false));
+            assert_eq!(typed(&schemas, "o"), ("string".to_string(), false));
+            assert_eq!(typed(&schemas, "deep"), ("string".to_string(), false));
 
-        // A chain longer than the depth bound.
-        let chain = defs(100, &|i| format!(r##"{{"$ref":"#/$defs/D{}"}}"##, i + 1));
-        let schemas = one_tool(&format!(
-            r##"{{"properties":{{"n":{{"type":"integer"}},"c":{{"$ref":"#/$defs/D0"}}}},"$defs":{{{chain}}}}}"##
-        ));
-        assert_eq!(typed(&schemas, "n"), ("integer".to_string(), false));
-        assert_eq!(typed(&schemas, "c"), ("string".to_string(), false));
-        // Within the bound the same chain resolves.
-        let schemas = one_tool(&format!(
-            r##"{{"properties":{{"c":{{"$ref":"#/$defs/D50"}}}},"$defs":{{{chain}}}}}"##
-        ));
-        assert_eq!(typed(&schemas, "c"), ("integer".to_string(), false));
-
-        let elapsed = started.elapsed();
-        assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
+            // A chain longer than the depth bound.
+            let chain = defs(100, &|i| format!(r##"{{"$ref":"#/$defs/D{}"}}"##, i + 1));
+            let schemas = one_tool(&format!(
+                r##"{{"properties":{{"n":{{"type":"integer"}},"c":{{"$ref":"#/$defs/D0"}}}},"$defs":{{{chain}}}}}"##
+            ));
+            assert_eq!(typed(&schemas, "n"), ("integer".to_string(), false));
+            assert_eq!(typed(&schemas, "c"), ("string".to_string(), false));
+            // Within the bound the same chain resolves.
+            let schemas = one_tool(&format!(
+                r##"{{"properties":{{"c":{{"$ref":"#/$defs/D50"}}}},"$defs":{{{chain}}}}}"##
+            ));
+            assert_eq!(typed(&schemas, "c"), ("integer".to_string(), false));
+        });
+        assert!(time < std::time::Duration::from_secs(3), "{time:?}");
     }
 
     /// Many properties sharing a few definitions stay within the budget.
@@ -1510,36 +1509,39 @@ mod tests {
     }
 
     /// Typing is linear in the schemas: many properties under many levels of
-    /// `anyOf`, and a long list of types, index in a moment (merging and
-    /// deduplicating by scanning takes minutes here).
+    /// `anyOf`, and a long list of types (merging and deduplicating by scanning is
+    /// quadratic).
     #[test]
     fn large_schemas_index_in_linear_time() {
-        const PROPERTIES: usize = 20_000;
         const LEVELS: usize = 8;
-        let members: Vec<String> = (0..PROPERTIES)
-            .map(|i| format!(r#""p{i}":{{"type":"integer"}}"#))
-            .collect();
-        let types: Vec<String> = (0..PROPERTIES).map(|i| format!(r#""t{i}""#)).collect();
-        let mut schema = format!(
-            r#"{{"properties":{{{},"wide":{{"type":["null",{}]}}}}}}"#,
-            members.join(","),
-            types.join(",")
-        );
-        for _ in 0..LEVELS {
-            schema = format!(r#"{{"anyOf":[{schema}]}}"#);
-        }
-        let tools = json::parse(&format!(
-            r#"[{{"function":{{"name":"f","parameters":{schema}}}}}]"#
-        ))
-        .unwrap();
-        let started = std::time::Instant::now();
-        let schemas = ToolSchemas::from_tools(&tools);
-        for i in (0..PROPERTIES).step_by(997) {
-            assert_eq!(schemas.param_type("f", &format!("p{i}")), "integer");
-            assert_eq!(schemas.param_type("f", "wide"), "t0");
-        }
-        let elapsed = started.elapsed();
-        assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
+        let typing = |mut schema: String, param: &str, expected: &str| {
+            for _ in 0..LEVELS {
+                schema = format!(r#"{{"anyOf":[{schema}]}}"#);
+            }
+            let tools = json::parse(&format!(
+                r#"[{{"function":{{"name":"f","parameters":{schema}}}}}]"#
+            ))
+            .unwrap();
+            let (time, schemas) = cpu_time::of(|| ToolSchemas::from_tools(&tools));
+            assert_eq!(schemas.param_type("f", param), expected);
+            time
+        };
+        cpu_time::assert_linear(1_000, |properties| {
+            let members: Vec<String> = (0..properties)
+                .map(|i| format!(r#""p{i}":{{"type":"integer"}}"#))
+                .collect();
+            let last = format!("p{}", properties - 1);
+            let schema = format!(r#"{{"properties":{{{}}}}}"#, members.join(","));
+            typing(schema, &last, "integer")
+        });
+        cpu_time::assert_linear(2_000, |types| {
+            let types: Vec<String> = (0..types).map(|i| format!(r#""t{i}""#)).collect();
+            let schema = format!(
+                r#"{{"properties":{{"wide":{{"type":["null",{}]}}}}}}"#,
+                types.join(",")
+            );
+            typing(schema, "wide", "t0")
+        });
     }
 
     /// A number that overflows binary64 (`1e400`), at the top level or nested, never

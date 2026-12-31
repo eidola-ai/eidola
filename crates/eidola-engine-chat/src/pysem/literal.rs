@@ -992,21 +992,21 @@ mod tests {
     }
 
     /// A dict of many keys is built in linear time: each key is compared only with
-    /// keys of its hash (comparing it with every key before it takes minutes here).
+    /// keys of its hash (comparing it with every key before it is quadratic).
     #[test]
     fn a_large_dict_is_built_in_linear_time() {
-        const KEYS: usize = 20_000;
-        let mut items: Vec<String> = (0..KEYS).map(|i| format!("{i}: {i}")).collect();
-        items.push("0.0: 'last'".to_string());
-        let text = format!("{{{}}}", items.join(", "));
-        let started = std::time::Instant::now();
-        let PyLit::Dict(entries) = ok(&text) else {
-            panic!("a dict");
-        };
-        let elapsed = started.elapsed();
-        assert_eq!(entries.len(), KEYS);
-        assert_eq!(entries[0], (ok("0"), ok("'last'")));
-        assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+        crate::cpu_time::assert_linear(2_000, |keys| {
+            let mut items: Vec<String> = (0..keys).map(|i| format!("{i}: {i}")).collect();
+            items.push("0.0: 'last'".to_string());
+            let text = format!("{{{}}}", items.join(", "));
+            let (time, dict) = crate::cpu_time::of(|| ok(&text));
+            let PyLit::Dict(entries) = dict else {
+                panic!("a dict");
+            };
+            assert_eq!(entries.len(), keys);
+            assert_eq!(entries[0], (ok("0"), ok("'last'")));
+            time
+        });
     }
 
     /// A power-of-two-base literal is converted to decimal only while it
