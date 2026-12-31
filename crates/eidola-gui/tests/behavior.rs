@@ -20294,14 +20294,6 @@ fn three_counted_gateways() -> (
     (core, dir, gateways)
 }
 
-/// Long enough for a connection a store set off to have reached its server.
-fn let_requests_land(cx: &mut TestAppContext) {
-    for _ in 0..8 {
-        cx.run_until_parked();
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-}
-
 /// **An event at one gateway is answered at that gateway alone.** After the
 /// Account and Wallet panes have shown two gateways, an account change and a
 /// wallet change at `gw-a` (an issuance, a spend, a refund, a provisioner
@@ -20313,7 +20305,7 @@ fn an_event_at_one_gateway_is_answered_at_that_gateway_alone(cx: &mut TestAppCon
     cx.executor().allow_parking();
     let (core, dir, [seeded, gw_a, gw_b]) = three_counted_gateways();
     let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
-    let _backing = Backing::with_app(core.clone(), dir, cx);
+    let backing = Backing::with_app(core.clone(), dir, cx);
 
     // Launch has read every catalog (the added gateways' after their
     // delays), and the panes have shown both added gateways.
@@ -20340,7 +20332,7 @@ fn an_event_at_one_gateway_is_answered_at_that_gateway_alone(cx: &mut TestAppCon
                 .all(|id| m.catalog(id).error().is_some())
         })
     });
-    let_requests_land(cx);
+    backing.settle();
     let (a0, b0, s0) = (gw_a.hits(), gw_b.hits(), seeded.hits());
     assert!(
         a0 > 0 && b0 > 0,
@@ -20368,7 +20360,7 @@ fn an_event_at_one_gateway_is_answered_at_that_gateway_alone(cx: &mut TestAppCon
             .account
             .read_with(cx, |s, _| !s.balances("gw-a").is_loading())
     });
-    let_requests_land(cx);
+    backing.settle();
     assert!(gw_a.hits() > a0, "gw-a was asked again");
     assert_eq!(gw_b.hits(), b0, "gw-b heard nothing of gw-a's event");
     assert_eq!(seeded.hits(), s0, "nor did the seeded gateway");
@@ -20380,7 +20372,7 @@ fn an_event_at_one_gateway_is_answered_at_that_gateway_alone(cx: &mut TestAppCon
     stores.account.read_with(cx, |s, _| {
         assert!(!s.balances("gw-a").is_loading() && !s.balances("gw-b").is_loading())
     });
-    let_requests_land(cx);
+    backing.settle();
     assert_eq!(
         (gw_a.hits(), gw_b.hits(), seeded.hits()),
         (a1, b1, s0),
@@ -20413,7 +20405,7 @@ fn a_write_to_one_backends_row_fetches_that_catalog_alone(cx: &mut TestAppContex
         }))
         .expect("add an OpenAI-compatible backend");
     let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
-    let _backing = Backing::with_app(core.clone(), dir, cx);
+    let backing = Backing::with_app(core.clone(), dir, cx);
     let fetches = |cx: &mut TestAppContext, id: &str| {
         stores
             .models
@@ -20433,7 +20425,7 @@ fn a_write_to_one_backends_row_fetches_that_catalog_alone(cx: &mut TestAppContex
     wait_until(cx, "the seeded catalog answers", |cx| {
         settled(cx, &["eidola", "oa"])
     });
-    let_requests_land(cx);
+    backing.settle();
     assert!(seeded.hits() > 0, "the seeded gateway is read at once");
     assert_eq!(
         (gw_a.hits(), gw_b.hits()),
@@ -20445,7 +20437,7 @@ fn a_write_to_one_backends_row_fetches_that_catalog_alone(cx: &mut TestAppContex
     wait_until(cx, "every catalog answers", |cx| {
         settled(cx, &["eidola", "gw-a", "gw-b", "oa"])
     });
-    let_requests_land(cx);
+    backing.settle();
     assert!(gw_a.hits() > 0 && gw_b.hits() > 0);
     let (b0, s0, o0) = (gw_b.hits(), seeded.hits(), openai.hits());
     let (fa, fb, fs, fo) = (
@@ -20464,7 +20456,7 @@ fn a_write_to_one_backends_row_fetches_that_catalog_alone(cx: &mut TestAppContex
     wait_until(cx, "gw-a's catalog is fetched at its new address", |cx| {
         fetches(cx, "gw-a") == fa + 1 && settled(cx, &["gw-a"])
     });
-    let_requests_land(cx);
+    backing.settle();
     assert!(moved.hits() > 0, "gw-a's new address was asked");
     assert_eq!(
         (
@@ -20488,7 +20480,7 @@ fn a_write_to_one_backends_row_fetches_that_catalog_alone(cx: &mut TestAppContex
         ))
         .expect("rename oa");
     cx.update(|cx| stores::dispatch_change_for_test(&stores, Some(Change::Backends), cx));
-    let_requests_land(cx);
+    backing.settle();
     assert_eq!(
         [
             fetches(cx, "gw-a"),
@@ -20515,7 +20507,7 @@ fn a_write_to_one_backends_row_fetches_that_catalog_alone(cx: &mut TestAppContex
         fetches(cx, "oa") == fo + 1 && settled(cx, &["oa"])
     });
     cx.update(|cx| stores::dispatch_change_for_test(&stores, Some(Change::Backends), cx));
-    let_requests_land(cx);
+    backing.settle();
     assert_eq!(
         [
             fetches(cx, "gw-a"),
@@ -20537,7 +20529,7 @@ fn the_account_pane_reads_the_gateway_it_falls_back_to(cx: &mut TestAppContext) 
     cx.executor().allow_parking();
     let (core, dir, [seeded, gw_a, _gw_b]) = three_counted_gateways();
     let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
-    let _backing = Backing::with_app(core.clone(), dir, cx);
+    let backing = Backing::with_app(core.clone(), dir, cx);
     stores.backends.update(cx, |s, cx| s.refresh(cx));
     wait_until(cx, "the registry lists both added gateways", |cx| {
         stores
@@ -20552,7 +20544,7 @@ fn the_account_pane_reads_the_gateway_it_falls_back_to(cx: &mut TestAppContext) 
         v.select_gateway("gw-a", cx);
     });
     wait_until(cx, "the chosen gateway is read", |_| gw_a.hits() > 0);
-    let_requests_land(cx);
+    backing.settle();
     let s0 = seeded.hits();
 
     core.runtime()
@@ -20566,14 +20558,14 @@ fn the_account_pane_reads_the_gateway_it_falls_back_to(cx: &mut TestAppContext) 
     wait_until(cx, "the gateway the page fell back to was read", |_| {
         seeded.hits() > s0
     });
-    let_requests_land(cx);
+    backing.settle();
 
     // Off the pane, a fallback waits for the pane to be shown.
     view.update(cx, |v, cx| {
         v.select_gateway("gw-b", cx);
         v.pane_deactivated();
     });
-    let_requests_land(cx);
+    backing.settle();
     let s1 = seeded.hits();
     core.runtime()
         .block_on(core.set_backend_enabled("gw-b".into(), false))
@@ -20582,7 +20574,7 @@ fn the_account_pane_reads_the_gateway_it_falls_back_to(cx: &mut TestAppContext) 
     wait_until(cx, "the registry shows gw-b disabled", |cx| {
         !stores.backends.read_with(cx, |b, _| b.is_enabled("gw-b"))
     });
-    let_requests_land(cx);
+    backing.settle();
     assert_eq!(
         seeded.hits(),
         s1,
@@ -20692,7 +20684,7 @@ fn a_failed_catalog_is_retried_from_its_backends_detail_alone(cx: &mut TestAppCo
     cx.executor().allow_parking();
     let (core, dir, [seeded, gw_a, gw_b]) = three_counted_gateways();
     let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
-    let _backing = Backing::with_app(core.clone(), dir, cx);
+    let backing = Backing::with_app(core.clone(), dir, cx);
     stores.backends.update(cx, |s, cx| s.refresh(cx));
     stores.models.update(cx, |s, cx| s.refresh(cx));
     wait_until(cx, "the registry is read", |cx| {
@@ -20709,7 +20701,7 @@ fn a_failed_catalog_is_retried_from_its_backends_detail_alone(cx: &mut TestAppCo
                 .all(|id| m.catalog(id).error().is_some() && !m.catalog(id).is_loading())
         })
     });
-    let_requests_land(cx);
+    backing.settle();
 
     let (window, view) = open_view(cx, |window, cx| {
         cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
@@ -20749,7 +20741,7 @@ fn a_failed_catalog_is_retried_from_its_backends_detail_alone(cx: &mut TestAppCo
             .models
             .read_with(cx, |m, _| !m.catalog("gw-a").is_loading())
     });
-    let_requests_land(cx);
+    backing.settle();
     assert!(gw_a.hits() > a0);
     assert_eq!((fetches(cx, "gw-b"), fetches(cx, "eidola")), (fb, fs));
     assert_eq!(
@@ -20811,7 +20803,7 @@ fn the_library_terms_notice_opens_the_account_it_is_about(cx: &mut TestAppContex
         eidola_gui::theme::install(cx);
         Stores::for_test(core.clone(), cx)
     });
-    let _backing = Backing::with_app(core.clone(), dir, cx);
+    let backing = Backing::with_app(core.clone(), dir, cx);
     stores.backends.update(cx, |s, cx| s.refresh(cx));
     wait_until(cx, "the registry is read", |cx| {
         stores
@@ -20841,7 +20833,7 @@ fn the_library_terms_notice_opens_the_account_it_is_about(cx: &mut TestAppContex
     cx.update(|cx| stores::dispatch_change_for_test(&stores, Some(told), cx));
 
     cx.update(|cx| cx.dispatch_action(&eidola_gui::actions::OpenLibrary));
-    let_requests_land(cx);
+    backing.settle();
     let library = cx.windows()[0];
     assert_eq!(
         (seeded.hits(), gw_a.hits(), gw_b.hits()),
@@ -20853,7 +20845,7 @@ fn the_library_terms_notice_opens_the_account_it_is_about(cx: &mut TestAppContex
     cx.update(|cx| {
         stores::dispatch_change_for_test(&stores, Some(Change::Account("gw-b".into())), cx)
     });
-    let_requests_land(cx);
+    backing.settle();
     assert_eq!(gw_b.hits(), 0);
 
     let review = |cx: &mut TestAppContext| {
@@ -20887,11 +20879,11 @@ fn the_library_terms_notice_opens_the_account_it_is_about(cx: &mut TestAppContex
         "on the Account pane"
     );
 
-    let_requests_land(cx);
+    backing.settle();
     let before = gw_b.hits();
     review(cx);
     assert_eq!(cx.windows().len(), 2, "the same Settings window");
-    let_requests_land(cx);
+    backing.settle();
     assert!(
         gw_b.hits() > before,
         "a pane already showing the account reads what the notice is about"
