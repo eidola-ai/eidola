@@ -21,7 +21,7 @@ use client::Failure;
 use session::{Profile, Session, Startup, Stopped};
 
 #[derive(Parser)]
-#[command(name = "eidola", about = "Eidola CLI")]
+#[command(name = "eidola", version, about = "Eidola CLI")]
 struct Cli {
     /// Use DIR/config and DIR/data for this profile (absolute path, overrides EIDOLA_PROFILE_DIR)
     #[arg(long, global = true, value_name = "DIR")]

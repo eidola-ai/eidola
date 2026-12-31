@@ -118,6 +118,14 @@ fn development_and_default_profiles_can_run_side_by_side() {
 }
 
 #[test]
+fn the_version_is_printed_without_a_profile() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let out = success(cli(home.path()).arg("--version").output().unwrap());
+    assert_eq!(out, format!("eidola {}\n", env!("CARGO_PKG_VERSION")));
+    assert_eq!(home.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
 fn invalid_profile_selection_never_opens_the_default() {
     use std::os::unix::ffi::OsStrExt;
     let home = tempfile::tempdir_in("/tmp").unwrap();
