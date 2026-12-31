@@ -13394,9 +13394,9 @@ fn the_command_line_row_says_what_is_at_the_link_and_offers_only_what_is_safe(
 }
 
 #[gpui::test]
-fn a_declined_install_offers_the_terminal_command_in_the_readers_language(cx: &mut TestAppContext) {
+fn a_failed_install_offers_the_terminal_command_in_the_readers_language(cx: &mut TestAppContext) {
     let _guard = probes_on();
-    let scratch = CliScratch::new("declined");
+    let scratch = CliScratch::new("failed");
     let exe = scratch.bundle("It's Eidola.app");
     let dir = scratch.0.join("bin");
     let source = exe.with_file_name("eidola-cli");
@@ -13408,9 +13408,9 @@ fn a_declined_install_offers_the_terminal_command_in_the_readers_language(cx: &m
     cx.update(|cx| {
         view.update(cx, |v, cx| {
             v.stage_cli_link_for_test(&exe, &dir, cx);
-            // Only a person can dismiss the administrator prompt; its answer
-            // lands here exactly as the install task lands it.
-            v.finish_cli_install(Err(eidola_gui::cli_link::InstallFailure::Declined), cx);
+            // Lands here exactly as the install task lands it.
+            let failure = eidola_gui::cli_link::InstallFailure::Failed("disk full".into());
+            v.finish_cli_install(Err(failure), cx);
         })
     });
     // The command creates the missing directory and quotes the bundle path,
@@ -13422,11 +13422,17 @@ fn a_declined_install_offers_the_terminal_command_in_the_readers_language(cx: &m
         eidola_gui::cli_link::shell_quote(&dir.join("eidola").display().to_string()),
     );
     let entries = fresh_entries(cx, window);
+    assert_probe(
+        &entries,
+        "settings/general/cli/error",
+        gpui::Role::Alert,
+        "Couldn't install the command — “disk full”",
+    );
     assert_probe_value(
         &entries,
         "settings/general/cli/manual",
         gpui::Role::Label,
-        "Nothing was changed. To install it yourself, run this in Terminal:",
+        "To install it yourself, run this in Terminal:",
         &command,
     );
     assert_probe(
@@ -13435,11 +13441,6 @@ fn a_declined_install_offers_the_terminal_command_in_the_readers_language(cx: &m
         gpui::Role::Button,
         "Copy the install command",
     );
-    assert!(
-        !dir.join("eidola").exists(),
-        "a declined prompt wrote nothing"
-    );
-
     cx.update(|cx| eidola_gui::i18n::apply("zh-Hant", cx));
     cx.run_until_parked();
     let entries = fresh_entries(cx, window);
@@ -13447,10 +13448,111 @@ fn a_declined_install_offers_the_terminal_command_in_the_readers_language(cx: &m
         &entries,
         "settings/general/cli/manual",
         gpui::Role::Label,
-        "沒有做任何變更。若要自行安裝，請在「終端機」中執行：",
+        "若要自行安裝，請在「終端機」中執行：",
         &command,
     );
     cx.update(|cx| eidola_gui::i18n::apply("en", cx));
+
+    probe::set_probes_enabled(false);
+}
+
+/// Where only an administrator can write, the app offers no verb and never asks
+/// for a password: the row shows the `sudo` command, and reads the link again
+/// when the reader comes back from running it.
+#[gpui::test]
+fn a_locked_directory_offers_only_the_terminal_command(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let _guard = probes_on();
+    let scratch = CliScratch::new("locked");
+    let exe = scratch.bundle("Eidola.app");
+    let source = exe.with_file_name("eidola-cli");
+    let dir = scratch.0.join("bin");
+    let link = dir.join("eidola");
+    let lock = |mode| {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    lock(0o555);
+
+    let stores = ready_stores(cx);
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| GeneralView::new(stores.config.clone(), window, cx))
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.activate_window();
+        view.update(cx, |v, cx| v.stage_cli_link_for_test(&exe, &dir, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let entries = fresh_entries(cx, window);
+    let command = format!(
+        "sudo ln -s {} {}",
+        eidola_gui::cli_link::shell_quote(&source.display().to_string()),
+        eidola_gui::cli_link::shell_quote(&link.display().to_string()),
+    );
+    assert_probe_value(
+        &entries,
+        "settings/general/cli/manual",
+        gpui::Role::Label,
+        &format!(
+            "Only an administrator can change {}, so run this in Terminal. It will ask for your \
+             password:",
+            dir.display()
+        ),
+        &command,
+    );
+    let shown = |entries: &[(String, probe::ProbeEntry)], name: &str| {
+        entries.iter().any(|(n, _)| n == name)
+    };
+    for absent in [
+        "settings/general/cli/install",
+        "settings/general/cli/update",
+        "settings/general/cli/error",
+    ] {
+        assert!(!shown(&entries, absent), "{absent} shown");
+    }
+    // Asked anyway, the app does not try.
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.install_cli(window, cx));
+    })
+    .unwrap();
+    assert!(!view.read_with(cx, |v, _| v.cli_install_pending()));
+
+    click_probe(cx, window, "settings/general/cli/manual/copy");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(command)
+    );
+    // The keyboard is on Copy when the reader leaves for Terminal.
+    let copy = "Copy the install command";
+    let on_copy = (0..100).any(|_| {
+        cx.update_window(window, |_, window, cx| window.focus_next(cx))
+            .unwrap();
+        a11y::tree(cx, window).focused().and_then(|n| n.name()) == Some(copy)
+    });
+    assert!(on_copy, "Tab reaches Copy");
+    gpui::VisualTestContext::from_window(window, cx).deactivate_window();
+    lock(0o755);
+    std::os::unix::fs::symlink(&source, &link).unwrap();
+    cx.update_window(window, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+
+    let entries = fresh_entries(cx, window);
+    let status = &entries
+        .iter()
+        .find(|(n, _)| n == "settings/general/cli/status")
+        .unwrap()
+        .1
+        .label;
+    assert!(status.starts_with("Installed — "), "{status}");
+    assert!(!shown(&entries, "settings/general/cli/manual"));
+    // Copy is gone, so the pane holds the keyboard.
+    assert_eq!(
+        a11y::tree(cx, window).focused().and_then(|n| n.name()),
+        Some("General")
+    );
 
     probe::set_probes_enabled(false);
 }

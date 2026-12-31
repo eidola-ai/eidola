@@ -102,10 +102,11 @@ Accounts live on the **account service** (`eidola-server-accounts`), not the gat
 
 ### CLI
 
-Every desktop install carries the `eidola` command-line client from the same build as the app, so the two never drift apart. The Debian package installs it as `/usr/bin/eidola`, and the Linux Nix payload has it at `bin/eidola`. On macOS it is `Eidola.app/Contents/MacOS/eidola-cli` (the name differs because the default macOS volume is case-insensitive and `eidola` would collide with the app's own `Eidola`). To put it on your `PATH`, open **Settings → General → Command line** and choose **Install**: the app links `/usr/local/bin/eidola` to the copy of Eidola you are running (asking for an administrator's password when that directory is not yours to write), shows whether the link is installed, and offers to update it when the app has moved. It never replaces an `eidola` that some other program put there. To do the same by hand, link it onto your `PATH` as `eidola` (any directory on it will do):
+Every desktop install carries the `eidola` command-line client from the same build as the app, so the two never drift apart. The Debian package installs it as `/usr/bin/eidola`, and the Linux Nix payload has it at `bin/eidola`. On macOS it is `Eidola.app/Contents/MacOS/eidola-cli` (the name differs because the default macOS volume is case-insensitive and `eidola` would collide with the app's own `Eidola`). To put it on your `PATH`, open **Settings → General → Command line**. If you can write to `/usr/local/bin`, choose **Install** and the app links `/usr/local/bin/eidola` to the copy of Eidola you are running; otherwise it shows the `sudo` command that does the same, for you to run in Terminal. The row shows whether the link is installed, and helps you update it when the app has moved. The app never asks for your password for this, and it never replaces an `eidola` that some other program put there. To do the same by hand, link it onto your `PATH` as `eidola` (any directory on it will do):
 
 ```bash
-ln -s /Applications/Eidola.app/Contents/MacOS/eidola-cli /usr/local/bin/eidola
+sudo mkdir -p /usr/local/bin
+sudo ln -s /Applications/Eidola.app/Contents/MacOS/eidola-cli /usr/local/bin/eidola
 ```
 
 Profile-backed commands require a running owner: the desktop app, or `eidola serve` on a headless machine. `serve` stays in the foreground; on Linux `eidola service install --headless` and `eidola service start` run it under user systemd. Trust and account setup still require a stopped owner. A missing owner never turns a chat into a one-shot wallet process.
