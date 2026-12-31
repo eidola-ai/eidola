@@ -12,7 +12,7 @@ use crate::{
     AppleSignaturePolicy, PreviousRelease, ReleaseIndex, TrustConstants, TrustedAttestant,
 };
 
-/// The `release.json` schema this build writes.
+/// The one `release.json` schema this build writes and reads.
 pub const RELEASE_SCHEMA: u32 = 6;
 pub const ATTESTATION_SCHEMA: u32 = 2;
 
@@ -122,15 +122,12 @@ pub fn release_statement(release: &ReleaseIndex) -> Result<Vec<u8>> {
         .transition
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("release has no authenticated transition"))?;
-    match (&transition.contents, &release.release_notes) {
-        (None, None) if matches!(release.schema_version, 3..=5) => (),
-        (Some(contents), Some(notes)) if release.schema_version == RELEASE_SCHEMA => {
-            check_text(notes, 8192)?;
-            if contents.notes_sha256 != hex_digest(notes.as_bytes()) {
-                bail!("release notes differ from the signed digest");
-            }
-        }
-        _ => bail!("release notes and inventory do not match the release schema"),
+    let (Some(contents), Some(notes)) = (&transition.contents, &release.release_notes) else {
+        bail!("release has no notes or no attestation inventory");
+    };
+    check_text(notes, 8192)?;
+    if contents.notes_sha256 != hex_digest(notes.as_bytes()) {
+        bail!("release notes differ from the signed digest");
     }
     statement(&StatementFields {
         schema_version: release.schema_version,
@@ -158,24 +155,24 @@ pub struct StatementFields<'a> {
 /// fields.
 pub fn statement(fields: &StatementFields<'_>) -> Result<Vec<u8>> {
     let transition = fields.transition;
-    if !matches!(
-        (fields.schema_version, &transition.contents),
-        (3..=5, None) | (RELEASE_SCHEMA, Some(_))
-    ) {
-        bail!("release inventory does not match the release schema");
+    let Some(contents) = &transition.contents else {
+        bail!("release has no attestation inventory");
+    };
+    if fields.schema_version != RELEASE_SCHEMA {
+        bail!(
+            "release schema {} is not {RELEASE_SCHEMA}",
+            fields.schema_version
+        );
     }
     for hash in [
         &transition.artifact_manifest_sha256,
         &transition.required_policy_sha256,
         &transition.installed_policy_sha256,
+        &contents.notes_sha256,
     ]
     .into_iter()
-    .chain(
-        transition
-            .contents
-            .iter()
-            .flat_map(|c| std::iter::once(&c.notes_sha256).chain(c.attestations.values())),
-    ) {
+    .chain(contents.attestations.values())
+    {
         if hash.len() != 64
             || !hash
                 .bytes()
@@ -283,11 +280,13 @@ mod tests {
     #[test]
     fn statement_authenticates_identity_predecessor_manifest_and_policies() {
         let value = json!({
-            "schema_version": 5, "version": "1.0.2", "git_tag": "v1.0.2", "git_commit": "b".repeat(40),
+            "schema_version": RELEASE_SCHEMA, "version": "1.0.2", "git_tag": "v1.0.2", "git_commit": "b".repeat(40),
             "released_at": "today", "previous_release": {"version": "1.0.1", "git_commit": "a".repeat(40)},
             "artifact_manifest": {"url": "manifest", "sigstore_bundle_url": "ci"},
             "human_attestations": [], "artifacts": {}, "release_signatures": [{"url":"sig", "ml_dsa_87_signature_url":"pq"}],
-            "transition": {"artifact_manifest_sha256": "c".repeat(64), "required_policy_sha256": "d".repeat(64), "installed_policy_sha256": "e".repeat(64)},
+            "release_notes": "Approved notes",
+            "transition": {"artifact_manifest_sha256": "c".repeat(64), "required_policy_sha256": "d".repeat(64), "installed_policy_sha256": "e".repeat(64),
+                "contents": {"notes_sha256": hex_digest(b"Approved notes"), "attestations": {"alice": hex_digest(b"approval")}}},
         });
         let statement = |v| release_statement(&serde_json::from_value(v).unwrap()).unwrap();
         let base = statement(value.clone());
@@ -297,12 +296,14 @@ mod tests {
         assert_eq!(
             String::from_utf8(base.clone()).unwrap(),
             format!(
-                r#"{{"domain":"eidola-release/v1","schema_version":5,"version":"1.0.2","git_tag":"v1.0.2","git_commit":"{}","previous_release":{{"version":"1.0.1","git_commit":"{}"}},"transition":{{"artifact_manifest_sha256":"{}","required_policy_sha256":"{}","installed_policy_sha256":"{}"}}}}"#,
+                r#"{{"domain":"eidola-release/v1","schema_version":6,"version":"1.0.2","git_tag":"v1.0.2","git_commit":"{}","previous_release":{{"version":"1.0.1","git_commit":"{}"}},"transition":{{"artifact_manifest_sha256":"{}","required_policy_sha256":"{}","installed_policy_sha256":"{}","contents":{{"notes_sha256":"{}","attestations":{{"alice":"{}"}}}}}}}}"#,
                 "b".repeat(40),
                 "a".repeat(40),
                 "c".repeat(64),
                 "d".repeat(64),
                 "e".repeat(64),
+                hex_digest(b"Approved notes"),
+                hex_digest(b"approval"),
             )
         );
         for pointer in [
@@ -314,6 +315,7 @@ mod tests {
             "/transition/artifact_manifest_sha256",
             "/transition/required_policy_sha256",
             "/transition/installed_policy_sha256",
+            "/transition/contents/attestations/alice",
         ] {
             let mut changed = value.clone();
             *changed.pointer_mut(pointer).unwrap() = if pointer.starts_with("/transition/") {
@@ -328,32 +330,20 @@ mod tests {
         changed["release_signatures"] = json!([]);
         changed["released_at"] = json!("tomorrow");
         assert_eq!(statement(changed), base);
-        let mut with_notes: ReleaseIndex = serde_json::from_value(value.clone()).unwrap();
-        with_notes.schema_version = RELEASE_SCHEMA;
-        assert!(release_statement(&with_notes).is_err());
-        let mut contents = crate::trust_shapes::ReleaseContents::new("Approved notes").unwrap();
-        contents.record("bob", b"incomplete attestation").unwrap();
-        contents.record("alice", b"approval").unwrap();
-        with_notes.transition.as_mut().unwrap().contents = Some(contents);
-        with_notes.release_notes = Some("Approved notes".into());
-        let frozen = release_statement(&with_notes).unwrap();
-        assert_ne!(frozen, base);
-        with_notes
-            .transition
-            .as_mut()
-            .unwrap()
-            .contents
-            .as_mut()
-            .unwrap()
-            .attestations
-            .remove("bob");
-        assert_ne!(release_statement(&with_notes).unwrap(), frozen);
-        with_notes.release_notes = Some("Substitution".into());
-        assert!(release_statement(&with_notes).is_err());
+        let refused = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut changed = value.clone();
+            change(&mut changed);
+            assert!(release_statement(&serde_json::from_value(changed).unwrap()).is_err());
+        };
+        for schema in [RELEASE_SCHEMA - 1, RELEASE_SCHEMA + 1] {
+            refused(&|v| v["schema_version"] = json!(schema));
+        }
+        refused(&|v| v["release_notes"] = json!("Substitution"));
+        refused(&|v| drop(v.as_object_mut().unwrap().remove("release_notes")));
+        refused(&|v| drop(v["transition"].as_object_mut().unwrap().remove("contents")));
+        refused(&|v| drop(v.as_object_mut().unwrap().remove("transition")));
+        refused(&|v| v["transition"]["installed_policy_sha256"] = json!("E".repeat(64)));
         assert!(check_text(" \n", 1024).is_err());
         assert!(check_text("\x1b[2J", 1024).is_err());
-        let mut invalid: ReleaseIndex = serde_json::from_value(value).unwrap();
-        invalid.transition.as_mut().unwrap().installed_policy_sha256 = "E".repeat(64);
-        assert!(release_statement(&invalid).is_err());
     }
 }

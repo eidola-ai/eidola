@@ -44,13 +44,11 @@ use eidola_engine::kv::CachePolicy;
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::secret::{BootKey, CacheKey, Lineage, SaltDeriver};
 use eidola_engine::spec::Bucket;
-use eidola_engine_cpu::mimo::{CpuExecutor, CpuExecutorConfig};
+use eidola_engine_cpu::mimo::{MimoCpuExecutor, MimoCpuExecutorConfig};
 use eidola_engine_cuda::mimo::{
     CudaExecutor, CudaExecutorConfig, CudaGraphs, DecodePath, KvBlocks, MtpHidden,
 };
-use eidola_engine_model::mimo::{
-    ForwardOptions, LoadOptions, LogitsAt, ModelWeights, ReferenceModel,
-};
+use eidola_engine_model::mimo::{ForwardOptions, LoadOptions, LogitsAt, MimoModel, ModelWeights};
 use eidola_engine_model::safetensors::WeightSet;
 
 const KEEP: [usize; 4] = [0, 1, 2, 5];
@@ -63,7 +61,7 @@ const MARGIN: f32 = 1.5;
 
 struct Env {
     store: Arc<WeightSet>,
-    reference: Arc<ReferenceModel>,
+    reference: Arc<MimoModel>,
     text: Vec<u32>,
 }
 
@@ -92,7 +90,7 @@ fn env() -> Option<&'static Env> {
             .map(|x| u32::try_from(x).unwrap())
             .collect();
         let config = eidola_engine_model::mimo::config_of(&store).unwrap().truncated(&KEEP).unwrap();
-        let reference = Arc::new(ReferenceModel::new(
+        let reference = Arc::new(MimoModel::new(
             ModelWeights::load(store.clone(), config, &LoadOptions::default()).unwrap(),
         ));
         assert!(
@@ -164,9 +162,9 @@ fn gpu_executor(depths: u32, blocks: u32, graphs: CudaGraphs) -> Option<CudaExec
     Some(ex)
 }
 
-fn cpu_executor(depths: u32, blocks: u32) -> CpuExecutor {
+fn cpu_executor(depths: u32, blocks: u32) -> MimoCpuExecutor {
     let env = env().unwrap();
-    let mut cfg = CpuExecutorConfig::for_model(&env.reference, SAMPLEABLE);
+    let mut cfg = MimoCpuExecutorConfig::for_model(&env.reference, SAMPLEABLE);
     cfg.block_size = BS;
     cfg.num_blocks = blocks;
     cfg.num_state_slots = SLOTS;
@@ -174,7 +172,7 @@ fn cpu_executor(depths: u32, blocks: u32) -> CpuExecutor {
     cfg.buckets = buckets();
     cfg.mtp_depths = (0..depths as usize).collect();
     cfg.record = true;
-    CpuExecutor::new(env.reference.clone(), cfg)
+    MimoCpuExecutor::new(env.reference.clone(), cfg)
 }
 
 fn sched(chunk: u32, speculative: bool) -> SchedulerConfig {

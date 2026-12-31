@@ -10,11 +10,11 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, positive_f32};
 
 /// The subset of `config.json` the text model reads. Unknown fields
 /// (vision, audio, processor) are ignored; every field that changes the text
-/// forward is either honoured or rejected in [`ModelConfig::from_raw`].
+/// forward is either honoured or rejected in [`MimoConfig::from_raw`].
 #[derive(Debug, Clone, Deserialize)]
 pub struct RawConfig {
     #[serde(default)]
@@ -217,7 +217,7 @@ pub struct QuantSpec {
 
 /// A validated MiMo-V2 text model.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ModelConfig {
+pub struct MimoConfig {
     pub hidden_size: usize,
     /// Rows of `embed_tokens` / `lm_head`. Checkpoints pad this past the
     /// tokenizer's last real token; logits for padded ids are computed like
@@ -245,7 +245,7 @@ pub struct ModelConfig {
     pub num_key_value_heads: usize,
 }
 
-impl ModelConfig {
+impl MimoConfig {
     pub fn from_file(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path).map_err(|e| Error::io(path, e))?;
         Self::from_json_bytes(&bytes, &path.display().to_string())
@@ -425,8 +425,8 @@ impl ModelConfig {
                 intermediate_size,
                 norm_topk_prob: raw.norm_topk_prob,
                 routed_scaling_factor: positive_f32(
-                    "routed_scaling_factor",
                     raw.routed_scaling_factor.unwrap_or(1.0),
+                    "routed_scaling_factor",
                 )?,
                 router_dtype: raw.moe_router_dtype.clone(),
             })
@@ -466,13 +466,13 @@ impl ModelConfig {
             Some(q) => Some(quant_spec(q)?),
         };
 
-        let rms_norm_eps = positive_f32("layernorm_epsilon", raw.layernorm_epsilon)?;
+        let rms_norm_eps = positive_f32(raw.layernorm_epsilon, "layernorm_epsilon")?;
         let attention_value_scale = raw
             .attention_value_scale
-            .map(|s| positive_f32("attention_value_scale", s))
+            .map(|s| positive_f32(s, "attention_value_scale"))
             .transpose()?;
 
-        Ok(ModelConfig {
+        Ok(MimoConfig {
             hidden_size: raw.hidden_size,
             vocab_size: raw.vocab_size,
             rms_norm_eps,
@@ -514,7 +514,7 @@ impl ModelConfig {
                 ..base.clone()
             });
         }
-        Ok(ModelConfig {
+        Ok(MimoConfig {
             layers,
             ..self.clone()
         })
@@ -581,8 +581,8 @@ fn attention_spec(
     if num_q_heads == 0 {
         return Err(Error::InvalidConfig("no query heads".into()));
     }
-    let rope_theta = positive_f32("rope theta", theta)?;
-    let softmax_scale = positive_f32("softmax scale", (head_dim_qk as f64).powf(-0.5))?;
+    let rope_theta = positive_f32(theta, "rope theta")?;
+    let softmax_scale = positive_f32((head_dim_qk as f64).powf(-0.5), "softmax scale")?;
     Ok(AttentionSpec {
         kind,
         num_q_heads,
@@ -594,22 +594,6 @@ fn attention_spec(
         has_sinks,
         softmax_scale,
     })
-}
-
-/// A config float as the forward stores it: converted to f32 first, then required to
-/// be finite and strictly positive. Validating the f64 instead would let a value that
-/// is fine in double precision but overflows (`rope_theta: 1e40` becomes infinity) or
-/// underflows (an epsilon of `1e-50` becomes 0) in f32 through, silently computing a
-/// different model.
-fn positive_f32(name: &str, value: f64) -> Result<f32> {
-    let stored = value as f32;
-    if stored.is_finite() && stored > 0.0 {
-        Ok(stored)
-    } else {
-        Err(Error::InvalidConfig(format!(
-            "{name} {value} is {stored} as f32; it must be finite and positive"
-        )))
-    }
 }
 
 fn quant_spec(q: &RawQuantConfig) -> Result<QuantSpec> {

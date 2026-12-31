@@ -289,8 +289,8 @@ proptest! {
             .filter_map(|c| c.usage)
             .collect();
         prop_assert_eq!(read_back.len(), 1);
-        let model = crate::handlers::tests::test_model();
-        let price = crate::handlers::RequestPrice::of(
+        let model = crate::charge::tests::test_model();
+        let price = crate::charge::RequestPrice::of(
             &serde_json::from_value(serde_json::json!({
                 "model": "test-model",
                 "messages": [{"role": "user", "content": "hello world!"}],
@@ -298,7 +298,7 @@ proptest! {
             .unwrap(),
             &model,
         );
-        let cost = |u: &Usage| crate::handlers::settled_cost(Some(u), &price, u128::MAX);
+        let cost = |u: &Usage| crate::charge::settled_cost(Some(u), &price, u128::MAX);
         prop_assert_eq!(cost(&read_back[0]), cost(&usage));
         prop_assert_eq!(read_back[0].prompt_tokens, usage.prompt_tokens);
         prop_assert_eq!(read_back[0].completion_tokens, usage.completion_tokens);
@@ -758,14 +758,12 @@ async fn every_refusal_on_the_router_is_padded_and_echoes_nothing() {
     use tower::ServiceExt;
 
     async fn chat(
-        crate::handlers::ChatRequest(validated, _): crate::handlers::ChatRequest,
+        crate::body::ChatRequest(validated, _): crate::body::ChatRequest,
     ) -> Result<&'static str, crate::error::ServerError> {
         crate::auth::presented_spend(validated.request().credentials())?;
         Ok("ok")
     }
-    async fn body_only(
-        crate::handlers::ChatRequest(_, _): crate::handlers::ChatRequest,
-    ) -> &'static str {
+    async fn body_only(crate::body::ChatRequest(_, _): crate::body::ChatRequest) -> &'static str {
         "ok"
     }
     async fn panics() -> &'static str {
@@ -870,8 +868,9 @@ async fn every_refusal_on_the_router_is_padded_and_echoes_nothing() {
 /// asserted is the absence of the other paths.
 #[test]
 fn the_chat_handler_answers_only_through_the_padding() {
-    let source = include_str!("../handlers.rs");
-    let source = &source[..source.find("#[cfg(test)]").unwrap()];
+    let shipped = |source: &'static str| &source[..source.find("#[cfg(test)]").unwrap()];
+    let handlers = shipped(include_str!("../handlers.rs"));
+    let source = shipped(include_str!("../stream.rs"));
     for absent in [
         "Sse::new",
         "KeepAlive",
@@ -879,7 +878,8 @@ fn the_chat_handler_answers_only_through_the_padding() {
         "sse::",
         "mpsc::channel",
     ] {
-        assert!(!source.contains(absent), "{absent} in handlers.rs");
+        assert!(!handlers.contains(absent), "{absent} in handlers.rs");
+        assert!(!source.contains(absent), "{absent} in stream.rs");
     }
     assert!(source.contains("padding::channel(Cadence::CLIENT_FACING)"));
     assert!(source.contains("padding::padded_sse_response(padded)"));

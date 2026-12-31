@@ -18,7 +18,7 @@
 //!
 //! [`Executor::execute`] runs exactly this sequence, with no host interaction in between:
 //!
-//! 1. `maintenance`, in the order given ([`Maintenance::Copy`], [`Maintenance::Zero`],
+//! 1. `maintenance`, in the order given ([`Maintenance::Zero`],
 //!    [`Maintenance::ResetSlot`], [`Maintenance::Encrypt`], [`Maintenance::Decrypt`],
 //!    the host tier's [`Maintenance::Demote`], [`Maintenance::Promote`] and
 //!    [`Maintenance::ZeroHost`], and a recurrent state's [`Maintenance::SaveState`]). Every operation on a block takes effect after the
@@ -178,7 +178,7 @@
 //! below the chain), and in which everything older than a layer's window reaches it only
 //! through groups with [`Coverage::All`](crate::spec::Coverage). The chain runs only
 //! where its results can matter. Each row carries `s`, its
-//! [`StepAux::chain_start`], and:
+//! [`RowAux::chain_start`], and:
 //!
 //! * chain layer `j` (0 = bottom) **computes** exactly the row's positions
 //!   `x >= s - (D - 1 - j) * (W - 1)`, saturating at 0
@@ -235,7 +235,7 @@
 //!   Maintenance names the pool by `group ==`
 //!   [`ModelSpec::state_pool`](crate::spec::ModelSpec::state_pool): `Zero`, `Encrypt`,
 //!   `Decrypt`, `Demote`, `Promote` and `ZeroHost` act on a buffer's whole image as on a
-//!   block's. `Copy` and table updates never name it.
+//!   block's. Table updates never name it.
 //! * **Base and tail.** Each row names its base ([`StateRow`]): a buffer holding the
 //!   state at `base_len`, a block boundary at most the row's `context_len`. The executor
 //!   keeps per slot the inputs of the positions past the base that earlier rows of the
@@ -268,11 +268,11 @@
 //!
 //! # Chunked spans
 //!
-//! An executor may declare a chunk grid `G` ([`Executor::chunk_grid`], a multiple of a
+//! A model with state may declare a chunk grid `G` ([`crate::spec::StateSpec::chunk_grid`], a multiple of a
 //! block size of at least two positions): it can run a row's recurrence chunked, in chunks of `G` positions, as well
 //! as serially. The two give different bits, so which positions run chunked is part of the
 //! request: its method map ([`crate::span`]), which the host derives from the request
-//! alone, keys the prefix cache by and passes per row as [`StepAux::chunked`]. The state at
+//! alone, keys the prefix cache by and passes per row as [`RowState::chunked`]. The state at
 //! a position is then a function of the tokens before it and the request's map up to it.
 //!
 //! * **Rows.** A row runs one method: a chunked row's positions are all in one chunked
@@ -290,7 +290,7 @@
 //!
 //! A model with [`ModelSpec::token_history`] `h > 0` reads the `h` token ids before a
 //! position beside the position's own (a lookup addressed by n-grams of ids). The host
-//! passes them for each row's first host token in [`StepAux::history_ids`]; past it the
+//! passes them for each row's first host token in [`RowAux::history`]; past it the
 //! executor has the row's host tokens and its own drafts. No slot holds them, so a
 //! resumed row needs nothing but KV (and, for a model with recurrent state, its base):
 //! no snapshot holds them either.
@@ -349,10 +349,12 @@
 //! construction, the CUDA executor by a batch-invariant forward (one reduction order per
 //! row, whatever the step holds: `eidola-engine-cuda/AGENTS.md` → Batch invariance).
 
+use std::collections::HashMap;
+
 use crate::kv_cipher::KvNonce;
 use crate::sampling::SamplingParams;
 use crate::secret::KvKey;
-use crate::spec::{Bucket, ModelSpec};
+use crate::spec::{Bucket, ModelSpec, NULL_STATE};
 
 /// A state slot: one row of the executor's per-sequence device tables.
 pub type Slot = u32;
@@ -360,15 +362,6 @@ pub type Slot = u32;
 /// Memory maintenance, executed before the forward in the order given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Maintenance {
-    /// Copy every layer's KV of `src` into `dst` within `group`.
-    Copy {
-        /// KV group index.
-        group: u32,
-        /// Source block.
-        src: u32,
-        /// Destination block.
-        dst: u32,
-    },
     /// Overwrite every byte of `block` in every layer of `group` with zeros. Issued for every
     /// physical block that stops holding live data (freed by a sequence or evicted from the
     /// prefix cache), before it can be handed to anyone else.
@@ -504,36 +497,38 @@ pub struct StateRow {
 /// A state the executor stores during a row (see *Recurrent state* in the module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StateWrite {
-    /// The row, an index into [`StepInput::seqs`].
-    pub row: u32,
     /// The block boundary whose state is stored, within the row's host tokens.
     pub len: u32,
     /// The state buffer written.
     pub buffer: u32,
 }
 
-/// Per-row inputs only some models need, row-aligned with [`StepInput::seqs`]. Each is
-/// empty for a model without the feature it serves.
+/// A row's recurrent state: where it starts from, what it stores and how it runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowState {
+    pub base: StateRow,
+    /// Ascending by `len`. No buffer is written twice in a step, or while another row's
+    /// base.
+    pub writes: Vec<StateWrite>,
+    /// Whether the row runs its state chunked (*Chunked spans* in the module docs); only
+    /// for a spec with a [`crate::spec::StateSpec::chunk_grid`].
+    pub chunked: bool,
+}
+
+/// What only some models need of a row.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct StepAux {
-    /// Per row, where the window chain's top layer starts (see *Window chain* in the
-    /// module docs). Equal to the row's `context_len` when every layer computes every
-    /// position of the row, which is always so for a row that samples from one host token. Empty unless
-    /// the model has a [`crate::spec::WindowChain`].
-    pub chain_start: Vec<u32>,
-    /// Per row, [`ModelSpec::token_history`] token ids: the tokens at the positions just
-    /// before `context_len`, oldest first, zero where that position is before the
-    /// sequence's start.
-    pub history_ids: Vec<u32>,
-    /// Per row, its recurrent-state base. Empty unless the model has
-    /// [`crate::spec::ModelSpec::state`].
-    pub state_rows: Vec<StateRow>,
-    /// The step's state writes, ordered by row and then by `len`. Empty unless the model
-    /// has [`crate::spec::ModelSpec::state`].
-    pub state_writes: Vec<StateWrite>,
-    /// Per row, whether it runs its recurrent state chunked (*Chunked spans* in the module
-    /// docs). Empty unless the executor declares a [`Executor::chunk_grid`].
-    pub chunked: Vec<bool>,
+pub struct RowAux {
+    /// For a model with a [`crate::spec::WindowChain`]: where the chain's top layer starts
+    /// (see *Window chain* in the module docs). The row's `context_len` when every layer
+    /// computes every position of the row, which is always so for a row that samples from
+    /// one host token.
+    pub chain_start: Option<u32>,
+    /// [`ModelSpec::token_history`] token ids: the tokens at the positions just before
+    /// `context_len`, oldest first, zero where that position is before the sequence's
+    /// start.
+    pub history: Vec<u32>,
+    /// For a model with [`crate::spec::ModelSpec::state`].
+    pub state: Option<RowState>,
 }
 
 /// Everything one step needs.
@@ -557,14 +552,110 @@ pub struct StepInput {
     pub positions: Vec<u32>,
     /// Testing aid: also return the target logits row for every produced token.
     pub return_logits: bool,
-    /// Per-row inputs for a window chain and a token history; empty otherwise.
-    pub aux: StepAux,
+    /// One per row of `seqs`. May be empty for a model that needs none of it.
+    pub aux: Vec<RowAux>,
 }
 
 impl StepInput {
     /// Query tokens including drafts (what counts against `bucket.max_tokens`).
     pub fn query_tokens(&self) -> u32 {
         self.seqs.iter().map(|s| s.num_tokens + s.num_drafts).sum()
+    }
+
+    /// Every row's recurrent state, in row order. Panics on a step no host builds: a row
+    /// without one, a buffer two writes name, or one written while another row reads it.
+    pub fn row_states(&self) -> Vec<&RowState> {
+        assert_eq!(
+            self.aux.len(),
+            self.seqs.len(),
+            "every row names its state base"
+        );
+        let states: Vec<&RowState> = (self.aux.iter())
+            .map(|a| a.state.as_ref().expect("every row names its state base"))
+            .collect();
+        let mut writers = HashMap::new();
+        for (i, s) in states.iter().enumerate() {
+            for w in &s.writes {
+                assert!(
+                    writers.insert(w.buffer, i).is_none(),
+                    "state buffer {} written twice",
+                    w.buffer
+                );
+            }
+        }
+        for (i, s) in states.iter().enumerate() {
+            assert!(
+                s.base.base == NULL_STATE || writers.get(&s.base.base).is_none_or(|&w| w == i),
+                "state buffer {}: written while another row reads it",
+                s.base.base
+            );
+        }
+        states
+    }
+
+    /// Checks what the seam promises of every step and an executor computes from without
+    /// looking again. Refuses a batch past its bucket; panics on the rest, which only a host
+    /// bug breaks: every row has a host token, its positions follow its context, it asks
+    /// for no more drafts than `spec` allows and none at position 0, and the per-row inputs
+    /// `spec` calls for are there.
+    pub fn check(&self, spec: &ModelSpec) -> Result<(), ExecutorError> {
+        let rows = self.seqs.len();
+        if rows as u32 > self.bucket.max_seqs || self.query_tokens() > self.bucket.max_tokens {
+            return Err(ExecutorError("batch exceeds its bucket".into()));
+        }
+        for e in &self.seqs {
+            assert!(e.num_tokens >= 1, "a row needs at least one host token");
+            let start = e.token_start as usize;
+            let positions = &self.positions[start..start + e.num_tokens as usize];
+            assert!(
+                positions
+                    .iter()
+                    .copied()
+                    .eq(e.context_len..e.context_len + e.num_tokens),
+                "slot {}: positions disagree with context_len",
+                e.slot
+            );
+            let k = if e.sample { e.num_drafts } else { 0 };
+            assert!(
+                k <= spec.max_draft_tokens,
+                "{k} drafts requested; the executor drafts {}",
+                spec.max_draft_tokens
+            );
+            assert!(
+                k == 0 || e.context_len + e.num_tokens > 1,
+                "slot {}: {k} drafts requested at position 0",
+                e.slot
+            );
+        }
+        let needs = spec.token_history > 0 || spec.state.is_some() || spec.window_chain.is_some();
+        assert!(
+            self.aux.len() == rows || (self.aux.is_empty() && !needs),
+            "{} rows with the inputs of {}",
+            rows,
+            self.aux.len()
+        );
+        for a in &self.aux {
+            assert_eq!(
+                a.history.len(),
+                spec.token_history as usize,
+                "every row carries its token history"
+            );
+            assert_eq!(
+                a.chain_start.is_some(),
+                spec.window_chain.is_some(),
+                "a row of a model with a window chain, and no other, carries its chain_start"
+            );
+            assert_eq!(
+                a.state.is_some(),
+                spec.state.is_some(),
+                "a row of a model with state, and no other, names its state base"
+            );
+            assert!(
+                spec.chunk_grid().is_some() || !a.state.as_ref().is_some_and(|s| s.chunked),
+                "a chunked row without a chunk grid"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -607,13 +698,122 @@ pub trait Executor {
     /// The model and memory description. Constant for the executor's lifetime.
     fn spec(&self) -> &ModelSpec;
 
-    /// The chunk grid of a recurrent state it runs chunked over prompt spans (*Chunked
-    /// spans* in the module docs), or `None`: every position serial. Constant for the
-    /// executor's lifetime.
-    fn chunk_grid(&self) -> Option<u32> {
-        None
-    }
-
     /// Executes one step.
     fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock::{DecoderChain, Geometry, deepseek_like_spec, qwen_like_spec};
+
+    /// One row of three host tokens after five, drafting one, for a model with a window
+    /// chain and a token history.
+    fn step() -> (ModelSpec, StepInput) {
+        let spec = deepseek_like_spec(
+            Geometry::default().drafts(1),
+            DecoderChain {
+                ratio: 2,
+                window: 3,
+                depth: 3,
+            },
+        );
+        let step = StepInput {
+            bucket: Bucket {
+                max_seqs: 1,
+                max_tokens: 4,
+            },
+            maintenance: Vec::new(),
+            kv_keys: Vec::new(),
+            table_updates: Vec::new(),
+            seqs: vec![SeqEntry {
+                slot: 0,
+                token_start: 0,
+                num_tokens: 3,
+                context_len: 5,
+                num_drafts: 1,
+                sample: true,
+                sampling: SamplingParams::greedy(),
+            }],
+            token_ids: vec![1, 2, 3],
+            positions: vec![5, 6, 7],
+            return_logits: false,
+            aux: vec![RowAux {
+                chain_start: Some(5),
+                history: vec![7, 8, 9],
+                state: None,
+            }],
+        };
+        (spec, step)
+    }
+
+    fn panics(spec: &ModelSpec, break_it: impl FnOnce(&mut StepInput)) -> String {
+        let (_, mut s) = step();
+        break_it(&mut s);
+        let check = std::panic::AssertUnwindSafe(|| s.check(spec));
+        let err = std::panic::catch_unwind(check).expect_err("a step no host builds");
+        err.downcast_ref::<String>().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_step_is_checked_against_its_bucket_and_the_spec() {
+        let (spec, mut s) = step();
+        s.check(&spec).unwrap();
+        s.bucket.max_tokens = 3;
+        assert!(s.check(&spec).is_err(), "drafts count against the bucket");
+        s.bucket.max_tokens = 4;
+        s.bucket.max_seqs = 0;
+        assert!(s.check(&spec).is_err());
+
+        let msg = panics(&spec, |s| s.positions[1] = 9);
+        assert!(msg.contains("positions disagree"), "{msg}");
+        let msg = panics(&spec, |s| {
+            (s.seqs[0].num_drafts, s.bucket.max_tokens) = (2, 5)
+        });
+        assert!(msg.contains("2 drafts requested"), "{msg}");
+        let msg = panics(&spec, |s| {
+            (s.seqs[0].context_len, s.seqs[0].num_tokens) = (0, 1);
+            s.positions[0] = 0;
+        });
+        assert!(msg.contains("drafts requested at position 0"), "{msg}");
+        let msg = panics(&spec, |s| s.aux[0].history.truncate(2));
+        assert!(msg.contains("token history"), "{msg}");
+        let msg = panics(&spec, |s| s.aux[0].chain_start = None);
+        assert!(msg.contains("chain_start"), "{msg}");
+        let msg = panics(&spec, |s| s.aux.clear());
+        assert!(msg.contains("1 rows with the inputs of 0"), "{msg}");
+        let recurrent = qwen_like_spec(Geometry::default().drafts(1), 8);
+        let msg = panics(&recurrent, |s| s.aux[0] = RowAux::default());
+        assert!(msg.contains("state base"), "{msg}");
+    }
+
+    #[test]
+    fn a_state_buffer_has_one_writer_and_no_other_reader() {
+        let row = |base, writes: &[u32]| RowAux {
+            state: Some(RowState {
+                base: StateRow { base, base_len: 0 },
+                writes: (writes.iter())
+                    .map(|&buffer| StateWrite { len: 4, buffer })
+                    .collect(),
+                chunked: false,
+            }),
+            ..Default::default()
+        };
+        let run = |rows: Vec<RowAux>| {
+            let (_, mut s) = step();
+            s.seqs = vec![s.seqs[0]; rows.len()];
+            s.aux = rows;
+            let check = std::panic::AssertUnwindSafe(|| s.row_states().len());
+            std::panic::catch_unwind(check)
+        };
+        assert_eq!(run(vec![row(1, &[2, 1]), row(3, &[4])]).ok(), Some(2));
+        assert_eq!(
+            run(vec![row(NULL_STATE, &[1]), row(NULL_STATE, &[])]).ok(),
+            Some(2)
+        );
+        assert!(run(vec![row(1, &[2]), row(3, &[2])]).is_err());
+        assert!(run(vec![row(1, &[2, 2])]).is_err());
+        assert!(run(vec![row(1, &[2]), row(3, &[1])]).is_err());
+        assert!(run(vec![row(1, &[]), RowAux::default()]).is_err());
+    }
 }

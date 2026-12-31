@@ -21,7 +21,7 @@ axum = "0.8"
 # TLS
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
-eidola-tls = { path = "../eidola-tls" }
+eidola-tls = { path = "../eidola-tls", features = ["client"] }
 
 # The TLS leaf's ephemeral ECDSA key: P-384 as the production shim's, or
 # P-256 for refusal tests (every certificate is built with x509-cert below)
@@ -46,7 +46,6 @@ tower-service = "0.3"
 
 # HTTP client for proxying
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream"] }
-webpki-roots = "1"
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }

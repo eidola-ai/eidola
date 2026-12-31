@@ -57,7 +57,7 @@
 //!
 //! **Chunked spans.** In the fast profile with [`Qwen4CudaExecutorConfig::span_hybrid`],
 //! the executor declares a chunk grid of [`CHUNK`] positions
-//! ([`Executor::chunk_grid`]), and the engine marks the rows of each request's chunked
+//! ([`StateSpec::chunk_grid`]), and the engine marks the rows of each request's chunked
 //! prompt spans. Such a row starts on the grid, from its source with nothing folded,
 //! stores its state only at grid points and its end, and never drafts; per DeltaNet layer
 //! its positions go to the chunked forward ([`super::gdn_chunk`]) as one piece, read
@@ -79,10 +79,8 @@ mod seats;
 
 pub use scratch::{ScratchBound, scratch_bound};
 
-use std::collections::{HashMap, HashSet};
-
 use eidola_engine::executor::{
-    Executor, ExecutorError, SeqEntry, Slot, StateRow, StateWrite, StepInput, StepOutput,
+    Executor, ExecutorError, RowState, SeqEntry, Slot, StateRow, StepInput, StepOutput,
 };
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::spec::{
@@ -880,6 +878,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 image_bytes: (data_bytes - dn_bytes) as u64,
             });
         }
+        let fast = dev.profile() == QwenProfile::Fast;
+        check_hybrid(&cfg, &dims, fast)?;
         let spec = ModelSpec {
             vocab_size: dims.vocab,
             sampleable_vocab_size: cfg.sampleable_vocab_size,
@@ -900,6 +900,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 num_buffers: cfg.state_buffers,
                 host_buffers: cfg.host_state_buffers,
                 tail_positions: tail_cap,
+                chunk_grid: cfg.span_hybrid.then_some(CHUNK),
             }),
         };
         spec.validate()
@@ -907,7 +908,6 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let width = spec.max_blocks_per_seq() as usize;
         debug_assert_eq!(dims.groups, n32(width) * bs / dims.group);
         let scratch = Scratch::new(&dev)?;
-        let fast = dev.profile() == QwenProfile::Fast;
         let parts_width = if fast {
             check_fast(&weights, &cfg.bf16_splits)?
         } else {
@@ -921,7 +921,6 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 0
             }
         );
-        check_hybrid(&cfg, &dims, fast)?;
         let need_bound = scratch::need_bound(&dims, &cfg, fast)?;
         let table_words_bound = scratch::step_table_words(&dims, &cfg, &need_bound);
         let ring_bytes = scratch::table_ring_bytes(table_words_bound);
@@ -1286,7 +1285,7 @@ fn contexts_of(ctx: &[u32], toks: &[u32]) -> Vec<u32> {
 }
 
 impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
-    fn row_of(&self, step: &StepInput, i: usize, e: &SeqEntry, writes: Vec<StateWrite>) -> Row {
+    fn row_of(&self, step: &StepInput, e: &SeqEntry, history: &[u32], state: &RowState) -> Row {
         assert!(e.num_tokens >= 1, "a row needs at least one host token");
         let start = e.token_start as usize;
         let end = start + e.num_tokens as usize;
@@ -1310,7 +1309,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             e.slot
         );
         let h = self.spec.token_history as usize;
-        let context: Vec<u32> = step.aux.history_ids[i * h..(i + 1) * h]
+        let context: Vec<u32> = history
             .iter()
             .enumerate()
             .map(|(j, &t)| {
@@ -1321,7 +1320,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 }
             })
             .collect();
-        let base = step.aux.state_rows[i];
+        let RowState { base, writes, .. } = state;
         let toks = step.token_ids[start..end].to_vec();
         Row {
             slot: e.slot,
@@ -1341,7 +1340,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 drafts: 0,
                 tail_from: 0,
                 kv: true,
-                chunked: step.aux.chunked.get(i).copied().unwrap_or(false),
+                chunked: state.chunked,
             },
             context,
             toks,
@@ -1554,54 +1553,24 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             self.seat_tables.mark(u.slot, u.group as usize, u.index);
         }
         self.flush_seat_tables()?;
-        assert_eq!(
-            step.aux.state_rows.len(),
-            step.seqs.len(),
-            "every row names its state base"
-        );
-        assert_eq!(
-            step.aux.history_ids.len(),
-            step.seqs.len() * self.spec.token_history as usize,
-            "every row carries its token history"
-        );
-        assert!(
-            step.aux.chunked.is_empty() || step.aux.chunked.len() == step.seqs.len(),
-            "chunked rows marked for some rows"
-        );
-        assert!(
-            self.cfg.span_hybrid || !step.aux.chunked.contains(&true),
-            "a chunked row without a chunk grid"
-        );
-        let mut by_row: HashMap<u32, Vec<StateWrite>> = HashMap::new();
-        let mut written = HashSet::new();
-        for w in &step.aux.state_writes {
-            assert!(
-                written.insert(w.buffer),
-                "state buffer {} written twice",
-                w.buffer
+        let states = step.row_states();
+        for (aux, state) in step.aux.iter().zip(&states) {
+            assert_eq!(
+                aux.history.len(),
+                self.spec.token_history as usize,
+                "every row carries its token history"
             );
-            by_row.entry(w.row).or_default().push(*w);
-        }
-        for (i, r) in step.aux.state_rows.iter().enumerate() {
-            if r.base != NULL_STATE {
-                let foreign = step
-                    .aux
-                    .state_writes
-                    .iter()
-                    .any(|w| w.buffer == r.base && w.row as usize != i);
-                assert!(
-                    !foreign,
-                    "state buffer {}: written while another row reads it",
-                    r.base
-                );
-            }
+            assert!(
+                self.cfg.span_hybrid || !state.chunked,
+                "a chunked row without a chunk grid"
+            );
         }
         let mut rows: Vec<Row> = Vec::with_capacity(step.seqs.len());
-        for (i, e) in step.seqs.iter().enumerate() {
-            rows.push(self.row_of(step, i, e, by_row.remove(&n32(i)).unwrap_or_default()));
+        for ((e, aux), state) in step.seqs.iter().zip(&step.aux).zip(&states) {
+            rows.push(self.row_of(step, e, &aux.history, state));
         }
-        for (i, row) in rows.iter_mut().enumerate() {
-            self.check_row(row, step.aux.state_rows[i]);
+        for (row, state) in rows.iter_mut().zip(&states) {
+            self.check_row(row, state.base);
         }
         let stride = self.spec.max_draft_tokens + 1;
         if rows.is_empty() {
@@ -2504,10 +2473,6 @@ impl<D: Qwen4Device> Drop for Qwen4CudaExecutor<D> {
 impl<D: Qwen4Device> Executor for Qwen4CudaExecutor<D> {
     fn spec(&self) -> &ModelSpec {
         &self.spec
-    }
-
-    fn chunk_grid(&self) -> Option<u32> {
-        self.cfg.span_hybrid.then_some(CHUNK)
     }
 
     fn execute(&mut self, step: &StepInput) -> std::result::Result<StepOutput, ExecutorError> {

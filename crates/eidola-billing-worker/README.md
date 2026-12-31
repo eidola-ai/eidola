@@ -47,7 +47,7 @@ v1.charge.dispute.funds_withdrawn
 v1.charge.dispute.funds_reinstated
 ```
 
-`STRIPE_WEBHOOK_SECRET` is that destination's signing secret (`whsec_…`); every destination has its own. Retire any snapshot destination pointed at this endpoint: its deliveries are refused, and they fail visibly in Stripe's delivery log rather than being processed. The list is `BILLING_EVENT_TYPES` in the shared billing crate, which `compose.yaml`'s stripe-cli forwards for local development.
+`STRIPE_WEBHOOK_SECRET` is that destination's signing secret (`whsec_…`); every destination has its own. Retire any snapshot destination pointed at this endpoint: its deliveries are refused, and they fail visibly in Stripe's delivery log rather than being processed. The list is `STRIPE_EVENTS` in the shared billing crate, which `compose.yaml`'s stripe-cli forwards for local development.
 
 The worker needs the database settings and `STRIPE_API_KEY`, but no webhook secret. It opens no HTTP listener. Its timer retries pending database work, including webhook observations, account repair requests, and interrupted refunds/closures; it never periodically scans Stripe accounts. Each process handles one batch at a time. Scale worker containers for parallel accounts. Database locks coordinate duplicate deliveries, multiple workers, and direct support commands; durable operation identities and Stripe idempotency remain necessary when a process loses a provider response.
 
@@ -68,7 +68,7 @@ Metrics carry fixed labels only: no account, customer, event, charge or refund i
 
 Logs are kept to operator conditions, once per change of state: database calls starting to fail or the database refusing the build's protocol version, and the database answering again; signature or clock failures; Stripe refusing the key; pending work of a kind or protocol version the worker cannot run; and why a role stopped.
 
-Each role has its own image: [oci/eidola-server-accounts/Containerfile](../../oci/eidola-server-accounts/Containerfile) and [oci/eidola-billing-worker/Containerfile](../../oci/eidola-billing-worker/Containerfile), which also carries the support commands. The artifacts workflow builds them reproducibly and publishes them as `ghcr.io/eidola-ai/eidola-server-accounts` and `ghcr.io/eidola-ai/eidola-billing-worker` (tags `main`, `sha-<short>` and each release's `v*`); from manifest schema 7 a release's `artifact-manifest.json` records their digests under those names, so deploy by digest. Both services run outside the attested boundary: nothing verifies the images at runtime, and a digest is checked by pulling it or by rebuilding. To build them locally, from the repository root:
+Each role has its own image: [oci/eidola-server-accounts/Containerfile](../../oci/eidola-server-accounts/Containerfile) and [oci/eidola-billing-worker/Containerfile](../../oci/eidola-billing-worker/Containerfile), which also carries the support commands. The artifacts workflow builds them reproducibly and publishes them as `ghcr.io/eidola-ai/eidola-server-accounts` and `ghcr.io/eidola-ai/eidola-billing-worker` (tags `main`, `sha-<short>` and each release's `v*`); a release's `artifact-manifest.json` records their digests under those names, so deploy by digest. Both services run outside the attested boundary: nothing verifies the images at runtime, and a digest is checked by pulling it or by rebuilding. To build them locally, from the repository root:
 
 ```sh
 docker buildx bake server-accounts billing-worker

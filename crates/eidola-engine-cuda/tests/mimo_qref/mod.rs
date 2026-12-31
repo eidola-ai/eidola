@@ -18,7 +18,7 @@
 //! f32 accumulation order in the GEMMs and norms.
 #![allow(dead_code)]
 
-use eidola_engine_model::mimo::ReferenceModel;
+use eidola_engine_model::mimo::MimoModel;
 use eidola_engine_model::mimo::attention::{apply_rope, attend, rope_cos_sin, visible};
 use eidola_engine_model::mimo::forward::route;
 use eidola_engine_model::mimo::weights::FfnWeights;
@@ -106,7 +106,7 @@ fn swiglu_quant(
 }
 
 /// Residual stream after every layer and the logits at every position.
-pub fn forward(m: &ReferenceModel, tokens: &[u32]) -> (Vec<Matrix>, Matrix) {
+pub fn forward(m: &MimoModel, tokens: &[u32]) -> (Vec<Matrix>, Matrix) {
     let w = &m.weights;
     let cfg = &w.config;
     let eps = cfg.rms_norm_eps;

@@ -2,19 +2,23 @@
 //! the account service and the billing worker.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
 
 use crate::BillingError;
 
+/// What a process last found the billing database doing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DatabaseState {
+    Healthy,
+    Failing,
+    ProtocolUnconfigured,
+    ProtocolIncompatible,
+    SchemaBehind,
+}
+
 /// The billing database as this process last found it, logged only when that
 /// changes: failing calls, refusing this build's protocol, or answering.
-pub struct DatabaseHealth(AtomicU8);
-
-const HEALTHY: u8 = 0;
-const FAILING: u8 = 1;
-const UNCONFIGURED: u8 = 2;
-const INCOMPATIBLE: u8 = 3;
-const SCHEMA_BEHIND: u8 = 4;
+pub struct DatabaseHealth(Mutex<DatabaseState>);
 
 impl Default for DatabaseHealth {
     fn default() -> Self {
@@ -24,46 +28,50 @@ impl Default for DatabaseHealth {
 
 impl DatabaseHealth {
     pub const fn new() -> Self {
-        Self(AtomicU8::new(HEALTHY))
+        Self(Mutex::new(DatabaseState::Healthy))
     }
 
     /// Record what one database call found, logging when the state changes.
     /// Errors that say nothing about the database itself leave it as it was.
     /// Returns whether it logged.
     pub fn observe(&self, role: &str, result: Result<(), &BillingError>) -> bool {
+        use BillingError as E;
         let state = match result {
-            Ok(()) => HEALTHY,
-            Err(error) => match error.protocol_refusal() {
-                Some("not_configured") => UNCONFIGURED,
-                Some(_) => INCOMPATIBLE,
-                None if error.schema_behind() => SCHEMA_BEHIND,
-                None if matches!(error, BillingError::Database(_)) => FAILING,
-                None => return false,
-            },
+            Ok(()) => DatabaseState::Healthy,
+            Err(E::Database(_)) => DatabaseState::Failing,
+            Err(E::ProtocolUnconfigured) => DatabaseState::ProtocolUnconfigured,
+            Err(E::ProtocolIncompatible) => DatabaseState::ProtocolIncompatible,
+            Err(E::SchemaBehind) => DatabaseState::SchemaBehind,
+            Err(_) => return false,
         };
-        if self.0.swap(state, Ordering::Relaxed) == state {
+        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if std::mem::replace(&mut *last, state) == state {
             return false;
         }
+        drop(last);
         match (state, result) {
-            (HEALTHY, _) => tracing::info!(role, "billing database is answering again"),
+            (DatabaseState::Healthy, _) => {
+                tracing::info!(role, "billing database is answering again")
+            }
             // The error is a fixed description or a SQLSTATE, never row data.
-            (FAILING, Err(error)) => tracing::error!(
+            (DatabaseState::Failing, result) => tracing::error!(
                 role,
-                "billing database calls are failing ({error}); billing {role} work waits for it"
+                "billing database calls are failing ({}); billing {role} work waits for it",
+                result.err().map(ToString::to_string).unwrap_or_default()
             ),
-            (UNCONFIGURED, _) => tracing::error!(
+            (DatabaseState::ProtocolUnconfigured, _) => tracing::error!(
                 role,
                 "billing database names no billing protocol (billing_protocol is empty); \
                  billing {role} work is refused until it does"
             ),
-            (SCHEMA_BEHIND, _) => tracing::error!(
+            (DatabaseState::SchemaBehind, _) => tracing::error!(
                 role,
                 "the database has not had schema migration {:04}, which this build needs, or this \
                  role may not read schema_migration: apply the migrations \
                  (crates/eidola-schema/README.md), then the grants",
                 crate::store::SCHEMA_MIGRATION
             ),
-            _ => tracing::error!(
+            (DatabaseState::ProtocolIncompatible, _) => tracing::error!(
                 role,
                 "billing database's protocol version is not this build's; billing {role} \
                  work is refused until a compatible build runs"
@@ -108,9 +116,9 @@ mod tests {
     fn database_health_logs_only_its_transitions() {
         let health = DatabaseHealth::new();
         let down = BillingError::Database("08006".into());
-        let refused = BillingError::ServiceUnavailable("billing protocol is incompatible".into());
-        let behind = BillingError::ServiceUnavailable(crate::error::SCHEMA_BEHIND.into());
-        let busy = BillingError::ServiceUnavailable("billing workers are busy".into());
+        let refused = BillingError::ProtocolIncompatible;
+        let behind = BillingError::SchemaBehind;
+        let busy = BillingError::Busy;
         assert!(!health.observe("worker", Ok(())));
         assert!(health.observe("worker", Err(&down)));
         assert!(!health.observe("worker", Err(&down)));

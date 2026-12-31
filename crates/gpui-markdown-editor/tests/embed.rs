@@ -60,9 +60,12 @@ fn embed_editor(
     let state = EditorState {
         markdown: markdown.into(),
         selection: Selection::Cursor(cursor),
-        embeds: EmbedMap::new([(1u64, "quoted **text**".to_string())]),
     };
-    open_editor(cx, state)
+    let (window, editor) = open_editor(cx, state);
+    editor.update(cx, |e, cx| {
+        e.set_embeds([(1u64, "quoted **text**".to_string())], cx)
+    });
+    (window, editor)
 }
 
 fn apply(cx: &mut TestAppContext, editor: &Entity<MarkdownEditorState>, event: EditorEvent) {
@@ -471,12 +474,12 @@ fn readonly_editor_promotes_embeds_and_refuses_mutation(_cx: &mut TestAppContext
     let state = EditorState {
         markdown: src.clone(),
         selection: Selection::Cursor(0),
-        embeds: EmbedMap::new([(1u64, "quoted".to_string())]),
     };
+    let embeds = EmbedMap::new([(1u64, "quoted".to_string())]);
     // The readonly render spec promotes exactly like the editable one (the
     // GUI's post view is a disabled editor).
     let tree = gpui_markdown_editor::parse(&state.markdown);
-    let spec = gpui_markdown_editor::render::render_readonly(&state, &tree);
+    let spec = gpui_markdown_editor::render::render_readonly(&state, &tree, &embeds);
     assert!(
         spec.blocks
             .iter()
@@ -484,12 +487,20 @@ fn readonly_editor_promotes_embeds_and_refuses_mutation(_cx: &mut TestAppContext
     );
     // Mutating events are refused wholesale; the marker text is untouched.
     let end = 4 + MARKER.len();
-    let s2 = update_readonly(state, EditorEvent::SetSelection(Selection::Cursor(end)));
-    let s3 = update_readonly(s2, EditorEvent::DeleteBackward);
+    let s2 = update_readonly(
+        state,
+        EditorEvent::SetSelection(Selection::Cursor(end)),
+        &embeds,
+    );
+    let s3 = update_readonly(s2, EditorEvent::DeleteBackward, &embeds);
     assert_eq!(s3.markdown, src);
     // Selection stays embed-atomic in readonly too: an interior position
     // snaps to an edge.
-    let s4 = update_readonly(s3, EditorEvent::SetSelection(Selection::Cursor(4 + 3)));
+    let s4 = update_readonly(
+        s3,
+        EditorEvent::SetSelection(Selection::Cursor(4 + 3)),
+        &embeds,
+    );
     let p = s4.selection.head();
     assert!(p == 4 || p == end, "readonly interior snap; got {p}");
 }
@@ -531,17 +542,21 @@ fn click_on_a_non_final_embed_fires_the_host_callback(cx: &mut TestAppContext) {
     let state = EditorState {
         markdown: src.clone(),
         selection: Selection::Cursor(0),
-        embeds: EmbedMap::new([
-            (1u64, "first quote".to_string()),
-            (2u64, "second quote".to_string()),
-        ]),
     };
+    let embeds = [
+        (1u64, "first quote".to_string()),
+        (2u64, "second quote".to_string()),
+    ];
     let clicked: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
     let clicked_in = clicked.clone();
     cx.update(gpui_component::init);
     let mut inner: Option<Entity<MarkdownEditorState>> = None;
     let window = cx.open_window(size(px(560.), px(600.)), |window, cx| {
-        let editor = cx.new(|cx| MarkdownEditorState::with_state(state, window, cx));
+        let editor = cx.new(|cx| {
+            let mut editor = MarkdownEditorState::with_state(state, window, cx);
+            editor.set_embeds(embeds, cx);
+            editor
+        });
         inner = Some(editor.clone());
         let harness = cx.new(|_| ClickHarness {
             state: editor.clone(),
@@ -658,12 +673,16 @@ fn embed_paint(
     let state = EditorState {
         markdown: MARKER.into(),
         selection: Selection::Cursor(0),
-        embeds: EmbedMap::new([(1u64, content.to_string())]),
     };
+    let embeds = [(1u64, content.to_string())];
     cx.update(gpui_component::init);
     let mut inner: Option<Entity<MarkdownEditorState>> = None;
     let window = cx.open_window(size(px(560.), px(600.)), |window, cx| {
-        let editor = cx.new(|cx| MarkdownEditorState::with_state(state, window, cx));
+        let editor = cx.new(|cx| {
+            let mut editor = MarkdownEditorState::with_state(state, window, cx);
+            editor.set_embeds(embeds, cx);
+            editor
+        });
         inner = Some(editor.clone());
         let harness = cx.new(|_| EditorHarness {
             state: editor.clone(),
@@ -793,4 +812,30 @@ fn embedded_inline_math_typesets_instead_of_showing_its_source(cx: &mut TestAppC
 fn an_embedded_thematic_break_paints_a_rule(cx: &mut TestAppContext) {
     let (_, chrome) = embed_paint(cx, "above\n\n---\n\nbelow");
     assert_eq!(chrome.rules, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Undo
+// ---------------------------------------------------------------------------
+
+#[gpui::test]
+fn undo_restores_the_words_and_not_what_the_host_supplied(cx: &mut TestAppContext) {
+    let src = format!("before\n\n{MARKER}\n\nafter");
+    let (window, editor) = embed_editor(cx, &src, 0);
+    editor.update(cx, |e, cx| {
+        assert!(e.remove_embed_marker(1, cx));
+        assert!(!e.remove_embed_marker(1, cx), "none is left");
+        e.set_embeds([(2, "another".to_string())], cx);
+    });
+    let focus = editor.read_with(cx, |e, _| e.focus_handle.clone());
+    cx.update_window(window, |_, window, cx| {
+        focus.dispatch_action(&gpui_markdown_editor::Undo, window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    editor.read_with(cx, |e, _| {
+        assert_eq!(e.value(), src);
+        assert_eq!(e.embeds().get(1), None);
+        assert_eq!(e.embeds().get(2), Some("another"));
+    });
 }

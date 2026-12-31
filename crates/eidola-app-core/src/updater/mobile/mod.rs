@@ -56,21 +56,18 @@ use self::row::{BUNDLE_KEY, BundleFile, BundleRow};
 pub use self::store::{
     BundleState, BundleStore, BundleStoreError, EMBEDDED, SealedBundle, ServingBundle, StoredBundle,
 };
+use super::claims::{self, ClaimsComparison};
 use super::human_attestation::hex_encode;
 use super::{
     Discovery, DiscoveryError, Fetcher, ReleaseCheckError, ReleaseEvidence, ReleaseIndex,
     ReleasePins, ReleaseSummary,
 };
-use crate::updates::{self, ClaimsComparison};
 
 /// What [`prepare`] found.
 #[derive(Debug)]
 pub enum BundleUpdate {
     /// No release newer than this bundle is marked latest.
     UpToDate { latest_version: Option<String> },
-    /// A newer release verified, but its manifest predates the mobile
-    /// bundle and records none: a real release this app cannot take.
-    Unbundled { summary: Box<ReleaseSummary> },
     /// A newer release verified and records a bundle, ready for the user's
     /// decision.
     Available(Box<PendingBundleUpdate>),
@@ -88,12 +85,12 @@ pub async fn prepare(
     installed_version: &str,
     pins: &ReleasePins,
 ) -> Result<BundleUpdate, ReleaseCheckError> {
-    let (release, evidence) = match super::discover_next_release(
+    let (release, evidence, claims) = match super::discover_next_release(
         fetcher,
         releases_url,
         installed_version,
         pins,
-        &crate::updates::expected_claims(),
+        &claims::expected_claims(),
     )
     .await
     {
@@ -108,11 +105,14 @@ pub async fn prepare(
             });
         }
         Ok(Discovery::Next {
-            release, evidence, ..
-        }) => (release, evidence),
+            release,
+            evidence,
+            claims,
+            ..
+        }) => (release, evidence, claims),
         Err(DiscoveryError { error, .. }) => return Err(error),
     };
-    PendingBundleUpdate::from_evidence(&release, *evidence)
+    PendingBundleUpdate::from_evidence(&release, *evidence, claims)
 }
 
 /// A verified release's bundle, waiting for the user.
@@ -132,14 +132,12 @@ impl PendingBundleUpdate {
     ///
     /// `evidence` is [`super::verify_release`]'s, for `release`; nothing is
     /// read from anywhere else. The manifest must declare a schema this build
-    /// accepts (`updates::SUPPORTED_MANIFEST_SCHEMA_VERSIONS`), and is held
-    /// to the one it declares: a manifest from before the bundle's schema
-    /// records none
-    /// ([`BundleUpdate::Unbundled`]), and one from it on records one, well
-    /// formed, with a download for it in `release.json`.
+    /// accepts (`claims::SUPPORTED_MANIFEST_SCHEMA_VERSIONS`) and record a
+    /// bundle, well formed, with a download for it in `release.json`.
     pub fn from_evidence(
         release: &ReleaseIndex,
         evidence: ReleaseEvidence,
+        claims: ClaimsComparison,
     ) -> Result<BundleUpdate, ReleaseCheckError> {
         let refuse = |reason: String| ReleaseCheckError::Rejected(reason);
 
@@ -173,7 +171,7 @@ impl PendingBundleUpdate {
         // that the row it looks for kept its meaning. This is the installer,
         // so there is no "treat as update" here; a newer client takes it.
         if !declared.is_some_and(|v| {
-            updates::SUPPORTED_MANIFEST_SCHEMA_VERSIONS
+            claims::SUPPORTED_MANIFEST_SCHEMA_VERSIONS
                 .iter()
                 .any(|s| u64::from(*s) == v)
         }) {
@@ -183,35 +181,17 @@ impl PendingBundleUpdate {
                 manifest
                     .get("schema_version")
                     .map_or_else(|| "«missing»".to_string(), |v| v.to_string()),
-                updates::SUPPORTED_MANIFEST_SCHEMA_VERSIONS
+                claims::SUPPORTED_MANIFEST_SCHEMA_VERSIONS
             )));
         }
-        let records_bundle = declared.is_some_and(|v| v >= updates::MOBILE_ARTIFACT_SET_SCHEMA);
-        let entry = manifest.get("artifacts").and_then(|a| a.get(BUNDLE_KEY));
-        let entry = match (entry, records_bundle) {
-            (None, false) => {
-                return Ok(BundleUpdate::Unbundled {
-                    summary: Box::new(evidence.summary),
-                });
-            }
-            (Some(entry), true) => entry,
-            (None, true) => {
-                return Err(refuse(format!(
-                    "artifact-manifest.json declares schema {} but records no `{BUNDLE_KEY}`, \
-                     which every manifest from schema {} on records",
-                    declared.unwrap_or_default(),
-                    updates::MOBILE_ARTIFACT_SET_SCHEMA
-                )));
-            }
-            (Some(_), false) => {
-                return Err(refuse(format!(
-                    "artifact-manifest.json records `{BUNDLE_KEY}` under schema {}, which does \
-                     not have it; it is recorded from schema {} on",
-                    declared.map_or_else(|| "«missing»".into(), |v| v.to_string()),
-                    updates::MOBILE_ARTIFACT_SET_SCHEMA
-                )));
-            }
-        };
+        let entry = manifest
+            .get("artifacts")
+            .and_then(|a| a.get(BUNDLE_KEY))
+            .ok_or_else(|| {
+                refuse(format!(
+                    "artifact-manifest.json records no `{BUNDLE_KEY}`, which its schema requires"
+                ))
+            })?;
         let row = BundleRow::from_value(entry)
             .map_err(|e| refuse(format!("artifact-manifest.json's `{BUNDLE_KEY}`: {e}")))?;
 
@@ -237,19 +217,10 @@ impl PendingBundleUpdate {
             )));
         }
 
-        let attested = updates::attested_claims(&manifest);
-        let expected = updates::expected_claims();
-        let mut deltas = updates::compare_claims(&expected, &attested);
-        deltas.extend(evidence.summary.omission_deltas());
-
         Ok(BundleUpdate::Available(Box::new(Self {
             summary: evidence.summary,
             manifest_sha256: evidence.manifest_sha256,
-            claims: ClaimsComparison {
-                expected,
-                attested,
-                deltas,
-            },
+            claims,
             version,
             container_url,
             row,

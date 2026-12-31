@@ -25,12 +25,12 @@
 #
 # The one step this script does *not* perform is trusting the mock TLS root
 # in your OS trust store: that needs `sudo`, and the exact invocation is
-# left for a human to run. It is printed when it's needed, and the
-# ready-to-uncomment lines are in `trust_ca_note` / `untrust_ca_note` below.
+# left for a human to run. It is printed when it's needed.
 #
-# Settings (all optional), read from the environment first and then from
-# `.env` (see `dotenv_get`). They fall into two deliberately different
-# classes:
+# Settings (all optional), read from the environment. The just recipes load
+# `.env` into it, as Compose does for the stack, so a value that lives there
+# reaches both; run directly, this script sees only what is exported. They
+# fall into two deliberately different classes:
 #
 #   DEV_MEASUREMENT       the measurement the shim advertises — literally the
 #                         same scalar on both sides, so one value has to
@@ -61,7 +61,7 @@
 #
 # Only `enable` reads DEV_MEASUREMENT. `disable` drops the whole measurement
 # override list unconditionally, so reverting can never depend on reproducing
-# the environment that configured it — or on `.env` being well-formed.
+# the environment that configured it.
 
 set -euo pipefail
 # `BASH_SOURCE`, not `$0`: everything below resolves paths relative to the
@@ -69,95 +69,25 @@ set -euo pipefail
 # the tests do, to exercise the functions directly).
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-# Read one key out of `.env`, without executing it. Compose reads `.env` from
-# the project directory automatically, and the justfile's `set dotenv-load`
-# gives every recipe the same view — so a value that lives there reaches both
-# `just dev` (the shim) and `just client-local` (the client). Running this
-# script directly has to see it too, or the shim advertises one measurement
-# while the client trusts another. Environment wins over `.env`, matching
-# what both compose and just do.
-#
-# Deliberately not `source .env`: that executes arbitrary shell, and this
-# file holds real secrets (STRIPE_API_KEY, CREDENTIAL_MASTER_KEY) that would then
-# be exported into every process this script spawns.
-#
-# The supported subset of compose's `.env` grammar, verified against
-# `docker compose config`: `export` prefix, single or double quotes, an
-# inline `#` comment after whitespace (or after a closing quote), and a bare
-# `#` inside an unquoted value staying literal. The one thing compose does
-# that this deliberately does not is interpolate `${VAR}` — reimplementing
-# that is reimplementing compose — so a value containing `${` warns and is
-# passed through literally, where the caller's validation rejects it loudly.
-#
-# **Exit status reports presence, stdout reports the value** — `KEY=` in
-# `.env` is *set to empty* for compose (it renders `""`, where an absent key
-# renders `null` and never reaches the container), so a caller cannot infer
-# "not present" from an empty string.
-dotenv_get() {
-    local key="$1" line
-    [ -f .env ] || return 1
-    line="$(grep -E "^[[:space:]]*(export[[:space:]]+)?${key}[[:space:]]*=" .env | tail -n 1 || true)"
-    [ -n "$line" ] || return 1
-    line="${line#*=}"
-    line="${line%$'\r'}"                       # tolerate CRLF
-    line="${line#"${line%%[![:space:]]*}"}"    # trim leading space
-    if [[ "$line" =~ ^\"([^\"]*)\" ]] || [[ "$line" =~ ^\'([^\']*)\' ]]; then
-        # Quoted: the quoted span is the value; anything after it is comment.
-        line="${BASH_REMATCH[1]}"
-    else
-        line="${line%%[[:space:]]#*}"          # ` # comment` — `a#b` is literal
-        line="${line%"${line##*[![:space:]]}"}" # trim trailing space
-    fi
-    if [[ "$line" == *'${'* ]]; then
-        echo "WARNING: $key in .env contains \${...}, which this script does not" >&2
-        echo "         interpolate (compose does). Export the variable instead." >&2
-    fi
-    printf '%s' "$line"
-}
-
-# Environment, then `.env`, then the built-in default.
-#
-# **Set-but-empty is set.** `DEV_MEASUREMENT= just dev` makes compose pass the
-# empty value to the shim rather than fall back to `.env` (verified against
-# `docker compose config`: the export renders `""`), so treating empty as
-# "unset" here would hand the client a `.env` measurement the shim never
-# advertises — the exact divergence reading `.env` exists to prevent. An empty
-# value therefore survives to the caller, where `enable` refuses it by name
-# instead of silently substituting something else.
-setting() {
-    local name="$1" default="$2" value
-    if [ -n "${!1+x}" ]; then # exported, even if empty
-        value="${!1}"
-    elif value="$(dotenv_get "$name")"; then # present in .env, even if empty
-        :
-    else
-        value="$default"
-    fi
-    printf '%s' "$value"
-}
-
-# Refuse a setting that resolved to empty. Only `enable` calls this: a broken
-# environment must never stop `disable` from putting the client back on the
-# pin.
+# Refuse a setting that is exported empty. Compose passes an empty value to the
+# shim rather than its default, so replacing it here would trust a measurement
+# the shim does not advertise. Only `enable` calls this: a broken environment
+# must never stop `disable` from putting the client back on the pin.
 require_nonempty_setting() {
     [ -n "$2" ] && return 0
-    echo "ERROR: $1 resolved to an empty value." >&2
-    echo "       An exported-but-empty variable (or a bare \`$1=\` in .env)" >&2
-    echo "       wins over the fallbacks — the same precedence compose uses," >&2
-    echo "       which is why it is not silently replaced here. Unset it to" >&2
-    echo "       fall back to .env or the built-in default." >&2
+    echo "ERROR: $1 is set but empty. Unset it to use the built-in default." >&2
     exit 1
 }
 
-CERT_DIR="$(setting EIDOLA_DEV_CERT_DIR .dev-certs)"
-BASE_URL="$(setting EIDOLA_DEV_BASE_URL https://localhost:8443)"
+CERT_DIR="${EIDOLA_DEV_CERT_DIR-.dev-certs}"
+BASE_URL="${EIDOLA_DEV_BASE_URL-https://localhost:8443}"
 
 # 48 zero bytes as hex — the launch digest tinfoil-shim-mock advertises unless
 # DEV_MEASUREMENT is set on the shim. Its reports carry a zero HOST_DATA (no
 # DEV_HOST_DATA is passed to it here) and the platform images' guest policy,
 # so the trusted launch identity is `<measurement>:<zeros>:0x30133`.
 ZERO_MEASUREMENT="000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
-MEASUREMENT="$(setting DEV_MEASUREMENT "$ZERO_MEASUREMENT")"
+MEASUREMENT="${DEV_MEASUREMENT-$ZERO_MEASUREMENT}"
 ZERO_HOST_DATA="0000000000000000000000000000000000000000000000000000000000000000"
 MEASUREMENT_SPEC="$MEASUREMENT:$ZERO_HOST_DATA:0x30133"
 
@@ -182,7 +112,7 @@ platform() {
 # different identity from the SEV-SNP ARK/ASK, which stay out of the OS trust
 # store (Apple's Security framework can't chain-validate RSA-PSS). Trusting it
 # is a privileged, system-wide change, so this script only tells you the
-# command; the mutation itself is the commented block in each function.
+# command.
 
 # Best-effort, read-only: is *this* mock TLS root already trusted?
 # Prints `trusted`, `untrusted`, or `unknown`.
@@ -295,22 +225,6 @@ trust_ca_note() {
             echo "    (unrecognized platform — see the CLI section of README.md)"
             ;;
     esac
-
-    # KEYCHAIN MUTATION — deliberately left commented out. It needs sudo,
-    # rewrites the system-wide trust store, and has NOT been executed or
-    # validated by the author of this script. Uncomment (and delete the
-    # printing above) once you have run it by hand and are happy with the
-    # exact invocation.
-    #
-    # case "$(platform)" in
-    #     Darwin)
-    #         sudo security add-trusted-cert -d -r trustRoot \
-    #             -k /Library/Keychains/System.keychain "$TLS_CA"
-    #         ;;
-    #     Linux)
-    #         sudo cp "$TLS_CA" "$LINUX_CA_PATH" && sudo update-ca-certificates
-    #         ;;
-    # esac
 }
 
 untrust_ca_note() {
@@ -353,19 +267,6 @@ untrust_ca_note() {
             echo ""
             ;;
     esac
-
-    # KEYCHAIN MUTATION — see the note in `trust_ca_note`. Same reasoning,
-    # same status: unvalidated, so left commented out.
-    #
-    # case "$(platform)" in
-    #     Darwin)
-    #         while sudo security delete-certificate -c "$TLS_CA_CN" -t \
-    #             /Library/Keychains/System.keychain 2>/dev/null; do :; done
-    #         ;;
-    #     Linux)
-    #         sudo rm "$LINUX_CA_PATH" && sudo update-ca-certificates --fresh
-    #         ;;
-    # esac
 }
 
 # ── Commands ─────────────────────────────────────────────────────────────────
@@ -486,16 +387,11 @@ cmd_enable() {
     require_nonempty_setting EIDOLA_DEV_BASE_URL "$BASE_URL"
     require_nonempty_setting DEV_MEASUREMENT "$MEASUREMENT"
     require_certs
-    # Belt-and-braces over the CLI's own parse-before-write validation: the
-    # measurement can now arrive from `.env`, and naming the source beats a
-    # bare parse error. A shape this rejects would also panic the shim.
+    # The CLI parses before it writes too; this names the variable. A shape it
+    # rejects would also panic the shim.
     if ! printf '%s' "$MEASUREMENT" | grep -qE '^[0-9a-fA-F]{96}$'; then
         echo "ERROR: DEV_MEASUREMENT must be 96 hex characters (48 bytes), got:" >&2
         echo "       $MEASUREMENT" >&2
-        echo "       (checked the environment, then .env)" >&2
-        echo "       If that value came from .env, note this script does not" >&2
-        echo "       interpolate \${...} the way compose does — export the" >&2
-        echo "       variable instead." >&2
         exit 1
     fi
     echo "==> Pointing the local client at $BASE_URL"

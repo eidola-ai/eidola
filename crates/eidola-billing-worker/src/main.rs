@@ -3,7 +3,7 @@
 use clap::{Args, Parser, Subcommand};
 use eidola_billing::BillingError;
 use eidola_billing::service::BillingService;
-use eidola_billing::store::{RefundOperation, RefundRequest, Store};
+use eidola_billing::store::{RefundAmount, RefundOperation, RefundRequest, Store};
 use eidola_billing::stripe::StripeClient;
 use eidola_billing_worker::telemetry;
 use eidola_common::env::Env;
@@ -102,11 +102,17 @@ struct Refund {
     #[arg(
         long,
         conflicts_with = "cash_minor",
-        required_unless_present = "cash_minor"
+        required_unless_present = "cash_minor",
+        value_parser = clap::value_parser!(i64).range(1..)
     )]
     credits: Option<i64>,
     /// Cash-only refund or remedy in original currency minor units; NO credit effect.
-    #[arg(long, conflicts_with = "credits", required_unless_present = "credits")]
+    #[arg(
+        long,
+        conflicts_with = "credits",
+        required_unless_present = "credits",
+        value_parser = clap::value_parser!(i64).range(1..)
+    )]
     cash_minor: Option<i64>,
     #[arg(long)]
     reason: String,
@@ -116,20 +122,20 @@ struct Refund {
 
 impl Refund {
     fn request(&self) -> Result<RefundRequest, BillingError> {
-        if self.credits.is_some_and(|n| n <= 0)
-            || self.cash_minor.is_some_and(|n| n <= 0)
-            || self.reason.trim().is_empty()
-        {
-            return Err(BillingError::Invalid(
-                "refund requires a positive amount and a reason".into(),
-            ));
-        }
+        let amount = match (self.credits, self.cash_minor) {
+            (Some(credits), None) => RefundAmount::Credits(credits),
+            (None, Some(minor)) => RefundAmount::CashOnly(minor),
+            _ => {
+                return Err(BillingError::Invalid(
+                    "refund requires credits or a cash-only amount".into(),
+                ));
+            }
+        };
         Ok(RefundRequest {
             id: self.operation,
             account_id: self.account,
             purchase_id: self.purchase.clone(),
-            credits: self.credits.unwrap_or(0),
-            cash_minor: self.cash_minor,
+            amount,
             reason: self.reason.clone(),
         })
     }
@@ -182,7 +188,7 @@ async fn run(cli: Cli, env: &Env) -> Result<Value, BillingError> {
     let database_url = required_env(env, "DATABASE_URL")?;
     let password = env.var("DATABASE_PASSWORD");
     let cert = env.var("DATABASE_SSL_CERT");
-    let pool = eidola_billing::connection::create_pool(
+    let pool = eidola_postgres::create_pool(
         &database_url,
         password.as_deref(),
         cert.as_deref(),
@@ -190,7 +196,7 @@ async fn run(cli: Cli, env: &Env) -> Result<Value, BillingError> {
     )
     .map_err(BillingError::Database)?;
     if matches!(cli.command, Command::Work { .. }) {
-        eidola_billing::metrics::register_db_pool(pool.clone());
+        eidola_postgres::metrics::register_pool(pool.clone());
     }
     let store = Store::new(pool.clone());
     match &cli.command {
@@ -343,8 +349,7 @@ mod tests {
             panic!()
         };
         let request = command.request().unwrap();
-        assert_eq!(request.credits, 0);
-        assert_eq!(request.cash_minor, Some(500));
+        assert_eq!(request.amount, RefundAmount::CashOnly(500));
         assert!(!command.execute);
         args.extend(["--credits", "1000000"]);
         assert!(Cli::try_parse_from(args).is_err());
@@ -359,8 +364,15 @@ mod tests {
             panic!()
         };
         assert!(command.execute);
-        assert_eq!(command.request().unwrap().cash_minor, None);
-        assert_eq!(command.request().unwrap().credits, 1_000_000);
+        assert_eq!(
+            command.request().unwrap().amount,
+            RefundAmount::Credits(1_000_000)
+        );
+        for amount in ["--credits=0", "--credits=-1", "--cash-minor=0"] {
+            let mut args = refund_args();
+            args.push(amount);
+            assert!(Cli::try_parse_from(args).is_err(), "{amount}");
+        }
     }
 
     #[test]

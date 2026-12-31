@@ -7,10 +7,12 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use deadpool_postgres::{ClientWrapper, Pool};
+use eidola_telemetry::trace::in_span;
 use tokio_postgres::types::{ToSql, Type};
 use uuid::Uuid;
 
 use crate::BillingError;
+use crate::balance::LOCK_ACCOUNT;
 
 /// What [`record_credential_issuance`] found or did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,10 +55,6 @@ impl StoredIssuance {
         }
     }
 }
-
-/// Locks the account row, which every balance mutation takes first and holds
-/// until it commits.
-const LOCK_ACCOUNT: &str = "SELECT 1 FROM account WHERE id = $1 FOR UPDATE";
 
 /// The issuance decision and debit, as one statement run after
 /// [`LOCK_ACCOUNT`] in the same transaction, so its snapshot is taken under
@@ -132,6 +130,34 @@ SELECT CASE
        COALESCE(s.issuance_id, (SELECT issuance_id FROM issuance)) AS issuance_id
 FROM verdict v LEFT JOIN stored s ON TRUE";
 
+/// The issuance stored under `(account_id, idempotency_key)`, if any. A
+/// lock-free read, used only to answer a retry early; the decision that
+/// debits is [`record_credential_issuance`]'s, under the account lock.
+pub async fn find_credential_issuance(
+    client: &ClientWrapper,
+    account_id: Uuid,
+    idempotency_key: &[u8],
+) -> Result<Option<StoredIssuance>, BillingError> {
+    in_span(
+        tracing::info_span!(
+            "db.find_credential_issuance",
+            otel.status_code = tracing::field::Empty
+        ),
+        async {
+            Ok(client
+                .query_opt(
+                    "SELECT request_digest, issuer_key_id, credits, issuance_id \
+                     FROM credential_issuance WHERE account_id = $1 AND idempotency_key = $2",
+                    &[&account_id, &idempotency_key],
+                )
+                .await?
+                .as_ref()
+                .map(StoredIssuance::from_row))
+        },
+    )
+    .await
+}
+
 /// Debit an account for a credential issuance and store it, once per
 /// idempotency key, in one transaction under the account row lock
 /// ([`ISSUE`], sent as [`under_account_lock`] sends it).
@@ -143,17 +169,23 @@ pub async fn record_credential_issuance(
     issuer_key_id: &str,
     credits: i64,
 ) -> Result<IssuanceRecord, BillingError> {
-    let row = under_account_lock(
-        client,
-        account_id,
-        ISSUE,
-        &[
-            &account_id,
-            &idempotency_key,
-            &request_digest,
-            &issuer_key_id,
-            &credits,
-        ],
+    let row = in_span(
+        tracing::info_span!(
+            "db.record_credential_issuance",
+            otel.status_code = tracing::field::Empty
+        ),
+        under_account_lock(
+            client,
+            account_id,
+            ISSUE,
+            &[
+                &account_id,
+                &idempotency_key,
+                &request_digest,
+                &issuer_key_id,
+                &credits,
+            ],
+        ),
     )
     .await?;
     let outcome: String = row.get("outcome");
@@ -248,11 +280,17 @@ pub async fn resolve_issuance_key(
     idempotency_key: &[u8],
     issuer_key_id: &str,
 ) -> Result<IssuanceKeyState, BillingError> {
-    let row = under_account_lock(
-        client,
-        account_id,
-        RESOLVE,
-        &[&account_id, &idempotency_key, &issuer_key_id],
+    let row = in_span(
+        tracing::info_span!(
+            "db.resolve_issuance_key",
+            otel.status_code = tracing::field::Empty
+        ),
+        under_account_lock(
+            client,
+            account_id,
+            RESOLVE,
+            &[&account_id, &idempotency_key, &issuer_key_id],
+        ),
     )
     .await?;
     let outcome: String = row.get("outcome");
@@ -352,7 +390,7 @@ pub async fn prune_issuance_batch(
         i64::from(from_block),
         i64::from(blocks.get()),
     );
-    let row = eidola_telemetry::trace::in_span(
+    let row = in_span(
         tracing::info_span!(
             "db.prune_issuance_batch",
             otel.status_code = tracing::field::Empty
@@ -405,7 +443,7 @@ pub async fn prune_retired_issuances(
     let mut total = 0;
     let mut from_block = 0;
     loop {
-        let client = crate::connection::checkout(pool).await?;
+        let client = eidola_postgres::checkout(pool).await?;
         let batch = prune_issuance_batch(&client, retain_past_accept, from_block, blocks).await?;
         drop(client);
         match batch {

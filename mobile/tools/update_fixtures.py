@@ -46,7 +46,7 @@ def container(src, out):
 
 def staged(base, version, row):
     tag = f"v{version}"
-    manifest = json.dumps({"schema_version": 6, "artifacts": {"eidola-mobile-bundle": row}}).encode()
+    manifest = json.dumps({"schema_version": 7, "artifacts": {"eidola-mobile-bundle": row}}).encode()
     return {"index": {
         "schema_version": 2, "version": version,
         "git_commit": "9c3a" + "0" * 34 + version.replace(".", "")[-2:],

@@ -84,7 +84,7 @@ use eidola_engine_chat::qwen4::Qwen4Tokenizer;
 use eidola_engine_chat::tokenizer::{CONFIG_FILE, GENERATION_CONFIG_FILE, TOKENIZER_FILE};
 use eidola_engine_chat::{ChatFormat, Tokenizer};
 use eidola_engine_model::deepseek::{DsConfig, DsLoadOptions, DsModel, DsWeights};
-use eidola_engine_model::mimo::{LoadOptions, ModelConfig, ModelWeights, ReferenceModel};
+use eidola_engine_model::mimo::{LoadOptions, MimoConfig, MimoModel, ModelWeights};
 use eidola_engine_model::qwen::config::LayerKind;
 use eidola_engine_model::qwen::{QwenConfig, QwenModel, QwenWeights, WeightFormat};
 use eidola_engine_model::qwen4::{Qwen4Config, Qwen4Model, Qwen4Weights};
@@ -229,8 +229,8 @@ pub enum Served {
     /// MiMo-V2.6-Flash: its configuration, the f32 reference model (CPU executor only)
     /// and the model's chat template.
     Mimo {
-        config: ModelConfig,
-        reference: Option<Arc<ReferenceModel>>,
+        config: MimoConfig,
+        reference: Option<Arc<MimoModel>>,
         template: ChatTemplate,
     },
     /// DeepSeek-V4.1-Flash, text only: its configuration, the Engram compressed-vocabulary
@@ -498,7 +498,7 @@ impl LoadedModel {
                             &LoadOptions::default(),
                         )
                         .map_err(|e| ModelError(format!("cannot load the weights: {e}")))?;
-                        Some(Arc::new(ReferenceModel::new(weights)))
+                        Some(Arc::new(MimoModel::new(weights)))
                     }
                     #[cfg(feature = "cuda")]
                     ExecutorKind::Cuda => None,
@@ -615,21 +615,6 @@ impl LoadedModel {
         }
     }
 
-    /// MiMo-V2.6's configuration (`config.json`, verified).
-    ///
-    /// # Panics
-    ///
-    /// For another architecture; read [`LoadedModel::served`] for those.
-    pub fn config(&self) -> &ModelConfig {
-        match &self.served {
-            Served::Mimo { config, .. } => config,
-            Served::DeepSeek { .. } => panic!("a DeepSeek-V4.1 model has no MiMo configuration"),
-            Served::Qwen { .. } | Served::Qwen4 { .. } => {
-                panic!("a Qwen model has no MiMo configuration")
-            }
-        }
-    }
-
     /// The verified shards, memory-mapped: the bytes the weights hash covers.
     pub fn store(&self) -> &Arc<WeightSet> {
         &self.store
@@ -637,7 +622,7 @@ impl LoadedModel {
 
     /// MiMo-V2.6's f32 reference model (weights and numerics), when loaded for the CPU
     /// executor; `None` otherwise.
-    pub fn reference(&self) -> Option<&Arc<ReferenceModel>> {
+    pub fn reference(&self) -> Option<&Arc<MimoModel>> {
         match &self.served {
             Served::Mimo { reference, .. } => reference.as_ref(),
             Served::DeepSeek { .. } | Served::Qwen { .. } | Served::Qwen4 { .. } => None,

@@ -4,16 +4,15 @@
 # cannot resolve the stubbed workspace.
 #
 # Those stages copy only `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` and
-# `crates/*/Cargo.toml`, then run a `find … touch src/lib.rs` stub step before
+# `crates/*/Cargo.toml`, then stub the sources (oci/stub-workspace.sh) before
 # `cargo fetch --locked`. A target whose path cargo has to infer from files on
 # disk (an `[[example]]`, `[[test]]` or `[[bench]]` without `path`) resolves in
 # a full checkout but not over stubs, and the image build — which only runs on
 # `main` — is the first place that would notice. So, for each such
 # Containerfile:
 #   - it is found by its cargo invocations, and must copy the workspace
-#     manifests and carry a recognizable stub step (either missing is an
-#     error, never a skip); the stub step is extracted verbatim and run over a
-#     copy of the manifests;
+#     manifests and run oci/stub-workspace.sh (either missing is an error,
+#     never a skip); that script is run here over a copy of the manifests;
 #   - `cargo fetch --locked` runs inside that Containerfile's own base image
 #     (its first `FROM`), so manifest parsing uses the cargo the image build
 #     uses, not this checkout's `rust-toolchain.toml`.
@@ -56,11 +55,9 @@ for containerfile in oci/*/Containerfile; do
     continue
   fi
 
-  # The stub step: from `RUN find . -name Cargo.toml` through its last
-  # backslash-continued line.
-  stub="$(awk '/^RUN find \. -name Cargo\.toml/{p=1} p{print} p&&!/\\$/{exit}' "$containerfile")"
-  if [ -z "$stub" ]; then
-    echo "error: $containerfile copies the workspace manifests but has no stub step this check recognizes" >&2
+  if ! grep -q '^COPY .* oci/stub-workspace\.sh /usr/local/bin/stub-workspace$' "$containerfile" \
+    || ! grep -q '^RUN stub-workspace$' "$containerfile"; then
+    echo "error: $containerfile copies the workspace manifests but does not stub their sources with oci/stub-workspace.sh" >&2
     status=1
     continue
   fi
@@ -73,7 +70,7 @@ for containerfile in oci/*/Containerfile; do
     mkdir -p "$work/$(dirname "$manifest")"
     cp "$manifest" "$work/$manifest"
   done
-  (cd "$work" && sh -c "${stub#RUN }")
+  (cd "$work" && "$root/oci/stub-workspace.sh")
 
   if docker run --rm --platform linux/amd64 --entrypoint cargo \
       --mount "type=volume,source=$download_cache,target=/cargo" --env CARGO_HOME=/cargo \

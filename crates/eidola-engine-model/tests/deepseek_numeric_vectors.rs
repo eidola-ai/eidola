@@ -36,16 +36,17 @@ use std::path::PathBuf;
 use eidola_engine_model::deepseek::attention::top_k;
 use eidola_engine_model::deepseek::linear::{Fp4Linear, Fp8Linear, lin4, lin8};
 use eidola_engine_model::deepseek::moe::swiglu_hidden;
-use eidola_engine_model::deepseek::numeric::{
-    bf16_round, det_exp, det_ln, det_sin_cos, exp32, pinned_sum, pow32, round_e2m1, round_e4m3,
-    round_scale, rsqrt32, sigmoid32, silu32, softplus32,
-};
 use eidola_engine_model::deepseek::quant::{
     act_quant, fake_quant_fp4_e4m3, fake_quant_fp4_pow2, fake_quant_fp8,
 };
+use eidola_engine_model::deepseek::quant::{round_e2m1, round_scale};
 use eidola_engine_model::deepseek::rope::{RopeTable, Yarn, rotate, unrotate};
 use eidola_engine_model::deepseek::weights::rms;
 use eidola_engine_model::numeric::{E2M1_VALUES, e8m0_to_f32, fp8_e4m3_to_f32};
+use eidola_engine_model::rounding::{
+    bf16_round, det_exp, det_ln, det_sin_cos, exp32, pinned_sum, pow32, round_e4m3, rsqrt32,
+    sigmoid32, silu32, softplus32,
+};
 use eidola_engine_model::tensor::dot;
 use rayon::prelude::*;
 

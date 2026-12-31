@@ -14,9 +14,9 @@
 
 use std::sync::OnceLock;
 
-use eidola_engine_model::deepseek::numeric::bf16_round;
 use eidola_engine_model::deepseek::quant::{act_quant, quant_fp4_e4m3, quant_fp4_pow2};
 use eidola_engine_model::numeric::{E2M1_VALUES, e8m0_to_f32, fp8_e4m3_to_f32};
+use eidola_engine_model::rounding::bf16_round;
 
 /// The FP8 E4M3 byte of a code point (either zero keeps its sign).
 fn e4m3_byte(v: f32) -> u8 {

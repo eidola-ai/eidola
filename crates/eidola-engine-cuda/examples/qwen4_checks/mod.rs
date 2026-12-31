@@ -162,8 +162,8 @@ impl ChunkStats {
         let mut rows = 0u64;
         let mut tokens = 0u64;
         let mut has_serial = false;
-        for (i, e) in step.seqs.iter().enumerate() {
-            if step.aux.chunked.get(i).copied().unwrap_or(false) {
+        for (e, a) in step.seqs.iter().zip(&step.aux) {
+            if a.state.as_ref().is_some_and(|s| s.chunked) {
                 rows += 1;
                 tokens += u64::from(e.num_tokens);
             } else {
@@ -181,7 +181,7 @@ impl ChunkStats {
     }
 }
 
-/// Lightweight executor wrapper that forwards `chunk_grid` and counts chunked rows
+/// Lightweight executor wrapper that counts chunked rows
 /// without requesting logits.
 struct ChunkCounter<E> {
     inner: E,
@@ -200,10 +200,6 @@ impl<E> ChunkCounter<E> {
 impl<E: Executor> Executor for ChunkCounter<E> {
     fn spec(&self) -> &ModelSpec {
         self.inner.spec()
-    }
-
-    fn chunk_grid(&self) -> Option<u32> {
-        self.inner.chunk_grid()
     }
 
     fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError> {
@@ -251,10 +247,6 @@ impl<E> Tap<E> {
 impl<E: Executor> Executor for Tap<E> {
     fn spec(&self) -> &ModelSpec {
         self.inner.spec()
-    }
-
-    fn chunk_grid(&self) -> Option<u32> {
-        self.inner.chunk_grid()
     }
 
     fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError> {
@@ -668,7 +660,7 @@ impl<D: Qwen4Device> Setup<'_, D> {
             let mut eng = self.engine(Tap::new(ex), 0)?;
             let (walked, prefills) = self.walk(&mut eng, &passage, &ends)?;
             let s = eng.executor().inner.decode_stats();
-            let grid = eng.executor().chunk_grid();
+            let grid = eng.executor().spec().chunk_grid();
             let cs = eng.executor().chunk_stats();
             self.verify_chunked(profile, grid, cs, true)?;
             let mut r = serde_json::Map::new();
@@ -809,7 +801,7 @@ impl<D: Qwen4Device> Setup<'_, D> {
             eng.executor().take();
             // The walks are generated positions and the question may be shorter than a
             // chunk, so health records the chunked rows without requiring any.
-            let grid = eng.executor().chunk_grid();
+            let grid = eng.executor().spec().chunk_grid();
             let cs = eng.executor().chunk_stats();
             self.verify_chunked(profile, grid, cs, false)?;
             let reply = out.get(&1).cloned().unwrap_or_default();
@@ -900,7 +892,7 @@ impl<D: Qwen4Device> Setup<'_, D> {
                         "logit_rows": rows.len(), "vocab": self.sampleable}),
                     );
                 }
-                let grid = eng.executor().chunk_grid();
+                let grid = eng.executor().spec().chunk_grid();
                 let cs = eng.executor().chunk_stats();
                 self.verify_chunked(profile, grid, cs, true)?;
                 report.insert(
@@ -941,7 +933,7 @@ impl<D: Qwen4Device> Setup<'_, D> {
                 let t = Instant::now();
                 let (out, steps) = drive(&mut eng, reqs)?;
                 let s = eng.executor().inner.decode_stats();
-                let grid = eng.executor().chunk_grid();
+                let grid = eng.executor().spec().chunk_grid();
                 let cs = eng.executor().stats;
                 self.verify_chunked(profile, grid, cs, true)?;
                 let tokens: usize = out.values().map(Vec::len).sum();

@@ -1,0 +1,110 @@
+name: Set up the image builder
+description: >-
+  The pinned buildx and BuildKit every recorded image is built with, and the
+  tags, push target and layer cache of this run's images. Start the input
+  mirror proxy first: the builder pulls docker.io through it.
+inputs:
+  ghcr-token:
+    description: >-
+      Logs in to GHCR when this run needs it. Leave empty in a job that neither
+      pushes an image nor uses the registry layer cache.
+    default: ""
+  pushes:
+    description: Whether the job pushes its images on a push event.
+    default: "false"
+outputs:
+  registry:
+    description: The registry a push event's images go to; empty otherwise.
+    value: ${{ steps.images.outputs.registry }}
+  tags:
+    description: The images' tags, comma-separated.
+    value: ${{ steps.images.outputs.tags }}
+  cache-registry:
+    description: The registry layer cache's namespace; empty when this run may not use one.
+    value: ${{ steps.images.outputs.cache_registry }}
+runs:
+  using: composite
+  steps:
+    # setup-buildx installs the pinned buildx into ~/.docker/cli-plugins.
+    # Some hosted runners (Namespace's) create that directory owned by root,
+    # or put their own buildx in it.
+    - name: Give setup-buildx a writable Docker config directory
+      shell: bash
+      run: |
+        mkdir -p "$HOME/.docker"
+        sudo chown -R "$(id -u):$(id -g)" "$HOME/.docker"
+        rm -f "$HOME/.docker/cli-plugins/docker-buildx"
+
+    - name: Set up Docker Buildx # zizmor: ignore[cache-poisoning]
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      with:
+        version: v0.31.1
+        platforms: linux/amd64
+        # The buildx CLI plugin itself is never restored from the Actions
+        # cache: the restored bytes are keyed only by version string and
+        # not hash-checked, and this is the tool whose bake metadata the
+        # manifest digests come from — a poisoned cache entry could emit
+        # chosen digests on the very run that signs them. The BuildKit
+        # daemon below is digest-pinned; hold the CLI to the same bar by
+        # downloading it fresh (it is release-signed by Docker) each run.
+        cache-binary: false
+        # The BuildKit scripts/artifact-manifest.sh creates its builder with.
+        driver-opts: |
+          image=moby/buildkit:v0.28.0@sha256:37539dd4d60fc70968d164d3850d903a2c56f6402214a1953fbf9fcb81ada731
+          network=host
+        # docker.io pulls go to the input mirror proxy first (BuildKit falls
+        # back to docker.io itself when it fails; the proxy's record is what
+        # holds a tag to the mirror). Host networking lets the daemon reach
+        # the proxy on 127.0.0.1.
+        buildkitd-config-inline: |
+          [registry."docker.io"]
+            mirrors = ["127.0.0.1:5055"]
+          [registry."127.0.0.1:5055"]
+            http = true
+
+    # The registry layer cache (docker-bake.hcl's CACHE_REGISTRY) is read and
+    # written only by the promotion PR (this repo's next -> main), so a stray
+    # or fork PR to main can do neither. Empty on every push: v* release tags
+    # compile clean, and the push to main builds exactly as a tag does, so it
+    # fetches (and mirrors) every input the tag will replay from the
+    # build-input mirror (docs/contributing/build-input-mirror.md).
+    - name: Name this run's images and layer cache
+      id: images
+      shell: bash
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        REPO_OWNER: ${{ github.repository_owner }}
+        REPO: ${{ github.repository }}
+        PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        COMMIT_SHA: ${{ github.sha }}
+        GIT_REF: ${{ github.ref }}
+      run: |
+        namespace="ghcr.io/$(echo "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+        registry=""
+        tags="dev"
+        cache_registry=""
+        if [[ "$EVENT_NAME" == push ]]; then
+          registry="$namespace"
+          tags="sha-${COMMIT_SHA:0:7}"
+          if [[ "$GIT_REF" == refs/heads/main ]]; then
+            tags+=",main"
+          elif [[ "$GIT_REF" == refs/tags/v* ]]; then
+            tags+=",${GIT_REF#refs/tags/}"
+          fi
+        elif [[ "$EVENT_NAME" == pull_request && "$PR_HEAD_REF" == next && "$PR_HEAD_REPO" == "$REPO" ]]; then
+          cache_registry="$namespace"
+        fi
+        {
+          echo "registry=$registry"
+          echo "tags=$tags"
+          echo "cache_registry=$cache_registry"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Log in to GHCR
+      if: inputs.ghcr-token != '' && ((github.event_name == 'push' && inputs.pushes == 'true') || steps.images.outputs.cache_registry != '')
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ inputs.ghcr-token }}

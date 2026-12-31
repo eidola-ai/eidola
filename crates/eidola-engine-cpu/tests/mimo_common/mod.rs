@@ -14,9 +14,9 @@ use eidola_engine::secret::{BootKey, CacheKey, Lineage, SaltDeriver};
 use eidola_engine::spec::{Bucket, ModelSpec};
 use eidola_engine_cpu::mimo::oracle::check_generation;
 use eidola_engine_cpu::mimo::{
-    CpuExecutor, CpuExecutorConfig, DenseOracle, DenseRun, MtpHidden, RowRecord,
+    MimoCpuExecutor, MimoCpuExecutorConfig, MimoDenseOracle, MimoDenseRun, MtpHidden, RowRecord,
 };
-use eidola_engine_model::mimo::{LoadOptions, ModelConfig, ModelWeights, ReferenceModel};
+use eidola_engine_model::mimo::{LoadOptions, MimoConfig, MimoModel, ModelWeights};
 use eidola_engine_model::safetensors::WeightSet;
 
 /// Deterministic test RNG (SplitMix64).
@@ -75,18 +75,18 @@ pub fn salt(n: u8) -> Lineage {
     SaltDeriver::with_boot_key(BootKey::from_bytes([0; 32])).lineage(&CacheKey::from_bytes([n; 32]))
 }
 
-pub fn load_fixture(opts: &LoadOptions) -> ReferenceModel {
+pub fn load_fixture(opts: &LoadOptions) -> MimoModel {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../eidola-engine-model/tests/fixtures/mimo_tiny");
-    let config = ModelConfig::from_file(&dir.join("config.json")).unwrap();
+    let config = MimoConfig::from_file(&dir.join("config.json")).unwrap();
     let store = Arc::new(WeightSet::open_files(&[dir.join("model.safetensors")]).unwrap());
-    ReferenceModel::new(ModelWeights::load(store, config, opts).unwrap())
+    MimoModel::new(ModelWeights::load(store, config, opts).unwrap())
 }
 
 /// The committed synthetic fixture: 4 layers (global dense, two sliding MoE, global MoE),
 /// sliding window 8, two MTP layers, vocab 256.
-pub fn fixture() -> Arc<ReferenceModel> {
-    static MODEL: OnceLock<Arc<ReferenceModel>> = OnceLock::new();
+pub fn fixture() -> Arc<MimoModel> {
+    static MODEL: OnceLock<Arc<MimoModel>> = OnceLock::new();
     MODEL
         .get_or_init(|| Arc::new(load_fixture(&LoadOptions::default())))
         .clone()
@@ -94,8 +94,8 @@ pub fn fixture() -> Arc<ReferenceModel> {
 
 pub const VOCAB: u32 = 256;
 
-pub fn exec_config(blocks: u32, mtp_depths: Vec<usize>) -> CpuExecutorConfig {
-    CpuExecutorConfig {
+pub fn exec_config(blocks: u32, mtp_depths: Vec<usize>) -> MimoCpuExecutorConfig {
+    MimoCpuExecutorConfig {
         block_size: 4,
         num_blocks: blocks,
         host_blocks: 0,
@@ -170,12 +170,12 @@ fn bits(x: &[f32]) -> Vec<u32> {
 /// every logit depends only on its prefix.
 #[derive(Default)]
 pub struct DenseCache {
-    runs: Vec<(Vec<u32>, Arc<DenseRun>)>,
+    runs: Vec<(Vec<u32>, Arc<MimoDenseRun>)>,
     pub computed: usize,
 }
 
 impl DenseCache {
-    pub fn get(&mut self, oracle: &DenseOracle, tokens: &[u32]) -> Arc<DenseRun> {
+    pub fn get(&mut self, oracle: &MimoDenseOracle, tokens: &[u32]) -> Arc<MimoDenseRun> {
         if let Some((_, r)) = self.runs.iter().find(|(t, _)| t.starts_with(tokens)) {
             return r.clone();
         }
@@ -201,7 +201,7 @@ pub struct Checked {
 /// Checks one record bit for bit against the dense oracle: every target logit row, every
 /// drafter logit row, every draft draw, and the produced tokens.
 pub fn check_record(
-    oracle: &DenseOracle,
+    oracle: &MimoDenseOracle,
     cache: &mut DenseCache,
     r: &RowRecord,
     sum: &mut Checked,
@@ -268,9 +268,9 @@ pub fn check_record(
 }
 
 pub struct Harness {
-    pub eng: Engine<CpuExecutor>,
+    pub eng: Engine<MimoCpuExecutor>,
     pub spec: ModelSpec,
-    pub model: Arc<ReferenceModel>,
+    pub model: Arc<MimoModel>,
     pub mtp_depths: Vec<usize>,
     pub mtp_hidden: MtpHidden,
     pub now: u64,
@@ -284,10 +284,10 @@ pub struct Harness {
 }
 
 impl Harness {
-    pub fn new(model: Arc<ReferenceModel>, cfg: CpuExecutorConfig, sched: SchedulerConfig) -> Self {
+    pub fn new(model: Arc<MimoModel>, cfg: MimoCpuExecutorConfig, sched: SchedulerConfig) -> Self {
         let mtp_depths = cfg.mtp_depths.clone();
         let mtp_hidden = cfg.mtp_hidden;
-        let exec = CpuExecutor::new(model.clone(), cfg);
+        let exec = MimoCpuExecutor::new(model.clone(), cfg);
         let spec = eidola_engine::executor::Executor::spec(&exec).clone();
         Self {
             eng: Engine::new(exec, sched).expect("valid configuration"),
@@ -311,8 +311,8 @@ impl Harness {
         Self::new(m, cfg, sched)
     }
 
-    pub fn oracle(&self) -> DenseOracle<'_> {
-        DenseOracle {
+    pub fn oracle(&self) -> MimoDenseOracle<'_> {
+        MimoDenseOracle {
             model: &self.model,
             mtp_depths: &self.mtp_depths,
             mtp_hidden: self.mtp_hidden,
@@ -473,10 +473,10 @@ impl Harness {
 /// The fixture cut down to its first `vocab` token ids (embedding and head rows), with the
 /// head scaled by `head_scale`, and only the listed layers: a model whose distributions
 /// have few enough outcomes for statistics and drafts that often agree with the target.
-pub fn small_vocab_fixture(vocab: usize, head_scale: f32, layers: &[usize]) -> Arc<ReferenceModel> {
+pub fn small_vocab_fixture(vocab: usize, head_scale: f32, layers: &[usize]) -> Arc<MimoModel> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../eidola-engine-model/tests/fixtures/mimo_tiny");
-    let config = ModelConfig::from_file(&dir.join("config.json"))
+    let config = MimoConfig::from_file(&dir.join("config.json"))
         .unwrap()
         .truncated(layers)
         .unwrap();
@@ -489,14 +489,14 @@ pub fn small_vocab_fixture(vocab: usize, head_scale: f32, layers: &[usize]) -> A
         *x *= head_scale;
     }
     w.config.vocab_size = vocab;
-    Arc::new(ReferenceModel::new(w))
+    Arc::new(MimoModel::new(w))
 }
 
 /// The fixture with its head rows from `sampleable` on turned into padding that wins:
 /// each is a real row scaled by `scale`, so unmasked, a padded id is the argmax (and
 /// dominates sampling) at most positions, for the target and every MTP depth alike (they
 /// share the head).
-pub fn padded_head_fixture(sampleable: usize, scale: f32) -> Arc<ReferenceModel> {
+pub fn padded_head_fixture(sampleable: usize, scale: f32) -> Arc<MimoModel> {
     let mut w = load_fixture(&LoadOptions::default()).weights;
     let cols = w.lm_head.cols;
     for r in sampleable..w.lm_head.rows {
@@ -505,7 +505,7 @@ pub fn padded_head_fixture(sampleable: usize, scale: f32) -> Arc<ReferenceModel>
             w.lm_head.data[r * cols + c] = w.lm_head.data[src * cols + c] * scale;
         }
     }
-    Arc::new(ReferenceModel::new(w))
+    Arc::new(MimoModel::new(w))
 }
 
 /// [`small_vocab_fixture`] whose MTP layers echo the hidden state they continue from:
@@ -513,11 +513,7 @@ pub fn padded_head_fixture(sampleable: usize, scale: f32) -> Arc<ReferenceModel>
 /// residual branches scaled by `branch_scale` (still computed, through the paged drafter
 /// KV, but small). Each draft then repeats the target's last prediction, which a greedy
 /// target that settles into a repeating token accepts, so whole chains get accepted.
-pub fn echo_drafter_fixture(
-    vocab: usize,
-    layers: &[usize],
-    branch_scale: f32,
-) -> Arc<ReferenceModel> {
+pub fn echo_drafter_fixture(vocab: usize, layers: &[usize], branch_scale: f32) -> Arc<MimoModel> {
     let m = Arc::try_unwrap(small_vocab_fixture(vocab, 1.0, layers))
         .ok()
         .unwrap();
@@ -537,5 +533,5 @@ pub fn echo_drafter_fixture(
             *x *= branch_scale;
         }
     }
-    Arc::new(ReferenceModel::new(w))
+    Arc::new(MimoModel::new(w))
 }

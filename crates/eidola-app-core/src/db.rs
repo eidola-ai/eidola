@@ -6682,6 +6682,22 @@ pub enum SpaceRemoval {
     RefusedSubspaceOwner,
 }
 
+/// What a departure did: which of the two ways it ended, and **every
+/// delegation it closed on the way out**.
+///
+/// The second half is the same rule archival and retirement already apply, said
+/// of the third door that can end an agent's part in a conversation: a room an
+/// agent opened *for* this conversation exists to serve it, and an agent that
+/// is no longer in the conversation can no longer report to it — every report
+/// it tried would act as a participant that has left and be refused, forever,
+/// against a meter nobody reads and a live-room slot nobody gets back.
+pub struct SpaceDeparture {
+    pub outcome: SpaceRemoval,
+    /// The rooms closed with the departure, so the caller can announce each one
+    /// (which is what releases a delegation waiting on it as its parent).
+    pub archived_spaces: Vec<String>,
+}
+
 /// Take a participant out of one space, **deciding at the write** whether that
 /// means deactivating this space's own row or ending a membership.
 ///
@@ -6704,22 +6720,6 @@ pub enum SpaceRemoval {
 /// (`promote_participant_tx` requires `scope = 'space' AND removed_at IS NULL`),
 /// so whichever transaction commits first, the loser refuses cleanly rather than
 /// writing through a premise that has expired.
-/// What a departure did: which of the two ways it ended, and **every
-/// delegation it closed on the way out**.
-///
-/// The second half is the same rule archival and retirement already apply, said
-/// of the third door that can end an agent's part in a conversation: a room an
-/// agent opened *for* this conversation exists to serve it, and an agent that
-/// is no longer in the conversation can no longer report to it — every report
-/// it tried would act as a participant that has left and be refused, forever,
-/// against a meter nobody reads and a live-room slot nobody gets back.
-pub struct SpaceDeparture {
-    pub outcome: SpaceRemoval,
-    /// The rooms closed with the departure, so the caller can announce each one
-    /// (which is what releases a delegation waiting on it as its parent).
-    pub archived_spaces: Vec<String>,
-}
-
 pub(crate) async fn remove_space_participant_tx(
     conn: &Connection,
     space_id: &str,
@@ -7668,23 +7668,6 @@ pub struct ActionEntry {
     pub created_at: i64,
 }
 
-/// Insert one action.
-///
-/// **The pinned `participant_scope` echo is derived inside the statement**
-/// (`SELECT scope FROM participant WHERE id = ?`), never supplied by the
-/// caller. The echo is a *constraint device* that must equal the participant's
-/// scope at the instant of the write, and task 36 made that scope mutable: a
-/// promotion flips it mid-flight, so any scope a caller captured earlier — in
-/// a `TurnPrep` built before an HTTP round trip, in a turn-scoped tool — is a
-/// value that can go stale between capture and write. Reading it here, in the
-/// same single statement as the insert, makes staleness **unrepresentable**
-/// rather than merely unlikely: turso is single-writer, so a promotion cannot
-/// interleave *within* the statement, and there is no read-then-write window
-/// to lose a race in. A re-resolve before the call would only narrow that
-/// window; a lock would have to be held across an HTTP await.
-///
-/// `participant_scope` is `NOT NULL`, so an unknown participant fails loudly
-/// here instead of inserting a NULL echo (which MATCH SIMPLE would then skip).
 /// Everything one saved post is made of — see [`post_tx`].
 pub(crate) struct PostPlan<'a> {
     pub space_id: &'a str,
@@ -8093,6 +8076,23 @@ pub async fn last_model_sha256(
     }
 }
 
+/// Insert one action.
+///
+/// **The pinned `participant_scope` echo is derived inside the statement**
+/// (`SELECT scope FROM participant WHERE id = ?`), never supplied by the
+/// caller. The echo is a *constraint device* that must equal the participant's
+/// scope at the instant of the write, and that scope is mutable: a
+/// promotion flips it mid-flight, so any scope a caller captured earlier — in
+/// a `TurnPrep` built before an HTTP round trip, in a turn-scoped tool — is a
+/// value that can go stale between capture and write. Reading it here, in the
+/// same single statement as the insert, makes staleness **unrepresentable**
+/// rather than merely unlikely: turso is single-writer, so a promotion cannot
+/// interleave *within* the statement, and there is no read-then-write window
+/// to lose a race in. A re-resolve before the call would only narrow that
+/// window; a lock would have to be held across an HTTP await.
+///
+/// `participant_scope` is `NOT NULL`, so an unknown participant fails loudly
+/// here instead of inserting a NULL echo (which MATCH SIMPLE would then skip).
 pub async fn insert_action(conn: &Connection, entry: &ActionEntry) -> Result<(), AppError> {
     conn.execute(
         "INSERT INTO action (id, space_id, participant_id, participant_scope, item_id, \
@@ -8262,10 +8262,6 @@ impl ReferenceEdgeRow {
     }
 }
 
-/// The `reference`-relation antecedents of an action, ordinal order. Used by
-/// `edit_post` to replicate references onto a new generation and by the
-/// upstream-context embed expansion — which also renders each passage's
-/// byline, hence the author join (on the **antecedent's** space).
 /// How a post's author is **named**, as one SQL fragment every reader shares.
 ///
 /// Two things about it are load-bearing and both are easy to get wrong
@@ -8307,6 +8303,10 @@ pub async fn post_author_label(
     }
 }
 
+/// The `reference`-relation antecedents of an action, ordinal order. Used by
+/// `edit_post` to replicate references onto a new generation and by the
+/// upstream-context embed expansion — which also renders each passage's
+/// byline, hence the author join (on the **antecedent's** space).
 pub async fn reference_antecedents(
     conn: &Connection,
     action_id: &str,
@@ -10791,10 +10791,6 @@ pub async fn reply_antecedent(
     }
 }
 
-/// The acting participant of an action: `(participant_id, participant_scope,
-/// kind)`. `None` if the action doesn't exist. Used by `plan_notifications`
-/// to identify a post's author (to exclude it from the notify set and to
-/// resolve the `human`-policy predicate).
 /// An action's `action_type`. Used by notification planning to refuse to
 /// cascade off a non-post action (a `decision` / `tool_call` / `tool_result`
 /// is not something anyone replies to).
@@ -10813,6 +10809,10 @@ pub async fn action_type(conn: &Connection, action_id: &str) -> Result<Option<St
     }
 }
 
+/// The acting participant of an action: `(participant_id, participant_scope,
+/// kind)`. `None` if the action doesn't exist. Used by `plan_notifications`
+/// to identify a post's author (to exclude it from the notify set and to
+/// resolve the `human`-policy predicate).
 pub async fn action_author(
     conn: &Connection,
     action_id: &str,
@@ -11828,7 +11828,6 @@ pub async fn list_proxy_backend_rows(conn: &Connection) -> Result<Vec<String>, A
     Ok(ids)
 }
 
-/// Expose or withdraw one backend. Idempotent in both directions.
 /// What an exposure write did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExposureWrite {
@@ -11839,7 +11838,8 @@ pub enum ExposureWrite {
     NoLiveBackend,
 }
 
-/// Grant or withdraw the proxy's permission over one backend.
+/// Grant or withdraw the proxy's permission over one backend. Idempotent in
+/// both directions.
 ///
 /// **The write carries its own premise** (the decide-at-the-write rule). A
 /// caller that checks the backend is live and *then* writes leaves a gap that
@@ -14836,11 +14836,6 @@ mod tests {
         }
     }
 
-    /// A key's two deadlines split the lifecycle: past `spend_until` an unspent
-    /// credential is `expired` (no new spend may start, so the provisioning
-    /// queue cannot pick it), but one whose spend is already in flight stays
-    /// `spending` — recoverable — until `accept_until`, when everything under
-    /// the key is `expired`.
     /// A second Eidola backend's row, as the registry does not add one.
     fn second_gateway(id: &str) -> BackendRow {
         BackendRow {
@@ -15465,6 +15460,11 @@ mod tests {
         assert!(lineages(&conn).await.is_empty());
     }
 
+    /// A key's two deadlines split the lifecycle: past `spend_until` an unspent
+    /// credential is `expired` (no new spend may start, so the provisioning
+    /// queue cannot pick it), but one whose spend is already in flight stays
+    /// `spending` — recoverable — until `accept_until`, when everything under
+    /// the key is `expired`.
     #[tokio::test]
     async fn spend_and_accept_deadlines_split_the_lifecycle() {
         let db = open_memory_fresh().await;
@@ -16183,31 +16183,6 @@ mod tests {
         assert!(r.is_err(), "instantiating a removed template must fail");
     }
 
-    /// **A failed instantiation leaves no space at all.** These are several
-    /// statements over one database, so before the transaction a failure
-    /// partway left a durable `space` row carrying some or none of its
-    /// membership — a conversation nobody could be told about, which every
-    /// caller reasonably reads as "nothing was written" (the GUI's ⌘N drops its
-    /// registry entry on exactly that reading).
-    ///
-    /// The fault is injected the only way a mid-instantiation failure can be
-    /// staged deterministically: a template reference naming a participant that
-    /// does not exist, written on a connection with FK enforcement off (turso's
-    /// default), so the copy of it into `space_participant` — several
-    /// statements *after* the space row and its owned agents — hits the
-    /// composite FK. What a full disk or a future constraint would do to the
-    /// same door, at a step we can name.
-    /// **A write marks its space before it writes, so even a write that never
-    /// lands leaves the space kept.**
-    ///
-    /// This is the observable end of the ordering rule. `conn.execute`
-    /// autocommits, so if `insert_participant` stamped *after* its insert there
-    /// would be a moment when the new participant is durable and its space
-    /// still reads pristine — a disposal interleaving there deletes the space
-    /// and the row together, and the stamp that follows finds nothing to
-    /// update. Marking first makes that window impossible, and the price is
-    /// visible here: a refused insert marks a space nothing changed. Keeping a
-    /// listing row is the error worth making.
     /// **A space's existence is decided by the write, not by a read before
     /// it** — staged as the interleaving that makes the difference visible.
     ///
@@ -16280,6 +16255,17 @@ mod tests {
         assert!(matches!(err, AppError::Database { .. }), "{err:?}");
     }
 
+    /// **A write marks its space before it writes, so even a write that never
+    /// lands leaves the space kept.**
+    ///
+    /// This is the observable end of the ordering rule. `conn.execute`
+    /// autocommits, so if `insert_participant` stamped *after* its insert there
+    /// would be a moment when the new participant is durable and its space
+    /// still reads pristine — a disposal interleaving there deletes the space
+    /// and the row together, and the stamp that follows finds nothing to
+    /// update. Marking first makes that window impossible, and the price is
+    /// visible here: a refused insert marks a space nothing changed. Keeping a
+    /// listing row is the error worth making.
     #[tokio::test]
     async fn a_failed_participant_insert_still_marks_its_space() {
         let db = open_memory_fresh().await;
@@ -16337,6 +16323,20 @@ mod tests {
         );
     }
 
+    /// **A failed instantiation leaves no space at all.** These are several
+    /// statements over one database, so before the transaction a failure
+    /// partway left a durable `space` row carrying some or none of its
+    /// membership — a conversation nobody could be told about, which every
+    /// caller reasonably reads as "nothing was written" (the GUI's ⌘N drops its
+    /// registry entry on exactly that reading).
+    ///
+    /// The fault is injected the only way a mid-instantiation failure can be
+    /// staged deterministically: a template reference naming a participant that
+    /// does not exist, written on a connection with FK enforcement off (turso's
+    /// default), so the copy of it into `space_participant` — several
+    /// statements *after* the space row and its owned agents — hits the
+    /// composite FK. What a full disk or a future constraint would do to the
+    /// same door, at a step we can name.
     #[tokio::test]
     async fn a_failed_instantiation_leaves_no_space_at_all() {
         let db = open_memory_fresh().await;

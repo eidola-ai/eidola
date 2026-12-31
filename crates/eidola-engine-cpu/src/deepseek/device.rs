@@ -32,6 +32,7 @@ use super::memory::{GroupMem, Memory};
 use super::packed::Fp8;
 use super::pool::BytePool;
 use super::{DsCpuExecutorConfig, stream_hash};
+use crate::maintenance::Group;
 
 /// The model's shape as the executor splits it.
 #[derive(Clone, Debug)]
@@ -269,25 +270,13 @@ fn group_mem(
     let g = &spec.kv_groups[global as usize];
     let cells = (spec.block_size / g.ratio * g.num_layers) as usize;
     let pool = BytePool::new(cell_bytes, cells, g.num_blocks as usize);
-    let host = (cfg.host_blocks > 0).then(|| {
-        let mut host = pool.like(cfg.host_blocks as usize);
-        host.lock().unwrap_or_else(|e| {
-            panic!(
-                "the host tier's KV ({} bytes in group {}) cannot be locked into memory: {e}",
-                host.block_bytes() * host.num_blocks(),
-                g.name
-            )
-        });
-        host
-    });
-    GroupMem::new(
+    let slots = cfg.num_state_slots as usize;
+    let width = spec.max_blocks_per_seq() as usize;
+    GroupMem {
         global,
-        g.ratio,
-        pool,
-        host,
-        cfg.num_state_slots as usize,
-        spec.max_blocks_per_seq() as usize,
-    )
+        ratio: g.ratio,
+        paged: Group::new(global, pool, cfg.host_blocks, slots, width),
+    }
 }
 
 /// Engram rows of the tables `device` holds, per Engram layer and item.
@@ -731,6 +720,7 @@ mod tests {
     use eidola_engine_model::deepseek::{DsLoadOptions, DsWeights, config_of};
 
     use super::*;
+    use crate::maintenance::Blocks;
 
     /// Device 0 over whole layers 0-3 of the released checkpoint: the embedding, the
     /// first Engram module, two window-only layers and the first pooled KV source with
@@ -851,11 +841,14 @@ mod tests {
             engram_device: vec![0, 1],
         };
         let mut encoder = Encoder::new(model.clone(), &shape, &spec, &cfg);
-        assert_eq!(encoder.mem.groups[WINDOW].pool.block_bytes(), 4 * 32 * 528);
-        assert_eq!(encoder.mem.groups[BANK].pool.block_bytes(), 16 * 356);
+        assert_eq!(
+            encoder.mem.groups[WINDOW].paged.pool.block_bytes(),
+            4 * 32 * 528
+        );
+        assert_eq!(encoder.mem.groups[BANK].paged.pool.block_bytes(), 16 * 356);
         for g in [BANK, WINDOW] {
             for index in 0..blocks - 1 {
-                encoder.mem.set_table(g, 0, index, index + 1);
+                encoder.mem.groups[g].paged.set_table(0, index, index + 1);
             }
         }
 

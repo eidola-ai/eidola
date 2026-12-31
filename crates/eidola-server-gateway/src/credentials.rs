@@ -29,7 +29,6 @@ use crate::AppState;
 use crate::auth::RefundKey;
 use crate::db;
 use crate::error::ServerError;
-use crate::helpers::system_time_to_iso_lossy;
 use crate::response::RefundInfo;
 use eidola_common::issuance_authorization::{
     AuthorizationError, IssuanceAuthorization, decode_issuance_request,
@@ -485,7 +484,7 @@ impl LiveSpends {
     /// Stop serving, for a process that is shutting down: take no spend from
     /// now on, let the requests being served end on their own until `end_at`,
     /// end every one still running then, as early as it can be
-    /// (`handlers::RequestLimit`), and wait for the last to leave, after its
+    /// (`stream::RequestLimit`), and wait for the last to leave, after its
     /// final refund's write, until `give_up_at`. Returns how many spends were
     /// still served then: each is left with the provisional refund recorded
     /// with it, which recovery in the next process declares final, as after
@@ -553,6 +552,31 @@ impl Drop for LiveSpend {
             self.set.emptied.notify_waiters();
         }
     }
+}
+
+/// A spend whose proof verified and which nothing has recorded yet
+/// (`settlement::check_presented_spends`).
+pub(crate) struct VerifiedSpend {
+    pub(crate) act: crate::auth::ActSpend,
+    /// What it pays, in credits.
+    pub(crate) share: u128,
+    /// The refund its verification signed (`t = 0`), to record with it.
+    pub(crate) provisional: SignedRefund,
+}
+
+/// A spend this gateway recorded and has yet to settle.
+#[derive(Clone)]
+pub(crate) struct RecordedSpend {
+    pub(crate) act: crate::auth::ActSpend,
+    /// What it pays, in credits.
+    pub(crate) share: u128,
+    /// The sealed provisional refund on its row: what the final refund
+    /// replaces, and the only thing it may replace ([`store_sealed_refund`]).
+    pub(crate) provisional: Arc<SealedRefundToken>,
+    /// Its entry in [`LiveSpends`], shared by every clone, so the entry leaves
+    /// only when the last holder (the handler, or the stream task that writes
+    /// the final refund) is done.
+    pub(crate) _live: Arc<LiveSpend>,
 }
 
 const SEALED_REFUND_NONCE_LEN: usize = 12;
@@ -710,17 +734,18 @@ pub fn open_refund_token(
 /// ending of a request writes ([`sign_refund`]).
 ///
 /// **Only over the provisional refund this gateway recorded**
-/// (`act.provisional`): the write is a compare-and-swap, so once recovery has
+/// ([`RecordedSpend::provisional`]): the write is a compare-and-swap, so once recovery has
 /// declared the provisional refund final (by rewriting the row) a final
 /// refund still in flight changes nothing, and an answer recovery gave is
 /// never contradicted. Then nothing is written, and the refund reaches the
 /// client only in the response.
-pub async fn store_sealed_refund(
+pub(crate) async fn store_sealed_refund(
     state: &AppState,
-    act: &crate::auth::ActSpend,
+    spend: &RecordedSpend,
     issuer_key_id: &str,
     refund_cbor: &[u8],
 ) -> Result<(), ServerError> {
+    let act = &spend.act;
     let nullifier = act.spend_proof.nullifier().to_bytes().to_vec();
     let sealed = seal_refund_token(
         &act.refund_key,
@@ -729,14 +754,11 @@ pub async fn store_sealed_refund(
         RefundStage::Final,
         refund_cbor,
     )?;
-    let Some(provisional) = &act.provisional else {
-        return db::store_refund_token(&state.db_pool, issuer_key_id, &nullifier, &sealed).await;
-    };
     if db::replace_refund_token(
         &state.db_pool,
         issuer_key_id,
         &nullifier,
-        provisional,
+        &spend.provisional,
         &sealed,
     )
     .await?
@@ -1092,17 +1114,6 @@ const MINT_ATTEMPTS: u32 = 8;
 /// more.
 const MINT_RETRY_PAUSE: Duration = Duration::from_millis(50);
 
-/// Whether a failed mint lost a race to another instance minting the same
-/// epoch's key: a serialization failure (SQLSTATE 40001), or the table's
-/// one-key-per-epoch constraint refusing the second row (23505). Either way
-/// the other instance's row is there to be read.
-fn lost_mint_race(e: &ServerError) -> bool {
-    let ServerError::Internal(message) = e else {
-        return false;
-    };
-    message.contains("(sqlstate 40001)") || message.contains("(sqlstate 23505)")
-}
-
 /// Ensure that the current epoch's key and the next epoch's key exist in the
 /// database and are cached in memory. Returns the current key's hash (for
 /// issuance).
@@ -1164,7 +1175,7 @@ pub async fn ensure_keys(
                 info!(
                     "provisioned issuer key {} (issue_from={})",
                     inserted.id,
-                    system_time_to_iso_lossy(inserted.issue_from)
+                    wire_instant(inserted.issue_from)
                 );
                 // Cache it and loop to check if we need another key.
                 let mut cache = key_cache.write().await;
@@ -1175,16 +1186,13 @@ pub async fn ensure_keys(
                 // No key needed — break out and load from DB.
                 break;
             }
-            Err(e) => {
-                // Another instance raced us: read again, and mint only what
-                // is still missing.
-                if lost_mint_race(&e) && attempt + 1 < MINT_ATTEMPTS {
-                    info!("key provisioning conflict, retrying");
-                    tokio::time::sleep(MINT_RETRY_PAUSE * (attempt + 1)).await;
-                    continue;
-                }
-                return Err(e);
+            // Another instance raced us: read again, and mint only what is
+            // still missing.
+            Err(db::MintError::LostRace(_)) if attempt + 1 < MINT_ATTEMPTS => {
+                info!("key provisioning conflict, retrying");
+                tokio::time::sleep(MINT_RETRY_PAUSE * (attempt + 1)).await;
             }
+            Err(db::MintError::LostRace(e) | db::MintError::Failed(e)) => return Err(e),
         }
     }
 
@@ -1265,7 +1273,7 @@ pub async fn load_key(
 /// one for another. A caller that does not yet know its final `t` therefore
 /// verifies here and discards the refund, and verifies again when it signs:
 /// the chat spend does, since its `t` is known only once the response is
-/// settled (`handlers::check_presented_spends`, then [`sign_refund`]). Recovery
+/// settled (`settlement::check_presented_spends`, then [`sign_refund`]). Recovery
 /// knows its `t` (the share less the request fee) before it reads the
 /// database, so it verifies once ([`verify_and_sign_refused_refund`]).
 ///
@@ -1723,7 +1731,7 @@ pub async fn list_keys(
 )]
 pub async fn issue_credentials(
     State(state): State<AppState>,
-    crate::handlers::LoggedJson(request): crate::handlers::LoggedJson<IssueCredentialsRequest>,
+    crate::body::LoggedJson(request): crate::body::LoggedJson<IssueCredentialsRequest>,
 ) -> Result<Json<IssueCredentialsResponse>, ServerError> {
     // Counted, never logged: a timestamped line per issuance could be matched
     // by time against the anonymous spends that follow.
@@ -2001,11 +2009,21 @@ impl RefundRecoveryResponse {
 pub async fn recover_refund(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
-    crate::handlers::LoggedJson(body): crate::handlers::LoggedJson<RefundRecoveryRequest>,
+    crate::body::LoggedJson(body): crate::body::LoggedJson<RefundRecoveryRequest>,
 ) -> Result<Json<RefundRecoveryResponse>, ServerError> {
     crate::auth::refuse_header_credentials(&headers)?;
     let act = crate::auth::presented_spend(&body.credentials.0)?;
     recover_presented_refund(&state, &act).await
+}
+
+/// Refuse a spend made for another challenge than this gateway's.
+pub(crate) fn check_challenge(act: &crate::auth::ActSpend) -> Result<(), ServerError> {
+    if act.challenge_digest != compute_challenge_digest() {
+        return Err(ServerError::Unauthorized {
+            message: "invalid challenge_digest in token".to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// [`recover_refund`] for one parsed spend.
@@ -2015,13 +2033,7 @@ pub(crate) async fn recover_presented_refund(
 ) -> Result<Json<RefundRecoveryResponse>, ServerError> {
     let master_key = &state.credential_master_key;
 
-    // Verify the challenge_digest matches our expected TokenChallenge.
-    let expected_digest = compute_challenge_digest();
-    if act.challenge_digest != expected_digest {
-        return Err(ServerError::Unauthorized {
-            message: "invalid challenge_digest in token".to_string(),
-        });
-    }
+    check_challenge(act)?;
 
     // A share of at least one credit, before anything is verified or read:
     // no request could have recorded a spend with less, and recording one
@@ -2056,7 +2068,7 @@ pub(crate) async fn recover_presented_refund(
         check_presented_context(&key, act)?;
         key
     };
-    let verifying = act.detached();
+    let verifying = act.clone();
     let refused_refund = state
         .proof_verifier
         .unpaid(move || verify_and_sign_refused_refund(&key, &verifying, share))
@@ -2616,8 +2628,6 @@ pub(crate) mod tests {
             issuer_key_hash: key.key_hash,
             spend_proof,
             refund_key: RefundKey::from_bytes([0x11; 32]),
-            provisional: None,
-            live: None,
         };
         (act, pre_refund)
     }
@@ -2664,7 +2674,7 @@ pub(crate) mod tests {
     async fn load_key_refuses_a_cached_key_past_its_deadline_without_the_database() {
         // An unreachable database: reaching the slow path would answer with a
         // pool error, never the refusal asserted here.
-        let pool = db::create_pool(
+        let pool = eidola_postgres::create_pool(
             "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
             None,
             None,
@@ -2815,10 +2825,10 @@ pub(crate) mod tests {
     #[ignore]
     async fn pruning_and_lookup_honour_the_retention_margin() {
         let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-        let pool = db::create_pool(
+        let pool = eidola_postgres::create_pool(
             &url,
             None,
-            db::test_ssl_cert().as_deref(),
+            eidola_postgres::test_support::ssl_cert().as_deref(),
             eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
@@ -2921,8 +2931,8 @@ pub(crate) mod tests {
     #[ignore]
     async fn pruning_runs_in_bounded_batches_one_gateway_at_a_time() {
         let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-        let cert = db::test_ssl_cert();
-        let admin = db::create_pool(
+        let cert = eidola_postgres::test_support::ssl_cert();
+        let admin = eidola_postgres::create_pool(
             &url,
             None,
             cert.as_deref(),
@@ -2939,7 +2949,7 @@ pub(crate) mod tests {
             .unwrap();
         let separator = if url.contains('?') { '&' } else { '?' };
         let scoped = format!("{url}{separator}options=-c%20search_path%3D{schema},public");
-        let pool = db::create_pool(
+        let pool = eidola_postgres::create_pool(
             &scoped,
             None,
             cert.as_deref(),
@@ -2964,7 +2974,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let as_gateway = format!("{scoped}%20-c%20role%3D{role}");
-        let gateway = db::create_pool(
+        let gateway = eidola_postgres::create_pool(
             &as_gateway,
             None,
             cert.as_deref(),
@@ -3641,8 +3651,6 @@ pub(crate) mod tests {
                     .unwrap()
                     .0,
                 refund_key: RefundKey::from_bytes([0x22; 32]),
-                provisional: None,
-                live: None,
             })
             .collect();
         let (zero, _) = spend(&keys[&old], 1_000, 0);
@@ -3650,7 +3658,7 @@ pub(crate) mod tests {
         let (fill, _) = spend(&keys[&new], 1_000, 500);
         let state = unreachable_state(keys);
 
-        let err = crate::handlers::check_presented_spends(&state, &twice)
+        let err = crate::settlement::check_presented_spends(&state, twice.clone())
             .await
             .err()
             .expect("one credential twice is refused");
@@ -3661,21 +3669,22 @@ pub(crate) mod tests {
                 .all(|a| verification_count::of(&a.spend_proof) == 0)
         );
 
-        let with_zero = [drain.clone(), zero.clone()];
-        let err = crate::handlers::check_presented_spends(&state, &with_zero)
+        let with_zero = vec![drain.clone(), zero.clone()];
+        let err = crate::settlement::check_presented_spends(&state, with_zero)
             .await
             .err()
             .expect("a zero share is refused");
         assert!(matches!(err, ServerError::BadRequest { .. }), "{err:?}");
         assert_eq!(verification_count::of(&drain.spend_proof), 0);
 
-        let (shares, provisionals) =
-            crate::handlers::check_presented_spends(&state, &[drain.clone(), fill.clone()])
+        let verified =
+            crate::settlement::check_presented_spends(&state, vec![drain.clone(), fill.clone()])
                 .await
                 .unwrap();
-        assert_eq!(shares, [1_000, 500]);
-        assert_eq!(provisionals[0].issuer_key_id, hex::encode(old));
-        assert_eq!(provisionals[1].issuer_key_id, hex::encode(new));
+        assert_eq!(verified[0].share, 1_000);
+        assert_eq!(verified[1].share, 500);
+        assert_eq!(verified[0].provisional.issuer_key_id, hex::encode(old));
+        assert_eq!(verified[1].provisional.issuer_key_id, hex::encode(new));
         assert_eq!(verification_count::of(&drain.spend_proof), 1);
         assert_eq!(verification_count::of(&fill.spend_proof), 1);
     }
@@ -3713,7 +3722,8 @@ pub(crate) mod tests {
             keys[&new].secret_key.public().clone(),
         ];
         let state = unreachable_state(keys);
-        let inputs = crate::handlers::tests::paid_inputs(
+        let inputs = crate::settlement::tests::paid_inputs(
+            &state,
             vec![drain.clone(), fill.clone()],
             vec![3_000, 3_200],
         );
@@ -3724,7 +3734,7 @@ pub(crate) mod tests {
             (6_200, [0, 6_800]),
             (0, [3_000, 10_000]),
         ] {
-            let refunds = crate::handlers::settle_inputs(&state, &inputs, charge).await;
+            let refunds = crate::settlement::settle_inputs(&state, &inputs, charge).await;
             assert_eq!(refunds.len(), 2, "one refund per input, in input order");
             assert_eq!(refunds[0].issuer_key_id, hex::encode(old));
             assert_eq!(refunds[1].issuer_key_id, hex::encode(new));
@@ -3773,7 +3783,7 @@ pub(crate) mod tests {
         let (act, _) = spend(&keys[&hash], 100, 10);
         let proof = act.spend_proof.clone();
         let state = unreachable_state(keys);
-        crate::handlers::check_presented_spends(&state, std::slice::from_ref(&act))
+        crate::settlement::check_presented_spends(&state, vec![act.clone()])
             .await
             .unwrap();
         assert_eq!(verification_count::of(&proof), 1);
@@ -3783,16 +3793,8 @@ pub(crate) mod tests {
                 br#"{"model":"unknown","messages":[{"role":"user","content":"hi"}],"stream":true}"#,
             ))
             .unwrap();
-        let live = Arc::new(state.live_spends.serve(&act).unwrap());
-        let recording = async move {
-            Ok(crate::handlers::tests::paid_inputs(
-                vec![crate::auth::ActSpend {
-                    live: Some(live),
-                    ..act
-                }],
-                vec![10],
-            ))
-        };
+        let inputs = crate::settlement::tests::paid_inputs(&state, vec![act], vec![10]);
+        let recording = async move { Ok(inputs) };
 
         let settling = state.credential_key_cache.clone().write_owned().await;
         let mut handler = Box::pin(crate::handlers::run_paid_request(
@@ -3821,23 +3823,45 @@ pub(crate) mod tests {
     }
 
     /// A mint refused by a serialization failure or by the one-key-per-epoch
-    /// constraint lost a race and is read again; any other failure is not.
-    #[test]
-    fn a_mint_that_lost_a_race_is_recognised() {
-        let internal = |m: &str| ServerError::Internal(m.to_string());
-        assert!(lost_mint_race(&internal(
-            "commit failed: db error (sqlstate 40001)"
-        )));
-        assert!(lost_mint_race(&internal(
-            "insert issuer_key failed: db error (sqlstate 23505)"
-        )));
-        assert!(!lost_mint_race(&internal(
-            "insert issuer_key failed: db error (sqlstate 23514)"
-        )));
-        assert!(!lost_mint_race(&internal("db pool error: closed")));
-        assert!(!lost_mint_race(&ServerError::ServiceUnavailable(
-            "(sqlstate 23505)".to_string()
-        )));
+    /// constraint lost a race; one refused for anything else did not.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a disposable BILLING_TEST_DATABASE_URL"]
+    async fn a_mint_that_lost_a_race_is_recognised() {
+        use db::{MintError, insert_issuer_key_checked};
+
+        let database =
+            eidola_postgres::test_support::TestDatabase::new(eidola_schema::SCHEMA).await;
+        let pool = &database.pool;
+        let n = current_epoch();
+        let wanted = [
+            epoch_instants(n).unwrap().0,
+            epoch_instants(n + 1).unwrap().0,
+        ];
+        let key = |epoch| generate_key(&[7; 32], epoch).unwrap();
+
+        // Two instances that each saw neither key: the second to commit
+        // cannot be serialized after the first, though their rows differ.
+        let raced = insert_issuer_key_checked(pool, &wanted, |present| {
+            assert!(present.is_empty());
+            let other = insert_issuer_key_checked(pool, &wanted, |_| Ok(Some(key(n + 1))));
+            let other =
+                tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(other));
+            assert!(other.unwrap().is_some());
+            Ok(Some(key(n)))
+        })
+        .await;
+        assert!(matches!(raced, Err(MintError::LostRace(_))));
+
+        let taken = insert_issuer_key_checked(pool, &wanted, |_| Ok(Some(key(n + 1)))).await;
+        assert!(matches!(taken, Err(MintError::LostRace(_))));
+
+        let refused = insert_issuer_key_checked(pool, &wanted, |_| {
+            let mut backwards = key(n);
+            std::mem::swap(&mut backwards.issue_from, &mut backwards.issue_until);
+            Ok(Some(backwards))
+        })
+        .await;
+        assert!(matches!(refused, Err(MintError::Failed(_))));
     }
 
     /// A recording whose outcome was unknown is this call's only when every
@@ -3891,10 +3915,10 @@ pub(crate) mod tests {
         use crate::backend::Catalog;
 
         let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
-        let pool = db::create_pool(
+        let pool = eidola_postgres::create_pool(
             &std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"),
             None,
-            db::test_ssl_cert().as_deref(),
+            eidola_postgres::test_support::ssl_cert().as_deref(),
             eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
@@ -4042,39 +4066,33 @@ pub(crate) mod tests {
         let (drain, drain_pre) = input(current, 1_000, 1_000, 90).await;
         let (fill, fill_pre) = input(next, 5_000, 2_000, 91).await;
         let (p_drain, p_fill) = (provisional_of(&drain).await, provisional_of(&fill).await);
-        let lives = [
-            Arc::new(state.live_spends.serve(&drain).unwrap()),
-            Arc::new(state.live_spends.serve(&fill).unwrap()),
-        ];
-        let sealed = record_spends(&state, &[(&drain, &p_drain), (&fill, &p_fill)], stage)
-            .await
-            .unwrap()
-            .expect("both inputs record");
-        let acts: Vec<ActSpend> = [drain.clone(), fill.clone()]
-            .into_iter()
-            .zip(sealed)
-            .zip(lives)
-            .map(|((act, sealed), live)| ActSpend {
-                provisional: Some(Arc::new(sealed)),
-                live: Some(live),
-                ..act
-            })
-            .collect();
-        for act in &acts {
+        let inputs = crate::settlement::record_inputs(
+            state.clone(),
+            vec![
+                VerifiedSpend {
+                    act: drain.clone(),
+                    share: 1_000,
+                    provisional: p_drain,
+                },
+                VerifiedSpend {
+                    act: fill.clone(),
+                    share: 2_000,
+                    provisional: p_fill,
+                },
+            ],
+        )
+        .await
+        .expect("both inputs record");
+        for act in [&drain, &fill] {
             let Json(answer) = recover_presented_refund(&state, act).await.unwrap();
             assert!(answer.provisional, "each input is provisional while served");
         }
-        let inputs = crate::handlers::tests::paid_inputs(acts.clone(), vec![1_000, 2_000]);
-        let refunds = crate::handlers::settle_inputs(&state, &inputs, 1_500).await;
+        let refunds = crate::settlement::settle_inputs(&state, &inputs, 1_500).await;
         assert_eq!(refunds.len(), 2);
         // The request is over: neither input is served any more.
         drop(inputs);
-        let acts: Vec<ActSpend> = acts
-            .into_iter()
-            .map(|act| ActSpend { live: None, ..act })
-            .collect();
         for ((act, pre, key_hash), expected) in
-            [(&acts[0], &drain_pre, current), (&acts[1], &fill_pre, next)]
+            [(&drain, &drain_pre, current), (&fill, &fill_pre, next)]
                 .into_iter()
                 .zip([0u128, 4_500])
         {
@@ -4099,9 +4117,26 @@ pub(crate) mod tests {
         }
     }
 
+    impl RecordedSpend {
+        /// `act` as if recorded and served, with nothing on any row: storing
+        /// its final refund always fails.
+        pub(crate) fn unrecorded(
+            serving: &Arc<LiveSpends>,
+            act: crate::auth::ActSpend,
+            share: u128,
+        ) -> Self {
+            Self {
+                _live: Arc::new(serving.serve(&act).unwrap()),
+                act,
+                share,
+                provisional: Arc::new(SealedRefundToken::from_stored(Vec::new())),
+            }
+        }
+    }
+
     /// An `AppState` holding `keys`, whose database is unreachable.
     pub(crate) fn unreachable_state(keys: Cache) -> AppState {
-        let pool = db::create_pool(
+        let pool = eidola_postgres::create_pool(
             "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
             None,
             None,
@@ -4324,10 +4359,10 @@ pub(crate) mod tests {
         use crate::backend::Catalog;
 
         let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
-        let pool = db::create_pool(
+        let pool = eidola_postgres::create_pool(
             &std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"),
             None,
-            db::test_ssl_cert().as_deref(),
+            eidola_postgres::test_support::ssl_cert().as_deref(),
             eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
@@ -4389,8 +4424,6 @@ pub(crate) mod tests {
             issuer_key_hash: key_hash,
             spend_proof: proof,
             refund_key,
-            provisional: None,
-            live: None,
         };
         let answer = |proof: SpendProof<ACT_L>, refund_key: RefundKey| {
             let state = state.clone();
@@ -4523,10 +4556,11 @@ pub(crate) mod tests {
             .is_none(),
             "a nullifier is recorded once"
         );
-        let in_flight_act = ActSpend {
-            provisional: Some(Arc::new(recorded)),
-            live: Some(serving),
-            ..in_flight_act
+        let in_flight_spend = RecordedSpend {
+            act: in_flight_act,
+            share: 300,
+            provisional: Arc::new(recorded),
+            _live: serving,
         };
         let (refund, is_provisional) = answer(in_flight.clone(), ck.clone()).await.unwrap();
         assert!(is_provisional, "provisional while this process serves it");
@@ -4535,12 +4569,12 @@ pub(crate) mod tests {
         assert!(is_provisional, "and on every ask while it does");
         let settled = {
             let cache = cache.read().await;
-            sign_refund(&cache, &in_flight_act, 117, SystemTime::now()).unwrap()
+            sign_refund(&cache, &in_flight_spend.act, 117, SystemTime::now()).unwrap()
         };
-        store_sealed_refund(&state, &in_flight_act, &key_id, &settled.0)
+        store_sealed_refund(&state, &in_flight_spend, &key_id, &settled.0)
             .await
             .unwrap();
-        drop(in_flight_act);
+        drop(in_flight_spend);
         let (refund, is_provisional) = answer(in_flight.clone(), ck.clone()).await.unwrap();
         assert!(!is_provisional);
         let refund = Refund::from_cbor(&URL_SAFE_NO_PAD.decode(&refund).unwrap()).unwrap();
@@ -4590,13 +4624,16 @@ pub(crate) mod tests {
             stored_row(&nullifier_of(&crashed)).await,
             crashed_recorded.as_bytes()
         );
-        let late = ActSpend {
-            provisional: Some(Arc::new(crashed_recorded)),
-            ..crashed_act.clone()
+        let elsewhere = Arc::new(LiveSpends::default());
+        let late = RecordedSpend {
+            _live: Arc::new(elsewhere.serve(&crashed_act).unwrap()),
+            act: crashed_act.clone(),
+            share: 300,
+            provisional: Arc::new(crashed_recorded),
         };
         let signed = {
             let cache = cache.read().await;
-            sign_refund(&cache, &late, 117, SystemTime::now()).unwrap()
+            sign_refund(&cache, &late.act, 117, SystemTime::now()).unwrap()
         };
         assert!(
             store_sealed_refund(&state, &late, &key_id, &signed.0)
@@ -4678,13 +4715,13 @@ pub(crate) mod tests {
     async fn a_shutdown_settles_what_it_can() {
         use crate::auth::ActSpend;
         use crate::backend::Catalog;
-        use crate::handlers::{record_inputs, settle_inputs};
+        use crate::settlement::{record_inputs, settle_inputs};
 
         let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
-        let pool = db::create_pool(
+        let pool = eidola_postgres::create_pool(
             &std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"),
             None,
-            db::test_ssl_cert().as_deref(),
+            eidola_postgres::test_support::ssl_cert().as_deref(),
             eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
@@ -4737,8 +4774,6 @@ pub(crate) mod tests {
                 issuer_key_hash: key_hash,
                 spend_proof: proof,
                 refund_key: ck.clone(),
-                provisional: None,
-                live: None,
             };
             let provisional = verify_presented_spend(key, &act).unwrap();
             (act, provisional)
@@ -4758,9 +4793,11 @@ pub(crate) mod tests {
         let record = async |act: &ActSpend, provisional: SignedRefund| {
             record_inputs(
                 state.clone(),
-                vec![act.clone()],
-                vec![300],
-                vec![provisional],
+                vec![VerifiedSpend {
+                    act: act.clone(),
+                    share: 300,
+                    provisional,
+                }],
             )
             .await
         };
@@ -4872,26 +4909,26 @@ pub(crate) mod tests {
     async fn a_stalled_spend_ends_within_the_limits() {
         use crate::auth::ActSpend;
         use crate::backend::Catalog;
-        use crate::handlers::{record_inputs, settle_inputs};
+        use crate::settlement::{record_inputs, settle_inputs};
         use anonymous_credits::p384::PreRefund;
-        use db::{CHECKOUT_TIMEOUT, STATEMENT_TIMEOUT};
         use eidola_common::pricing::REQUEST_FEE_CREDITS;
+        use eidola_postgres::{CHECKOUT_TIMEOUT, STATEMENT_TIMEOUT};
 
         let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-        let proxy = db::HoldingProxy::start(&url).await;
-        let pool = db::create_pool(
+        let proxy = eidola_postgres::test_support::HoldingProxy::start(&url).await;
+        let pool = eidola_postgres::create_pool(
             &proxy.url(),
             None,
-            db::test_ssl_cert().as_deref(),
+            eidola_postgres::test_support::ssl_cert().as_deref(),
             eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
         // Direct, past the proxy, for the locks that stall the gateway.
-        let direct = db::create_pool(
+        let direct = eidola_postgres::create_pool(
             &url,
             None,
-            db::test_ssl_cert().as_deref(),
+            eidola_postgres::test_support::ssl_cert().as_deref(),
             eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
@@ -4942,8 +4979,6 @@ pub(crate) mod tests {
                 issuer_key_hash: key_hash,
                 spend_proof: proof,
                 refund_key: ck.clone(),
-                provisional: None,
-                live: None,
             };
             let provisional = verify_presented_spend(key, &act).unwrap();
             (act, provisional, pre_refund)
@@ -4953,9 +4988,11 @@ pub(crate) mod tests {
                 limit,
                 record_inputs(
                     state.clone(),
-                    vec![act.clone()],
-                    vec![3_000],
-                    vec![provisional],
+                    vec![VerifiedSpend {
+                        act: act.clone(),
+                        share: 3_000,
+                        provisional,
+                    }],
                 ),
             )
             .await
@@ -5115,7 +5152,7 @@ pub(crate) mod tests {
     }
 
     async fn recovery_refuses_an_unverified_proof() {
-        let pool = db::create_pool(
+        let pool = eidola_postgres::create_pool(
             "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
             None,
             None,
@@ -5259,7 +5296,7 @@ pub(crate) mod tests {
                     if i % 2 == 0 {
                         recover_presented_refund(&state, &act).await.map(|_| ())
                     } else {
-                        crate::handlers::check_presented_spends(&state, std::slice::from_ref(&act))
+                        crate::settlement::check_presented_spends(&state, vec![act.clone()])
                             .await
                             .map(|_| ())
                     }
@@ -5359,7 +5396,7 @@ pub(crate) mod tests {
     }
 
     async fn a_chat_spend_is_verified_twice() {
-        let pool = db::create_pool(
+        let pool = eidola_postgres::create_pool(
             "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
             None,
             None,
@@ -5380,20 +5417,23 @@ pub(crate) mod tests {
             None,
         );
 
-        crate::handlers::check_presented_spends(&state, std::slice::from_ref(&own))
+        let recorded = |act: &crate::auth::ActSpend| {
+            RecordedSpend::unrecorded(&state.live_spends, act.clone(), 10)
+        };
+        crate::settlement::check_presented_spends(&state, vec![own.clone()])
             .await
             .unwrap();
         assert_eq!(verification_count::of(&own.spend_proof), 1);
-        crate::handlers::issue_refund_async(&state, &own, 4)
+        crate::settlement::issue_refund_async(&state, &recorded(&own), 4)
             .await
             .unwrap();
         assert_eq!(verification_count::of(&own.spend_proof), 2);
 
-        crate::handlers::check_presented_spends(&state, std::slice::from_ref(&streaming))
+        crate::settlement::check_presented_spends(&state, vec![streaming.clone()])
             .await
             .unwrap();
-        let spent = streaming.clone();
-        crate::handlers::issue_refund_async(&state, &spent, 4)
+        let spent = recorded(&streaming).clone();
+        crate::settlement::issue_refund_async(&state, &spent, 4)
             .await
             .unwrap();
         assert_eq!(verification_count::of(&streaming.spend_proof), 2);
@@ -5438,10 +5478,10 @@ pub(crate) mod tests {
     #[ignore]
     async fn keys_stay_on_the_calendar_across_restarts_and_an_edited_row_is_refused() {
         let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-        let pool = db::create_pool(
+        let pool = eidola_postgres::create_pool(
             &url,
             None,
-            db::test_ssl_cert().as_deref(),
+            eidola_postgres::test_support::ssl_cert().as_deref(),
             eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
@@ -5533,7 +5573,7 @@ pub(crate) mod tests {
     /// `accepted`, whose database is unreachable: issuance under a cached
     /// key must not need it.
     fn issuing_state(keys: Cache, accepted: Option<&AuthorizationKey>) -> AppState {
-        let pool = db::create_pool(
+        let pool = eidola_postgres::create_pool(
             "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
             None,
             None,
@@ -5906,10 +5946,10 @@ pub(crate) mod tests {
     fn a_key_the_database_does_not_hold_is_retired() {
         run_on_large_stack(|| async {
             let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-            let pool = db::create_pool(
+            let pool = eidola_postgres::create_pool(
                 &url,
                 None,
-                db::test_ssl_cert().as_deref(),
+                eidola_postgres::test_support::ssl_cert().as_deref(),
                 eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
             )
             .unwrap();

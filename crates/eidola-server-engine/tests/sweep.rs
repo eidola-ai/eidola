@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use eidola_engine::engine::{CacheScope, Request, SchedulerConfig};
 use eidola_engine::kv::CachePolicy;
-use eidola_engine::mock::{MockConfig, MockExecutor, mimo_like_spec};
+use eidola_engine::mock::{Geometry, MockConfig, MockExecutor, mimo_like_spec};
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::secret::{BootKey, CacheKey, Lineage, SaltDeriver};
 use eidola_server_engine::worker::{self, Admission, Output, Stats};
@@ -49,7 +49,11 @@ fn request(handle: &worker::EngineHandle, prompt: Vec<u32>, cache: CacheScope) -
 #[test]
 fn the_last_request_leaves_no_maintenance_and_no_key() {
     let (stopped_tx, _stopped_rx) = tokio::sync::oneshot::channel();
-    let spec = mimo_like_spec(32, 4, 6, 10, 256, 8, 3);
+    let spec = mimo_like_spec(
+        Geometry::default().num_blocks(256).slots(8).drafts(3),
+        6,
+        10,
+    );
     let handle = worker::spawn(
         move || Ok(MockExecutor::new(spec, MockConfig::default())),
         SchedulerConfig {
@@ -94,7 +98,11 @@ fn commands_faster_than_the_sweep_interval_do_not_postpone_it() {
     const SWEEP: Duration = Duration::from_millis(100);
     const IDLE_TTL_MS: u64 = 600;
     let (stopped_tx, _stopped_rx) = tokio::sync::oneshot::channel();
-    let spec = mimo_like_spec(32, 4, 6, 10, 256, 8, 3);
+    let spec = mimo_like_spec(
+        Geometry::default().num_blocks(256).slots(8).drafts(3),
+        6,
+        10,
+    );
     let handle = worker::spawn(
         move || Ok(MockExecutor::new(spec, MockConfig::default())),
         SchedulerConfig {

@@ -156,7 +156,7 @@ settle() {
 # the bundle, which is how a replacing signature of a *different* size than
 # the one already there gets exercised without a signing identity.
 ent_plist() { # ent_plist <pad bytes> -> writes $WORK/ent.plist
-  python3 -c "
+  python3 -I -c "
 import sys
 open(sys.argv[1], 'w').write(
   '<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n'
@@ -169,7 +169,7 @@ open(sys.argv[1], 'w').write(
 }
 
 vmsizes() { # vmsizes <mach-o> -> "arch=vmsize@field-offset" per slice
-  python3 "$FACTS" "$1" | python3 -c '
+  python3 -I "$FACTS" "$1" | python3 -I -c '
 import json, sys
 out = []
 for s in json.load(sys.stdin)["slices"]:
@@ -234,7 +234,7 @@ CLASSIFY_KIND=""
 KNOWN_DIVERGENCE=0
 classify() { # classify <graded|info> <label> <signed> <applied>; sets CLASSIFY_KIND
   local grade="$1" label="$2" out kind
-  out="$(python3 "$REPO_ROOT/scripts/apple_linkedit_diff.py" "$3" "$4" 2>&1)" || true
+  out="$(python3 -I "$REPO_ROOT/scripts/apple_linkedit_diff.py" "$3" "$4" 2>&1)" || true
   kind="$(printf '%s\n' "$out" | head -1)"
   CLASSIFY_KIND="$kind"
   case "$kind" in
@@ -254,7 +254,7 @@ classify() { # classify <graded|info> <label> <signed> <applied>; sets CLASSIFY_
   esac
 }
 diff_kind() { # diff_kind <signed> <applied> -> identical|linkedit-vmsize-only|other
-  python3 "$REPO_ROOT/scripts/apple_linkedit_diff.py" "$1" "$2" 2>&1 | head -1 || true
+  python3 -I "$REPO_ROOT/scripts/apple_linkedit_diff.py" "$1" "$2" 2>&1 | head -1 || true
 }
 classify info "main binary (both slices), apply == signed" "$S1/$MAIN" "$A/$MAIN"
 classify info "sidecar (arm64-only), apply == signed"      "$S1/$SIDE" "$A/$SIDE"
@@ -328,7 +328,7 @@ echo "=== (b++) the latent case: a replacing signature of a different size ==="
 # scripts/fixtures/apple-roundtrip/ — the synthetic fixture is the crate's
 # committed golden, not a substitute for exercising the case on a real bundle.
 boundary_state() { # boundary_state <mach-o> -> crossed|aligned|absent
-  python3 "$FACTS" "$1" | python3 -c '
+  python3 -I "$FACTS" "$1" | python3 -I -c '
 import json, sys
 def round_up(v, p): return (v + p - 1) // p * p
 state = "absent"

@@ -17,10 +17,22 @@ const MAX_SIGNATURE_SKEW: Duration = Duration::from_secs(300);
 // Signature verification
 // ---------------------------------------------------------------------------
 
+/// Why a delivery's signature header did not authenticate its body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignatureError {
+    /// The header has no timestamp or no `v1` signature, or its timestamp is
+    /// not a time.
+    Malformed,
+    /// Signed more than [`MAX_SIGNATURE_SKEW`] from this host's clock.
+    Stale,
+    /// No `v1` signature is this secret's over these bytes.
+    Mismatch,
+}
+
 /// Verify a Stripe webhook signature against the raw body.
 ///
 /// Public wrapper that uses the current time.
-pub fn verify_signature(header: &str, body: &[u8], secret: &str) -> Result<(), &'static str> {
+pub fn verify_signature(header: &str, body: &[u8], secret: &str) -> Result<(), SignatureError> {
     let now = SystemTime::now();
     verify_signature_at(header, body, secret, now)
 }
@@ -31,7 +43,7 @@ fn verify_signature_at(
     body: &[u8],
     secret: &str,
     now: SystemTime,
-) -> Result<(), &'static str> {
+) -> Result<(), SignatureError> {
     let mut timestamp: Option<&str> = None;
 
     for part in header.split(',').map(str::trim) {
@@ -40,28 +52,28 @@ fn verify_signature_at(
         }
     }
 
-    let timestamp = timestamp.ok_or("missing timestamp")?;
+    let timestamp = timestamp.ok_or(SignatureError::Malformed)?;
     let mut signatures = header
         .split(',')
         .filter_map(|part| part.trim().strip_prefix("v1="))
         .peekable();
     if signatures.peek().is_none() {
-        return Err("missing v1 signature");
+        return Err(SignatureError::Malformed);
     }
 
-    let ts_secs: u64 = timestamp.parse().map_err(|_| "invalid timestamp")?;
+    let ts_secs: u64 = timestamp.parse().map_err(|_| SignatureError::Malformed)?;
     let event_time = UNIX_EPOCH
         .checked_add(Duration::from_secs(ts_secs))
-        .ok_or("invalid timestamp")?;
+        .ok_or(SignatureError::Malformed)?;
     let skew = now
         .duration_since(event_time)
         .unwrap_or_else(|difference| difference.duration());
     if skew > MAX_SIGNATURE_SKEW {
-        return Err("stale timestamp");
+        return Err(SignatureError::Stale);
     }
 
     let mut mac =
-        HmacSha256::new_from_slice(secret.as_bytes()).map_err(|_| "invalid webhook secret")?;
+        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC takes a key of any length");
     mac.update(timestamp.as_bytes());
     mac.update(b".");
     mac.update(body);
@@ -80,7 +92,7 @@ fn verify_signature_at(
     if matches.into() {
         Ok(())
     } else {
-        Err("signature mismatch")
+        Err(SignatureError::Mismatch)
     }
 }
 
@@ -106,16 +118,6 @@ struct RelatedObject {
     id: String,
 }
 
-use crate::service::BILLING_EVENT_TYPES;
-
-fn event_type_label(kind: &str) -> &'static str {
-    BILLING_EVENT_TYPES
-        .iter()
-        .copied()
-        .find(|item| *item == kind)
-        .unwrap_or("other")
-}
-
 /// The only fields persisted from a verified Stripe event: its ID, its type
 /// exactly as Stripe names it, and its related object's ID.
 #[derive(Debug, PartialEq, Eq)]
@@ -125,25 +127,45 @@ pub struct WebhookEvent {
     pub object_id: String,
 }
 
+/// Why an authenticated body is not an event to record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventError {
+    /// Not a thin event notification.
+    Snapshot,
+    /// Not an event at all, or one missing the identities recorded: which.
+    Malformed(&'static str),
+}
+
+impl std::fmt::Display for EventError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Snapshot => "only thin events are accepted",
+            Self::Malformed(reason) => reason,
+        })
+    }
+}
+
 /// Parse a previously authenticated thin event notification. A snapshot
 /// event is refused; unsupported thin event types are ignored. The caller
 /// must verify the signature against these exact bytes first.
-pub fn parse_event(body: &[u8]) -> Result<Option<WebhookEvent>, &'static str> {
-    let envelope: Envelope = serde_json::from_slice(body).map_err(|_| "invalid webhook event")?;
+pub fn parse_event(body: &[u8]) -> Result<Option<WebhookEvent>, EventError> {
+    let envelope: Envelope =
+        serde_json::from_slice(body).map_err(|_| EventError::Malformed("invalid webhook event"))?;
     if envelope.object.as_deref() != Some(THIN_EVENT_OBJECT) {
-        return Err("only thin events are accepted");
+        return Err(EventError::Snapshot);
     }
     // Unsupported types need not name a related object: some thin event
     // types, such as v1.billing.meter.no_meter_found, have none.
-    if event_type_label(&envelope.kind) == "other" {
+    if crate::inbox::stripe_event(&envelope.kind).is_none() {
         return Ok(None);
     }
-    let event: ThinEvent = serde_json::from_slice(body).map_err(|_| "invalid webhook event")?;
+    let event: ThinEvent =
+        serde_json::from_slice(body).map_err(|_| EventError::Malformed("invalid webhook event"))?;
     let related = event
         .related_object
-        .ok_or("webhook event has no related object")?;
+        .ok_or(EventError::Malformed("webhook event has no related object"))?;
     if !valid_object_id(&event.id) || !valid_object_id(&related.id) {
-        return Err("invalid webhook object identifier");
+        return Err(EventError::Malformed("invalid webhook object identifier"));
     }
     Ok(Some(WebhookEvent {
         id: event.id,
@@ -199,7 +221,7 @@ mod tests {
             }
             assert_eq!(
                 verify_signature_at(&header, TEST_BODY, "whsec_unrelated", now),
-                Err("signature mismatch")
+                Err(SignatureError::Mismatch)
             );
         }
     }
@@ -231,7 +253,7 @@ mod tests {
                     TEST_SECRET,
                     now
                 ),
-                Err("signature mismatch")
+                Err(SignatureError::Mismatch)
             );
         }
     }
@@ -245,7 +267,7 @@ mod tests {
             let header = valid.replace("v1=", version);
             assert_eq!(
                 verify_signature_at(&header, TEST_BODY, TEST_SECRET, now),
-                Err("missing v1 signature")
+                Err(SignatureError::Malformed)
             );
             assert_eq!(
                 verify_signature_at(
@@ -254,7 +276,7 @@ mod tests {
                     TEST_SECRET,
                     now
                 ),
-                Err("signature mismatch")
+                Err(SignatureError::Mismatch)
             );
         }
     }
@@ -273,7 +295,7 @@ mod tests {
                     secret,
                     UNIX_EPOCH + Duration::from_secs(ts)
                 ),
-                Err("signature mismatch")
+                Err(SignatureError::Mismatch)
             );
             for now in [ts - 301, ts + 301] {
                 assert_eq!(
@@ -283,7 +305,7 @@ mod tests {
                         secret,
                         UNIX_EPOCH + Duration::from_secs(now)
                     ),
-                    Err("stale timestamp")
+                    Err(SignatureError::Stale)
                 );
             }
         }
@@ -294,7 +316,7 @@ mod tests {
         let header = make_signature(u64::MAX, TEST_BODY, TEST_SECRET);
         assert_eq!(
             verify_signature_at(&header, TEST_BODY, TEST_SECRET, UNIX_EPOCH),
-            Err("invalid timestamp")
+            Err(SignatureError::Malformed)
         );
     }
 
@@ -304,7 +326,7 @@ mod tests {
         let now = SystemTime::now();
         assert_eq!(
             verify_signature_at(header, TEST_BODY, TEST_SECRET, now),
-            Err("missing timestamp")
+            Err(SignatureError::Malformed)
         );
     }
 
@@ -315,7 +337,7 @@ mod tests {
         let now = UNIX_EPOCH + Duration::from_secs(ts);
         assert_eq!(
             verify_signature_at(&header, TEST_BODY, TEST_SECRET, now),
-            Err("missing v1 signature")
+            Err(SignatureError::Malformed)
         );
     }
 
@@ -326,7 +348,7 @@ mod tests {
         let now = UNIX_EPOCH + Duration::from_secs(ts);
         assert_eq!(
             verify_signature_at(&header, TEST_BODY, TEST_SECRET, now),
-            Err("signature mismatch")
+            Err(SignatureError::Mismatch)
         );
     }
 
@@ -337,7 +359,7 @@ mod tests {
         let now = UNIX_EPOCH + Duration::from_secs(ts + 600);
         assert_eq!(
             verify_signature_at(&header, TEST_BODY, TEST_SECRET, now),
-            Err("stale timestamp")
+            Err(SignatureError::Stale)
         );
     }
 
@@ -366,7 +388,7 @@ mod tests {
             for now in [event_time - offset, event_time + offset] {
                 assert_eq!(
                     verify_signature_at(&header, TEST_BODY, TEST_SECRET, now),
-                    Err("stale timestamp")
+                    Err(SignatureError::Stale)
                 );
             }
         }
@@ -421,10 +443,7 @@ mod tests {
             serde_json::json!({"id":"evt_test","object":null,"type":"v1.invoice.paid",
                 "related_object":{"id":"in_test"}}),
         ] {
-            assert_eq!(
-                parse_event(&thin(body)),
-                Err("only thin events are accepted")
-            );
+            assert_eq!(parse_event(&thin(body)), Err(EventError::Snapshot));
         }
     }
 
@@ -468,23 +487,6 @@ mod tests {
                 object_id: "in_test".into(),
             }))
         );
-    }
-
-    #[test]
-    fn every_financial_event_is_an_observation() {
-        for kind in [
-            "v1.refund.created",
-            "v1.refund.updated",
-            "v1.refund.failed",
-            "v1.checkout.session.async_payment_succeeded",
-            "v1.charge.dispute.updated",
-            "v1.charge.dispute.funds_reinstated",
-        ] {
-            assert_ne!(event_type_label(kind), "other");
-        }
-        // A snapshot type's name is not a thin type's.
-        assert_eq!(event_type_label("refund.created"), "other");
-        assert_eq!(event_type_label("unexpected_customer_input"), "other");
     }
 
     #[test]

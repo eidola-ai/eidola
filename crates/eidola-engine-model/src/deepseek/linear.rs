@@ -9,9 +9,9 @@
 
 use rayon::prelude::*;
 
-use super::numeric::bf16_round;
 use super::quant::{FP8_BLOCK, act_quant};
 use crate::numeric::{E2M1_VALUES, e8m0_to_f32, fp8_e4m3_to_f32};
+use crate::rounding::bf16_round;
 use crate::tensor::{Matrix, dot};
 
 /// An FP8 weight: E4M3 values `[rows, cols]` (not multiplied by their scales)

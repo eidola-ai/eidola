@@ -1,18 +1,13 @@
-//! The CUDA executors' part of boot (`cuda` feature): every refusal that needs no device,
-//! the KV block counts derived from the configured device memory, opening the devices,
-//! and the executor's construction on the engine thread.
+//! The CUDA executors' part of boot (`cuda` feature): the pools derived from the
+//! configured device and host memory, and each executor's configuration with every refusal
+//! that needs no device. [`boot`] checks the GPUs' confidential-computing state, opens the
+//! devices and builds the executor on the engine thread, in one order for every model.
 //!
-//! [`prepare`] is MiMo-V2.6-Flash's executor on one GPU (`eidola-engine-cuda`'s
-//! `check_supported` and `check_device`); [`prepare_deepseek`] is DeepSeek-V4.1's on two,
-//! device `d` on GPU `d` (`eidola_engine_cuda::deepseek`); [`prepare_qwen`] is Qwen3.8's on
-//! one, in the fast profile (`eidola_engine_cuda::qwen`); [`prepare_qwen4`] is Qwen4's on
-//! one, in the fast profile too ([`QWEN4_PROFILE`], `eidola_engine_cuda::qwen4`). The node never narrows or widens
-//! what an executor supports: it hands the executor the configuration and returns the
-//! executor's own refusal. Nothing here changes a number the model computes; it only
-//! sizes and constructs.
+//! The node never narrows or widens what an executor supports: it hands the executor the
+//! configuration and returns the executor's own refusal. Nothing here changes a number the
+//! model computes; it only sizes and constructs.
 
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+pub mod boot;
 
 use eidola_common::architecture::{HybridDims, SparseMoeDims};
 use eidola_common::engine_deployment::{
@@ -20,32 +15,33 @@ use eidola_common::engine_deployment::{
     sparse_moe_kv_block_bytes, sparse_moe_state_buffers,
 };
 use eidola_engine::spec::{AttentionKind, Bucket, KvGroupSpec, KvRole, ModelSpec};
+use eidola_engine_cuda::KernelDir;
 use eidola_engine_cuda::deepseek::weights::Half;
 use eidola_engine_cuda::deepseek::{DsCudaExecutor, DsCudaExecutorConfig};
 use eidola_engine_cuda::mimo::kv::{GroupGeometry, KvLayout};
 use eidola_engine_cuda::mimo::{CudaExecutor, CudaExecutorConfig, CudaGraphs, KvBlocks, MtpHidden};
-use eidola_engine_cuda::qwen::{
-    QwenCudaExecutor, QwenCudaExecutorConfig, QwenProfile, StateStrategy,
-};
+use eidola_engine_cuda::qwen::{QwenCudaExecutorConfig, QwenProfile, StateStrategy};
 use eidola_engine_cuda::qwen4::cutlass::BF16_SPLITS;
 use eidola_engine_cuda::qwen4::executor::{
-    Qwen4CudaExecutor, Qwen4CudaExecutorConfig, ScratchBound, chunked_widths, scratch_bound,
+    Qwen4CudaExecutorConfig, ScratchBound, chunked_widths, scratch_bound,
 };
-use eidola_engine_cuda::{Gpu, KernelDir};
 use eidola_engine_model::deepseek::DsConfig;
-use eidola_engine_model::qwen::{QwenConfig, QwenModel};
-use eidola_engine_model::qwen4::{Qwen4Config, Qwen4Model};
-use eidola_engine_model::safetensors::WeightSet;
+use eidola_engine_model::qwen::QwenConfig;
+use eidola_engine_model::qwen4::Qwen4Config;
 
 use crate::BootError;
-use crate::config::{CacheConfig, GpuCc, Sizing, env};
-use crate::http::DeviceReport;
+use crate::config::{CacheConfig, Sizing, env};
 use crate::model::{LoadedModel, Served};
 
 /// The device the node runs on. A node serves one model on one GPU; which physical GPU
 /// that is is the deployment's choice (`CUDA_VISIBLE_DEVICES`, or the one device a
 /// confidential VM is given).
 pub const DEVICE_ORDINAL: usize = 0;
+
+/// An executor's own refusal, as the boot's.
+fn refused(e: eidola_engine_cuda::CudaError) -> BootError {
+    BootError(format!("the engine refused its configuration: {e}"))
+}
 
 /// Retention points a keyed sequence may hold per sliding group when the prefix cache is
 /// enabled (branch, regeneration, continuation: `eidola-engine`'s KV design).
@@ -96,9 +92,7 @@ fn group_block_bytes(g: &KvGroupSpec, sizing: &Sizing, hidden: u32) -> Result<u6
             },
         },
     };
-    geometry
-        .validate()
-        .map_err(|e| BootError(format!("the engine refused its configuration: {e}")))?;
+    geometry.validate().map_err(refused)?;
     u64::try_from(geometry.block_bytes())
         .map_err(|_| BootError(format!("{} overflows the KV sizing", env::KV_DEVICE_BYTES)))
 }
@@ -108,7 +102,7 @@ fn group_block_bytes(g: &KvGroupSpec, sizing: &Sizing, hidden: u32) -> Result<u6
 /// group `g` with `n_g` device blocks of `b_g` bytes gets `floor(n_g × H / Σ n_h b_h)`
 /// host blocks (`H` = `kv_host_bytes`), the null block among them. The blocks' bytes then
 /// sum to at most `H`, which the sizing aid charges to the VM's memory
-/// (`engine_deployment::check_resources`). The host tier takes what the device pools hold
+/// (`engine_deployment::check_fits`). The host tier takes what the device pools hold
 /// when they run short, in the same mix. 0 gives no host tier; a budget too small for two
 /// blocks in every group is refused. The least accepted budget is
 /// `eidola_common::engine_deployment::cuda_kv_host_min_bytes`, the sizing aid's; the two
@@ -255,61 +249,24 @@ pub fn derive_kv_blocks(
     })
 }
 
-/// Everything checked and the device open: what the engine thread builds the executor
-/// from.
-pub struct Prepared {
-    gpu: Gpu,
-    kernels_dir: PathBuf,
-    store: Arc<WeightSet>,
-    config: CudaExecutorConfig,
-    report: DeviceReport,
-}
-
-impl Prepared {
-    /// The device, for `/v1/engine/info`.
-    pub fn report(&self) -> DeviceReport {
-        self.report.clone()
-    }
-
-    /// The executor's configuration, as derived.
-    pub fn config(&self) -> &CudaExecutorConfig {
-        &self.config
-    }
-
-    /// Builds the executor: the device checks, the kernel images (each checked against the
-    /// compiled-in manifest), then the weights and every pool. Runs on the engine thread.
-    pub fn build(self) -> Result<CudaExecutor, String> {
-        CudaExecutor::new(
-            self.gpu,
-            &KernelDir::new(self.kernels_dir),
-            self.store,
-            None,
-            self.config,
-        )
-        .map_err(|e| e.to_string())
-    }
-}
-
-/// The refusals that need no device, in order (the executor's own preflight of the model,
-/// its MTP layers for the draft width, and the step shape; the KV derivation and the
-/// derived geometry), then, with `gpu_cc` required, the GPUs' confidential-computing state
-/// (`crate::gpu_cc`), then the device. Nothing is allocated on the device here.
-#[allow(clippy::too_many_arguments)]
-pub fn prepare(
+/// The MiMo-V2.6-Flash CUDA executor's configuration from the node's measured one, with no
+/// device: one step shape (`MAX_SEQS` × `MAX_BATCHED_TOKENS`), as on the CPU executor; the
+/// block counts from the device budget ([`derive_kv_blocks`]) and the host tier's from
+/// `kv_host_bytes` ([`derive_host_blocks`]). The executor's own preflight runs before the
+/// derivation (the model, its MTP layers for the draft width, the step shape) and again over
+/// the derived geometry.
+pub fn mimo_config(
     model: &LoadedModel,
     sizing: &Sizing,
     cache: &CacheConfig,
-    kernels_dir: &Path,
     kv_device_bytes: u64,
     kv_host_bytes: u64,
     graphs: CudaGraphs,
-    gpu_cc: GpuCc,
-) -> Result<Prepared, BootError> {
-    let refused = |e: eidola_engine_cuda::CudaError| {
-        BootError(format!("the engine refused its configuration: {e}"))
+) -> Result<CudaExecutorConfig, BootError> {
+    let Served::Mimo { config: mimo, .. } = model.served() else {
+        return Err(BootError("the loaded model is not a MiMo model".into()));
     };
     let drafting = sizing.draft_tokens > 0;
-    // One step shape, as on the CPU executor: the scheduler's limits.
     let mut config = CudaExecutorConfig {
         block_size: sizing.kv_block_size,
         num_blocks: KvBlocks {
@@ -332,56 +289,13 @@ pub fn prepare(
         mtp_hidden: MtpHidden::Normed,
     };
     let spec = CudaExecutor::preflight(model.store(), None, &config).map_err(refused)?;
-    let hidden = u32::try_from(model.config().hidden_size)
+    let hidden = u32::try_from(mimo.hidden_size)
         .map_err(|_| BootError("the model's hidden size does not fit u32".into()))?;
     config.num_blocks = derive_kv_blocks(&spec, hidden, kv_device_bytes, sizing, cache)?;
     config.host_blocks =
         derive_host_blocks(&spec, hidden, kv_host_bytes, sizing, &config.num_blocks)?;
     CudaExecutor::preflight(model.store(), None, &config).map_err(refused)?;
-
-    // No device is opened, and nothing reaches one, until the driver reports the GPUs in
-    // confidential-computing mode and accepting work.
-    match gpu_cc {
-        GpuCc::Required => crate::gpu_cc::query()
-            .and_then(|state| crate::gpu_cc::check(&state))
-            .map_err(|e| {
-                BootError(format!(
-                    "{} is required, but the GPUs are not in production confidential-computing \
-                     mode: {e}",
-                    env::GPU_CC
-                ))
-            })?,
-        GpuCc::NotRequired => tracing::warn!(
-            "{} is not-required: the GPUs' confidential-computing mode is not checked \
-             (development only; no gateway pins this configuration)",
-            env::GPU_CC
-        ),
-    }
-
-    let gpu = Gpu::open(DEVICE_ORDINAL).map_err(refused)?;
-    let info = gpu.info();
-    let total = info.total_mem_bytes as u64;
-    if kv_device_bytes >= total {
-        return Err(BootError(format!(
-            "{} ({kv_device_bytes}) is not less than the device's memory ({total} bytes)",
-            env::KV_DEVICE_BYTES
-        )));
-    }
-    let (major, minor) = info.compute_capability;
-    let report = DeviceReport {
-        name: info.name.clone(),
-        compute_capability: format!("{major}.{minor}"),
-        image: gpu.image_arch().map(|a| a.as_str()),
-        sm_count: info.sm_count,
-        memory_bytes: total,
-    };
-    Ok(Prepared {
-        gpu,
-        kernels_dir: kernels_dir.to_path_buf(),
-        store: model.store().clone(),
-        config,
-        report,
-    })
+    Ok(config)
 }
 
 /// The GPU of each of the DeepSeek-V4.1 executor's devices (encoder, decoder): device `d`
@@ -398,8 +312,8 @@ fn deepseek_half_block_bytes(
     spec: &ModelSpec,
     half: Half,
 ) -> Result<DsBlockBytes, BootError> {
-    let groups = eidola_engine_cuda::deepseek::executor::geometry(ds, spec, half)
-        .map_err(|e| BootError(format!("the engine refused its configuration: {e}")))?;
+    let groups =
+        eidola_engine_cuda::deepseek::executor::geometry(ds, spec, half).map_err(refused)?;
     let overflow = || BootError(format!("{} overflows the KV sizing", env::KV_DEVICE_BYTES));
     let mut bytes = DsBlockBytes::default();
     for g in groups {
@@ -564,9 +478,6 @@ pub fn deepseek_config(
             env::CUDA_GRAPHS
         )));
     }
-    let refused = |e: eidola_engine_cuda::CudaError| {
-        BootError(format!("the engine refused its configuration: {e}"))
-    };
     let mut config = DsCudaExecutorConfig {
         block_size: sizing.kv_block_size,
         num_blocks: 2,
@@ -592,155 +503,6 @@ pub fn deepseek_config(
     config.host_blocks = derive_deepseek_host_blocks(ds, &spec, kv_host_bytes)?;
     DsCudaExecutor::preflight(ds, &config).map_err(refused)?;
     Ok(config)
-}
-
-/// Everything checked and both devices open: what the engine thread builds the
-/// DeepSeek-V4.1 executor from.
-pub struct DsPrepared {
-    /// The two GPUs, held open (their primary contexts retained) until the executor has
-    /// opened its own streams on them.
-    gpus: [Gpu; 2],
-    kernels_dir: PathBuf,
-    store: Arc<WeightSet>,
-    ds: DsConfig,
-    token_map: Option<Vec<u32>>,
-    config: DsCudaExecutorConfig,
-    report: DeviceReport,
-}
-
-impl DsPrepared {
-    /// Device 0's, for `/v1/engine/info`.
-    pub fn report(&self) -> DeviceReport {
-        self.report.clone()
-    }
-
-    /// The executor's configuration, as derived.
-    pub fn config(&self) -> &DsCudaExecutorConfig {
-        &self.config
-    }
-
-    /// Builds the executor: on each device the kernel images (each checked against the
-    /// compiled-in manifest), then the weights and every pool. Runs on the engine thread.
-    pub fn build(self) -> Result<DsCudaExecutor, String> {
-        let exec = DsCudaExecutor::new(
-            &KernelDir::new(self.kernels_dir),
-            &self.store,
-            &self.ds,
-            self.token_map,
-            &self.config,
-        )
-        .map_err(|e| e.to_string());
-        drop(self.gpus);
-        exec
-    }
-}
-
-/// DeepSeek-V4.1's refusals that need no device, in order ([`deepseek_config`]: graphs
-/// off, the executor's preflight, the block counts from both budgets and the host tier's),
-/// then, with `gpu_cc` required, the GPUs' confidential-computing state and their count
-/// (`crate::gpu_cc::check_devices`: at least as many GPUs reported as devices), then each
-/// device `d` on GPU `d`, whose budget must be less than its memory. Nothing is allocated
-/// on a device here.
-#[allow(clippy::too_many_arguments)]
-pub fn prepare_deepseek(
-    model: &LoadedModel,
-    sizing: &Sizing,
-    cache: &CacheConfig,
-    kernels_dir: &Path,
-    kv_device_bytes: [u64; 2],
-    kv_host_bytes: u64,
-    graphs: CudaGraphs,
-    gpu_cc: GpuCc,
-) -> Result<DsPrepared, BootError> {
-    let Served::DeepSeek {
-        config: ds,
-        token_map,
-        ..
-    } = model.served()
-    else {
-        return Err(BootError("the loaded model is not DeepSeek-V4.1".into()));
-    };
-    let config = deepseek_config(
-        ds,
-        sizing,
-        cache,
-        kv_device_bytes,
-        kv_host_bytes,
-        graphs,
-        model.sampleable_vocab_size(),
-    )?;
-
-    // No device is opened, and nothing reaches one, until the driver reports the GPUs in
-    // confidential-computing mode, accepting work, and at least one per device.
-    let devices = DEEPSEEK_DEVICES.len() as u32;
-    match gpu_cc {
-        GpuCc::Required => crate::gpu_cc::query_devices()
-            .and_then(|(state, reported)| crate::gpu_cc::check_devices(&state, reported, devices))
-            .map_err(|e| {
-                BootError(format!(
-                    "{} is required, but the driver does not report {devices} GPUs in \
-                     production confidential-computing mode: {e}",
-                    env::GPU_CC
-                ))
-            })?,
-        GpuCc::NotRequired => tracing::warn!(
-            "{} is not-required: the GPUs' confidential-computing mode is not checked \
-             (development only; no gateway pins this configuration)",
-            env::GPU_CC
-        ),
-    }
-
-    let refused = |e: eidola_engine_cuda::CudaError| {
-        BootError(format!("the engine refused its configuration: {e}"))
-    };
-    let mut opened = Vec::with_capacity(DEEPSEEK_DEVICES.len());
-    for (d, (ordinal, budget)) in DEEPSEEK_DEVICES
-        .into_iter()
-        .zip(kv_device_bytes)
-        .enumerate()
-    {
-        let gpu = Gpu::open(ordinal).map_err(refused)?;
-        let info = gpu.info();
-        let total = info.total_mem_bytes as u64;
-        if budget >= total {
-            return Err(BootError(format!(
-                "{} ({budget}, device {d}) is not less than its GPU's memory ({total} bytes)",
-                env::KV_DEVICE_BYTES
-            )));
-        }
-        let (major, minor) = info.compute_capability;
-        tracing::info!(
-            device = d,
-            gpu = ordinal,
-            name = %info.name,
-            compute_capability = %format!("{major}.{minor}"),
-            memory_bytes = total,
-            "opened the GPU"
-        );
-        opened.push(gpu);
-    }
-    let gpus: [Gpu; 2] = match opened.try_into() {
-        Ok(gpus) => gpus,
-        Err(_) => unreachable!("one GPU per device"),
-    };
-    let info = gpus[0].info();
-    let (major, minor) = info.compute_capability;
-    let report = DeviceReport {
-        name: info.name.clone(),
-        compute_capability: format!("{major}.{minor}"),
-        image: gpus[0].image_arch().map(|a| a.as_str()),
-        sm_count: info.sm_count,
-        memory_bytes: info.total_mem_bytes as u64,
-    };
-    Ok(DsPrepared {
-        gpus,
-        kernels_dir: kernels_dir.to_path_buf(),
-        store: model.store().clone(),
-        ds: ds.clone(),
-        token_map: token_map.clone(),
-        config,
-        report,
-    })
 }
 
 /// The profile the node runs Qwen3.8's executor in: the fast one, the serving mode
@@ -893,8 +655,7 @@ pub fn qwen_config(
 ) -> Result<QwenCudaExecutorConfig, BootError> {
     // Qwen3.5's BF16 weights and tied head have no kernels here: the cpu executor serves
     // them.
-    eidola_engine_cuda::qwen::check_supported(qwen)
-        .map_err(|e| BootError(format!("the engine refused its configuration: {e}")))?;
+    eidola_engine_cuda::qwen::check_supported(qwen).map_err(refused)?;
     crate::check_qwen_drafter(sizing, qwen.mtp_layers)?;
     let dims = qwen_dims(qwen);
     let pools = derive_qwen_pools(&dims, kv_device_bytes, sizing, cache)?;
@@ -915,94 +676,6 @@ pub fn qwen_config(
         sampleable_vocab_size,
         strategy: StateStrategy::Live,
         graphs,
-    })
-}
-
-/// Everything checked and the device open: what the engine thread builds the Qwen3.8
-/// executor from.
-pub struct QwenPrepared {
-    /// The GPU, held open (its primary context retained) until the executor has opened it.
-    gpu: Gpu,
-    kernels_dir: PathBuf,
-    model: Arc<QwenModel>,
-    config: QwenCudaExecutorConfig,
-    report: DeviceReport,
-}
-
-impl QwenPrepared {
-    /// The device, for `/v1/engine/info`.
-    pub fn report(&self) -> DeviceReport {
-        self.report.clone()
-    }
-
-    /// The executor's configuration, as derived.
-    pub fn config(&self) -> &QwenCudaExecutorConfig {
-        &self.config
-    }
-
-    /// The profile the executor computes in ([`QWEN_PROFILE`]).
-    pub fn profile(&self) -> QwenProfile {
-        QWEN_PROFILE
-    }
-
-    /// Builds the executor: the device with its kernel images (each checked against the
-    /// compiled-in manifest), then the weights and every pool. Runs on the engine thread.
-    pub fn build(
-        self,
-    ) -> Result<QwenCudaExecutor<eidola_engine_cuda::qwen::cuda::CudaDevice>, String> {
-        let dev = eidola_engine_cuda::qwen::cuda::CudaDevice::open(
-            DEVICE_ORDINAL,
-            &KernelDir::new(self.kernels_dir),
-            QWEN_PROFILE,
-        )
-        .map_err(|e| e.to_string())?;
-        let exec = QwenCudaExecutor::new(dev, &self.model, self.config).map_err(|e| e.to_string());
-        drop(self.gpu);
-        exec
-    }
-}
-
-/// Qwen3.8's refusals that need no device, in order ([`qwen_config`]: a checkpoint the
-/// executor has no kernels for (Qwen3.5's), the MTP layer for
-/// the draft width, the pools from the budget and the host tier's), then,
-/// with `gpu_cc` required, the GPUs' confidential-computing state (`crate::gpu_cc`), then
-/// the device, whose memory the budget must be less than. Nothing is allocated on the
-/// device here.
-#[allow(clippy::too_many_arguments)]
-pub fn prepare_qwen(
-    model: &LoadedModel,
-    sizing: &Sizing,
-    cache: &CacheConfig,
-    kernels_dir: &Path,
-    kv_device_bytes: u64,
-    kv_host_bytes: u64,
-    graphs: CudaGraphs,
-    gpu_cc: GpuCc,
-) -> Result<QwenPrepared, BootError> {
-    let Served::Qwen { model: qwen, .. } = model.served() else {
-        return Err(BootError("the loaded model is not a Qwen model".into()));
-    };
-    let config = qwen_config(
-        qwen.config(),
-        sizing,
-        cache,
-        kv_device_bytes,
-        kv_host_bytes,
-        graphs,
-        model.sampleable_vocab_size(),
-    )?;
-    check_gpu_cc(gpu_cc)?;
-    let refused = |e: eidola_engine_cuda::CudaError| {
-        BootError(format!("the engine refused its configuration: {e}"))
-    };
-    let gpu = Gpu::open(DEVICE_ORDINAL).map_err(refused)?;
-    let report = device_report(&gpu, kv_device_bytes)?;
-    Ok(QwenPrepared {
-        gpu,
-        kernels_dir: kernels_dir.to_path_buf(),
-        model: qwen.clone(),
-        config,
-        report,
     })
 }
 
@@ -1214,7 +887,7 @@ pub fn qwen4_scratch_bound(
         QWEN4_PROFILE,
         usize::try_from(workspace).unwrap_or(usize::MAX),
     )
-    .map_err(|e| BootError(format!("the engine refused its configuration: {e}")))
+    .map_err(refused)
 }
 
 /// Refuses a KV budget that, beside the executor's step scratch at its bound (`scratch`),
@@ -1241,142 +914,12 @@ pub fn open_qwen4(
     eidola_engine_cuda::qwen4::cuda::open_profile(ordinal, dir, profile).map_err(|e| e.to_string())
 }
 
-/// Everything checked and the device open: what the engine thread builds the Qwen4
-/// executor from.
-pub struct Qwen4Prepared {
-    /// The GPU, held open (its primary context retained) until the executor has opened it.
-    gpu: Gpu,
-    kernels_dir: PathBuf,
-    model: Arc<Qwen4Model>,
-    config: Qwen4CudaExecutorConfig,
-    report: DeviceReport,
-}
-
-impl Qwen4Prepared {
-    /// The device, for `/v1/engine/info`.
-    pub fn report(&self) -> DeviceReport {
-        self.report.clone()
-    }
-
-    /// The executor's configuration, as derived.
-    pub fn config(&self) -> &Qwen4CudaExecutorConfig {
-        &self.config
-    }
-
-    /// The profile the executor computes in ([`QWEN4_PROFILE`]).
-    pub fn profile(&self) -> QwenProfile {
-        QWEN4_PROFILE
-    }
-
-    /// Builds the executor: the device with its kernel images, then the weights and every
-    /// pool. Runs on the engine thread.
-    pub fn build(
-        self,
-    ) -> Result<Qwen4CudaExecutor<eidola_engine_cuda::qwen::cuda::CudaDevice>, String> {
-        let dev = open_qwen4(
-            DEVICE_ORDINAL,
-            &KernelDir::new(self.kernels_dir),
-            QWEN4_PROFILE,
-        )?;
-        let exec = Qwen4CudaExecutor::new(dev, &self.model, self.config).map_err(|e| e.to_string());
-        drop(self.gpu);
-        exec
-    }
-}
-
-/// Qwen4's refusals that need no device, in order ([`qwen4_config`]: the MTP layer for the
-/// draft width, the block size, the graphs, the pools from the budget and the host
-/// tier's), then, with `gpu_cc` required, the GPUs' confidential-computing state, then the
-/// device, whose memory the budget must be less than. Nothing is allocated on the device
-/// here.
-#[allow(clippy::too_many_arguments)]
-pub fn prepare_qwen4(
-    model: &LoadedModel,
-    sizing: &Sizing,
-    kernels_dir: &Path,
-    kv_device_bytes: u64,
-    kv_host_bytes: u64,
-    graphs: CudaGraphs,
-    gpu_cc: GpuCc,
-) -> Result<Qwen4Prepared, BootError> {
-    let Served::Qwen4 { model: qwen4, .. } = model.served() else {
-        return Err(BootError("the loaded model is not a Qwen4 model".into()));
-    };
-    let config = qwen4_config(
-        qwen4.config(),
-        sizing,
-        kv_device_bytes,
-        kv_host_bytes,
-        graphs,
-        model.sampleable_vocab_size(),
-    )?;
-    check_gpu_cc(gpu_cc)?;
-    let refused = |e: eidola_engine_cuda::CudaError| {
-        BootError(format!("the engine refused its configuration: {e}"))
-    };
-    let gpu = Gpu::open(DEVICE_ORDINAL).map_err(refused)?;
-    let report = device_report(&gpu, kv_device_bytes)?;
-    let scratch = qwen4_scratch_bound(qwen4.config(), &config, gpu.info().sm_count)?.total();
-    check_qwen4_scratch(kv_device_bytes, scratch, gpu.info().total_mem_bytes as u64)?;
-    tracing::info!(scratch, "the Qwen4 executor's step scratch bound");
-    Ok(Qwen4Prepared {
-        gpu,
-        kernels_dir: kernels_dir.to_path_buf(),
-        model: qwen4.clone(),
-        config,
-        report,
-    })
-}
-
-/// With `gpu_cc` required, refuses unless the driver reports the GPUs in production
-/// confidential-computing mode and accepting work; otherwise warns that it is unchecked.
-fn check_gpu_cc(gpu_cc: GpuCc) -> Result<(), BootError> {
-    match gpu_cc {
-        GpuCc::Required => crate::gpu_cc::query()
-            .and_then(|state| crate::gpu_cc::check(&state))
-            .map_err(|e| {
-                BootError(format!(
-                    "{} is required, but the GPUs are not in production confidential-computing \
-                     mode: {e}",
-                    env::GPU_CC
-                ))
-            }),
-        GpuCc::NotRequired => {
-            tracing::warn!(
-                "{} is not-required: the GPUs' confidential-computing mode is not checked \
-                 (development only; no gateway pins this configuration)",
-                env::GPU_CC
-            );
-            Ok(())
-        }
-    }
-}
-
-/// The opened GPU's report for `/v1/engine/info`, refusing a KV budget not less than its
-/// memory.
-fn device_report(gpu: &Gpu, kv_device_bytes: u64) -> Result<DeviceReport, BootError> {
-    let info = gpu.info();
-    let total = info.total_mem_bytes as u64;
-    if kv_device_bytes >= total {
-        return Err(BootError(format!(
-            "{} ({kv_device_bytes}) is not less than the device's memory ({total} bytes)",
-            env::KV_DEVICE_BYTES
-        )));
-    }
-    let (major, minor) = info.compute_capability;
-    Ok(DeviceReport {
-        name: info.name.clone(),
-        compute_capability: format!("{major}.{minor}"),
-        image: gpu.image_arch().map(|a| a.as_str()),
-        sm_count: info.sm_count,
-        memory_bytes: total,
-    })
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
-    use eidola_common::architecture::{Shape, UniformKvGroup};
+    use eidola_common::architecture::{MemoryModel, Shape, UniformKvGroup};
     use eidola_engine::spec::KvRole;
 
     fn group(attention: AttentionKind, layers: u32, heads: u32) -> KvGroupSpec {
@@ -1826,25 +1369,29 @@ mod tests {
     /// either, and likewise the host tier.
     #[test]
     fn the_shared_deepseek_minimums_are_the_derivations() {
-        use eidola_common::architecture::DEEPSEEK_V41_FLASH;
+        use eidola_common::architecture::{DEEPSEEK_V41_FLASH_DIMS, PooledDims};
         use eidola_common::engine_deployment::{
             cuda_kv_host_min_bytes, cuda_kv_min_bytes, uniform_kv_bank_block_bytes,
             uniform_kv_window_block_bytes, uniform_kv_window_blocks,
         };
-        let dev = DEV_GROUPS.map(|groups| Shape {
-            uniform_kv_groups: groups,
+        let dev = DEV_GROUPS.map(|groups| PooledDims {
+            kv_groups: groups,
             sliding_window: 48,
-            ..DEEPSEEK_V41_FLASH[0]
+            ..DEEPSEEK_V41_FLASH_DIMS[0]
         });
         let cases = [
             (
                 deepseek_released(),
-                DEEPSEEK_V41_FLASH,
+                DEEPSEEK_V41_FLASH_DIMS,
                 vec![4096, 131_072, 1 << 20],
             ),
             (deepseek_tiny(), dev, vec![64, 1000, 1024]),
         ];
-        for (ds, shapes, lengths) in cases {
+        for (ds, devices, lengths) in cases {
+            let shapes = devices.map(|dims| Shape {
+                memory: MemoryModel::Pooled(dims),
+                ..eidola_common::architecture::DEEPSEEK_V41_FLASH[0]
+            });
             for block in [2u32, 16, 64, 256] {
                 for &len in &lengths {
                     for (seats, step) in [(2, 32), (64, 8192)] {
@@ -1860,7 +1407,7 @@ mod tests {
                             let cache = cache(enabled);
                             let at = (block, len, seats, step, enabled, draft);
                             let (spec, per_block) = ds_spec(&ds, &sizing);
-                            for (s, bytes) in shapes.iter().zip(per_block) {
+                            for (s, bytes) in devices.iter().zip(per_block) {
                                 assert_eq!(
                                     (
                                         uniform_kv_bank_block_bytes(s, &sizing),
@@ -1876,7 +1423,7 @@ mod tests {
                                 derive_deepseek_kv_blocks(&ds, &spec, min, &sizing, &cache)
                                     .unwrap_or_else(|e| panic!("{at:?}: {e}"));
                             assert_eq!(blocks.bank, needed, "{at:?}");
-                            for s in &shapes {
+                            for s in &devices {
                                 assert_eq!(
                                     u64::from(blocks.window),
                                     uniform_kv_window_blocks(s, &sizing, &cache),
@@ -2025,7 +1572,7 @@ mod tests {
 
     /// The sizing aid bounds each device's step scratch by
     /// `engine_deployment::step_scratch_bytes` of the released shapes
-    /// (`DEEPSEEK_V41_FLASH`'s `step_scratch`). Across contexts, step sizes (below and
+    /// (`DEEPSEEK_V41_FLASH_DIMS`' `step_scratch`). Across contexts, step sizes (below and
     /// above a draft pass's rows), seats and draft widths, laid out by the executor
     /// itself: the indexer's scores and candidate mask, the part that grows with step
     /// tokens times the context, are exactly `step_scratch_rows × index_scratch_row_bytes`
@@ -2035,7 +1582,7 @@ mod tests {
     /// `device_weights_bytes` and the shared RoPE term.
     #[test]
     fn the_shared_step_scratch_is_the_executors() {
-        use eidola_common::architecture::DEEPSEEK_V41_FLASH;
+        use eidola_common::architecture::{DEEPSEEK_V41_FLASH, DEEPSEEK_V41_FLASH_DIMS};
         use eidola_common::engine_deployment::{
             device_weights_bytes, index_scratch_row_bytes, step_scratch_bytes, step_scratch_rows,
         };
@@ -2047,21 +1594,22 @@ mod tests {
                         let at = (len, step, seats, draft);
                         let x = released_layout(&sizing, [1 << 32; 2], None)
                             .unwrap_or_else(|e| panic!("{at:?}: {e}"));
-                        for ((half, shape), m) in [Half::Encoder, Half::Decoder]
+                        for (((half, shape), dims), m) in [Half::Encoder, Half::Decoder]
                             .into_iter()
                             .zip(&DEEPSEEK_V41_FLASH)
+                            .zip(&DEEPSEEK_V41_FLASH_DIMS)
                             .zip(x.memory())
                         {
                             let n = x.half(half);
                             let index = (n.s.scores.bytes + n.s.mask.bytes) as u64;
                             assert_eq!(
-                                step_scratch_rows(shape, &sizing)
-                                    * index_scratch_row_bytes(shape, &sizing),
+                                step_scratch_rows(dims, &sizing)
+                                    * index_scratch_row_bytes(dims, &sizing),
                                 index,
                                 "{at:?} {half:?}"
                             );
-                            let shared = step_scratch_bytes(shape, &sizing);
-                            let fixed = shape.step_scratch.unwrap().fixed_bytes;
+                            let shared = step_scratch_bytes(dims, &sizing);
+                            let fixed = dims.step_scratch.fixed_bytes;
                             let held = m.scratch + m.state;
                             assert!(
                                 held <= shared && shared - held <= fixed,
@@ -2070,7 +1618,7 @@ mod tests {
                             let blocks = u64::from(len.div_ceil(256));
                             let groups = eidola_common::engine_deployment::kv_groups(draft);
                             assert!(m.tables <= u64::from(seats) * blocks * groups * 4);
-                            let rope = u64::from(len) * shape.rope_device_bytes_per_position;
+                            let rope = u64::from(len) * dims.rope_bytes_per_position;
                             assert!(
                                 m.weights <= device_weights_bytes(shape, &sizing).unwrap() + rope,
                                 "{at:?} {half:?}: weights {}",
@@ -2085,7 +1633,7 @@ mod tests {
 
     /// The sizing aid admits no DeepSeek-V4.1 sizing the node cannot lay out. At its
     /// whole 2^20-position window, with each device's budget the most the shared check
-    /// accepts (`check_device_resources`: the budget, `device_weights_bytes` and
+    /// accepts (`check_fits`: the budget, `device_weights_bytes` and
     /// `cuda_device_reserve_bytes` exactly a B300's memory; one byte more is refused),
     /// the node derives the counts and the executor lays both devices out, every
     /// allocation at its size, within a B300's memory less the reserve's fixed 4 GiB
@@ -2246,20 +1794,13 @@ mod tests {
         use eidola_common::architecture::{Architecture, QWEN38_DIMS};
         let dims = qwen_dims(&qwen_released());
         assert_eq!(dims, QWEN38_DIMS);
-        let shape = Architecture::Qwen38Dense27B.shape();
-        assert_eq!(shape.recurrent, Some(dims));
-        assert_eq!(
-            shape.global_kv_bytes_per_position,
-            dims.kv_bytes_per_position()
-        );
+        assert_eq!(Architecture::Qwen38Dense27B.devices(), [qwen_shape(dims)]);
     }
 
     fn qwen_shape(dims: HybridDims) -> Shape {
         Shape {
-            recurrent: Some(dims),
-            global_kv_bytes_per_position: dims.kv_bytes_per_position(),
-            drafter_kv_bytes_per_position: dims.drafter_kv_bytes_per_position(),
-            ..*eidola_common::architecture::Architecture::Qwen38Dense27B.shape()
+            memory: MemoryModel::Hybrid(dims),
+            ..eidola_common::architecture::QWEN38_DENSE_27B
         }
     }
 
@@ -2494,13 +2035,13 @@ mod tests {
         use eidola_common::architecture::{Architecture, QWEN4_35B_A3B_DIMS};
         let dims = qwen4_dims(&qwen4_released());
         assert_eq!(dims, QWEN4_35B_A3B_DIMS);
-        assert_eq!(Architecture::Qwen4Moe35BA3B.shape().sparse_moe, Some(dims));
+        assert_eq!(Architecture::Qwen4Moe35BA3B.devices(), [qwen4_shape(dims)]);
     }
 
     fn qwen4_shape(dims: SparseMoeDims) -> Shape {
         Shape {
-            sparse_moe: Some(dims),
-            ..*eidola_common::architecture::Architecture::Qwen4Moe35BA3B.shape()
+            memory: MemoryModel::SparseMoe(dims),
+            ..eidola_common::architecture::QWEN4_MOE_35B_A3B
         }
     }
 

@@ -1,39 +1,30 @@
 //! Queries over the account tables of the shared schema
-//! (`crates/eidola-schema/schema.sql`). Balance mutations go through
-//! `eidola_billing`, the issuance debit included
-//! ([`record_credential_issuance`]); this module adds none of its own. Of
-//! `issuer_key` it reads only public columns.
+//! (`crates/eidola-schema/schema.sql`): accounts, terms and ledger pages.
+//! Balances, purchases and issuances are `eidola_billing`'s, whose `Store`
+//! the handlers share (`AppState::billing`). Of `issuer_key` this reads only
+//! public columns.
 
 use std::time::SystemTime;
 
 use deadpool_postgres::{Object, Pool};
+use eidola_postgres::error_summary;
 use eidola_telemetry::trace::in_span;
 use uuid::Uuid;
 
 use crate::error::ServerError;
 
-/// Log-safe rendering of a `tokio_postgres` error: its `Display` (a fixed
-/// string per error kind) plus the SQLSTATE when one exists. Never its
-/// `Debug`, which quotes row values from the server's message and DETAIL.
-pub(crate) fn db_error_summary(e: &tokio_postgres::Error) -> String {
-    match e.code() {
-        Some(code) => format!("{e} (sqlstate {})", code.code()),
-        None => e.to_string(),
-    }
-}
-
 fn failed(what: &str) -> impl FnOnce(tokio_postgres::Error) -> ServerError + '_ {
-    move |e| ServerError::Internal(format!("{what} failed: {}", db_error_summary(&e)))
+    move |e| ServerError::Internal(format!("{what} failed: {}", error_summary(&e)))
 }
 
-/// Check a connection out of `pool` (timed, `eidola_billing::connection::checkout`).
+/// Check a connection out of `pool` (timed, `eidola_postgres::checkout`).
 /// A request that runs several statements in turn checks out once and passes
 /// the connection along.
 pub async fn checkout(pool: &Pool) -> Result<Object, ServerError> {
     in_span(
         tracing::info_span!("db.checkout", otel.status_code = tracing::field::Empty),
         async {
-            eidola_billing::connection::checkout(pool)
+            eidola_postgres::checkout(pool)
                 .await
                 .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))
         },
@@ -350,102 +341,7 @@ pub async fn get_unaccepted_documents(
     .await
 }
 
-// --- Credential issuance ---
-
-pub use eidola_billing::issuance::{IssuanceKeyState, IssuanceRecord, StoredIssuance};
-
-/// The issuance stored under `(account_id, idempotency_key)`, if any. A
-/// lock-free read, used only to answer a retry early; the decision that
-/// debits is [`record_credential_issuance`]'s, under the account lock.
-pub async fn find_credential_issuance(
-    client: &Object,
-    account_id: Uuid,
-    idempotency_key: &[u8],
-) -> Result<Option<StoredIssuance>, ServerError> {
-    in_span(
-        tracing::info_span!(
-            "db.find_credential_issuance",
-            otel.status_code = tracing::field::Empty
-        ),
-        async {
-            Ok(client
-                .query_opt(
-                    "SELECT request_digest, issuer_key_id, credits, issuance_id \
-                     FROM credential_issuance WHERE account_id = $1 AND idempotency_key = $2",
-                    &[&account_id, &idempotency_key],
-                )
-                .await
-                .map_err(failed("credential issuance lookup"))?
-                .as_ref()
-                .map(StoredIssuance::from_row))
-        },
-    )
-    .await
-}
-
-/// Where an issuance stands before anything is decided on its behalf: under
-/// the account lock [`record_credential_issuance`] takes, on the same
-/// database clock, so a refusal is ordered against every attempt under the
-/// idempotency key still in flight
-/// (`eidola_billing::issuance::resolve_issuance_key`).
-pub async fn resolve_issuance_key(
-    client: &Object,
-    account_id: Uuid,
-    idempotency_key: &[u8],
-    issuer_key_id: &str,
-) -> Result<IssuanceKeyState, ServerError> {
-    in_span(
-        tracing::info_span!(
-            "db.resolve_issuance_key",
-            otel.status_code = tracing::field::Empty
-        ),
-        async {
-            eidola_billing::issuance::resolve_issuance_key(
-                client,
-                account_id,
-                idempotency_key,
-                issuer_key_id,
-            )
-            .await
-            .map_err(|e| {
-                ServerError::Internal(format!("credential issuance key check failed: {e}"))
-            })
-        },
-    )
-    .await
-}
-
-/// Debit an account for a credential issuance and store it, once per
-/// idempotency key, in one transaction under the account row lock
-/// (`eidola_billing::issuance::record_credential_issuance`).
-pub async fn record_credential_issuance(
-    client: &Object,
-    account_id: Uuid,
-    idempotency_key: &[u8],
-    request_digest: &[u8],
-    issuer_key_id: &str,
-    credits: i64,
-) -> Result<IssuanceRecord, ServerError> {
-    in_span(
-        tracing::info_span!(
-            "db.record_credential_issuance",
-            otel.status_code = tracing::field::Empty
-        ),
-        async {
-            eidola_billing::issuance::record_credential_issuance(
-                client,
-                account_id,
-                idempotency_key,
-                request_digest,
-                issuer_key_id,
-                credits,
-            )
-            .await
-            .map_err(|e| ServerError::Internal(format!("credential issuance debit failed: {e}")))
-        },
-    )
-    .await
-}
+// --- Issuer keys ---
 
 /// The domain separator of the issuer key `issuer_key_id` (`ACT-v1:` and the
 /// four parts of its parameters), if the key is held.
@@ -472,94 +368,7 @@ pub async fn issuer_key_domain_separator(
     .await
 }
 
-/// Prune the stored issuances of every key retired at least
-/// `retain_past_accept` ago, the deadline the gateway prunes nullifiers on, in
-/// batches of `blocks` heap blocks with `pause` between them
-/// (`eidola_billing::issuance::prune_retired_issuances`). Returns how many
-/// were pruned.
-pub async fn prune_expired_issuances(
-    pool: &Pool,
-    retain_past_accept: std::time::Duration,
-    blocks: std::num::NonZeroU32,
-    pause: std::time::Duration,
-) -> Result<i64, ServerError> {
-    eidola_billing::issuance::prune_retired_issuances(pool, retain_past_accept, blocks, pause)
-        .await
-        .map_err(|e| ServerError::Internal(format!("issuance pruning failed: {e}")))
-}
-
-// --- Balances and ledger ---
-
-/// Current balance, including the shared billing ledger's outstanding debt.
-pub async fn get_available_balance(pool: &Pool, account_id: Uuid) -> Result<i64, ServerError> {
-    in_span(
-        tracing::info_span!(
-            "db.get_available_balance",
-            otel.status_code = tracing::field::Empty
-        ),
-        async {
-            Ok(checkout(pool)
-                .await?
-                .query_one(eidola_billing::balance::AVAILABLE_BALANCE, &[&account_id])
-                .await
-                .map_err(failed("balance query"))?
-                .get("balance"))
-        },
-    )
-    .await
-}
-
-/// A single balance pool row.
-pub struct BalancePoolRow {
-    pub expires_at: Option<SystemTime>,
-    pub pool_amount: i64,
-    pub source_reason: Option<String>,
-}
-
-/// Balance pools and total available balance for an account. Unexpired
-/// entries are read as two index ranges (`idx_ledger_account_lots`), never
-/// the expired history.
-pub async fn get_balance_pools(
-    pool: &Pool,
-    account_id: Uuid,
-) -> Result<(i64, Vec<BalancePoolRow>), ServerError> {
-    in_span(
-        tracing::info_span!(
-            "db.get_balance_pools",
-            otel.status_code = tracing::field::Empty
-        ),
-        async {
-            let total = get_available_balance(pool, account_id).await?;
-            let rows = checkout(pool)
-                .await?
-                .query(
-                    "SELECT cl.expires_at, cl.pool_amount, p.kind AS source_reason \
-                     FROM (SELECT purchase_id, expires_at, SUM(delta)::bigint AS pool_amount \
-                           FROM (SELECT purchase_id, expires_at, delta FROM credit_ledger \
-                                 WHERE account_id = $1 AND expires_at > now() \
-                                 UNION ALL \
-                                 SELECT purchase_id, expires_at, delta FROM credit_ledger \
-                                 WHERE account_id = $1 AND expires_at IS NULL) live \
-                           GROUP BY purchase_id, expires_at HAVING SUM(delta) != 0) cl \
-                     LEFT JOIN billing_purchase p ON p.id = cl.purchase_id \
-                     ORDER BY cl.expires_at NULLS LAST, cl.purchase_id",
-                    &[&account_id],
-                )
-                .await
-                .map_err(failed("balance pools query"))?;
-            let pools = rows
-                .iter()
-                .map(|row| BalancePoolRow {
-                    expires_at: row.get("expires_at"),
-                    pool_amount: row.get("pool_amount"),
-                    source_reason: row.get("source_reason"),
-                })
-                .collect();
-            Ok((total, pools))
-        },
-    )
-    .await
-}
+// --- Ledger ---
 
 /// A single ledger entry row.
 pub struct LedgerEntryRow {
@@ -570,28 +379,6 @@ pub struct LedgerEntryRow {
     pub created_at: SystemTime,
     pub credential_key_id: Option<String>,
     pub credential_credits: Option<i64>,
-}
-
-/// Whether a reconciled payment has ever funded this account.
-pub async fn has_stripe_ledger_history(pool: &Pool, account_id: Uuid) -> Result<bool, ServerError> {
-    in_span(
-        tracing::info_span!(
-            "db.has_stripe_ledger_history",
-            otel.status_code = tracing::field::Empty
-        ),
-        async {
-            Ok(checkout(pool)
-                .await?
-                .query_one(
-                    "SELECT EXISTS (SELECT 1 FROM billing_purchase WHERE account_id = $1)",
-                    &[&account_id],
-                )
-                .await
-                .map_err(failed("stripe ledger history query"))?
-                .get(0))
-        },
-    )
-    .await
 }
 
 /// Up to `limit` of an account's ledger entries in `(created_at, id)` order,
@@ -658,25 +445,4 @@ pub async fn get_ledger_page(
         },
     )
     .await
-}
-
-/// Keep the pool warm and a serverless Postgres from suspending in quiet
-/// periods: `SELECT 1` every `interval`.
-pub fn spawn_keepalive(pool: Pool, interval: std::time::Duration) {
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await;
-        loop {
-            ticker.tick().await;
-            match checkout(&pool).await {
-                Ok(client) => {
-                    if let Err(e) = client.execute("SELECT 1", &[]).await {
-                        tracing::warn!("db keepalive query failed: {}", db_error_summary(&e));
-                    }
-                }
-                Err(e) => tracing::warn!("db keepalive pool checkout failed: {e}"),
-            }
-        }
-    });
 }

@@ -66,3 +66,30 @@ impl Error {
         }
     }
 }
+
+// What the configuration parsers refuse with.
+
+pub(crate) fn unsupported(what: impl Into<String>) -> Error {
+    Error::UnsupportedConfig(what.into())
+}
+
+pub(crate) fn invalid(what: impl Into<String>) -> Error {
+    Error::InvalidConfig(what.into())
+}
+
+pub(crate) fn require(cond: bool, err: impl FnOnce() -> Error) -> Result<()> {
+    if cond { Ok(()) } else { Err(err()) }
+}
+
+/// A config float as the forward stores it: converted to f32 first, then
+/// required to be finite and strictly positive. Validating the f64 instead
+/// would let through a value that is fine in double precision but overflows
+/// (`rope_theta: 1e40` becomes infinity) or underflows (an epsilon of `1e-50`
+/// becomes 0) in f32, silently computing a different model.
+pub(crate) fn positive_f32(v: f64, name: &str) -> Result<f32> {
+    let f = v as f32;
+    require(f.is_finite() && f > 0.0, || {
+        invalid(format!("{name} = {v} is not a positive finite f32"))
+    })?;
+    Ok(f)
+}

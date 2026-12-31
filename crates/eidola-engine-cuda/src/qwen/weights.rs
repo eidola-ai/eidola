@@ -18,11 +18,12 @@
 use std::any::Any;
 
 use eidola_engine_model::Matrix;
+use eidola_engine_model::attention::{inv_freq_of, rope_cos_sin};
+use eidola_engine_model::linear::{Bf16Matrix, Fp8Linear};
 use eidola_engine_model::qwen::QwenModel;
-use eidola_engine_model::qwen::attention::rope_cos_sin;
-use eidola_engine_model::qwen::linear::{Bf16Matrix, Fp8Linear, Linear};
-use eidola_engine_model::qwen::numeric::exp32;
+use eidola_engine_model::qwen::linear::Linear;
 use eidola_engine_model::qwen::weights::{LayerWeights, MixerWeights, ZcNorm};
+use eidola_engine_model::rounding::exp32;
 
 use super::device::QwenDevice;
 use crate::{CudaError, Result, narrow};
@@ -301,10 +302,11 @@ impl DevWeights {
         } else {
             None
         };
-        let rot = model.config().attention.rotary_dim;
+        let attention = &model.config().attention;
+        let rot = attention.rotary_dim;
         let mut cos = Vec::with_capacity(rope_positions as usize * rot);
         let mut sin = Vec::with_capacity(rope_positions as usize * rot);
-        let freq = eidola_engine_model::qwen::attention::inv_freq(&model.config().attention);
+        let freq = inv_freq_of(attention.rope_theta, rot);
         for pos in 0..rope_positions as usize {
             let (c, s) = rope_cos_sin(&freq, pos);
             cos.extend(c);

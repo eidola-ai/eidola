@@ -40,8 +40,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 
 # Pure Rust TLS crypto provider (no C/assembly dependencies)
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
-eidola-tls = { path = "../eidola-tls" }
-webpki-roots = "1"
+eidola-tls = { path = "../eidola-tls", features = ["client"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -52,15 +51,12 @@ utoipa = { version = "6", features = ["uuid"] }
 
 # Logging & telemetry
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # OpenTelemetry (enabled when OTEL_EXPORTER_OTLP_ENDPOINT is set); the OTLP
 # exporters and providers are built by `eidola-telemetry`.
-eidola-telemetry = { path = "../eidola-telemetry" }
+eidola-telemetry = { path = "../eidola-telemetry", features = ["http"] }
 opentelemetry = "0.33"
 opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
-tracing-opentelemetry = "0.34"
-opentelemetry-appender-tracing = "0.33"
 
 # Anonymous credentials (Privacy Pass)
 anonymous-credits = { path = "../anonymous-credits" }
@@ -71,8 +67,7 @@ rand_core = "0.10"
 # Database, over verified TLS only
 tokio-postgres = { version = "0.7", features = ["with-uuid-1"] }
 deadpool-postgres = "0.15"
-tokio-postgres-rustls = "0.14.0"
-rustls-pki-types = "1"
+eidola-postgres = { path = "../eidola-postgres" }
 
 # Identifiers
 uuid = { version = "1", features = ["v4", "serde"] }
@@ -122,13 +117,15 @@ eidola-common = { path = "../eidola-common", features = ["deployment", "catalog"
 tinfoil-verifier = { path = "../tinfoil-verifier", features = ["platform-endorsements"] }
 
 [dev-dependencies]
+webpki-roots = "1"
+eidola-postgres = { path = "../eidola-postgres", features = ["test-support"] }
 eidola-schema = { path = "../eidola-schema" }
 # The same module, compiled into the crate's tests, and its fixtures.
 eidola-common = { path = "../eidola-common", features = ["deployment", "catalog", "test-fixtures"] }
 tinfoil-verifier = { path = "../tinfoil-verifier", features = ["platform-endorsements"] }
-# `InMemoryLogExporter` for the telemetry regression test pinning that
-# exported log records carry no trace context.
+# `InMemoryLogExporter`, for the tests of what reaches the vendor.
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }
+tracing-subscriber = "0.3"
 # The engine router's tests run fake engines behind in-process shims that
 # serve real (mock-rooted SEV-SNP) attestation, so routing is exercised over
 # the same attesting client production uses.

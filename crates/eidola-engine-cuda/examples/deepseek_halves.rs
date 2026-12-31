@@ -64,9 +64,9 @@ use eidola_engine_model::deepseek::engram::EngramHasher;
 use eidola_engine_model::deepseek::forward::{
     Boundary, BoundaryBank, DsForwardOptions, GlobalBank, Rows,
 };
-use eidola_engine_model::deepseek::numeric::bf16_round;
 use eidola_engine_model::deepseek::{DsConfig, DsLoadOptions, DsModel, DsWeights, config_of};
 use eidola_engine_model::numeric::{E2M1_VALUES, e8m0_to_f32, fp8_e4m3_to_f32};
+use eidola_engine_model::rounding::bf16_round;
 use eidola_engine_model::tensor::Matrix;
 use serde_json::{Value, json};
 

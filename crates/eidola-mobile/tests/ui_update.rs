@@ -44,7 +44,7 @@ fn pending() -> PendingBundleUpdate {
         "files": [{"path": "index.html", "size": file.len(), "sha256": format!("sha256:{}", hex(&file))}],
     });
     let manifest = serde_json::to_vec(&serde_json::json!({
-        "schema_version": 6,
+        "schema_version": 7,
         "artifacts": {"eidola-mobile-bundle": row},
     }))
     .unwrap();
@@ -73,7 +73,10 @@ fn pending() -> PendingBundleUpdate {
         ci_identity: String::new(),
         ci_rekor_log_index: 0,
     };
-    match PendingBundleUpdate::from_evidence(&index, evidence).unwrap() {
+    let claims = evidence
+        .compare_claims(&eidola_app_core::updates::expected_claims())
+        .unwrap();
+    match PendingBundleUpdate::from_evidence(&index, evidence, claims).unwrap() {
         BundleUpdate::Available(p) => *p,
         other => panic!("no bundle: {other:?}"),
     }

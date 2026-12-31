@@ -43,6 +43,7 @@ axum = "0.8"
 tokio-postgres = "0.7"
 tokio-postgres-rustls = "0.14.0"
 eidola-billing = { path = "../eidola-billing" }
+eidola-postgres = { path = "../eidola-postgres" }
 eidola-schema = { path = "../eidola-schema" }
 
 # The client half of the paid path: issuance, spends and refunds.

@@ -1,6 +1,6 @@
 """Smoke test: real OpenCode 2.x -> real Eidola proxy -> scripted local model.
 
-Run `cargo build -p eidola-cli && python3 scripts/test-cli-launch.py`.
+Run `cargo build -p eidola-cli && python3 -I scripts/test-cli-launch.py`.
 No account, downloaded model, provider credential, or personal config required.
 """
 

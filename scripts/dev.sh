@@ -18,7 +18,7 @@ case "${1:-}" in
     *) echo "Usage: $0 [--container|--host]" >&2; exit 1 ;;
 esac
 [ "$#" -le 1 ] || { echo "Too many arguments" >&2; exit 1; }
-python3 -c 'import tomllib' || { echo 'Python 3.11+ is required' >&2; exit 1; }
+python3 -I -c 'import tomllib' || { echo 'Python 3.11+ is required' >&2; exit 1; }
 docker info >/dev/null
 
 # Let Compose resolve .env, interpolation and exported overrides once. Never
@@ -26,14 +26,14 @@ docker info >/dev/null
 config=$(mktemp)
 trap 'rm -f "$config"' EXIT
 export DEV_MODEL_SHA256
-DEV_MODEL_SHA256=$(python3 -c 'import tomllib; print(tomllib.load(open("models/qwen/qwen3.5-2b.toml", "rb"))["sha256"])')
+DEV_MODEL_SHA256=$(python3 -I -c 'import tomllib; print(tomllib.load(open("models/qwen/qwen3.5-2b.toml", "rb"))["sha256"])')
 docker compose --profile '*' config --format json > "$config"
 config_env() {
-    python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"][sys.argv[2]]["environment"].get(sys.argv[3]) or "", end="")' "$config" "$1" "$2"
+    python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"][sys.argv[2]]["environment"].get(sys.argv[3]) or "", end="")' "$config" "$1" "$2"
 }
 STRIPE_API_KEY=$(config_env accounts STRIPE_API_KEY)
 export STRIPE_API_KEY
-weights=$(python3 -c 'import json,sys; print(next(v["source"] for v in json.load(open(sys.argv[1]))["services"]["engine"]["volumes"] if v["target"] == "/weights"))' "$config")
+weights=$(python3 -I -c 'import json,sys; print(next(v["source"] for v in json.load(open(sys.argv[1]))["services"]["engine"]["volumes"] if v["target"] == "/weights"))' "$config")
 if [ -d "$weights" ] && [ -n "$(ls -A "$weights")" ]; then
     # The downloader also reuses complete files, and can resume after a failed
     # first fetch. It refuses a changed existing file rather than overwriting it.
@@ -41,7 +41,7 @@ if [ -d "$weights" ] && [ -n "$(ls -A "$weights")" ]; then
 else
     echo "==> Downloading Qwen3.5-2B (~4.6 GB) to $weights..."
 fi
-python3 scripts/weights-hash.py download models/qwen/qwen3.5-2b.toml "$weights"
+python3 -I scripts/weights-hash.py download models/qwen/qwen3.5-2b.toml "$weights"
 
 echo '==> Building native CPU development image and Postgres...'
 CARGO_PROFILE="${CARGO_PROFILE:-docker-dev}" docker buildx bake local postgres
@@ -115,7 +115,7 @@ docker compose ${profiles[@]+"${profiles[@]}"} up -d --wait --wait-timeout 120 "
 
 # Always write a complete, safely shell-quoted host environment, including
 # the resolved dotenv values. `just dev-gateway` sources only this file.
-python3 - "$config" <<'PY'
+python3 -I - "$config" <<'PY'
 import json, os, shlex, sys, tempfile
 values = json.load(open(sys.argv[1]))["services"]["gateway"]["environment"]
 values.update(DATABASE_URL="postgres://eidola@localhost/eidola?sslmode=verify-full",

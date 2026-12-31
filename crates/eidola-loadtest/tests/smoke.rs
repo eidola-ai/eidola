@@ -68,8 +68,8 @@ async fn a_failed_start_drops_its_database() {
     let DatabaseSource::Existing { url, ca_pem } = database else {
         return;
     };
-    let config = eidola_billing::connection::parse_database_url(&url).unwrap();
-    let tls = eidola_billing::connection::tls_connector(ca_pem.as_deref()).unwrap();
+    let config = eidola_postgres::parse_database_url(&url).unwrap();
+    let tls = eidola_postgres::tls_connector(ca_pem.as_deref()).unwrap();
     let (client, connection) = config.connect(tls).await.unwrap();
     tokio::spawn(connection);
     let left: i64 = client

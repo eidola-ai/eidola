@@ -10,6 +10,8 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 pub mod api_doc;
 pub mod auth;
 pub mod backend;
+pub mod body;
+pub mod charge;
 pub mod coalesce;
 pub mod credentials;
 pub mod db;
@@ -18,26 +20,15 @@ pub mod engine_trust;
 pub mod error;
 pub mod handlers;
 pub mod helpers;
-pub mod middleware;
 pub mod models;
 pub mod padding;
 pub mod response;
+pub mod settlement;
 pub mod shutdown;
+pub mod stream;
 pub mod telemetry;
 pub mod types;
 pub mod verification;
-
-/// Build a `rustls::ClientConfig` with Mozilla root CA certificates.
-///
-/// Used to configure reqwest clients when using `rustls-no-provider` (which
-/// does not bundle any root certificates).
-pub fn tls_config() -> rustls::ClientConfig {
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth()
-}
 
 /// Largest request body a JSON route reads, in bytes; a longer one is
 /// refused with 413. Shared with the node's limit

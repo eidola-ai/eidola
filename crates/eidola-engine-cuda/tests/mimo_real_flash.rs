@@ -24,9 +24,7 @@ use eidola_engine::spec::Bucket;
 use eidola_engine_cuda::mimo::{CudaExecutor, CudaExecutorConfig, CudaGraphs, KvBlocks, MtpHidden};
 use eidola_engine_cuda::{Gpu, ImageArch};
 use eidola_engine_model::compare::compare_logits;
-use eidola_engine_model::mimo::{
-    ForwardOptions, LoadOptions, LogitsAt, ModelWeights, ReferenceModel,
-};
+use eidola_engine_model::mimo::{ForwardOptions, LoadOptions, LogitsAt, MimoModel, ModelWeights};
 use eidola_engine_model::safetensors::WeightSet;
 
 const KEEP: [usize; 4] = [0, 1, 2, 5];
@@ -188,7 +186,7 @@ fn truncated_flash_matches_the_reference() {
         load_mtp: false,
         ..LoadOptions::default()
     };
-    let reference = ReferenceModel::new(ModelWeights::load(store.clone(), config, &opts).unwrap());
+    let reference = MimoModel::new(ModelWeights::load(store.clone(), config, &opts).unwrap());
     let want = reference
         .forward(
             tokens,

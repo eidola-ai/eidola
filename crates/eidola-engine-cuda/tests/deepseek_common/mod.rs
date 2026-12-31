@@ -27,6 +27,7 @@ use std::time::Instant;
 use eidola_engine::engine::{CacheScope, Engine, FinishReason, Request, SchedulerConfig};
 use eidola_engine::executor::{Executor, ExecutorError, StepInput, StepOutput};
 use eidola_engine::kv::CachePolicy;
+use eidola_engine::kv::Prefix;
 use eidola_engine::sampling::{SamplingParams, mix64};
 use eidola_engine::secret::{BootKey, CacheKey, Lineage, SaltDeriver};
 use eidola_engine::spec::{Bucket, Coverage, ModelSpec};
@@ -577,8 +578,8 @@ impl Executor for Paired {
         self.compared.triangles += step
             .seqs
             .iter()
-            .zip(&step.aux.chain_start)
-            .filter(|(e, s)| **s > e.context_len)
+            .zip(&step.aux)
+            .filter(|(e, a)| a.chain_start.is_some_and(|s| s > e.context_len))
             .count() as u64;
         self.compared.chain_work = self.dev.chain_layer_positions();
         for (e, produced) in step.seqs.iter().zip(&got.num_tokens) {
@@ -972,7 +973,7 @@ impl Run<'_> {
 
             // A required prefix: exactly the hit is admitted; one token more is refused
             // before anything is mapped, decrypted or computed.
-            let looked = h.eng.kv().lookup(&salt(2), &second, h.now);
+            let looked = h.eng.kv().lookup(Prefix::plain(&salt(2), &second), h.now);
             assert!(looked > 280, "its own regeneration point: {looked}");
             let steps = h.compared().steps;
             let required = |id, n| Request {

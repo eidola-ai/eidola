@@ -7,14 +7,14 @@
 //! read or write out of bounds rather than fail; scalars the kernels take at run
 //! time (RoPE θ, epsilon, value scale, routing scale, window) are held to the
 //! values the tests run too. [`check_supported`] refuses everything else before
-//! anything is allocated or launched. The `ModelConfig` parser accepts more of
+//! anything is allocated or launched. The `MimoConfig` parser accepts more of
 //! the MiMo family than this; Pro differs in hidden size (6144), query heads
 //! (128), global KV heads (8), experts (384), value scale and epsilon, and is the
 //! scope of the multi-GPU executor, not a widening of this one.
 
 use std::fmt;
 
-use eidola_engine_model::mimo::ModelConfig;
+use eidola_engine_model::mimo::MimoConfig;
 use eidola_engine_model::mimo::config::{AttentionKind, FfnKind};
 
 use crate::Unsupported;
@@ -71,7 +71,7 @@ pub const DENSE_LAYERS: [usize; 1] = [0];
 pub const MAX_SAMPLEABLE: usize = 1 << 20;
 
 /// Refuse every configuration but MiMo-V2.6-Flash's (any subset of its layers).
-pub fn check_supported(c: &ModelConfig) -> Result<(), Unsupported> {
+pub fn check_supported(c: &MimoConfig) -> Result<(), Unsupported> {
     fn bad<T>(
         field: impl Into<String>,
         found: impl fmt::Debug,
@@ -221,7 +221,7 @@ pub const REQUIRED_SMEM_PER_BLOCK: u32 = 231_424;
 /// shared-memory opt-in at load); this runs before any device memory is used.
 pub fn check_device(
     info: &crate::DeviceInfo,
-    config: &ModelConfig,
+    config: &MimoConfig,
     forced: Option<crate::ImageArch>,
 ) -> Result<crate::ImageArch, Unsupported> {
     use crate::ImageArch;
@@ -300,7 +300,7 @@ pub fn check_layers(keep: &[usize], source_layers: usize) -> Result<(), Unsuppor
 /// The fused QKV's rank-major chunk count: the checkpoint's `tp_size`
 /// metadata, else the configuration's `num_key_value_heads`; either way
 /// Flash's [`QKV_CHUNKS`].
-pub fn qkv_chunks(tp_size: Option<&str>, c: &ModelConfig) -> Result<usize, Unsupported> {
+pub fn qkv_chunks(tp_size: Option<&str>, c: &MimoConfig) -> Result<usize, Unsupported> {
     let found = match tp_size {
         Some(s) => s.trim().parse().ok(),
         None => Some(c.num_key_value_heads),
@@ -330,7 +330,7 @@ pub const MTP_LAYERS: usize = 3;
 /// KV group, the FA2 instances and the RoPE table they share) with Flash's
 /// dense SwiGLU (the FP8 GEMMs' and the f32-scale SwiGLU's width). Nothing is
 /// checked without drafting: the MTP layers are then never read.
-pub fn check_drafting(c: &ModelConfig, depths: usize) -> Result<(), Unsupported> {
+pub fn check_drafting(c: &MimoConfig, depths: usize) -> Result<(), Unsupported> {
     if depths == 0 {
         return Ok(());
     }
@@ -400,7 +400,7 @@ pub fn check_drafting(c: &ModelConfig, depths: usize) -> Result<(), Unsupported>
 
 /// Refuse a context longer than the checkpoint's declared window: positions
 /// past `max_position_embeddings` are outside what the model was trained for.
-pub fn check_context(max_model_len: u32, c: &ModelConfig) -> Result<(), Unsupported> {
+pub fn check_context(max_model_len: u32, c: &MimoConfig) -> Result<(), Unsupported> {
     if max_model_len as usize > c.max_position_embeddings {
         return Err(Unsupported {
             field: "max_model_len".into(),
@@ -427,19 +427,19 @@ mod tests {
     use super::*;
     use eidola_engine_model::mimo::config::{AttentionSpec, MoeSpec};
 
-    fn load(name: &str) -> ModelConfig {
+    fn load(name: &str) -> MimoConfig {
         let path = format!(
             "{}/../eidola-engine-model/tests/data/{name}",
             env!("CARGO_MANIFEST_DIR")
         );
-        ModelConfig::from_file(std::path::Path::new(&path)).unwrap()
+        MimoConfig::from_file(std::path::Path::new(&path)).unwrap()
     }
 
-    fn flash() -> ModelConfig {
+    fn flash() -> MimoConfig {
         load("flash-mopd.config.json")
     }
 
-    fn refused(c: &ModelConfig, field: &str) {
+    fn refused(c: &MimoConfig, field: &str) {
         let e = check_supported(c).expect_err(field);
         assert_eq!(e.field, field, "{e}");
     }
@@ -551,13 +551,13 @@ mod tests {
             check_drafting(&flash(), d).unwrap();
             check_drafting(&flash().truncated(&[1, 5]).unwrap(), d).unwrap();
         }
-        let drafting_refused = |c: &ModelConfig, d: usize, field: &str| {
+        let drafting_refused = |c: &MimoConfig, d: usize, field: &str| {
             let e = check_drafting(c, d).expect_err(field);
             assert_eq!(e.field, field, "{e}");
             check_drafting(c, 0).unwrap();
         };
         drafting_refused(&flash(), 4, "draft_tokens");
-        type C = fn(&mut ModelConfig);
+        type C = fn(&mut MimoConfig);
         for (name, set) in [
             (
                 "mtp.declared_layers",
@@ -605,7 +605,7 @@ mod tests {
     /// Every field, changed alone, is refused with that field named.
     #[test]
     fn every_field_is_checked() {
-        type C = fn(&mut ModelConfig);
+        type C = fn(&mut MimoConfig);
         for (name, set) in [
             ("hidden_size", (|c| c.hidden_size = 6144) as C),
             ("vocab_size", |c| c.vocab_size = 152_584),

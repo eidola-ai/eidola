@@ -62,12 +62,15 @@ use crate::analysis::{
     self, RangeIndex, count_line_markers, is_soft_break, line_depth_ending_at, pair_at_end,
     pair_at_start,
 };
+use crate::embed::EmbedMap;
 use crate::event::EditorEvent;
 use crate::state::{EditorState, Selection};
 use crate::table;
 
-pub fn update(state: EditorState, event: EditorEvent) -> EditorState {
-    update_guarded(state, event, &mut TableGuard::default())
+/// Apply `event`. `embeds` is the host's map of what the document's markers
+/// stand for (see [`crate::embed`]), which decides where the caret may rest.
+pub fn update(state: EditorState, event: EditorEvent, embeds: &EmbedMap) -> EditorState {
+    update_guarded(state, event, embeds, &mut TableGuard::default())
 }
 
 /// Session-scoped recoverability state for a table broken mid-edit:
@@ -111,6 +114,7 @@ impl TableGuard {
 pub fn update_guarded(
     state: EditorState,
     event: EditorEvent,
+    embeds: &EmbedMap,
     guard: &mut TableGuard,
 ) -> EditorState {
     let prev_anchor = match state.selection {
@@ -128,9 +132,9 @@ pub fn update_guarded(
     let was_table_pre = table_context(&state.markdown, lo).is_some()
         || (hi != lo && table_context(&state.markdown, hi).is_some());
 
-    let next = apply_event(state, event);
+    let next = apply_event(state, event, embeds);
     let next = enforce_invariants_impl(next, was_table_pre || guard.is_active());
-    let out = avoid_forbidden_positions(next, prev_anchor, prev_head);
+    let out = avoid_forbidden_positions(next, prev_anchor, prev_head, embeds);
     refresh_table_guard(&out, guard, was_table_pre);
     out
 }
@@ -184,7 +188,7 @@ fn refresh_table_guard(state: &EditorState, guard: &mut TableGuard, was_table_pr
 /// If a document-mutating event reaches a read-only editor anyway, it is
 /// refused wholesale (the state is returned unchanged) rather than half
 /// applied.
-pub fn update_readonly(state: EditorState, event: EditorEvent) -> EditorState {
+pub fn update_readonly(state: EditorState, event: EditorEvent, embeds: &EmbedMap) -> EditorState {
     let prev_anchor = match state.selection {
         Selection::Cursor(p) => p,
         Selection::Range { anchor, .. } => anchor,
@@ -193,62 +197,61 @@ pub fn update_readonly(state: EditorState, event: EditorEvent) -> EditorState {
     let before_markdown = state.markdown.clone();
 
     let before_selection = state.selection;
-    let next = apply_event(state, event);
+    let next = apply_event(state, event, embeds);
     if next.markdown != before_markdown {
         // A mutating event on a read-only editor: refuse it wholesale.
         return EditorState {
             markdown: before_markdown,
             selection: before_selection,
-            embeds: next.embeds,
         };
     }
-    avoid_forbidden_positions(next, prev_anchor, prev_head)
+    avoid_forbidden_positions(next, prev_anchor, prev_head, embeds)
 }
 
 /// Apply one [`EditorEvent`] to the state — the shared event match, with no
 /// invariant enforcement. Callers layer the appropriate post-passes:
 /// [`update`] canonicalizes the buffer, [`update_readonly`] preserves it.
-fn apply_event(state: EditorState, event: EditorEvent) -> EditorState {
+fn apply_event(state: EditorState, event: EditorEvent, embeds: &EmbedMap) -> EditorState {
     match event {
-        EditorEvent::InsertText(text) => insert_text(state, &text),
-        EditorEvent::Paste { text, internal } => paste(state, &text, internal),
-        EditorEvent::PastePlain { text } => plain_paste(state, &text),
-        EditorEvent::InsertNewline => insert_newline(state),
-        EditorEvent::InsertLineBreak => insert_line_break(state),
+        EditorEvent::InsertText(text) => insert_text(state, &text, embeds),
+        EditorEvent::Paste { text, internal } => paste(state, &text, internal, embeds),
+        EditorEvent::PastePlain { text } => plain_paste(state, &text, embeds),
+        EditorEvent::InsertNewline => insert_newline(state, embeds),
+        EditorEvent::InsertLineBreak => insert_line_break(state, embeds),
 
-        EditorEvent::DeleteBackward => delete_backward(state),
-        EditorEvent::DeleteForward => delete_forward(state),
-        EditorEvent::ToggleInlineFormat(format) => crate::formatting::toggle(state, format),
+        EditorEvent::DeleteBackward => delete_backward(state, embeds),
+        EditorEvent::DeleteForward => delete_forward(state, embeds),
+        EditorEvent::ToggleInlineFormat(format) => crate::formatting::toggle(state, format, embeds),
 
-        EditorEvent::SetSelection(sel) => set_selection(state, sel),
+        EditorEvent::SetSelection(sel) => set_selection(state, sel, embeds),
 
-        EditorEvent::IncreaseListDepth => increase_list_depth(state),
+        EditorEvent::IncreaseListDepth => increase_list_depth(state, embeds),
         EditorEvent::DecreaseListDepth => decrease_list_depth(state),
 
-        EditorEvent::MoveLeft => move_(state, Move::Left, false),
-        EditorEvent::MoveRight => move_(state, Move::Right, false),
-        EditorEvent::MoveUp => move_(state, Move::Up, false),
-        EditorEvent::MoveDown => move_(state, Move::Down, false),
-        EditorEvent::MoveLineStart => move_(state, Move::LineStart, false),
-        EditorEvent::MoveLineEnd => move_(state, Move::LineEnd, false),
-        EditorEvent::MoveDocumentStart => move_(state, Move::DocStart, false),
-        EditorEvent::MoveDocumentEnd => move_(state, Move::DocEnd, false),
-        EditorEvent::MoveWordLeft => move_(state, Move::WordLeft, false),
-        EditorEvent::MoveWordRight => move_(state, Move::WordRight, false),
+        EditorEvent::MoveLeft => move_(state, Move::Left, false, embeds),
+        EditorEvent::MoveRight => move_(state, Move::Right, false, embeds),
+        EditorEvent::MoveUp => move_(state, Move::Up, false, embeds),
+        EditorEvent::MoveDown => move_(state, Move::Down, false, embeds),
+        EditorEvent::MoveLineStart => move_(state, Move::LineStart, false, embeds),
+        EditorEvent::MoveLineEnd => move_(state, Move::LineEnd, false, embeds),
+        EditorEvent::MoveDocumentStart => move_(state, Move::DocStart, false, embeds),
+        EditorEvent::MoveDocumentEnd => move_(state, Move::DocEnd, false, embeds),
+        EditorEvent::MoveWordLeft => move_(state, Move::WordLeft, false, embeds),
+        EditorEvent::MoveWordRight => move_(state, Move::WordRight, false, embeds),
 
-        EditorEvent::ExtendLeft => move_(state, Move::Left, true),
-        EditorEvent::ExtendRight => move_(state, Move::Right, true),
-        EditorEvent::ExtendUp => move_(state, Move::Up, true),
-        EditorEvent::ExtendDown => move_(state, Move::Down, true),
-        EditorEvent::ExtendLineStart => move_(state, Move::LineStart, true),
-        EditorEvent::ExtendLineEnd => move_(state, Move::LineEnd, true),
-        EditorEvent::ExtendDocumentStart => move_(state, Move::DocStart, true),
-        EditorEvent::ExtendDocumentEnd => move_(state, Move::DocEnd, true),
-        EditorEvent::ExtendWordLeft => move_(state, Move::WordLeft, true),
-        EditorEvent::ExtendWordRight => move_(state, Move::WordRight, true),
+        EditorEvent::ExtendLeft => move_(state, Move::Left, true, embeds),
+        EditorEvent::ExtendRight => move_(state, Move::Right, true, embeds),
+        EditorEvent::ExtendUp => move_(state, Move::Up, true, embeds),
+        EditorEvent::ExtendDown => move_(state, Move::Down, true, embeds),
+        EditorEvent::ExtendLineStart => move_(state, Move::LineStart, true, embeds),
+        EditorEvent::ExtendLineEnd => move_(state, Move::LineEnd, true, embeds),
+        EditorEvent::ExtendDocumentStart => move_(state, Move::DocStart, true, embeds),
+        EditorEvent::ExtendDocumentEnd => move_(state, Move::DocEnd, true, embeds),
+        EditorEvent::ExtendWordLeft => move_(state, Move::WordLeft, true, embeds),
+        EditorEvent::ExtendWordRight => move_(state, Move::WordRight, true, embeds),
 
-        EditorEvent::DeleteWordBackward => delete_word_backward(state),
-        EditorEvent::DeleteWordForward => delete_word_forward(state),
+        EditorEvent::DeleteWordBackward => delete_word_backward(state, embeds),
+        EditorEvent::DeleteWordForward => delete_word_forward(state, embeds),
         EditorEvent::DeleteToLineStart => delete_to_line_start(state),
         EditorEvent::DeleteToLineEnd => delete_to_line_end(state),
     }
@@ -366,7 +369,6 @@ fn apply_table_edit(state: EditorState, te: table::TableEdit) -> EditorState {
     EditorState {
         markdown: state.markdown,
         selection,
-        embeds: state.embeds,
     }
 }
 
@@ -517,7 +519,6 @@ fn inject_unordered_marker_space(state: EditorState, cache: &mut ParseCache) -> 
     EditorState {
         markdown: new_md,
         selection: new_sel,
-        embeds: state.embeds,
     }
 }
 
@@ -661,7 +662,6 @@ fn unify_fence_chain(state: EditorState, cache: &mut ParseCache) -> EditorState 
     EditorState {
         markdown: new_md,
         selection: new_sel,
-        embeds: state.embeds,
     }
 }
 
@@ -851,7 +851,6 @@ fn dedupe_orphan_fence_closer(state: EditorState, cache: &mut ParseCache) -> Edi
     EditorState {
         markdown: new_md,
         selection: new_sel,
-        embeds: state.embeds,
     }
 }
 
@@ -957,7 +956,6 @@ fn apply_edits(state: EditorState, edits: &[analysis::SourceEdit]) -> EditorStat
     EditorState {
         markdown: new_md,
         selection: new_sel,
-        embeds: state.embeds,
     }
 }
 
@@ -1270,7 +1268,6 @@ fn promote_soft_breaks(
     EditorState {
         markdown: new_md,
         selection: new_sel,
-        embeds: state.embeds,
     }
 }
 
@@ -1357,7 +1354,6 @@ fn normalize_blockquote_prefixes(state: EditorState, cache: &mut ParseCache) -> 
     EditorState {
         markdown: new_md,
         selection: new_sel,
-        embeds: state.embeds,
     }
 }
 
@@ -1369,8 +1365,9 @@ fn avoid_forbidden_positions(
     state: EditorState,
     prev_anchor: usize,
     prev_head: usize,
+    embeds: &EmbedMap,
 ) -> EditorState {
-    let rules = analysis::CursorRules::new(&state.markdown, &state.embeds);
+    let rules = analysis::CursorRules::new(&state.markdown, embeds);
     let new_sel = match state.selection {
         Selection::Cursor(p) => Selection::Cursor(snap_off_forbidden(&rules, p, prev_head)),
         Selection::Range { anchor, head } => {
@@ -1410,7 +1407,7 @@ pub use crate::analysis::blockquote_depth_at;
 // position. The shell stays a router so keyboard, IME, paste-derived, and
 // programmatic dispatch all share one rule.
 
-fn insert_newline(state: EditorState) -> EditorState {
+fn insert_newline(state: EditorState, embeds: &EmbedMap) -> EditorState {
     let cursor = state.selection.head();
     // Table Enter: a new row below the caret's row (header inserts
     // at the first body position); Enter on the last body row with
@@ -1467,15 +1464,15 @@ fn insert_newline(state: EditorState) -> EditorState {
         return apply_replace(&state, edit);
     }
     let insertion = analysis::enter_insertion(&state.markdown, cursor);
-    insert_text(state, &insertion)
+    insert_text(state, &insertion, embeds)
 }
 
-fn insert_line_break(state: EditorState) -> EditorState {
+fn insert_line_break(state: EditorState, embeds: &EmbedMap) -> EditorState {
     let insertion = analysis::line_break_insertion(&state.markdown, state.selection.head());
-    insert_text(state, &insertion)
+    insert_text(state, &insertion, embeds)
 }
 
-fn increase_list_depth(state: EditorState) -> EditorState {
+fn increase_list_depth(state: EditorState, embeds: &EmbedMap) -> EditorState {
     let cursor = state.selection.head();
     // Table Tab: move to the next cell (selecting its content), or
     // append a fresh row past the last cell. Never a literal tab or
@@ -1496,7 +1493,7 @@ fn increase_list_depth(state: EditorState) -> EditorState {
     // expect inside a fence or block-math body — same behavior as any
     // plain text editor, the body is verbatim.
     if analysis::is_in_verbatim_region(&state.markdown, cursor) {
-        return insert_text(state, "\t");
+        return insert_text(state, "\t", embeds);
     }
     state
 }
@@ -1527,7 +1524,6 @@ fn apply_replace(state: &EditorState, edit: analysis::DepthDecreaseEdit) -> Edit
     EditorState {
         markdown: buf,
         selection: Selection::Cursor(edit.cursor),
-        embeds: state.embeds.clone(),
     }
 }
 
@@ -1574,7 +1570,7 @@ fn delete_selection(state: &EditorState) -> (String, usize) {
 fn protect_embed_line(
     markdown: String,
     cursor: usize,
-    embeds: &crate::embed::EmbedMap,
+    embeds: &EmbedMap,
     text: &str,
 ) -> (String, usize) {
     if text.is_empty() || embeds.is_empty() || !markdown.contains("{{") {
@@ -1606,7 +1602,7 @@ fn protect_embed_line(
     (markdown, cursor)
 }
 
-fn insert_text(state: EditorState, text: &str) -> EditorState {
+fn insert_text(state: EditorState, text: &str, embeds: &EmbedMap) -> EditorState {
     // Typing `|` inside a table cell inserts a **column boundary at
     // the caret, table-wide**: the caret's cell splits, the header
     // and delimiter rows gain a matching cell in the same event (a
@@ -1653,7 +1649,6 @@ fn insert_text(state: EditorState, text: &str) -> EditorState {
                 let mid = EditorState {
                     markdown: md,
                     selection: Selection::Cursor(cursor),
-                    embeds: state.embeds.clone(),
                 };
                 if !table::is_escaped_at(mid.markdown.as_bytes(), cursor)
                     && let Some(geo) = table_context(&mid.markdown, cursor)
@@ -1661,7 +1656,7 @@ fn insert_text(state: EditorState, text: &str) -> EditorState {
                 {
                     return apply_table_edit(mid, te);
                 }
-                return insert_text(mid, text);
+                return insert_text(mid, text, embeds);
             }
         }
     }
@@ -1669,12 +1664,11 @@ fn insert_text(state: EditorState, text: &str) -> EditorState {
     // The whole marker line is the block: a splice at either edge opens a
     // fresh paragraph beside it rather than dissolving it (see
     // `protect_embed_line`).
-    let (mut buf, cursor) = protect_embed_line(buf, cursor, &state.embeds, text);
+    let (mut buf, cursor) = protect_embed_line(buf, cursor, embeds, text);
     buf.insert_str(cursor, text);
     EditorState {
         markdown: buf,
         selection: Selection::Cursor(cursor + text.len()),
-        embeds: state.embeds,
     }
 }
 
@@ -1700,25 +1694,24 @@ fn insert_text(state: EditorState, text: &str) -> EditorState {
 /// `internal` short-circuits the canonicalization step — bytes from
 /// this editor's own copy / cut are already canonical, so re-parsing
 /// them risks rounding their structure.
-fn paste(state: EditorState, text: &str, internal: bool) -> EditorState {
+fn paste(state: EditorState, text: &str, internal: bool, embeds: &EmbedMap) -> EditorState {
     let (md, cursor) = delete_selection(&state);
     // Same embed-line protection typing gets (see `protect_embed_line`): a
     // paste at a marker's edge opens its own paragraph beside the block.
     // `markdown_paste`'s own block padding sees the fresh boundary this
     // leaves and does not pad again.
-    let (md, cursor) = protect_embed_line(md, cursor, &state.embeds, text);
+    let (md, cursor) = protect_embed_line(md, cursor, embeds, text);
     let mid = EditorState {
         markdown: md,
         selection: Selection::Cursor(cursor),
-        embeds: state.embeds.clone(),
     };
     if table_context(&mid.markdown, cursor).is_some() {
-        return insert_text(mid, &table_cell_paste_text(text));
+        return insert_text(mid, &table_cell_paste_text(text), embeds);
     }
     if analysis::is_in_verbatim_region(&mid.markdown, cursor) {
         return verbatim_paste(mid, cursor, text);
     }
-    markdown_paste(mid, cursor, text, internal)
+    markdown_paste(mid, cursor, text, internal, embeds)
 }
 
 /// Transform pasted bytes for a splice **inside a table cell**: GFM
@@ -1773,22 +1766,21 @@ fn table_cell_paste_text(text: &str) -> String {
 /// rendering they can backslash-escape at the source — a separate
 /// "paste as literal text" mode that escapes every CommonMark marker
 /// is a follow-up we haven't built.
-fn plain_paste(state: EditorState, text: &str) -> EditorState {
+fn plain_paste(state: EditorState, text: &str, embeds: &EmbedMap) -> EditorState {
     let (md, cursor) = delete_selection(&state);
     let mid = EditorState {
         markdown: md,
         selection: Selection::Cursor(cursor),
-        embeds: state.embeds.clone(),
     };
     if table_context(&mid.markdown, cursor).is_some() {
         // Inside a table cell "plain" still means "stay one cell" —
         // a raw splice with newlines/pipes would shatter the table.
-        return insert_text(mid, &table_cell_paste_text(text));
+        return insert_text(mid, &table_cell_paste_text(text), embeds);
     }
     if analysis::is_in_verbatim_region(&mid.markdown, cursor) {
         return verbatim_paste(mid, cursor, text);
     }
-    insert_text(mid, text)
+    insert_text(mid, text, embeds)
 }
 
 /// Phase-1 verbatim paste: splice `text` at `cursor` inside a code
@@ -2020,7 +2012,13 @@ mod fence_indented_code_tests {
     }
 }
 
-fn markdown_paste(state: EditorState, cursor: usize, text: &str, internal: bool) -> EditorState {
+fn markdown_paste(
+    state: EditorState,
+    cursor: usize,
+    text: &str,
+    internal: bool,
+    embeds: &EmbedMap,
+) -> EditorState {
     let canonical = if internal {
         text.to_string()
     } else {
@@ -2041,7 +2039,7 @@ fn markdown_paste(state: EditorState, cursor: usize, text: &str, internal: bool)
     let chain_prefix = analysis::chain_continuation_prefix(&chain);
     let injected = inject_chain_prefix_on_newlines(&padded, &chain_prefix);
 
-    insert_text(state, &injected)
+    insert_text(state, &injected, embeds)
 }
 
 /// Rewrite each top-level indented code block in pasted markdown as a
@@ -2258,13 +2256,12 @@ fn is_block_level(node: &crate::syntax::SyntaxNode) -> bool {
     !matches!(node.kind, NodeKind::Paragraph)
 }
 
-fn delete_backward(state: EditorState) -> EditorState {
+fn delete_backward(state: EditorState, embeds: &EmbedMap) -> EditorState {
     if !state.selection.is_collapsed() {
         let (buf, cursor) = delete_selection(&state);
         return EditorState {
             markdown: buf,
             selection: Selection::Cursor(cursor),
-            embeds: state.embeds,
         };
     }
     let cursor = state.selection.head();
@@ -2276,7 +2273,7 @@ fn delete_backward(state: EditorState) -> EditorState {
     // trailing edge deletes the whole marker in one step — the block is
     // atomic (its interior is caret-forbidden), so the edge is the only place
     // a delete can address it. Word-delete takes the same one-unit rule.
-    if let Some(block) = crate::embed::embed_ending_at(&state.markdown, &state.embeds, cursor) {
+    if let Some(block) = crate::embed::embed_ending_at(&state.markdown, embeds, cursor) {
         return splice(&state, cursor, block.range.start, block.range.end);
     }
 
@@ -2338,7 +2335,7 @@ fn delete_backward(state: EditorState) -> EditorState {
     // path instead.
     let bytes = state.markdown.as_bytes();
     if !analysis::is_in_verbatim_region(&state.markdown, cursor) {
-        let snapped = analysis::next_allowed_position_with(&state.markdown, &state.embeds, cursor);
+        let snapped = analysis::next_allowed_position_with(&state.markdown, embeds, cursor);
         // Blockquote outdent: at the start of a non-first paragraph
         // inside a BQ, Backspace pops one level of nesting from
         // *both halves* of the preceding `\n[prefix]\n[prefix]` pair
@@ -2414,7 +2411,6 @@ fn delete_backward(state: EditorState) -> EditorState {
             return EditorState {
                 markdown: buf,
                 selection: Selection::Cursor(new_cursor),
-                embeds: state.embeds,
             };
         }
         // LI-trailing pair (no BQ at the chain's end but possibly BQs
@@ -2514,13 +2510,12 @@ fn is_prefix_only_line(bytes: &[u8], start: usize, end: usize) -> bool {
         .all(|&b| b == b'>' || b == b' ' || b == b'\t')
 }
 
-fn delete_forward(state: EditorState) -> EditorState {
+fn delete_forward(state: EditorState, embeds: &EmbedMap) -> EditorState {
     if !state.selection.is_collapsed() {
         let (buf, cursor) = delete_selection(&state);
         return EditorState {
             markdown: buf,
             selection: Selection::Cursor(cursor),
-            embeds: state.embeds,
         };
     }
     let cursor = state.selection.head();
@@ -2528,7 +2523,7 @@ fn delete_forward(state: EditorState) -> EditorState {
         return state;
     }
     // Embed delete-as-unit (forward twin — see delete_backward).
-    if let Some(block) = crate::embed::embed_starting_at(&state.markdown, &state.embeds, cursor) {
+    if let Some(block) = crate::embed::embed_starting_at(&state.markdown, embeds, cursor) {
         return splice(&state, cursor, block.range.start, block.range.end);
     }
 
@@ -2549,7 +2544,7 @@ fn delete_forward(state: EditorState) -> EditorState {
 
     let bytes = state.markdown.as_bytes();
     if !analysis::is_in_verbatim_region(&state.markdown, cursor) {
-        let snapped = analysis::prev_allowed_position_with(&state.markdown, &state.embeds, cursor);
+        let snapped = analysis::prev_allowed_position_with(&state.markdown, embeds, cursor);
         if let Some(pair_end) = pair_at_start(bytes, snapped) {
             return splice(&state, cursor, snapped, pair_end);
         }
@@ -2585,13 +2580,12 @@ fn delete_forward(state: EditorState) -> EditorState {
 /// BQ marker along with content. Top-level lines have no chain
 /// prefix, so the clamp is a no-op there and word-delete crosses
 /// `\n` naturally — matching plain-text editor behavior.
-fn delete_word_backward(state: EditorState) -> EditorState {
+fn delete_word_backward(state: EditorState, embeds: &EmbedMap) -> EditorState {
     if !state.selection.is_collapsed() {
         let (buf, cursor) = delete_selection(&state);
         return EditorState {
             markdown: buf,
             selection: Selection::Cursor(cursor),
-            embeds: state.embeds,
         };
     }
     let cursor = state.selection.head();
@@ -2602,7 +2596,7 @@ fn delete_word_backward(state: EditorState) -> EditorState {
     // trailing edge deletes the whole marker in one step — the block is
     // atomic (its interior is caret-forbidden), so the edge is the only place
     // a delete can address it. Word-delete takes the same one-unit rule.
-    if let Some(block) = crate::embed::embed_ending_at(&state.markdown, &state.embeds, cursor) {
+    if let Some(block) = crate::embed::embed_ending_at(&state.markdown, embeds, cursor) {
         return splice(&state, cursor, block.range.start, block.range.end);
     }
     let mut target = prev_word_offset(&state.markdown, cursor);
@@ -2641,13 +2635,12 @@ fn delete_word_backward(state: EditorState) -> EditorState {
 /// doesn't eat the next line's `> ` / `- ` / continuation indent.
 /// Top-level next lines have no chain prefix, so word-delete crosses
 /// `\n` and devours the next line's word naturally.
-fn delete_word_forward(state: EditorState) -> EditorState {
+fn delete_word_forward(state: EditorState, embeds: &EmbedMap) -> EditorState {
     if !state.selection.is_collapsed() {
         let (buf, cursor) = delete_selection(&state);
         return EditorState {
             markdown: buf,
             selection: Selection::Cursor(cursor),
-            embeds: state.embeds,
         };
     }
     let cursor = state.selection.head();
@@ -2655,7 +2648,7 @@ fn delete_word_forward(state: EditorState) -> EditorState {
         return state;
     }
     // Embed delete-as-unit (forward twin — see delete_backward).
-    if let Some(block) = crate::embed::embed_starting_at(&state.markdown, &state.embeds, cursor) {
+    if let Some(block) = crate::embed::embed_starting_at(&state.markdown, embeds, cursor) {
         return splice(&state, cursor, block.range.start, block.range.end);
     }
     let mut target = next_word_offset(&state.markdown, cursor);
@@ -2708,7 +2701,6 @@ fn delete_to_line_start(state: EditorState) -> EditorState {
         return EditorState {
             markdown: buf,
             selection: Selection::Cursor(cursor),
-            embeds: state.embeds,
         };
     }
     let cursor = state.selection.head();
@@ -2732,7 +2724,6 @@ fn delete_to_line_end(state: EditorState) -> EditorState {
         return EditorState {
             markdown: buf,
             selection: Selection::Cursor(cursor),
-            embeds: state.embeds,
         };
     }
     let cursor = state.selection.head();
@@ -2763,11 +2754,10 @@ fn splice(state: &EditorState, cursor: usize, del_start: usize, del_end: usize) 
     EditorState {
         markdown: buf,
         selection: Selection::Cursor(new_cursor),
-        embeds: state.embeds.clone(),
     }
 }
 
-fn set_selection(state: EditorState, sel: Selection) -> EditorState {
+fn set_selection(state: EditorState, sel: Selection, embeds: &EmbedMap) -> EditorState {
     let len = state.markdown.len();
     let normalized = match sel {
         Selection::Cursor(p) => Selection::Cursor(clamp(p, len)),
@@ -2794,12 +2784,12 @@ fn set_selection(state: EditorState, sel: Selection) -> EditorState {
     let final_sel = match on_boundaries {
         Selection::Cursor(p) => Selection::Cursor(analysis::nearest_allowed_position_with(
             &state.markdown,
-            &state.embeds,
+            embeds,
             p,
         )),
         Selection::Range { anchor, head } => {
-            let a = analysis::nearest_allowed_position_with(&state.markdown, &state.embeds, anchor);
-            let h = analysis::nearest_allowed_position_with(&state.markdown, &state.embeds, head);
+            let a = analysis::nearest_allowed_position_with(&state.markdown, embeds, anchor);
+            let h = analysis::nearest_allowed_position_with(&state.markdown, embeds, head);
             if a == h {
                 Selection::Cursor(h)
             } else {
@@ -2831,7 +2821,7 @@ enum Move {
     WordRight,
 }
 
-fn move_(state: EditorState, direction: Move, extending: bool) -> EditorState {
+fn move_(state: EditorState, direction: Move, extending: bool, embeds: &EmbedMap) -> EditorState {
     let head = state.selection.head();
     let new_head = match direction {
         Move::Left => prev_grapheme_offset(&state.markdown, head),
@@ -2850,7 +2840,7 @@ fn move_(state: EditorState, direction: Move, extending: bool) -> EditorState {
         // and Home never crosses a `\n`.
         Move::LineStart => analysis::next_allowed_position_with(
             &state.markdown,
-            &state.embeds,
+            embeds,
             line_start_offset(&state.markdown, head),
         ),
         Move::LineEnd => line_end_offset(&state.markdown, head),
@@ -3128,11 +3118,14 @@ fn line_is_phantom(bytes: &[u8], line_start: usize) -> bool {
 mod tests {
     use super::*;
 
+    fn update(state: EditorState, event: EditorEvent) -> EditorState {
+        super::update(state, event, &EmbedMap::default())
+    }
+
     fn st(s: &str, cursor: usize) -> EditorState {
         EditorState {
             markdown: s.into(),
             selection: Selection::Cursor(cursor),
-            ..Default::default()
         }
     }
 
@@ -3238,7 +3231,6 @@ mod tests {
         let initial = EditorState {
             markdown: "abcdef".into(),
             selection: Selection::range(1, 4),
-            ..Default::default()
         };
         let s = update(initial, EditorEvent::InsertText("XX".into()));
         assert_eq!(s.markdown, "aXXef");
@@ -3290,7 +3282,6 @@ mod tests {
         let initial = EditorState {
             markdown: "abcdef".into(),
             selection: Selection::range(1, 4),
-            ..Default::default()
         };
         let s = update(initial, EditorEvent::MoveLeft);
         assert_eq!(s.selection, Selection::Cursor(1));
@@ -3354,11 +3345,14 @@ mod tests {
 mod invariant_tests {
     use super::*;
 
+    fn update(state: EditorState, event: EditorEvent) -> EditorState {
+        super::update(state, event, &EmbedMap::default())
+    }
+
     fn st(s: &str, cursor: usize) -> EditorState {
         EditorState {
             markdown: s.into(),
             selection: Selection::Cursor(cursor),
-            ..Default::default()
         }
     }
 
@@ -3452,7 +3446,6 @@ mod invariant_tests {
         let s = enforce_invariants(EditorState {
             markdown: "ab\ncd".into(),
             selection: Selection::range(0, 5),
-            ..Default::default()
         });
         assert_eq!(s.markdown, "ab\n\ncd");
         assert_eq!(s.selection, Selection::range(0, 6));
@@ -3537,7 +3530,6 @@ mod invariant_tests {
         let init = EditorState {
             markdown: "```\nABCD\n```".into(),
             selection: Selection::range(5, 7),
-            ..Default::default()
         };
         let s = update(init, paste("X\nY"));
         assert_eq!(s.markdown, "```\nAX\nYD\n```");
@@ -3626,7 +3618,6 @@ mod invariant_tests {
         let init = EditorState {
             markdown: "- ```\n  \n  ```".into(),
             selection: Selection::Cursor(8),
-            ..Default::default()
         };
         let s = update(init, paste("a\nb"));
         assert_eq!(s.markdown, "- ```\n  a\n  b\n  ```");
@@ -3702,7 +3693,6 @@ mod invariant_tests {
         let init = EditorState {
             markdown: "> existing".into(),
             selection: Selection::Cursor(10),
-            ..Default::default()
         };
         let s = update(init, paste("more"));
         assert_eq!(s.markdown, "> existingmore");
@@ -3718,7 +3708,6 @@ mod invariant_tests {
         let init = EditorState {
             markdown: "> outer".into(),
             selection: Selection::Cursor(7),
-            ..Default::default()
         };
         let s = update(init, paste("> quoted"));
         assert_eq!(s.markdown, "> outer\n> \n> > quoted");
@@ -3732,7 +3721,6 @@ mod invariant_tests {
         let init = EditorState {
             markdown: "- outer".into(),
             selection: Selection::Cursor(7),
-            ..Default::default()
         };
         let s = update(init, paste("- inner"));
         assert_eq!(s.markdown, "- outer\n\n  - inner");
@@ -3876,7 +3864,6 @@ mod invariant_tests {
         let init = EditorState {
             markdown: "> existing".into(),
             selection: Selection::Cursor(10),
-            ..Default::default()
         };
         let s = update(init, paste_plain("\nmore"));
         assert_eq!(s.markdown, "> existing\n> \n> more");
@@ -3930,7 +3917,6 @@ mod invariant_tests {
         let init = EditorState {
             markdown: "before MIDDLE after".into(),
             selection: Selection::range(7, 13),
-            ..Default::default()
         };
         let s = update(init, paste_plain("X\nY"));
         assert_eq!(s.markdown, "before X\n\nY after");
@@ -4140,7 +4126,6 @@ mod invariant_tests {
         let initial = EditorState {
             markdown: "ab\n\ncd".into(),
             selection: Selection::range(1, 5),
-            ..Default::default()
         };
         let s = update(initial, EditorEvent::InsertText("X".into()));
         assert_eq!(s.markdown, "aXd");
@@ -4156,7 +4141,6 @@ mod invariant_tests {
         let initial = EditorState {
             markdown: "ab\n\ncd".into(),
             selection: Selection::range(2, 3),
-            ..Default::default()
         };
         let s = update(initial, EditorEvent::DeleteForward);
         assert_eq!(s.markdown, "ab\n\ncd");
@@ -4267,11 +4251,14 @@ mod forbidden_position_tests {
     use super::*;
     use crate::analysis::is_forbidden_position;
 
+    fn update(state: EditorState, event: EditorEvent) -> EditorState {
+        super::update(state, event, &EmbedMap::default())
+    }
+
     fn st(s: &str, cursor: usize) -> EditorState {
         EditorState {
             markdown: s.into(),
             selection: Selection::Cursor(cursor),
-            embeds: crate::embed::EmbedMap::default(),
         }
     }
 
@@ -4550,7 +4537,6 @@ mod forbidden_position_tests {
         let initial = EditorState {
             markdown: "p1\n\n\n\np2".into(),
             selection: Selection::Cursor(0),
-            ..Default::default()
         };
         let s = update(
             initial,

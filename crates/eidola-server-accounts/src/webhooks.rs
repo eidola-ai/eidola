@@ -14,10 +14,10 @@ use axum::response::{IntoResponse, Response};
 use eidola_billing::BillingError;
 use eidola_billing::runtime::DatabaseHealth;
 use eidola_billing::store::Store;
-use eidola_billing::webhook::{parse_event, verify_signature};
+use eidola_billing::webhook::{EventError, SignatureError, parse_event, verify_signature};
 use serde_json::json;
 
-use crate::telemetry::metrics;
+use crate::telemetry::metrics::{self, WebhookOutcome};
 
 /// Largest webhook body read, in bytes.
 pub const MAX_WEBHOOK_BYTES: usize = 2 * 1024 * 1024;
@@ -95,7 +95,7 @@ pub async fn stripe_webhook(
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let Some(state) = app.webhooks.as_ref() else {
-        metrics::webhook_delivery("unknown", "unconfigured");
+        metrics::webhook_delivery("unknown", WebhookOutcome::Unconfigured);
         return receiver_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "webhook receiver is not configured",
@@ -105,9 +105,9 @@ pub async fn stripe_webhook(
         Ok(body) => body,
         Err(rejection) => {
             let outcome = if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
-                "too_large"
+                WebhookOutcome::TooLarge
             } else {
-                "unreadable"
+                WebhookOutcome::Unreadable
             };
             metrics::webhook_delivery("unknown", outcome);
             return rejection.into_response();
@@ -117,23 +117,23 @@ pub async fn stripe_webhook(
         .get("stripe-signature")
         .and_then(|value| value.to_str().ok())
     else {
-        metrics::webhook_delivery("unknown", "missing_signature");
+        metrics::webhook_delivery("unknown", WebhookOutcome::MissingSignature);
         return receiver_error(StatusCode::BAD_REQUEST, "missing stripe-signature header");
     };
     if let Err(reason) = verify_signature(signature, &body, &state.secret) {
         let outcome = match reason {
-            "stale timestamp" => "stale_timestamp",
-            "signature mismatch" | "invalid webhook secret" => "bad_signature",
-            _ => "malformed_signature",
+            SignatureError::Stale => WebhookOutcome::StaleTimestamp,
+            SignatureError::Mismatch => WebhookOutcome::BadSignature,
+            SignatureError::Malformed => WebhookOutcome::MalformedSignature,
         };
         metrics::webhook_delivery("unknown", outcome);
-        if outcome == "bad_signature" && state.bad_signatures.fail() {
+        if reason == SignatureError::Mismatch && state.bad_signatures.fail() {
             tracing::warn!(
                 "the last {FAILING_STREAK} signed webhook deliveries all failed signature \
                  verification: STRIPE_WEBHOOK_SECRET may not be this endpoint's signing secret"
             );
         }
-        if outcome == "stale_timestamp" && state.stale_timestamps.fail() {
+        if reason == SignatureError::Stale && state.stale_timestamps.fail() {
             tracing::warn!(
                 "the last {FAILING_STREAK} webhook deliveries were all signed more than five \
                  minutes from this host's clock: check its time synchronization"
@@ -146,17 +146,16 @@ pub async fn stripe_webhook(
     let event = match parse_event(&body) {
         Ok(Some(event)) => event,
         Ok(None) => {
-            metrics::webhook_delivery("unsupported", "unsupported_ack");
+            metrics::webhook_delivery("unsupported", WebhookOutcome::UnsupportedAck);
             return StatusCode::OK.into_response();
         }
         Err(reason) => {
-            let outcome = if reason == "only thin events are accepted" {
-                "snapshot_refused"
-            } else {
-                "malformed"
+            let outcome = match reason {
+                EventError::Snapshot => WebhookOutcome::SnapshotRefused,
+                EventError::Malformed(_) => WebhookOutcome::Malformed,
             };
             metrics::webhook_delivery("unknown", outcome);
-            return receiver_error(StatusCode::BAD_REQUEST, reason);
+            return receiver_error(StatusCode::BAD_REQUEST, &reason.to_string());
         }
     };
     let event_type = eidola_billing::metrics::job_type_label(&event.kind);
@@ -169,16 +168,23 @@ pub async fn stripe_webhook(
         .observe("server", result.as_ref().map(|_| ()));
     match result {
         Ok(stored) => {
-            metrics::webhook_delivery(event_type, if stored { "stored" } else { "duplicate" });
+            metrics::webhook_delivery(
+                event_type,
+                if stored {
+                    WebhookOutcome::Stored
+                } else {
+                    WebhookOutcome::Duplicate
+                },
+            );
             StatusCode::OK.into_response()
         }
         Err(error) => {
-            let outcome = if error.protocol_refusal().is_some() {
-                "protocol_refused"
-            } else if matches!(error, BillingError::Conflict(_)) {
-                "conflict"
-            } else {
-                "db_failed"
+            let outcome = match error {
+                BillingError::ProtocolUnconfigured | BillingError::ProtocolIncompatible => {
+                    WebhookOutcome::ProtocolRefused
+                }
+                BillingError::Conflict(_) => WebhookOutcome::Conflict,
+                _ => WebhookOutcome::DbFailed,
             };
             metrics::webhook_delivery(event_type, outcome);
             receiver_error(
@@ -189,7 +195,7 @@ pub async fn stripe_webhook(
     }
 }
 
-fn receiver_error(status: StatusCode, message: &'static str) -> Response {
+fn receiver_error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({"error": {"message": message}}))).into_response()
 }
 

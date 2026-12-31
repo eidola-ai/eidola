@@ -571,7 +571,7 @@ impl DsCudaExecutor {
         let groups = u32::try_from(self.spec.kv_groups.len()).expect("a handful of groups");
         for m in &step.maintenance {
             let (group, key) = match *m {
-                Maintenance::Zero { group, .. } | Maintenance::Copy { group, .. } => (group, None),
+                Maintenance::Zero { group, .. } => (group, None),
                 Maintenance::ResetSlot { .. } => continue,
                 Maintenance::SaveState { .. } => {
                     return Err(CudaError::new("a state saved for a model without state"));
@@ -608,10 +608,6 @@ impl DsCudaExecutor {
                 Maintenance::Zero { group, block } => {
                     let (n, g) = self.net_mut(group);
                     n.kv.zero(n.dev.as_ref(), g, block)?;
-                }
-                Maintenance::Copy { group, src, dst } => {
-                    let (n, g) = self.net_mut(group);
-                    n.kv.copy(n.dev.as_ref(), g, src, dst)?;
                 }
                 Maintenance::ResetSlot { slot } => {
                     self.encoder.kv.reset_slot(slot);
@@ -667,7 +663,12 @@ impl DsCudaExecutor {
         let h = self.shape.history;
         let mut rows = Vec::with_capacity(step.seqs.len());
         let mut known = Vec::with_capacity(step.seqs.len());
-        for (ri, e) in step.seqs.iter().enumerate() {
+        assert_eq!(
+            step.aux.len(),
+            step.seqs.len(),
+            "every row carries its inputs"
+        );
+        for (e, aux) in step.seqs.iter().zip(&step.aux) {
             assert!(e.num_tokens >= 1, "a row needs at least one host token");
             let start = e.token_start as usize;
             let end = start + e.num_tokens as usize;
@@ -690,21 +691,16 @@ impl DsCudaExecutor {
                 e.slot
             );
             let p = e.context_len + e.num_tokens - 1;
-            let chain_start = *step
-                .aux
+            let chain_start = aux
                 .chain_start
-                .get(ri)
                 .expect("a row of a model with a window chain carries its chain_start");
             assert!(
                 !e.sample || chain_start <= p,
                 "slot {}: sampling at {p}, where the chain's top layer does not run",
                 e.slot
             );
-            let given = step
-                .aux
-                .history_ids
-                .get(ri * h..(ri + 1) * h)
-                .expect("a row carries its token history");
+            let given = &aux.history;
+            assert_eq!(given.len(), h, "a row carries its token history");
             let history = h.min(e.context_len as usize);
             let mut tokens = given[h - history..].to_vec();
             tokens.extend_from_slice(&step.token_ids[start..end]);
@@ -1667,7 +1663,7 @@ impl Drop for DsCudaExecutor {
 
 #[cfg(test)]
 mod tests {
-    use eidola_engine::executor::{SeqEntry, StepAux, TableUpdate};
+    use eidola_engine::executor::{RowAux, SeqEntry, TableUpdate};
     use eidola_engine::sampling::SamplingParams;
     use eidola_engine_model::deepseek::config_of;
 
@@ -1733,7 +1729,16 @@ mod tests {
             token_ids: Vec::new(),
             positions: Vec::new(),
             return_logits: false,
-            aux: StepAux::default(),
+            aux: Vec::new(),
+        }
+    }
+
+    /// The inputs of a row whose chain starts at `chain_start`, its history all zero.
+    fn chained(x: &DsCudaExecutor, chain_start: u32) -> RowAux {
+        RowAux {
+            chain_start: Some(chain_start),
+            history: vec![0; x.spec.token_history as usize],
+            state: None,
         }
     }
 
@@ -1761,11 +1766,7 @@ mod tests {
             }],
             token_ids: tokens.to_vec(),
             positions: (0..n).collect(),
-            aux: StepAux {
-                chain_start: vec![0],
-                history_ids: vec![0; 3],
-                ..StepAux::default()
-            },
+            aux: vec![chained(x, 0)],
             ..step(x)
         }
     }
@@ -1963,7 +1964,7 @@ mod tests {
         s.seqs[0].context_len = context;
         let n = u32::try_from(tokens.len()).unwrap();
         s.positions = (context..context + n).collect();
-        s.aux.chain_start = vec![chain_start];
+        s.aux[0].chain_start = Some(chain_start);
         s
     }
 
@@ -1998,30 +1999,15 @@ mod tests {
         }
     }
 
-    /// A zeroed block's tags go with its bytes, and a copy carries them.
+    /// A zeroed block's tags go with its bytes.
     #[test]
-    fn tags_follow_zero_and_copy() {
+    fn tags_follow_a_zero() {
         let tokens: Vec<u32> = (0..10).collect();
         let mut x = executor();
         x.execute(&later_row(&x, 0, &tokens, 0)).unwrap();
-        // Every group's second block moves to block 7.
-        let mut s = later_row(&x, 10, &[3], 10);
-        s.maintenance = (0..4)
-            .map(|group| Maintenance::Copy {
-                group,
-                src: 2,
-                dst: 7,
-            })
-            .collect();
-        for u in s.table_updates.iter_mut().filter(|u| u.index == 1) {
-            u.block = 7;
-        }
-        x.execute(&s).unwrap();
+        x.execute(&later_row(&x, 10, &[3], 10)).unwrap();
         // Zeroed, the first block no longer holds the context.
         let mut s = later_row(&x, 11, &[4], 11);
-        for u in s.table_updates.iter_mut().filter(|u| u.index == 1) {
-            u.block = 7;
-        }
         s.maintenance = vec![Maintenance::Zero { group: 3, block: 1 }];
         let e = x.execute(&s).unwrap_err();
         assert!(e.0.contains("no step computed"), "{e}");
@@ -2094,7 +2080,7 @@ mod tests {
         next.seqs[0].context_len = 3;
         next.seqs[0].num_drafts = 2;
         next.positions = vec![3];
-        next.aux.chain_start = vec![3];
+        next.aux[0].chain_start = Some(3);
         x.execute(&next).unwrap();
         let mut other = first_row(&x, 2, 4, &[9]);
         drafter(&mut other, 4);
@@ -2203,11 +2189,7 @@ mod tests {
         s.seqs[1].token_start = 100;
         s.token_ids = (0..160).collect();
         s.positions = (0..100).chain(0..60).collect();
-        s.aux = StepAux {
-            chain_start: vec![0, 0],
-            history_ids: vec![0; 2 * x.spec.token_history as usize],
-            ..StepAux::default()
-        };
+        s.aux = vec![chained(&x, 0), chained(&x, 0)];
         let out = x.execute(&s).unwrap();
         assert_eq!(out.num_tokens, vec![1, 1]);
 
@@ -2218,11 +2200,7 @@ mod tests {
         s.seqs[1].token_start = 1;
         s.token_ids = vec![7, 8];
         s.positions = vec![100, 60];
-        s.aux = StepAux {
-            chain_start: vec![100, 60],
-            history_ids: vec![0; 2 * x.spec.token_history as usize],
-            ..StepAux::default()
-        };
+        s.aux = vec![chained(&x, 100), chained(&x, 60)];
         let e = x.execute(&s).unwrap_err();
         assert!(e.0.contains("chain acceptance produced no tokens"), "{e}");
     }

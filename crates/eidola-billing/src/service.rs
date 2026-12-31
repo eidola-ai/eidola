@@ -10,44 +10,17 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::BillingError;
+use crate::inbox::{self, Job};
+use crate::observation::{AccountState, RefundState};
 use crate::store::{
-    DisputeObservation, INGRESS_PROTOCOL_VERSION, PendingEvent, Purchase, ReconciliationGuard,
-    RefundObservation, RefundOperation, RefundRequest, Store,
+    INGRESS_PROTOCOL_VERSION, ReconciliationGuard, RefundAmount, RefundOperation, RefundRequest,
+    Store,
 };
-use crate::stripe::{RefundSnapshot, ReviewItem, StripeClient};
+use crate::stripe::{ReviewItem, StripeClient};
 
 /// A margin inside Stripe's minimum 24-hour idempotency retention. Once this
 /// expires, absence from a list is not permission to create another refund.
 const SAFE_RESUBMIT_WINDOW: Duration = Duration::from_secs(23 * 60 * 60);
-
-/// Stripe thin event types that trigger the same authoritative reconciliation,
-/// spelled exactly as Stripe sends them and as the inbox stores them. Stripe's
-/// `v1.` namespace never meets the inbox's own `billing.` job kinds, which
-/// deliberately do not appear in this public allowlist.
-pub const BILLING_EVENT_TYPES: &[&str] = &[
-    "v1.checkout.session.completed",
-    "v1.checkout.session.async_payment_succeeded",
-    "v1.checkout.session.async_payment_failed",
-    "v1.invoice.paid",
-    "v1.invoice.payment_succeeded",
-    "v1.charge.refunded",
-    "v1.charge.succeeded",
-    "v1.refund.created",
-    "v1.refund.updated",
-    "v1.refund.failed",
-    "v1.charge.dispute.created",
-    "v1.charge.dispute.updated",
-    "v1.charge.dispute.closed",
-    "v1.charge.dispute.funds_withdrawn",
-    "v1.charge.dispute.funds_reinstated",
-];
-
-/// The inbox's own job kinds, which no Stripe event type can name.
-pub const LOCAL_JOB_KINDS: &[&str] = &[
-    "billing.refund.resume",
-    "billing.close.resume",
-    "billing.account.reconcile",
-];
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ReconcileReport {
@@ -122,55 +95,20 @@ impl BillingService {
             return Ok(ReconcileReport::default());
         };
         let snapshot = self.stripe.fetch_account_snapshot(&customer).await?;
-        let renewals: std::collections::HashSet<String> = snapshot
-            .purchases
-            .iter()
-            .filter(|p| p.renewal)
-            .map(|p| p.id.clone())
-            .collect();
-        let purchases: Vec<_> = snapshot
-            .purchases
-            .into_iter()
-            .map(|p| Purchase {
-                id: p.id,
-                account_id,
-                charge_id: p.charge_id,
-                payment_intent: p.payment_intent,
-                invoice_id: p.invoice_id,
-                currency: p.currency,
-                paid_minor: p.paid_minor,
-                credits: p.credits,
-                expires_at: p.expires_at,
-                purchased_at: p.purchased_at,
-                kind: p.kind,
-            })
-            .collect();
-        let refunds: Vec<_> = snapshot.refunds.iter().map(refund_observation).collect();
-        let disputes: Vec<_> = snapshot
-            .disputes
-            .into_iter()
-            .map(|d| DisputeObservation {
-                id: d.id,
-                charge_id: d.charge_id,
-                amount_minor: d.amount,
-                currency: d.currency,
-                status: d.status,
-            })
-            .collect();
         // One commit prevents issuance between recognizing a purchase and
         // recognizing its already-known chargeback. Unknown financial graphs
         // fail closed; they must never become a grant with its debit omitted.
         let applied = guard
-            .apply_observations(account_id, &purchases, &refunds, &disputes)
+            .apply_observations(&snapshot.purchases, &snapshot.refunds, &snapshot.disputes)
             .await?;
-        crate::metrics::applied(&applied, |id| renewals.contains(id));
+        crate::metrics::applied(&applied);
         let mut report = ReconcileReport {
-            purchases: purchases.len(),
-            refunds: refunds.len(),
-            disputes: disputes.len(),
+            purchases: snapshot.purchases.len(),
+            refunds: snapshot.refunds.len(),
+            disputes: snapshot.disputes.len(),
             review: snapshot.review,
         };
-        for refund in &refunds {
+        for refund in &snapshot.refunds {
             if refund.operation_id.is_none() {
                 report.review.push(ReviewItem {
                     object_id: refund.id.clone(),
@@ -197,7 +135,7 @@ impl BillingService {
         // before its first provider call. It can never choose a new cash amount
         // or credit effect, both of which are fixed in the durable intent.
         for operation in self.store.list_refunds(account_id).await? {
-            if matches!(operation.state.as_str(), "prepared" | "submitting") {
+            if operation.state.is_unsubmitted() {
                 let id = operation.id;
                 match self.submit_reserved_locked(operation, guard).await {
                     Ok(_) => {}
@@ -210,7 +148,7 @@ impl BillingService {
             }
         }
         let state = self.store.account_state(account_id).await?;
-        if state == "closing" || state == "closed" {
+        if state != AccountState::Open {
             // A checkout begun before closure can finish afterwards. The
             // resulting payment remains a recorded obligation to refund.
             self.finish_closure_locked(account_id, &mut report, guard)
@@ -230,7 +168,7 @@ impl BillingService {
         let result = async {
             self.reconcile_locked(request.account_id, &mut guard, false)
                 .await?;
-            let operation = self.store.prepare_refund(request).await?;
+            let operation = guard.prepare_refund(request).await?;
             self.submit_reserved_locked(operation, &mut guard).await
         }
         .await;
@@ -255,7 +193,7 @@ impl BillingService {
         mut operation: RefundOperation,
         guard: &mut ReconciliationGuard,
     ) -> Result<RefundOperation, BillingError> {
-        if operation.amount_minor == 0 || terminal_refund(&operation.state) {
+        if operation.amount_minor == 0 || operation.state.is_terminal() {
             return Ok(operation);
         }
 
@@ -274,19 +212,12 @@ impl BillingService {
         }
         if let Some(refund) = matches.first() {
             let applied = guard
-                .apply_observations(
-                    operation.account_id,
-                    &[],
-                    &[refund_observation(refund)],
-                    &[],
-                )
+                .apply_observations(&[], std::slice::from_ref(*refund), &[])
                 .await?;
-            crate::metrics::applied(&applied, |_| false);
+            crate::metrics::applied(&applied);
             return self.store.get_refund(operation.id).await;
         }
-        if operation.refund_id.is_some()
-            || !matches!(operation.state.as_str(), "prepared" | "submitting")
-        {
+        if operation.refund_id.is_some() || !operation.state.is_unsubmitted() {
             return Err(BillingError::RequiresReview(
                 "recorded refund is absent from the complete provider list".into(),
             ));
@@ -297,7 +228,7 @@ impl BillingService {
             ));
         }
         let first_submission = operation.submitted_at.is_none();
-        operation = self.store.mark_submitted(operation.id).await?;
+        operation = guard.mark_submitted(operation.id).await?;
         let key = refund_idempotency_key(operation.id);
         // Capture the monotonic anchor before reading the database clock: a
         // task paused after this point must not start an old-key request when
@@ -330,14 +261,9 @@ impl BillingService {
         match response {
             Ok(refund) => {
                 let applied = guard
-                    .apply_observations(
-                        operation.account_id,
-                        &[],
-                        &[refund_observation(&refund)],
-                        &[],
-                    )
+                    .apply_observations(&[], std::slice::from_ref(&refund), &[])
                     .await?;
-                crate::metrics::applied(&applied, |_| false);
+                crate::metrics::applied(&applied);
                 self.store.get_refund(operation.id).await
             }
             Err(error @ BillingError::ProviderRejected(_)) => {
@@ -369,7 +295,7 @@ impl BillingService {
             // stale local state. Store also refuses ambiguous or expired holds.
             self.reconcile_locked(operation.account_id, &mut guard, false)
                 .await?;
-            self.store.release_refund(id).await?;
+            guard.release_refund(id).await?;
             self.store.get_refund(id).await
         }
         .await;
@@ -389,7 +315,7 @@ impl BillingService {
         let result = async {
             self.reconcile_locked(operation.account_id, &mut guard, false)
                 .await?;
-            let replacement = self.store.retry_refund(id, new_id, reason).await?;
+            let replacement = guard.retry_refund(id, new_id, reason).await?;
             self.submit_reserved_locked(replacement, &mut guard).await
         }
         .await;
@@ -408,7 +334,7 @@ impl BillingService {
         let result = async {
             self.reconcile_locked(operation.account_id, &mut guard, false)
                 .await?;
-            self.store.confirm_external_refund(id, reference).await?;
+            guard.confirm_external_refund(id, reference).await?;
             self.store.get_refund(id).await
         }
         .await;
@@ -456,11 +382,7 @@ impl BillingService {
         }
         let mut guard = self.store.lock_reconciliation(account_id).await?;
         let result = async {
-            if self
-                .store
-                .begin_close_with_reason(account_id, reason)
-                .await?
-            {
+            if guard.begin_close(reason).await? {
                 crate::metrics::closure("requested");
             }
             self.cancel_subscriptions_locked(account_id, &guard).await?;
@@ -488,13 +410,16 @@ impl BillingService {
         let mut awaiting = false;
         for operation in self.store.list_refunds(account_id).await? {
             if matches!(
-                operation.state.as_str(),
-                "released" | "succeeded" | "superseded"
+                operation.state,
+                RefundState::Released | RefundState::Succeeded | RefundState::Superseded
             ) {
                 continue;
             }
             let operation = self.submit_reserved_locked(operation, guard).await?;
-            if operation.state != "succeeded" && operation.state != "released" {
+            if !matches!(
+                operation.state,
+                RefundState::Succeeded | RefundState::Released
+            ) {
                 awaiting = true;
             }
         }
@@ -506,20 +431,19 @@ impl BillingService {
                 id: Uuid::new_v4(),
                 account_id,
                 purchase_id: purchase.id,
-                credits,
-                cash_minor: None,
+                amount: RefundAmount::Credits(credits),
                 reason: "account closure".into(),
             };
-            let operation = self.store.prepare_refund(&request).await?;
+            let operation = guard.prepare_refund(&request).await?;
             let operation = self.submit_reserved_locked(operation, guard).await?;
-            awaiting |= operation.state != "succeeded";
+            awaiting |= operation.state != RefundState::Succeeded;
         }
         if awaiting {
             report.review.push(ReviewItem {
                 object_id: account_id.to_string(),
                 reason: "closure_awaiting_refund_settlement".into(),
             });
-        } else if self.store.finalize_close(account_id).await? {
+        } else if guard.finalize_close().await? {
             crate::metrics::closure("closed");
         }
         Ok(())
@@ -540,41 +464,44 @@ impl BillingService {
             if report.processed >= limit as usize {
                 break;
             }
-            let Some(job) = self.store.claim_event(&candidate.id).await? else {
+            let Some(guard) = self.store.claim_event(&candidate.id).await? else {
                 continue;
             };
-            let event = job.event().clone();
+            let event = guard.event().clone();
             report.processed += 1;
             if event.protocol_version != INGRESS_PROTOCOL_VERSION {
                 warn_unsupported_once(&UNSUPPORTED_PROTOCOL, "unsupported_protocol");
-                job.fail("unsupported_protocol").await?;
+                guard.fail("unsupported_protocol").await?;
                 crate::metrics::job(&event.kind, event.attempts, "unsupported_protocol");
                 report.failed += 1;
                 report.review += 1;
                 continue;
             }
-            if !LOCAL_JOB_KINDS.contains(&event.kind.as_str())
-                && event_object_kind(&event.kind).is_none()
-            {
-                // Older executors may encounter a newer producer's kind. It
-                // must remain visible and pending until a capable executor runs.
-                warn_unsupported_once(&UNSUPPORTED_KIND, "unsupported_kind");
-                job.fail("unsupported_kind").await?;
-                crate::metrics::job(&event.kind, event.attempts, "unsupported_kind");
-                report.failed += 1;
-                report.review += 1;
-                continue;
-            }
-            match self.process_event(&event).await {
+            let result = match Job::parse(&event.kind, &event.object_id) {
+                Ok(Some(job)) => self.run(job).await,
+                Ok(None) => {
+                    // Older executors may encounter a newer producer's kind. It
+                    // must remain visible and pending until a capable executor runs.
+                    warn_unsupported_once(&UNSUPPORTED_KIND, "unsupported_kind");
+                    guard.fail("unsupported_kind").await?;
+                    crate::metrics::job(&event.kind, event.attempts, "unsupported_kind");
+                    report.failed += 1;
+                    report.review += 1;
+                    continue;
+                }
+                Err(error) => Err(error),
+            };
+            match result {
                 Ok(result) => {
                     report.review += result.review.len();
-                    job.complete((event.kind == "billing.account.reconcile").then_some(&result))
+                    guard
+                        .complete(inbox::keeps_report(&event.kind).then_some(&result))
                         .await?;
                     crate::metrics::job(&event.kind, event.attempts, "completed");
                     report.completed += 1;
                 }
                 Err(error) => {
-                    job.fail(error.class()).await?;
+                    guard.fail(error.class()).await?;
                     crate::metrics::job(&event.kind, event.attempts, error.class());
                     report.failed += 1;
                     if matches!(error, BillingError::RequiresReview(_)) {
@@ -586,47 +513,34 @@ impl BillingService {
         Ok(report)
     }
 
-    async fn process_event(&self, event: &PendingEvent) -> Result<ReconcileReport, BillingError> {
-        match event.kind.as_str() {
-            "billing.refund.resume" | "billing.close.resume" | "billing.account.reconcile" => {
-                let id = Uuid::parse_str(&event.object_id).map_err(|_| {
-                    BillingError::RequiresReview("invalid internal billing job".into())
-                })?;
-                match event.kind.as_str() {
-                    "billing.refund.resume" => {
-                        self.resume_refund(id).await?;
-                        Ok(ReconcileReport::default())
-                    }
-                    "billing.close.resume" => {
-                        if !matches!(
-                            self.store.account_state(id).await?.as_str(),
-                            "closing" | "closed"
-                        ) {
-                            return Err(BillingError::RequiresReview(
-                                "closure was not requested".into(),
-                            ));
-                        }
-                        self.close_account(id, "resume recorded account closure")
-                            .await
-                    }
-                    _ => self.reconcile_account(id).await,
-                }
+    async fn run(&self, job: Job) -> Result<ReconcileReport, BillingError> {
+        match job {
+            Job::Refund(id) => {
+                self.resume_refund(id).await?;
+                Ok(ReconcileReport::default())
             }
-            _ => {
-                let kind = event_object_kind(&event.kind).ok_or_else(|| {
-                    BillingError::RequiresReview("unsupported billing event kind".into())
-                })?;
+            Job::Close(account) => {
+                if self.store.account_state(account).await? == AccountState::Open {
+                    return Err(BillingError::RequiresReview(
+                        "closure was not requested".into(),
+                    ));
+                }
+                self.close_account(account, "resume recorded account closure")
+                    .await
+            }
+            Job::Reconcile(account) => self.reconcile_account(account).await,
+            Job::Stripe { object, id } => {
                 let customer = self
                     .stripe
-                    .event_customer(kind, &event.object_id)
+                    .event_customer(object, &id)
                     .await?
                     .ok_or_else(|| BillingError::RequiresReview("event has no customer".into()))?;
-                let account_id = self
+                let account = self
                     .store
                     .account_for_customer(&customer)
                     .await?
                     .ok_or_else(|| BillingError::RequiresReview("customer is not linked".into()))?;
-                self.reconcile_account(account_id).await
+                self.reconcile_account(account).await
             }
         }
     }
@@ -642,17 +556,6 @@ fn finish_locked<T>(
     }
 }
 
-fn refund_observation(refund: &RefundSnapshot) -> RefundObservation {
-    RefundObservation {
-        id: refund.id.clone(),
-        charge_id: refund.charge_id.clone(),
-        amount_minor: refund.amount,
-        currency: refund.currency.clone(),
-        status: refund.status.clone(),
-        operation_id: refund.operation_id,
-    }
-}
-
 fn refund_idempotency_key(id: Uuid) -> String {
     format!("eidola/refund/v1/{id}")
 }
@@ -662,35 +565,6 @@ fn can_resubmit(submitted_at: Option<SystemTime>, now: SystemTime) -> bool {
         now.duration_since(submitted)
             .is_ok_and(|age| age < SAFE_RESUBMIT_WINDOW)
     })
-}
-
-fn terminal_refund(state: &str) -> bool {
-    matches!(
-        state,
-        "succeeded" | "failed" | "canceled" | "released" | "superseded"
-    )
-}
-
-/// The kind of provider object a thin event's related object is, which is the
-/// object the worker reads. The webhook entry point uses the same allowlist.
-pub fn event_object_kind(kind: &str) -> Option<&'static str> {
-    if !BILLING_EVENT_TYPES.contains(&kind) {
-        return None;
-    }
-    match kind {
-        "v1.checkout.session.completed"
-        | "v1.checkout.session.async_payment_succeeded"
-        | "v1.checkout.session.async_payment_failed" => Some("checkout.session"),
-        "v1.invoice.paid" | "v1.invoice.payment_succeeded" => Some("invoice"),
-        "v1.charge.refunded" | "v1.charge.succeeded" => Some("charge"),
-        "v1.refund.created" | "v1.refund.updated" | "v1.refund.failed" => Some("refund"),
-        "v1.charge.dispute.created"
-        | "v1.charge.dispute.updated"
-        | "v1.charge.dispute.closed"
-        | "v1.charge.dispute.funds_withdrawn"
-        | "v1.charge.dispute.funds_reinstated" => Some("dispute"),
-        _ => None,
-    }
 }
 
 static UNSUPPORTED_PROTOCOL: std::sync::atomic::AtomicBool =
@@ -727,45 +601,5 @@ mod tests {
         assert!(!can_resubmit(Some(first), first - Duration::from_secs(1)));
         let id = Uuid::new_v4();
         assert_eq!(refund_idempotency_key(id), refund_idempotency_key(id));
-    }
-
-    #[test]
-    fn terminal_failures_are_never_new_attempts_under_an_old_key() {
-        for state in ["succeeded", "failed", "canceled", "released"] {
-            assert!(terminal_refund(state));
-        }
-        assert!(!terminal_refund("submitting"));
-        assert!(!terminal_refund("pending"));
-    }
-
-    #[test]
-    fn every_cash_event_reaches_reconciliation_without_an_inferred_effect() {
-        assert_eq!(event_object_kind("v1.refund.failed"), Some("refund"));
-        assert_eq!(event_object_kind("v1.charge.refunded"), Some("charge"));
-        assert_eq!(
-            event_object_kind("v1.charge.dispute.closed"),
-            Some("dispute")
-        );
-        assert_eq!(event_object_kind("v1.charge.succeeded"), Some("charge"));
-        assert_eq!(event_object_kind("v1.customer.updated"), None);
-        // Snapshot spellings are not accepted kinds.
-        assert_eq!(event_object_kind("refund.failed"), None);
-        assert_eq!(event_object_kind("charge.refunded"), None);
-    }
-
-    #[test]
-    fn stripe_event_kinds_never_collide_with_local_job_kinds() {
-        for kind in BILLING_EVENT_TYPES {
-            assert!(kind.starts_with("v1."), "{kind}");
-            assert!(event_object_kind(kind).is_some(), "{kind}");
-        }
-        for local in [
-            "billing.refund.resume",
-            "billing.close.resume",
-            "billing.account.reconcile",
-        ] {
-            assert!(!BILLING_EVENT_TYPES.contains(&local));
-            assert_eq!(event_object_kind(local), None);
-        }
     }
 }

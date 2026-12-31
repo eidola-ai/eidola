@@ -17,6 +17,7 @@
 
 use std::fmt;
 use std::num::NonZeroUsize;
+use std::time::Duration;
 
 /// The variable that names the prefix. It is the one variable read bare.
 pub const PREFIX_VAR: &str = "EIDOLA_ENV_PREFIX";
@@ -142,6 +143,37 @@ impl Env {
                     self.name(DATABASE_POOL_SIZE_VAR)
                 )
             })
+    }
+
+    /// The period of a background task, in whole seconds, from `name` in the
+    /// process environment; `default_secs` when unset or blank.
+    ///
+    /// Zero is refused. It would drive the task's loop, where
+    /// `tokio::time::interval` panics on it and a loop that sleeps becomes a
+    /// storm of requests, both in a process that still looks healthy.
+    pub fn refresh_secs(&self, name: &str, default_secs: u64) -> Result<Duration, String> {
+        self.refresh_secs_with(name, default_secs, |name| std::env::var(name).ok())
+    }
+
+    /// [`Env::refresh_secs`] through `lookup`.
+    pub fn refresh_secs_with(
+        &self,
+        name: &str,
+        default_secs: u64,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Duration, String> {
+        let raw = self.lookup(name, lookup).unwrap_or_default();
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Ok(Duration::from_secs(default_secs));
+        }
+        match raw.parse::<u64>() {
+            Ok(secs) if secs > 0 => Ok(Duration::from_secs(secs)),
+            _ => Err(format!(
+                "{} must be a positive integer number of seconds",
+                self.name(name)
+            )),
+        }
     }
 }
 
@@ -284,6 +316,28 @@ mod tests {
             assert!(
                 error.to_string().contains(PREFIX_VAR),
                 "the error names the variable: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refresh_period_is_a_positive_number_of_seconds() {
+        let env = Env::with_prefix("GATEWAY_").unwrap();
+        let read = |value: Option<&str>| {
+            env.refresh_secs_with("REFRESH_SECS", 600, |name| {
+                assert_eq!(name, "GATEWAY_REFRESH_SECS");
+                value.map(str::to_owned)
+            })
+        };
+        for value in [None, Some(""), Some("  ")] {
+            assert_eq!(read(value), Ok(Duration::from_secs(600)), "{value:?}");
+        }
+        assert_eq!(read(Some("30")), Ok(Duration::from_secs(30)));
+        for value in ["0", "-1", "abc", "1.5", "600s"] {
+            assert_eq!(
+                read(Some(value)),
+                Err("GATEWAY_REFRESH_SECS must be a positive integer number of seconds".into()),
+                "{value:?}"
             );
         }
     }

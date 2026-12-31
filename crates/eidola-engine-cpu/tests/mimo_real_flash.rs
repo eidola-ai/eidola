@@ -20,8 +20,8 @@ use std::time::Instant;
 use eidola_engine::engine::CacheScope;
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::spec::Bucket;
-use eidola_engine_cpu::mimo::{CpuExecutorConfig, MtpHidden};
-use eidola_engine_model::mimo::{LoadOptions, ModelWeights, ReferenceModel};
+use eidola_engine_cpu::mimo::{MimoCpuExecutorConfig, MtpHidden};
+use eidola_engine_model::mimo::{LoadOptions, MimoModel, ModelWeights};
 use eidola_engine_model::safetensors::WeightSet;
 use mimo_common::*;
 
@@ -59,13 +59,13 @@ fn truncated_flash_through_the_engine_matches_the_dense_forward() {
         .truncated(&[0, 1, 2, 5])
         .unwrap();
     let store = Arc::new(store);
-    let model = Arc::new(ReferenceModel::new(
+    let model = Arc::new(MimoModel::new(
         ModelWeights::load(store, config, &LoadOptions::default()).unwrap(),
     ));
     assert_eq!(model.weights.mtp.len(), 3);
     println!("loaded in {:.1?}", t0.elapsed());
 
-    let cfg = CpuExecutorConfig {
+    let cfg = MimoCpuExecutorConfig {
         block_size: 16,
         num_blocks: 32,
         host_blocks: 0,

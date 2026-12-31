@@ -4,7 +4,7 @@
 # Usage: scripts/dev-postgres-tls.sh [dir]     (default: .dev-certs/postgres)
 #
 # Every database connection Eidola makes is verified TLS, development and
-# tests included (crates/eidola-billing/src/connection.rs). A local database
+# tests included (crates/eidola-postgres/src/lib.rs). A local database
 # has no certificate from a public CA, so this makes a private root for it:
 #
 #   ca.pem       the root clients trust: the value of DATABASE_SSL_CERT

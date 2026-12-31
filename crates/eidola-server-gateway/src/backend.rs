@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 
+use eidola_common::architecture::Architecture;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -251,8 +252,11 @@ pub struct Catalog {
 /// A client's model reference, resolved at the edge.
 #[derive(Debug, Clone)]
 pub struct ResolvedModel {
-    /// The published entry: its `sha256` is all that is used downstream.
+    /// The published entry: what a request is priced by, so no price is
+    /// charged but the one published.
     pub model: Model,
+    /// The architecture its row names, which says how a node renders prompts.
+    pub architecture: Architecture,
     /// What a response's `model` echoes: `tag@sha256:<hex>`, or
     /// `sha256:<hex>` for a hash named alone.
     pub echo: String,
@@ -318,7 +322,11 @@ impl Catalog {
             .find(|m| m.sha256 == row.sha256)
             .cloned()
             .expect("every served row is published");
-        Ok(ResolvedModel { model, echo })
+        Ok(ResolvedModel {
+            model,
+            architecture: row.architecture,
+            echo,
+        })
     }
 
     /// Every served row's published entry, as the catalog fixes it.
@@ -668,7 +676,7 @@ pub(crate) mod tests {
     const fn row(sha256: &'static str, tags: &'static [&'static str]) -> CatalogRow {
         CatalogRow {
             sha256,
-            architecture: eidola_common::architecture::Architecture::MimoV26Flash,
+            architecture: Architecture::MimoV26Flash,
             tags,
             repo: "example/engine-fixture",
             revision: "4444444444444444444444444444444444444444",

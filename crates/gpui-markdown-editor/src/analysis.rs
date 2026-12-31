@@ -507,7 +507,7 @@ pub fn is_forbidden_position(markdown: &str, p: usize) -> bool {
 /// inside a **mapped** `{{ embed N }}` block are forbidden too (the block is
 /// atomic — see [`crate::embed`]). The map-less wrapper above serves tests
 /// and embed-free contexts; **editable-pipeline code must call this variant
-/// with `state.embeds`** so mapped embeds stay atomic under every event.
+/// with the host's map** so mapped embeds stay atomic under every event.
 pub fn is_forbidden_position_with(
     markdown: &str,
     embeds: &crate::embed::EmbedMap,

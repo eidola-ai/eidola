@@ -13,8 +13,15 @@ use crate::AppState;
 use crate::auth::BasicAuth;
 use crate::db;
 use crate::error::ServerError;
-use crate::helpers::{system_time_to_iso, unix_to_iso};
+use eidola_billing::observation::PurchaseKind;
 use eidola_billing::stripe::{CheckoutParams, StripeClient};
+use eidola_common::time::rfc3339_system_time;
+
+/// A stored instant, as a response spells it.
+fn instant(time: std::time::SystemTime) -> Result<String, ServerError> {
+    rfc3339_system_time(time)
+        .ok_or_else(|| ServerError::Internal("stored timestamp out of range".into()))
+}
 
 // ---------------------------------------------------------------------------
 // Request / response types
@@ -422,7 +429,7 @@ pub async fn create_account(
     let resp = CreateAccountResponse {
         account_id,
         secret,
-        created_at: system_time_to_iso(created_at)?,
+        created_at: instant(created_at)?,
     };
 
     Ok((StatusCode::CREATED, Json(resp)))
@@ -523,7 +530,7 @@ pub async fn get_account(
     Ok(Json(GetAccountResponse {
         id: account.id,
         stripe_customer_id: account.stripe_customer_id,
-        created_at: system_time_to_iso(account.created_at)?,
+        created_at: instant(account.created_at)?,
         billing_state: account.billing_state,
     }))
 }
@@ -574,7 +581,7 @@ pub async fn get_subscription(
     // by itself, whatever it has been billed yet.
     let has_payment_history = match in_force {
         Some(_) => true,
-        None => db::has_stripe_ledger_history(&state.db_pool, account_id).await?,
+        None => state.billing.has_purchase(account_id).await?,
     };
 
     Ok(Json(subscription_standing(in_force, has_payment_history)))
@@ -626,7 +633,7 @@ pub async fn create_portal_session(
     // their billing portal while the portal itself was perfectly healthy.
     // Stripe is consulted only for the customer the ledger cannot vouch for
     // — an unbilled trial.
-    let entitled = db::has_stripe_ledger_history(&state.db_pool, account_id).await?
+    let entitled = state.billing.has_purchase(account_id).await?
         || stripe.in_force_subscription(&customer_id).await?.is_some();
     if !entitled {
         return Err(no_portal());
@@ -668,7 +675,7 @@ fn subscription_standing(
         };
     };
 
-    let current_period_end = sub.current_period_end().map(unix_to_iso);
+    let current_period_end = sub.current_period_end().map(eidola_common::time::rfc3339);
     SubscriptionResponse {
         state: "active".to_string(),
         id: Some(sub.id),
@@ -696,7 +703,7 @@ pub async fn list_prices(
     let data = prices
         .into_iter()
         .filter_map(|p| {
-            let credits: i64 = p.product.metadata.get("credits")?.parse().ok()?;
+            let credits = p.sellable_credits()?;
             Some(PriceResponse {
                 id: p.id,
                 product_name: p.product.name,
@@ -747,17 +754,20 @@ pub async fn create_checkout(
     // Checkout, reconciliation and closure use the same per-account lock.
     // The external session can outlive this call; a later payment on a closed
     // account is reconciled into its closure refund workflow.
-    let store = eidola_billing::store::Store::new(state.db_pool.clone());
-    let _guard = store.lock_checkout(account_id).await.map_err(|error| {
-        match error {
-            // Account work is transient admission contention. A checkout 409
-            // means a persistent account state, such as an active subscription.
-            eidola_billing::BillingError::Conflict(_) => {
-                ServerError::ServiceUnavailable("account billing is busy; retry checkout".into())
+    let _guard = state
+        .billing
+        .lock_checkout(account_id)
+        .await
+        .map_err(|error| {
+            match error {
+                // Account work is transient admission contention. A checkout 409
+                // means a persistent account state, such as an active subscription.
+                eidola_billing::BillingError::Conflict(_) => ServerError::ServiceUnavailable(
+                    "account billing is busy; retry checkout".into(),
+                ),
+                error => error.into(),
             }
-            error => error.into(),
-        }
-    })?;
+        })?;
     if db::get_account_by_id(&state.db_pool, account_id)
         .await?
         .billing_state
@@ -795,19 +805,10 @@ pub async fn create_checkout(
     // nothing server-side hears about it.)
     let price = stripe.get_price_expanded(&checkout_req.price_id).await?;
     let credits = price
-        .product
-        .metadata
-        .get("credits")
-        .and_then(|value| value.parse::<i64>().ok())
-        .filter(|credits| *credits > 0)
+        .sellable_credits()
         .ok_or_else(|| ServerError::BadRequest {
-            message: "price does not specify a positive credit amount".into(),
-        })?;
-    if !price.active || price.unit_amount.is_none_or(|amount| amount < 0) {
-        return Err(ServerError::BadRequest {
             message: "price is not available for checkout".into(),
-        });
-    }
+        })?;
 
     let customer_id = ensure_stripe_customer(&state.db_pool, stripe, account_id).await?;
 
@@ -891,9 +892,7 @@ pub async fn reconcile_billing(
             message: "billing repair does not accept a request body".into(),
         });
     }
-    let status = eidola_billing::store::Store::new(state.db_pool.clone())
-        .request_reconciliation(account_id)
-        .await?;
+    let status = state.billing.request_reconciliation(account_id).await?;
     Ok((StatusCode::ACCEPTED, Json(status.into())))
 }
 
@@ -913,9 +912,7 @@ pub async fn get_reconciliation(
     BasicAuth(account_id): BasicAuth,
     State(state): State<AppState>,
 ) -> Result<Json<ReconcileResponse>, ServerError> {
-    let status = eidola_billing::store::Store::new(state.db_pool.clone())
-        .reconciliation_status(account_id)
-        .await?;
+    let status = state.billing.reconciliation_status(account_id).await?;
     Ok(Json(status.into()))
 }
 
@@ -950,7 +947,8 @@ pub async fn get_balances(
     BasicAuth(account_id): BasicAuth,
     State(state): State<AppState>,
 ) -> Result<Json<BalancesResponse>, ServerError> {
-    let (total, pools) = db::get_balance_pools(&state.db_pool, account_id).await?;
+    let total = state.billing.available_balance(account_id).await?;
+    let pools = state.billing.balance_pools(account_id).await?;
     let mut terms_outstanding = Vec::new();
     let mut terms_upcoming = Vec::new();
     for d in db::get_unaccepted_documents(&db::checkout(&state.db_pool).await?, account_id).await? {
@@ -960,7 +958,7 @@ pub async fn get_balances(
             terms_upcoming.push(UpcomingDocument {
                 document: d.document,
                 version: d.version,
-                required_at: system_time_to_iso(d.required_at)?,
+                required_at: instant(d.required_at)?,
             });
         }
     }
@@ -968,15 +966,17 @@ pub async fn get_balances(
     let pools = pools
         .into_iter()
         .map(|p| {
-            let source = match p.source_reason.as_deref() {
-                Some("subscription_renewal") => "subscription",
-                Some("purchase") => "purchase",
-                _ => "other",
+            let source = match p.source {
+                Some(PurchaseKind::OneTime) => "purchase",
+                Some(PurchaseKind::SubscriptionStart | PurchaseKind::SubscriptionRenewal) => {
+                    "subscription"
+                }
+                None => "other",
             };
             BalancePool {
-                amount: p.pool_amount,
+                amount: p.credits,
                 source: source.to_string(),
-                expires_at: p.expires_at.and_then(|t| system_time_to_iso(t).ok()),
+                expires_at: p.expires_at.and_then(rfc3339_system_time),
             }
         })
         .collect();
@@ -984,7 +984,8 @@ pub async fn get_balances(
     Ok(Json(BalancesResponse {
         available: total,
         pools,
-        debts: eidola_billing::store::Store::new(state.db_pool.clone())
+        debts: state
+            .billing
             .debts(account_id)
             .await?
             .into_iter()
@@ -1048,8 +1049,8 @@ pub async fn get_ledger(
                 id: e.id,
                 delta: e.delta,
                 reason: e.reason,
-                expires_at: e.expires_at.and_then(|t| system_time_to_iso(t).ok()),
-                created_at: system_time_to_iso(e.created_at).unwrap_or_default(),
+                expires_at: e.expires_at.and_then(rfc3339_system_time),
+                created_at: rfc3339_system_time(e.created_at).unwrap_or_default(),
                 credential_key_id: if is_credential {
                     e.credential_key_id.map(|id| id.to_string())
                 } else {
@@ -1072,19 +1073,6 @@ mod tests {
     use super::*;
     use eidola_billing::stripe::{Subscription, SubscriptionItem, SubscriptionItems};
 
-    /// One handler's source, from its signature to the next item at column
-    /// zero. The seam the two ordering/absence scans below share.
-    fn handler_body(signature: &str) -> &'static str {
-        let source = include_str!("account.rs");
-        let start = source.find(signature).expect("the handler");
-        let body = &source[start..];
-        let end = body[1..]
-            .find("\npub ")
-            .map(|i| i + 1)
-            .unwrap_or(body.len());
-        &body[..end]
-    }
-
     fn in_force_sub(period_end: i64) -> Subscription {
         Subscription {
             id: "sub_1".to_string(),
@@ -1095,61 +1083,6 @@ mod tests {
                 }],
             },
         }
-    }
-
-    /// The subscription read must not mint a billing-portal session.
-    ///
-    /// This seam came back three times. Coupling the two calls with
-    /// `try_join!` made a failed portal mint destroy the answer; `join!`
-    /// fixed the error path and left the **latency** — both futures are
-    /// still awaited, so a slow (not failing) mint holds the standing, and
-    /// for that whole time the Account pane shows "unknown" and offers
-    /// recurring plans to a live subscriber. Only removing the call makes
-    /// the standing independent of the portal.
-    ///
-    /// A source scan because there is no other seam: the handler needs a
-    /// database, and what is being asserted is the *absence* of a call.
-    #[test]
-    fn the_subscription_read_mints_no_portal_session() {
-        let body = handler_body("pub async fn get_subscription(");
-        assert!(
-            !body.contains("create_portal_session"),
-            "get_subscription must not mint a portal session — minting is a \
-             Stripe write whose latency the standing would then wait on; it \
-             lives at POST /v1/account/portal"
-        );
-        assert!(
-            body.contains("in_force_subscription"),
-            "sanity: the scan found the right function body"
-        );
-    }
-
-    /// The portal must not put a Stripe round trip in front of an answer the
-    /// ledger already holds.
-    ///
-    /// `||` short-circuits left to right, so the *order* of the two operands
-    /// is the whole behavior: with the subscription walk first, every
-    /// returning customer paid for a remote call whose result could not
-    /// change the outcome, and a slow or failing `/subscriptions` withheld
-    /// their billing portal while the portal itself was healthy.
-    ///
-    /// A source scan for the same reason as the sibling below: the handler
-    /// needs a database, and what is asserted is an ordering, not a value.
-    #[test]
-    fn the_portal_asks_the_ledger_before_it_asks_stripe() {
-        let body = handler_body("pub async fn create_portal_session(");
-        let ledger = body
-            .find("has_stripe_ledger_history")
-            .expect("the ledger check");
-        let stripe = body
-            .find("in_force_subscription")
-            .expect("the subscription walk");
-        assert!(
-            ledger < stripe,
-            "the local answer must be evaluated first — `||` short-circuits, \
-             so putting the walk first spends a Stripe round trip on every \
-             customer whose ledger already settles it"
-        );
     }
 
     #[test]

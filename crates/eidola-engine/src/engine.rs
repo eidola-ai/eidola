@@ -43,8 +43,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
-use crate::executor::{Executor, ExecutorError, SeqEntry, StateWrite, StepAux, StepInput};
-use crate::kv::{AwaitedSnapshot, CachePolicy, KvManager, Millis, PendingWork, Release};
+use crate::executor::{Executor, ExecutorError, RowAux, RowState, SeqEntry, StateWrite, StepInput};
+use crate::kv::{AwaitedSnapshot, CachePolicy, KvManager, Millis, PendingWork, Prefix, Release};
 use crate::sampling::SamplingParams;
 use crate::secret::Lineage;
 use crate::span::{MethodMap, spans_are_valid};
@@ -229,6 +229,15 @@ struct Sequence {
 }
 
 impl Sequence {
+    /// What it asks the prefix cache for.
+    fn prefix(&self) -> Prefix<'_> {
+        Prefix {
+            lineage: &self.lineage,
+            tokens: &self.tokens,
+            methods: self.methods.as_ref(),
+        }
+    }
+
     /// Gives back the sequence's claim on a snapshot, when it runs or ends.
     fn stop_awaiting(&mut self, kv: &mut KvManager) {
         if let Some(claim) = self.awaited.take() {
@@ -306,8 +315,6 @@ pub struct Engine<E: Executor> {
     last_sweep: Option<Millis>,
     stats: Stats,
     largest: Bucket,
-    /// The executor's chunk grid.
-    grid: Option<u32>,
 }
 
 impl<E: Executor> std::fmt::Debug for Engine<E> {
@@ -331,7 +338,6 @@ impl<E: Executor> Engine<E> {
     pub fn new(exec: E, config: SchedulerConfig) -> Result<Self, ConfigError> {
         let spec = exec.spec().clone();
         spec.validate().map_err(ConfigError::Spec)?;
-        let grid = exec.chunk_grid();
         let largest = *spec.buckets.last().expect("validated: at least one bucket");
         let kv = KvManager::new(&spec, config.cache);
         let engine = Self {
@@ -346,7 +352,6 @@ impl<E: Executor> Engine<E> {
             last_sweep: None,
             stats: Stats::default(),
             largest,
-            grid,
         };
         engine.check_progress()?;
         engine.check_grid()?;
@@ -379,41 +384,18 @@ impl<E: Executor> Engine<E> {
         Ok(())
     }
 
-    /// The chunk grid half of [`Engine::new`]'s validation: a grid needs a recurrent state,
-    /// whole blocks per chunk, no window chain, and room in every step and prefill chunk
-    /// for a whole chunk, since a chunked span is cut only at its grid points.
+    /// The chunk grid half of [`Engine::new`]'s validation: room in every step and prefill
+    /// chunk for a whole chunk, since a chunked span is cut only at its grid points.
     fn check_grid(&self) -> Result<(), ConfigError> {
-        let Some(g) = self.grid else {
+        let Some(g) = self.spec.chunk_grid() else {
             return Ok(());
         };
-        let err = |m: String| Err(ConfigError::Scheduler(m));
-        if self.spec.state.is_none() {
-            return err(format!("a chunk grid ({g}) without a recurrent state"));
-        }
-        if g == 0 || !g.is_multiple_of(self.spec.block_size) {
-            return err(format!(
-                "the chunk grid ({g}) is not a multiple of the block size ({})",
-                self.spec.block_size
-            ));
-        }
-        // With blocks of one position a chunked span can reach the prompt's last position
-        // with one pending and a row there would draft; from two on, a chunked row never
-        // starts at the last position (it starts on the grid or at its span's start).
-        if self.spec.block_size < 2 {
-            return err(format!(
-                "a chunk grid ({g}) over blocks of {} position",
-                self.spec.block_size
-            ));
-        }
-        if self.spec.window_chain.is_some() {
-            return err("a chunk grid with a window chain".into());
-        }
         if self.token_budget() < g || self.config.max_prefill_chunk < g {
-            return err(format!(
+            return Err(ConfigError::Scheduler(format!(
                 "a step holds {} tokens and a prefill chunk {}, but a chunk is {g}",
                 self.token_budget(),
                 self.config.max_prefill_chunk
-            ));
+            )));
         }
         Ok(())
     }
@@ -554,11 +536,15 @@ impl<E: Executor> Engine<E> {
         let tokens = std::mem::take(&mut req.prompt);
         let prompt_len = tokens.len() as u32;
         let methods = self
-            .grid
+            .spec
+            .chunk_grid()
             .map(|g| MethodMap::new(g, self.spec.block_size, prompt_len, &req.generated_spans));
         let awaited = if keyed {
-            self.kv
-                .await_snapshot_with(&lineage, &tokens, methods.as_ref())
+            self.kv.await_snapshot(Prefix {
+                lineage: &lineage,
+                tokens: &tokens,
+                methods: methods.as_ref(),
+            })
         } else {
             None
         };
@@ -630,7 +616,7 @@ impl<E: Executor> Engine<E> {
                 token_ids: Vec::new(),
                 positions: Vec::new(),
                 return_logits: false,
-                aux: StepAux::default(),
+                aux: Vec::new(),
             };
             self.exec.execute(&step)?;
             self.stats.steps += 1;
@@ -645,9 +631,7 @@ impl<E: Executor> Engine<E> {
         seq.preemptions += 1;
         self.stats.preemptions += 1;
         self.kv.release(id, Release::Preempt, now);
-        seq.awaited = self
-            .kv
-            .await_snapshot_with(&seq.lineage, &seq.tokens, seq.methods.as_ref());
+        seq.awaited = self.kv.await_snapshot(seq.prefix());
     }
 
     /// Plans and executes one step. Returns the events it produced (empty when idle).
@@ -711,7 +695,7 @@ impl<E: Executor> Engine<E> {
             // With a chunk grid, a sequence is admitted only into room for a whole chunk:
             // its first row may be one, and one that cannot run would have taken a slot
             // and mapped its hit only to give them back.
-            let least = self.grid.unwrap_or(1);
+            let least = self.spec.chunk_grid().unwrap_or(1);
             while seats > 0 && budget >= least && self.kv.has_free_slot() {
                 let Some((&arrival, &id)) = self.waiting.iter().next() else {
                     break;
@@ -727,9 +711,7 @@ impl<E: Executor> Engine<E> {
                 };
                 let mut hit = None;
                 if required > 0 {
-                    let found =
-                        self.kv
-                            .lookup_with(&seq.lineage, &seq.tokens, seq.methods.as_ref(), now);
+                    let found = self.kv.lookup(seq.prefix(), now);
                     if found < required {
                         events.push(self.refuse_prefix(arrival, id));
                         continue;
@@ -745,22 +727,14 @@ impl<E: Executor> Engine<E> {
                 if len > 1
                     && (len - 1).is_multiple_of(self.spec.block_size)
                     && 1 + self.decode_drafts(len, k) > budget
-                    && hit.unwrap_or_else(|| {
-                        self.kv
-                            .lookup_with(&seq.lineage, &seq.tokens, seq.methods.as_ref(), now)
-                    }) == len - 1
+                    && hit.unwrap_or_else(|| self.kv.lookup(seq.prefix(), now)) == len - 1
                 {
                     break;
                 }
-                let Some(cached) = self.kv.admit_with(
-                    id,
-                    seq.lineage.clone(),
-                    seq.keyed,
-                    &seq.tokens,
-                    seq.prompt_len,
-                    seq.methods.clone(),
-                    now,
-                ) else {
+                let Some(cached) = self
+                    .kv
+                    .admit(id, seq.prefix(), seq.keyed, seq.prompt_len, now)
+                else {
                     break;
                 };
                 debug_assert!(
@@ -916,7 +890,8 @@ impl<E: Executor> Engine<E> {
         // span end, for a chunked row).
         let unit = match self.chunked_span(id, entry.context_len) {
             Some(span) => self
-                .grid
+                .spec
+                .chunk_grid()
                 .expect("a chunked span has a grid")
                 .min(span.end - entry.context_len),
             None => self.spec.block_size - entry.context_len % self.spec.block_size,
@@ -992,7 +967,7 @@ impl<E: Executor> Engine<E> {
         } else if let Some(span) = self.chunked_span(id, computed) {
             // A chunked row runs to its span's end, or to the last grid point within the
             // step's budget and the prefill chunk; when not even one chunk fits, it waits.
-            let g = self.grid.expect("a chunked span has a grid");
+            let g = (self.spec.chunk_grid()).expect("a chunked span has a grid");
             debug_assert!(
                 computed.is_multiple_of(g),
                 "a chunked row starts on the grid"
@@ -1070,7 +1045,7 @@ impl<E: Executor> Engine<E> {
     ) -> Result<Vec<Event>, ExecutorError> {
         let mut token_ids = Vec::new();
         let mut positions = Vec::new();
-        let mut aux = StepAux::default();
+        let mut aux = Vec::with_capacity(planned.len());
         let history = self.spec.token_history as usize;
         for p in &mut planned {
             let seq = &self.seqs[&p.id];
@@ -1079,35 +1054,27 @@ impl<E: Executor> Engine<E> {
             let end = start + p.entry.num_tokens as usize;
             token_ids.extend_from_slice(&seq.tokens[start..end]);
             positions.extend(p.entry.context_len..p.entry.context_len + p.entry.num_tokens);
-            aux.history_ids
-                .extend(std::iter::repeat_n(0, history.saturating_sub(start)));
-            aux.history_ids
-                .extend_from_slice(&seq.tokens[start.saturating_sub(history)..start]);
-            if self.spec.window_chain.is_some() {
+            let mut row_history = vec![0; history.saturating_sub(start)];
+            row_history.extend_from_slice(&seq.tokens[start.saturating_sub(history)..start]);
+            let chain_start = self.spec.window_chain.map(|_| {
                 // The row's target: the retention point it is prefilling toward, or the
                 // sequence's last known token.
                 let last = seq.tokens.len() as u32 - 1;
                 let target = self.kv.next_target(p.id).map_or(last, |t| t.min(last));
-                aux.chain_start.push(self.kv.chain_row(
-                    p.id,
-                    p.entry.context_len,
-                    end as u32,
-                    target,
-                ));
-            }
-            if let Some(m) = &seq.methods {
-                aux.chunked.push(m.is_chunked(p.entry.context_len));
-            }
-            if let Some((row, writes)) = self.kv.state_row(p.id) {
-                let index = aux.state_rows.len() as u32;
-                aux.state_rows.push(row);
-                aux.state_writes
-                    .extend(writes.into_iter().map(|(len, buffer)| StateWrite {
-                        row: index,
-                        len,
-                        buffer,
-                    }));
-            }
+                (self.kv).chain_row(p.id, p.entry.context_len, end as u32, target)
+            });
+            let state = self.kv.state_row(p.id).map(|(base, writes)| RowState {
+                base,
+                writes: (writes.into_iter())
+                    .map(|(len, buffer)| StateWrite { len, buffer })
+                    .collect(),
+                chunked: (seq.methods.as_ref()).is_some_and(|m| m.is_chunked(p.entry.context_len)),
+            });
+            aux.push(RowAux {
+                chain_start,
+                history: row_history,
+                state,
+            });
         }
         let rows = planned.len() as u32;
         let query: u32 = planned

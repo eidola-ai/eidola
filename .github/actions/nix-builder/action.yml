@@ -1,0 +1,66 @@
+name: Set up the Nix builder
+description: >-
+  Room on the disk, the pinned Nix with its sandbox on, and the project's
+  binary cache.
+inputs:
+  github-token:
+    description: For Nix's requests to the GitHub API.
+    required: true
+  cachix-token:
+    description: >-
+      Pushes what the job builds to the project's cache, in the environments
+      that hold it. Empty, the cache is only read.
+    default: ""
+runs:
+  using: composite
+  steps:
+    # A cold build compiles the full gpui tree from source, and the GUI bundles
+    # Mesa's ~1 GB closure into /nix/store (on the root disk): enough to exhaust
+    # the stock ubuntu runner's ~20 GB free. Reclaim the big preinstalled
+    # toolchains these jobs never use (~25 GB), leaving
+    # /opt/hostedtoolcache/node for the node-based actions below. `rm -rf`
+    # ignores any path absent on a given image.
+    - name: Free up disk space
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        before=$(df --output=avail -BG / | tail -1)
+        sudo rm -rf \
+          /usr/local/lib/android \
+          /usr/share/dotnet \
+          /opt/ghc \
+          /usr/local/.ghcup \
+          /opt/hostedtoolcache/CodeQL \
+          /usr/share/swift
+        echo "Root disk avail: $before -> $(df --output=avail -BG / | tail -1)"
+
+    # Pinned, where the action would install the newest Nix. The macOS
+    # sandbox refuses a profile that compiles to more than 65535 bytes,
+    # Nix writes every input store path into that profile, and crane's
+    # vendor derivation takes one input per crate (about 1250). Nix
+    # 2.32.4 builds that derivation under `sandbox = true`; Nix 2.35.4
+    # fails it with "data object length 94456 exceeds maximum (65535)".
+    # Move the pin only with a macOS build of `.#eidola-cli-macos-universal`
+    # under the sandbox.
+    - name: Install Nix
+      uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      with:
+        install_url: https://releases.nixos.org/nix/nix-2.32.4/install
+        github_access_token: ${{ inputs.github-token }}
+        extra_nix_config: |
+          sandbox = true
+          sandbox-fallback = false
+          # A path whose download fails (cache.nixos.org has answered HTTP 416)
+          # is built instead; a fixed-output path is still held to its hash.
+          fallback = true
+
+    # Skipped on v* release tags so attested artifacts are rebuilt from source
+    # instead of substituted from the project cache, as the images' layer cache
+    # is. (Upstream store paths still come from cache.nixos.org, pinned by
+    # flake.lock narHashes.)
+    - name: Configure Nix binary cache
+      if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+      uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
+      with:
+        name: eidola
+        authToken: ${{ inputs.cachix-token }}

@@ -3068,6 +3068,7 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "deadpool-postgres",
+ "eidola-postgres",
  "eidola-schema",
  "eidola-telemetry",
  "eidola-tls",
@@ -3076,17 +3077,14 @@ dependencies = [
  "opentelemetry",
  "reqwest 0.13.5",
  "rustls",
- "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "subtle",
  "tokio",
  "tokio-postgres",
- "tokio-postgres-rustls",
  "tracing",
  "uuid",
- "webpki-roots",
 ]
 
 [[package]]
@@ -3097,17 +3095,14 @@ dependencies = [
  "deadpool-postgres",
  "eidola-billing",
  "eidola-common",
+ "eidola-postgres",
  "eidola-schema",
  "eidola-telemetry",
  "eidola-tls",
- "opentelemetry",
- "opentelemetry-appender-tracing",
- "opentelemetry_sdk",
  "serde_json",
  "tokio",
  "tokio-postgres",
  "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 
@@ -3324,6 +3319,7 @@ dependencies = [
  "clap",
  "eidola-billing",
  "eidola-common",
+ "eidola-postgres",
  "eidola-schema",
  "eidola-server-accounts",
  "eidola-server-gateway",
@@ -3399,16 +3395,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "eidola-postgres"
+version = "0.0.0"
+dependencies = [
+ "deadpool-postgres",
+ "eidola-tls",
+ "opentelemetry",
+ "rustls",
+ "rustls-pki-types",
+ "tokio",
+ "tokio-postgres",
+ "tokio-postgres-rustls",
+ "tracing",
+]
+
+[[package]]
 name = "eidola-schema"
 version = "0.0.0"
 dependencies = [
  "deadpool-postgres",
  "eidola-billing",
+ "eidola-postgres",
  "eidola-server-accounts",
- "eidola-tls",
  "enum-iterator",
- "rustls",
- "rustls-pki-types",
  "sha2 0.11.3",
  "squawk-linter",
  "squawk-syntax",
@@ -3416,7 +3425,6 @@ dependencies = [
  "tokio-postgres",
  "tokio-postgres-rustls",
  "uuid",
- "webpki-roots",
 ]
 
 [[package]]
@@ -3430,6 +3438,7 @@ dependencies = [
  "deadpool-postgres",
  "eidola-billing",
  "eidola-common",
+ "eidola-postgres",
  "eidola-schema",
  "eidola-telemetry",
  "eidola-tls",
@@ -3439,7 +3448,6 @@ dependencies = [
  "http-body",
  "http-body-util",
  "opentelemetry",
- "opentelemetry-appender-tracing",
  "opentelemetry_sdk",
  "rand_core 0.10.1",
  "reqwest 0.13.5",
@@ -3452,7 +3460,6 @@ dependencies = [
  "tokio-postgres",
  "tower",
  "tracing",
- "tracing-opentelemetry",
  "tracing-subscriber",
  "utoipa",
  "utoipa-axum",
@@ -3510,6 +3517,7 @@ dependencies = [
  "bytes",
  "deadpool-postgres",
  "eidola-common",
+ "eidola-postgres",
  "eidola-schema",
  "eidola-telemetry",
  "eidola-tls",
@@ -3517,14 +3525,12 @@ dependencies = [
  "hex",
  "hkdf",
  "opentelemetry",
- "opentelemetry-appender-tracing",
  "opentelemetry_sdk",
  "proptest",
  "rand_core 0.10.1",
  "regex",
  "reqwest 0.13.5",
  "rustls",
- "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -3532,10 +3538,8 @@ dependencies = [
  "tinfoil-verifier",
  "tokio",
  "tokio-postgres",
- "tokio-postgres-rustls",
  "tower",
  "tracing",
- "tracing-opentelemetry",
  "tracing-subscriber",
  "utoipa",
  "utoipa-axum",
@@ -3548,8 +3552,10 @@ dependencies = [
 name = "eidola-telemetry"
 version = "0.0.0"
 dependencies = [
+ "axum",
  "hex",
  "opentelemetry",
+ "opentelemetry-appender-tracing",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "reqwest 0.13.5",
@@ -3558,8 +3564,12 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
+ "tokio",
+ "tower",
  "tracing",
+ "tracing-opentelemetry",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -3586,6 +3596,7 @@ dependencies = [
  "rustls-pki-types",
  "rustls-rustcrypto",
  "sha2 0.11.3",
+ "webpki-roots",
  "x25519-dalek",
  "zeroize",
 ]
@@ -10009,6 +10020,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "serde_yaml",
  "sha2 0.11.3",
  "spki 0.8.1",
  "tempfile",
@@ -12054,7 +12066,6 @@ dependencies = [
  "tower-service",
  "tracing",
  "tracing-subscriber",
- "webpki-roots",
  "x509-cert 0.3.2",
 ]
 

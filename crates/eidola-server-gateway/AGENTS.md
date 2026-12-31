@@ -39,11 +39,11 @@ Every change to credentials, issuance, spends, refunds, recovery, pricing, or bi
 
 - **Catalog & pins:** `models/` and `releases/trust/engine-enclaves.json` bind 1:1 by weights hash in `build.rs` (checked offline against engine configs, `releases/trust/cvm-releases/`, and Sigstore-verified `releases/trust/platform-endorsements/`). Resolve `tag`, `tag@sha256:<hex>`, or `sha256:<hex>` at the edge.
 - **Routing (`src/engine_router/`):** `engine_placement` is availability only; each upstream uses a per-model `tinfoil-verifier` client, `/healthz` + `/v1/engine/info` probe, local breaker, and HRW `cache_key` affinity (scrubbed, never serialized). Rollout: engines → gateway → clients → shift → retire.
-- **Legacy artifact key:** Image is `ghcr.io/eidola-ai/eidola-server-gateway`, but bake targets (`server`/`ci-server`) and `artifact-manifest.json` key stay `eidola-server` (two-release rotation, `releases/README.md`).
+- **Legacy artifact key:** Image is `ghcr.io/eidola-ai/eidola-server-gateway`, but its `artifact-manifest.json` key stays `eidola-server` (two-release rotation, `releases/README.md`); `releases/artifacts.json` maps it to its bake target.
 
 ## Environment & commands
 
-Read all vars (`RUST_LOG`, `OTEL_*`) via `eidola_common::env` under `EIDOLA_ENV_PREFIX` (`GATEWAY_` in `deploy/gateway/tinfoil-config.yml`), no bare fallback; parse intervals via `helpers::parse_refresh_secs` (refuses `0`).
+Read all vars (`RUST_LOG`, `OTEL_*`) via `eidola_common::env` under `EIDOLA_ENV_PREFIX` (`GATEWAY_` in `deploy/gateway/tinfoil-config.yml`), no bare fallback; parse intervals via `Env::refresh_secs` (refuses `0`).
 
 - **Required:** `DATABASE_URL`, `CREDENTIAL_MASTER_KEY` (32-byte hex; keep stable).
 - **Optional:** `DATABASE_PASSWORD`, `DATABASE_SSL_CERT`, `DATABASE_POOL_SIZE` (1–128, default 8), `BIND_ADDR`, `ACCOUNTS_BASE_URL`, `ISSUANCE_AUTHORIZATION_KEYS` (whitespace-separated 32-byte HMAC keys, hex; secret: any one can authorize issuance), `PRICING_OVERRIDES` (weights-hash JSON; invalid fails boot), `OTEL_EXPORTER_OTLP_*`, `ENGINE_TOKEN`, `ENGINE_PLACEMENT_REFRESH_SECS`, `PROOF_VERIFICATION_THREADS` (default half the cores). The two capacity settings are declared secrets in deployment, which must exist before a deploy (`deploy/README.md`).

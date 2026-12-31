@@ -11,7 +11,8 @@ mod common;
 use common::*;
 use eidola_common::engine_protocol::{CACHED_PREFIX_QUANTUM, declarable_cached_tokens};
 use eidola_engine::engine::{CacheScope, FinishReason, Request, SchedulerConfig, SubmitError};
-use eidola_engine::mock::{MockConfig, mimo_like_spec, qwen_like_spec, with_host_tier};
+use eidola_engine::kv::Prefix;
+use eidola_engine::mock::{Geometry, MockConfig, mimo_like_spec, qwen_like_spec, with_host_tier};
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::secret::{BootKey, CacheKey, SaltDeriver};
 use eidola_engine::spec::ModelSpec;
@@ -421,7 +422,10 @@ fn demoted_and_crowded(spec: ModelSpec) -> (Harness, Vec<u32>) {
 fn host_tier_specs() -> [ModelSpec; 2] {
     [
         with_host_tier(small_spec(20), 64),
-        with_host_tier(qwen_like_spec(32, 4, 20, 8, 32, 3), 64),
+        with_host_tier(
+            qwen_like_spec(Geometry::default().num_blocks(20).slots(32).drafts(3), 8),
+            64,
+        ),
     ]
 }
 
@@ -437,7 +441,7 @@ fn a_requirement_on_demoted_blocks_runs_when_the_device_can_take_them_back() {
             h.run();
             assert!(h.eng.kv().tier_stats().demoted_entries > 0, "P was demoted");
             let promoted = h.eng.kv().tier_stats().promoted_blocks;
-            assert_eq!(h.eng.kv().lookup(&salt(1), &q, h.now), 40);
+            assert_eq!(h.eng.kv().lookup(Prefix::plain(&salt(1), &q), h.now), 40);
             h.submit(requiring(2, q.clone(), 6, keyed(1), required));
             h.run();
             assert_eq!(h.finished[&2], FinishReason::Length);
@@ -459,7 +463,7 @@ fn a_requirement_on_demoted_blocks_runs_when_the_device_can_take_them_back() {
 fn a_requirement_the_device_can_take_back_only_in_part_is_refused_untouched() {
     for spec in host_tier_specs() {
         let (h, q) = demoted_and_crowded(spec.clone());
-        let hit = h.eng.kv().lookup(&salt(1), &q, h.now);
+        let hit = h.eng.kv().lookup(Prefix::plain(&salt(1), &q), h.now);
         assert!(hit < 36, "hit {hit}");
         assert_refused_as_if_absent(
             || demoted_and_crowded(spec.clone()).0,
@@ -532,7 +536,7 @@ fn case_scope(case: u64) -> CacheScope {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Geometry {
+struct Regime {
     block: u32,
     window: u32,
     drafter_window: u32,
@@ -550,11 +554,28 @@ const VOCAB: u32 = 4096;
 /// exactly its output, requiring `declarable_cached_tokens(n + c)`, are both admitted.
 /// `None` when a stop ending at `c` cannot be arranged (the token at `c` came earlier
 /// too); otherwise the failures, described.
-fn rule_case(geo: Geometry, speculative: bool, n: u32, c: u32, stop: bool) -> Option<Vec<String>> {
+fn rule_case(geo: Regime, speculative: bool, n: u32, c: u32, stop: bool) -> Option<Vec<String>> {
     let spec = if geo.state {
-        qwen_like_spec(VOCAB, geo.block, 256, 64, 8, 3)
+        qwen_like_spec(
+            Geometry::default()
+                .vocab(VOCAB)
+                .block_size(geo.block)
+                .num_blocks(256)
+                .slots(8)
+                .drafts(3),
+            64,
+        )
     } else {
-        mimo_like_spec(VOCAB, geo.block, geo.window, geo.drafter_window, 256, 8, 3)
+        mimo_like_spec(
+            Geometry::default()
+                .vocab(VOCAB)
+                .block_size(geo.block)
+                .num_blocks(256)
+                .slots(8)
+                .drafts(3),
+            geo.window,
+            geo.drafter_window,
+        )
     };
     let mut cfg = sched(speculative);
     cfg.max_prefill_chunk = geo.chunk;
@@ -621,7 +642,7 @@ fn rule_case(geo: Geometry, speculative: bool, n: u32, c: u32, stop: bool) -> Op
     Some(failures)
 }
 
-fn sweep(geo: Geometry, ns: impl Iterator<Item = u32> + Clone, cs: &[u32]) {
+fn sweep(geo: Regime, ns: impl Iterator<Item = u32> + Clone, cs: &[u32]) {
     let (mut ran, mut skipped, mut failures) = (0, 0, Vec::new());
     let (mut n_residues, mut nc_residues) = (
         std::collections::BTreeSet::new(),
@@ -672,7 +693,7 @@ fn crossing(ns: std::ops::Range<u32>, cs: &[u32]) -> (std::ops::Range<u32>, Vec<
     (ns, cs.to_vec())
 }
 
-const BLOCK_16: Geometry = Geometry {
+const BLOCK_16: Regime = Regime {
     block: 16,
     window: 40,
     drafter_window: 70,
@@ -680,7 +701,7 @@ const BLOCK_16: Geometry = Geometry {
     state: false,
 };
 
-const BLOCK_32: Geometry = Geometry {
+const BLOCK_32: Regime = Regime {
     block: 32,
     window: 70,
     drafter_window: 100,
@@ -716,7 +737,7 @@ fn the_declaration_rule_holds_at_block_32_across_a_quantum() {
 fn the_declaration_rule_holds_with_recurrent_state_at_block_16() {
     let cs: Vec<u32> = (1..=16).collect();
     sweep(
-        Geometry {
+        Regime {
             state: true,
             ..BLOCK_16
         },
@@ -729,7 +750,7 @@ fn the_declaration_rule_holds_with_recurrent_state_at_block_16() {
 fn the_declaration_rule_holds_with_recurrent_state_across_a_quantum() {
     let (ns, cs) = crossing(481..513, &[32, 33, 48, 63]);
     sweep(
-        Geometry {
+        Regime {
             state: true,
             ..BLOCK_32
         },
@@ -753,7 +774,16 @@ fn an_interior_prefix_also_needs_its_window_or_recurrent_state() {
     let required = (boundary / q) * q;
     assert!(required > 0 && required < declarable_cached_tokens(u64::from(n)));
     let full_only = {
-        let mut spec = mimo_like_spec(VOCAB, 16, 40, 70, 256, 8, 3);
+        let mut spec = mimo_like_spec(
+            Geometry::default()
+                .vocab(VOCAB)
+                .block_size(16)
+                .num_blocks(256)
+                .slots(8)
+                .drafts(3),
+            40,
+            70,
+        );
         spec.kv_groups
             .retain(|g| g.attention == eidola_engine::spec::AttentionKind::Full);
         spec
@@ -761,12 +791,29 @@ fn an_interior_prefix_also_needs_its_window_or_recurrent_state() {
     for (what, spec, admitted) in [
         (
             "sliding windows",
-            mimo_like_spec(VOCAB, 16, 40, 70, 256, 8, 3),
+            mimo_like_spec(
+                Geometry::default()
+                    .vocab(VOCAB)
+                    .block_size(16)
+                    .num_blocks(256)
+                    .slots(8)
+                    .drafts(3),
+                40,
+                70,
+            ),
             false,
         ),
         (
             "recurrent state",
-            qwen_like_spec(VOCAB, 16, 256, 64, 8, 3),
+            qwen_like_spec(
+                Geometry::default()
+                    .vocab(VOCAB)
+                    .block_size(16)
+                    .num_blocks(256)
+                    .slots(8)
+                    .drafts(3),
+                64,
+            ),
             false,
         ),
         ("full attention only", full_only, true),

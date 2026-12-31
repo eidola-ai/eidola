@@ -4,70 +4,14 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deadpool_postgres::Pool;
+use eidola_postgres::test_support::TestDatabase;
 use eidola_server_accounts::{AppState, serve};
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::{Client, StatusCode};
 use serde_json::json;
 use sha2::Sha256;
-use uuid::Uuid;
 
 const SECRET: &str = "whsec_receiver_test";
-
-struct TestDb {
-    pool: Pool,
-    admin: tokio_postgres::Client,
-    schema: String,
-}
-
-impl TestDb {
-    async fn new() -> Self {
-        let _ = eidola_tls::provider().install_default();
-        let url = std::env::var("BILLING_TEST_DATABASE_URL")
-            .expect("set BILLING_TEST_DATABASE_URL to a dedicated test database");
-        let tls = eidola_billing::connection::tls_connector(
-            std::env::var("DATABASE_SSL_CERT").ok().as_deref(),
-        )
-        .unwrap();
-        let (admin, connection) = eidola_billing::connection::parse_database_url(&url)
-            .unwrap()
-            .connect(tls.clone())
-            .await
-            .unwrap();
-        tokio::spawn(async move { connection.await.unwrap() });
-        admin.batch_execute("SELECT pg_advisory_lock(812441); CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public; SELECT pg_advisory_unlock(812441)")
-            .await.unwrap();
-        let schema = format!("billing_receiver_{}", Uuid::new_v4().simple());
-        admin
-            .batch_execute(&format!("CREATE SCHEMA {schema}"))
-            .await
-            .unwrap();
-        let mut config = eidola_billing::connection::parse_database_url(&url).unwrap();
-        config.options(format!("-c search_path={schema},public"));
-        let pool = eidola_billing::connection::pool_builder(config, tls)
-            .max_size(8)
-            .build()
-            .unwrap();
-        pool.get()
-            .await
-            .unwrap()
-            .batch_execute(eidola_schema::SCHEMA)
-            .await
-            .unwrap();
-        Self {
-            pool,
-            admin,
-            schema,
-        }
-    }
-
-    async fn finish(self) {
-        self.pool.close();
-        self.admin
-            .batch_execute(&format!("DROP SCHEMA {} CASCADE", self.schema))
-            .await
-            .unwrap();
-    }
-}
 
 struct Receiver {
     url: String,
@@ -195,7 +139,7 @@ fn snapshot_event(id: &str, kind: &str, object_id: &str) -> Vec<u8> {
 #[tokio::test]
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn receiver_acknowledges_committed_identities_and_rejects_conflicting_duplicates() {
-    let db = TestDb::new().await;
+    let db = TestDatabase::new(eidola_schema::SCHEMA).await;
     // No provider client or Stripe API credentials enter receiver construction.
     let receiver = Receiver::start(db.pool.clone()).await;
     let body = event("evt_durable", "v1.refund.created", "re_durable");
@@ -244,13 +188,12 @@ async fn receiver_acknowledges_committed_identities_and_rejects_conflicting_dupl
         StatusCode::INTERNAL_SERVER_ERROR
     );
     receiver.finish().await;
-    db.finish().await;
 }
 
 #[tokio::test]
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn receiver_never_acknowledges_an_observation_it_failed_to_persist() {
-    let db = TestDb::new().await;
+    let db = TestDatabase::new(eidola_schema::SCHEMA).await;
     let receiver = Receiver::start(db.pool.clone()).await;
     db.pool
         .get()
@@ -272,13 +215,12 @@ async fn receiver_never_acknowledges_an_observation_it_failed_to_persist() {
             .contains("never persist this")
     );
     receiver.finish().await;
-    db.finish().await;
 }
 
 #[tokio::test]
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn receiver_checks_signatures_identifiers_and_body_size_before_inserting() {
-    let db = TestDb::new().await;
+    let db = TestDatabase::new(eidola_schema::SCHEMA).await;
     let receiver = Receiver::start(db.pool.clone()).await;
     let valid = event("evt_forged", "v1.charge.dispute.created", "dp_forged");
     assert_eq!(
@@ -342,13 +284,12 @@ async fn receiver_checks_signatures_identifiers_and_body_size_before_inserting()
         .get(0);
     assert_eq!(count, 0);
     receiver.finish().await;
-    db.finish().await;
 }
 
 #[tokio::test]
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn receiver_ignores_unsupported_no_id_events_but_requires_ids_for_supported_events() {
-    let db = TestDb::new().await;
+    let db = TestDatabase::new(eidola_schema::SCHEMA).await;
     let receiver = Receiver::start(db.pool.clone()).await;
     // Some thin event types have no related object.
     let no_meter = serde_json::to_vec(&json!({
@@ -398,13 +339,12 @@ async fn receiver_ignores_unsupported_no_id_events_but_requires_ids_for_supporte
         .get(0);
     assert_eq!(count, 0);
     receiver.finish().await;
-    db.finish().await;
 }
 
 #[tokio::test]
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn receiver_allows_bounded_clock_skew_but_rejects_ancient_and_far_future_signatures() {
-    let db = TestDb::new().await;
+    let db = TestDatabase::new(eidola_schema::SCHEMA).await;
     let receiver = Receiver::start(db.pool.clone()).await;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -443,13 +383,12 @@ async fn receiver_allows_bounded_clock_skew_but_rejects_ancient_and_far_future_s
         .get(0);
     assert_eq!(count, 3);
     receiver.finish().await;
-    db.finish().await;
 }
 
 #[tokio::test]
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn receiver_accepts_rotating_signatures_and_reports_incompatible_ingress() {
-    let db = TestDb::new().await;
+    let db = TestDatabase::new(eidola_schema::SCHEMA).await;
     let receiver = Receiver::start(db.pool.clone()).await;
     // Receiver admission remains available while execution protocol changes.
     // The worker, not ingress, must refuse an incompatible financial algorithm.
@@ -534,13 +473,12 @@ async fn receiver_accepts_rotating_signatures_and_reports_incompatible_ingress()
         StatusCode::INTERNAL_SERVER_ERROR
     );
     receiver.finish().await;
-    db.finish().await;
 }
 
 #[tokio::test]
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn a_blocked_ingress_check_fails_only_readiness_and_recovers() {
-    let db = TestDb::new().await;
+    let db = TestDatabase::new(eidola_schema::SCHEMA).await;
     let receiver = Receiver::start(db.pool.clone()).await;
     let mut locker = db.pool.get().await.unwrap();
     let transaction = locker.transaction().await.unwrap();
@@ -568,13 +506,12 @@ async fn a_blocked_ingress_check_fails_only_readiness_and_recovers() {
     receiver.check_probe("/healthz", StatusCode::OK, "").await;
 
     receiver.finish().await;
-    db.finish().await;
 }
 
 #[tokio::test]
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn shutdown_interrupts_a_blocked_startup_protocol_check() {
-    let db = TestDb::new().await;
+    let db = TestDatabase::new(eidola_schema::SCHEMA).await;
     let mut locker = db.pool.get().await.unwrap();
     let transaction = locker.transaction().await.unwrap();
     transaction
@@ -623,5 +560,4 @@ async fn shutdown_interrupts_a_blocked_startup_protocol_check() {
     // The lock was held throughout the completion assertion above.
     transaction.rollback().await.unwrap();
     drop(locker);
-    db.finish().await;
 }

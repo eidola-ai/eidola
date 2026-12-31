@@ -28,6 +28,12 @@ p256 = { version = "0.14", default-features = false, features = ["ecdh"] }
 x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
 getrandom = { version = "0.4", default-features = false, features = ["sys_rng"] }
 zeroize = "1"
+webpki-roots = { version = "1", optional = true }
+
+[features]
+# `client`: a client configuration trusting the WebPKI's roots. Optional, so
+# that a crate taking its roots from its caller does not link any.
+client = ["dep:webpki-roots"]
 
 # On wasm32, randomness and rustls's clock come from the browser.
 [target.'cfg(target_family = "wasm")'.dependencies]

@@ -16,8 +16,8 @@
 
 use eidola_engine_model::deepseek::attention::{candidate_mask, index_score, sparse_attend, top_k};
 use eidola_engine_model::deepseek::drafter::ring_order;
-use eidola_engine_model::deepseek::numeric::bf16_round;
 use eidola_engine_model::numeric::{E2M1_VALUES, fp8_e4m3_to_f32};
+use eidola_engine_model::rounding::bf16_round;
 
 pub const EMPTY: u32 = 0xffff_ffff;
 pub const BAD_INDEX: u32 = 0x200;

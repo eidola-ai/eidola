@@ -3,7 +3,7 @@
 //! the stream itself (`inference/model.py` `Block.hc_mixes` / `hc_pre` /
 //! `hc_post`, `inference/kernel.py` `hc_split_sinkhorn_kernel`).
 
-use super::numeric::{bf16_round, exp32, rsqrt32, sigmoid32};
+use crate::rounding::{bf16_round, exp32, rsqrt32, sigmoid32};
 use crate::tensor::{Matrix, dot};
 
 /// The learned projection behind one sub-layer's coefficients.

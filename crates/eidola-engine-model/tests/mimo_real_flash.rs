@@ -17,9 +17,7 @@ use std::time::Instant;
 
 use eidola_engine_model::Matrix;
 use eidola_engine_model::compare::{compare_logits, max_abs_diff};
-use eidola_engine_model::mimo::{
-    ForwardOptions, LoadOptions, LogitsAt, ModelWeights, ReferenceModel,
-};
+use eidola_engine_model::mimo::{ForwardOptions, LoadOptions, LogitsAt, MimoModel, ModelWeights};
 use eidola_engine_model::safetensors::WeightSet;
 
 const REVISION_PREFIX: &str = "2479e2d0029e";
@@ -93,8 +91,7 @@ fn truncated_flash_matches_hf_remote_code() {
         .truncated(&layers)
         .unwrap();
     let t0 = Instant::now();
-    let model =
-        ReferenceModel::new(ModelWeights::load(store, config, &LoadOptions::default()).unwrap());
+    let model = MimoModel::new(ModelWeights::load(store, config, &LoadOptions::default()).unwrap());
     assert_eq!(model.weights.qkv_chunks.to_string(), tp);
     println!("loaded (tp_size {tp}) in {:.1?}", t0.elapsed());
 

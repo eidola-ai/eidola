@@ -1,5 +1,5 @@
 //! Which method computes each position's recurrent state, for an executor that runs some
-//! prompt positions chunked ([`crate::executor::Executor::chunk_grid`]).
+//! prompt positions chunked ([`crate::spec::StateSpec::chunk_grid`]).
 //!
 //! A chunked recurrence computes a run of positions in chunks of `grid` positions: its bits
 //! at a position depend on the chunk the position falls in and on where the run started,
