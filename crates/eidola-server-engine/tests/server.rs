@@ -16,7 +16,7 @@ use eidola_engine_chat::mimo::RenderOptions;
 use eidola_engine_chat::{
     ChatDelta, ChatInput, OutputConfig, OutputParser, PrefixedCallIds, StopCause,
 };
-use eidola_engine_cpu::mimo::{CpuExecutor, CpuExecutorConfig, MtpHidden};
+use eidola_engine_cpu::mimo::{MimoCpuExecutor, MimoCpuExecutorConfig, MtpHidden};
 use eidola_server_engine::api::MAX_STOP_BYTES;
 use eidola_server_engine::config::env;
 use eidola_server_engine::worker::Stats;
@@ -59,9 +59,9 @@ fn direct_greedy(prompt: Vec<u32>, max_tokens: u32) -> (Vec<u32>, FinishReason) 
 /// without speculation.
 fn direct(prompt: Vec<u32>, max_tokens: u32, sampling: SamplingParams) -> (Vec<u32>, FinishReason) {
     let model = loaded();
-    let exec = CpuExecutor::new(
+    let exec = MimoCpuExecutor::new(
         model.reference().unwrap().clone(),
-        CpuExecutorConfig {
+        MimoCpuExecutorConfig {
             block_size: 16,
             num_blocks: 256,
             host_blocks: 0,
@@ -1660,7 +1660,7 @@ async fn a_host_tier_keeps_a_conversation_through_kv_pressure() {
             .unwrap()
     };
     let model = loaded();
-    let probe = CpuExecutorConfig {
+    let probe = MimoCpuExecutorConfig {
         block_size: 16,
         num_blocks: 2,
         host_blocks: 0,
@@ -1676,7 +1676,7 @@ async fn a_host_tier_keeps_a_conversation_through_kv_pressure() {
         pad_batches: false,
         record: false,
     };
-    let per_block = CpuExecutor::kv_block_bytes(model.reference().unwrap(), &probe);
+    let per_block = MimoCpuExecutor::kv_block_bytes(model.reference().unwrap(), &probe);
     // Room for the pushed-out conversations and small enough to lock under an 8 MiB
     // memory-lock limit; the soft limit is raised to the hard one first.
     let host_bytes = (24 * per_block).to_string();

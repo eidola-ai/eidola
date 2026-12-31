@@ -39,7 +39,7 @@ pub use chain::Reference;
 pub use recurrent::{RecState, recurrent_state, recurrent_state_with};
 
 use crate::executor::{
-    Executor, ExecutorError, Maintenance, SeqEntry, StateWrite, StepInput, StepOutput,
+    Executor, ExecutorError, Maintenance, RowAux, SeqEntry, StepInput, StepOutput,
 };
 use crate::kv_cipher::{KvKeystream, KvNonce};
 use crate::sampling::{self, SamplingParams, mix64};
@@ -72,73 +72,123 @@ impl Default for MockConfig {
     }
 }
 
-/// A small MiMo-shaped spec: one full-attention group, one sliding-window target group,
-/// and one sliding-window drafter-context group.
-pub fn mimo_like_spec(
-    vocab: u32,
-    block_size: u32,
-    window: u32,
-    drafter_window: u32,
-    num_blocks: u32,
-    slots: u32,
-    k: u32,
-) -> ModelSpec {
-    let group = |name: &str, role, attention, heads| KvGroupSpec {
-        name: name.into(),
-        role,
-        attention,
-        num_layers: 1,
-        num_kv_heads: heads,
-        head_dim_qk: 192,
-        head_dim_v: 128,
-        num_blocks,
-        host_blocks: 0,
-        ratio: 1,
-        device: 0,
-        coverage: Coverage::All,
-    };
+/// The sizes a mock spec is built to; everything else is the model's own shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Geometry {
+    pub vocab: u32,
+    pub block_size: u32,
+    /// Blocks of every KV group, the null block included.
+    pub num_blocks: u32,
+    pub slots: u32,
+    /// Drafts per step.
+    pub drafts: u32,
+}
+
+impl Default for Geometry {
+    fn default() -> Self {
+        Self {
+            vocab: 32,
+            block_size: 4,
+            num_blocks: 64,
+            slots: 4,
+            drafts: 0,
+        }
+    }
+}
+
+impl Geometry {
+    pub fn vocab(self, vocab: u32) -> Self {
+        Self { vocab, ..self }
+    }
+
+    pub fn block_size(self, block_size: u32) -> Self {
+        Self { block_size, ..self }
+    }
+
+    pub fn num_blocks(self, num_blocks: u32) -> Self {
+        Self { num_blocks, ..self }
+    }
+
+    pub fn slots(self, slots: u32) -> Self {
+        Self { slots, ..self }
+    }
+
+    pub fn drafts(self, drafts: u32) -> Self {
+        Self { drafts, ..self }
+    }
+
+    /// A spec of these sizes with no KV group and no feature of any model.
+    fn spec(&self) -> ModelSpec {
+        let bucket = |max_seqs, max_tokens| Bucket {
+            max_seqs,
+            max_tokens,
+        };
+        ModelSpec {
+            vocab_size: self.vocab,
+            sampleable_vocab_size: self.vocab,
+            block_size: self.block_size,
+            max_model_len: 4096,
+            kv_groups: Vec::new(),
+            max_draft_tokens: self.drafts,
+            num_state_slots: self.slots,
+            buckets: vec![bucket(1, 16), bucket(8, 64), bucket(32, 256)],
+            window_chain: None,
+            token_history: 0,
+            state: None,
+        }
+    }
+
+    /// A one-layer KV group of `heads` heads whose keys and values are `qk` and `v` wide,
+    /// holding an entry per position on device 0.
+    fn group(
+        &self,
+        name: &str,
+        role: KvRole,
+        attention: AttentionKind,
+        heads: u32,
+        (qk, v): (u32, u32),
+    ) -> KvGroupSpec {
+        KvGroupSpec {
+            name: name.into(),
+            role,
+            attention,
+            num_layers: 1,
+            num_kv_heads: heads,
+            head_dim_qk: qk,
+            head_dim_v: v,
+            num_blocks: self.num_blocks,
+            host_blocks: 0,
+            ratio: 1,
+            device: 0,
+            coverage: Coverage::All,
+        }
+    }
+}
+
+/// A small MiMo-shaped spec: one full-attention group, one target group sliding over
+/// `window` positions, and one drafter-context group sliding over `drafter_window`.
+pub fn mimo_like_spec(geometry: Geometry, window: u32, drafter_window: u32) -> ModelSpec {
+    let group =
+        |name, role, attention, heads| geometry.group(name, role, attention, heads, (192, 128));
+    let sliding = |window| AttentionKind::Sliding { window };
     ModelSpec {
-        vocab_size: vocab,
-        sampleable_vocab_size: vocab,
-        block_size,
-        max_model_len: 4096,
         kv_groups: vec![
             group("global", KvRole::Target, AttentionKind::Full, 4),
-            group(
-                "sliding",
-                KvRole::Target,
-                AttentionKind::Sliding { window },
-                8,
-            ),
-            group(
-                "drafter",
-                KvRole::Drafter,
-                AttentionKind::Sliding {
-                    window: drafter_window,
-                },
-                8,
-            ),
+            group("sliding", KvRole::Target, sliding(window), 8),
+            group("drafter", KvRole::Drafter, sliding(drafter_window), 8),
         ],
-        max_draft_tokens: k,
-        num_state_slots: slots,
-        buckets: vec![
-            Bucket {
-                max_seqs: 1,
-                max_tokens: 16,
-            },
-            Bucket {
-                max_seqs: 8,
-                max_tokens: 64,
-            },
-            Bucket {
-                max_seqs: 32,
-                max_tokens: 256,
-            },
-        ],
-        window_chain: None,
-        token_history: 0,
-        state: None,
+        ..geometry.spec()
     }
+}
+
+/// The attention shape of a [`deepseek_like_spec`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecoderChain {
+    /// Positions per entry of the encoder's bank.
+    pub ratio: u32,
+    pub window: u32,
+    /// Layers of the decoder's window chain.
+    pub depth: u32,
 }
 
 /// A small DeepSeek-V4.1-shaped spec, on two logical devices: the encoder's pooled
@@ -146,99 +196,50 @@ pub fn mimo_like_spec(
 /// device 1 the decoder's per-position bank, its window chain of `depth` layers of
 /// `window`, and a drafter whose context window is `window + 1` (the `window` positions
 /// before a drafting row's own). Three token ids of history.
-#[allow(clippy::too_many_arguments)]
-pub fn deepseek_like_spec(
-    vocab: u32,
-    block_size: u32,
-    ratio: u32,
-    window: u32,
-    depth: u32,
-    num_blocks: u32,
-    slots: u32,
-    k: u32,
-) -> ModelSpec {
-    let group = |name: &str, role, attention, layers, ratio, device, coverage| KvGroupSpec {
-        name: name.into(),
-        role,
-        attention,
-        num_layers: layers,
-        num_kv_heads: 1,
-        head_dim_qk: 512,
-        head_dim_v: 512,
-        num_blocks,
-        host_blocks: 0,
+pub fn deepseek_like_spec(geometry: Geometry, chain: DecoderChain) -> ModelSpec {
+    let DecoderChain {
         ratio,
-        device,
-        coverage,
-    };
-    let (target, all) = (KvRole::Target, Coverage::All);
+        window,
+        depth,
+    } = chain;
+    let group = |name, role, attention| geometry.group(name, role, attention, 1, (512, 512));
+    let (target, drafter) = (KvRole::Target, KvRole::Drafter);
     let sliding = |window| AttentionKind::Sliding { window };
     ModelSpec {
         kv_groups: vec![
-            group(
-                "encoder-bank",
-                target,
-                AttentionKind::Full,
-                1,
+            KvGroupSpec {
                 ratio,
-                0,
-                all,
-            ),
-            group("encoder-window", target, sliding(window), 1, 1, 0, all),
-            group("decoder-bank", target, AttentionKind::Full, 1, 1, 1, all),
-            group(
-                "decoder-window",
-                target,
-                sliding(window),
-                depth,
-                1,
-                1,
-                Coverage::Chain,
-            ),
-            group(
-                "drafter",
-                KvRole::Drafter,
-                sliding(window + 1),
-                1,
-                1,
-                1,
-                Coverage::Chain,
-            ),
+                ..group("encoder-bank", target, AttentionKind::Full)
+            },
+            group("encoder-window", target, sliding(window)),
+            KvGroupSpec {
+                device: 1,
+                ..group("decoder-bank", target, AttentionKind::Full)
+            },
+            KvGroupSpec {
+                num_layers: depth,
+                device: 1,
+                coverage: Coverage::Chain,
+                ..group("decoder-window", target, sliding(window))
+            },
+            KvGroupSpec {
+                device: 1,
+                coverage: Coverage::Chain,
+                ..group("drafter", drafter, sliding(window + 1))
+            },
         ],
-        max_draft_tokens: k,
         window_chain: Some(WindowChain { depth, window }),
         token_history: 3,
-        state: None,
         max_model_len: 16384,
-        ..mimo_like_spec(vocab, block_size, window, window, num_blocks, slots, k)
+        ..geometry.spec()
     }
 }
 
 /// A small Qwen3.8-shaped spec: one full-attention target group and a full-attention
 /// drafter group (an MTP layer), beside a recurrent state of `state_buffers` buffers (the
 /// null buffer included) whose slots keep the tail the seam requires.
-pub fn qwen_like_spec(
-    vocab: u32,
-    block_size: u32,
-    num_blocks: u32,
-    state_buffers: u32,
-    slots: u32,
-    k: u32,
-) -> ModelSpec {
-    let group = |name: &str, role| KvGroupSpec {
-        name: name.into(),
-        role,
-        attention: AttentionKind::Full,
-        num_layers: 1,
-        num_kv_heads: 4,
-        head_dim_qk: 256,
-        head_dim_v: 256,
-        num_blocks,
-        host_blocks: 0,
-        ratio: 1,
-        device: 0,
-        coverage: Coverage::All,
-    };
+pub fn qwen_like_spec(geometry: Geometry, state_buffers: u32) -> ModelSpec {
+    let group = |name, role| geometry.group(name, role, AttentionKind::Full, 4, (256, 256));
     ModelSpec {
         kv_groups: vec![
             group("attention", KvRole::Target),
@@ -253,24 +254,18 @@ pub fn qwen_like_spec(
             }],
             num_buffers: state_buffers,
             host_buffers: 0,
-            tail_positions: block_size - 1 + k,
+            tail_positions: geometry.block_size - 1 + geometry.drafts,
+            chunk_grid: None,
         }),
-        ..mimo_like_spec(vocab, block_size, 1, 1, num_blocks, slots, k)
+        ..geometry.spec()
     }
 }
 
 /// A small Qwen4-shaped spec: Qwen3.8's ([`qwen_like_spec`]) with a state of two parts
 /// (the recurrence, and an injection's convolution history beside it) and the two token
 /// ids before each row (the n-gram hash's context). The mock's logits read the history.
-pub fn qwen4_like_spec(
-    vocab: u32,
-    block_size: u32,
-    num_blocks: u32,
-    state_buffers: u32,
-    slots: u32,
-    k: u32,
-) -> ModelSpec {
-    let mut spec = qwen_like_spec(vocab, block_size, num_blocks, state_buffers, slots, k);
+pub fn qwen4_like_spec(geometry: Geometry, state_buffers: u32) -> ModelSpec {
+    let mut spec = qwen_like_spec(geometry, state_buffers);
     let state = spec.state.as_mut().expect("a state");
     state.groups.push(StateGroupSpec {
         name: "ngram".into(),
@@ -479,8 +474,6 @@ pub struct MockExecutor {
     chunked_used: Vec<Vec<bool>>,
     /// The recurrent state, when the spec has one.
     recurrent: Option<recurrent::Pool>,
-    /// The chunk grid it declares ([`MockExecutor::with_chunk_grid`]).
-    grid: Option<u32>,
 }
 
 impl MockExecutor {
@@ -538,7 +531,6 @@ impl MockExecutor {
             rows_used: Vec::new(),
             chunked_used: Vec::new(),
             recurrent: recurrent::Pool::new(&spec),
-            grid: None,
             spec,
             cfg,
         }
@@ -547,11 +539,10 @@ impl MockExecutor {
     /// The mock declaring chunk grid `grid`: rows marked chunked run their state a chunk
     /// at a time ([`recurrent`]).
     pub fn with_chunk_grid(mut self, grid: u32) -> Self {
-        assert!(
-            self.recurrent.is_some(),
-            "a chunk grid needs a recurrent state"
-        );
-        self.grid = Some(grid);
+        let state = self.spec.state.as_mut();
+        state
+            .expect("a chunk grid is a recurrent state's")
+            .chunk_grid = Some(grid);
         self
     }
 
@@ -677,7 +668,7 @@ impl MockExecutor {
         &self.rows_used
     }
 
-    /// Per step, which rows ran chunked ([`StepAux::chunked`](crate::executor::StepAux));
+    /// Per step, which rows ran chunked ([`RowState::chunked`](crate::executor::RowState));
     /// kept only under a chunk grid, so a mock without one records nothing a step.
     pub fn chunked_used(&self) -> &[Vec<bool>] {
         &self.chunked_used
@@ -1006,37 +997,42 @@ impl MockExecutor {
                 pool.zero_host(host);
                 self.host_zero_log.push((steps, group, host));
             }
-            Maintenance::Copy { group, .. } if group == index => {
-                return Err(ExecutorError("a copy names the state pool".into()));
-            }
             _ => return Ok(false),
         }
         Ok(true)
     }
 
-    /// Checks a step's state rows and writes as a whole: one base per row, and no buffer
-    /// written twice.
-    fn check_state_step(&self, step: &StepInput) -> Result<(), ExecutorError> {
-        let aux = &step.aux;
-        if self.recurrent.is_none() {
-            if !aux.state_rows.is_empty() || !aux.state_writes.is_empty() {
-                return Err(ExecutorError("state rows for a model without state".into()));
-            }
-            return Ok(());
-        }
-        if aux.state_rows.len() != step.seqs.len() {
-            return Err(ExecutorError("every row needs its state base".into()));
+    /// Checks a step's row inputs as a whole: what the spec calls for and nothing else, and
+    /// no state buffer written twice.
+    fn check_aux(&self, step: &StepInput) -> Result<(), ExecutorError> {
+        let err = |m: String| Err(ExecutorError(m));
+        let needs = self.spec.token_history > 0 || self.chain.is_some() || self.recurrent.is_some();
+        if step.aux.len() != step.seqs.len() && (needs || !step.aux.is_empty()) {
+            return err(format!(
+                "{} rows with the inputs of {}",
+                step.seqs.len(),
+                step.aux.len()
+            ));
         }
         let mut written = std::collections::HashSet::new();
-        for w in &aux.state_writes {
-            if w.row as usize >= step.seqs.len() {
-                return Err(ExecutorError(format!("a state write names row {}", w.row)));
+        for a in &step.aux {
+            if a.history.len() != self.spec.token_history as usize {
+                return err("a row needs its token history".into());
             }
-            if !written.insert(w.buffer) {
-                return Err(ExecutorError(format!(
-                    "state buffer {} written twice in a step",
-                    w.buffer
-                )));
+            if a.chain_start.is_some() != self.chain.is_some() {
+                return err("a chain row, and no other, needs its chain_start".into());
+            }
+            if a.state.is_some() != self.recurrent.is_some() {
+                return err("a row of a model with state, and no other, needs its base".into());
+            }
+            let Some(state) = &a.state else { continue };
+            if state.chunked && self.spec.chunk_grid().is_none() {
+                return err("a chunked row without a chunk grid".into());
+            }
+            for w in &state.writes {
+                if !written.insert(w.buffer) {
+                    return err(format!("state buffer {} written twice in a step", w.buffer));
+                }
             }
         }
         Ok(())
@@ -1054,20 +1050,11 @@ impl MockExecutor {
         let Some(pool) = self.recurrent.as_mut() else {
             return Ok(None);
         };
-        let writes: Vec<StateWrite> = step
-            .aux
-            .state_writes
-            .iter()
-            .filter(|w| w.row as usize == row)
-            .copied()
-            .collect();
-        let others: Vec<u32> = step
-            .aux
-            .state_rows
-            .iter()
-            .enumerate()
-            .filter(|&(i, r)| i != row && r.base != NULL_STATE)
-            .map(|(_, r)| r.base)
+        let state = step.aux[row].state.as_ref().expect("checked: a state");
+        let others: Vec<u32> = (step.aux.iter().enumerate())
+            .filter(|&(i, _)| i != row)
+            .filter_map(|(_, a)| Some(a.state.as_ref()?.base.base))
+            .filter(|&b| b != NULL_STATE)
             .collect();
         pool.begin_row(
             &cfg,
@@ -1076,8 +1063,7 @@ impl MockExecutor {
             row,
             e.context_len,
             e.num_tokens,
-            step.aux.state_rows[row],
-            writes,
+            state,
             &others,
         )
         .map(Some)
@@ -1089,10 +1075,6 @@ impl Executor for MockExecutor {
         &self.spec
     }
 
-    fn chunk_grid(&self) -> Option<u32> {
-        self.grid
-    }
-
     fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError> {
         self.steps += 1;
         if step.seqs.len() as u32 > step.bucket.max_seqs
@@ -1102,16 +1084,17 @@ impl Executor for MockExecutor {
         }
         self.buckets_used.push(step.bucket);
         self.rows_used.push(step.seqs.clone());
-        if self.grid.is_some() {
-            self.chunked_used.push(step.aux.chunked.clone());
+        if self.spec.chunk_grid().is_some() {
+            let chunked = |a: &RowAux| a.state.as_ref().is_some_and(|s| s.chunked);
+            self.chunked_used
+                .push(step.aux.iter().map(chunked).collect());
         }
         for m in &step.maintenance {
             if self.state_maintenance(step, m)? {
                 continue;
             }
             let bs = match *m {
-                Maintenance::Copy { group, .. }
-                | Maintenance::Zero { group, .. }
+                Maintenance::Zero { group, .. }
                 | Maintenance::Encrypt { group, .. }
                 | Maintenance::Decrypt { group, .. }
                 | Maintenance::Demote { group, .. }
@@ -1143,15 +1126,6 @@ impl Executor for MockExecutor {
                         ExecutorError(format!("maintenance names key {key}, not in the step"))
                     })?;
                     self.crypt(group, block, key, &nonce, encrypt)?;
-                }
-                Maintenance::Copy { group, src, dst } => {
-                    let g = &mut self.memory[group as usize];
-                    g.copy_within(
-                        src as usize * bs..(src as usize + 1) * bs,
-                        dst as usize * bs,
-                    );
-                    let e = &mut self.encrypted[group as usize];
-                    e[dst as usize] = e[src as usize];
                 }
                 Maintenance::Demote { group, block, host } => {
                     let (g, b, h) = (group as usize, block as usize, host as usize);
@@ -1214,17 +1188,7 @@ impl Executor for MockExecutor {
             }
             self.set_table(u.slot, u.group, u.index, u.block);
         }
-        self.check_state_step(step)?;
-        let chunked_rows = match self.grid {
-            Some(_) if step.aux.chunked.len() != step.seqs.len() => {
-                return Err(ExecutorError("every row needs its method".into()));
-            }
-            None if !step.aux.chunked.is_empty() => {
-                return Err(ExecutorError("chunked rows without a chunk grid".into()));
-            }
-            _ => step.aux.chunked.clone(),
-        };
-
+        self.check_aux(step)?;
         let stride = self.spec.max_draft_tokens + 1;
         let mut out = StepOutput {
             tokens: vec![0; step.seqs.len() * stride as usize],
@@ -1248,12 +1212,7 @@ impl Executor for MockExecutor {
             // The row's tokens from `context_len - h` on: its history, its host tokens,
             // then its drafts as they are drawn; `hist(q)` is what the ids before `q` add.
             let h = self.spec.token_history as usize;
-            let mut known = step
-                .aux
-                .history_ids
-                .get(row * h..(row + 1) * h)
-                .ok_or_else(|| ExecutorError("a row without its token history".into()))?
-                .to_vec();
+            let mut known = (step.aux.get(row)).map_or_else(Vec::new, |a| a.history.clone());
             known.extend_from_slice(toks);
             let (cfg, context_len) = (self.cfg, e.context_len);
             let hist = move |known: &[u32], q: u32| {
@@ -1261,7 +1220,8 @@ impl Executor for MockExecutor {
                 history_word(&cfg, &known[i..i + h])
             };
             let mut rec = self.begin_state_row(step, row, e)?;
-            let chunked = chunked_rows.get(row).copied().unwrap_or(false);
+            let chunked =
+                (step.aux.get(row).and_then(|a| a.state.as_ref())).is_some_and(|s| s.chunked);
             if chunked && e.num_drafts > 0 {
                 return Err(ExecutorError(format!("row {row}: a chunked row drafts")));
             }
@@ -1279,8 +1239,11 @@ impl Executor for MockExecutor {
                 }
             }
             if chunked
-                && let (Some(pool), Some(rs), Some(g)) =
-                    (self.recurrent.as_mut(), rec.as_mut(), self.grid)
+                && let (Some(pool), Some(rs), Some(g)) = (
+                    self.recurrent.as_mut(),
+                    rec.as_mut(),
+                    self.spec.chunk_grid(),
+                )
             {
                 pool.chunk_row(&self.cfg, rs, toks, g)?;
             }

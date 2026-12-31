@@ -1,18 +1,212 @@
-//! The Gated DeltaNet's per-token kernels, shared by Qwen3.8, Qwen3.5 and
-//! Qwen4.
+//! The Gated DeltaNet, one token at a time, as Qwen3.8, Qwen3.5 and Qwen4 run
+//! it.
 //!
 //! The token recurrence is the definition: every token, in a prefill, a decode
 //! step or a draft check, runs the same step on the state the token before it
-//! left, so a layer's state and output depend only on the token prefix. The
-//! kernels here take a state in and leave the next one in its place; the
-//! architectures' modules compose them (their head counts, projections and
-//! output gates differ), and an executor that wants bit equality with the
-//! oracle calls them rather than reimplementing them.
+//! left, so a layer's state and output depend only on the token prefix, and a
+//! state saved after any token resumes exactly. The kernels here take a state
+//! in and leave the next one in its place; an executor that wants bit equality
+//! with the oracle calls them rather than reimplementing them.
+//!
+//! Per token, for the BF16 input `x` of the layer's mixer:
+//!
+//! 1. `mixed = x · W_qkv`, `z = x · W_z`, `b = bf16(x · W_b)`,
+//!    `a = bf16(x · W_a)`, by the architecture's module: the first two are FP8
+//!    products where the checkpoint stores them so (Qwen3.8), BF16 ones
+//!    otherwise (Qwen3.5, Qwen4).
+//! 2. [`conv_step`]: a causal depthwise convolution of width 4 over `mixed`
+//!    and the three raw rows before it (zeros before the sequence start),
+//!    then SiLU.
+//! 3. The convolved row splits into queries (key heads × key dim), keys and
+//!    values (value heads × value dim); value head `h` reads key head
+//!    `h / (value heads / key heads)`.
+//! 4. [`gates`]: `β = bf16(σ(b))` and `α = exp(-exp(A_log) · softplus(a + dt_bias))`.
+//! 5. [`l2_normalise`] queries and keys; queries are then divided by
+//!    `sqrt(key dim)` ([`scale_query`]).
+//! 6. [`recurrent_step`] per value head; the output is rounded to BF16.
+//! 7. [`gated_norm_with`] per value head with `gate(z)` ([`CoreWeights::gate`]),
+//!    then the output projection, again the module's.
+//!
+//! [`token_core`] is steps 2 to 7 without the projections; [`token_state`] the
+//! part of them that advances the state.
+
+use rayon::prelude::*;
 
 use crate::rounding::{bf16_round, exp32, pinned_sum, rsqrt32, sigmoid32, silu32, softplus32};
 
 /// The epsilon of the query and key L2 norms (inside the root).
 pub const L2_EPS: f32 = 1e-6;
+
+/// Gated DeltaNet's geometry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeltaNetSpec {
+    pub num_k_heads: usize,
+    pub num_v_heads: usize,
+    pub k_head_dim: usize,
+    pub v_head_dim: usize,
+    /// Width of the causal depthwise convolution (taps, current token last).
+    pub conv_kernel: usize,
+}
+
+impl DeltaNetSpec {
+    pub fn key_dim(&self) -> usize {
+        self.num_k_heads * self.k_head_dim
+    }
+    pub fn value_dim(&self) -> usize {
+        self.num_v_heads * self.v_head_dim
+    }
+    /// Channels of the convolution: queries, keys, values.
+    pub fn conv_dim(&self) -> usize {
+        2 * self.key_dim() + self.value_dim()
+    }
+    /// Value heads per key head; value head `h` reads key head `h / group`.
+    pub fn group(&self) -> usize {
+        self.num_v_heads / self.num_k_heads
+    }
+    /// f32 elements of one layer's recurrent state.
+    pub fn state_len(&self) -> usize {
+        self.num_v_heads * self.k_head_dim * self.v_head_dim
+    }
+}
+
+/// One layer's state between tokens.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeltaNetState {
+    /// The last `conv_kernel - 1` raw `mixed` rows (before the convolution),
+    /// oldest first, `[conv_kernel - 1, conv_dim]`. Zeros at the sequence
+    /// start.
+    pub conv: Vec<f32>,
+    /// Per value head a `[key dim, value dim]` f32 matrix `S`, row-major:
+    /// `S[h][i][j]` at `(h · key_dim + i) · value_dim + j`.
+    pub recurrent: Vec<f32>,
+}
+
+impl DeltaNetState {
+    pub fn new(spec: &DeltaNetSpec) -> Self {
+        DeltaNetState {
+            conv: vec![0.0; (spec.conv_kernel - 1) * spec.conv_dim()],
+            recurrent: vec![0.0; spec.state_len()],
+        }
+    }
+}
+
+/// What [`token_core`] reads of one layer.
+pub struct CoreWeights<'a> {
+    /// `[conv_dim, conv_kernel]`.
+    pub conv: &'a [f32],
+    pub a_log: &'a [f32],
+    pub dt_bias: &'a [f32],
+    /// The gated norm's plain weight, `[value head dim]`, and its epsilon.
+    pub norm: &'a [f32],
+    pub eps: f32,
+    /// The output gate's activation: SiLU (Qwen3.8, Qwen3.5) or sigmoid (Qwen4).
+    pub gate: fn(f32) -> f32,
+}
+
+/// The per-token part of the mixer, after the projections and before the
+/// output projection: from `mixed`, `z`, `a` and `b` of one token to the
+/// gated-norm output (`[value heads · value dim]`), advancing `state`.
+pub fn token_core(
+    spec: &DeltaNetSpec,
+    state: &mut DeltaNetState,
+    mixed: &[f32],
+    z: &[f32],
+    a: &[f32],
+    b: &[f32],
+    w: &CoreWeights<'_>,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; spec.value_dim()];
+    token_step(spec, state, mixed, a, b, w, Some((z, &mut out)));
+    out
+}
+
+/// [`token_core`]'s advance of `state` alone, for a position whose output is not
+/// needed (a fold over kept inputs): the same operations on the state, with the
+/// queries, the output and the gated norm left out. `state` ends as
+/// [`token_core`] leaves it, bit for bit.
+pub fn token_state(
+    spec: &DeltaNetSpec,
+    state: &mut DeltaNetState,
+    mixed: &[f32],
+    a: &[f32],
+    b: &[f32],
+    w: &CoreWeights<'_>,
+) {
+    token_step(spec, state, mixed, a, b, w, None);
+}
+
+/// One token through the convolution and the recurrence, and, with `output`
+/// (`z` and the destination), the recurrence's output and the gated norm.
+fn token_step(
+    spec: &DeltaNetSpec,
+    state: &mut DeltaNetState,
+    mixed: &[f32],
+    a: &[f32],
+    b: &[f32],
+    w: &CoreWeights<'_>,
+    output: Option<(&[f32], &mut [f32])>,
+) {
+    let cd = spec.conv_dim();
+    assert_eq!(mixed.len(), cd);
+    let mut c = vec![0.0f32; cd];
+    conv_step(&mut state.conv, mixed, w.conv, &mut c);
+    let (kd, vd) = (spec.k_head_dim, spec.v_head_dim);
+    let key_dim = spec.key_dim();
+    let mut k = c[key_dim..2 * key_dim].to_vec();
+    for kh in k.chunks_exact_mut(kd) {
+        l2_normalise(kh);
+    }
+    let v = &c[2 * key_dim..];
+    let group = spec.group();
+    let update = |h: usize, s: &mut [f32]| {
+        let kh = h / group;
+        let (beta, alpha) = gates(a[h], b[h], w.a_log[h], w.dt_bias[h]);
+        recurrent_update(
+            s,
+            &k[kh * kd..(kh + 1) * kd],
+            &v[h * vd..(h + 1) * vd],
+            alpha,
+            beta,
+        );
+    };
+    let Some((z, out)) = output else {
+        state
+            .recurrent
+            .par_chunks_mut(kd * vd)
+            .enumerate()
+            .for_each(|(h, s)| update(h, s));
+        return;
+    };
+    assert_eq!(out.len(), spec.value_dim());
+    let mut q = c[..key_dim].to_vec();
+    for qh in q.chunks_exact_mut(kd) {
+        l2_normalise(qh);
+        scale_query(qh);
+    }
+    state
+        .recurrent
+        .par_chunks_mut(kd * vd)
+        .zip(out.par_chunks_mut(vd))
+        .enumerate()
+        .for_each(|(h, (s, o))| {
+            let kh = h / group;
+            let (beta, alpha) = gates(a[h], b[h], w.a_log[h], w.dt_bias[h]);
+            let mut raw = vec![0.0f32; vd];
+            recurrent_step(
+                s,
+                &q[kh * kd..(kh + 1) * kd],
+                &k[kh * kd..(kh + 1) * kd],
+                &v[h * vd..(h + 1) * vd],
+                alpha,
+                beta,
+                &mut raw,
+            );
+            for r in raw.iter_mut() {
+                *r = bf16_round(*r);
+            }
+            gated_norm_with(&raw, &z[h * vd..(h + 1) * vd], w.norm, w.eps, w.gate, o);
+        });
+}
 
 /// The causal depthwise convolution for one token, then SiLU.
 ///
@@ -354,6 +548,48 @@ mod tests {
 
     /// `token_state` leaves the state `token_core` leaves, bit for bit, over a
     /// run of tokens from a non-trivial state.
+    #[test]
+    fn token_state_advances_as_token_core_does() {
+        let spec = DeltaNetSpec {
+            num_k_heads: 2,
+            num_v_heads: 4,
+            k_head_dim: 16,
+            v_head_dim: 8,
+            conv_kernel: 4,
+        };
+        let val = |i: usize, m: usize| bf16_round(((i * 37 + m * 11) % 23) as f32 / 23.0 - 0.5);
+        let cd = spec.conv_dim();
+        let conv: Vec<f32> = (0..cd * spec.conv_kernel).map(|i| val(i, 1)).collect();
+        let a_log: Vec<f32> = (0..spec.num_v_heads).map(|i| 0.3 * i as f32).collect();
+        let dt_bias: Vec<f32> = (0..spec.num_v_heads).map(|i| val(i, 2)).collect();
+        let norm: Vec<f32> = (0..spec.v_head_dim)
+            .map(|i| 0.9 + 0.01 * i as f32)
+            .collect();
+        let w = CoreWeights {
+            conv: &conv,
+            a_log: &a_log,
+            dt_bias: &dt_bias,
+            norm: &norm,
+            eps: 1e-6,
+            gate: silu32,
+        };
+        let (mut full, mut state_only) = (DeltaNetState::new(&spec), DeltaNetState::new(&spec));
+        for t in 0..12 {
+            let mixed: Vec<f32> = (0..cd).map(|i| val(i, 3 + t)).collect();
+            let z: Vec<f32> = (0..spec.value_dim()).map(|i| val(i, 5 + t)).collect();
+            let a: Vec<f32> = (0..spec.num_v_heads).map(|i| val(i, 7 + t)).collect();
+            let b: Vec<f32> = (0..spec.num_v_heads).map(|i| val(i, 9 + t)).collect();
+            token_core(&spec, &mut full, &mixed, &z, &a, &b, &w);
+            token_state(&spec, &mut state_only, &mixed, &a, &b, &w);
+            let bits = |s: &DeltaNetState| {
+                (s.conv.iter().chain(&s.recurrent))
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(bits(&full), bits(&state_only), "after token {t}");
+        }
+        assert!(full.recurrent.iter().any(|v| *v != 0.0));
+    }
 
     #[test]
     fn a_decay_of_one_and_beta_of_one_writes_the_value() {

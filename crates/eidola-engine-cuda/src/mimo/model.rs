@@ -18,7 +18,7 @@
 use crate::module::KernelDir;
 use cudarc::driver::CudaSlice;
 use eidola_engine::spec::NULL_BLOCK;
-use eidola_engine_model::mimo::ModelConfig;
+use eidola_engine_model::mimo::MimoConfig;
 use eidola_engine_model::mimo::attention::rope_cos_sin;
 use eidola_engine_model::mimo::config::{AttentionSpec, FfnKind};
 use eidola_engine_model::safetensors::WeightSet;
@@ -245,7 +245,7 @@ impl ScratchSizes {
     /// (`[tokens, 2 × hidden]` BF16, assembled in the quantized activations'
     /// buffer) size the dense buffers too.
     pub(crate) fn new(
-        c: &ModelConfig,
+        c: &MimoConfig,
         groups: usize,
         qkv_cols: usize,
         max_tokens: usize,
@@ -543,7 +543,7 @@ impl GpuModel {
         &self.layer_kv
     }
 
-    pub fn config(&self) -> &ModelConfig {
+    pub fn config(&self) -> &MimoConfig {
         &self.weights.config
     }
 
@@ -1256,7 +1256,7 @@ unsafe fn layer(
     k: &Kernels,
     sc: &mut Scratch,
     rope: &[(f32, CudaSlice<f32>)],
-    c: &ModelConfig,
+    c: &MimoConfig,
     t: usize,
     positions: u64,
     lw: &LayerParts<'_>,
@@ -1592,7 +1592,7 @@ pub fn rope_table(spec: &AttentionSpec, max_len: usize) -> Vec<f32> {
 /// Group target layers by (attention kind, KV shape), in the canonical
 /// order: global groups before sliding ones, each kind in first-layer order.
 /// The order is the configuration's, not the layer selection's.
-pub fn group_layers(config: &ModelConfig) -> (Vec<AttentionSpec>, Vec<LayerKv>) {
+pub fn group_layers(config: &MimoConfig) -> (Vec<AttentionSpec>, Vec<LayerKv>) {
     let same = |k: &AttentionSpec, a: &AttentionSpec| {
         k.kind == a.kind
             && k.num_kv_heads == a.num_kv_heads
@@ -1657,7 +1657,7 @@ pub fn group_geometry(
 }
 
 /// The checkpoint's configuration, whole or with `keep_layers` of its layers.
-pub fn read_config(store: &WeightSet, keep_layers: Option<&[usize]>) -> Result<ModelConfig> {
+pub fn read_config(store: &WeightSet, keep_layers: Option<&[usize]>) -> Result<MimoConfig> {
     let mut config =
         eidola_engine_model::mimo::config_of(store).map_err(|e| CudaError::new(e.to_string()))?;
     if let Some(keep) = keep_layers {
@@ -1674,12 +1674,12 @@ mod tests {
     use super::*;
     use eidola_engine_model::mimo::config::AttentionKind;
 
-    fn flash(keep: &[usize]) -> ModelConfig {
+    fn flash(keep: &[usize]) -> MimoConfig {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../eidola-engine-model/tests/data/flash-mopd.config.json"
         );
-        ModelConfig::from_file(std::path::Path::new(path))
+        MimoConfig::from_file(std::path::Path::new(path))
             .unwrap()
             .truncated(keep)
             .unwrap()

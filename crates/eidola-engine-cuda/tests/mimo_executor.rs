@@ -135,45 +135,29 @@ fn seam_contract_on_the_truncated_checkpoint() {
         assert!(ex.block_is_zero(g, 4).unwrap());
     }
 
-    // Copy blocks 1 and 2 (positions 0..32) to 5 and 6, then zero block 3:
-    // the copies are exact, the zero touches only its block.
+    // Resume in slot 1 at the block boundary 32 from blocks 1 and 2, which slot 0 maps
+    // too, as block 3 is zeroed: re-run positions 32..40 there and compare with slot 0's
+    // prefill.
     let before: Vec<Vec<u16>> = (0..2)
         .map(|g| ex.kv().read_block(ex.gpu(), g, 1).unwrap())
         .collect();
-    let copies = (0..2)
-        .flat_map(|group| {
-            [
-                Maintenance::Copy {
-                    group,
-                    src: 1,
-                    dst: 5,
-                },
-                Maintenance::Copy {
-                    group,
-                    src: 2,
-                    dst: 6,
-                },
-            ]
-        })
-        .chain((0..2).map(|group| Maintenance::Zero { group, block: 3 }))
+    let zeros = (0..2)
+        .map(|group| Maintenance::Zero { group, block: 3 })
         .collect();
-    // Resume in slot 1 at the block boundary 32 from the copies, and keep
-    // going in slot 0 is no longer possible (its block 3 is gone): instead
-    // re-run positions 32..40 in slot 1 and compare with slot 0's prefill.
     let resumed = ex
         .execute(&step(
             vec![row(1, 0, 32, 8, true)],
             prompt[32..].to_vec(),
-            copies,
-            [map(1, 0, &[5, 6]), map(1, 2, &[7])].concat(),
+            zeros,
+            [map(1, 0, &[1, 2]), map(1, 2, &[7])].concat(),
         ))
         .unwrap();
     for g in 0..2 {
         assert!(ex.block_is_zero(g, 3).unwrap(), "zero really zeroes");
         assert_eq!(
-            ex.kv().read_block(ex.gpu(), g as usize, 5).unwrap(),
+            ex.kv().read_block(ex.gpu(), g as usize, 1).unwrap(),
             before[g as usize],
-            "copy really copies"
+            "a shared block is only read"
         );
         assert!(
             !ex.block_is_zero(g, 2).unwrap(),
@@ -182,7 +166,7 @@ fn seam_contract_on_the_truncated_checkpoint() {
     }
     let a = &out.logits.as_ref().unwrap()[0][0];
     let b = &resumed.logits.as_ref().unwrap()[0][0];
-    // One 40-token prefill against a resume at 32 from copied blocks: the
+    // One 40-token prefill against a resume at 32 from shared blocks: the
     // same bits at position 39.
     assert!(
         a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),

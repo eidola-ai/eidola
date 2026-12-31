@@ -1,8 +1,9 @@
 //! Rounding points and deterministic transcendentals for the forwards that
-//! keep the released models' BF16 activations (Qwen3.8, Qwen3.5 and Qwen4).
+//! keep the released models' BF16 activations (DeepSeek-V4.1, Qwen3.8,
+//! Qwen3.5 and Qwen4).
 //!
-//! The released models keep activations in BF16 and quantise them to FP8 at
-//! run time; every such rounding is an explicit function here. Transcendentals
+//! The released models keep activations in BF16 and quantise them to FP8 or
+//! FP4 at run time; every such rounding is an explicit function here. Transcendentals
 //! are built from correctly rounded `+ - * /` and `sqrt` alone (never the
 //! platform `exp`, `log`, `sin` or `cos`, whose last bit differs between C
 //! libraries), so every IEEE host, and a device kernel that fuses no
@@ -44,7 +45,7 @@ const E4M3_POSITIVE: [f32; 127] = {
 /// `+0` whatever its sign and payload: which NaN an invalid operation returns
 /// differs between processors, and a cast may not carry that into a code.
 #[inline]
-fn round_to_codes(v: f32, table: &[f32]) -> f32 {
+pub(crate) fn round_to_codes(v: f32, table: &[f32]) -> f32 {
     if v.is_nan() {
         return 0.0;
     }

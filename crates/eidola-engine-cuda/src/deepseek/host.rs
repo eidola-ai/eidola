@@ -18,13 +18,13 @@ use eidola_engine_model::Matrix;
 use eidola_engine_model::deepseek::attention::{candidate_mask, index_score, sparse_attend, top_k};
 use eidola_engine_model::deepseek::mhc::{self, MhcWeights, Mixes};
 use eidola_engine_model::deepseek::moe::swiglu_hidden;
-use eidola_engine_model::deepseek::numeric::{
-    bf16_round, exp32, pinned_sum, rsqrt32, sigmoid32, softplus32,
-};
 use eidola_engine_model::deepseek::quant::{act_quant, quant_fp4_e4m3, quant_fp4_pow2};
 use eidola_engine_model::deepseek::rope::{rotate, unrotate};
 use eidola_engine_model::deepseek::weights::rms;
 use eidola_engine_model::numeric::{E2M1_VALUES, e8m0_to_f32, fp8_e4m3_to_f32};
+use eidola_engine_model::rounding::{
+    bf16_round, exp32, pinned_sum, rsqrt32, sigmoid32, softplus32,
+};
 use eidola_engine_model::tensor::dot;
 
 use super::abi::*;

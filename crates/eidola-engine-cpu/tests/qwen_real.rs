@@ -13,10 +13,10 @@
 //! layer, in prefill chunks that cut the prompts mid-block, beside one another and again
 //! from the prefix cache; every row's logits, every drafter and chain row, every draw and
 //! every stored recurrent state are checked against the model crate's dense forward bit
-//! for bit (`qwen_common::Harness::check_all`), and each output against dense greedy
+//! for bit (`recurrent_common::Harness::check_all`), and each output against dense greedy
 //! generation.
 
-mod qwen_common;
+mod recurrent_common;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -28,7 +28,7 @@ use eidola_engine::spec::Bucket;
 use eidola_engine_cpu::qwen::QwenCpuExecutorConfig;
 use eidola_engine_model::WeightSet;
 use eidola_engine_model::qwen::{QwenModel, QwenWeights, config_of};
-use qwen_common::*;
+use recurrent_common::*;
 
 /// Every recorded upstream list.
 const RECORDED: [&str; 3] = [

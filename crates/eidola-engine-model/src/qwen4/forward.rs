@@ -26,13 +26,14 @@
 
 use super::attention::{AttentionState, Geometry, attention_mix};
 use super::config::{LayerKind, Qwen4Config};
-use super::deltanet::{DeltaNetState, deltanet_mix};
+use super::deltanet::deltanet_mix;
 use super::mixer::{combine, mix};
 use super::moe::{Route, moe};
 use super::ngram::{InjectWeights, NgramState, advance_context, inject, row_ids};
 use super::norm::zrms;
 use super::weights::{BlockWeights, LayerWeights, Qwen4Weights};
 use crate::attention::inv_freq_of;
+use crate::deltanet::DeltaNetState;
 use crate::error::{Error, Result};
 use crate::linear::linear_bf16_rows;
 use crate::rounding::bf16_round;
@@ -147,7 +148,8 @@ impl Qwen4Model {
         }
     }
 
-    fn geometry(&self) -> Geometry<'_> {
+    /// What the attention kernels read beside a layer's weights.
+    pub fn geometry(&self) -> Geometry<'_> {
         let c = self.config();
         Geometry {
             attention: &c.attention,

@@ -8,7 +8,7 @@ mod qwen_common;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use eidola_engine::executor::{
-    Executor, Maintenance, SeqEntry, StateRow, StateWrite, StepAux, StepInput, TableUpdate,
+    Executor, Maintenance, RowAux, RowState, SeqEntry, StateRow, StateWrite, StepInput, TableUpdate,
 };
 use eidola_engine::kv_cipher::KvNonce;
 use eidola_engine::sampling::SamplingParams;
@@ -42,7 +42,7 @@ fn rowless(ex: &Ex, maintenance: Vec<Maintenance>) -> StepInput {
         token_ids: Vec::new(),
         positions: Vec::new(),
         return_logits: false,
-        aux: StepAux::default(),
+        aux: Vec::new(),
     }
 }
 
@@ -80,17 +80,19 @@ fn prefill(ex: &Ex, slot: u32, tokens: &[u32], first: u32, write: Option<u32>) -
     }];
     step.token_ids = tokens.to_vec();
     step.positions = (0..n).collect();
-    step.aux.state_rows = vec![StateRow {
-        base: NULL_STATE,
-        base_len: 0,
+    step.aux = vec![RowAux {
+        state: Some(RowState {
+            base: StateRow {
+                base: NULL_STATE,
+                base_len: 0,
+            },
+            writes: (write.iter())
+                .map(|&buffer| StateWrite { len: n, buffer })
+                .collect(),
+            chunked: false,
+        }),
+        ..Default::default()
     }];
-    if let Some(buffer) = write {
-        step.aux.state_writes = vec![StateWrite {
-            row: 0,
-            len: n,
-            buffer,
-        }];
-    }
     step
 }
 

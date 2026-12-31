@@ -4,7 +4,7 @@
 use super::attention::top_k;
 use super::config::DsMoeSpec;
 use super::linear::{Fp4Linear, Fp8Linear, lin4, lin8};
-use super::numeric::{bf16_round, silu32, softplus32};
+use crate::rounding::{bf16_round, silu32, softplus32};
 use crate::tensor::{Matrix, dot};
 
 /// The experts one token goes through, in selection order (best first).

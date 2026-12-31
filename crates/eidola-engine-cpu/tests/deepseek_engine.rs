@@ -34,6 +34,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use eidola_engine::engine::Request;
+use eidola_engine::kv::Prefix;
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine_cpu::deepseek::{DsDenseOracle, DsRowRecord};
 
@@ -162,7 +163,7 @@ fn hits_resume_at_regeneration_continuation_and_branch_points() {
 
         // A required prefix: exactly the hit is admitted; one token more is refused
         // before anything is mapped, decrypted or computed.
-        let looked = h.eng.kv().lookup(&salt(2), &second, h.now);
+        let looked = h.eng.kv().lookup(Prefix::plain(&salt(2), &second), h.now);
         assert_eq!(looked, 224, "its own regeneration point");
         let before = (format!("{:?}", h.eng.kv()), h.eng.executor().steps());
         h.submit(requiring(9, second.clone(), keyed(2), looked + 1));

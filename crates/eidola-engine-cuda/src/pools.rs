@@ -409,17 +409,6 @@ pub(crate) fn maintain<E: Maintained>(e: &mut E, step: &StepInput) -> Result<()>
         match *m {
             Maintenance::SaveState { slot, len, buffer } => e.save_state(slot, len, buffer)?,
             Maintenance::ResetSlot { slot } => e.reset_slot(slot)?,
-            Maintenance::Copy { group, src, dst } => {
-                let (dev, p) = e.parts();
-                assert_ne!(group, p.state_pool(), "a copy names the state pool");
-                let (s, d) = (p.block_ranges(group, src), p.block_ranges(group, dst));
-                for ((sa, n), (da, _)) in s.into_iter().zip(d) {
-                    // SAFETY: two distinct blocks of one pool.
-                    unsafe { dev.copy(da, sa, n)? };
-                }
-                p.kv_encrypted[group as usize][dst as usize] =
-                    p.kv_encrypted[group as usize][src as usize];
-            }
             Maintenance::Zero { group, block } => {
                 let (dev, p) = e.parts();
                 p.zero_block(dev, group, block)?

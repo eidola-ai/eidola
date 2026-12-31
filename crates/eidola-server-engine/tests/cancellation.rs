@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use eidola_engine::engine::SchedulerConfig;
 use eidola_engine::executor::{Executor, ExecutorError, StepInput, StepOutput};
-use eidola_engine::mock::{MockConfig, MockExecutor, mimo_like_spec};
+use eidola_engine::mock::{Geometry, MockConfig, MockExecutor, mimo_like_spec};
 use eidola_engine::secret::SaltDeriver;
 use eidola_engine::spec::ModelSpec;
 use eidola_server_engine::auth::CallerTokens;
@@ -52,7 +52,14 @@ async fn node(max_seqs: u32, slots: usize, write_stall: Duration) -> common::Tes
     std::mem::forget(stopped_rx);
     let model = common::loaded();
     let vocab = model.tokenizer().vocab_size() as u32;
-    let spec = mimo_like_spec(vocab, 16, 128, 128, 256, 4, 0);
+    let spec = mimo_like_spec(
+        Geometry::default()
+            .vocab(vocab)
+            .block_size(16)
+            .num_blocks(256),
+        128,
+        128,
+    );
     let engine = worker::spawn(
         move || Ok(Slow(MockExecutor::new(spec, MockConfig::default()))),
         SchedulerConfig {

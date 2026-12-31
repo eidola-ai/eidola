@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use eidola_engine_model::Error;
-use eidola_engine_model::mimo::config::{AttentionKind, FfnKind, ModelConfig};
+use eidola_engine_model::mimo::config::{AttentionKind, FfnKind, MimoConfig};
 use serde_json::Value;
 
 fn data(name: &str) -> Value {
@@ -15,8 +15,8 @@ fn data(name: &str) -> Value {
     serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
 }
 
-fn parse(v: &Value) -> Result<ModelConfig, Error> {
-    ModelConfig::from_json_bytes(&serde_json::to_vec(v).unwrap(), "test")
+fn parse(v: &Value) -> Result<MimoConfig, Error> {
+    MimoConfig::from_json_bytes(&serde_json::to_vec(v).unwrap(), "test")
 }
 
 #[test]

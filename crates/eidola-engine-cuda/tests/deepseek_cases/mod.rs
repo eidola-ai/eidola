@@ -25,15 +25,16 @@ use eidola_engine_model::deepseek::forward::stream_mean;
 use eidola_engine_model::deepseek::linear::{Fp4Linear, Fp8Linear, lin4, lin8, linear_f32};
 use eidola_engine_model::deepseek::mhc;
 use eidola_engine_model::deepseek::moe::{route, swiglu_hidden};
-use eidola_engine_model::deepseek::numeric::{
-    bf16_round, exp32, pinned_sum, round_e2m1, round_e4m3, round_scale, rsqrt32, sigmoid32,
-};
 use eidola_engine_model::deepseek::quant::{
     act_quant, fake_quant_fp4_e4m3, fake_quant_fp4_pow2, fake_quant_fp8,
 };
+use eidola_engine_model::deepseek::quant::{round_e2m1, round_scale};
 use eidola_engine_model::deepseek::rope::{rotate, unrotate};
 use eidola_engine_model::deepseek::weights::rms;
 use eidola_engine_model::numeric::{E2M1_VALUES, e8m0_to_f32, fp8_e4m3_to_f32};
+use eidola_engine_model::rounding::{
+    bf16_round, exp32, pinned_sum, round_e4m3, rsqrt32, sigmoid32,
+};
 use eidola_engine_model::tensor::{Matrix, dot};
 
 const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;

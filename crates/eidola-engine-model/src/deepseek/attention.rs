@@ -4,8 +4,8 @@
 //!
 //! One KV vector per position serves as key and value for every head.
 
-use super::numeric::pinned_sum;
-use super::numeric::{bf16_round, exp32};
+use crate::rounding::pinned_sum;
+use crate::rounding::{bf16_round, exp32};
 use crate::tensor::dot;
 
 /// Slots per block of the online softmax.

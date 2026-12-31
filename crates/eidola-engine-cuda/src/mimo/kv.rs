@@ -395,12 +395,6 @@ enum DeviceOp {
         offset: usize,
         bytes: usize,
     },
-    Copy {
-        mem: Mem,
-        src: usize,
-        dst: usize,
-        bytes: usize,
-    },
     ResetState {
         slot: usize,
     },
@@ -467,7 +461,6 @@ impl Staged {
 /// order given only when each comes after every copy of its block.
 fn check_order(maintenance: &[Maintenance]) {
     let mut crypted = BTreeSet::new();
-    let mut copied = BTreeSet::new();
     let mut changed = BTreeSet::new();
     let mut hosts_zeroed = BTreeSet::new();
     for m in maintenance {
@@ -479,10 +472,6 @@ fn check_order(maintenance: &[Maintenance]) {
                     crypted.insert((group, block)),
                     "group {group} block {block}: encrypted or decrypted twice in one step"
                 );
-                assert!(
-                    !copied.contains(&(group, block)),
-                    "group {group} block {block}: copied and encrypted or decrypted in one step"
-                );
             }
             Maintenance::Zero { group, block } => {
                 assert!(
@@ -491,19 +480,10 @@ fn check_order(maintenance: &[Maintenance]) {
                 );
                 changed.insert((group, block));
             }
-            Maintenance::Copy { group, src, dst } => {
-                for b in [src, dst] {
-                    assert!(
-                        !crypted.contains(&(group, b)),
-                        "group {group} block {b}: copied and encrypted or decrypted in one step"
-                    );
-                    copied.insert((group, b));
-                }
-            }
             Maintenance::Demote { group, block, host } => {
                 let b = (group, block);
                 assert!(
-                    !crypted.contains(&b) && !copied.contains(&b) && !changed.contains(&b),
+                    !crypted.contains(&b) && !changed.contains(&b),
                     "group {group} block {block}: demoted after an earlier operation of the \
                      step changed it"
                 );
@@ -574,19 +554,6 @@ fn stage(
                 for r in ranges {
                     let (mem, (offset, bytes)) = (mem_of(g, r), r.bytes());
                     ops.push(DeviceOp::Zero { mem, offset, bytes });
-                }
-            }
-            Maintenance::Copy { group, src, dst } => {
-                let (g, from) = block_ranges(geometry, group, src);
-                let (_, to) = block_ranges(geometry, group, dst);
-                for (a, b) in from.into_iter().zip(to) {
-                    let ((src, bytes), (dst, _)) = (a.bytes(), b.bytes());
-                    ops.push(DeviceOp::Copy {
-                        mem: mem_of(g, a),
-                        src,
-                        dst,
-                        bytes,
-                    });
                 }
             }
             Maintenance::Encrypt {
@@ -1092,7 +1059,7 @@ impl KvStore {
                 // SAFETY: every item is a piece of one block that `stage` bounded inside
                 // its group's pool (`block_ranges` of a block id below `num_blocks`); the
                 // pools live as long as the store; the seam names a block in at most one
-                // crypt per step and `stage` refuses one also zeroed or copied, so the
+                // crypt per step and `stage` refuses one zeroed after it, so the
                 // ranges are disjoint and nothing else queued in this run touches them.
                 unsafe { cipher.apply(gpu, &mut batch)? };
                 gpu.context().bind_to_thread()?;
@@ -1103,25 +1070,6 @@ impl KvStore {
                     let base = self.mem_base(s, mem) + offset as u64;
                     // SAFETY: `stage` held the range inside the buffer.
                     unsafe { sys::cuMemsetD8Async(base, 0, bytes, s.cu_stream()) }.result()?;
-                }
-                DeviceOp::Copy {
-                    mem,
-                    src,
-                    dst,
-                    bytes,
-                } => {
-                    let base = self.mem_base(s, mem);
-                    // SAFETY: `stage` held both ranges inside the pool;
-                    // distinct blocks do not overlap.
-                    unsafe {
-                        sys::cuMemcpyDtoDAsync_v2(
-                            base + dst as u64,
-                            base + src as u64,
-                            bytes,
-                            s.cu_stream(),
-                        )
-                    }
-                    .result()?;
                 }
                 DeviceOp::ResetState { slot } => {
                     let w = self.state_width;
@@ -1176,7 +1124,7 @@ impl KvStore {
             // SAFETY: every item is a piece of one block that `stage` bounded inside
             // its group's pool (`block_ranges` of a block id below `num_blocks`); the
             // pools live as long as the store; the seam names a block in at most one
-            // crypt per step and `stage` refuses one also zeroed or copied, so the
+            // crypt per step and `stage` refuses one zeroed after it, so the
             // ranges are disjoint and nothing else queued in this run touches them.
             unsafe { cipher.apply(gpu, &mut batch)? };
         }
@@ -1513,17 +1461,9 @@ mod tests {
                 counter = next_counter(counter, words).unwrap();
             }
         }
-        let bad: [&[Maintenance]; 4] = [
+        let bad: [&[Maintenance]; 3] = [
             &[enc(0, 3, 0), enc(0, 3, 0)],
             &[enc(1, 2, 0), Maintenance::Zero { group: 1, block: 2 }],
-            &[
-                Maintenance::Copy {
-                    group: 0,
-                    src: 2,
-                    dst: 4,
-                },
-                enc(0, 4, 0),
-            ],
             &[enc(0, 3, 1)],
         ];
         for m in bad {
@@ -1762,8 +1702,7 @@ mod tests {
         );
     }
 
-    /// Zero and copy of a drafter block touch exactly its plane rows and its
-    /// tap.
+    /// Zeroing a drafter block touches exactly its plane rows and its tap.
     #[test]
     fn planar_maintenance_covers_the_whole_block() {
         let geometry = vec![geom(16, 8), drafter(16, 8)];
@@ -1776,11 +1715,6 @@ mod tests {
             0,
             &[
                 Maintenance::Zero { group: 1, block: 3 },
-                Maintenance::Copy {
-                    group: 1,
-                    src: 2,
-                    dst: 5,
-                },
                 Maintenance::Zero { group: 0, block: 3 },
             ],
             &[],
@@ -1809,27 +1743,6 @@ mod tests {
             .collect();
         assert_eq!(zeros, want);
         assert!(zeros.iter().any(|z| z.0 == Mem::Taps(1)));
-        let copies: Vec<(Mem, usize, usize, usize)> = staged
-            .ops
-            .iter()
-            .filter_map(|op| match *op {
-                DeviceOp::Copy {
-                    mem,
-                    src,
-                    dst,
-                    bytes,
-                } => Some((mem, src, dst, bytes)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(copies.len(), 7);
-        for ((mem, src, dst, bytes), (a, b)) in copies
-            .into_iter()
-            .zip(g.block_ranges(2).into_iter().zip(g.block_ranges(5)))
-        {
-            assert_eq!((mem, src, bytes), (mem_of(1, a), a.bytes().0, a.bytes().1));
-            assert_eq!(dst, b.bytes().0);
-        }
     }
 
     /// Staging computes the tables a step leads to without touching the
@@ -1870,14 +1783,7 @@ mod tests {
         // Each malformed piece, after valid ones, panics in staging.
         let malformed: [(&[Maintenance], &[TableUpdate]); 6] = [
             (&[Maintenance::Zero { group: 2, block: 1 }], &[]),
-            (
-                &[Maintenance::Copy {
-                    group: 0,
-                    src: 1,
-                    dst: 8,
-                }],
-                &[],
-            ),
+            (&[Maintenance::Zero { group: 0, block: 8 }], &[]),
             (&[Maintenance::ResetSlot { slot: 2 }], &[]),
             (&[], &[update(0, 0, 0, 1), update(0, 0, 4, 1)]),
             (&[], &[update(0, 0, 0, 1), update(0, 0, 0, 8)]),

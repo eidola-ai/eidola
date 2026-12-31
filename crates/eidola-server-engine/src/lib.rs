@@ -45,7 +45,7 @@ use eidola_engine::kv::CachePolicy;
 use eidola_engine::secret::SaltDeriver;
 use eidola_engine::spec::Bucket;
 use eidola_engine_cpu::deepseek::{DsCpuExecutor, DsCpuExecutorConfig};
-use eidola_engine_cpu::mimo::{CpuExecutor, CpuExecutorConfig, MtpHidden};
+use eidola_engine_cpu::mimo::{MimoCpuExecutor, MimoCpuExecutorConfig, MtpHidden};
 use eidola_engine_cpu::qwen::{QwenCpuExecutor, QwenCpuExecutorConfig};
 use eidola_engine_cpu::qwen4::{Qwen4CpuExecutor, Qwen4CpuExecutorConfig};
 use tokio::sync::oneshot;
@@ -284,14 +284,14 @@ pub fn boot_with_swap_list(config: Config, swaps: &std::path::Path) -> Result<No
 /// group together as the budget holds (one count for every group, as its pools have; the
 /// null block among them). 0 is none; a budget under two blocks is refused.
 fn cpu_host_blocks(
-    model: &Arc<eidola_engine_model::mimo::ReferenceModel>,
-    cfg: &CpuExecutorConfig,
+    model: &Arc<eidola_engine_model::mimo::MimoModel>,
+    cfg: &MimoCpuExecutorConfig,
     kv_host_bytes: u64,
 ) -> Result<u32, BootError> {
     if kv_host_bytes == 0 {
         return Ok(0);
     }
-    let per_block = CpuExecutor::kv_block_bytes(model, cfg).max(1);
+    let per_block = MimoCpuExecutor::kv_block_bytes(model, cfg).max(1);
     let blocks = (kv_host_bytes / per_block).min(i32::MAX as u64);
     if blocks < 2 {
         return Err(BootError(format!(
@@ -522,12 +522,12 @@ pub fn qwen4_cpu_config(
 /// executor runs any batch unpadded; every KV group `kv_blocks` blocks; the host tier's from
 /// `kv_host_bytes` ([`cpu_host_blocks`]). Refuses more drafts than the model has MTP layers.
 fn mimo_cpu_config(
-    reference: &Arc<eidola_engine_model::mimo::ReferenceModel>,
+    reference: &Arc<eidola_engine_model::mimo::MimoModel>,
     sizing: &config::Sizing,
     kv_blocks: u32,
     kv_host_bytes: u64,
     sampleable_vocab_size: u32,
-) -> Result<CpuExecutorConfig, BootError> {
+) -> Result<MimoCpuExecutorConfig, BootError> {
     let mtp_layers = reference.weights.mtp.len() as u32;
     if sizing.draft_tokens > mtp_layers {
         return Err(BootError(format!(
@@ -536,7 +536,7 @@ fn mimo_cpu_config(
             sizing.draft_tokens
         )));
     }
-    let mut exec_config = CpuExecutorConfig {
+    let mut exec_config = MimoCpuExecutorConfig {
         block_size: sizing.kv_block_size,
         num_blocks: kv_blocks,
         host_blocks: 0,
@@ -705,7 +705,7 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
                 sampleable_vocab_size,
             )?;
             let engine = worker::spawn(
-                move || Ok(CpuExecutor::new(reference, exec_config)),
+                move || Ok(MimoCpuExecutor::new(reference, exec_config)),
                 scheduler,
                 SWEEP_INTERVAL,
                 stopped_tx,

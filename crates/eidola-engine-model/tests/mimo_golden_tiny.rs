@@ -8,7 +8,7 @@ use std::sync::Arc;
 use eidola_engine_model::Matrix;
 use eidola_engine_model::compare::{compare_logits, max_abs_diff};
 use eidola_engine_model::mimo::{
-    ForwardOptions, LoadOptions, LogitsAt, ModelConfig, ModelWeights, ReferenceModel,
+    ForwardOptions, LoadOptions, LogitsAt, MimoConfig, MimoModel, ModelWeights,
 };
 use eidola_engine_model::safetensors::WeightSet;
 
@@ -37,11 +37,11 @@ impl Golden {
     }
 }
 
-fn model(opts: &LoadOptions) -> ReferenceModel {
+fn model(opts: &LoadOptions) -> MimoModel {
     let dir = fixture();
-    let config = ModelConfig::from_file(&dir.join("config.json")).unwrap();
+    let config = MimoConfig::from_file(&dir.join("config.json")).unwrap();
     let store = Arc::new(WeightSet::open_files(&[dir.join("model.safetensors")]).unwrap());
-    ReferenceModel::new(ModelWeights::load(store, config, opts).unwrap())
+    MimoModel::new(ModelWeights::load(store, config, opts).unwrap())
 }
 
 /// Element-wise agreement relative to the reference's scale. Both sides are
@@ -175,12 +175,12 @@ fn prefix_rows_are_bit_identical() {
 #[test]
 fn truncated_model_keeps_layer_types() {
     let dir = fixture();
-    let config = ModelConfig::from_file(&dir.join("config.json")).unwrap();
+    let config = MimoConfig::from_file(&dir.join("config.json")).unwrap();
     let t = config.truncated(&[0, 3]).unwrap();
     assert_eq!(t.num_layers(), 2);
     assert_eq!(t.global_layer_indices(), vec![0, 3]);
     let store = Arc::new(WeightSet::open_files(&[dir.join("model.safetensors")]).unwrap());
-    let m = ReferenceModel::new(ModelWeights::load(store, t, &LoadOptions::default()).unwrap());
+    let m = MimoModel::new(ModelWeights::load(store, t, &LoadOptions::default()).unwrap());
     let out = m.forward(&[1, 2, 3], &ForwardOptions::default()).unwrap();
     assert_eq!(out.logits.rows, 3);
 }
@@ -230,7 +230,7 @@ fn integrity_manifest_covers_config_and_index() {
     let config = eidola_engine_model::mimo::config_of(&store).unwrap();
     assert_eq!(
         config.num_layers(),
-        ModelConfig::from_file(&src.join("config.json"))
+        MimoConfig::from_file(&src.join("config.json"))
             .unwrap()
             .num_layers()
     );

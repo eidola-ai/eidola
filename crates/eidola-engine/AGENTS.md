@@ -14,7 +14,7 @@ Serving core of Eidola's inference engine: executor seam, paged KV, salted prefi
 - GPU samplers must be Eidola kernels — never FlashInfer Philox.
 - `ModelSpec::sampleable_vocab_size` wraps rows in `Logits`; padded ids cannot be sampled or submitted.
 - *MiMo (`All`):* blocks depend only on covered tokens; MTP rows index by consumed token with boundary taps.
-- *DeepSeek (`Chain`):* decoder/drafter windows run only the causal triangle from `StepAux::chain_start`.
+- *DeepSeek (`Chain`):* decoder/drafter windows run only the causal triangle from `RowAux::chain_start`.
 - *Qwen (`StateSpec`):* boundary state buffers + per-slot tail (`block_size - 1 + k`); drafts never write stored states; `SaveState` precedes `ResetSlot`.
 - *Qwen4:* the same seam; its state's parts (`StateGroupSpec`s) share one buffer image, and its n-gram context is `token_history` (never in a snapshot).
 

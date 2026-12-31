@@ -13,9 +13,11 @@
 use std::sync::Arc;
 
 use super::config::{LayerKind, QwenConfig};
-use super::linear::{Bf16Matrix, Linear};
-use super::numeric::bf16_round_slice;
+use super::linear::Linear;
+use crate::deltanet::CoreWeights;
 use crate::error::{Error, Result};
+use crate::linear::Bf16Matrix;
+use crate::rounding::{bf16_round_slice, silu32};
 use crate::safetensors::{Dtype, WeightSet};
 use crate::tensor::Matrix;
 
@@ -45,6 +47,20 @@ pub struct DeltaNetWeights {
     /// The gated norm's plain weight, `[value head dim]`.
     pub norm: Vec<f32>,
     pub out_proj: Linear,
+}
+
+impl DeltaNetWeights {
+    /// What the per-token core reads, with the norm's epsilon.
+    pub fn core(&self, eps: f32) -> CoreWeights<'_> {
+        CoreWeights {
+            conv: &self.conv,
+            a_log: &self.a_log,
+            dt_bias: &self.dt_bias,
+            norm: &self.norm,
+            eps,
+            gate: silu32,
+        }
+    }
 }
 
 pub struct AttentionWeights {

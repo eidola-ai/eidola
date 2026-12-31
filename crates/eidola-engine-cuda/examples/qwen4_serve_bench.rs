@@ -405,7 +405,7 @@ struct ExerciseStats {
     hybrid_mixed_steps: u64,
 }
 
-/// Thin executor wrapper that forwards `chunk_grid` and counts chunked prompt rows and
+/// Thin executor wrapper that counts chunked prompt rows and
 /// mixed (chunked + serial) steps without altering execution.
 struct ObservedExecutor<E> {
     inner: E,
@@ -426,17 +426,13 @@ impl<E: Executor> Executor for ObservedExecutor<E> {
         self.inner.spec()
     }
 
-    fn chunk_grid(&self) -> Option<u32> {
-        self.inner.chunk_grid()
-    }
-
     fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError> {
         if !step.seqs.is_empty() {
             let mut rows = 0u64;
             let mut tokens = 0u64;
             let mut has_serial = false;
-            for (i, e) in step.seqs.iter().enumerate() {
-                if step.aux.chunked.get(i).copied().unwrap_or(false) {
+            for (e, a) in step.seqs.iter().zip(&step.aux) {
+                if a.state.as_ref().is_some_and(|s| s.chunked) {
                     rows += 1;
                     tokens += u64::from(e.num_tokens);
                 } else {
@@ -673,7 +669,7 @@ fn serve<E: Executor>(
         // Counts submitted mixed steps with overlap enabled. Only a device trace
         // can show whether the two streams actually overlapped.
         let dn_overlap_eligible_steps = if b.dn_overlap { hybrid_mixed_steps } else { 0 };
-        let chunk_grid = eng.executor().chunk_grid();
+        let chunk_grid = eng.executor().spec().chunk_grid();
         // Hash complete streams in conversation/turn order outside the timed region.
         let mut ordered: Vec<&Live> = done.iter().collect();
         ordered.sort_unstable_by_key(|l| (l.conv, l.turn));
@@ -1579,11 +1575,14 @@ mod tests {
     }
 
     #[test]
-    fn observed_executor_forwards_chunk_grid_and_counts_exercise() {
-        use eidola_engine::mock::{MockConfig, MockExecutor, qwen4_like_spec};
+    fn observed_executor_counts_exercise() {
+        use eidola_engine::mock::{Geometry, MockConfig, MockExecutor, qwen4_like_spec};
 
         let run = |grid: Option<u32>| -> ExerciseStats {
-            let mut spec = qwen4_like_spec(64, 16, 128, 16, 4, 0);
+            let mut spec = qwen4_like_spec(
+                Geometry::default().vocab(64).block_size(16).num_blocks(128),
+                16,
+            );
             spec.max_model_len = 512;
             spec.buckets = vec![Bucket {
                 max_seqs: 4,
@@ -1594,7 +1593,7 @@ mod tests {
                 mock = mock.with_chunk_grid(g);
             }
             let obs = ObservedExecutor::new(mock);
-            assert_eq!(obs.chunk_grid(), grid);
+            assert_eq!(obs.spec().chunk_grid(), grid);
             let mut eng = Engine::new(
                 obs,
                 SchedulerConfig {

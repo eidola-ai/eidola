@@ -12,8 +12,8 @@ use super::engram::{EngramTable, EngramWeights, MappedEngramTable};
 use super::linear::{Fp4Linear, Fp8Linear};
 use super::mhc::MhcWeights;
 use super::moe::{Fp4Expert, Fp8Expert};
-use super::numeric::bf16_round;
 use crate::error::{Error, Result};
+use crate::rounding::bf16_round;
 use crate::safetensors::{Dtype, WeightSet};
 use crate::tensor::Matrix;
 

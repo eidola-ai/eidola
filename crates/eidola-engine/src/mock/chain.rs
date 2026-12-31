@@ -380,19 +380,15 @@ impl MockExecutor {
     ) -> Result<(Vec<u32>, Vec<Vec<f32>>), ExecutorError> {
         let s = self.chain.expect("chain model");
         let h = s.history as usize;
-        let Some(&chain_start) = step.aux.chain_start.get(row) else {
-            return Err(ExecutorError("a chain row needs its chain_start".into()));
-        };
-        let Some(history) = step.aux.history_ids.get(row * h..(row + 1) * h) else {
-            return Err(ExecutorError("a row needs its token history".into()));
-        };
+        let aux = &step.aux[row];
+        let chain_start = aux.chain_start.expect("checked: a chain row's start");
         if e.sample && e.num_tokens == 1 && chain_start != e.context_len {
             return Err(ExecutorError(
                 "a decode row runs every chain layer at every position".into(),
             ));
         }
         // The ids from `context_len - h` on: history, host tokens, then drafts.
-        let mut known = history.to_vec();
+        let mut known = aux.history.clone();
         known.extend_from_slice(
             &step.token_ids[e.token_start as usize..(e.token_start + e.num_tokens) as usize],
         );

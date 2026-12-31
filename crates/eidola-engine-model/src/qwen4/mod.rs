@@ -31,18 +31,12 @@ pub use forward::{
 };
 pub use weights::Qwen4Weights;
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::safetensors::WeightSet;
 
 /// The configuration a weight directory's `config.json` describes.
 pub fn config_of(store: &WeightSet) -> Result<Qwen4Config> {
-    let bytes = store
-        .semantic_file("config.json")
-        .ok_or_else(|| Error::Safetensors {
-            path: store.dir().join("config.json"),
-            reason: "no config.json was read with these weights".into(),
-        })?;
-    Qwen4Config::from_json_bytes(bytes, "config.json")
+    Qwen4Config::from_json_bytes(store.config_json()?, "config.json")
 }
 
 /// Open `config.json` and every safetensors file in `dir`. `configure` may

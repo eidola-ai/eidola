@@ -12,21 +12,21 @@
 //! draft for position `p + 1 + i` is depth `i`'s prediction at slot `p + i`.
 
 use eidola_engine::sampling::{self, Logits, SamplingParams};
-use eidola_engine_model::mimo::{ForwardOptions, LogitsAt, ReferenceModel};
+use eidola_engine_model::mimo::{ForwardOptions, LogitsAt, MimoModel};
 use eidola_engine_model::{Matrix, Result};
 
 use crate::mimo::executor::MtpHidden;
 
 /// Dense logits and drafter outputs for one token sequence.
 #[derive(Debug)]
-pub struct DenseRun {
+pub struct MimoDenseRun {
     /// Target logits at every position.
     pub logits: Matrix,
     /// Per depth: logits for slots `d + 1 ..` (row `i` is slot `d + 1 + i`).
     pub drafter_logits: Vec<Matrix>,
 }
 
-impl DenseRun {
+impl MimoDenseRun {
     /// Target logits at `pos`.
     pub fn target(&self, pos: u32) -> &[f32] {
         self.logits.row(pos as usize)
@@ -42,9 +42,9 @@ impl DenseRun {
 
 /// The dense oracle over a model and a drafter configuration.
 #[derive(Clone, Copy)]
-pub struct DenseOracle<'a> {
+pub struct MimoDenseOracle<'a> {
     /// The model.
-    pub model: &'a ReferenceModel,
+    pub model: &'a MimoModel,
     /// MTP layer per depth.
     pub mtp_depths: &'a [usize],
     /// Hidden-state chaining.
@@ -53,9 +53,9 @@ pub struct DenseOracle<'a> {
     pub sampleable_vocab_size: u32,
 }
 
-impl DenseOracle<'_> {
+impl MimoDenseOracle<'_> {
     /// Target logits at every position of `tokens` and every drafter row.
-    pub fn run(&self, tokens: &[u32]) -> Result<DenseRun> {
+    pub fn run(&self, tokens: &[u32]) -> Result<MimoDenseRun> {
         let fwd = self.model.forward(
             tokens,
             &ForwardOptions {
@@ -85,7 +85,7 @@ impl DenseOracle<'_> {
                 .mtp_forward(layer, &toks, &prev, &anchors, &LogitsAt::All)?;
             drafter_logits.push(out.logits);
         }
-        Ok(DenseRun {
+        Ok(MimoDenseRun {
             logits: fwd.logits,
             drafter_logits,
         })
@@ -96,7 +96,7 @@ impl DenseOracle<'_> {
 /// exactly, with or without drafting. One dense forward per generated token, so
 /// keep it to short checks; [`check_generation`] verifies a finished output with one.
 pub fn dense_generate(
-    model: &ReferenceModel,
+    model: &MimoModel,
     sampleable_vocab_size: u32,
     prompt: &[u32],
     params: &SamplingParams,
@@ -130,7 +130,7 @@ pub fn dense_generate(
 /// prefix), given the dense logits over `prompt ++ output`. Returns the first position
 /// that disagrees.
 pub fn check_generation(
-    dense: &DenseRun,
+    dense: &MimoDenseRun,
     sampleable_vocab_size: u32,
     prompt_len: usize,
     output: &[u32],

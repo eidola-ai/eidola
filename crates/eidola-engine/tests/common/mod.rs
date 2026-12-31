@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use eidola_engine::engine::{CacheScope, Engine, FinishReason, Request, SchedulerConfig};
 use eidola_engine::kv::CachePolicy;
-use eidola_engine::mock::{MockConfig, MockExecutor, mimo_like_spec, reference_generate};
+use eidola_engine::mock::{Geometry, MockConfig, MockExecutor, mimo_like_spec, reference_generate};
 use eidola_engine::sampling::{SamplingParams, mix64};
 use eidola_engine::secret::{BootKey, CacheKey, Lineage, SaltDeriver};
 use eidola_engine::spec::ModelSpec;
@@ -252,5 +252,9 @@ pub fn sched(speculative: bool) -> SchedulerConfig {
 
 /// vocab 32, block 4, SWA window 6, drafter window 10, `blocks` per group, 32 slots, k = 3.
 pub fn small_spec(blocks: u32) -> ModelSpec {
-    mimo_like_spec(32, 4, 6, 10, blocks, 32, 3)
+    mimo_like_spec(
+        Geometry::default().num_blocks(blocks).slots(32).drafts(3),
+        6,
+        10,
+    )
 }

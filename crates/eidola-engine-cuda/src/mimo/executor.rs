@@ -277,7 +277,7 @@ pub fn split_partial_rows(last: Bucket, draft_tokens: u32, max_model_len: u32) -
 
 /// What [`CudaExecutor::new`] builds from, once every host-side check passed.
 struct Plan {
-    config: eidola_engine_model::mimo::ModelConfig,
+    config: eidola_engine_model::mimo::MimoConfig,
     layer_kv: Vec<crate::mimo::model::LayerKv>,
     geometry: Vec<crate::mimo::kv::GroupGeometry>,
     /// Host-tier blocks per group, in group order (all zero for none).
@@ -1565,7 +1565,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../eidola-engine-model/tests/data/flash-mopd.config.json"
         );
-        let c = eidola_engine_model::mimo::ModelConfig::from_file(std::path::Path::new(path))
+        let c = eidola_engine_model::mimo::MimoConfig::from_file(std::path::Path::new(path))
             .unwrap()
             .truncated(keep)
             .unwrap();

@@ -1,22 +1,22 @@
-//! [`CpuExecutor`]: the serving core's [`Executor`] over the reference numerics.
+//! [`MimoCpuExecutor`]: the serving core's [`Executor`] over the reference numerics.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use eidola_engine::executor::{
-    Executor, ExecutorError, Maintenance, SeqEntry, Slot, StepInput, StepOutput,
-};
+use eidola_engine::executor::{Executor, ExecutorError, SeqEntry, Slot, StepInput, StepOutput};
 use eidola_engine::sampling::{self, Logits, SamplingParams};
-use eidola_engine::spec::{AttentionKind, Bucket, KvGroupSpec, KvRole, ModelSpec, NULL_BLOCK};
-use eidola_engine_model::mimo::ReferenceModel;
+use eidola_engine::spec::{AttentionKind, Bucket, KvGroupSpec, KvRole, ModelSpec};
+use eidola_engine_model::mimo::MimoModel;
 use eidola_engine_model::mimo::attention::{apply_rope, attend, rope_cos_sin};
 use eidola_engine_model::mimo::config::{AttentionKind as ModelAttention, AttentionSpec};
 use eidola_engine_model::mimo::weights::{AttentionWeights, FfnWeights};
 use eidola_engine_model::tensor::{Matrix, add_assign, linear, rms_norm_rows};
 use rayon::prelude::*;
 
+use crate::maintenance::{Blocks, Group, Log, Maintained, Tiered, memory_inspection};
 use crate::page::Tag;
 use crate::pool::{GroupLayout, Pool};
+use crate::rows::{PositionLogits, output, produce};
 
 /// Which of the main model's hidden states feeds the MTP depths (every depth takes the
 /// main model's state, never another depth's output).
@@ -31,7 +31,7 @@ pub enum MtpHidden {
 
 /// Executor configuration: memory geometry and drafter choices. The model fixes the rest.
 #[derive(Clone, Debug, PartialEq)]
-pub struct CpuExecutorConfig {
+pub struct MimoCpuExecutorConfig {
     /// Positions per KV block (every group).
     pub block_size: u32,
     /// Physical blocks per group, including the null block 0.
@@ -61,16 +61,16 @@ pub struct CpuExecutorConfig {
     /// kernels they cannot change any real row.
     pub pad_batches: bool,
     /// Testing aid: compute logits at every computed position, keep a [`RowRecord`] of
-    /// every row (see [`CpuExecutor::take_records`]), and log every maintenance operation
-    /// ([`CpuExecutor::zero_log`] and its siblings). Nothing drains the logs, so a
+    /// every row (see [`MimoCpuExecutor::take_records`]), and log every maintenance operation
+    /// ([`MimoCpuExecutor::zero_log`] and its siblings). Nothing drains the logs, so a
     /// serving executor leaves this off.
     pub record: bool,
 }
 
-impl CpuExecutorConfig {
+impl MimoCpuExecutorConfig {
     /// A configuration drafting with every loaded MTP layer, at most three, emitting ids
     /// below `sampleable_vocab_size` (the tokenizer's vocabulary size).
-    pub fn for_model(model: &ReferenceModel, sampleable_vocab_size: u32) -> Self {
+    pub fn for_model(model: &MimoModel, sampleable_vocab_size: u32) -> Self {
         Self {
             block_size: 16,
             num_blocks: 256,
@@ -183,7 +183,7 @@ struct Row {
     /// at `c - 1 - l`).
     state: Vec<Vec<f32>>,
     /// Target logits by position (needed ones, or every one when recording).
-    target_logits: HashMap<u32, Vec<f32>>,
+    target_logits: PositionLogits,
     /// Drafter logits by `(depth, slot)`.
     drafter_logits: Vec<(usize, u32, Vec<f32>)>,
     /// Greedy draft ids.
@@ -221,34 +221,25 @@ impl Row {
 }
 
 /// The CPU reference executor. See the crate documentation.
-pub struct CpuExecutor {
-    model: Arc<ReferenceModel>,
+pub struct MimoCpuExecutor {
+    model: Arc<MimoModel>,
     spec: ModelSpec,
-    cfg: CpuExecutorConfig,
-    pools: Vec<Pool>,
-    /// The host tier, one pool per group (empty without one).
-    host_pools: Vec<Pool>,
+    cfg: MimoCpuExecutorConfig,
+    groups: Vec<Group<Pool>>,
     /// Per target layer: `(group, layer within group)`.
     target_kv: Vec<(usize, usize)>,
     drafter_group: Option<usize>,
     /// First full-attention group (holds every position; used to read back prefixes).
     full_group: usize,
-    /// `[slot][group][index]`.
-    tables: Vec<Vec<Vec<u32>>>,
-    /// `[group][block]`: number of `(slot, index)` mappings.
-    mapped: Vec<Vec<u32>>,
     states: Vec<SlotState>,
     records: Mutex<Vec<RowRecord>>,
-    zero_log: Vec<(u64, u32, u32)>,
-    crypt_log: Vec<(u64, u32, u32, bool)>,
-    transfer_log: Vec<(u64, u32, u32, u32, bool)>,
-    host_zero_log: Vec<(u64, u32, u32)>,
+    log: Log,
     steps: u64,
 }
 
-impl std::fmt::Debug for CpuExecutor {
+impl std::fmt::Debug for MimoCpuExecutor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CpuExecutor")
+        f.debug_struct("MimoCpuExecutor")
             .field("spec", &self.spec)
             .field("steps", &self.steps)
             .finish_non_exhaustive()
@@ -275,11 +266,11 @@ fn layout_of(spec: &AttentionSpec, num_layers: usize, tap_width: usize) -> Group
     }
 }
 
-impl CpuExecutor {
+impl MimoCpuExecutor {
     /// An executor over `model`. Panics if the configuration does not fit the model (an
     /// MTP depth naming an unloaded layer, target layers of one attention kind with
     /// different KV shapes).
-    pub fn new(model: Arc<ReferenceModel>, cfg: CpuExecutorConfig) -> Self {
+    pub fn new(model: Arc<MimoModel>, cfg: MimoCpuExecutorConfig) -> Self {
         let mc = &model.weights.config;
         for &l in &cfg.mtp_depths {
             assert!(
@@ -378,46 +369,21 @@ impl CpuExecutor {
             state: None,
         };
         spec.validate().expect("valid model spec");
-        let host_pools: Vec<Pool> = if cfg.host_blocks > 0 {
-            pools
-                .iter()
-                .map(|p| {
-                    let mut host = Pool::new(p.layout.clone(), bs, cfg.host_blocks as usize);
-                    host.lock().unwrap_or_else(|e| {
-                        let limit = rustix::process::getrlimit(rustix::process::Resource::Memlock);
-                        let shown =
-                            |v: Option<u64>| v.map_or("unlimited".into(), |b| b.to_string());
-                        panic!(
-                            "the host tier's KV ({} bytes in this group) cannot be locked into \
-                             memory: {e}; RLIMIT_MEMLOCK is {} bytes (hard {})",
-                            host.block_bytes() * host.num_blocks(),
-                            shown(limit.current),
-                            shown(limit.maximum)
-                        )
-                    });
-                    host
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
         let width = spec.max_blocks_per_seq() as usize;
-        let groups = spec.kv_groups.len();
+        let slots = cfg.num_state_slots as usize;
+        let groups = (0..)
+            .zip(pools)
+            .map(|(g, pool)| Group::new(g, pool, cfg.host_blocks, slots, width))
+            .collect();
         Self {
-            tables: vec![vec![vec![NULL_BLOCK; width]; groups]; cfg.num_state_slots as usize],
-            mapped: vec![vec![0; nb]; groups],
-            states: vec![SlotState::zeroed(depths, mc.hidden_size); cfg.num_state_slots as usize],
+            states: vec![SlotState::zeroed(depths, mc.hidden_size); slots],
             records: Mutex::new(Vec::new()),
-            zero_log: Vec::new(),
-            crypt_log: Vec::new(),
-            transfer_log: Vec::new(),
-            host_zero_log: Vec::new(),
-            host_pools,
+            log: Log::default(),
             steps: 0,
             model,
             spec,
             cfg,
-            pools,
+            groups,
             target_kv,
             drafter_group,
             full_group,
@@ -427,84 +393,27 @@ impl CpuExecutor {
     /// Bytes one block of every group takes together, for `model` under `cfg` (its
     /// block counts aside): what each block of a host tier costs. Builds a two-block
     /// executor to measure it.
-    pub fn kv_block_bytes(model: &Arc<ReferenceModel>, cfg: &CpuExecutorConfig) -> u64 {
+    pub fn kv_block_bytes(model: &Arc<MimoModel>, cfg: &MimoCpuExecutorConfig) -> u64 {
         let mut probe = cfg.clone();
         probe.num_blocks = 2;
         probe.host_blocks = 0;
         probe.num_state_slots = 1;
         probe.record = false;
-        let e = CpuExecutor::new(model.clone(), probe);
-        e.pools.iter().map(|p| p.block_bytes() as u64).sum()
+        let e = MimoCpuExecutor::new(model.clone(), probe);
+        (e.groups.iter()).map(|g| g.pool.block_bytes() as u64).sum()
     }
 
     /// The model.
-    pub fn model(&self) -> &Arc<ReferenceModel> {
+    pub fn model(&self) -> &Arc<MimoModel> {
         &self.model
     }
 
     /// The configuration.
-    pub fn config(&self) -> &CpuExecutorConfig {
+    pub fn config(&self) -> &MimoCpuExecutorConfig {
         &self.cfg
     }
 
-    /// Steps executed.
-    pub fn steps(&self) -> u64 {
-        self.steps
-    }
-
-    /// Every zero executed while recording ([`CpuExecutorConfig::record`]), as
-    /// `(step, group, block)`.
-    pub fn zero_log(&self) -> &[(u64, u32, u32)] {
-        &self.zero_log
-    }
-
-    /// Whether every byte of a block (KV, drafter taps and tags) is zero.
-    pub fn block_is_zero(&self, group: u32, block: u32) -> bool {
-        self.pools[group as usize].block_is_zero(block)
-    }
-
-    /// Whether a block is held encrypted.
-    pub fn block_is_encrypted(&self, group: u32, block: u32) -> bool {
-        self.pools[group as usize].is_encrypted(block)
-    }
-
-    /// Every encrypt (`true`) or decrypt executed while recording, as
-    /// `(step, group, block, encrypt)`.
-    pub fn crypt_log(&self) -> &[(u64, u32, u32, bool)] {
-        &self.crypt_log
-    }
-
-    /// Every demote (`true`) or promote executed while recording, as
-    /// `(step, group, block, host, demote)`.
-    pub fn transfer_log(&self) -> &[(u64, u32, u32, u32, bool)] {
-        &self.transfer_log
-    }
-
-    /// Every host zero executed while recording, as `(step, group, host)`.
-    pub fn host_zero_log(&self) -> &[(u64, u32, u32)] {
-        &self.host_zero_log
-    }
-
-    /// A host-tier block's stored image as words, in [`CpuExecutor::block_image`]'s order.
-    pub fn host_block_image(&self, group: u32, host: u32) -> Vec<u32> {
-        self.host_pools[group as usize].image(host)
-    }
-
-    /// Whether every byte of a host-tier block is zero.
-    pub fn host_block_is_zero(&self, group: u32, host: u32) -> bool {
-        self.host_pools[group as usize].block_is_zero(host)
-    }
-
-    /// Whether a host-tier block holds ciphertext.
-    pub fn host_block_is_encrypted(&self, group: u32, host: u32) -> bool {
-        self.host_pools[group as usize].is_encrypted(host)
-    }
-
-    /// A block's stored image as words (KV, tap, row tags, tap tag), as the encryption
-    /// covers it: plaintext or ciphertext, whichever the block holds.
-    pub fn block_image(&self, group: u32, block: u32) -> Vec<u32> {
-        self.pools[group as usize].image(block)
-    }
+    memory_inspection!();
 
     /// Whether a slot's per-sequence model state (the drafter's hidden states) is
     /// scrubbed: full-size buffers holding only zero bytes, at no position.
@@ -519,7 +428,7 @@ impl CpuExecutor {
                 .all(|l| l.len() == hsz && l.iter().all(|x| x.to_bits() == 0))
     }
 
-    /// Records kept since the last call (with [`CpuExecutorConfig::record`]). Takes
+    /// Records kept since the last call (with [`MimoCpuExecutorConfig::record`]). Takes
     /// `&self` so a caller that only borrows the executor (through the engine) can drain
     /// them.
     pub fn take_records(&self) -> Vec<RowRecord> {
@@ -530,51 +439,12 @@ impl CpuExecutor {
         self.cfg.mtp_depths.len()
     }
 
-    fn set_table(&mut self, slot: Slot, group: u32, index: u32, block: u32) {
-        let (g, s) = (group as usize, slot as usize);
-        assert!(
-            (block as usize) < self.pools[g].num_blocks(),
-            "table update to block {block} outside group {group}"
-        );
-        let cur = &mut self.tables[s][g][index as usize];
-        let old = std::mem::replace(cur, block);
-        if old != NULL_BLOCK {
-            self.mapped[g][old as usize] -= 1;
-        }
-        if block != NULL_BLOCK {
-            self.mapped[g][block as usize] += 1;
-        }
-    }
-
-    fn reset_slot(&mut self, slot: Slot) {
-        for g in 0..self.spec.kv_groups.len() {
-            for idx in 0..self.tables[slot as usize][g].len() {
-                if self.tables[slot as usize][g][idx] != NULL_BLOCK {
-                    self.set_table(slot, g as u32, idx as u32, NULL_BLOCK);
-                }
-            }
-        }
-        self.states[slot as usize].scrub();
-    }
-
     fn block_of(&self, slot: Slot, group: usize, pos: u32) -> u32 {
-        let block = self.tables[slot as usize][group][(pos / self.cfg.block_size) as usize];
-        assert!(
-            block != NULL_BLOCK,
-            "slot {slot} group {group} position {pos}: unmapped block"
-        );
-        block
+        self.groups[group].block(slot, pos / self.cfg.block_size, pos)
     }
 
-    /// The block a write at `pos` lands in; it must be mapped by exactly this one table
-    /// entry (blocks shared through the prefix cache are immutable).
     fn writable_block(&self, slot: Slot, group: usize, pos: u32) -> u32 {
-        let block = self.block_of(slot, group, pos);
-        assert!(
-            self.mapped[group][block as usize] == 1,
-            "slot {slot} group {group} position {pos}: write to shared block {block}"
-        );
-        block
+        self.groups[group].writable(slot, pos / self.cfg.block_size, pos)
     }
 
     /// Reads back the token stored at every position `0..n` through the slot's table.
@@ -583,7 +453,9 @@ impl CpuExecutor {
         (0..n)
             .map(|pos| {
                 let block = self.block_of(slot, self.full_group, pos);
-                let tag = self.pools[self.full_group].tag(block, 0, (pos % bs) as usize);
+                let tag = self.groups[self.full_group]
+                    .pool
+                    .tag(block, 0, (pos % bs) as usize);
                 assert_eq!(
                     tag.pos_plus_one,
                     pos + 1,
@@ -596,7 +468,7 @@ impl CpuExecutor {
 
     /// Attention over paged KV for `x`'s rows: projection, RoPE, KV write through the
     /// tables, attention over KV read through the tables, `o_proj`. Mirrors
-    /// [`ReferenceModel::attention`] operation for operation.
+    /// [`MimoModel::attention`] operation for operation.
     fn paged_attention(
         &mut self,
         group: usize,
@@ -638,12 +510,13 @@ impl CpuExecutor {
                 pos_plus_one: r.pos + 1,
                 token: r.token,
             };
-            self.pools[group].write(block, layer, (r.pos % bs) as usize, tag, &k, &v);
+            self.groups[group]
+                .pool
+                .write(block, layer, (r.pos % bs) as usize, tag, &k, &v);
         }
 
         let group_size = spec.group_size();
-        let pool = &self.pools[group];
-        let tables = &self.tables;
+        let paged = &self.groups[group];
         let mut out = Matrix::zeros(x.rows, nq * dv);
         out.data
             .par_chunks_mut(nq * dv)
@@ -657,13 +530,8 @@ impl CpuExecutor {
                 .max(r.min_pos);
                 let kv: Vec<(&[f32], &[f32])> = (lo..=r.pos)
                     .map(|pos| {
-                        let block = tables[r.slot as usize][group][(pos / bs) as usize];
-                        assert!(
-                            block != NULL_BLOCK,
-                            "slot {} group {group} position {pos}: read of an unmapped block",
-                            r.slot
-                        );
-                        let (k, v, tag) = pool.read(block, layer, (pos % bs) as usize);
+                        let block = paged.block(r.slot, pos / bs, pos);
+                        let (k, v, tag) = paged.pool.read(block, layer, (pos % bs) as usize);
                         assert_eq!(
                             tag.pos_plus_one,
                             pos + 1,
@@ -744,7 +612,7 @@ impl CpuExecutor {
     }
 
     /// MTP depth `depth` over `rows`, each continuing from the hidden state in `prev`'s
-    /// matching row. Mirrors [`ReferenceModel::mtp_forward`].
+    /// matching row. Mirrors [`MimoModel::mtp_forward`].
     fn mtp_forward(
         &mut self,
         depth: usize,
@@ -909,7 +777,7 @@ impl CpuExecutor {
         }
         let g = self.drafter_group.expect("drafter group");
         let block = self.block_of(e.slot, g, at);
-        let tap = self.pools[g].read_tap(block, at).unwrap_or_else(|| {
+        let tap = self.groups[g].pool.read_tap(block, at).unwrap_or_else(|| {
             panic!(
                 "slot {}: no drafter state at position {at} (not a block boundary of a \
                  cached prefix, and not this slot's last position)",
@@ -941,7 +809,7 @@ impl CpuExecutor {
             if (pos + 1) % bs == 0 {
                 let tap: Vec<f32> = (0..levels).flat_map(|l| level_at(l, pos)).collect();
                 let block = self.writable_block(row.slot, g, pos);
-                self.pools[g].write_tap(block, pos, &tap);
+                self.groups[g].pool.write_tap(block, pos, &tap);
             }
         }
         let state = &mut self.states[row.slot as usize];
@@ -952,119 +820,47 @@ impl CpuExecutor {
     }
 }
 
-impl Executor for CpuExecutor {
+impl Maintained for MimoCpuExecutor {
+    fn group(&self, group: u32) -> &dyn Tiered {
+        &self.groups[group as usize]
+    }
+
+    fn group_mut(&mut self, group: u32) -> &mut dyn Tiered {
+        &mut self.groups[group as usize]
+    }
+
+    fn reset_slot(&mut self, slot: Slot) {
+        for g in &mut self.groups {
+            g.unmap(slot);
+        }
+        self.states[slot as usize].scrub();
+    }
+
+    fn log(&mut self) -> Option<(&mut Log, u64)> {
+        (self.cfg.record).then_some((&mut self.log, self.steps))
+    }
+}
+
+impl Executor for MimoCpuExecutor {
     fn spec(&self) -> &ModelSpec {
         &self.spec
     }
 
     fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError> {
         self.steps += 1;
-        if step.seqs.len() as u32 > step.bucket.max_seqs
-            || step.query_tokens() > step.bucket.max_tokens
-        {
-            return Err(ExecutorError("batch exceeds its bucket".into()));
-        }
-        for m in &step.maintenance {
-            match *m {
-                Maintenance::Zero { group, block } => {
-                    self.pools[group as usize].zero(block);
-                    if self.cfg.record {
-                        self.zero_log.push((self.steps, group, block));
-                    }
-                }
-                Maintenance::Copy { group, src, dst } => {
-                    self.pools[group as usize].copy(src, dst);
-                }
-                Maintenance::SaveState { .. } => panic!("a state saved for a model without state"),
-                Maintenance::ResetSlot { slot } => self.reset_slot(slot),
-                Maintenance::Encrypt {
-                    group,
-                    block,
-                    key,
-                    nonce,
-                }
-                | Maintenance::Decrypt {
-                    group,
-                    block,
-                    key,
-                    nonce,
-                } => {
-                    let encrypt = matches!(m, Maintenance::Encrypt { .. });
-                    let key = step
-                        .kv_keys
-                        .get(key as usize)
-                        .unwrap_or_else(|| panic!("maintenance names key {key}, not in the step"));
-                    self.pools[group as usize].crypt(block, key, &nonce, encrypt);
-                    if self.cfg.record {
-                        self.crypt_log.push((self.steps, group, block, encrypt));
-                    }
-                }
-                Maintenance::Demote { group, block, host } => {
-                    let g = group as usize;
-                    assert!(
-                        self.pools[g].is_encrypted(block),
-                        "group {group} block {block}: demote of a plaintext block"
-                    );
-                    Pool::transfer(&self.pools[g], block, &mut self.host_pools[g], host);
-                    if self.cfg.record {
-                        self.transfer_log
-                            .push((self.steps, group, block, host, true));
-                    }
-                }
-                Maintenance::Promote { group, host, block } => {
-                    let g = group as usize;
-                    assert!(
-                        self.host_pools[g].is_encrypted(host),
-                        "group {group} host block {host}: promote of a block holding no ciphertext"
-                    );
-                    assert!(
-                        self.pools[g].block_is_zero(block) && !self.pools[g].is_encrypted(block),
-                        "group {group} block {block}: promote into a block that is not zero"
-                    );
-                    Pool::transfer(&self.host_pools[g], host, &mut self.pools[g], block);
-                    if self.cfg.record {
-                        self.transfer_log
-                            .push((self.steps, group, block, host, false));
-                    }
-                }
-                Maintenance::ZeroHost { group, host } => {
-                    self.host_pools[group as usize].zero(host);
-                    if self.cfg.record {
-                        self.host_zero_log.push((self.steps, group, host));
-                    }
-                }
-            }
-        }
+        step.check(&self.spec)?;
+        self.maintain(step);
         for u in &step.table_updates {
-            self.set_table(u.slot, u.group, u.index, u.block);
+            self.groups[u.group as usize].set_table(u.slot, u.index, u.block);
         }
 
         let depths = self.levels();
         let mut rows: Vec<Row> = Vec::with_capacity(step.seqs.len());
         for e in &step.seqs {
-            assert!(e.num_tokens >= 1, "a row needs at least one host token");
             let start = e.token_start as usize;
             let end = start + e.num_tokens as usize;
-            for (i, &pos) in step.positions[start..end].iter().enumerate() {
-                assert_eq!(
-                    pos,
-                    e.context_len + i as u32,
-                    "positions disagree with context_len"
-                );
-            }
             let p = e.context_len + e.num_tokens - 1;
             let k = if e.sample { e.num_drafts } else { 0 };
-            assert!(
-                k as usize <= depths,
-                "{k} drafts requested; the drafter has {depths} depths"
-            );
-            // No drafter row exists for position 0 (MTP continues from the previous
-            // position's hidden state), and the seam forbids asking for one.
-            assert!(
-                p > 0 || k == 0,
-                "slot {}: {k} drafts requested at position 0",
-                e.slot
-            );
             rows.push(Row {
                 slot: e.slot,
                 c: e.context_len,
@@ -1075,7 +871,7 @@ impl Executor for CpuExecutor {
                 toks: step.token_ids[start..end].to_vec(),
                 levels: HashMap::new(),
                 state: self.load_state(e),
-                target_logits: HashMap::new(),
+                target_logits: PositionLogits::new(),
                 drafter_logits: Vec::new(),
                 drafts: Vec::new(),
                 produced: Vec::new(),
@@ -1173,24 +969,13 @@ impl Executor for CpuExecutor {
             if !row.sample {
                 continue;
             }
-            let params = row.params;
-            row.produced = if row.k == 0 {
-                vec![sampling::sample(
-                    self.spec.logits(&row.target_logits[&row.p]),
-                    &params,
-                    row.p as u64 + 1,
-                )]
-            } else {
-                let p_rows: Vec<Vec<f64>> = (row.p..=row.p + row.k)
-                    .map(|pos| {
-                        sampling::processed_probs(
-                            self.spec.logits(&row.target_logits[&pos]),
-                            &params,
-                        )
-                    })
-                    .collect();
-                sampling::chain_accept(&p_rows, &row.drafts, &params, row.p as u64 + 1)
-            };
+            row.produced = produce(
+                &self.spec,
+                &row.params,
+                row.p,
+                &row.drafts,
+                &row.target_logits,
+            );
         }
 
         // 6. Drafter rows for accepted drafts the chain did not already compute (depth `d`
@@ -1218,33 +1003,14 @@ impl Executor for CpuExecutor {
             self.store_state(row, row.c, row.last_valid());
         }
 
-        // Output.
-        let stride = self.spec.max_draft_tokens + 1;
-        let mut out = StepOutput {
-            tokens: vec![0; rows.len() * stride as usize],
-            stride,
-            num_tokens: vec![0; rows.len()],
-            logits: step.return_logits.then(Vec::new),
-        };
-        for (i, row) in rows.iter().enumerate() {
-            let base = i * stride as usize;
-            out.tokens[base..base + row.produced.len()].copy_from_slice(&row.produced);
-            out.num_tokens[i] = row.produced.len() as u32;
-            if let Some(l) = out.logits.as_mut() {
-                l.push(
-                    (0..row.produced.len() as u32)
-                        .map(|j| row.target_logits[&(row.p + j)].clone())
-                        .collect(),
-                );
-            }
-        }
+        let done = rows
+            .iter()
+            .map(|r| (r.p, &r.produced[..], &r.target_logits));
+        let out = output(&self.spec, step, done);
         if self.cfg.record {
             for row in rows {
                 let mut tokens = self.prefix_tokens(row.slot, row.c);
                 tokens.extend(&row.toks);
-                let mut target_logits: Vec<(u32, Vec<f32>)> =
-                    row.target_logits.into_iter().collect();
-                target_logits.sort_by_key(|(p, _)| *p);
                 self.records
                     .get_mut()
                     .expect("records lock")
@@ -1253,7 +1019,7 @@ impl Executor for CpuExecutor {
                         context_len: row.c,
                         num_tokens: row.p + 1 - row.c,
                         tokens,
-                        target_logits,
+                        target_logits: row.target_logits.into_iter().collect(),
                         drafter_logits: row.drafter_logits,
                         drafts: row.drafts,
                         produced: row.produced,

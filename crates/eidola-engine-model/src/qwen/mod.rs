@@ -2,9 +2,11 @@
 //! forward.
 //!
 //! - [`config`] reads `config.json` into a typed per-layer table.
-//! - [`numeric`], [`linear`], [`deltanet`] and [`attention`] are the kernels,
-//!   each with its rounding points and summation orders fixed. An executor
-//!   that wants bit equality with this oracle calls them.
+//! - The kernels are the crate's shared [`crate::rounding`],
+//!   [`crate::linear`], [`crate::deltanet`] and [`crate::attention`], each with
+//!   its rounding points and summation orders fixed. An executor that wants bit
+//!   equality with this oracle calls them. [`linear`] picks the product for a
+//!   projection's stored format.
 //! - [`weights`] opens a model from a weight set, its large weights left in
 //!   the mapped checkpoint.
 //! - [`forward`] is the reference forward, one layer at a time over any
@@ -13,37 +15,27 @@
 //! See `AGENTS.md` in this crate for the numerics contract and what is
 //! verified against what.
 
-pub mod attention;
 pub mod config;
-pub mod deltanet;
 pub mod forward;
 pub mod linear;
-pub mod numeric;
 pub mod weights;
 
 use std::path::Path;
 use std::sync::Arc;
 
 pub use config::{LayerKind, QwenConfig, WeightFormat};
-pub use deltanet::DeltaNetState;
 pub use forward::{
     KvCache, LayerState, LogitRows, MtpOutput, QwenForwardOptions, QwenForwardOutput, QwenModel,
     SequenceState,
 };
 pub use weights::QwenWeights;
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::safetensors::WeightSet;
 
 /// The configuration a weight directory's `config.json` describes.
 pub fn config_of(store: &WeightSet) -> Result<QwenConfig> {
-    let bytes = store
-        .semantic_file("config.json")
-        .ok_or_else(|| Error::Safetensors {
-            path: store.dir().join("config.json"),
-            reason: "no config.json was read with these weights".into(),
-        })?;
-    QwenConfig::from_json_bytes(bytes, "config.json")
+    QwenConfig::from_json_bytes(store.config_json()?, "config.json")
 }
 
 /// Open `config.json` and every safetensors file in `dir`. `configure` may

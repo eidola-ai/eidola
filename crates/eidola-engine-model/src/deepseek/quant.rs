@@ -4,10 +4,29 @@
 //! Every scale is computed per token vector, per block of consecutive
 //! elements, from that block alone.
 
-use super::numeric::{bf16_round, round_e2m1, round_e4m3, round_scale};
+use crate::numeric::E2M1_VALUES;
+use crate::rounding::{bf16_round, round_e4m3, round_to_codes};
 
 /// Elements per activation scale of the FP8 quantiser.
 pub const FP8_BLOCK: usize = 32;
+
+/// f32 → FP4 E2M1 → f32: saturating at ±6, nearest, ties to the even code
+/// (0.25 → 0, 0.75 → 1, 1.25 → 1, 1.75 → 2, 2.5 → 2, 3.5 → 4, 5 → 4).
+#[inline]
+pub fn round_e2m1(v: f32) -> f32 {
+    round_to_codes(v.clamp(-6.0, 6.0), &E2M1_VALUES[..8])
+}
+
+/// `2^ceil(log2(amax · inv))` by the reference kernel's bit arithmetic
+/// (`fast_round_scale`): the f32 product's exponent, plus one when its
+/// mantissa is non-zero.
+#[inline]
+pub fn round_scale(amax: f32, inv: f32) -> f32 {
+    let bits = (amax * inv).to_bits();
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let e = exp - 127 + i32::from(bits & 0x7f_ffff != 0);
+    f32::from_bits(((e + 127) as u32) << 23)
+}
 
 fn amax(block: &[f32]) -> f32 {
     block.iter().fold(0.0f32, |m, v| m.max(v.abs()))
@@ -121,6 +140,43 @@ pub fn fake_quant_fp4_e4m3(x: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn e2m1_ties_go_to_the_even_code() {
+        let cases = [
+            (0.25, 0.0),
+            (0.75, 1.0),
+            (1.25, 1.0),
+            (1.75, 2.0),
+            (2.5, 2.0),
+            (3.5, 4.0),
+            (5.0, 4.0),
+            (5.01, 6.0),
+            (7.0, 6.0),
+            (0.26, 0.5),
+        ];
+        for (x, want) in cases {
+            assert_eq!(round_e2m1(x), want, "{x}");
+            assert_eq!(round_e2m1(-x), -want, "-{x}");
+        }
+        // A NaN of either sign and any payload casts to +0.
+        for bits in [0x7fc0_0000u32, 0xffc0_0000, 0x7f80_0001, 0xffa1_2345] {
+            assert_eq!(round_e2m1(f32::from_bits(bits)).to_bits(), 0);
+        }
+    }
+
+    #[test]
+    fn round_scale_is_the_ceiling_power_of_two() {
+        let inv = (1.0f64 / 448.0) as f32;
+        assert_eq!(round_scale(448.0, inv), 1.0);
+        assert_eq!(round_scale(449.0, inv), 2.0);
+        assert_eq!(round_scale(224.0, inv), 0.5);
+        assert_eq!(round_scale(1e-4f64 as f32, inv), 2f32.powi(-22));
+        let inv6 = (1.0f64 / 6.0) as f32;
+        // 1.5 · fl(1/6) rounds to exactly 0.25, so the scale does not step up.
+        assert_eq!(round_scale(1.5, inv6), 0.25);
+        assert_eq!(round_scale(6.0 * 2f32.powi(-126), inv6), 2f32.powi(-126));
+    }
 
     #[test]
     fn fp8_blocks_scale_independently() {

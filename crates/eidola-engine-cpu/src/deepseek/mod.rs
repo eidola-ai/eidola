@@ -9,10 +9,9 @@ pub mod oracle;
 mod packed;
 mod pool;
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use eidola_engine::executor::{Executor, ExecutorError, Maintenance, Slot, StepInput, StepOutput};
+use eidola_engine::executor::{Executor, ExecutorError, Slot, StepInput, StepOutput};
 use eidola_engine::sampling::{self, Logits, SamplingParams};
 use eidola_engine::spec::{
     AttentionKind, Bucket, Coverage, KvGroupSpec, KvRole, ModelSpec, WindowChain,
@@ -23,6 +22,9 @@ use device::{Decoder, Encoder, Item, Need, Shape};
 pub use device::{StepTransfer, ToDecoder, ToEncoder};
 use memory::Memory;
 pub use oracle::{DsDenseOracle, DsDenseRun};
+
+use crate::maintenance::{Log, Maintained, Tiered, memory_inspection};
+use crate::rows::{PositionLogits, output, produce};
 
 /// Executor configuration: memory geometry and the draft width. The model fixes the rest.
 #[derive(Clone, Debug, PartialEq)]
@@ -146,7 +148,7 @@ struct Row {
     history: usize,
     drafts: Vec<u32>,
     draft_logits: Vec<Vec<f32>>,
-    target_logits: HashMap<u32, Vec<f32>>,
+    target_logits: PositionLogits,
     produced: Vec<u32>,
 }
 
@@ -171,10 +173,7 @@ pub struct DsCpuExecutor {
     decoder: Decoder,
     records: Mutex<Vec<DsRowRecord>>,
     transfers: Mutex<Vec<StepTransfer>>,
-    zero_log: Vec<(u64, u32, u32)>,
-    crypt_log: Vec<(u64, u32, u32, bool)>,
-    transfer_log: Vec<(u64, u32, u32, u32, bool)>,
-    host_zero_log: Vec<(u64, u32, u32)>,
+    log: Log,
     steps: u64,
 }
 
@@ -279,10 +278,7 @@ impl DsCpuExecutor {
         Self {
             records: Mutex::new(Vec::new()),
             transfers: Mutex::new(Vec::new()),
-            zero_log: Vec::new(),
-            crypt_log: Vec::new(),
-            transfer_log: Vec::new(),
-            host_zero_log: Vec::new(),
+            log: Log::default(),
             steps: 0,
             spec,
             cfg,
@@ -295,11 +291,6 @@ impl DsCpuExecutor {
     /// The configuration.
     pub fn config(&self) -> &DsCpuExecutorConfig {
         &self.cfg
-    }
-
-    /// Steps executed.
-    pub fn steps(&self) -> u64 {
-        self.steps
     }
 
     /// Layer-positions the window chain has computed.
@@ -333,73 +324,7 @@ impl DsCpuExecutor {
         }
     }
 
-    /// Every zero executed while recording ([`DsCpuExecutorConfig::record`]), as
-    /// `(step, group, block)`.
-    pub fn zero_log(&self) -> &[(u64, u32, u32)] {
-        &self.zero_log
-    }
-
-    /// Every encrypt (`true`) or decrypt executed while recording, as
-    /// `(step, group, block, encrypt)`.
-    pub fn crypt_log(&self) -> &[(u64, u32, u32, bool)] {
-        &self.crypt_log
-    }
-
-    /// Every demote (`true`) or promote executed while recording, as
-    /// `(step, group, block, host, demote)`.
-    pub fn transfer_log(&self) -> &[(u64, u32, u32, u32, bool)] {
-        &self.transfer_log
-    }
-
-    /// Every host zero executed while recording, as `(step, group, host)`.
-    pub fn host_zero_log(&self) -> &[(u64, u32, u32)] {
-        &self.host_zero_log
-    }
-
-    /// Whether every byte of a block (packed KV and tags) is zero.
-    pub fn block_is_zero(&self, group: u32, block: u32) -> bool {
-        let (m, g) = self.memory(group);
-        m.groups[g].pool.block_is_zero(block)
-    }
-
-    /// Whether a block is held encrypted.
-    pub fn block_is_encrypted(&self, group: u32, block: u32) -> bool {
-        let (m, g) = self.memory(group);
-        m.groups[g].pool.is_encrypted(block)
-    }
-
-    /// A block's stored image as words (the cells' bytes, then the tags), as the
-    /// encryption covers it: plaintext or ciphertext, whichever the block holds.
-    pub fn block_image(&self, group: u32, block: u32) -> Vec<u32> {
-        let (m, g) = self.memory(group);
-        m.groups[g].pool.image(block)
-    }
-
-    /// Bytes of packed KV in one block of a group.
-    pub fn block_bytes(&self, group: u32) -> usize {
-        let (m, g) = self.memory(group);
-        m.groups[g].pool.block_bytes()
-    }
-
-    fn host(&self, group: u32) -> &pool::BytePool {
-        let (m, g) = self.memory(group);
-        m.groups[g].host.as_ref().expect("a host tier")
-    }
-
-    /// A host-tier block's stored image, in [`DsCpuExecutor::block_image`]'s order.
-    pub fn host_block_image(&self, group: u32, host: u32) -> Vec<u32> {
-        self.host(group).image(host)
-    }
-
-    /// Whether every byte of a host-tier block is zero.
-    pub fn host_block_is_zero(&self, group: u32, host: u32) -> bool {
-        self.host(group).block_is_zero(host)
-    }
-
-    /// Whether a host-tier block holds ciphertext.
-    pub fn host_block_is_encrypted(&self, group: u32, host: u32) -> bool {
-        self.host(group).is_encrypted(host)
-    }
+    memory_inspection!();
 
     /// Whether a slot's per-sequence model state (the open entries of the pooled
     /// sources) is scrubbed.
@@ -417,95 +342,30 @@ impl DsCpuExecutor {
     pub fn transfers(&self) -> Vec<StepTransfer> {
         std::mem::take(&mut *self.transfers.lock().expect("transfers lock"))
     }
+}
 
-    fn maintain(&mut self, step: &StepInput) {
-        for m in &step.maintenance {
-            match *m {
-                Maintenance::Zero { group, block } => {
-                    let (mem, g) = self.memory_mut(group);
-                    mem.groups[g].pool.zero(block);
-                    if self.cfg.record {
-                        self.zero_log.push((self.steps, group, block));
-                    }
-                }
-                Maintenance::Copy { group, src, dst } => {
-                    let (mem, g) = self.memory_mut(group);
-                    mem.groups[g].pool.copy(src, dst);
-                }
-                Maintenance::SaveState { .. } => panic!("a state saved for a model without state"),
-                Maintenance::ResetSlot { slot } => {
-                    self.encoder.mem.reset_slot(slot);
-                    self.decoder.mem.reset_slot(slot);
-                    self.encoder.open.scrub(slot);
-                }
-                Maintenance::Encrypt {
-                    group,
-                    block,
-                    key,
-                    nonce,
-                }
-                | Maintenance::Decrypt {
-                    group,
-                    block,
-                    key,
-                    nonce,
-                } => {
-                    let encrypt = matches!(m, Maintenance::Encrypt { .. });
-                    let key = step
-                        .kv_keys
-                        .get(key as usize)
-                        .unwrap_or_else(|| panic!("maintenance names key {key}, not in the step"));
-                    let (mem, g) = self.memory_mut(group);
-                    mem.groups[g].pool.crypt(block, key, &nonce, encrypt);
-                    if self.cfg.record {
-                        self.crypt_log.push((self.steps, group, block, encrypt));
-                    }
-                }
-                Maintenance::Demote { group, block, host } => {
-                    let (mem, g) = self.memory_mut(group);
-                    let gm = &mut mem.groups[g];
-                    assert!(
-                        gm.pool.is_encrypted(block),
-                        "group {group} block {block}: demote of a plaintext block"
-                    );
-                    let tier = gm.host.as_mut().expect("a host tier");
-                    pool::BytePool::transfer(&gm.pool, block, tier, host);
-                    if self.cfg.record {
-                        self.transfer_log
-                            .push((self.steps, group, block, host, true));
-                    }
-                }
-                Maintenance::Promote { group, host, block } => {
-                    let (mem, g) = self.memory_mut(group);
-                    let gm = &mut mem.groups[g];
-                    let tier = gm.host.as_ref().expect("a host tier");
-                    assert!(
-                        tier.is_encrypted(host),
-                        "group {group} host block {host}: promote of a block holding no ciphertext"
-                    );
-                    assert!(
-                        gm.pool.block_is_zero(block) && !gm.pool.is_encrypted(block),
-                        "group {group} block {block}: promote into a block that is not zero"
-                    );
-                    pool::BytePool::transfer(tier, host, &mut gm.pool, block);
-                    if self.cfg.record {
-                        self.transfer_log
-                            .push((self.steps, group, block, host, false));
-                    }
-                }
-                Maintenance::ZeroHost { group, host } => {
-                    let (mem, g) = self.memory_mut(group);
-                    mem.groups[g].host.as_mut().expect("a host tier").zero(host);
-                    if self.cfg.record {
-                        self.host_zero_log.push((self.steps, group, host));
-                    }
-                }
+impl Maintained for DsCpuExecutor {
+    fn group(&self, group: u32) -> &dyn Tiered {
+        let (mem, g) = self.memory(group);
+        &mem.groups[g].paged
+    }
+
+    fn group_mut(&mut self, group: u32) -> &mut dyn Tiered {
+        let (mem, g) = self.memory_mut(group);
+        &mut mem.groups[g].paged
+    }
+
+    fn reset_slot(&mut self, slot: Slot) {
+        for mem in [&mut self.encoder.mem, &mut self.decoder.mem] {
+            for g in &mut mem.groups {
+                g.paged.unmap(slot);
             }
         }
-        for u in &step.table_updates {
-            let (mem, g) = self.memory_mut(u.group);
-            mem.set_table(g, u.slot, u.index, u.block);
-        }
+        self.encoder.open.scrub(slot);
+    }
+
+    fn log(&mut self) -> Option<(&mut Log, u64)> {
+        (self.cfg.record).then_some((&mut self.log, self.steps))
     }
 }
 
@@ -516,44 +376,22 @@ impl Executor for DsCpuExecutor {
 
     fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError> {
         self.steps += 1;
-        if step.seqs.len() as u32 > step.bucket.max_seqs
-            || step.query_tokens() > step.bucket.max_tokens
-        {
-            return Err(ExecutorError("batch exceeds its bucket".into()));
-        }
+        step.check(&self.spec)?;
         self.maintain(step);
+        for u in &step.table_updates {
+            let (mem, g) = self.memory_mut(u.group);
+            mem.groups[g].paged.set_table(u.slot, u.index, u.block);
+        }
 
         let h = self.shape.history;
         let (vocab, sampleable) = (self.spec.vocab_size, self.spec.sampleable_vocab_size);
         let mut rows: Vec<Row> = Vec::with_capacity(step.seqs.len());
-        for (ri, e) in step.seqs.iter().enumerate() {
-            assert!(e.num_tokens >= 1, "a row needs at least one host token");
+        for (e, aux) in step.seqs.iter().zip(&step.aux) {
             let start = e.token_start as usize;
             let end = start + e.num_tokens as usize;
-            for (i, &pos) in step.positions[start..end].iter().enumerate() {
-                assert_eq!(
-                    pos,
-                    e.context_len + i as u32,
-                    "positions disagree with context_len"
-                );
-            }
             let p = e.context_len + e.num_tokens - 1;
             let k = if e.sample { e.num_drafts } else { 0 };
-            assert!(
-                k <= self.cfg.draft_width,
-                "{k} drafts requested; the executor drafts {}",
-                self.cfg.draft_width
-            );
-            assert!(
-                p > 0 || k == 0,
-                "slot {}: {k} drafts requested at position 0",
-                e.slot
-            );
-            let chain_start = *step
-                .aux
-                .chain_start
-                .get(ri)
-                .expect("a row of a model with a window chain carries its chain_start");
+            let chain_start = aux.chain_start.expect("checked: a window chain's start");
             assert!(
                 !e.sample || chain_start <= p,
                 "slot {}: sampling at {p}, where the chain's top layer does not run",
@@ -564,11 +402,7 @@ impl Executor for DsCpuExecutor {
                 "slot {}: a drafting row runs every chain layer at every position",
                 e.slot
             );
-            let given = step
-                .aux
-                .history_ids
-                .get(ri * h..(ri + 1) * h)
-                .expect("a row carries its token history");
+            let given = &aux.history;
             let history = h.min(e.context_len as usize);
             let mut known = given[h - history..].to_vec();
             known.extend_from_slice(&step.token_ids[start..end]);
@@ -584,7 +418,7 @@ impl Executor for DsCpuExecutor {
                 history,
                 drafts: Vec::new(),
                 draft_logits: Vec::new(),
-                target_logits: HashMap::new(),
+                target_logits: PositionLogits::new(),
                 produced: Vec::new(),
             });
         }
@@ -666,46 +500,20 @@ impl Executor for DsCpuExecutor {
             if !row.sample {
                 continue;
             }
-            let params = row.params;
-            row.produced = if row.k == 0 {
-                vec![sampling::sample(
-                    self.spec.logits(&row.target_logits[&row.p]),
-                    &params,
-                    row.p as u64 + 1,
-                )]
-            } else {
-                let p_rows: Vec<Vec<f64>> = (row.p..=row.p + row.k)
-                    .map(|pos| {
-                        sampling::processed_probs(
-                            self.spec.logits(&row.target_logits[&pos]),
-                            &params,
-                        )
-                    })
-                    .collect();
-                sampling::chain_accept(&p_rows, &row.drafts, &params, row.p as u64 + 1)
-            };
+            row.produced = produce(
+                &self.spec,
+                &row.params,
+                row.p,
+                &row.drafts,
+                &row.target_logits,
+            );
         }
 
         let mut traces: Vec<Vec<u64>> = Vec::new();
-        let stride = self.spec.max_draft_tokens + 1;
-        let mut out = StepOutput {
-            tokens: vec![0; rows.len() * stride as usize],
-            stride,
-            num_tokens: vec![0; rows.len()],
-            logits: step.return_logits.then(Vec::new),
-        };
-        for (i, row) in rows.iter().enumerate() {
-            let base = i * stride as usize;
-            out.tokens[base..base + row.produced.len()].copy_from_slice(&row.produced);
-            out.num_tokens[i] = row.produced.len() as u32;
-            if let Some(l) = out.logits.as_mut() {
-                l.push(
-                    (0..row.produced.len() as u32)
-                        .map(|j| row.target_logits[&(row.p + j)].clone())
-                        .collect(),
-                );
-            }
-        }
+        let done = rows
+            .iter()
+            .map(|r| (r.p, &r.produced[..], &r.target_logits));
+        let out = output(&self.spec, step, done);
         if self.cfg.record {
             let layers: Vec<Vec<u64>> = [self.encoder.trace.take(), self.decoder.trace.take()]
                 .into_iter()
@@ -726,9 +534,6 @@ impl Executor for DsCpuExecutor {
             for (row, layer_streams) in rows.into_iter().zip(traces) {
                 let mut tokens = self.decoder.prefix_tokens(row.slot, row.c);
                 tokens.extend(&row.known[row.history..]);
-                let mut target_logits: Vec<(u32, Vec<f32>)> =
-                    row.target_logits.into_iter().collect();
-                target_logits.sort_by_key(|(p, _)| *p);
                 self.records
                     .get_mut()
                     .expect("records lock")
@@ -738,7 +543,7 @@ impl Executor for DsCpuExecutor {
                         num_tokens: row.p + 1 - row.c,
                         chain_start: row.chain_start,
                         tokens,
-                        target_logits,
+                        target_logits: row.target_logits.into_iter().collect(),
                         draft_logits: row.draft_logits,
                         drafts: row.drafts,
                         produced: row.produced,

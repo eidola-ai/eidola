@@ -1,35 +1,37 @@
-//! Qwen4's recurrent state in the crate's state memory ([`crate::state`]): two parts in
-//! one image, so every part takes every maintenance a buffer takes.
+//! What a recurrent state holds, laid out in the crate's state memory ([`crate::state`]):
+//! two parts in one image, so every part takes every maintenance a buffer takes. A model
+//! without n-gram injections has the first part alone.
 //!
 //! **A buffer** holds the state at one block boundary: per DeltaNet layer, in layer
 //! order, its convolution history (the last `conv_kernel - 1` raw `mixed` rows, oldest
-//! first) and its recurrent state (the model crate's layout); then per n-gram injection,
-//! in layer order, its convolution's input at the last `conv_history` positions
-//! (`[conv_history, streams · hidden]`, oldest first). All `f32`; the tag and the image
-//! are the shared pool's.
+//! first) and its recurrent state (`S[h][i][j]`, the model crate's layout); then per
+//! n-gram injection, in layer order, its convolution's input at the last `conv_history`
+//! positions (`[conv_history, hidden width]`, oldest first). All `f32`; the tag and the
+//! image are the shared pool's.
 //!
 //! **A slot's tail** entry holds what each part's recurrence reads at one position: per
 //! DeltaNet layer its raw `mixed`, `a` and `b` rows, then per injection its convolution's
 //! input row.
 //!
-//! The n-gram hash's context (the two ids before a position) is no part of either: the
+//! The n-gram hash's context (the token ids before a position) is no part of either: the
 //! host passes it with every row.
 
-use eidola_engine_model::qwen4::config::{DeltaNetSpec, Qwen4Config};
-use eidola_engine_model::qwen4::deltanet::DeltaNetState;
+use eidola_engine_model::deltanet::{DeltaNetSpec, DeltaNetState};
+
+use super::Shape;
 
 /// The state at one position: every DeltaNet layer's, then every n-gram injection's
 /// convolution history.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Qwen4State {
+pub struct State {
     pub deltanet: Vec<DeltaNetState>,
-    /// Per injection, `[conv_history, streams · hidden]`, oldest first.
+    /// Per injection, `[conv_history, hidden width]`, oldest first.
     pub ngram: Vec<Vec<f32>>,
 }
 
 /// One position's inputs to the state's recurrences.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct TailEntry {
+pub struct Inputs {
     /// Per DeltaNet layer, `(mixed, a, b)`.
     pub deltanet: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)>,
     /// Per injection, its convolution's input.
@@ -40,21 +42,22 @@ pub(crate) struct TailEntry {
 #[derive(Clone, Debug)]
 pub(crate) struct Layout {
     spec: DeltaNetSpec,
-    pub deltanet: usize,
-    pub injections: usize,
-    /// `streams · hidden`.
+    deltanet: usize,
+    injections: usize,
+    /// `hidden width`.
     width: usize,
     conv_history: usize,
 }
 
 impl Layout {
-    pub fn new(c: &Qwen4Config, deltanet: usize, injections: usize) -> Self {
+    pub fn new(shape: &Shape) -> Self {
+        let ngram = shape.ngram.unwrap_or_default();
         Self {
-            spec: c.deltanet.clone(),
-            deltanet,
-            injections,
-            width: c.stream_width(),
-            conv_history: c.ngram.conv_history(),
+            spec: shape.deltanet.clone(),
+            deltanet: shape.deltanet_layers.len(),
+            injections: ngram.injections,
+            width: shape.hidden_width,
+            conv_history: ngram.conv_history,
         }
     }
 
@@ -93,8 +96,8 @@ impl Layout {
     }
 
     /// The state at position 0.
-    pub fn zero_state(&self) -> Qwen4State {
-        Qwen4State {
+    pub fn zero_state(&self) -> State {
+        State {
             deltanet: (0..self.deltanet)
                 .map(|_| DeltaNetState::new(&self.spec))
                 .collect(),
@@ -102,7 +105,7 @@ impl Layout {
         }
     }
 
-    pub fn pack(&self, s: &Qwen4State, out: &mut [f32]) {
+    pub fn pack(&self, s: &State, out: &mut [f32]) {
         assert_eq!(s.deltanet.len(), self.deltanet);
         assert_eq!(s.ngram.len(), self.injections);
         let (lf, nf) = (self.layer_floats(), self.injection_floats());
@@ -117,10 +120,10 @@ impl Layout {
         }
     }
 
-    pub fn unpack(&self, data: &[f32]) -> Qwen4State {
+    pub fn unpack(&self, data: &[f32]) -> State {
         let (lf, nf, conv) = (self.layer_floats(), self.injection_floats(), self.conv());
         let at = self.deltanet_floats();
-        Qwen4State {
+        State {
             deltanet: (0..self.deltanet)
                 .map(|l| {
                     let d = &data[l * lf..(l + 1) * lf];
@@ -136,7 +139,7 @@ impl Layout {
         }
     }
 
-    pub fn pack_entry(&self, e: &TailEntry, out: &mut [f32]) {
+    pub fn pack_entry(&self, e: &Inputs, out: &mut [f32]) {
         let w = self.entry_layer();
         for (l, (mixed, a, b)) in e.deltanet.iter().enumerate() {
             let x = &mut out[l * w..(l + 1) * w];
@@ -150,11 +153,11 @@ impl Layout {
         }
     }
 
-    pub fn unpack_entry(&self, d: &[f32]) -> TailEntry {
+    pub fn unpack_entry(&self, d: &[f32]) -> Inputs {
         let (cd, vh) = (self.spec.conv_dim(), self.spec.num_v_heads);
         let w = self.entry_layer();
         let at = self.deltanet * w;
-        TailEntry {
+        Inputs {
             deltanet: (0..self.deltanet)
                 .map(|l| {
                     let x = &d[l * w..(l + 1) * w];
