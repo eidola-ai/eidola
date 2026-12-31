@@ -53,7 +53,7 @@ fn spend() -> SpendTrailEntry {
         duration_ms: None,
         attempt_number: 1,
         action_id: None,
-        action_type: Some("inference".into()),
+        action_type: Some(eidola_app_core::ActionType::Inference),
         model: Some("gemma4-31b".into()),
         credits_consumed: Some(950),
         intent: None,

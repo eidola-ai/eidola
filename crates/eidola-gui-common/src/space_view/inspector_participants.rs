@@ -16,8 +16,8 @@
 //! several open at once is a scroll, not a surface.
 //!
 //! **The fork** (unchanged from the window it replaces): a participant is either
-//! **owned** by this space (`source == "owned"` — one editor, writing its own
-//! config) or a **referenced global** (`source == "referenced"`), whose editor
+//! **owned** by this space (`source == ParticipantSource::Owned` — one editor, writing its own
+//! config) or a **referenced global** (`source == ParticipantSource::Referenced`), whose editor
 //! carries a mode toggle — **Everyone** writes the shared global's own config
 //! (`ParticipantsStore::update_everywhere`), **This space only** writes the
 //! per-membership override (`ParticipantsStore::set_override`; a cleared field
@@ -29,6 +29,7 @@
 //! private copy. Only the transient editing bits (which row is open, its input
 //! buffers, which picker is open) are view fields.
 
+use eidola_app_core::{ParticipantKind, ParticipantSource};
 use std::collections::HashMap;
 
 use eidola_app_core::{
@@ -74,7 +75,7 @@ pub(crate) struct ParticipantEdit {
     /// [`SpaceView::inspector_participant_field_focused`]).
     focus: gpui::FocusHandle,
     pub(crate) participant_id: String,
-    kind: String,
+    kind: ParticipantKind,
     is_referenced: bool,
     reference: Option<ParticipantReference>,
     label: Entity<InputState>,
@@ -124,7 +125,7 @@ impl ParticipantEdit {
             notify_policy: Some(self.notify_policy.clone()),
             ..Default::default()
         };
-        if self.kind == "agent" {
+        if self.kind == ParticipantKind::Agent {
             update.model_ref = Some(self.model_ref.clone().filter(|s| !s.is_empty()));
             update.system_prompt = Some((!system_prompt.is_empty()).then_some(system_prompt));
             update.reasoning_effort = Some(self.reasoning_effort);
@@ -148,8 +149,9 @@ impl ParticipantEdit {
     /// Whether Save may write this edit: refuses, and marks the seed field,
     /// when the edit carries a seed that is not one.
     fn seed_holds(&mut self, cx: &gpui::App) -> bool {
-        let holds =
-            self.kind != "agent" || !self.edits_the_participant() || self.typed_seed(cx).is_some();
+        let holds = self.kind != ParticipantKind::Agent
+            || !self.edits_the_participant()
+            || self.typed_seed(cx).is_some();
         self.seed_refused = !holds;
         holds
     }
@@ -175,7 +177,8 @@ impl ParticipantEdit {
     /// Whether the editor shows the reasoning setting: it writes the row's
     /// own config, which an override here does not.
     fn edits_reasoning(&self) -> bool {
-        self.kind == "agent" && !(self.is_referenced && self.mode == EditMode::OverrideHere)
+        self.kind == ParticipantKind::Agent
+            && !(self.is_referenced && self.mode == EditMode::OverrideHere)
     }
 }
 
@@ -581,7 +584,7 @@ impl SpaceView {
         self.inspector_template_form = None;
         self.inspector_invite = None;
         self.inspector_participant_picker = None;
-        let is_referenced = p.source == "referenced";
+        let is_referenced = p.source == ParticipantSource::Referenced;
         let label = cx.new(|cx| InputState::new(window, cx).default_value(&p.label));
         // A reveal focuses what it revealed (the Settings idiom's rule).
         label.update(cx, |s, cx| s.focus(window, cx));
@@ -601,7 +604,7 @@ impl SpaceView {
         self.inspector_participant_edit = Some(ParticipantEdit {
             focus: cx.focus_handle(),
             participant_id: p.id.clone(),
-            kind: p.kind.clone(),
+            kind: p.kind,
             is_referenced,
             reference: p.reference.clone(),
             label,
@@ -774,7 +777,7 @@ impl SpaceView {
         };
         let label = edit.label.read(cx).value().trim().to_string();
         let system_prompt = edit.system_prompt.read(cx).value().trim().to_string();
-        let is_agent = edit.kind == "agent";
+        let is_agent = edit.kind == ParticipantKind::Agent;
         let pid = edit.participant_id.clone();
         let defer_model = self.defers_model_to_switch(&edit);
 
@@ -1399,7 +1402,7 @@ impl SpaceView {
             match store.participants(&space_id).value() {
                 Some(list) => match list.iter().find(|p| p.id == pid) {
                     None => true,
-                    Some(p) => (p.source == "referenced") != was_referenced,
+                    Some(p) => (p.source == ParticipantSource::Referenced) != was_referenced,
                 },
                 None => false,
             }
@@ -1769,14 +1772,14 @@ impl SpaceView {
         let (muted, border) = (theme.muted_foreground, theme.border);
         let hover = theme.secondary.opacity(0.4);
         let expanded = self.inspector_editing_participant() == Some(p.id.as_str());
-        let is_human = p.kind == "human";
-        let is_referenced = p.source == "referenced";
+        let is_human = p.kind == ParticipantKind::Human;
+        let is_referenced = p.source == ParticipantSource::Referenced;
         let pid = p.id.clone();
         // The reader's name for this participant, never the stored label: the
         // wire label of the seeded human is `User` (task 64) and this surface's
         // contract is that display is unchanged. Same rule the post gutter and
         // the footnote rail read, so one window cannot name one person twice.
-        let display_name = display_name_for_participant(&p.kind, &p.label, cx);
+        let display_name = display_name_for_participant(p.kind, &p.label, cx);
         let local = p.model_ref.as_deref().is_some_and(|m| {
             eidola_app_core::parse_model_ref(m).backend_id == eidola_app_core::LOCAL_BACKEND_ID
         });
@@ -2049,7 +2052,7 @@ impl SpaceView {
         let Some(edit) = self.inspector_participant_edit.as_ref() else {
             return div().into_any_element();
         };
-        let is_agent = edit.kind == "agent";
+        let is_agent = edit.kind == ParticipantKind::Agent;
         // Three members are never removable: the shared "You"; when this space
         // is an agent's **notebook**, that agent; and when it is an
         // agent-spawned **sub-space**, its owner. The notebook exists only for
@@ -2066,7 +2069,7 @@ impl SpaceView {
             && !self.inspector_participant_owns_this_notebook(&p.id, cx)
             && !self.inspector_participant_owns_this_subspace(&p.id, cx);
         let remove_id = p.id.clone();
-        let subject = display_name_for_participant(&p.kind, &p.label, cx);
+        let subject = display_name_for_participant(p.kind, &p.label, cx);
         // Only a **space-owned** agent can be shared: a referenced global
         // already is one, and promotion is one-way, so there is deliberately
         // nothing here that reads as "unshare".
@@ -2313,7 +2316,7 @@ impl SpaceView {
     ) -> AnyElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let name = display_name_for_participant(&p.kind, &p.label, cx);
+        let name = display_name_for_participant(p.kind, &p.label, cx);
         let reassurance = msg::inspector_share_note(cx, name.clone());
         v_flex()
             .id("space-inspector-p-share-confirm")
@@ -2963,7 +2966,7 @@ impl SpaceView {
                 let message = crate::error_copy::text(error, cx);
                 match roster.iter().find(|p| &p.id == pid) {
                     Some(p) => crate::error_copy::about(
-                        display_name_for_participant(&p.kind, &p.label, cx),
+                        display_name_for_participant(p.kind, &p.label, cx),
                         message,
                         cx,
                     ),

@@ -100,7 +100,7 @@ fn summary_actions(core: &AppCore, space: &str) -> Vec<(String, String)> {
         .block_on(core.test_space_actions(space.to_string()))
         .expect("actions")
         .into_iter()
-        .filter(|a| a.action_type == "checkpoint")
+        .filter(|a| a.action_type == eidola_app_core::ActionType::Checkpoint)
         .map(|a| {
             let text = a
                 .blocks
@@ -484,7 +484,8 @@ fn stalled_summary_headers_release_archival_and_a_queued_walk() {
             .await
             .unwrap();
             core.test_take_summary_triggers();
-            let mut responses = core.test_open_summary_window(true);
+            let mut responses =
+                core.test_open_window(eidola_app_core::test_seams::Window::SummaryResponse);
             let mut pass = std::pin::pin!(core.test_refresh_branch_summaries(fx.space.clone()));
             assert!(futures_util::poll!(&mut pass).is_pending());
             tokio::time::timeout(Duration::from_secs(10), async {
@@ -512,7 +513,7 @@ fn stalled_summary_headers_release_archival_and_a_queued_walk() {
             })
             .await
             .expect("archival queues behind the summary reader");
-            let mut entries = core.test_open_entry_window();
+            let mut entries = core.test_open_window(eidola_app_core::test_seams::Window::Entry);
             let mut walk = std::pin::pin!(core.test_drive_subspace(room.clone()));
             assert!(futures_util::poll!(&mut walk).is_pending());
             let enter = tokio::time::timeout(Duration::from_secs(2), entries.recv())
@@ -592,7 +593,11 @@ fn archive_during_summary(response: bool, reply: &str) {
         ))
         .expect("remote utility");
     core.test_take_summary_triggers();
-    let mut window = core.test_open_summary_window(response);
+    let mut window = core.test_open_window(if response {
+        eidola_app_core::test_seams::Window::SummaryResponse
+    } else {
+        eidola_app_core::test_seams::Window::SummaryRequest
+    });
     std::thread::scope(|scope| {
         let pass = scope.spawn(|| summarize(&core, &fx.space));
         let resume = core
@@ -893,7 +898,8 @@ fn an_unchanged_branch_is_not_resummarized_and_growth_supersedes() {
             .block_on(core.get_space_tree(fx.space.clone()))
             .expect("tree");
         assert!(
-            tree.iter().all(|n| n.action_type != "checkpoint"),
+            tree.iter()
+                .all(|n| n.action_type != eidola_app_core::ActionType::Checkpoint),
             "a summary is not a post: it collapses out of the render"
         );
     });

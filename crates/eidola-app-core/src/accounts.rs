@@ -215,6 +215,7 @@ impl Inner {
     #[cfg(feature = "test-support")]
     async fn pause_registry_refresh(&self) {
         let pause = self
+            .test
             .registry_pause
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -359,6 +360,7 @@ impl Inner {
         self.require_eidola_backend(&conn, backend).await?;
         #[cfg(feature = "test-support")]
         if self
+            .test
             .fail_account_writes
             .load(std::sync::atomic::Ordering::Relaxed)
         {

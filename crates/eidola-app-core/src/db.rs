@@ -1,9 +1,15 @@
+use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 
 use eidola_common::prompt_rules::ReasoningEffort;
 use turso::{Builder, Connection, Database, Value};
 
 use crate::error::AppError;
+use crate::stored::{
+    ActionStatus, ActionType, FINISHED_STATUSES_SQL, POST_TYPES_SQL, ParticipantKind,
+    ParticipantSource,
+};
+use crate::subspace_driver::DelegationEnd;
 use crate::subspaces::{
     MAX_LIVE_SUBSPACES_PER_OWNER, MAX_SPAWN_DEPTH, MAX_SUBAGENTS_PER_SPAWN, SpawnRefusal,
 };
@@ -31,6 +37,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../schema/migrations/0005_open_windows.sql"),
     include_str!("../schema/migrations/0006_post_edits.sql"),
     include_str!("../schema/migrations/0007_participant_seed.sql"),
+    include_str!("../schema/migrations/0008_delegation_end.sql"),
 ];
 
 /// Current schema version: the anchor's with every migration applied, which a
@@ -413,20 +420,14 @@ fn backups(data_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
 /// Overwrite and delete every prefix-cache key, in one transaction: a row left
 /// holding the overwritten key would be sent as one.
 async fn forget_every_cache_key(conn: &Connection) -> Result<(), AppError> {
-    begin_write(conn).await?;
-    let forgotten = async {
+    write_tx(conn, async {
         scrub_cache_keys_where(conn, "1", ()).await?;
         conn.execute("DELETE FROM prefix_cache_key", ())
             .await
             .map_err(AppError::db)?;
-        conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
         Ok(())
-    }
-    .await;
-    if forgotten.is_err() {
-        let _ = conn.execute("ROLLBACK", ()).await;
-    }
-    forgotten
+    })
+    .await
 }
 
 /// Copy the database, at schema `version`, to
@@ -579,11 +580,49 @@ pub const IMAGE_DB_NAME: &str = "eidola.db";
 /// the winner's committed state and decides against *that*, which is what the
 /// grant's promote-or-join branch (and #279's promote / retire / remove
 /// guards) were always meant to do (Codex review, PR #280).
-pub(crate) async fn begin_write(conn: &Connection) -> Result<(), AppError> {
+async fn begin_write(conn: &Connection) -> Result<(), AppError> {
     conn.execute("BEGIN IMMEDIATE", ())
         .await
         .map_err(AppError::db)?;
     Ok(())
+}
+
+/// Run `body` in a write transaction: committed if it succeeds, rolled back if
+/// it or the commit fails. `body` works on `conn`, and starts only once the
+/// writer is held.
+///
+/// `body` must not itself take a transaction on `conn`: they do not nest, and
+/// the inner one fails.
+pub(crate) async fn write_tx<T>(
+    conn: &Connection,
+    body: impl Future<Output = Result<T, AppError>>,
+) -> Result<T, AppError> {
+    match write_tx_unless_refused(conn, async { Ok(Ok::<T, Infallible>(body.await?)) }).await? {
+        Ok(done) => Ok(done),
+        Err(never) => match never {},
+    }
+}
+
+/// [`write_tx`] for a body that can also **refuse**: an answer to give, not a
+/// failure, and one that leaves nothing of the body's writes.
+pub(crate) async fn write_tx_unless_refused<T, R>(
+    conn: &Connection,
+    body: impl Future<Output = Result<Result<T, R>, AppError>>,
+) -> Result<Result<T, R>, AppError> {
+    begin_write(conn).await?;
+    let done = match body.await {
+        Ok(Ok(done)) => conn
+            .execute("COMMIT", ())
+            .await
+            .map(|_| Ok(done))
+            .map_err(AppError::db),
+        refused_or_failed => refused_or_failed,
+    };
+    if !matches!(done, Ok(Ok(_))) {
+        // Best effort: the refusal or failure is what the caller is told.
+        let _ = conn.execute("ROLLBACK", ()).await;
+    }
+    done
 }
 
 /// Open a connection with FK enforcement enabled. turso defaults
@@ -809,18 +848,7 @@ async fn ensure_default_participants(conn: &Connection) -> Result<(), AppError> 
 /// unrepresentable instead: there is nothing to detect, so nothing to
 /// misinterpret, and the seed simply stays retryable on the next open.
 async fn ensure_default_template_tx(conn: &Connection, now: i64) -> Result<(), AppError> {
-    begin_write(conn).await?;
-    match ensure_default_template_tx_body(conn, now).await {
-        Ok(()) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(())
-        }
-        Err(e) => {
-            // Best-effort rollback; propagate the original error regardless.
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    write_tx(conn, ensure_default_template_tx_body(conn, now)).await
 }
 
 async fn ensure_default_template_tx_body(conn: &Connection, now: i64) -> Result<(), AppError> {
@@ -998,20 +1026,11 @@ pub async fn pin_issuer_key_epoch(
         message: "issuer epoch out of range".into(),
     })?;
     let oldest = i64::try_from(oldest_kept).unwrap_or(i64::MAX);
-    begin_write(conn).await?;
-    match pin_issuer_key_epoch_body(conn, backend_id, scope, epoch, issuer_key_id, oldest, now)
-        .await
-    {
-        Ok(pinned) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(pinned)
-        }
-        Err(e) => {
-            // Best-effort rollback; propagate the original error regardless.
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    write_tx(
+        conn,
+        pin_issuer_key_epoch_body(conn, backend_id, scope, epoch, issuer_key_id, oldest, now),
+    )
+    .await
 }
 
 async fn pin_issuer_key_epoch_body(
@@ -1205,8 +1224,7 @@ pub async fn list_pending_issuances(
 /// the spend began. All inputs in one transaction. Returns how many were
 /// released.
 pub async fn release_unsent_spend(conn: &Connection, ids: &[String]) -> Result<usize, AppError> {
-    begin_write(conn).await?;
-    let released = async {
+    write_tx(conn, async {
         let mut n = 0;
         for id in ids {
             n += conn
@@ -1220,18 +1238,8 @@ pub async fn release_unsent_spend(conn: &Connection, ids: &[String]) -> Result<u
                 .map_err(AppError::db)? as usize;
         }
         Ok::<usize, AppError>(n)
-    }
-    .await;
-    match released {
-        Ok(n) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(n)
-        }
-        Err(e) => {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    })
+    .await
 }
 
 /// Mark an issuance the server answered as debiting nothing, so recovery
@@ -1405,9 +1413,8 @@ pub async fn insert_spend_inputs(
     inputs: &[SpendInputRecord<'_>],
     created_at: i64,
 ) -> Result<(), AppError> {
-    begin_write(conn).await?;
-    let group = conn
-        .execute(
+    write_tx(conn, async {
+        conn.execute(
             "INSERT INTO spend_group (id, backend_id, created_at) VALUES (?1, ?2, ?3)",
             (
                 Value::Text(spend_group.to_string()),
@@ -1415,16 +1422,12 @@ pub async fn insert_spend_inputs(
                 Value::Integer(created_at),
             ),
         )
-        .await;
-    if let Err(e) = group {
-        let _ = conn.execute("ROLLBACK", ()).await;
-        return Err(AppError::Database {
+        .await
+        .map_err(|e| AppError::Database {
             message: format!("failed to insert spend group: {e}"),
-        });
-    }
-    for input in inputs {
-        let inserted = conn
-            .execute(
+        })?;
+        for input in inputs {
+            conn.execute(
                 "INSERT INTO pre_credential (id, backend_id, type, credential_nonce, \
                      issuer_key_id, data, credits, spend_amount, spend_proof_data, spend_group, \
                      created_at) \
@@ -1441,16 +1444,14 @@ pub async fn insert_spend_inputs(
                     Value::Text(backend_id.to_string()),
                 ),
             )
-            .await;
-        if let Err(e) = inserted {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            return Err(AppError::Database {
+            .await
+            .map_err(|e| AppError::Database {
                 message: format!("failed to insert refund pre_credential: {e}"),
-            });
+            })?;
         }
-    }
-    conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 /// One spend of one credential, its own request's only input.
@@ -1892,8 +1893,7 @@ pub async fn link_account(
     secret: &str,
     now: i64,
 ) -> Result<bool, AppError> {
-    begin_write(conn).await?;
-    let linked = async {
+    write_tx(conn, async {
         conn.execute(
             "INSERT OR IGNORE INTO backend_account (backend_id, updated_at) VALUES (?1, ?2)",
             (Value::Text(backend_id.to_string()), Value::Integer(now)),
@@ -1914,18 +1914,8 @@ pub async fn link_account(
             .await
             .map_err(AppError::db)?;
         Ok::<bool, AppError>(changed == 1)
-    }
-    .await;
-    match linked {
-        Ok(linked) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(linked)
-        }
-        Err(e) => {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    })
+    .await
 }
 
 /// Unlink `backend_id`'s account. Returns whether one was linked.
@@ -2030,17 +2020,7 @@ pub async fn backend_holdings(
 /// left with only a domain-separator override goes with the old
 /// configuration. Decided in one `BEGIN IMMEDIATE`.
 pub async fn insert_backend(conn: &Connection, row: &BackendRow) -> Result<(), AppError> {
-    begin_write(conn).await?;
-    match insert_backend_body(conn, row).await {
-        Ok(()) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(())
-        }
-        Err(e) => {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    write_tx(conn, insert_backend_body(conn, row)).await
 }
 
 async fn insert_backend_body(conn: &Connection, row: &BackendRow) -> Result<(), AppError> {
@@ -2349,22 +2329,14 @@ pub async fn remove_backend(
     held: crate::backends::Removal,
     now: i64,
 ) -> Result<RemovalOutcome, AppError> {
-    begin_write(conn).await?;
-    match remove_backend_tx_body(conn, id, held, now).await {
-        Ok(outcome) => {
-            if matches!(outcome, RemovalOutcome::Removed { .. }) {
-                conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            } else {
-                let _ = conn.execute("ROLLBACK", ()).await;
-            }
-            Ok(outcome)
-        }
-        Err(e) => {
-            // Best-effort rollback; propagate the original error regardless.
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    let removal = write_tx_unless_refused(conn, async {
+        Ok(match remove_backend_tx_body(conn, id, held, now).await? {
+            removed @ RemovalOutcome::Removed { .. } => Ok(removed),
+            refused => Err(refused),
+        })
+    })
+    .await?;
+    Ok(removal.unwrap_or_else(|refused| refused))
 }
 
 /// What [`remove_backend`] did.
@@ -2776,32 +2748,24 @@ pub(crate) async fn claim_prefix_cache_key(
     carrying: Option<crate::prefix_cache::KeyIdentity>,
     now: i64,
 ) -> Result<ClaimOutcome, AppError> {
-    begin_write(conn).await?;
-    let claimed = claim_prefix_cache_key_body(
+    let (claimed, replaced) = write_tx(
         conn,
-        space_id,
-        participant_id,
-        selection,
-        weights,
-        scope,
-        carrying,
-        now,
+        claim_prefix_cache_key_body(
+            conn,
+            space_id,
+            participant_id,
+            selection,
+            weights,
+            scope,
+            carrying,
+            now,
+        ),
     )
-    .await;
-    match claimed {
-        Ok((claimed, replaced)) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            if replaced {
-                truncate_log_after_forgetting_keys(conn).await;
-            }
-            Ok(claimed)
-        }
-        Err(e) => {
-            // Best-effort rollback; propagate the original error regardless.
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
+    .await?;
+    if replaced {
+        truncate_log_after_forgetting_keys(conn).await;
     }
+    Ok(claimed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3340,7 +3304,7 @@ pub(crate) async fn forget_unsendable_cache_keys(conn: &Connection) -> Result<u6
 /// explicit owner via [`insert_participant`].
 pub async fn ensure_participant(
     conn: &Connection,
-    kind: &str,
+    kind: ParticipantKind,
     label: &str,
     provider_id: Option<&str>,
     created_at: i64,
@@ -3354,7 +3318,7 @@ pub async fn ensure_participant(
         .map_err(AppError::db)?;
     let mut rows = stmt
         .query((
-            Value::Text(kind.to_string()),
+            Value::Text(kind.as_str().into()),
             Value::Text(label.to_string()),
         ))
         .await
@@ -3368,19 +3332,21 @@ pub async fn ensure_participant(
     let id = uuid::Uuid::now_v7().to_string();
     insert_participant(
         conn,
-        &id,
-        "global",
-        None,
-        None,
-        kind,
-        label,
-        None,
-        None,
-        None,
-        "explicit",
-        "member",
-        provider_id,
-        created_at,
+        &ParticipantEntry {
+            id: &id,
+            owner: ParticipantOwner::Global,
+            kind,
+            role: "member",
+            persona: &Persona {
+                label: label.to_string(),
+                model_ref: None,
+                system_prompt: None,
+                notify_policy: "explicit".to_string(),
+                reasoning_effort: None,
+            },
+            provider_id,
+            created_at,
+        },
     )
     .await?;
     Ok(id)
@@ -3611,18 +3577,7 @@ pub(crate) async fn discard_space_if_pristine(
     conn: &Connection,
     space_id: &str,
 ) -> Result<bool, AppError> {
-    begin_write(conn).await?;
-    match discard_space_if_pristine_body(conn, space_id).await {
-        Ok(discarded) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(discarded)
-        }
-        Err(e) => {
-            // Best-effort rollback; propagate the original error regardless.
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    write_tx(conn, discard_space_if_pristine_body(conn, space_id)).await
 }
 
 async fn discard_space_if_pristine_body(
@@ -3889,17 +3844,18 @@ pub async fn is_live_subspace(conn: &Connection, space_id: &str) -> Result<bool,
 /// restart because the rows do — an in-memory tally would reset the meter every
 /// time the process came back, which is the one way a budget can be escaped.
 /// A turn that failed wrote neither and is deliberately not counted: nothing
-/// was produced and nothing was persisted to produce it from. Driven turns
-/// keep that true by writing no generation on failure; a human's *blocking*
-/// verb in a room writes a `status = 'error'` generation instead, so the
-/// terminal-status filter is what keeps the sentence true of every writer.
+/// was produced and nothing was persisted to produce it from. No turn writes
+/// a generation on failure; a profile may hold `status = 'error'` generations
+/// from releases that did, and the terminal-status filter keeps them uncounted.
 /// Superseded generations stay counted on purpose — each was a turn that ran.
 pub async fn turns_taken_in_space(conn: &Connection, space_id: &str) -> Result<i64, AppError> {
     let mut rows = conn
         .query(
-            "SELECT COUNT(*) FROM action \
+            &format!(
+                "SELECT COUNT(*) FROM action \
              WHERE space_id = ?1 AND action_type IN ('inference', 'decision') \
-               AND status IN ('complete', 'cancelled')",
+               AND status IN ({FINISHED_STATUSES_SQL})"
+            ),
             (Value::Text(space_id.to_string()),),
         )
         .await
@@ -3916,7 +3872,7 @@ pub async fn turns_taken_in_space(conn: &Connection, space_id: &str) -> Result<i
 /// at most one of each).
 #[derive(Debug, Clone)]
 pub struct ContinuationSource {
-    pub action_type: String,
+    pub action_type: ActionType,
     pub participant_id: String,
     pub model: Option<String>,
     pub truncated: bool,
@@ -3943,7 +3899,7 @@ pub async fn continuation_source(
         return Ok(None);
     };
     let mut source = ContinuationSource {
-        action_type: row.get::<String>(3).map_err(AppError::db)?,
+        action_type: ActionType::column(&row, 3)?,
         participant_id: row.get::<String>(0).map_err(AppError::db)?,
         model: row.get::<Option<String>>(1).map_err(AppError::db)?,
         truncated: row.get::<i64>(2).map_err(AppError::db)? != 0,
@@ -4039,10 +3995,10 @@ pub async fn first_quotable_block(
 /// **Only a generation the parent actually shows answers it.** Current,
 /// because a superseded generation shows nobody anything — and in a terminal
 /// status and a post type, the same predicate `get_space_tree_data` renders
-/// by, because "current" alone is not "visible": a report regenerated against
-/// a failing upstream persists a **current `status = 'error'`** generation
-/// carrying the report's replicated edges (`persist_turn`), which the
-/// transcript hides — counting that edge would settle the room on a report
+/// by, because "current" alone is not "visible": a profile may hold a report
+/// whose failed regeneration an earlier release wrote as a **current
+/// `status = 'error'`** generation carrying the report's replicated edges,
+/// which the transcript hides — counting that edge would settle the room on a report
 /// the parent cannot show, durably and across restarts. A report regenerated
 /// *successfully* carries its edges forward (`prepare_turn`'s replication, the
 /// rule `edit_post` has always followed), so the tip still answers; the
@@ -4071,8 +4027,8 @@ pub async fn has_reference_from(
            AND origin.supersedes_action_id IS NULL \
          WHERE aa.relation = 'reference' AND aa.antecedent_action_id = ?1 \
            AND a.space_id = ?2 AND origin.participant_id = ?3 \
-           AND a.status IN ('complete', 'cancelled') \
-           AND a.action_type IN ({POST_ACTION_TYPES_SQL}) \
+           AND a.status IN ({FINISHED_STATUSES_SQL}) \
+           AND a.action_type IN ({POST_TYPES_SQL}) \
          LIMIT 1"
     );
     let mut rows = conn
@@ -4114,10 +4070,10 @@ pub async fn has_reference_from(
 /// one ordering a writer's clock cannot contradict (see [`action_watermark`])
 /// — and **a generation the parent shows** (current, terminal status, post
 /// type — the transcript's predicate, as settlement reads it): an answer
-/// whose regeneration failed leaves a current `status = 'error'` tip, and a
-/// superseded generation that matched here would end the wait and put the
-/// report beneath an answer rendering resolves to nothing — at the
-/// conversation root, not under the owner's visible word. With the item's tip
+/// whose failed regeneration an earlier release wrote leaves a current
+/// `status = 'error'` tip, and a superseded generation that matched here would
+/// end the wait and put the report beneath an answer rendering resolves to
+/// nothing — at the conversation root, not under the owner's visible word. With the item's tip
 /// hidden nothing of that item matches, so the wait goes on waiting, which is
 /// the honest reading: the visible answer is gone until a regeneration lands
 /// or the grace alarm ends the wait against the anchor.
@@ -4170,8 +4126,8 @@ pub async fn last_reply_by_participant(
          WHERE a.space_id = ?1 AND origin.participant_id = ?2 \
            AND ante.item_id = anchored.item_id AND ante.space_id = anchored.space_id \
            AND a.rowid > ?4 \
-           AND a.status IN ('complete', 'cancelled') \
-           AND a.action_type IN ({POST_ACTION_TYPES_SQL}) \
+           AND a.status IN ({FINISHED_STATUSES_SQL}) \
+           AND a.action_type IN ({POST_TYPES_SQL}) \
          ORDER BY a.rowid DESC LIMIT 1"
     );
     let mut stmt = conn.prepare(&sql).await.map_err(AppError::db)?;
@@ -4237,8 +4193,8 @@ pub async fn last_post_by_participant(
          JOIN action origin ON origin.item_id = a.item_id AND origin.space_id = a.space_id \
            AND origin.supersedes_action_id IS NULL \
          WHERE a.space_id = ?1 AND origin.participant_id = ?2 \
-           AND a.status IN ('complete', 'cancelled') \
-           AND a.action_type IN ({POST_ACTION_TYPES_SQL}) \
+           AND a.status IN ({FINISHED_STATUSES_SQL}) \
+           AND a.action_type IN ({POST_TYPES_SQL}) \
          ORDER BY a.rowid DESC LIMIT 1"
     );
     let mut rows = conn
@@ -4348,7 +4304,10 @@ pub(crate) async fn test_insert_space_capability(
 /// one. An agent without one is skipped by every planner
 /// (`Inner::mechanical_plan`), so seating it schedules nothing.
 fn has_model(p: &ParticipantRow) -> bool {
-    p.model_ref.as_deref().is_some_and(|m| !m.trim().is_empty())
+    p.persona
+        .model_ref
+        .as_deref()
+        .is_some_and(|m| !m.trim().is_empty())
 }
 
 /// Everything a spawn needs, with every id already minted by the caller so the
@@ -4439,21 +4398,7 @@ pub(crate) async fn spawn_subspace_tx(
     conn: &Connection,
     plan: &SubspacePlan<'_>,
 ) -> Result<Result<String, SpawnRefusal>, AppError> {
-    begin_write(conn).await?;
-    match spawn_subspace_tx_body(conn, plan).await {
-        Ok(Ok(title)) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(Ok(title))
-        }
-        Ok(Err(refusal)) => {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Ok(Err(refusal))
-        }
-        Err(e) => {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    write_tx_unless_refused(conn, spawn_subspace_tx_body(conn, plan)).await
 }
 
 async fn spawn_subspace_tx_body(
@@ -4501,7 +4446,7 @@ async fn spawn_subspace_tx_body(
     let owner = match get_participant(conn, plan.owner_participant_id).await? {
         Some(p)
             if p.scope == "global"
-                && p.kind == "agent"
+                && p.kind == ParticipantKind::Agent
                 && p.removed_at.is_none()
                 && is_space_member(conn, plan.parent_space_id, plan.owner_participant_id)
                     .await? =>
@@ -4515,7 +4460,7 @@ async fn spawn_subspace_tx_body(
     if !has_model(&owner) {
         refuse!(SpawnRefusal::NoModelConfigured {
             participant_id: plan.owner_participant_id.to_string(),
-            label: Some(owner.label.clone()),
+            label: Some(owner.persona.label.clone()),
         });
     }
 
@@ -4614,17 +4559,21 @@ async fn spawn_subspace_tx_body(
     // seating one would report a spawn that scheduled nothing.
     for id in plan.participant_ids {
         match get_participant(conn, id).await? {
-            Some(p) if p.scope == "global" && p.kind == "agent" && p.removed_at.is_none() => {
+            Some(p)
+                if p.scope == "global"
+                    && p.kind == ParticipantKind::Agent
+                    && p.removed_at.is_none() =>
+            {
                 if !is_space_member(conn, plan.parent_space_id, id).await? {
                     refuse!(SpawnRefusal::ParticipantHasLeft {
                         participant_id: id.to_string(),
-                        label: Some(p.label.clone()),
+                        label: Some(p.persona.label.clone()),
                     });
                 }
                 if !has_model(&p) {
                     refuse!(SpawnRefusal::NoModelConfigured {
                         participant_id: id.to_string(),
-                        label: Some(p.label.clone()),
+                        label: Some(p.persona.label.clone()),
                     });
                 }
             }
@@ -4657,7 +4606,7 @@ async fn spawn_subspace_tx_body(
     let title = plan
         .title
         .map(str::to_string)
-        .unwrap_or_else(|| owner.label.clone());
+        .unwrap_or_else(|| owner.persona.label.clone());
 
     // ---- writes -----------------------------------------------------------
     //
@@ -4706,12 +4655,7 @@ async fn spawn_subspace_tx_body(
     // so this decides one thing only: who a post in this room wakes.
     insert_participant_ref(
         conn,
-        "space_participant",
-        "space_id",
-        plan.space_id,
-        plan.owner_participant_id,
-        "owner",
-        plan.now,
+        RosterOwner::Space(plan.space_id),
         &ParticipantRefRow {
             participant_id: plan.owner_participant_id.to_string(),
             role: "owner".to_string(),
@@ -4727,12 +4671,7 @@ async fn spawn_subspace_tx_body(
     for id in plan.participant_ids {
         insert_participant_ref(
             conn,
-            "space_participant",
-            "space_id",
-            plan.space_id,
-            id,
-            "member",
-            plan.now,
+            RosterOwner::Space(plan.space_id),
             &ParticipantRefRow {
                 participant_id: id.to_string(),
                 role: "member".to_string(),
@@ -4754,20 +4693,13 @@ async fn spawn_subspace_tx_body(
         conn,
         &ActionEntry {
             id: plan.brief_action_id.to_string(),
-            space_id: plan.space_id.to_string(),
-            participant_id: plan.owner_participant_id.to_string(),
             item_id: plan.brief_item_id.to_string(),
-            supersedes_action_id: None,
-            action_type: BRIEF_ACTION_TYPE.to_string(),
-            status: "complete".to_string(),
-            intent: None,
-            model: None,
-            input_tokens: None,
-            output_tokens: None,
-            credits_consumed: None,
-            truncated: false,
-            resumable: false,
-            created_at: plan.now,
+            ..ActionEntry::new(
+                ActionType::Brief,
+                plan.space_id.to_string(),
+                plan.owner_participant_id.to_string(),
+                plan.now,
+            )
         },
     )
     .await?;
@@ -4812,6 +4744,19 @@ async fn spawn_subspace_tx_body(
 // config of a referenced global is COALESCE(override, global config).
 // ---------------------------------------------------------------------------
 
+/// How a participant takes part: what a template, a space or the library gives
+/// an agent, and what a copy between them carries. Its **seed** is not here:
+/// a copy deliberately does not take it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Persona {
+    pub label: String,
+    pub model_ref: Option<String>,
+    pub system_prompt: Option<String>,
+    pub notify_policy: String,
+    /// The reasoning level its turns ask for; `None` = the model's default.
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
 /// A participant's own row — the config lives here (scope-owned).
 #[derive(Clone, Debug)]
 pub struct ParticipantRow {
@@ -4819,15 +4764,10 @@ pub struct ParticipantRow {
     pub scope: String,
     pub owner_space_id: Option<String>,
     pub owner_template_id: Option<String>,
-    pub kind: String,
-    pub label: String,
-    pub model_ref: Option<String>,
-    pub system_prompt: Option<String>,
-    pub notify_policy: String,
+    pub kind: ParticipantKind,
+    pub persona: Persona,
     pub role: String,
     pub removed_at: Option<i64>,
-    /// The reasoning level its turns ask for; `None` = the model's default.
-    pub reasoning_effort: Option<ReasoningEffort>,
     /// The sampler seed the participant's own turns are sent with
     /// ([`read_seed`]).
     pub seed: Option<u32>,
@@ -4842,15 +4782,11 @@ pub struct ParticipantRow {
 pub struct EffectiveParticipantRow {
     pub participant_id: String,
     pub scope: String,
-    pub source: String,
-    pub kind: String,
-    pub label: String,
-    pub model_ref: Option<String>,
-    pub system_prompt: Option<String>,
-    pub notify_policy: String,
+    pub source: ParticipantSource,
+    pub kind: ParticipantKind,
+    /// Every field but the reasoning effort may be a membership's override.
+    pub persona: Persona,
     pub role: String,
-    /// The participant row's own: no membership overrides it.
-    pub reasoning_effort: Option<ReasoningEffort>,
     /// The participant row's own seed: a sampling setting, with no
     /// per-membership override.
     pub seed: Option<u32>,
@@ -4915,32 +4851,39 @@ fn read_seed(row: &turso::Row, index: usize) -> Result<Option<u32>, AppError> {
         .transpose()
 }
 
-/// Insert a participant row with an explicit scope + owner. `provider_id` is
-/// transport/forensic linkage (not a mirrored config column); copied instances
-/// carry `None`.
+/// Who a participant row belongs to: its scope, and the space or template that
+/// owns it.
+#[derive(Clone, Copy, Debug)]
+pub enum ParticipantOwner<'a> {
+    /// The shared library.
+    Global,
+    Space(&'a str),
+    Template(&'a str),
+}
+
+/// A participant row to insert.
+pub struct ParticipantEntry<'a> {
+    pub id: &'a str,
+    pub owner: ParticipantOwner<'a>,
+    pub kind: ParticipantKind,
+    pub role: &'a str,
+    pub persona: &'a Persona,
+    /// Transport/forensic linkage, not configuration: a copied row has none.
+    pub provider_id: Option<&'a str>,
+    pub created_at: i64,
+}
+
+/// Insert a participant row.
 ///
-/// A `scope = 'space'` row **stamps its owner space** — a space's agent roster
+/// A row a space owns **stamps its space** — a space's agent roster
 /// is part of its configuration footprint, and both doors that grow it (the
 /// roster's Add, and the model picker's mint of an agent for an unmatched
 /// model) are changes to the space. Instantiation uses this primitive too and
 /// takes its stamp back at the end of its own transaction, which is where the
 /// birth-vs-change distinction belongs (see [`instantiate_template`]).
-#[allow(clippy::too_many_arguments)]
 pub async fn insert_participant(
     conn: &Connection,
-    id: &str,
-    scope: &str,
-    owner_space_id: Option<&str>,
-    owner_template_id: Option<&str>,
-    kind: &str,
-    label: &str,
-    model_ref: Option<&str>,
-    system_prompt: Option<&str>,
-    reasoning_effort: Option<ReasoningEffort>,
-    notify_policy: &str,
-    role: &str,
-    provider_id: Option<&str>,
-    created_at: i64,
+    entry: &ParticipantEntry<'_>,
 ) -> Result<(), AppError> {
     // **Before the insert, not after.** turso autocommits each statement, so a
     // stamp written afterwards leaves a window in which the new participant is
@@ -4949,28 +4892,34 @@ pub async fn insert_participant(
     // nothing and the roster change is simply gone. Marking first can only
     // over-mark (a failed insert leaves a space nothing changed looking
     // touched), which costs a listing row.
-    if let Some(space_id) = owner_space_id.filter(|_| scope == "space") {
-        touch_space(conn, space_id, created_at).await?;
+    if let ParticipantOwner::Space(space_id) = entry.owner {
+        touch_space(conn, space_id, entry.created_at).await?;
     }
+    let (scope, owner_space_id, owner_template_id) = match entry.owner {
+        ParticipantOwner::Global => ("global", None, None),
+        ParticipantOwner::Space(id) => ("space", Some(id), None),
+        ParticipantOwner::Template(id) => ("template", None, Some(id)),
+    };
+    let persona = entry.persona;
     conn.execute(
         "INSERT INTO participant \
          (id, scope, owner_space_id, owner_template_id, kind, label, model_ref, \
           system_prompt, notify_policy, role, provider_id, created_at, reasoning_effort) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         (
-            Value::Text(id.to_string()),
+            Value::Text(entry.id.to_string()),
             Value::Text(scope.to_string()),
             opt_str(owner_space_id),
             opt_str(owner_template_id),
-            Value::Text(kind.to_string()),
-            Value::Text(label.to_string()),
-            opt_str(model_ref),
-            opt_str(system_prompt),
-            Value::Text(notify_policy.to_string()),
-            Value::Text(role.to_string()),
-            opt_str(provider_id),
-            Value::Integer(created_at),
-            opt_str(reasoning_effort.map(ReasoningEffort::as_str)),
+            Value::Text(entry.kind.as_str().into()),
+            Value::Text(persona.label.clone()),
+            opt_text(&persona.model_ref),
+            opt_text(&persona.system_prompt),
+            Value::Text(persona.notify_policy.clone()),
+            Value::Text(entry.role.to_string()),
+            opt_str(entry.provider_id),
+            Value::Integer(entry.created_at),
+            opt_str(persona.reasoning_effort.map(ReasoningEffort::as_str)),
         ),
     )
     .await
@@ -4980,18 +4929,39 @@ pub async fn insert_participant(
     Ok(())
 }
 
+const PARTICIPANT_COLUMNS: &str = "id, scope, owner_space_id, owner_template_id, kind, label, \
+     model_ref, system_prompt, notify_policy, role, removed_at, reasoning_effort, seed";
+
+/// The participant [`PARTICIPANT_COLUMNS`] select.
+fn participant_row(row: &turso::Row) -> Result<ParticipantRow, AppError> {
+    Ok(ParticipantRow {
+        id: row.get::<String>(0).map_err(AppError::db)?,
+        scope: row.get::<String>(1).map_err(AppError::db)?,
+        owner_space_id: row.get::<Option<String>>(2).map_err(AppError::db)?,
+        owner_template_id: row.get::<Option<String>>(3).map_err(AppError::db)?,
+        kind: ParticipantKind::column(row, 4)?,
+        persona: Persona {
+            label: row.get::<String>(5).map_err(AppError::db)?,
+            model_ref: row.get::<Option<String>>(6).map_err(AppError::db)?,
+            system_prompt: row.get::<Option<String>>(7).map_err(AppError::db)?,
+            notify_policy: row.get::<String>(8).map_err(AppError::db)?,
+            reasoning_effort: effort_column(row, 11)?,
+        },
+        role: row.get::<String>(9).map_err(AppError::db)?,
+        removed_at: row.get::<Option<i64>>(10).map_err(AppError::db)?,
+        seed: read_seed(row, 12)?,
+    })
+}
+
 /// Fetch one participant's own row by id.
 pub async fn get_participant(
     conn: &Connection,
     id: &str,
 ) -> Result<Option<ParticipantRow>, AppError> {
     let mut stmt = conn
-        .prepare(
-            "SELECT id, scope, owner_space_id, owner_template_id, kind, label, \
-                    model_ref, system_prompt, notify_policy, role, removed_at, \
-                    reasoning_effort, seed \
-             FROM participant WHERE id = ?1",
-        )
+        .prepare(&format!(
+            "SELECT {PARTICIPANT_COLUMNS} FROM participant WHERE id = ?1",
+        ))
         .await
         .map_err(AppError::db)?;
     let mut rows = stmt
@@ -5000,21 +4970,7 @@ pub async fn get_participant(
         .map_err(AppError::db)?;
     match rows.next().await.map_err(AppError::db)? {
         None => Ok(None),
-        Some(row) => Ok(Some(ParticipantRow {
-            id: row.get::<String>(0).map_err(AppError::db)?,
-            scope: row.get::<String>(1).map_err(AppError::db)?,
-            owner_space_id: row.get::<Option<String>>(2).map_err(AppError::db)?,
-            owner_template_id: row.get::<Option<String>>(3).map_err(AppError::db)?,
-            kind: row.get::<String>(4).map_err(AppError::db)?,
-            label: row.get::<String>(5).map_err(AppError::db)?,
-            model_ref: row.get::<Option<String>>(6).map_err(AppError::db)?,
-            system_prompt: row.get::<Option<String>>(7).map_err(AppError::db)?,
-            notify_policy: row.get::<String>(8).map_err(AppError::db)?,
-            role: row.get::<String>(9).map_err(AppError::db)?,
-            removed_at: row.get::<Option<i64>>(10).map_err(AppError::db)?,
-            reasoning_effort: effort_column(&row, 11)?,
-            seed: read_seed(&row, 12)?,
-        })),
+        Some(row) => Ok(Some(participant_row(&row)?)),
     }
 }
 
@@ -5145,7 +5101,7 @@ pub async fn list_space_owned_participants(
     conn: &Connection,
     space_id: &str,
 ) -> Result<Vec<ParticipantRow>, AppError> {
-    owned_participants(conn, "owner_space_id", space_id).await
+    owned_participants(conn, RosterOwner::Space(space_id)).await
 }
 
 /// Owned participants of a template (`scope='template'`, not removed).
@@ -5153,43 +5109,27 @@ pub async fn list_template_owned_participants(
     conn: &Connection,
     template_id: &str,
 ) -> Result<Vec<ParticipantRow>, AppError> {
-    owned_participants(conn, "owner_template_id", template_id).await
+    owned_participants(conn, RosterOwner::Template(template_id)).await
 }
 
 async fn owned_participants(
     conn: &Connection,
-    owner_col: &str,
-    owner_id: &str,
+    owner: RosterOwner<'_>,
 ) -> Result<Vec<ParticipantRow>, AppError> {
+    let owner_col = owner.owned_column();
     let sql = format!(
-        "SELECT id, scope, owner_space_id, owner_template_id, kind, label, \
-                model_ref, system_prompt, notify_policy, role, removed_at, \
-                reasoning_effort, seed \
+        "SELECT {PARTICIPANT_COLUMNS} \
          FROM participant WHERE {owner_col} = ?1 AND removed_at IS NULL \
          ORDER BY created_at, id"
     );
     let mut stmt = conn.prepare(&sql).await.map_err(AppError::db)?;
     let mut rows = stmt
-        .query((Value::Text(owner_id.to_string()),))
+        .query((Value::Text(owner.id().to_string()),))
         .await
         .map_err(AppError::db)?;
     let mut out = Vec::new();
     while let Some(row) = rows.next().await.map_err(AppError::db)? {
-        out.push(ParticipantRow {
-            id: row.get::<String>(0).map_err(AppError::db)?,
-            scope: row.get::<String>(1).map_err(AppError::db)?,
-            owner_space_id: row.get::<Option<String>>(2).map_err(AppError::db)?,
-            owner_template_id: row.get::<Option<String>>(3).map_err(AppError::db)?,
-            kind: row.get::<String>(4).map_err(AppError::db)?,
-            label: row.get::<String>(5).map_err(AppError::db)?,
-            model_ref: row.get::<Option<String>>(6).map_err(AppError::db)?,
-            system_prompt: row.get::<Option<String>>(7).map_err(AppError::db)?,
-            notify_policy: row.get::<String>(8).map_err(AppError::db)?,
-            role: row.get::<String>(9).map_err(AppError::db)?,
-            removed_at: row.get::<Option<i64>>(10).map_err(AppError::db)?,
-            reasoning_effort: effort_column(&row, 11)?,
-            seed: read_seed(&row, 12)?,
-        });
+        out.push(participant_row(&row)?);
     }
     Ok(out)
 }
@@ -5342,18 +5282,7 @@ pub(crate) async fn promote_participant_tx(
     conn: &Connection,
     promotion: &Promotion<'_>,
 ) -> Result<(), AppError> {
-    begin_write(conn).await?;
-    match promote_participant_tx_body(conn, promotion).await {
-        Ok(()) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(())
-        }
-        Err(e) => {
-            // Best-effort rollback; propagate the original error regardless.
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    write_tx(conn, promote_participant_tx_body(conn, promotion)).await
 }
 
 async fn promote_participant_tx_body(
@@ -5589,26 +5518,18 @@ pub(crate) async fn grant_space_membership_tx(
     notebook_space_id: &str,
     now: i64,
 ) -> Result<GrantOutcome, AppError> {
-    begin_write(conn).await?;
-    let body = grant_space_membership_tx_body(
+    write_tx(
         conn,
-        space_id,
-        participant_id,
-        role,
-        notebook_space_id,
-        now,
+        grant_space_membership_tx_body(
+            conn,
+            space_id,
+            participant_id,
+            role,
+            notebook_space_id,
+            now,
+        ),
     )
-    .await;
-    match body {
-        Ok(outcome) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(outcome)
-        }
-        Err(e) => {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    .await
 }
 
 /// Join a global into a space and answer with the membership **as of the
@@ -5628,8 +5549,7 @@ pub(crate) async fn join_space_participant_tx(
     role: &str,
     now: i64,
 ) -> Result<Option<(bool, EffectiveParticipantRow)>, AppError> {
-    begin_write(conn).await?;
-    let body = async {
+    write_tx(conn, async {
         // A sub-space has exactly one owner and it is minted with the room.
         refuse_second_subspace_owner(conn, space_id, role, participant_id).await?;
         let joined = ensure_space_participant(conn, space_id, participant_id, role, now).await?;
@@ -5638,18 +5558,8 @@ pub(crate) async fn join_space_participant_tx(
             .into_iter()
             .find(|m| m.participant_id == participant_id);
         Ok::<_, AppError>(member.map(|m| (joined, m)))
-    }
-    .await;
-    match body {
-        Ok(found) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(found)
-        }
-        Err(e) => {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    })
+    .await
 }
 
 /// What the grant did **and what it left behind** — the membership as of the
@@ -5687,7 +5597,10 @@ async fn grant_space_membership_tx_body(
         })?;
     if row.removed_at.is_some() {
         return Err(AppError::Config {
-            message: format!("{} has been retired and cannot rejoin a space", row.label),
+            message: format!(
+                "{} has been retired and cannot rejoin a space",
+                row.persona.label
+            ),
         });
     }
     // A sub-space has exactly one owner and it is minted with the room. Asked
@@ -5725,7 +5638,7 @@ async fn grant_space_membership_tx_body(
             // twice (a second insert on the same key fails the transaction) —
             // `promote_participant`'s own rule, applied here.
             let grant = (space_id != home_space_id).then_some(MembershipGrant { space_id, role });
-            let notebook_title = format!("{} — notebook", row.label);
+            let notebook_title = format!("{} — notebook", row.persona.label);
             promote_participant_tx_body(
                 conn,
                 &Promotion {
@@ -5750,7 +5663,7 @@ async fn grant_space_membership_tx_body(
                 message: format!(
                     "{} belongs to a space template, not a space, so it cannot be given \
                      membership (scope: {other})",
-                    row.label
+                    row.persona.label
                 ),
             });
         }
@@ -5925,27 +5838,16 @@ pub(crate) async fn retire_participant_tx(
     participant_id: &str,
     now: i64,
 ) -> Result<Retirement, AppError> {
-    begin_write(conn).await?;
-    match async {
+    let (retirement, forgotten) = write_tx(conn, async {
         let done = retire_participant_tx_body(conn, participant_id, now).await?;
         let forgotten = forget_unsendable_cache_keys(conn).await?;
         Ok((done, forgotten))
+    })
+    .await?;
+    if forgotten > 0 {
+        truncate_log_after_forgetting_keys(conn).await;
     }
-    .await
-    {
-        Ok((retirement, forgotten)) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            if forgotten > 0 {
-                truncate_log_after_forgetting_keys(conn).await;
-            }
-            Ok(retirement)
-        }
-        Err(e) => {
-            // Best-effort rollback; propagate the original error regardless.
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    Ok(retirement)
 }
 
 async fn retire_participant_tx_body(
@@ -6178,7 +6080,7 @@ pub struct ReferencedPostRow {
     /// Effective label of the author in *its own* space (the override applies
     /// where the post was written, which is where it is being read from).
     pub participant_label: String,
-    pub action_type: String,
+    pub action_type: ActionType,
     /// The action's `text` blocks, concatenated in ordinal order (`thinking`
     /// and tool blocks are never part of the readable transcript).
     pub text: String,
@@ -6207,13 +6109,13 @@ pub async fn referenced_post(
     let mut stmt = conn
         .prepare(&format!(
             "SELECT a.space_id, s.title, a.item_id, \
-                    COALESCE(sp.override_label, p.label), a.action_type, a.created_at \
+                    {POST_AUTHOR_LABEL_SQL}, a.action_type, a.created_at \
              FROM action a \
              JOIN space s ON s.id = a.space_id \
              JOIN participant p ON p.id = a.participant_id \
              LEFT JOIN space_participant sp \
                     ON sp.space_id = a.space_id AND sp.participant_id = a.participant_id \
-             WHERE a.id = ?1 AND a.action_type IN ({POST_ACTION_TYPES_SQL})",
+             WHERE a.id = ?1 AND a.action_type IN ({POST_TYPES_SQL})",
         ))
         .await
         .map_err(AppError::db)?;
@@ -6228,7 +6130,7 @@ pub async fn referenced_post(
     let space_title = row.get::<Option<String>>(1).map_err(AppError::db)?;
     let item_id = row.get::<String>(2).map_err(AppError::db)?;
     let participant_label = row.get::<String>(3).map_err(AppError::db)?;
-    let action_type = row.get::<String>(4).map_err(AppError::db)?;
+    let action_type = ActionType::column(&row, 4)?;
     let created_at = row.get::<i64>(5).map_err(AppError::db)?;
 
     // The readable transcript is `text` blocks only — the same rule both
@@ -6278,13 +6180,11 @@ pub async fn participant_spaces(
     participant_id: &str,
 ) -> Result<Vec<SpaceListRow>, AppError> {
     let sql = format!(
-        "SELECT s.id, s.title, s.created_at, s.archived_at, \
-                COALESCE(MAX(a.created_at), s.created_at) AS last_activity_at, \
-                COUNT(a.id) AS message_count \
+        "SELECT {SPACE_LIST_COLUMNS} \
          FROM space s \
          LEFT JOIN action a ON a.space_id = s.id \
-              AND a.action_type IN ({POST_ACTION_TYPES_SQL}) \
-              AND a.status IN ('complete', 'cancelled') \
+              AND a.action_type IN ({POST_TYPES_SQL}) \
+              AND a.status IN ({FINISHED_STATUSES_SQL}) \
               AND NOT EXISTS ( \
                   SELECT 1 FROM action sup WHERE sup.supersedes_action_id = a.id \
               ) \
@@ -6311,20 +6211,12 @@ pub async fn participant_spaces(
         .map_err(AppError::db)?;
     let mut out = Vec::new();
     while let Some(row) = rows.next().await.map_err(AppError::db)? {
-        out.push(SpaceListRow {
-            id: row.get::<String>(0).map_err(AppError::db)?,
-            title: row.get::<Option<String>>(1).map_err(AppError::db)?,
-            created_at: row.get::<i64>(2).map_err(AppError::db)?,
-            archived_at: row.get::<Option<i64>>(3).map_err(AppError::db)?,
-            last_activity_at: row.get::<i64>(4).map_err(AppError::db)?,
-            message_count: row.get::<i64>(5).map_err(AppError::db)?,
-            // **Deliberately never a parent here.** This read is model-facing
-            // (`list_my_spaces`), and membership is its whole boundary: naming
-            // the conversation a delegated room was opened from would report a
-            // space the asking agent may well not be in, from a listing that
-            // exists to report only the ones it is.
-            parent: None,
-        });
+        // **Deliberately never a parent here.** This read is model-facing
+        // (`list_my_spaces`), and membership is its whole boundary: naming
+        // the conversation a delegated room was opened from would report a
+        // space the asking agent may well not be in, from a listing that
+        // exists to report only the ones it is.
+        out.push(space_list_row(&row, None)?);
     }
     Ok(out)
 }
@@ -6346,12 +6238,7 @@ async fn insert_space_participant(
 ) -> Result<(), AppError> {
     insert_participant_ref(
         conn,
-        "space_participant",
-        "space_id",
-        space_id,
-        participant_id,
-        role,
-        joined_at,
+        RosterOwner::Space(space_id),
         &ParticipantRefRow {
             participant_id: participant_id.to_string(),
             role: role.to_string(),
@@ -6453,16 +6340,44 @@ async fn ensure_space_participant(
     Ok(n > 0)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The space or template a set of participants belongs to.
+#[derive(Clone, Copy)]
+enum RosterOwner<'a> {
+    Space(&'a str),
+    Template(&'a str),
+}
+
+impl<'a> RosterOwner<'a> {
+    fn id(self) -> &'a str {
+        match self {
+            Self::Space(id) | Self::Template(id) => id,
+        }
+    }
+
+    /// The table its references to shared participants are in, and that table's
+    /// owner column.
+    fn references(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Space(_) => ("space_participant", "space_id"),
+            Self::Template(_) => ("space_template_participant", "template_id"),
+        }
+    }
+
+    /// The column naming it on the participant rows it owns.
+    fn owned_column(self) -> &'static str {
+        match self {
+            Self::Space(_) => "owner_space_id",
+            Self::Template(_) => "owner_template_id",
+        }
+    }
+}
+
+/// Write `reference` into `owner`'s roster. `ignore` leaves a participant
+/// already in it as it stands.
 async fn insert_participant_ref(
     conn: &Connection,
-    table: &str,
-    owner_col: &str,
-    owner_id: &str,
-    participant_id: &str,
-    role: &str,
-    joined_at: i64,
-    overrides: &ParticipantRefRow,
+    owner: RosterOwner<'_>,
+    reference: &ParticipantRefRow,
     ignore: bool,
 ) -> Result<(), AppError> {
     // A space's membership is part of its configuration footprint, so a join
@@ -6470,9 +6385,10 @@ async fn insert_participant_ref(
     // before the insert for the ordering reason `update_participant_config`
     // states; instantiation's own copies are un-stamped wholesale at the end of
     // its transaction, so birth is still pristine.
-    if table == "space_participant" {
-        touch_space(conn, owner_id, joined_at).await?;
+    if let RosterOwner::Space(space_id) = owner {
+        touch_space(conn, space_id, reference.joined_at).await?;
     }
+    let (table, owner_col) = owner.references();
     let verb = if ignore { "INSERT OR IGNORE" } else { "INSERT" };
     let sql = format!(
         "{verb} INTO {table} \
@@ -6483,14 +6399,14 @@ async fn insert_participant_ref(
     conn.execute(
         &sql,
         (
-            Value::Text(owner_id.to_string()),
-            Value::Text(participant_id.to_string()),
-            Value::Text(role.to_string()),
-            Value::Integer(joined_at),
-            opt_text(&overrides.override_label),
-            opt_text(&overrides.override_model_ref),
-            opt_text(&overrides.override_system_prompt),
-            opt_text(&overrides.override_notify_policy),
+            Value::Text(owner.id().to_string()),
+            Value::Text(reference.participant_id.clone()),
+            Value::Text(reference.role.clone()),
+            Value::Integer(reference.joined_at),
+            opt_text(&reference.override_label),
+            opt_text(&reference.override_model_ref),
+            opt_text(&reference.override_system_prompt),
+            opt_text(&reference.override_notify_policy),
         ),
     )
     .await
@@ -6510,45 +6426,16 @@ async fn insert_participant_ref(
 /// retired) is refused rather than parked in columns nothing reads, which is
 /// what keeps "your write was refused" from meaning "your write is waiting to
 /// reappear".
-#[allow(clippy::too_many_arguments)]
+///
+/// `model_premise` is the model the caller believed the membership resolves to
+/// (`COALESCE(override, base)`): `Some` makes a membership whose effective model
+/// has since changed strike nothing, so a write derived from that model (the
+/// newer-weights switch) cannot overwrite a newer choice.
 pub async fn update_space_participant_override(
     conn: &Connection,
     space_id: &str,
     participant_id: &str,
-    override_label: Option<Option<&str>>,
-    override_model_ref: Option<Option<&str>>,
-    override_system_prompt: Option<Option<&str>>,
-    override_notify_policy: Option<Option<&str>>,
-    now: i64,
-) -> Result<bool, AppError> {
-    update_space_participant_override_if(
-        conn,
-        space_id,
-        participant_id,
-        override_label,
-        override_model_ref,
-        override_system_prompt,
-        override_notify_policy,
-        None,
-        now,
-    )
-    .await
-}
-
-/// [`update_space_participant_override`], also conditioned on the model the
-/// caller believed the membership resolves to (`COALESCE(override, base)`):
-/// `Some` makes a membership whose effective model has since changed strike
-/// nothing, so a write derived from that model (the newer-weights switch)
-/// cannot overwrite a newer choice.
-#[allow(clippy::too_many_arguments)]
-pub async fn update_space_participant_override_if(
-    conn: &Connection,
-    space_id: &str,
-    participant_id: &str,
-    override_label: Option<Option<&str>>,
-    override_model_ref: Option<Option<&str>>,
-    override_system_prompt: Option<Option<&str>>,
-    override_notify_policy: Option<Option<&str>>,
+    write: &crate::ParticipantOverride,
     model_premise: Option<Option<&str>>,
     now: i64,
 ) -> Result<bool, AppError> {
@@ -6559,13 +6446,13 @@ pub async fn update_space_participant_override_if(
     ];
     let mut policy_param: Option<usize> = None;
     for (col, val) in [
-        ("override_label", override_label),
-        ("override_model_ref", override_model_ref),
-        ("override_system_prompt", override_system_prompt),
-        ("override_notify_policy", override_notify_policy),
+        ("override_label", &write.label),
+        ("override_model_ref", &write.model_ref),
+        ("override_system_prompt", &write.system_prompt),
+        ("override_notify_policy", &write.notify_policy),
     ] {
         if let Some(inner) = val {
-            params.push(opt_str(inner));
+            params.push(opt_text(inner));
             sets.push(format!("{col} = ?{}", params.len()));
             if col == "override_notify_policy" {
                 policy_param = Some(params.len());
@@ -6643,18 +6530,7 @@ pub async fn insert_template_participant(
     template_id: &str,
     r: &ParticipantRefRow,
 ) -> Result<(), AppError> {
-    insert_participant_ref(
-        conn,
-        "space_template_participant",
-        "template_id",
-        template_id,
-        &r.participant_id,
-        &r.role,
-        r.joined_at,
-        r,
-        false,
-    )
-    .await
+    insert_participant_ref(conn, RosterOwner::Template(template_id), r, false).await
 }
 
 /// What [`remove_space_participant_tx`] did — decided by the write, not by the
@@ -6726,26 +6602,16 @@ pub(crate) async fn remove_space_participant_tx(
     participant_id: &str,
     now: i64,
 ) -> Result<SpaceDeparture, AppError> {
-    begin_write(conn).await?;
-    match async {
+    let (outcome, forgotten) = write_tx(conn, async {
         let done = remove_space_participant_tx_body(conn, space_id, participant_id, now).await?;
         let forgotten = forget_unsendable_cache_keys(conn).await?;
         Ok((done, forgotten))
+    })
+    .await?;
+    if forgotten > 0 {
+        truncate_log_after_forgetting_keys(conn).await;
     }
-    .await
-    {
-        Ok((outcome, forgotten)) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            if forgotten > 0 {
-                truncate_log_after_forgetting_keys(conn).await;
-            }
-            Ok(outcome)
-        }
-        Err(e) => {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    Ok(outcome)
 }
 
 async fn remove_space_participant_tx_body(
@@ -6955,7 +6821,7 @@ pub async fn list_space_participant_refs(
     conn: &Connection,
     space_id: &str,
 ) -> Result<Vec<ParticipantRefRow>, AppError> {
-    list_participant_refs(conn, "space_participant", "space_id", space_id).await
+    list_participant_refs(conn, RosterOwner::Space(space_id)).await
 }
 
 /// The live reference rows of a template, for copying.
@@ -6963,21 +6829,14 @@ pub async fn list_template_participant_refs(
     conn: &Connection,
     template_id: &str,
 ) -> Result<Vec<ParticipantRefRow>, AppError> {
-    list_participant_refs(
-        conn,
-        "space_template_participant",
-        "template_id",
-        template_id,
-    )
-    .await
+    list_participant_refs(conn, RosterOwner::Template(template_id)).await
 }
 
 async fn list_participant_refs(
     conn: &Connection,
-    table: &str,
-    owner_col: &str,
-    owner_id: &str,
+    owner: RosterOwner<'_>,
 ) -> Result<Vec<ParticipantRefRow>, AppError> {
+    let (table, owner_col) = owner.references();
     let sql = format!(
         "SELECT participant_id, role, joined_at, override_label, override_model_ref, \
                 override_system_prompt, override_notify_policy \
@@ -6986,7 +6845,7 @@ async fn list_participant_refs(
     );
     let mut stmt = conn.prepare(&sql).await.map_err(AppError::db)?;
     let mut rows = stmt
-        .query((Value::Text(owner_id.to_string()),))
+        .query((Value::Text(owner.id().to_string()),))
         .await
         .map_err(AppError::db)?;
     let mut out = Vec::new();
@@ -7005,14 +6864,7 @@ pub async fn space_participants(
     conn: &Connection,
     space_id: &str,
 ) -> Result<Vec<EffectiveParticipantRow>, AppError> {
-    effective_participants(
-        conn,
-        "space_participant",
-        "space_id",
-        "owner_space_id",
-        space_id,
-    )
-    .await
+    effective_participants(conn, RosterOwner::Space(space_id)).await
 }
 
 /// The effective participants of a template (same shape as [`space_participants`]).
@@ -7020,23 +6872,16 @@ pub async fn template_participants(
     conn: &Connection,
     template_id: &str,
 ) -> Result<Vec<EffectiveParticipantRow>, AppError> {
-    effective_participants(
-        conn,
-        "space_template_participant",
-        "template_id",
-        "owner_template_id",
-        template_id,
-    )
-    .await
+    effective_participants(conn, RosterOwner::Template(template_id)).await
 }
 
 async fn effective_participants(
     conn: &Connection,
-    ref_table: &str,
-    owner_col: &str,
-    participant_owner_col: &str,
-    owner_id: &str,
+    owner: RosterOwner<'_>,
 ) -> Result<Vec<EffectiveParticipantRow>, AppError> {
+    let (ref_table, owner_col) = owner.references();
+    let participant_owner_col = owner.owned_column();
+    let owner_id = owner.id();
     // Two arms: owned rows (own config), then referenced globals
     // (COALESCE(override, config)). Wrapped so ORDER BY can reference the
     // unioned output columns cleanly. `?1`/`?2` are both the owner id.
@@ -7073,14 +6918,16 @@ async fn effective_participants(
         out.push(EffectiveParticipantRow {
             participant_id: row.get::<String>(0).map_err(AppError::db)?,
             scope: row.get::<String>(1).map_err(AppError::db)?,
-            source: row.get::<String>(2).map_err(AppError::db)?,
-            kind: row.get::<String>(3).map_err(AppError::db)?,
-            label: row.get::<String>(4).map_err(AppError::db)?,
-            model_ref: row.get::<Option<String>>(5).map_err(AppError::db)?,
-            system_prompt: row.get::<Option<String>>(6).map_err(AppError::db)?,
-            notify_policy: row.get::<String>(7).map_err(AppError::db)?,
+            source: ParticipantSource::column(&row, 2)?,
+            kind: ParticipantKind::column(&row, 3)?,
+            persona: Persona {
+                label: row.get::<String>(4).map_err(AppError::db)?,
+                model_ref: row.get::<Option<String>>(5).map_err(AppError::db)?,
+                system_prompt: row.get::<Option<String>>(6).map_err(AppError::db)?,
+                notify_policy: row.get::<String>(7).map_err(AppError::db)?,
+                reasoning_effort: effort_column(&row, 9)?,
+            },
             role: row.get::<String>(8).map_err(AppError::db)?,
-            reasoning_effort: effort_column(&row, 9)?,
             seed: read_seed(&row, 10)?,
         });
     }
@@ -7098,7 +6945,7 @@ pub async fn space_agent_participant_by_model(
 ) -> Result<Option<(String, String)>, AppError> {
     let members = space_participants(conn, space_id).await?;
     Ok(members.into_iter().find_map(|m| {
-        if m.kind == "agent" && m.model_ref.as_deref() == Some(model_ref) {
+        if m.kind == ParticipantKind::Agent && m.persona.model_ref.as_deref() == Some(model_ref) {
             Some((m.participant_id, m.scope))
         } else {
             None
@@ -7334,16 +7181,59 @@ pub async fn set_template_router_model(
     Ok(n > 0)
 }
 
-/// A validated template-participant tuple for the transactional update:
-/// `(label, model_ref, system_prompt, notify_policy, reasoning_effort)`
-/// (agents only).
-pub type TemplateParticipantInput = (
-    String,
-    Option<String>,
-    Option<String>,
-    String,
-    Option<ReasoningEffort>,
-);
+/// Create a template with its agents in one transaction, so none is ever
+/// listed, or instantiated from, without the agents it was made with.
+pub(crate) async fn create_template_tx(
+    conn: &Connection,
+    id: &str,
+    title: &str,
+    cascade_limit: i64,
+    participants: &[Persona],
+    now: i64,
+) -> Result<(), AppError> {
+    write_tx(
+        conn,
+        create_template_tx_body(conn, id, title, cascade_limit, participants, now),
+    )
+    .await
+}
+
+async fn create_template_tx_body(
+    conn: &Connection,
+    id: &str,
+    title: &str,
+    cascade_limit: i64,
+    participants: &[Persona],
+    now: i64,
+) -> Result<(), AppError> {
+    insert_space_template(conn, id, title, cascade_limit, None, now).await?;
+    insert_template_agents(conn, id, participants, now).await
+}
+
+/// Write `participants` as agents the template owns.
+async fn insert_template_agents(
+    conn: &Connection,
+    id: &str,
+    participants: &[Persona],
+    now: i64,
+) -> Result<(), AppError> {
+    for persona in participants {
+        insert_participant(
+            conn,
+            &ParticipantEntry {
+                id: &uuid::Uuid::now_v7().to_string(),
+                owner: ParticipantOwner::Template(id),
+                kind: ParticipantKind::Agent,
+                role: "member",
+                persona,
+                provider_id: None,
+                created_at: now,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
 
 /// Update a template's settings **and/or** replace its OWNED participant set,
 /// **atomically** in one transaction. turso autocommits each statement, so a
@@ -7362,21 +7252,14 @@ pub(crate) async fn update_template_tx(
     id: &str,
     title: Option<&str>,
     cascade_limit: Option<i64>,
-    participants: Option<&[TemplateParticipantInput]>,
+    participants: Option<&[Persona]>,
     now: i64,
 ) -> Result<(), AppError> {
-    begin_write(conn).await?;
-    match update_template_tx_body(conn, id, title, cascade_limit, participants, now).await {
-        Ok(()) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(())
-        }
-        Err(e) => {
-            // Best-effort rollback; propagate the original error regardless.
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    write_tx(
+        conn,
+        update_template_tx_body(conn, id, title, cascade_limit, participants, now),
+    )
+    .await
 }
 
 async fn update_template_tx_body(
@@ -7384,7 +7267,7 @@ async fn update_template_tx_body(
     id: &str,
     title: Option<&str>,
     cascade_limit: Option<i64>,
-    participants: Option<&[TemplateParticipantInput]>,
+    participants: Option<&[Persona]>,
     now: i64,
 ) -> Result<(), AppError> {
     if title.is_some() || cascade_limit.is_some() {
@@ -7392,25 +7275,7 @@ async fn update_template_tx_body(
     }
     if let Some(participants) = participants {
         delete_template_owned_participants(conn, id).await?;
-        for (label, model_ref, system_prompt, notify_policy, reasoning_effort) in participants {
-            insert_participant(
-                conn,
-                &uuid::Uuid::now_v7().to_string(),
-                "template",
-                None,
-                Some(id),
-                "agent",
-                label,
-                model_ref.as_deref(),
-                system_prompt.as_deref(),
-                *reasoning_effort,
-                notify_policy,
-                "member",
-                None,
-                now,
-            )
-            .await?;
-        }
+        insert_template_agents(conn, id, participants, now).await?;
     }
     Ok(())
 }
@@ -7460,19 +7325,11 @@ pub(crate) async fn instantiate_template(
     linkability: &str,
     now: i64,
 ) -> Result<(), AppError> {
-    begin_write(conn).await?;
-    match instantiate_template_body(conn, template_id, new_space_id, title, linkability, now).await
-    {
-        Ok(()) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(())
-        }
-        Err(e) => {
-            // Best-effort rollback; propagate the original error regardless.
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    write_tx(
+        conn,
+        instantiate_template_body(conn, template_id, new_space_id, title, linkability, now),
+    )
+    .await
 }
 
 async fn instantiate_template_body(
@@ -7516,19 +7373,15 @@ async fn instantiate_template_body(
     for p in list_template_owned_participants(conn, template_id).await? {
         insert_participant(
             conn,
-            &uuid::Uuid::now_v7().to_string(),
-            "space",
-            Some(new_space_id),
-            None,
-            &p.kind,
-            &p.label,
-            p.model_ref.as_deref(),
-            p.system_prompt.as_deref(),
-            p.reasoning_effort,
-            &p.notify_policy,
-            &p.role,
-            None,
-            now,
+            &ParticipantEntry {
+                id: &uuid::Uuid::now_v7().to_string(),
+                owner: ParticipantOwner::Space(new_space_id),
+                kind: p.kind,
+                role: &p.role,
+                persona: &p.persona,
+                provider_id: None,
+                created_at: now,
+            },
         )
         .await?;
     }
@@ -7537,15 +7390,14 @@ async fn instantiate_template_body(
     for r in list_template_participant_refs(conn, template_id).await? {
         insert_participant_ref(
             conn,
-            "space_participant",
-            "space_id",
-            new_space_id,
-            &r.participant_id,
-            &r.role,
-            now,
-            &r,
-            true, // OR IGNORE — a template that already references "User" won't
-                  // collide with the ensure below.
+            RosterOwner::Space(new_space_id),
+            &ParticipantRefRow {
+                joined_at: now,
+                ..r
+            },
+            // A template that already references "User" won't collide with the
+            // ensure below.
+            true,
         )
         .await?;
     }
@@ -7580,8 +7432,22 @@ async fn instantiate_template_body(
 /// Project a space's current participants + settings into a **new template**:
 /// copy `cascade_limit` and `router_model`; copy the space's OWNED participants
 /// into TEMPLATE-owned rows; copy its reference rows (with overrides) into
-/// template references.
-pub async fn template_from_space(
+/// template references. One transaction, as [`create_template_tx`] is.
+pub(crate) async fn template_from_space_tx(
+    conn: &Connection,
+    space_id: &str,
+    title: &str,
+    new_template_id: &str,
+    now: i64,
+) -> Result<(), AppError> {
+    write_tx(
+        conn,
+        template_from_space_tx_body(conn, space_id, title, new_template_id, now),
+    )
+    .await
+}
+
+async fn template_from_space_tx_body(
     conn: &Connection,
     space_id: &str,
     title: &str,
@@ -7609,19 +7475,15 @@ pub async fn template_from_space(
     for p in list_space_owned_participants(conn, space_id).await? {
         insert_participant(
             conn,
-            &uuid::Uuid::now_v7().to_string(),
-            "template",
-            None,
-            Some(new_template_id),
-            &p.kind,
-            &p.label,
-            p.model_ref.as_deref(),
-            p.system_prompt.as_deref(),
-            p.reasoning_effort,
-            &p.notify_policy,
-            &p.role,
-            None,
-            now,
+            &ParticipantEntry {
+                id: &uuid::Uuid::now_v7().to_string(),
+                owner: ParticipantOwner::Template(new_template_id),
+                kind: p.kind,
+                role: &p.role,
+                persona: &p.persona,
+                provider_id: None,
+                created_at: now,
+            },
         )
         .await?;
     }
@@ -7651,21 +7513,62 @@ pub struct ActionEntry {
     /// Prior generation this one replaces; `None` for gen 0. (The generation
     /// *number* is derived from this chain, not stored.)
     pub supersedes_action_id: Option<String>,
-    pub action_type: String,
-    pub status: String,
+    pub action_type: ActionType,
+    pub status: ActionStatus,
     pub intent: Option<String>,
-    pub model: Option<String>,
+    /// The model call that wrote this action, for one a model wrote.
+    pub generation: Option<Generation>,
+    pub created_at: i64,
+}
+
+impl ActionEntry {
+    /// A complete action that begins a new item, with its own fresh ids and
+    /// nothing generated.
+    pub fn new(
+        action_type: ActionType,
+        space_id: String,
+        participant_id: String,
+        created_at: i64,
+    ) -> Self {
+        Self {
+            id: uuid::Uuid::now_v7().to_string(),
+            space_id,
+            participant_id,
+            item_id: uuid::Uuid::now_v7().to_string(),
+            supersedes_action_id: None,
+            action_type,
+            status: ActionStatus::Complete,
+            intent: None,
+            generation: None,
+            created_at,
+        }
+    }
+}
+
+/// What a model call left on the action it wrote.
+#[derive(Clone, Debug, Default)]
+pub struct Generation {
+    pub model: String,
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
+    /// `None` when the call bills nothing.
     pub credits_consumed: Option<i64>,
-    /// The upstream stopped this generation at the completion ceiling rather
-    /// than because the model was done. Only an `inference` may set it (the
-    /// schema CHECKs that); every other writer passes `false`.
-    pub truncated: bool,
-    /// A truncated generation whose text is exactly what the model generated, so
-    /// it can be continued (the schema CHECKs it implies `truncated`).
-    pub resumable: bool,
-    pub created_at: i64,
+    pub ending: Ending,
+}
+
+/// How a generation stopped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ending {
+    /// The model was done.
+    #[default]
+    Finished,
+    /// The upstream stopped it at the completion ceiling. Only an `inference`
+    /// may say so (the schema CHECKs that).
+    Truncated {
+        /// Its text is exactly what the model generated, so it can be
+        /// continued.
+        resumable: bool,
+    },
 }
 
 /// Everything one saved post is made of — see [`post_tx`].
@@ -7734,18 +7637,7 @@ pub(crate) async fn post_tx(
     conn: &Connection,
     plan: &PostPlan<'_>,
 ) -> Result<PostOutcome, AppError> {
-    begin_write(conn).await?;
-    match post_tx_body(conn, plan).await {
-        Ok(outcome) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(outcome)
-        }
-        Err(e) => {
-            // Best-effort rollback; propagate the original error regardless.
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    write_tx(conn, post_tx_body(conn, plan)).await
 }
 
 async fn post_tx_body(conn: &Connection, plan: &PostPlan<'_>) -> Result<PostOutcome, AppError> {
@@ -7770,20 +7662,13 @@ async fn post_tx_body(conn: &Connection, plan: &PostPlan<'_>) -> Result<PostOutc
         conn,
         &ActionEntry {
             id: plan.action_id.to_string(),
-            space_id: plan.space_id.to_string(),
-            participant_id: plan.participant_id.to_string(),
             item_id: plan.item_id.to_string(),
-            supersedes_action_id: None,
-            action_type: "user_input".to_string(),
-            status: "complete".to_string(),
-            intent: None,
-            model: None,
-            input_tokens: None,
-            output_tokens: None,
-            credits_consumed: None,
-            truncated: false,
-            resumable: false,
-            created_at: plan.created_at,
+            ..ActionEntry::new(
+                ActionType::UserInput,
+                plan.space_id.to_string(),
+                plan.participant_id.to_string(),
+                plan.created_at,
+            )
         },
     )
     .await?;
@@ -7813,6 +7698,7 @@ async fn post_tx_body(conn: &Connection, plan: &PostPlan<'_>) -> Result<PostOutc
             spec.range_start,
             spec.range_end,
             spec.annotation.as_deref(),
+            None,
         )
         .await?;
     }
@@ -7863,18 +7749,7 @@ pub(crate) async fn edit_post_tx(
     conn: &Connection,
     plan: &EditPostPlan<'_>,
 ) -> Result<bool, AppError> {
-    begin_write(conn).await?;
-    match edit_post_tx_body(conn, plan).await {
-        Ok(drafts) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(drafts)
-        }
-        Err(e) => {
-            // Best-effort rollback; propagate the original error regardless.
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    write_tx(conn, edit_post_tx_body(conn, plan)).await
 }
 
 async fn edit_post_tx_body(conn: &Connection, plan: &EditPostPlan<'_>) -> Result<bool, AppError> {
@@ -7882,20 +7757,14 @@ async fn edit_post_tx_body(conn: &Connection, plan: &EditPostPlan<'_>) -> Result
         conn,
         &ActionEntry {
             id: plan.action_id.to_string(),
-            space_id: plan.space_id.to_string(),
-            participant_id: plan.participant_id.to_string(),
             item_id: plan.item_id.to_string(),
             supersedes_action_id: Some(plan.supersedes_action_id.to_string()),
-            action_type: "user_input".to_string(),
-            status: "complete".to_string(),
-            intent: None,
-            model: None,
-            input_tokens: None,
-            output_tokens: None,
-            credits_consumed: None,
-            truncated: false,
-            resumable: false,
-            created_at: plan.created_at,
+            ..ActionEntry::new(
+                ActionType::UserInput,
+                plan.space_id.to_string(),
+                plan.participant_id.to_string(),
+                plan.created_at,
+            )
         },
     )
     .await?;
@@ -7921,6 +7790,7 @@ async fn edit_post_tx_body(conn: &Connection, plan: &EditPostPlan<'_>) -> Result
             r.range_start,
             r.range_end,
             r.annotation.as_deref(),
+            r.delegation_end,
         )
         .await?;
     }
@@ -8094,6 +7964,11 @@ pub async fn last_model_sha256(
 /// `participant_scope` is `NOT NULL`, so an unknown participant fails loudly
 /// here instead of inserting a NULL echo (which MATCH SIMPLE would then skip).
 pub async fn insert_action(conn: &Connection, entry: &ActionEntry) -> Result<(), AppError> {
+    let generation = entry.generation.as_ref();
+    let (truncated, resumable) = match generation.map(|g| g.ending) {
+        None | Some(Ending::Finished) => (false, false),
+        Some(Ending::Truncated { resumable }) => (true, resumable),
+    };
     conn.execute(
         "INSERT INTO action (id, space_id, participant_id, participant_scope, item_id, \
          supersedes_action_id, supersedes_item_id, action_type, status, \
@@ -8114,24 +7989,15 @@ pub async fn insert_action(conn: &Connection, entry: &ActionEntry) -> Result<(),
                 Some(_) => Value::Text(entry.item_id.clone()),
                 None => Value::Null,
             },
-            Value::Text(entry.action_type.clone()),
-            Value::Text(entry.status.clone()),
+            Value::Text(entry.action_type.as_str().into()),
+            Value::Text(entry.status.as_str().into()),
             opt_text(&entry.intent),
-            opt_text(&entry.model),
-            match entry.input_tokens {
-                Some(t) => Value::Integer(t),
-                None => Value::Null,
-            },
-            match entry.output_tokens {
-                Some(t) => Value::Integer(t),
-                None => Value::Null,
-            },
-            match entry.credits_consumed {
-                Some(c) => Value::Integer(c),
-                None => Value::Null,
-            },
-            Value::Integer(i64::from(entry.truncated)),
-            Value::Integer(i64::from(entry.resumable)),
+            opt_text(&generation.map(|g| g.model.clone())),
+            opt_int(generation.and_then(|g| g.input_tokens)),
+            opt_int(generation.and_then(|g| g.output_tokens)),
+            opt_int(generation.and_then(|g| g.credits_consumed)),
+            Value::Integer(i64::from(truncated)),
+            Value::Integer(i64::from(resumable)),
             Value::Integer(entry.created_at),
         ),
     )
@@ -8140,6 +8006,50 @@ pub async fn insert_action(conn: &Connection, entry: &ActionEntry) -> Result<(),
         message: format!("failed to insert action: {e}"),
     })?;
     Ok(())
+}
+
+/// See [`crate::AppCore::test_insert_error_generation`]. Returns the new
+/// generation's id and its space.
+#[cfg(feature = "test-support")]
+pub(crate) async fn test_insert_error_generation(
+    conn: &Connection,
+    action_id: &str,
+) -> Result<(String, String), AppError> {
+    let (_, space_id) = action_item_and_space(conn, action_id)
+        .await?
+        .ok_or_else(|| AppError::Internal {
+            message: format!("action not found: {action_id}"),
+        })?;
+    let id = uuid::Uuid::now_v7().to_string();
+    write_tx(conn, async {
+        conn.execute(
+            "INSERT INTO action (id, space_id, participant_id, participant_scope, item_id, \
+         supersedes_action_id, supersedes_item_id, action_type, status, created_at) \
+         SELECT ?1, a.space_id, a.participant_id, p.scope, a.item_id, a.id, a.item_id, \
+                'inference', 'error', ?2 \
+         FROM action a JOIN participant p ON p.id = a.participant_id WHERE a.id = ?3",
+            (
+                Value::Text(id.clone()),
+                Value::Integer(crate::now_ms()),
+                Value::Text(action_id.to_string()),
+            ),
+        )
+        .await
+        .map_err(AppError::db)?;
+        conn.execute(
+            "INSERT INTO action_antecedent (action_id, antecedent_action_id, ordinal, relation, \
+         content_block_id, range_start, range_end, annotation) \
+         SELECT ?1, antecedent_action_id, ordinal, relation, content_block_id, range_start, \
+                range_end, annotation \
+         FROM action_antecedent WHERE action_id = ?2",
+            (Value::Text(id.clone()), Value::Text(action_id.to_string())),
+        )
+        .await
+        .map_err(AppError::db)?;
+        Ok(())
+    })
+    .await?;
+    Ok((id, space_id))
 }
 
 pub async fn insert_action_antecedent(
@@ -8181,6 +8091,7 @@ pub async fn insert_reference_antecedent(
     range_start: Option<i64>,
     range_end: Option<i64>,
     annotation: Option<&str>,
+    delegation_end: Option<DelegationEnd>,
 ) -> Result<(), AppError> {
     fn opt_text(v: Option<&str>) -> Value {
         match v {
@@ -8197,8 +8108,8 @@ pub async fn insert_reference_antecedent(
     conn.execute(
         "INSERT INTO action_antecedent \
          (action_id, antecedent_action_id, ordinal, relation, \
-          content_block_id, range_start, range_end, annotation) \
-         VALUES (?1, ?2, ?3, 'reference', ?4, ?5, ?6, ?7)",
+          content_block_id, range_start, range_end, annotation, delegation_end) \
+         VALUES (?1, ?2, ?3, 'reference', ?4, ?5, ?6, ?7, ?8)",
         (
             Value::Text(action_id.to_string()),
             Value::Text(antecedent_action_id.to_string()),
@@ -8207,6 +8118,7 @@ pub async fn insert_reference_antecedent(
             opt_int(range_start),
             opt_int(range_end),
             opt_text(annotation),
+            opt_text(delegation_end.map(|end| end.token()).as_deref()),
         ),
     )
     .await
@@ -8226,6 +8138,7 @@ pub struct ReferenceEdgeRow {
     pub range_start: Option<i64>,
     pub range_end: Option<i64>,
     pub annotation: Option<String>,
+    pub delegation_end: Option<DelegationEnd>,
     /// `text_content` of the referenced content block, when the edge carries
     /// a `content_block_id` and that block has text.
     pub block_text: Option<String>,
@@ -8234,7 +8147,7 @@ pub struct ReferenceEdgeRow {
     /// [`is_post_action_type`] + [`QUOTABLE_BLOCK_TYPE`] — *without* the query
     /// dropping rows: `edit_post` replicates whatever edges exist, and a
     /// replication that silently lost one would rewrite history.
-    pub antecedent_action_type: String,
+    pub antecedent_action_type: ActionType,
     pub block_type: Option<String>,
     /// The quoted post's author, as its **own** space names it:
     /// `COALESCE(space_participant.override_label, participant.label)` joined
@@ -8249,7 +8162,7 @@ impl ReferenceEdgeRow {
     /// `text` block and nothing else (see [`crate::Inner::validate_reference_spec`]
     /// for why an edge could be otherwise).
     pub fn is_quotable(&self) -> bool {
-        is_post_action_type(&self.antecedent_action_type)
+        self.antecedent_action_type.is_post()
             && self.block_type.as_deref() == Some(QUOTABLE_BLOCK_TYPE)
     }
 
@@ -8269,8 +8182,8 @@ impl ReferenceEdgeRow {
 /// (a reading space's override is that space's name for somebody, and using it
 /// on a cross-space passage misattributes it), and there is **no liveness
 /// filter** — who wrote a post goes on being named after they retire, which is
-/// exactly the record retirement promises to leave alone. Expects the author's
-/// action to be in scope as `ant`, and binds `p` / `sp`.
+/// exactly the record retirement promises to leave alone. Reads the author as
+/// `p` and their membership of the post's space as `sp`.
 pub(crate) const POST_AUTHOR_LABEL_SQL: &str = "COALESCE(sp.override_label, p.label)";
 
 /// The joins [`POST_AUTHOR_LABEL_SQL`] reads from.
@@ -8303,6 +8216,35 @@ pub async fn post_author_label(
     }
 }
 
+/// An edge's `delegation_end`. A value this build does not know reads as no
+/// ending: the quote still shows, and no reader is told an ending that was
+/// guessed at.
+fn delegation_end_of(row: &turso::Row, column: usize) -> Result<Option<DelegationEnd>, AppError> {
+    let stored = row.get::<Option<String>>(column).map_err(AppError::db)?;
+    Ok(stored.as_deref().and_then(DelegationEnd::parse))
+}
+
+const REFERENCE_EDGE_COLUMNS: &str = "aa.ordinal, aa.antecedent_action_id, aa.content_block_id, \
+     aa.range_start, aa.range_end, aa.annotation, cb.text_content, ant.action_type, cb.block_type";
+
+/// The edge [`REFERENCE_EDGE_COLUMNS`], [`POST_AUTHOR_LABEL_SQL`] then
+/// `aa.delegation_end` select.
+fn reference_edge_row(row: &turso::Row) -> Result<ReferenceEdgeRow, AppError> {
+    Ok(ReferenceEdgeRow {
+        ordinal: row.get::<i64>(0).map_err(AppError::db)?,
+        antecedent_action_id: row.get::<String>(1).map_err(AppError::db)?,
+        content_block_id: row.get::<Option<String>>(2).map_err(AppError::db)?,
+        range_start: row.get::<Option<i64>>(3).map_err(AppError::db)?,
+        range_end: row.get::<Option<i64>>(4).map_err(AppError::db)?,
+        annotation: row.get::<Option<String>>(5).map_err(AppError::db)?,
+        block_text: row.get::<Option<String>>(6).map_err(AppError::db)?,
+        antecedent_action_type: ActionType::column(row, 7)?,
+        block_type: row.get::<Option<String>>(8).map_err(AppError::db)?,
+        antecedent_author_label: row.get::<String>(9).map_err(AppError::db)?,
+        delegation_end: delegation_end_of(row, 10)?,
+    })
+}
+
 /// The `reference`-relation antecedents of an action, ordinal order. Used by
 /// `edit_post` to replicate references onto a new generation and by the
 /// upstream-context embed expansion — which also renders each passage's
@@ -8313,10 +8255,7 @@ pub async fn reference_antecedents(
 ) -> Result<Vec<ReferenceEdgeRow>, AppError> {
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT aa.ordinal, aa.antecedent_action_id, aa.content_block_id, \
-                    aa.range_start, aa.range_end, aa.annotation, cb.text_content, \
-                    ant.action_type, cb.block_type, \
-                    {POST_AUTHOR_LABEL_SQL} \
+            "SELECT {REFERENCE_EDGE_COLUMNS}, {POST_AUTHOR_LABEL_SQL}, aa.delegation_end \
              FROM action_antecedent aa \
              JOIN action ant ON ant.id = aa.antecedent_action_id \
              {POST_AUTHOR_JOIN_SQL} \
@@ -8332,18 +8271,7 @@ pub async fn reference_antecedents(
         .map_err(AppError::db)?;
     let mut out = Vec::new();
     while let Some(row) = rows.next().await.map_err(AppError::db)? {
-        out.push(ReferenceEdgeRow {
-            ordinal: row.get::<i64>(0).map_err(AppError::db)?,
-            antecedent_action_id: row.get::<String>(1).map_err(AppError::db)?,
-            content_block_id: row.get::<Option<String>>(2).map_err(AppError::db)?,
-            range_start: row.get::<Option<i64>>(3).map_err(AppError::db)?,
-            range_end: row.get::<Option<i64>>(4).map_err(AppError::db)?,
-            annotation: row.get::<Option<String>>(5).map_err(AppError::db)?,
-            block_text: row.get::<Option<String>>(6).map_err(AppError::db)?,
-            antecedent_action_type: row.get::<String>(7).map_err(AppError::db)?,
-            block_type: row.get::<Option<String>>(8).map_err(AppError::db)?,
-            antecedent_author_label: row.get::<String>(9).map_err(AppError::db)?,
-        });
+        out.push(reference_edge_row(&row)?);
     }
     Ok(out)
 }
@@ -8414,10 +8342,8 @@ async fn reference_antecedents_batch_chunked(
         let placeholders = sql_placeholders(chunk.len());
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT aa.action_id, aa.ordinal, aa.antecedent_action_id, aa.content_block_id, \
-                        aa.range_start, aa.range_end, aa.annotation, cb.text_content, \
-                        ant.action_type, cb.block_type, \
-                        {POST_AUTHOR_LABEL_SQL} \
+                "SELECT {REFERENCE_EDGE_COLUMNS}, {POST_AUTHOR_LABEL_SQL}, \
+                        aa.delegation_end, aa.action_id \
                  FROM action_antecedent aa \
                  JOIN action ant ON ant.id = aa.antecedent_action_id \
                  {POST_AUTHOR_JOIN_SQL} \
@@ -8434,19 +8360,10 @@ async fn reference_antecedents_batch_chunked(
         let mut rows = stmt.query(params).await.map_err(AppError::db)?;
         queries += 1;
         while let Some(row) = rows.next().await.map_err(AppError::db)? {
-            let action_id = row.get::<String>(0).map_err(AppError::db)?;
-            out.entry(action_id).or_default().push(ReferenceEdgeRow {
-                ordinal: row.get::<i64>(1).map_err(AppError::db)?,
-                antecedent_action_id: row.get::<String>(2).map_err(AppError::db)?,
-                content_block_id: row.get::<Option<String>>(3).map_err(AppError::db)?,
-                range_start: row.get::<Option<i64>>(4).map_err(AppError::db)?,
-                range_end: row.get::<Option<i64>>(5).map_err(AppError::db)?,
-                annotation: row.get::<Option<String>>(6).map_err(AppError::db)?,
-                block_text: row.get::<Option<String>>(7).map_err(AppError::db)?,
-                antecedent_action_type: row.get::<String>(8).map_err(AppError::db)?,
-                block_type: row.get::<Option<String>>(9).map_err(AppError::db)?,
-                antecedent_author_label: row.get::<String>(10).map_err(AppError::db)?,
-            });
+            let action_id = row.get::<String>(11).map_err(AppError::db)?;
+            out.entry(action_id)
+                .or_default()
+                .push(reference_edge_row(&row)?);
         }
     }
     Ok((out, queries))
@@ -8513,7 +8430,7 @@ pub async fn first_content_block(
 pub async fn action_space_and_type(
     conn: &Connection,
     action_id: &str,
-) -> Result<Option<(String, String)>, AppError> {
+) -> Result<Option<(String, ActionType)>, AppError> {
     let mut stmt = conn
         .prepare("SELECT space_id, action_type FROM action WHERE id = ?1")
         .await
@@ -8526,7 +8443,7 @@ pub async fn action_space_and_type(
         None => Ok(None),
         Some(row) => Ok(Some((
             row.get::<String>(0).map_err(AppError::db)?,
-            row.get::<String>(1).map_err(AppError::db)?,
+            ActionType::column(&row, 1)?,
         ))),
     }
 }
@@ -8544,8 +8461,8 @@ async fn is_visible_post_in_space(
         "SELECT 1 FROM action a \
          JOIN item_current ic ON ic.current_action_id = a.id \
          WHERE a.id = ?1 AND a.space_id = ?2 \
-           AND a.status IN ('complete', 'cancelled') \
-           AND a.action_type IN ({POST_ACTION_TYPES_SQL}) \
+           AND a.status IN ({FINISHED_STATUSES_SQL}) \
+           AND a.action_type IN ({POST_TYPES_SQL}) \
          LIMIT 1"
     );
     let mut rows = conn
@@ -8571,15 +8488,15 @@ async fn is_visible_post_in_space(
 /// It exists for the one question an action id cannot answer: *has the turn
 /// that opened this delegated room written its answer yet?* A turn mints the
 /// item its answer will be written under before it makes a single request
-/// (`TurnPrep::inf_item_id`), and that item is the only thing that identifies
+/// (`AttachPlan::item_id`), and that item is the only thing that identifies
 /// one turn among several the same agent may be running against the same post
 /// — the answer's own action id does not exist until the turn ends, and a
 /// capped or budget-stopped turn never writes one at all.
 ///
 /// **`after_row` is still required, and the two rules are not redundant.** An
-/// item names the turn but not the *generation*: a regeneration's
-/// `inf_item_id` is the item it is revising, whose visible post until the turn
-/// lands is the answer being replaced. So the item rules out an answer from
+/// item names the turn but not the *generation*: a regeneration's is the item
+/// it is revising, whose visible post until the turn lands is the answer being
+/// replaced. So the item rules out an answer from
 /// **another** turn, and the watermark rules out an answer that predates the
 /// room; each covers exactly what the other cannot. See
 /// [`last_reply_by_participant`] for the watermark's own argument.
@@ -8594,8 +8511,8 @@ pub async fn visible_post_of_item(
          JOIN action tip ON tip.id = ic.current_action_id \
          WHERE ic.item_id = ?1 AND ic.space_id = ?2 \
            AND tip.rowid > ?3 \
-           AND tip.status IN ('complete', 'cancelled') \
-           AND tip.action_type IN ({POST_ACTION_TYPES_SQL}) \
+           AND tip.status IN ({FINISHED_STATUSES_SQL}) \
+           AND tip.action_type IN ({POST_TYPES_SQL}) \
          LIMIT 1"
     );
     let mut rows = conn
@@ -8626,8 +8543,8 @@ pub async fn visible_tip_of_action(
          JOIN item_current ic ON ic.item_id = a.item_id AND ic.space_id = a.space_id \
          JOIN action tip ON tip.id = ic.current_action_id \
          WHERE a.id = ?1 \
-           AND tip.status IN ('complete', 'cancelled') \
-           AND tip.action_type IN ({POST_ACTION_TYPES_SQL}) \
+           AND tip.status IN ({FINISHED_STATUSES_SQL}) \
+           AND tip.action_type IN ({POST_TYPES_SQL}) \
          LIMIT 1"
     );
     let mut rows = conn
@@ -8673,7 +8590,7 @@ pub struct IncomingReferenceRow {
     /// The referring post's author's participant **kind**, from the same join.
     /// The label is not renderable on its own — see
     /// [`crate::IncomingReference::author_kind`].
-    pub author_kind: String,
+    pub author_kind: ParticipantKind,
     /// The referring space's title, `NULL` for one never named.
     ///
     /// An author does not identify a post: the same participant can quote one
@@ -8707,9 +8624,9 @@ pub async fn references_to(
                ON rsp.space_id = ar.space_id AND rsp.participant_id = ar.participant_id \
              WHERE aa.antecedent_action_id = ?1 \
                AND aa.relation = 'reference' \
-               AND ar.action_type IN ({POST_ACTION_TYPES_SQL}) \
+               AND ar.action_type IN ({POST_TYPES_SQL}) \
                AND ar.is_current = 1 \
-               AND ar.status IN ('complete', 'cancelled') \
+               AND ar.status IN ({FINISHED_STATUSES_SQL}) \
              ORDER BY ar.created_at ASC, aa.action_id ASC, aa.ordinal ASC"
         ))
         .await
@@ -8730,7 +8647,7 @@ pub async fn references_to(
             annotation: row.get::<Option<String>>(6).map_err(AppError::db)?,
             created_at: row.get::<i64>(7).map_err(AppError::db)?,
             author_label: row.get::<String>(8).map_err(AppError::db)?,
-            author_kind: row.get::<String>(9).map_err(AppError::db)?,
+            author_kind: ParticipantKind::column(&row, 9)?,
             space_title: row.get::<Option<String>>(10).map_err(AppError::db)?,
             item_id: row.get::<String>(11).map_err(AppError::db)?,
         });
@@ -8813,10 +8730,6 @@ pub async fn current_branch_summaries(
 // ---------------------------------------------------------------------------
 // Layer 2 — Semantic: Agent memory (see [`crate::memory`])
 // ---------------------------------------------------------------------------
-
-/// `action_type` of one generation of a memory block. Not a post type, so
-/// every render, tree and context query collapses it out for free.
-pub const MEMORY_ACTION_TYPE: &str = "memory";
 
 /// A new memory block's identity row, as it is **written**. Its *contents*
 /// live on the item's action generations; this is who owns it, what it is
@@ -9193,14 +9106,14 @@ pub async fn insert_tool_result_content_block(
 #[derive(Debug, Clone)]
 pub struct RawActionRow {
     pub id: String,
-    pub action_type: String,
+    pub action_type: ActionType,
     /// The acting participant, with the pinned composite echo of its scope.
     /// The echo is a constraint device, not a historical claim — task 36's
     /// in-place promotion rewrites it across an agent's whole trail via
     /// `ON UPDATE CASCADE` while `participant_id`, the identity, never moves.
     pub participant_id: String,
     pub participant_scope: String,
-    pub status: String,
+    pub status: ActionStatus,
     pub model: Option<String>,
     /// The weights hash the action's Eidola model reference resolved to.
     pub model_sha256: Option<String>,
@@ -9217,6 +9130,32 @@ pub struct RawBlockRow {
     pub tool_name: Option<String>,
     pub tool_call_id: Option<String>,
     pub data: Option<String>,
+}
+
+/// An action's content blocks, in order.
+async fn raw_blocks(conn: &Connection, action_id: &str) -> Result<Vec<RawBlockRow>, AppError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT block_type, text_content, tool_name, tool_call_id, data \
+             FROM content_block WHERE action_id = ?1 ORDER BY ordinal ASC",
+        )
+        .await
+        .map_err(AppError::db)?;
+    let mut rows = stmt
+        .query([Value::Text(action_id.to_string())])
+        .await
+        .map_err(AppError::db)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await.map_err(AppError::db)? {
+        out.push(RawBlockRow {
+            block_type: row.get::<String>(0).map_err(AppError::db)?,
+            text_content: row.get::<Option<String>>(1).map_err(AppError::db)?,
+            tool_name: row.get::<Option<String>>(2).map_err(AppError::db)?,
+            tool_call_id: row.get::<Option<String>>(3).map_err(AppError::db)?,
+            data: row.get::<Option<String>>(4).map_err(AppError::db)?,
+        });
+    }
+    Ok(out)
 }
 
 /// Every action in a space, oldest first, with its blocks and reply parent.
@@ -9242,8 +9181,8 @@ pub async fn raw_space_actions(
     while let Some(row) = rows.next().await.map_err(AppError::db)? {
         out.push(RawActionRow {
             id: row.get::<String>(0).map_err(AppError::db)?,
-            action_type: row.get::<String>(1).map_err(AppError::db)?,
-            status: row.get::<String>(2).map_err(AppError::db)?,
+            action_type: ActionType::column(&row, 1)?,
+            status: ActionStatus::column(&row, 2)?,
             model: row.get::<Option<String>>(3).map_err(AppError::db)?,
             credits_consumed: row.get::<Option<i64>>(4).map_err(AppError::db)?,
             reply_to: row.get::<Option<String>>(5).map_err(AppError::db)?,
@@ -9254,26 +9193,7 @@ pub async fn raw_space_actions(
         });
     }
     for action in out.iter_mut() {
-        let mut stmt = conn
-            .prepare(
-                "SELECT block_type, text_content, tool_name, tool_call_id, data \
-                 FROM content_block WHERE action_id = ?1 ORDER BY ordinal ASC",
-            )
-            .await
-            .map_err(AppError::db)?;
-        let mut rows = stmt
-            .query([Value::Text(action.id.clone())])
-            .await
-            .map_err(AppError::db)?;
-        while let Some(row) = rows.next().await.map_err(AppError::db)? {
-            action.blocks.push(RawBlockRow {
-                block_type: row.get::<String>(0).map_err(AppError::db)?,
-                text_content: row.get::<Option<String>>(1).map_err(AppError::db)?,
-                tool_name: row.get::<Option<String>>(2).map_err(AppError::db)?,
-                tool_call_id: row.get::<Option<String>>(3).map_err(AppError::db)?,
-                data: row.get::<Option<String>>(4).map_err(AppError::db)?,
-            });
-        }
+        action.blocks = raw_blocks(conn, &action.id).await?;
     }
     Ok(out)
 }
@@ -9406,7 +9326,7 @@ pub const DECLINE_TRACE_ORDINAL: i64 = 1;
 pub struct TraceActionRow {
     pub id: String,
     /// `tool_call` | `tool_result` | `decision`.
-    pub action_type: String,
+    pub action_type: ActionType,
     pub created_at: i64,
     pub participant_id: String,
     /// The acting participant's **effective** label in this space.
@@ -9454,9 +9374,9 @@ pub async fn space_trace_rows(
     space_id: &str,
 ) -> Result<Vec<TraceActionRow>, AppError> {
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT a.id, a.action_type, a.created_at, a.participant_id, \
-                    COALESCE(sp.override_label, p.label), \
+                    {POST_AUTHOR_LABEL_SQL}, \
                     (SELECT aa.antecedent_action_id FROM action_antecedent aa \
                       WHERE aa.action_id = a.id AND aa.relation = 'reply'), \
                     (SELECT ic.current_action_id \
@@ -9482,7 +9402,7 @@ pub async fn space_trace_rows(
              WHERE a.space_id = ?1 \
                AND a.action_type IN ('tool_call', 'tool_result', 'decision') \
              ORDER BY a.created_at ASC, a.id ASC",
-        )
+        ))
         .await
         .map_err(AppError::db)?;
     let mut rows = stmt
@@ -9496,7 +9416,7 @@ pub async fn space_trace_rows(
     while let Some(row) = rows.next().await.map_err(AppError::db)? {
         out.push(TraceActionRow {
             id: row.get::<String>(0).map_err(AppError::db)?,
-            action_type: row.get::<String>(1).map_err(AppError::db)?,
+            action_type: ActionType::column(&row, 1)?,
             created_at: row.get::<i64>(2).map_err(AppError::db)?,
             participant_id: row.get::<String>(3).map_err(AppError::db)?,
             participant_label: row
@@ -9512,26 +9432,7 @@ pub async fn space_trace_rows(
         });
     }
     for action in out.iter_mut() {
-        let mut stmt = conn
-            .prepare(
-                "SELECT block_type, text_content, tool_name, tool_call_id, data \
-                 FROM content_block WHERE action_id = ?1 ORDER BY ordinal ASC",
-            )
-            .await
-            .map_err(AppError::db)?;
-        let mut rows = stmt
-            .query([Value::Text(action.id.clone())])
-            .await
-            .map_err(AppError::db)?;
-        while let Some(row) = rows.next().await.map_err(AppError::db)? {
-            action.blocks.push(RawBlockRow {
-                block_type: row.get::<String>(0).map_err(AppError::db)?,
-                text_content: row.get::<Option<String>>(1).map_err(AppError::db)?,
-                tool_name: row.get::<Option<String>>(2).map_err(AppError::db)?,
-                tool_call_id: row.get::<Option<String>>(3).map_err(AppError::db)?,
-                data: row.get::<Option<String>>(4).map_err(AppError::db)?,
-            });
-        }
+        action.blocks = raw_blocks(conn, &action.id).await?;
     }
     Ok(out)
 }
@@ -9544,7 +9445,7 @@ pub struct TraceBlockRow {
     /// The `tool_call` / `tool_result` action the block belongs to.
     pub action_id: String,
     /// `tool_call` | `tool_result`.
-    pub action_type: String,
+    pub action_type: ActionType,
     /// `text` (a `tool_call`'s narration) | `tool_use` | `tool_result`.
     pub block_type: String,
     pub tool_name: Option<String>,
@@ -9597,7 +9498,7 @@ pub async fn assembly_trace_blocks(
     while let Some(row) = rows.next().await.map_err(AppError::db)? {
         out.push(TraceBlockRow {
             action_id: row.get::<String>(0).map_err(AppError::db)?,
-            action_type: row.get::<String>(1).map_err(AppError::db)?,
+            action_type: ActionType::column(&row, 1)?,
             block_type: row.get::<String>(2).map_err(AppError::db)?,
             tool_name: row.get::<Option<String>>(3).map_err(AppError::db)?,
             tool_call_id: row.get::<Option<String>>(4).map_err(AppError::db)?,
@@ -9677,7 +9578,7 @@ async fn trace_blocks_for_actions_chunked(
                 .or_default()
                 .push(TraceBlockRow {
                     action_id,
-                    action_type: row.get::<String>(1).map_err(AppError::db)?,
+                    action_type: ActionType::column(&row, 1)?,
                     block_type: row.get::<String>(2).map_err(AppError::db)?,
                     tool_name: row.get::<Option<String>>(3).map_err(AppError::db)?,
                     tool_call_id: row.get::<Option<String>>(4).map_err(AppError::db)?,
@@ -9866,7 +9767,7 @@ pub async fn post_authors(
         "SELECT a.id, a.participant_id \
          FROM action a \
          JOIN item_current ic ON ic.current_action_id = a.id \
-         WHERE a.space_id = ?1 AND a.action_type IN ({POST_ACTION_TYPES_SQL})"
+         WHERE a.space_id = ?1 AND a.action_type IN ({POST_TYPES_SQL})"
     );
     let mut stmt = conn.prepare(&sql).await.map_err(AppError::db)?;
     let mut rows = stmt
@@ -9948,6 +9849,24 @@ pub struct ParentSpace {
     pub title: Option<String>,
 }
 
+/// A listing's columns, of a space `s` grouped over its posts `a`.
+const SPACE_LIST_COLUMNS: &str = "s.id, s.title, s.created_at, s.archived_at, \
+     COALESCE(MAX(a.created_at), s.created_at) AS last_activity_at, \
+     COUNT(a.id) AS message_count";
+
+/// The listing row [`SPACE_LIST_COLUMNS`] select, under `parent`.
+fn space_list_row(row: &turso::Row, parent: Option<ParentSpace>) -> Result<SpaceListRow, AppError> {
+    Ok(SpaceListRow {
+        id: row.get::<String>(0).map_err(AppError::db)?,
+        title: row.get::<Option<String>>(1).map_err(AppError::db)?,
+        created_at: row.get::<i64>(2).map_err(AppError::db)?,
+        archived_at: row.get::<Option<i64>>(3).map_err(AppError::db)?,
+        last_activity_at: row.get::<i64>(4).map_err(AppError::db)?,
+        message_count: row.get::<i64>(5).map_err(AppError::db)?,
+        parent,
+    })
+}
+
 pub async fn list_spaces(
     conn: &Connection,
     include_archived: bool,
@@ -9970,15 +9889,12 @@ pub async fn list_spaces(
     // or on being a notebook — a room can be opened from either, and naming
     // where a row came from is not a door into it.
     let sql = format!(
-        "SELECT s.id, s.title, s.created_at, s.archived_at, \
-                COALESCE(MAX(a.created_at), s.created_at) AS last_activity_at, \
-                COUNT(a.id) AS message_count, \
-                s.parent_space_id, p.title \
+        "SELECT {SPACE_LIST_COLUMNS}, s.parent_space_id, p.title \
          FROM space s \
          LEFT JOIN space p ON p.id = s.parent_space_id \
          LEFT JOIN action a ON a.space_id = s.id \
-              AND a.action_type IN ({POST_ACTION_TYPES_SQL}) \
-              AND a.status IN ('complete', 'cancelled') \
+              AND a.action_type IN ({POST_TYPES_SQL}) \
+              AND a.status IN ({FINISHED_STATUSES_SQL}) \
               AND NOT EXISTS ( \
                   SELECT 1 FROM action sup WHERE sup.supersedes_action_id = a.id \
               ) \
@@ -9990,21 +9906,14 @@ pub async fn list_spaces(
     let mut rows = stmt.query(()).await.map_err(AppError::db)?;
     let mut results = Vec::new();
     while let Some(row) = rows.next().await.map_err(AppError::db)? {
-        results.push(SpaceListRow {
-            id: row.get::<String>(0).map_err(AppError::db)?,
-            title: row.get::<Option<String>>(1).map_err(AppError::db)?,
-            created_at: row.get::<i64>(2).map_err(AppError::db)?,
-            archived_at: row.get::<Option<i64>>(3).map_err(AppError::db)?,
-            last_activity_at: row.get::<i64>(4).map_err(AppError::db)?,
-            message_count: row.get::<i64>(5).map_err(AppError::db)?,
-            parent: row
-                .get::<Option<String>>(6)
-                .map_err(AppError::db)?
-                .map(|space_id| ParentSpace {
-                    space_id,
-                    title: row.get::<Option<String>>(7).ok().flatten(),
-                }),
-        });
+        let parent = row
+            .get::<Option<String>>(6)
+            .map_err(AppError::db)?
+            .map(|space_id| ParentSpace {
+                space_id,
+                title: row.get::<Option<String>>(7).ok().flatten(),
+            });
+        results.push(space_list_row(&row, parent)?);
     }
     Ok(results)
 }
@@ -10090,20 +9999,39 @@ pub struct SpaceActionRow {
     /// This is what the upstream message header's handle is derived from
     /// (`crate::post_handle`), so a post keeps its handle when edited.
     pub item_id: String,
-    pub action_type: String,
+    pub action_type: ActionType,
     pub participant_id: String,
-    pub participant_kind: String,
+    pub participant_kind: ParticipantKind,
     /// The author's **effective** label in this space: a referenced global's
     /// per-membership `override_label` when set, else the participant's own.
     /// Rendered into the upstream message header next to the handle.
     pub participant_label: String,
-    pub status: String,
+    pub status: ActionStatus,
     pub text_content: Option<String>,
     pub block_ordinal: Option<i64>,
     /// Creation time of **this generation** (the item's current tip), epoch ms.
     /// Rendered into the upstream message header's stamp field — see
     /// `crate::post_stamp` for why the tip's time rather than the item's.
     pub created_at: i64,
+}
+
+const SPACE_ACTION_COLUMNS: &str = "a.id, a.item_id, a.action_type, a.participant_id, p.kind, \
+     a.status, cb.text_content, cb.ordinal, a.created_at";
+
+/// The action [`SPACE_ACTION_COLUMNS`] then [`POST_AUTHOR_LABEL_SQL`] select.
+fn space_action_row(row: &turso::Row) -> Result<SpaceActionRow, AppError> {
+    Ok(SpaceActionRow {
+        action_id: row.get::<String>(0).map_err(AppError::db)?,
+        item_id: row.get::<String>(1).map_err(AppError::db)?,
+        action_type: ActionType::column(row, 2)?,
+        participant_id: row.get::<String>(3).map_err(AppError::db)?,
+        participant_kind: ParticipantKind::column(row, 4)?,
+        participant_label: row.get::<String>(9).map_err(AppError::db)?,
+        status: ActionStatus::column(row, 5)?,
+        text_content: row.get::<Option<String>>(6).map_err(AppError::db)?,
+        block_ordinal: row.get::<Option<i64>>(7).map_err(AppError::db)?,
+        created_at: row.get::<i64>(8).map_err(AppError::db)?,
+    })
 }
 
 /// Returns every current-generation action in a space with its text content
@@ -10127,10 +10055,8 @@ pub async fn get_space_actions_for_context(
     // the model's context, not jump to the end (same rule as the render
     // order in `get_space_tree_data`).
     let mut stmt = conn
-        .prepare(
-            "SELECT a.id, a.item_id, a.action_type, a.participant_id, p.kind, \
-                    COALESCE(sp.override_label, p.label), a.status, \
-                    cb.text_content, cb.ordinal, a.created_at \
+        .prepare(&format!(
+            "SELECT {SPACE_ACTION_COLUMNS}, {POST_AUTHOR_LABEL_SQL} \
              FROM action a \
              JOIN item_current ic \
                ON ic.current_action_id = a.id \
@@ -10142,9 +10068,9 @@ pub async fn get_space_actions_for_context(
              LEFT JOIN content_block cb \
                ON cb.action_id = a.id AND cb.block_type = 'text' \
              WHERE a.space_id = ?1 \
-               AND a.status IN ('complete', 'cancelled') \
+               AND a.status IN ({FINISHED_STATUSES_SQL}) \
              ORDER BY origin.created_at ASC, origin.id ASC, cb.ordinal ASC",
-        )
+        ))
         .await
         .map_err(AppError::db)?;
     let mut rows = stmt
@@ -10153,18 +10079,7 @@ pub async fn get_space_actions_for_context(
         .map_err(AppError::db)?;
     let mut results = Vec::new();
     while let Some(row) = rows.next().await.map_err(AppError::db)? {
-        results.push(SpaceActionRow {
-            action_id: row.get::<String>(0).map_err(AppError::db)?,
-            item_id: row.get::<String>(1).map_err(AppError::db)?,
-            action_type: row.get::<String>(2).map_err(AppError::db)?,
-            participant_id: row.get::<String>(3).map_err(AppError::db)?,
-            participant_kind: row.get::<String>(4).map_err(AppError::db)?,
-            participant_label: row.get::<String>(5).map_err(AppError::db)?,
-            status: row.get::<String>(6).map_err(AppError::db)?,
-            text_content: row.get::<Option<String>>(7).map_err(AppError::db)?,
-            block_ordinal: row.get::<Option<i64>>(8).map_err(AppError::db)?,
-            created_at: row.get::<i64>(9).map_err(AppError::db)?,
-        });
+        results.push(space_action_row(&row)?);
     }
     Ok(results)
 }
@@ -10217,10 +10132,8 @@ pub async fn get_upstream_context(
     let mut results = Vec::new();
     for id in &chain {
         let mut stmt = conn
-            .prepare(
-                "SELECT a.id, a.item_id, a.action_type, a.participant_id, p.kind, \
-                        COALESCE(sp.override_label, p.label), a.status, \
-                        cb.text_content, cb.ordinal, a.created_at \
+            .prepare(&format!(
+                "SELECT {SPACE_ACTION_COLUMNS}, {POST_AUTHOR_LABEL_SQL} \
                  FROM action a \
                  JOIN participant p ON p.id = a.participant_id \
                  LEFT JOIN space_participant sp \
@@ -10228,9 +10141,9 @@ pub async fn get_upstream_context(
                  LEFT JOIN content_block cb \
                    ON cb.action_id = a.id AND cb.block_type = 'text' \
                  WHERE a.id = ?1 \
-                   AND a.status IN ('complete', 'cancelled') \
+                   AND a.status IN ({FINISHED_STATUSES_SQL}) \
                  ORDER BY cb.ordinal ASC",
-            )
+            ))
             .await
             .map_err(AppError::db)?;
         let mut rows = stmt
@@ -10238,18 +10151,7 @@ pub async fn get_upstream_context(
             .await
             .map_err(AppError::db)?;
         while let Some(row) = rows.next().await.map_err(AppError::db)? {
-            results.push(SpaceActionRow {
-                action_id: row.get::<String>(0).map_err(AppError::db)?,
-                item_id: row.get::<String>(1).map_err(AppError::db)?,
-                action_type: row.get::<String>(2).map_err(AppError::db)?,
-                participant_id: row.get::<String>(3).map_err(AppError::db)?,
-                participant_kind: row.get::<String>(4).map_err(AppError::db)?,
-                participant_label: row.get::<String>(5).map_err(AppError::db)?,
-                status: row.get::<String>(6).map_err(AppError::db)?,
-                text_content: row.get::<Option<String>>(7).map_err(AppError::db)?,
-                block_ordinal: row.get::<Option<i64>>(8).map_err(AppError::db)?,
-                created_at: row.get::<i64>(9).map_err(AppError::db)?,
-            });
+            results.push(space_action_row(&row)?);
         }
     }
     Ok(results)
@@ -10323,47 +10225,6 @@ async fn reply_antecedent_tip(
 // trace types (request/tool/retrieval/…) are collapsed out here.
 // ---------------------------------------------------------------------------
 
-/// Action types that render as posts in the threaded view. Trace types are
-/// excluded so requests/tool plumbing don't appear as posts. (Widen this as
-/// tool_call/tool_result/error gain a post render.)
-///
-/// `brief` is the post an agent authors directly rather than by inferring it
-/// — the opening post of an agent-spawned sub-space. It is a post on every
-/// axis that matters here (it renders, it is replied to, it notifies, it may
-/// be quoted), so it belongs to this set; what it is not is a human's input or
-/// a model's answer, which is why it is its own type.
-pub const POST_ACTION_TYPES_SQL: &str = "'user_input', 'inference', 'brief'";
-
-/// The same set, for the checks that happen in Rust rather than in SQL — the
-/// reference gate (what a quote may name) and the read-side filters that back
-/// it up. Kept beside [`POST_ACTION_TYPES_SQL`] so the two cannot drift.
-pub const POST_ACTION_TYPES: [&str; 3] = ["user_input", "inference", BRIEF_ACTION_TYPE];
-
-/// The opening post of an agent-spawned sub-space — the only action type this
-/// module writes outside a turn, and written in exactly one place
-/// ([`spawn_subspace_tx`]). Named because planning asks about it by name (a
-/// brief is the one post that must schedule somebody; see
-/// `crate::Inner::mechanical_plan`), and a rule that spelled the type inline
-/// would be a rule that drifts from the writer.
-pub const BRIEF_ACTION_TYPE: &str = "brief";
-
-/// Action types an **agent** authors as a post. The role split that renders a
-/// transcript for a model is participant-derived (only the responder's own
-/// posts are `assistant`), but the display-side view has no responder to ask,
-/// so it reads this.
-pub const AGENT_POST_ACTION_TYPES: [&str; 2] = ["inference", BRIEF_ACTION_TYPE];
-
-/// Whether an action type is a post an agent authored (see
-/// [`AGENT_POST_ACTION_TYPES`]).
-pub fn is_agent_post_action_type(action_type: &str) -> bool {
-    AGENT_POST_ACTION_TYPES.contains(&action_type)
-}
-
-/// Whether an action type renders as a post.
-pub fn is_post_action_type(action_type: &str) -> bool {
-    POST_ACTION_TYPES.contains(&action_type)
-}
-
 /// The only block type a reference may quote, and the only one any context
 /// query sends upstream. A `thinking` block is a render-side disclosure and a
 /// `tool_use` / `tool_result` block is trace plumbing; neither is transcript.
@@ -10375,7 +10236,7 @@ pub const QUOTABLE_BLOCK_TYPE: &str = "text";
 pub struct PostActionRow {
     pub action_id: String,
     pub item_id: String,
-    pub participant_kind: String,
+    pub participant_kind: ParticipantKind,
     /// The author as **this** space names them
     /// (`COALESCE(space_participant.override_label, participant.label)`) — the
     /// same effective label every other author-rendering read returns, so a
@@ -10384,7 +10245,7 @@ pub struct PostActionRow {
     /// liveness-filtered: who wrote a post goes on being named after
     /// retirement.
     pub participant_label: String,
-    pub action_type: String,
+    pub action_type: ActionType,
     pub model: Option<String>,
     pub credits_consumed: Option<i64>,
     /// The upstream stopped this generation at its completion ceiling — the
@@ -10426,6 +10287,7 @@ pub struct AntecedentEdgeRow {
     pub range_start: Option<i64>,
     pub range_end: Option<i64>,
     pub annotation: Option<String>,
+    pub delegation_end: Option<DelegationEnd>,
     /// `text_content` of the referenced content block (reference edges with a
     /// `content_block_id` only) — the raw material for snippet resolution.
     pub block_text: Option<String>,
@@ -10433,7 +10295,7 @@ pub struct AntecedentEdgeRow {
     /// the quotable rule (a post's `text` block and nothing else), applied by
     /// `build_post_tree` when it resolves the snippet. The *edge* still
     /// renders (its existence is public); only the passage is withheld.
-    pub antecedent_action_type: String,
+    pub antecedent_action_type: ActionType,
     pub block_type: Option<String>,
     /// The quoted post's author, as **its own** space names it
     /// (`COALESCE(space_participant.override_label, participant.label)` joined
@@ -10444,7 +10306,7 @@ pub struct AntecedentEdgeRow {
     /// The quoted post's author's participant **kind**, from the same join.
     /// The label is not renderable on its own — see
     /// [`crate::PostReference::antecedent_author_kind`].
-    pub antecedent_author_kind: String,
+    pub antecedent_author_kind: ParticipantKind,
 }
 
 /// The raw materials for one space's threaded-post render.
@@ -10468,7 +10330,7 @@ pub async fn get_space_tree_data(
     // upstream-context view (`get_space_actions_for_context`).
     let action_sql = format!(
         "SELECT ar.action_id, ar.item_id, p.kind, \
-                COALESCE(sp.override_label, p.label), ar.action_type, \
+                {POST_AUTHOR_LABEL_SQL}, ar.action_type, \
                 ar.model, ar.credits_consumed, ar.truncated, ar.generation, \
                 ar.created_at \
          FROM action_resolved ar \
@@ -10479,8 +10341,8 @@ pub async fn get_space_tree_data(
            AND origin.space_id = ar.space_id AND origin.item_id = ar.item_id \
          WHERE ar.space_id = ?1 \
            AND ar.is_current = 1 \
-           AND ar.status IN ('complete', 'cancelled') \
-           AND ar.action_type IN ({POST_ACTION_TYPES_SQL}) \
+           AND ar.status IN ({FINISHED_STATUSES_SQL}) \
+           AND ar.action_type IN ({POST_TYPES_SQL}) \
          ORDER BY origin.created_at ASC, origin.id ASC"
     );
     let mut stmt = conn.prepare(&action_sql).await.map_err(AppError::db)?;
@@ -10493,9 +10355,9 @@ pub async fn get_space_tree_data(
         actions.push(PostActionRow {
             action_id: row.get::<String>(0).map_err(AppError::db)?,
             item_id: row.get::<String>(1).map_err(AppError::db)?,
-            participant_kind: row.get::<String>(2).map_err(AppError::db)?,
+            participant_kind: ParticipantKind::column(&row, 2)?,
             participant_label: row.get::<String>(3).map_err(AppError::db)?,
-            action_type: row.get::<String>(4).map_err(AppError::db)?,
+            action_type: ActionType::column(&row, 4)?,
             model: row.get::<Option<String>>(5).map_err(AppError::db)?,
             credits_consumed: row.get::<Option<i64>>(6).map_err(AppError::db)?,
             truncated: row.get::<i64>(7).map_err(AppError::db)? != 0,
@@ -10512,8 +10374,8 @@ pub async fn get_space_tree_data(
          JOIN action_resolved ar ON ar.action_id = cb.action_id \
          WHERE ar.space_id = ?1 \
            AND ar.is_current = 1 \
-           AND ar.status IN ('complete', 'cancelled') \
-           AND ar.action_type IN ({POST_ACTION_TYPES_SQL}) \
+           AND ar.status IN ({FINISHED_STATUSES_SQL}) \
+           AND ar.action_type IN ({POST_TYPES_SQL}) \
          ORDER BY cb.action_id ASC, cb.ordinal ASC"
     );
     let mut stmt = conn.prepare(&block_sql).await.map_err(AppError::db)?;
@@ -10547,7 +10409,8 @@ pub async fn get_space_tree_data(
                 aa.range_start, aa.range_end, aa.annotation, \
                 ic.current_action_id, aa.content_block_id, qcb.text_content, \
                 ant.action_type, qcb.block_type, \
-                COALESCE(asp.override_label, ap.label), ap.kind \
+                COALESCE(asp.override_label, ap.label), ap.kind, \
+                aa.delegation_end \
          FROM action_antecedent aa \
          JOIN action_resolved ar ON ar.action_id = aa.action_id \
          JOIN action ant ON ant.id = aa.antecedent_action_id \
@@ -10559,8 +10422,8 @@ pub async fn get_space_tree_data(
          LEFT JOIN content_block qcb ON qcb.id = aa.content_block_id \
          WHERE ar.space_id = ?1 \
            AND ar.is_current = 1 \
-           AND ar.status IN ('complete', 'cancelled') \
-           AND ar.action_type IN ({POST_ACTION_TYPES_SQL}) \
+           AND ar.status IN ({FINISHED_STATUSES_SQL}) \
+           AND ar.action_type IN ({POST_TYPES_SQL}) \
          ORDER BY aa.action_id ASC, aa.ordinal ASC"
     );
     let mut stmt = conn.prepare(&edge_sql).await.map_err(AppError::db)?;
@@ -10581,10 +10444,11 @@ pub async fn get_space_tree_data(
             antecedent_current_action_id: row.get::<Option<String>>(7).map_err(AppError::db)?,
             content_block_id: row.get::<Option<String>>(8).map_err(AppError::db)?,
             block_text: row.get::<Option<String>>(9).map_err(AppError::db)?,
-            antecedent_action_type: row.get::<String>(10).map_err(AppError::db)?,
+            antecedent_action_type: ActionType::column(&row, 10)?,
             block_type: row.get::<Option<String>>(11).map_err(AppError::db)?,
             antecedent_author_label: row.get::<String>(12).map_err(AppError::db)?,
-            antecedent_author_kind: row.get::<String>(13).map_err(AppError::db)?,
+            antecedent_author_kind: ParticipantKind::column(&row, 13)?,
+            delegation_end: delegation_end_of(&row, 14)?,
         });
     }
 
@@ -10654,8 +10518,8 @@ pub async fn posts_in_space_since(
         "SELECT a.id FROM action a \
          JOIN item_current ic ON ic.current_action_id = a.id \
          WHERE a.space_id = ?1 AND a.rowid > ?2 \
-           AND a.status IN ('complete', 'cancelled') \
-           AND a.action_type IN ({POST_ACTION_TYPES_SQL}) \
+           AND a.status IN ({FINISHED_STATUSES_SQL}) \
+           AND a.action_type IN ({POST_TYPES_SQL}) \
          ORDER BY a.rowid ASC"
     );
     let mut stmt = conn.prepare(&sql).await.map_err(AppError::db)?;
@@ -10692,7 +10556,7 @@ pub async fn last_action_in_space(
     //
     // **And last means the last word the transcript shows** (`item_current`,
     // like every read the delegation lifecycle stands on): a failed
-    // regeneration inside the room leaves a current hidden tip, and without
+    // regeneration an earlier release wrote is a current hidden tip, and without
     // the join the *superseded* generation — still the highest matching
     // `rowid` — would come back as the tail, so the driver would walk from,
     // reply beneath, and quote into its report a wording the room no longer
@@ -10702,8 +10566,8 @@ pub async fn last_action_in_space(
     let sql = format!(
         "SELECT a.id FROM action a \
          JOIN item_current ic ON ic.current_action_id = a.id \
-         WHERE a.space_id = ?1 AND a.status IN ('complete', 'cancelled') \
-           AND a.action_type IN ({POST_ACTION_TYPES_SQL}) \
+         WHERE a.space_id = ?1 AND a.status IN ({FINISHED_STATUSES_SQL}) \
+           AND a.action_type IN ({POST_TYPES_SQL}) \
          ORDER BY a.rowid DESC LIMIT 1"
     );
     let mut stmt = conn.prepare(&sql).await.map_err(AppError::db)?;
@@ -10794,7 +10658,10 @@ pub async fn reply_antecedent(
 /// An action's `action_type`. Used by notification planning to refuse to
 /// cascade off a non-post action (a `decision` / `tool_call` / `tool_result`
 /// is not something anyone replies to).
-pub async fn action_type(conn: &Connection, action_id: &str) -> Result<Option<String>, AppError> {
+pub async fn action_type(
+    conn: &Connection,
+    action_id: &str,
+) -> Result<Option<ActionType>, AppError> {
     let mut stmt = conn
         .prepare("SELECT action_type FROM action WHERE id = ?1")
         .await
@@ -10805,7 +10672,7 @@ pub async fn action_type(conn: &Connection, action_id: &str) -> Result<Option<St
         .map_err(AppError::db)?;
     match rows.next().await.map_err(AppError::db)? {
         None => Ok(None),
-        Some(row) => Ok(Some(row.get::<String>(0).map_err(AppError::db)?)),
+        Some(row) => Ok(Some(ActionType::column(&row, 0)?)),
     }
 }
 
@@ -10816,7 +10683,7 @@ pub async fn action_type(conn: &Connection, action_id: &str) -> Result<Option<St
 pub async fn action_author(
     conn: &Connection,
     action_id: &str,
-) -> Result<Option<(String, String, String)>, AppError> {
+) -> Result<Option<(String, String, ParticipantKind)>, AppError> {
     let mut stmt = conn
         .prepare(
             "SELECT a.participant_id, a.participant_scope, p.kind \
@@ -10834,14 +10701,17 @@ pub async fn action_author(
         Some(row) => Ok(Some((
             row.get::<String>(0).map_err(AppError::db)?,
             row.get::<String>(1).map_err(AppError::db)?,
-            row.get::<String>(2).map_err(AppError::db)?,
+            ParticipantKind::column(&row, 2)?,
         ))),
     }
 }
 
-/// The participant *kind* of an action (`human`/`agent`/`tool`/`system`), or
-/// `None` if the action doesn't exist.
-async fn action_kind(conn: &Connection, action_id: &str) -> Result<Option<String>, AppError> {
+/// The participant kind of an action, or `None` if the
+/// action doesn't exist.
+async fn action_kind(
+    conn: &Connection,
+    action_id: &str,
+) -> Result<Option<ParticipantKind>, AppError> {
     let mut stmt = conn
         .prepare(
             "SELECT p.kind FROM action a \
@@ -10855,7 +10725,7 @@ async fn action_kind(conn: &Connection, action_id: &str) -> Result<Option<String
         .map_err(AppError::db)?;
     match rows.next().await.map_err(AppError::db)? {
         None => Ok(None),
-        Some(row) => Ok(Some(row.get::<String>(0).map_err(AppError::db)?)),
+        Some(row) => Ok(Some(ParticipantKind::column(&row, 0)?)),
     }
 }
 
@@ -10888,7 +10758,7 @@ pub async fn agent_cascade_depth(conn: &Connection, action_id: &str) -> Result<i
             break;
         }
         match action_kind(conn, &cursor).await? {
-            Some(kind) if kind == "agent" => depth += 1,
+            Some(ParticipantKind::Agent) => depth += 1,
             // A human (or non-agent) post — or a vanished action — ends the run.
             _ => break,
         }
@@ -10903,11 +10773,11 @@ pub async fn agent_cascade_depth(conn: &Connection, action_id: &str) -> Result<i
 /// Returns all action IDs in a space with terminal status, ordered by created_at.
 pub async fn space_action_ids(conn: &Connection, space_id: &str) -> Result<Vec<String>, AppError> {
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT id FROM action \
-             WHERE space_id = ?1 AND status IN ('complete', 'cancelled') \
-             ORDER BY created_at ASC",
-        )
+             WHERE space_id = ?1 AND status IN ({FINISHED_STATUSES_SQL}) \
+             ORDER BY created_at ASC"
+        ))
         .await
         .map_err(AppError::db)?;
     let mut rows = stmt
@@ -10947,27 +10817,16 @@ pub(crate) async fn archive_space_tx(
     space_id: &str,
     archived_at: i64,
 ) -> Result<Vec<String>, AppError> {
-    begin_write(conn).await?;
-    match async {
+    let (archived, forgotten) = write_tx(conn, async {
         let done = archive_space_tx_body(conn, space_id, archived_at).await?;
         let forgotten = forget_unsendable_cache_keys(conn).await?;
         Ok((done, forgotten))
+    })
+    .await?;
+    if forgotten > 0 {
+        truncate_log_after_forgetting_keys(conn).await;
     }
-    .await
-    {
-        Ok((archived, forgotten)) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            if forgotten > 0 {
-                truncate_log_after_forgetting_keys(conn).await;
-            }
-            Ok(archived)
-        }
-        Err(e) => {
-            // Best-effort rollback; propagate the original error regardless.
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    Ok(archived)
 }
 
 async fn archive_space_tx_body(
@@ -11309,7 +11168,7 @@ pub struct SpendTrailRow {
     pub duration_ms: Option<i64>,
     pub attempt_number: i64,
     pub action_id: Option<String>,
-    pub action_type: Option<String>,
+    pub action_type: Option<ActionType>,
     pub model: Option<String>,
     pub credits_consumed: Option<i64>,
     pub intent: Option<String>,
@@ -11349,7 +11208,11 @@ pub async fn list_spend_trail(
             duration_ms: row.get::<Option<i64>>(7).map_err(AppError::db)?,
             attempt_number: row.get::<i64>(8).map_err(AppError::db)?,
             action_id: row.get::<Option<String>>(9).map_err(AppError::db)?,
-            action_type: row.get::<Option<String>>(10).map_err(AppError::db)?,
+            action_type: row
+                .get::<Option<String>>(10)
+                .map_err(AppError::db)?
+                .map(|word| ActionType::parse(&word))
+                .transpose()?,
             model: row.get::<Option<String>>(11).map_err(AppError::db)?,
             credits_consumed: row.get::<Option<i64>>(12).map_err(AppError::db)?,
             intent: row.get::<Option<String>>(13).map_err(AppError::db)?,
@@ -11870,18 +11733,7 @@ pub async fn set_proxy_backend(
         .map_err(AppError::db)?;
         return Ok(ExposureWrite::Applied);
     }
-    begin_write(conn).await?;
-    match expose_proxy_backend_tx_body(conn, backend_id, now).await {
-        Ok(wrote) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(wrote)
-        }
-        Err(e) => {
-            // Best-effort rollback; propagate the original error regardless.
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(e)
-        }
-    }
+    write_tx(conn, expose_proxy_backend_tx_body(conn, backend_id, now)).await
 }
 
 async fn expose_proxy_backend_tx_body(
@@ -12099,6 +11951,17 @@ mod tests {
 
     use super::*;
 
+    /// An agent's persona with nothing but its name and its model.
+    fn persona(label: &str, model_ref: Option<&str>) -> Persona {
+        Persona {
+            label: label.to_string(),
+            model_ref: model_ref.map(str::to_string),
+            system_prompt: None,
+            notify_policy: "explicit".to_string(),
+            reasoning_effort: None,
+        }
+    }
+
     /// REGRESSION: **the exposure write carries its own premise.**
     ///
     /// Asking whether the backend is live and *then* inserting leaves a gap a
@@ -12192,8 +12055,9 @@ mod tests {
             range_start: Some(0),
             range_end: Some(4),
             annotation: None,
+            delegation_end: None,
             block_text: Some("text".into()),
-            antecedent_action_type: "user_input".into(),
+            antecedent_action_type: ActionType::UserInput,
             block_type: Some("text".into()),
             antecedent_author_label: "Ada".into(),
         }
@@ -12216,9 +12080,14 @@ mod tests {
         assert!(!thinking.is_quotable(), "only a post's text may be quoted");
         assert!(thinking.has_range());
 
-        for action_type in ["tool_call", "decision", "memory", "checkpoint"] {
+        for action_type in [
+            ActionType::ToolCall,
+            ActionType::Decision,
+            ActionType::Memory,
+            ActionType::Checkpoint,
+        ] {
             let non_post = ReferenceEdgeRow {
-                antecedent_action_type: action_type.into(),
+                antecedent_action_type: action_type,
                 ..quoting_edge()
             };
             assert!(!non_post.is_quotable(), "{action_type}");
@@ -12989,7 +12858,7 @@ mod tests {
     async fn a_subspace_anchor_must_belong_to_its_parent() {
         let db = open_memory_fresh().await;
         let conn = fk_conn(&db).await;
-        let author = ensure_participant(&conn, "agent", "Navigator", None, 1_000)
+        let author = ensure_participant(&conn, ParticipantKind::Agent, "Navigator", None, 1_000)
             .await
             .unwrap();
         insert_space(&conn, "here", None, "unlinked", 1_000)
@@ -13034,20 +12903,13 @@ mod tests {
             conn,
             &ActionEntry {
                 id: action_id.clone(),
-                space_id: space_id.to_string(),
-                participant_id: participant_id.to_string(),
                 item_id: uuid::Uuid::now_v7().to_string(),
-                supersedes_action_id: None,
-                action_type: "user_input".to_string(),
-                status: "complete".to_string(),
-                intent: None,
-                model: None,
-                input_tokens: None,
-                output_tokens: None,
-                credits_consumed: None,
-                truncated: false,
-                resumable: false,
-                created_at,
+                ..ActionEntry::new(
+                    ActionType::UserInput,
+                    space_id.to_string(),
+                    participant_id.to_string(),
+                    created_at,
+                )
             },
         )
         .await
@@ -13082,10 +12944,10 @@ mod tests {
     async fn the_rooms_last_word_is_the_last_committed_not_the_last_stamped() {
         let db = open_memory_fresh().await;
         let conn = fk_conn(&db).await;
-        let user = ensure_participant(&conn, "human", "user", None, 1_000)
+        let user = ensure_participant(&conn, ParticipantKind::Human, "user", None, 1_000)
             .await
             .unwrap();
-        let owner = ensure_participant(&conn, "agent", "Navigator", None, 1_000)
+        let owner = ensure_participant(&conn, ParticipantKind::Agent, "Navigator", None, 1_000)
             .await
             .unwrap();
         insert_space(&conn, "parent", None, "unlinked", 1_000)
@@ -13099,7 +12961,7 @@ mod tests {
         // quoting it — the room is settled on that word.
         let driven = add_user_action(&conn, "room", &owner, "the helper's answer", 9_000).await;
         let report = add_user_action(&conn, "parent", &owner, "reporting back", 9_500).await;
-        insert_reference_antecedent(&conn, &report, &driven, 1, None, None, None, None)
+        insert_reference_antecedent(&conn, &report, &driven, 1, None, None, None, None, None)
             .await
             .unwrap();
         assert!(
@@ -13140,10 +13002,10 @@ mod tests {
     async fn a_report_is_recognized_by_its_original_author() {
         let db = open_memory_fresh().await;
         let conn = fk_conn(&db).await;
-        let owner = ensure_participant(&conn, "agent", "Navigator", None, 1_000)
+        let owner = ensure_participant(&conn, ParticipantKind::Agent, "Navigator", None, 1_000)
             .await
             .unwrap();
-        let other = ensure_participant(&conn, "agent", "Scribe", None, 1_000)
+        let other = ensure_participant(&conn, ParticipantKind::Agent, "Scribe", None, 1_000)
             .await
             .unwrap();
         insert_space(&conn, "parent", None, "unlinked", 1_000)
@@ -13198,9 +13060,11 @@ mod tests {
         // regeneration of the owner's report.
         let elsewhere = add_user_action(&conn, "room", &owner, "another finding", 9_100).await;
         let stranger = add_user_action(&conn, "parent", &other, "quoting too", 10_500).await;
-        insert_reference_antecedent(&conn, &stranger, &elsewhere, 1, None, None, None, None)
-            .await
-            .unwrap();
+        insert_reference_antecedent(
+            &conn, &stranger, &elsewhere, 1, None, None, None, None, None,
+        )
+        .await
+        .unwrap();
         assert!(
             !has_reference_from(&conn, "parent", &owner, &elsewhere)
                 .await
@@ -13220,10 +13084,10 @@ mod tests {
     async fn an_answer_is_recognized_by_its_original_author() {
         let db = open_memory_fresh().await;
         let conn = fk_conn(&db).await;
-        let owner = ensure_participant(&conn, "agent", "Navigator", None, 1_000)
+        let owner = ensure_participant(&conn, ParticipantKind::Agent, "Navigator", None, 1_000)
             .await
             .unwrap();
-        let other = ensure_participant(&conn, "agent", "Scribe", None, 1_000)
+        let other = ensure_participant(&conn, ParticipantKind::Agent, "Scribe", None, 1_000)
             .await
             .unwrap();
         insert_space(&conn, "parent", None, "unlinked", 1_000)
@@ -13309,20 +13173,14 @@ mod tests {
             conn,
             &ActionEntry {
                 id: action_id.clone(),
-                space_id: space_id.to_string(),
-                participant_id: participant_id.to_string(),
                 item_id: item_id.to_string(),
                 supersedes_action_id: supersedes.map(str::to_string),
-                action_type: "inference".to_string(),
-                status: "complete".to_string(),
-                intent: None,
-                model: None,
-                input_tokens: None,
-                output_tokens: None,
-                credits_consumed: None,
-                truncated: false,
-                resumable: false,
-                created_at,
+                ..ActionEntry::new(
+                    ActionType::Inference,
+                    space_id.to_string(),
+                    participant_id.to_string(),
+                    created_at,
+                )
             },
         )
         .await
@@ -13359,20 +13217,14 @@ mod tests {
             conn,
             &ActionEntry {
                 id: action_id.clone(),
-                space_id: space_id.to_string(),
-                participant_id: participant_id.to_string(),
                 item_id: item_id.to_string(),
                 supersedes_action_id: supersedes.map(str::to_string),
-                action_type: "inference".to_string(),
-                status: "complete".to_string(),
-                intent: None,
-                model: None,
-                input_tokens: None,
-                output_tokens: None,
-                credits_consumed: None,
-                truncated: false,
-                resumable: false,
-                created_at,
+                ..ActionEntry::new(
+                    ActionType::Inference,
+                    space_id.to_string(),
+                    participant_id.to_string(),
+                    created_at,
+                )
             },
         )
         .await
@@ -13387,7 +13239,7 @@ mod tests {
         )
         .await
         .unwrap();
-        insert_reference_antecedent(conn, &action_id, quoted, 1, None, None, None, None)
+        insert_reference_antecedent(conn, &action_id, quoted, 1, None, None, None, None, None)
             .await
             .unwrap();
         action_id
@@ -13405,7 +13257,7 @@ mod tests {
     async fn a_post_is_written_whole_or_not_at_all() {
         let db = open_memory_fresh().await;
         let conn = fk_conn(&db).await;
-        let user = ensure_participant(&conn, "human", "user", None, 1_000)
+        let user = ensure_participant(&conn, ParticipantKind::Human, "user", None, 1_000)
             .await
             .unwrap();
         insert_space(&conn, "room", None, "unlinked", 1_000)
@@ -13511,7 +13363,7 @@ mod tests {
     async fn an_edit_lands_whole_or_not_at_all() {
         let db = open_memory_fresh().await;
         let conn = fk_conn(&db).await;
-        let user = ensure_participant(&conn, "human", "user", None, 1_000)
+        let user = ensure_participant(&conn, ParticipantKind::Human, "user", None, 1_000)
             .await
             .unwrap();
         insert_space(&conn, "room", None, "unlinked", 1_000)
@@ -13541,8 +13393,9 @@ mod tests {
                     range_start: None,
                     range_end: None,
                     annotation: None,
+                    delegation_end: None,
                     block_text: None,
-                    antecedent_action_type: "user_input".into(),
+                    antecedent_action_type: ActionType::UserInput,
                     antecedent_author_label: "User".into(),
                     block_type: None,
                 }],
@@ -13575,7 +13428,19 @@ mod tests {
                 supersedes_action_id: &first,
                 text: "about that",
                 reply_to: None,
-                references: &[],
+                references: &[ReferenceEdgeRow {
+                    ordinal: 2,
+                    antecedent_action_id: first.clone(),
+                    content_block_id: None,
+                    range_start: None,
+                    range_end: None,
+                    annotation: Some("a note".into()),
+                    delegation_end: Some(DelegationEnd::Concluded { truncated: true }),
+                    block_text: None,
+                    antecedent_action_type: ActionType::UserInput,
+                    antecedent_author_label: "User".into(),
+                    block_type: None,
+                }],
                 created_at: 3_000,
             },
         )
@@ -13583,8 +13448,16 @@ mod tests {
         .expect("a valid edit lands");
         assert_eq!(
             current_tip_of_item(&conn, "room", &item_id).await.unwrap(),
-            Some(good),
+            Some(good.clone()),
             "the edit is the current generation, words and all"
+        );
+        let carried = reference_antecedents(&conn, &good).await.unwrap();
+        assert_eq!(carried.len(), 1);
+        assert_eq!(carried[0].ordinal, 2);
+        assert_eq!(carried[0].annotation.as_deref(), Some("a note"));
+        assert_eq!(
+            carried[0].delegation_end,
+            Some(DelegationEnd::Concluded { truncated: true })
         );
     }
 
@@ -13597,7 +13470,7 @@ mod tests {
     async fn the_refill_serves_only_current_generations() {
         let db = open_memory_fresh().await;
         let conn = fk_conn(&db).await;
-        let user = ensure_participant(&conn, "human", "user", None, 1_000)
+        let user = ensure_participant(&conn, ParticipantKind::Human, "user", None, 1_000)
             .await
             .unwrap();
         insert_space(&conn, "room", None, "unlinked", 1_000)
@@ -13638,14 +13511,14 @@ mod tests {
     /// `item_current` join the *superseded* generation — still the highest
     /// matching `rowid` — would come back as the tail, and the driver would
     /// walk from, reply beneath, and quote a wording the room no longer
-    /// shows. And the budget meter must not charge that failure: a driven
-    /// turn writes nothing on failure, and the terminal-status filter keeps
-    /// "a failed turn is uncounted" true of the blocking verbs too.
+    /// shows. And the budget meter must not charge that failure: the
+    /// terminal-status filter keeps "a failed turn is uncounted" true of the
+    /// `error` generations a profile may hold.
     #[tokio::test]
     async fn a_hidden_tip_is_neither_the_tail_nor_a_spent_turn() {
         let db = open_memory_fresh().await;
         let conn = fk_conn(&db).await;
-        let user = ensure_participant(&conn, "human", "user", None, 1_000)
+        let user = ensure_participant(&conn, ParticipantKind::Human, "user", None, 1_000)
             .await
             .unwrap();
         insert_space(&conn, "room", None, "unlinked", 1_000)
@@ -13668,20 +13541,15 @@ mod tests {
             &conn,
             &ActionEntry {
                 id: uuid::Uuid::now_v7().to_string(),
-                space_id: "room".to_string(),
-                participant_id: user.clone(),
                 item_id,
                 supersedes_action_id: Some(second),
-                action_type: "inference".to_string(),
-                status: "error".to_string(),
-                intent: None,
-                model: None,
-                input_tokens: None,
-                output_tokens: None,
-                credits_consumed: None,
-                truncated: false,
-                resumable: false,
-                created_at: 4_000,
+                status: ActionStatus::Error,
+                ..ActionEntry::new(
+                    ActionType::Inference,
+                    "room".to_string(),
+                    user.clone(),
+                    4_000,
+                )
             },
         )
         .await
@@ -13712,7 +13580,7 @@ mod tests {
     async fn the_refill_boundary_is_commit_order_not_the_writers_clock() {
         let db = open_memory_fresh().await;
         let conn = db.connect().unwrap();
-        let user = ensure_participant(&conn, "human", "user", None, 1_000)
+        let user = ensure_participant(&conn, ParticipantKind::Human, "user", None, 1_000)
             .await
             .unwrap();
         insert_space(&conn, "room", None, "unlinked", 1_000)
@@ -13760,7 +13628,7 @@ mod tests {
         let db = open_memory_fresh().await;
         let conn = db.connect().unwrap();
 
-        let user = ensure_participant(&conn, "human", "user", None, 1_000)
+        let user = ensure_participant(&conn, ParticipantKind::Human, "user", None, 1_000)
             .await
             .unwrap();
 
@@ -13835,10 +13703,10 @@ mod tests {
         let db = open_memory_fresh().await;
         let conn = db.connect().unwrap();
 
-        let user = ensure_participant(&conn, "human", "user", None, 1_000)
+        let user = ensure_participant(&conn, ParticipantKind::Human, "user", None, 1_000)
             .await
             .unwrap();
-        let agent = ensure_participant(&conn, "agent", "kimi", None, 1_000)
+        let agent = ensure_participant(&conn, ParticipantKind::Agent, "kimi", None, 1_000)
             .await
             .unwrap();
 
@@ -13862,20 +13730,19 @@ mod tests {
                 conn,
                 &ActionEntry {
                     id: id.to_string(),
-                    space_id: "space-t".to_string(),
-                    participant_id: participant.to_string(),
                     item_id: item.to_string(),
                     supersedes_action_id: supersedes.map(String::from),
-                    action_type: ty.to_string(),
-                    status: "complete".to_string(),
-                    intent: None,
-                    model: model.map(String::from),
-                    input_tokens: None,
-                    output_tokens: None,
-                    credits_consumed: credits,
-                    truncated: false,
-                    resumable: false,
-                    created_at: at,
+                    generation: model.map(|m| Generation {
+                        model: m.to_string(),
+                        credits_consumed: credits,
+                        ..Generation::default()
+                    }),
+                    ..ActionEntry::new(
+                        ActionType::parse(ty).unwrap(),
+                        "space-t".to_string(),
+                        participant.to_string(),
+                        at,
+                    )
                 },
             )
             .await
@@ -13951,11 +13818,11 @@ mod tests {
             u1b.generation, 1,
             "tip of a once-edited item is generation 1"
         );
-        assert_eq!(u1b.participant_kind, "human");
+        assert_eq!(u1b.participant_kind, ParticipantKind::Human);
 
         let i1 = data.actions.iter().find(|a| a.action_id == "i1").unwrap();
         assert_eq!(i1.generation, 0);
-        assert_eq!(i1.participant_kind, "agent");
+        assert_eq!(i1.participant_kind, ParticipantKind::Agent);
         assert_eq!(i1.model.as_deref(), Some("kimi"));
         assert_eq!(i1.credits_consumed, Some(700));
 
@@ -14241,7 +14108,7 @@ mod tests {
         let db = open_memory_fresh().await;
         let conn = db.connect().unwrap();
 
-        let p = ensure_participant(&conn, "human", "user", None, 1_000)
+        let p = ensure_participant(&conn, ParticipantKind::Human, "user", None, 1_000)
             .await
             .unwrap();
         insert_space(&conn, "space-r", None, "unlinked", 1_000)
@@ -14250,20 +14117,14 @@ mod tests {
 
         let entry = |id: &str, supersedes: Option<&str>| ActionEntry {
             id: id.to_string(),
-            space_id: "space-r".to_string(),
-            participant_id: p.clone(),
             item_id: "item-1".to_string(),
             supersedes_action_id: supersedes.map(String::from),
-            action_type: "user_input".to_string(),
-            status: "complete".to_string(),
-            intent: None,
-            model: None,
-            input_tokens: None,
-            output_tokens: None,
-            credits_consumed: None,
-            truncated: false,
-            resumable: false,
-            created_at: 1_000,
+            ..ActionEntry::new(
+                ActionType::UserInput,
+                "space-r".to_string(),
+                p.clone(),
+                1_000,
+            )
         };
 
         insert_action(&conn, &entry("a1", None)).await.unwrap();
@@ -14350,27 +14211,23 @@ mod tests {
         insert_space(conn, "space-1", Some("Tides"), "unlinked", 1_000)
             .await
             .unwrap();
-        let agent = ensure_participant(conn, "agent", "eidola", None, 1_000)
+        let agent = ensure_participant(conn, ParticipantKind::Agent, "eidola", None, 1_000)
             .await
             .unwrap();
         insert_action(
             conn,
             &ActionEntry {
                 id: "act-1".into(),
-                space_id: "space-1".into(),
-                participant_id: agent,
                 item_id: "item-1".into(),
-                supersedes_action_id: None,
-                action_type: "inference".into(),
-                status: "complete".into(),
                 intent: Some("answer".into()),
-                model: Some("gemma4-31b".into()),
-                input_tokens: Some(120),
-                output_tokens: Some(480),
-                credits_consumed: Some(700),
-                truncated: false,
-                resumable: false,
-                created_at: 2_200,
+                generation: Some(Generation {
+                    model: "gemma4-31b".into(),
+                    input_tokens: Some(120),
+                    output_tokens: Some(480),
+                    credits_consumed: Some(700),
+                    ..Generation::default()
+                }),
+                ..ActionEntry::new(ActionType::Inference, "space-1".into(), agent, 2_200)
             },
         )
         .await
@@ -15405,9 +15262,10 @@ mod tests {
             .await
             .unwrap();
         for (participant, backend) in [("p-1", "eidola"), ("p-2", "gateway-2")] {
-            let participant = ensure_participant(&conn, "agent", participant, None, 1)
-                .await
-                .unwrap();
+            let participant =
+                ensure_participant(&conn, ParticipantKind::Agent, participant, None, 1)
+                    .await
+                    .unwrap();
             let participant = participant.as_str();
             insert_space(&conn, &format!("s-{participant}"), None, "unlinked", 1)
                 .await
@@ -15599,8 +15457,8 @@ mod tests {
             .unwrap()
             .expect("the shared human is seeded");
         assert_eq!(you.scope, "global");
-        assert_eq!(you.kind, "human");
-        assert_eq!(you.label, "User");
+        assert_eq!(you.kind, ParticipantKind::Human);
+        assert_eq!(you.persona.label, "User");
         assert!(you.owner_space_id.is_none() && you.owner_template_id.is_none());
 
         let templates = list_space_templates(&conn).await.unwrap();
@@ -15619,12 +15477,12 @@ mod tests {
             owned[0].owner_template_id.as_deref(),
             Some(crate::config::DEFAULT_TEMPLATE_ID)
         );
-        assert_eq!(owned[0].kind, "agent");
+        assert_eq!(owned[0].kind, ParticipantKind::Agent);
         assert_eq!(
-            owned[0].model_ref.as_deref(),
+            owned[0].persona.model_ref.as_deref(),
             Some(crate::config::DEFAULT_MODEL)
         );
-        assert_eq!(owned[0].notify_policy, "human");
+        assert_eq!(owned[0].persona.notify_policy, "human");
     }
 
     /// The primitive behind task 41: a re-seed must not re-populate a template
@@ -15643,13 +15501,10 @@ mod tests {
             crate::config::DEFAULT_TEMPLATE_ID,
             None,
             None,
-            Some(&[(
-                "Mine".to_string(),
-                Some("gemma-4-e2b@local".to_string()),
-                None,
-                "human".to_string(),
-                None,
-            )]),
+            Some(&[Persona {
+                notify_policy: "human".into(),
+                ..persona("Mine", Some("gemma-4-e2b@local"))
+            }]),
             2_000,
         )
         .await
@@ -15661,7 +15516,7 @@ mod tests {
         let owned = list_template_owned_participants(&conn, crate::config::DEFAULT_TEMPLATE_ID)
             .await
             .unwrap();
-        let labels: Vec<&str> = owned.iter().map(|p| p.label.as_str()).collect();
+        let labels: Vec<&str> = owned.iter().map(|p| p.persona.label.as_str()).collect();
         assert_eq!(
             labels,
             vec!["Mine"],
@@ -15686,19 +15541,15 @@ mod tests {
 
         insert_participant(
             &conn,
-            DEFAULT_TEMPLATE_AGENT_ID,
-            "global",
-            None,
-            None,
-            "agent",
-            "Squatter",
-            None,
-            None,
-            None,
-            "explicit",
-            "member",
-            None,
-            1_000,
+            &ParticipantEntry {
+                id: DEFAULT_TEMPLATE_AGENT_ID,
+                owner: ParticipantOwner::Global,
+                kind: ParticipantKind::Agent,
+                role: "member",
+                persona: &persona("Squatter", None),
+                provider_id: None,
+                created_at: 1_000,
+            },
         )
         .await
         .unwrap();
@@ -15764,19 +15615,21 @@ mod tests {
         // A value outside ('explicit','human','all') must violate the CHECK.
         let bad = insert_participant(
             &conn,
-            &uuid::Uuid::now_v7().to_string(),
-            "global",
-            None,
-            None,
-            "agent",
-            "Bad",
-            Some("gemma4-31b"),
-            None,
-            None,
-            "sometimes",
-            "member",
-            None,
-            1_000,
+            &ParticipantEntry {
+                id: &uuid::Uuid::now_v7().to_string(),
+                owner: ParticipantOwner::Global,
+                kind: ParticipantKind::Agent,
+                role: "member",
+                persona: &Persona {
+                    label: "Bad".into(),
+                    model_ref: Some("gemma4-31b".into()),
+                    system_prompt: None,
+                    notify_policy: "sometimes".into(),
+                    reasoning_effort: None,
+                },
+                provider_id: None,
+                created_at: 1_000,
+            },
         )
         .await;
         assert!(bad.is_err(), "notify_policy CHECK must reject 'sometimes'");
@@ -15798,19 +15651,15 @@ mod tests {
         let owned = uuid::Uuid::now_v7().to_string();
         insert_participant(
             &conn,
-            &owned,
-            "space",
-            Some("space-i"),
-            None,
-            "agent",
-            "Owned",
-            Some("m"),
-            None,
-            None,
-            "explicit",
-            "member",
-            None,
-            1_000,
+            &ParticipantEntry {
+                id: &owned,
+                owner: ParticipantOwner::Space("space-i"),
+                kind: ParticipantKind::Agent,
+                role: "member",
+                persona: &persona("Owned", Some("m")),
+                provider_id: None,
+                created_at: 1_000,
+            },
         )
         .await
         .unwrap();
@@ -15848,10 +15697,18 @@ mod tests {
         .await
         .unwrap();
         let members = space_participants(&conn, "space-p").await.unwrap();
-        let agent = members.iter().find(|m| m.kind == "agent").unwrap().clone();
-        let human = members.iter().find(|m| m.kind == "human").unwrap().clone();
-        assert_eq!(agent.source, "owned");
-        assert_eq!(human.source, "referenced");
+        let agent = members
+            .iter()
+            .find(|m| m.kind == ParticipantKind::Agent)
+            .unwrap()
+            .clone();
+        let human = members
+            .iter()
+            .find(|m| m.kind == ParticipantKind::Human)
+            .unwrap()
+            .clone();
+        assert_eq!(agent.source, ParticipantSource::Owned);
+        assert_eq!(human.source, ParticipantSource::Referenced);
         let model_of = |id: String| {
             let conn = conn.clone();
             async move {
@@ -15861,6 +15718,7 @@ mod tests {
                     .into_iter()
                     .find(|m| m.participant_id == id)
                     .unwrap()
+                    .persona
                     .model_ref
             }
         };
@@ -15878,13 +15736,13 @@ mod tests {
         );
         assert_eq!(
             model_of(agent.participant_id.clone()).await,
-            agent.model_ref
+            agent.persona.model_ref
         );
         assert!(
             update_participant_config(
                 &conn,
                 &agent.participant_id,
-                &write(agent.model_ref.as_deref()),
+                &write(agent.persona.model_ref.as_deref()),
                 2_000
             )
             .await
@@ -15900,14 +15758,14 @@ mod tests {
             let conn = conn.clone();
             let expected = expected.map(str::to_string);
             async move {
-                update_space_participant_override_if(
+                update_space_participant_override(
                     &conn,
                     "space-p",
                     HUMAN_PARTICIPANT_ID,
-                    None,
-                    Some(Some("pinned")),
-                    None,
-                    None,
+                    &crate::ParticipantOverride {
+                        model_ref: Some(Some("pinned".into())),
+                        ..Default::default()
+                    },
                     Some(expected.as_deref()),
                     2_000,
                 )
@@ -15917,7 +15775,7 @@ mod tests {
         };
         assert!(!set(Some("moved")).await, "a stale base premise");
         assert!(
-            set(human.model_ref.as_deref()).await,
+            set(human.persona.model_ref.as_deref()).await,
             "the base it inherits"
         );
         assert_eq!(
@@ -15925,7 +15783,7 @@ mod tests {
             Some("pinned")
         );
         assert!(
-            !set(human.model_ref.as_deref()).await,
+            !set(human.persona.model_ref.as_deref()).await,
             "the override now decides the effective model"
         );
         assert!(set(Some("pinned")).await);
@@ -15967,16 +15825,22 @@ mod tests {
         // Effective members: You (referenced global, owner) + one owned agent.
         let members = space_participants(&conn, "space-x").await.unwrap();
         assert_eq!(members.len(), 2, "You + one owned agent");
-        let you = members.iter().find(|m| m.kind == "human").unwrap();
+        let you = members
+            .iter()
+            .find(|m| m.kind == ParticipantKind::Human)
+            .unwrap();
         assert_eq!(you.participant_id, HUMAN_PARTICIPANT_ID);
-        assert_eq!(you.source, "referenced");
+        assert_eq!(you.source, ParticipantSource::Referenced);
         assert_eq!(you.scope, "global");
         assert_eq!(you.role, "owner");
-        let agent = members.iter().find(|m| m.kind == "agent").unwrap();
-        assert_eq!(agent.source, "owned");
+        let agent = members
+            .iter()
+            .find(|m| m.kind == ParticipantKind::Agent)
+            .unwrap();
+        assert_eq!(agent.source, ParticipantSource::Owned);
         assert_eq!(agent.scope, "space");
         assert_eq!(
-            agent.model_ref.as_deref(),
+            agent.persona.model_ref.as_deref(),
             Some(crate::config::DEFAULT_MODEL)
         );
         assert_ne!(
@@ -15999,11 +15863,12 @@ mod tests {
                 &conn,
                 "space-x",
                 HUMAN_PARTICIPANT_ID,
-                Some(Some("Mike")),
+                &crate::ParticipantOverride {
+                    label: Some(Some("Mike".into())),
+                    ..Default::default()
+                },
                 None,
-                None,
-                None,
-                2_000,
+                2_000
             )
             .await
             .unwrap()
@@ -16025,11 +15890,17 @@ mod tests {
 
         // COALESCE resolution: You now reads "Mike" (override), the agent its edit.
         let members = space_participants(&conn, "space-x").await.unwrap();
-        let you = members.iter().find(|m| m.kind == "human").unwrap();
-        assert_eq!(you.label, "Mike", "override wins via COALESCE");
-        let agent = members.iter().find(|m| m.kind == "agent").unwrap();
-        assert_eq!(agent.label, "Justin");
-        assert_eq!(agent.model_ref.as_deref(), Some("kimi-k2-6"));
+        let you = members
+            .iter()
+            .find(|m| m.kind == ParticipantKind::Human)
+            .unwrap();
+        assert_eq!(you.persona.label, "Mike", "override wins via COALESCE");
+        let agent = members
+            .iter()
+            .find(|m| m.kind == ParticipantKind::Agent)
+            .unwrap();
+        assert_eq!(agent.persona.label, "Justin");
+        assert_eq!(agent.persona.model_ref.as_deref(), Some("kimi-k2-6"));
 
         // Turn the may-decline router on for this space, so the projection
         // below carries it exactly like cascade_limit.
@@ -16048,7 +15919,7 @@ mod tests {
 
         // Project back into a template: owned agent → template-owned; the You
         // reference (with its override) → a template reference.
-        template_from_space(&conn, "space-x", "My Template", "tmpl-x", 2_000)
+        template_from_space_tx(&conn, "space-x", "My Template", "tmpl-x", 2_000)
             .await
             .unwrap();
         let projected = get_space_template(&conn, "tmpl-x").await.unwrap().unwrap();
@@ -16063,10 +15934,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(owned.len(), 1, "the edited agent, owned");
-        assert_eq!(owned[0].label, "Justin");
-        assert_eq!(owned[0].model_ref.as_deref(), Some("kimi-k2-6"));
-        assert_eq!(owned[0].system_prompt.as_deref(), Some("Be terse."));
-        assert_eq!(owned[0].notify_policy, "all");
+        assert_eq!(owned[0].persona.label, "Justin");
+        assert_eq!(owned[0].persona.model_ref.as_deref(), Some("kimi-k2-6"));
+        assert_eq!(owned[0].persona.system_prompt.as_deref(), Some("Be terse."));
+        assert_eq!(owned[0].persona.notify_policy, "all");
 
         let refs = list_template_participant_refs(&conn, "tmpl-x")
             .await
@@ -16111,11 +15982,17 @@ mod tests {
             .unwrap();
         assert_eq!(space_router_model(&conn, "space-z").await.unwrap(), None);
         let members = space_participants(&conn, "space-y").await.unwrap();
-        let you = members.iter().find(|m| m.kind == "human").unwrap();
-        assert_eq!(you.label, "Mike");
-        let agent = members.iter().find(|m| m.kind == "agent").unwrap();
-        assert_eq!(agent.source, "owned");
-        assert_eq!(agent.model_ref.as_deref(), Some("kimi-k2-6"));
+        let you = members
+            .iter()
+            .find(|m| m.kind == ParticipantKind::Human)
+            .unwrap();
+        assert_eq!(you.persona.label, "Mike");
+        let agent = members
+            .iter()
+            .find(|m| m.kind == ParticipantKind::Agent)
+            .unwrap();
+        assert_eq!(agent.source, ParticipantSource::Owned);
+        assert_eq!(agent.persona.model_ref.as_deref(), Some("kimi-k2-6"));
     }
 
     /// Override-COALESCE edge cases: NULL inherits, '' overrides to empty.
@@ -16132,39 +16009,44 @@ mod tests {
 
         // No override → inherits the global's label "User".
         let m = space_participants(&conn, "space-o").await.unwrap();
-        assert_eq!(m[0].label, "User");
+        assert_eq!(m[0].persona.label, "User");
 
         // '' override → effective empty (override to empty, not inherit).
         update_space_participant_override(
             &conn,
             "space-o",
             HUMAN_PARTICIPANT_ID,
-            Some(Some("")),
-            None,
-            None,
+            &crate::ParticipantOverride {
+                label: Some(Some("".into())),
+                ..Default::default()
+            },
             None,
             2_000,
         )
         .await
         .unwrap();
         let m = space_participants(&conn, "space-o").await.unwrap();
-        assert_eq!(m[0].label, "", "empty-string override wins over inherit");
+        assert_eq!(
+            m[0].persona.label, "",
+            "empty-string override wins over inherit"
+        );
 
         // NULL override → back to inherit.
         update_space_participant_override(
             &conn,
             "space-o",
             HUMAN_PARTICIPANT_ID,
-            Some(None),
-            None,
-            None,
+            &crate::ParticipantOverride {
+                label: Some(None),
+                ..Default::default()
+            },
             None,
             2_000,
         )
         .await
         .unwrap();
         let m = space_participants(&conn, "space-o").await.unwrap();
-        assert_eq!(m[0].label, "User", "NULL override inherits again");
+        assert_eq!(m[0].persona.label, "User", "NULL override inherits again");
     }
 
     #[tokio::test]
@@ -16236,19 +16118,15 @@ mod tests {
 
         let err = insert_participant(
             &conn,
-            "p-race",
-            "space",
-            Some("space-race"),
-            None,
-            "agent",
-            "Ada",
-            None,
-            None,
-            None,
-            "explicit",
-            "member",
-            None,
-            2_000,
+            &ParticipantEntry {
+                id: "p-race",
+                owner: ParticipantOwner::Space("space-race"),
+                kind: ParticipantKind::Agent,
+                role: "member",
+                persona: &persona("Ada", None),
+                provider_id: None,
+                created_at: 2_000,
+            },
         )
         .await
         .expect_err("a roster add into a space that is gone must fail its foreign key");
@@ -16294,19 +16172,15 @@ mod tests {
         let taken = HUMAN_PARTICIPANT_ID;
         let err = insert_participant(
             &conn,
-            taken,
-            "space",
-            Some("space-mark"),
-            None,
-            "agent",
-            "Ada",
-            None,
-            None,
-            None,
-            "explicit",
-            "member",
-            None,
-            2_000,
+            &ParticipantEntry {
+                id: taken,
+                owner: ParticipantOwner::Space("space-mark"),
+                kind: ParticipantKind::Agent,
+                role: "member",
+                persona: &persona("Ada", None),
+                provider_id: None,
+                created_at: 2_000,
+            },
         )
         .await
         .expect_err("inserting a participant at a taken id must fail");
@@ -16413,19 +16287,15 @@ mod tests {
         for (pid, label, model) in [("a1", "One", "m1"), ("a2", "Two", "m2")] {
             insert_participant(
                 &conn,
-                pid,
-                "template",
-                None,
-                Some("t-atomic"),
-                "agent",
-                label,
-                Some(model),
-                None,
-                None,
-                "explicit",
-                "member",
-                None,
-                1_000,
+                &ParticipantEntry {
+                    id: pid,
+                    owner: ParticipantOwner::Template("t-atomic"),
+                    kind: ParticipantKind::Agent,
+                    role: "member",
+                    persona: &persona(label, Some(model)),
+                    provider_id: None,
+                    created_at: 1_000,
+                },
             )
             .await
             .unwrap();
@@ -16433,21 +16303,12 @@ mod tests {
 
         // Replacement whose SECOND participant has an invalid notify_policy —
         // its insert violates the CHECK mid-transaction, forcing a rollback.
-        let bad: Vec<TemplateParticipantInput> = vec![
-            (
-                "New1".into(),
-                Some("nm1".into()),
-                None,
-                "explicit".into(),
-                None,
-            ),
-            (
-                "New2".into(),
-                Some("nm2".into()),
-                None,
-                "bogus".into(),
-                None,
-            ),
+        let bad = [
+            persona("New1", Some("nm1")),
+            Persona {
+                notify_policy: "bogus".into(),
+                ..persona("New2", Some("nm2"))
+            },
         ];
         let r = update_template_tx(
             &conn,
@@ -16464,7 +16325,7 @@ mod tests {
         let after = list_template_owned_participants(&conn, "t-atomic")
             .await
             .unwrap();
-        let labels: Vec<&str> = after.iter().map(|p| p.label.as_str()).collect();
+        let labels: Vec<&str> = after.iter().map(|p| p.persona.label.as_str()).collect();
         assert_eq!(labels, vec!["One", "Two"], "owned set survives rollback");
         // …and the settings rolled back too (one transaction).
         let tmpl = get_space_template(&conn, "t-atomic")
@@ -16476,6 +16337,146 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_write_transaction_keeps_only_what_succeeded() {
+        let db = open_memory_fresh().await;
+        let conn = fk_conn(&db).await;
+        let template = |id: &'static str| insert_space_template(&conn, id, "T", 4, None, 1);
+
+        write_tx(&conn, template("kept")).await.unwrap();
+        let failed: Result<(), AppError> = write_tx(&conn, async {
+            template("failed").await?;
+            Err(AppError::Config {
+                message: "no".into(),
+            })
+        })
+        .await;
+        assert!(matches!(failed, Err(AppError::Config { .. })));
+        let refused = write_tx_unless_refused(&conn, async {
+            template("refused").await?;
+            Ok(Err::<(), _>("refused"))
+        })
+        .await
+        .unwrap();
+        assert_eq!(refused, Err("refused"));
+        // They do not nest: the inner one fails, and takes the outer with it.
+        write_tx(&conn, async {
+            template("outer").await?;
+            write_tx(&conn, template("inner")).await
+        })
+        .await
+        .expect_err("a transaction inside a transaction");
+        // The connection is out of every one of them, and writes again.
+        write_tx(&conn, template("last")).await.unwrap();
+
+        for (id, stands) in [
+            ("kept", true),
+            ("failed", false),
+            ("refused", false),
+            ("outer", false),
+            ("inner", false),
+            ("last", true),
+        ] {
+            let found = get_space_template(&conn, id).await.unwrap().is_some();
+            assert_eq!(found, stands, "{id}");
+        }
+    }
+
+    /// REGRESSION: a commit that failed left the connection inside its
+    /// transaction, so every later write on it failed too. A deferred foreign
+    /// key is checked by the commit itself.
+    #[tokio::test]
+    async fn a_commit_that_fails_is_rolled_back() {
+        let db = open_memory_fresh().await;
+        let conn = fk_conn(&db).await;
+        for sql in [
+            "CREATE TABLE owner (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE owned (owner_id INTEGER \
+             REFERENCES owner(id) DEFERRABLE INITIALLY DEFERRED)",
+        ] {
+            conn.execute(sql, ()).await.unwrap();
+        }
+        let own = |id: i64| {
+            let conn = conn.clone();
+            async move {
+                conn.execute("INSERT INTO owned VALUES (?1)", (id,))
+                    .await
+                    .map_err(AppError::db)
+            }
+        };
+        write_tx(&conn, async {
+            own(1).await.expect("the insert itself is allowed");
+            Ok(())
+        })
+        .await
+        .expect_err("the commit finds no such owner");
+
+        write_tx(&conn, async {
+            conn.execute("INSERT INTO owner VALUES (2)", ())
+                .await
+                .map_err(AppError::db)?;
+            own(2).await
+        })
+        .await
+        .expect("the connection writes again");
+        let mut rows = conn.query("SELECT owner_id FROM owned", ()).await.unwrap();
+        let row = rows.next().await.unwrap().expect("the second row");
+        assert_eq!(row.get::<i64>(0).unwrap(), 2);
+        assert!(rows.next().await.unwrap().is_none(), "the first is gone");
+    }
+
+    /// REGRESSION: a template whose creation failed partway stayed, listed and
+    /// instantiable, with the agents written before the failure.
+    #[tokio::test]
+    async fn a_template_that_could_not_be_created_whole_is_not_created() {
+        let db = open_memory_fresh().await;
+        let conn = fk_conn(&db).await;
+        // The second agent's notify_policy violates the CHECK.
+        let bad = ["explicit", "bogus"].map(|policy| Persona {
+            notify_policy: policy.into(),
+            ..persona("Agent", Some("m"))
+        });
+        create_template_tx(&conn, "t-new", "New", 4, &bad, 1_000)
+            .await
+            .expect_err("the second agent cannot be written");
+        assert!(get_space_template(&conn, "t-new").await.unwrap().is_none());
+        assert!(
+            list_template_owned_participants(&conn, "t-new")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // From a space: its owned agents are copied, then its references fail.
+        instantiate_template(
+            &conn,
+            crate::config::DEFAULT_TEMPLATE_ID,
+            "space-t",
+            None,
+            "unlinked",
+            1_000,
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "CREATE TRIGGER refuse_references BEFORE INSERT ON space_template_participant \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+            (),
+        )
+        .await
+        .unwrap();
+        template_from_space_tx(&conn, "space-t", "Copy", "t-copy", 2_000)
+            .await
+            .expect_err("the references cannot be written");
+        assert!(get_space_template(&conn, "t-copy").await.unwrap().is_none());
+        assert!(
+            list_template_owned_participants(&conn, "t-copy")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
     async fn update_template_tx_commits_a_valid_replacement() {
         let db = open_memory_fresh().await;
         let conn = fk_conn(&db).await;
@@ -16484,30 +16485,23 @@ mod tests {
             .unwrap();
         insert_participant(
             &conn,
-            "a1",
-            "template",
-            None,
-            Some("t-ok"),
-            "agent",
-            "Old",
-            Some("m"),
-            None,
-            None,
-            "explicit",
-            "member",
-            None,
-            1_000,
+            &ParticipantEntry {
+                id: "a1",
+                owner: ParticipantOwner::Template("t-ok"),
+                kind: ParticipantKind::Agent,
+                role: "member",
+                persona: &persona("Old", Some("m")),
+                provider_id: None,
+                created_at: 1_000,
+            },
         )
         .await
         .unwrap();
 
-        let new: Vec<TemplateParticipantInput> = vec![(
-            "Fresh".into(),
-            Some("nm".into()),
-            None,
-            "human".into(),
-            None,
-        )];
+        let new: Vec<Persona> = vec![Persona {
+            notify_policy: "human".into(),
+            ..persona("Fresh", Some("nm"))
+        }];
         update_template_tx(&conn, "t-ok", Some("Renamed"), Some(7), Some(&new), 2_000)
             .await
             .unwrap();
@@ -16516,8 +16510,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(after.len(), 1);
-        assert_eq!(after[0].label, "Fresh");
-        assert_eq!(after[0].notify_policy, "human");
+        assert_eq!(after[0].persona.label, "Fresh");
+        assert_eq!(after[0].persona.notify_policy, "human");
         let tmpl = get_space_template(&conn, "t-ok").await.unwrap().unwrap();
         assert_eq!(tmpl.title, "Renamed");
         assert_eq!(tmpl.cascade_limit, 7);
@@ -16547,19 +16541,15 @@ mod tests {
                 .unwrap();
             insert_participant(
                 conn,
-                agent,
-                "space",
-                Some(space),
-                None,
-                "agent",
-                "Cartographer",
-                None,
-                None,
-                None,
-                "explicit",
-                "member",
-                None,
-                1,
+                &ParticipantEntry {
+                    id: agent,
+                    owner: ParticipantOwner::Space(space),
+                    kind: ParticipantKind::Agent,
+                    role: "member",
+                    persona: &persona("Cartographer", None),
+                    provider_id: None,
+                    created_at: 1,
+                },
             )
             .await
             .unwrap();
@@ -16675,8 +16665,16 @@ mod tests {
             .await
             .unwrap();
         insert_participant(
-            &conn, "g", "global", None, None, "agent", "Ada", None, None, None, "explicit",
-            "member", None, 1,
+            &conn,
+            &ParticipantEntry {
+                id: "g",
+                owner: ParticipantOwner::Global,
+                kind: ParticipantKind::Agent,
+                role: "member",
+                persona: &persona("Ada", None),
+                provider_id: None,
+                created_at: 1,
+            },
         )
         .await
         .unwrap();
@@ -16704,8 +16702,16 @@ mod tests {
 
         // The ordinary case still joins, and stays idempotent.
         insert_participant(
-            &conn, "h", "global", None, None, "agent", "Bo", None, None, None, "explicit",
-            "member", None, 1,
+            &conn,
+            &ParticipantEntry {
+                id: "h",
+                owner: ParticipantOwner::Global,
+                kind: ParticipantKind::Agent,
+                role: "member",
+                persona: &persona("Bo", None),
+                provider_id: None,
+                created_at: 1,
+            },
         )
         .await
         .unwrap();
@@ -16736,8 +16742,16 @@ mod tests {
             .unwrap();
         for (id, label) in [("g", "Ada"), ("r", "Cy"), ("t", "User")] {
             insert_participant(
-                &conn, id, "global", None, None, "agent", label, None, None, None, "explicit",
-                "member", None, 1,
+                &conn,
+                &ParticipantEntry {
+                    id,
+                    owner: ParticipantOwner::Global,
+                    kind: ParticipantKind::Agent,
+                    role: "member",
+                    persona: &persona(label, None),
+                    provider_id: None,
+                    created_at: 1,
+                },
             )
             .await
             .unwrap();
@@ -16800,12 +16814,7 @@ mod tests {
         // follows must leave both standing).
         insert_participant_ref(
             &conn,
-            "space_participant",
-            "space_id",
-            "s",
-            "t",
-            "member",
-            9,
+            RosterOwner::Space("s"),
             &ParticipantRefRow {
                 participant_id: "t".into(),
                 role: "member".into(),
@@ -16833,7 +16842,7 @@ mod tests {
             .expect("still a member");
         assert_eq!(kept.role, "member", "its role was not overwritten");
         assert_eq!(
-            kept.label, "Scribe",
+            kept.persona.label, "Scribe",
             "nor were the overrides it was inserted with"
         );
     }
@@ -16864,9 +16873,10 @@ mod tests {
             &conn,
             "space-b",
             human,
-            Some(Some("Space-B Alias")),
-            None,
-            None,
+            &crate::ParticipantOverride {
+                label: Some(Some("Space-B Alias".into())),
+                ..Default::default()
+            },
             None,
             2,
         )
@@ -16877,20 +16887,13 @@ mod tests {
             |id: &str, space: &str, participant: &str, item: &str, kind: &str, ts: i64| {
                 ActionEntry {
                     id: id.into(),
-                    space_id: space.into(),
-                    participant_id: participant.into(),
                     item_id: item.into(),
-                    supersedes_action_id: None,
-                    action_type: kind.into(),
-                    status: "complete".into(),
-                    intent: None,
-                    model: None,
-                    input_tokens: None,
-                    output_tokens: None,
-                    credits_consumed: None,
-                    truncated: false,
-                    resumable: false,
-                    created_at: ts,
+                    ..ActionEntry::new(
+                        ActionType::parse(kind).unwrap(),
+                        space.into(),
+                        participant.into(),
+                        ts,
+                    )
                 }
             };
 
@@ -16968,6 +16971,7 @@ mod tests {
             Some(0),
             Some(11),
             Some("first note"),
+            None,
         )
         .await
         .unwrap();
@@ -16979,6 +16983,7 @@ mod tests {
             Some("cb-src-b"),
             Some(7),
             Some(13),
+            None,
             None,
         )
         .await
@@ -16992,6 +16997,7 @@ mod tests {
             None,
             None,
             Some("plain backlink"),
+            None,
         )
         .await
         .unwrap();
@@ -17004,6 +17010,7 @@ mod tests {
             Some(0),
             Some(9),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -17015,6 +17022,7 @@ mod tests {
             Some("cb-trace"),
             Some(0),
             Some(2),
+            None,
             None,
         )
         .await
@@ -17091,37 +17099,29 @@ mod tests {
             .unwrap();
         insert_participant(
             &conn,
-            "agent-a",
-            "space",
-            Some("space-tr"),
-            None,
-            "agent",
-            "Ada",
-            None,
-            None,
-            None,
-            "explicit",
-            "member",
-            None,
-            1,
+            &ParticipantEntry {
+                id: "agent-a",
+                owner: ParticipantOwner::Space("space-tr"),
+                kind: ParticipantKind::Agent,
+                role: "member",
+                persona: &persona("Ada", None),
+                provider_id: None,
+                created_at: 1,
+            },
         )
         .await
         .unwrap();
         insert_participant(
             &conn,
-            "agent-b",
-            "space",
-            Some("space-tr"),
-            None,
-            "agent",
-            "Bo",
-            None,
-            None,
-            None,
-            "explicit",
-            "member",
-            None,
-            1,
+            &ParticipantEntry {
+                id: "agent-b",
+                owner: ParticipantOwner::Space("space-tr"),
+                kind: ParticipantKind::Agent,
+                role: "member",
+                persona: &persona("Bo", None),
+                provider_id: None,
+                created_at: 1,
+            },
         )
         .await
         .unwrap();
@@ -17129,20 +17129,13 @@ mod tests {
         let mk_action =
             |id: &str, participant: &str, item: &str, kind: &str, ts: i64| ActionEntry {
                 id: id.into(),
-                space_id: "space-tr".into(),
-                participant_id: participant.into(),
                 item_id: item.into(),
-                supersedes_action_id: None,
-                action_type: kind.into(),
-                status: "complete".into(),
-                intent: None,
-                model: None,
-                input_tokens: None,
-                output_tokens: None,
-                credits_consumed: None,
-                truncated: false,
-                resumable: false,
-                created_at: ts,
+                ..ActionEntry::new(
+                    ActionType::parse(kind).unwrap(),
+                    "space-tr".into(),
+                    participant.into(),
+                    ts,
+                )
             };
 
         // Another participant's trace in the same space (must never be loaded
@@ -17377,7 +17370,7 @@ mod tests {
                 if oracle_seen.insert(aid.to_string()) {
                     kept.extend(blocks[idx..end].iter().map(|b| TraceBlockRow {
                         action_id: b.action_id.clone(),
-                        action_type: b.action_type.clone(),
+                        action_type: b.action_type,
                         block_type: b.block_type.clone(),
                         tool_name: b.tool_name.clone(),
                         tool_call_id: b.tool_call_id.clone(),
@@ -17480,7 +17473,7 @@ mod tests {
     ///   IMMEDIATE` for exactly A's hold, then acquires and reads A's committed
     ///   state, deciding against *that*.
     ///
-    /// So every transaction goes through `db::begin_write`. These tests pin the
+    /// So every transaction goes through `db::write_tx`. These tests pin the
     /// consequence at the layer the finding is about (Codex review, PR #280).
     ///
     /// **They live beside the writers rather than in `tests/`** because the
@@ -17512,22 +17505,7 @@ mod tests {
                 db::insert_space(&conn, "here", Some("Here"), "unlinked", 1)
                     .await
                     .expect("destination");
-                db::insert_participant(
-                    &conn,
-                    "agent",
-                    "space",
-                    Some("home"),
-                    None,
-                    "agent",
-                    "Mara",
-                    None,
-                    None,
-                    None,
-                    "explicit",
-                    "member",
-                    None,
-                    1,
-                )
+                db::insert_participant(&conn, &db::ParticipantEntry { id: "agent", owner: db::ParticipantOwner::Space("home"), kind: crate::ParticipantKind::Agent, role: "member", persona: &super::persona("Mara", None), provider_id: None, created_at: 1 })
                 .await
                 .expect("a space-owned agent");
 
@@ -17540,7 +17518,7 @@ mod tests {
                     db::GrantDecision::Promoted { .. }
                 ));
                 assert_eq!(outcome.member.role, "observer");
-                assert_eq!(outcome.member.label, "Mara");
+                assert_eq!(outcome.member.persona.label, "Mara");
 
                 // Another window ends the membership the instant the grant commits —
                 // the window a post-commit read would have raced.
@@ -17594,22 +17572,7 @@ mod tests {
                 db::insert_space(&setup, "here", Some("Here"), "unlinked", 1)
                     .await
                     .expect("destination space");
-                db::insert_participant(
-                    &setup,
-                    "agent",
-                    "space",
-                    Some("home"),
-                    None,
-                    "agent",
-                    "Mara",
-                    None,
-                    None,
-                    None,
-                    "explicit",
-                    "member",
-                    None,
-                    1,
-                )
+                db::insert_participant(&setup, &db::ParticipantEntry { id: "agent", owner: db::ParticipantOwner::Space("home"), kind: crate::ParticipantKind::Agent, role: "member", persona: &super::persona("Mara", None), provider_id: None, created_at: 1 })
                 .await
                 .expect("a space-owned agent");
 

@@ -23,6 +23,7 @@
 //! decide what is stale before it starts an engine at all.
 
 use crate::error::AppError;
+use crate::test_seams::Window;
 use crate::whole_answer::WholeAnswer;
 use crate::{
     ChargePricing, EidolaResolved, Inner, backends, db, estimate_charge_credits, fetch_models,
@@ -353,9 +354,8 @@ impl Inner {
         let now = now_ms();
         let route = self.open_utility_route(target).await?;
         let max_completion_tokens = route.completion_tokens(max_completion_tokens);
-        #[cfg(feature = "test-support")]
         if space_id.is_some() {
-            crate::subspace_driver::pause_in_window(&self.summary_request_window).await;
+            self.pause(Window::SummaryRequest).await;
         }
         let admission = if let Some(space_id) = space_id {
             let guard = self.space_lifecycle.read().await;
@@ -371,9 +371,8 @@ impl Inner {
         } else {
             None
         };
-        #[cfg(feature = "test-support")]
         if space_id.is_some() {
-            crate::subspace_driver::pause_in_window(&self.summary_request_window).await;
+            self.pause(Window::SummaryRequest).await;
         }
 
         let messages = vec![
@@ -463,7 +462,8 @@ impl Inner {
                 let limit = SUMMARY_HEADERS_LIMIT;
                 #[cfg(feature = "test-support")]
                 let limit = std::time::Duration::from_millis(
-                    self.summary_headers_timeout_ms
+                    self.test
+                        .summary_headers_timeout_ms
                         .load(std::sync::atomic::Ordering::Relaxed),
                 );
                 crate::rt::timeout(limit + route.client.connection_allowance(), request.send())
@@ -473,9 +473,8 @@ impl Inner {
             None => request.send().await,
         };
         drop(admission);
-        #[cfg(feature = "test-support")]
         if space_id.is_some() {
-            crate::subspace_driver::pause_in_window(&self.summary_response_window).await;
+            self.pause(Window::SummaryResponse).await;
         }
         let response = match sent {
             Ok(resp) => resp,
@@ -633,8 +632,8 @@ mod tests {
             .await
             .unwrap();
             let space = core.create_space(None).await.unwrap().id;
-            let mut requests = core.test_open_summary_window(false);
-            let mut responses = core.test_open_summary_window(true);
+            let mut requests = core.test_open_window(crate::test_seams::Window::SummaryRequest);
+            let mut responses = core.test_open_window(crate::test_seams::Window::SummaryResponse);
             let inner = core.inner.clone();
             let request_space = space.clone();
             let request = tokio::spawn(async move {

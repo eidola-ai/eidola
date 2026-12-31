@@ -366,7 +366,7 @@ impl ParticipantsStore {
     /// It rides the same `write; re-list` shape as every other mutation here,
     /// and that is the whole GUI story: the participant keeps its id, the space
     /// keeps it as a member with NULL overrides, and the re-list comes back with
-    /// `source == "referenced"` — so the row's **"shared"** tag and the editor's
+    /// `source == ParticipantSource::Referenced` — so the row's **"shared"** tag and the editor's
     /// override fork appear by themselves, with nothing view-side to update.
     ///
     /// **The optional persona is what makes the promise true.** The affordance

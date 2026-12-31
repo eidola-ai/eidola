@@ -444,6 +444,85 @@ async fn a_populated_profile_is_carried_into_the_current_schema() {
     assert_eq!(row_changes(&settled, &rows_of(&conn).await), [""; 0]);
 }
 
+/// **0008 moves a delegation's ending out of the note it was kept in**, and
+/// leaves every note a person wrote, including one that only mentions the
+/// marker.
+#[tokio::test]
+async fn an_ending_kept_in_a_note_moves_to_its_own_column() {
+    let (db, conn) = memory().await;
+    make_v0_1_0_profile(&conn).await;
+    let edges = [
+        ("eidola:delegation/concluded", "NULL", "concluded"),
+        (
+            "eidola:delegation/paused/4/4/truncated",
+            "NULL",
+            "paused/4/4/truncated",
+        ),
+        ("eidola:delegation/failed/funding", "NULL", "failed/funding"),
+        ("see here", "see here", "NULL"),
+        ("concluded", "concluded", "NULL"),
+        (
+            "an eidola:delegation/concluded marker",
+            "an eidola:delegation/concluded marker",
+            "NULL",
+        ),
+        (
+            "Eidola:Delegation/concluded",
+            "Eidola:Delegation/concluded",
+            "NULL",
+        ),
+    ];
+    for (i, (note, _, _)) in edges.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO action_antecedent \
+             (action_id, antecedent_action_id, ordinal, relation, annotation) \
+             VALUES ('answer', 'ask', ?1, 'reference', ?2)",
+            (100 + i as i64, note.to_string()),
+        )
+        .await
+        .unwrap();
+    }
+
+    migrate(&conn, ANCHOR_VERSION).await.unwrap();
+
+    let moved = rows(
+        &conn,
+        "SELECT annotation, delegation_end FROM action_antecedent \
+         WHERE ordinal >= 100 ORDER BY ordinal",
+    )
+    .await;
+    let want: Vec<Vec<String>> = edges
+        .iter()
+        .map(|(_, note, end)| vec![note.to_string(), end.to_string()])
+        .collect();
+    assert_eq!(moved, want);
+
+    // And the endings read back as what they were written as.
+    let conn = connect(&db).await.unwrap();
+    let ends: Vec<Option<DelegationEnd>> = reference_antecedents(&conn, "answer")
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|edge| edge.ordinal >= 100)
+        .map(|edge| edge.delegation_end)
+        .collect();
+    assert_eq!(
+        ends[..4],
+        [
+            Some(DelegationEnd::Concluded { truncated: false }),
+            Some(DelegationEnd::Paused {
+                depth: 4,
+                limit: 4,
+                truncated: true,
+            }),
+            Some(DelegationEnd::TurnFailed {
+                reason: crate::DelegationFailure::Funding,
+            }),
+            None,
+        ]
+    );
+}
+
 #[tokio::test]
 async fn a_dangling_reference_is_seen() {
     let (_db, conn) = memory().await;
@@ -891,11 +970,11 @@ async fn a_v0_1_1_profiles_agents_keep_their_models_reasoning() {
     let ada = get_participant(&conn, "ada").await.unwrap().unwrap();
     assert_eq!(
         (
-            ada.label.as_str(),
-            ada.model_ref.as_deref(),
-            ada.system_prompt.as_deref(),
-            ada.notify_policy.as_str(),
-            ada.reasoning_effort,
+            ada.persona.label.as_str(),
+            ada.persona.model_ref.as_deref(),
+            ada.persona.system_prompt.as_deref(),
+            ada.persona.notify_policy.as_str(),
+            ada.persona.reasoning_effort,
         ),
         ("Ada", Some("qwen@eidola"), Some("Be brief."), "human", None)
     );
@@ -911,10 +990,10 @@ async fn a_v0_1_1_profiles_agents_keep_their_models_reasoning() {
             .unwrap()
     );
     let ada = get_participant(&conn, "ada").await.unwrap().unwrap();
-    assert_eq!(ada.reasoning_effort, Some(ReasoningEffort::High));
+    assert_eq!(ada.persona.reasoning_effort, Some(ReasoningEffort::High));
     assert!(set(None).apply(&conn, "ada", 5).await.unwrap());
     let ada = get_participant(&conn, "ada").await.unwrap().unwrap();
-    assert_eq!(ada.reasoning_effort, None);
+    assert_eq!(ada.persona.reasoning_effort, None);
     // Only OpenAI's levels are stored.
     assert!(
         conn.execute(
@@ -984,8 +1063,8 @@ async fn a_v0_1_1_profile_keeps_its_wallet_and_its_participants_unseeded() {
     let agent = get_participant(&conn, "agent").await.unwrap().unwrap();
     assert_eq!(
         (
-            agent.label.as_str(),
-            agent.system_prompt.as_deref(),
+            agent.persona.label.as_str(),
+            agent.persona.system_prompt.as_deref(),
             agent.seed
         ),
         ("Critic", Some("Be terse."), None)

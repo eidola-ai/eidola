@@ -239,7 +239,7 @@ fn register_space(s: &mut Snapshots) {
                                 annotation: None,
                                 created_at: 0,
                                 author_label: "Ada".into(),
-                                author_kind: "agent".into(),
+                                author_kind: eidola_app_core::ParticipantKind::Agent,
                                 space_title: None,
                             })
                             .collect(),
@@ -353,9 +353,9 @@ fn register_space(s: &mut Snapshots) {
                 sp.set_post_tree_for_test(
                     vec![fixture_post(
                         "a1",
-                        "human",
+                        eidola_app_core::ParticipantKind::Human,
                         "user",
-                        "user_input",
+                        eidola_app_core::ActionType::UserInput,
                         "Hello, what is your name?",
                         0,
                         false,
@@ -436,9 +436,9 @@ fn register_space(s: &mut Snapshots) {
             view.space().update(cx, |sp, cx| {
                 let q = fixture_post(
                     "a1",
-                    "human",
+                    eidola_app_core::ParticipantKind::Human,
                     "user",
-                    "user_input",
+                    eidola_app_core::ActionType::UserInput,
                     "What did Thrasymachus actually claim about justice?",
                     0,
                     false,
@@ -446,9 +446,9 @@ fn register_space(s: &mut Snapshots) {
                 );
                 let mut a = fixture_post(
                     "a2",
-                    "agent",
+                    eidola_app_core::ParticipantKind::Agent,
                     "Ida",
-                    "inference",
+                    eidola_app_core::ActionType::Inference,
                     "His claim in Republic I is narrower than its reputation.",
                     0,
                     false,
@@ -477,9 +477,9 @@ fn register_space(s: &mut Snapshots) {
                     sp.set_post_tree_for_test(
                         vec![fixture_post(
                             "a1",
-                            "human",
+                            eidola_app_core::ParticipantKind::Human,
                             "user",
-                            "user_input",
+                            eidola_app_core::ActionType::UserInput,
                             "What did Thrasymachus actually claim about justice?",
                             0,
                             false,
@@ -530,9 +530,9 @@ fn register_space(s: &mut Snapshots) {
                 view.space().update(cx, |sp, cx| {
                     let q = fixture_post(
                         "a1",
-                        "human",
+                        eidola_app_core::ParticipantKind::Human,
                         "user",
-                        "user_input",
+                        eidola_app_core::ActionType::UserInput,
                         "What did Thrasymachus actually claim about justice?",
                         0,
                         false,
@@ -540,9 +540,9 @@ fn register_space(s: &mut Snapshots) {
                     );
                     let mut a = fixture_post(
                         "a2",
-                        "agent",
+                        eidola_app_core::ParticipantKind::Agent,
                         "Ida",
-                        "inference",
+                        eidola_app_core::ActionType::Inference,
                         "His claim in Republic I is narrower than its reputation.",
                         0,
                         false,
@@ -568,9 +568,9 @@ fn register_space(s: &mut Snapshots) {
             view.space().update(cx, |sp, cx| {
                 let q = fixture_post(
                     "a1",
-                    "human",
+                    eidola_app_core::ParticipantKind::Human,
                     "user",
-                    "user_input",
+                    eidola_app_core::ActionType::UserInput,
                     "What did Thrasymachus actually claim about justice?",
                     0,
                     false,
@@ -578,9 +578,9 @@ fn register_space(s: &mut Snapshots) {
                 );
                 let mut a = fixture_post(
                     "a2",
-                    "agent",
+                    eidola_app_core::ParticipantKind::Agent,
                     "kimi-k2-6",
-                    "inference",
+                    eidola_app_core::ActionType::Inference,
                     "Three threads worth pulling apart: the position, the shepherd, and what the exchange is really about.",
                     0,
                     false,
@@ -1712,7 +1712,7 @@ fn record_spending() -> Vec<SpendTrailEntry> {
             duration_ms: Some(2_741),
             attempt_number: 1,
             action_id: Some("act-1".into()),
-            action_type: Some("inference".into()),
+            action_type: Some(eidola_app_core::ActionType::Inference),
             model: Some("gemma4-31b".into()),
             credits_consumed: Some(6_200),
             intent: None,
@@ -1731,7 +1731,7 @@ fn record_spending() -> Vec<SpendTrailEntry> {
             duration_ms: Some(5_120),
             attempt_number: 1,
             action_id: Some("act-2".into()),
-            action_type: Some("inference".into()),
+            action_type: Some(eidola_app_core::ActionType::Inference),
             model: Some("kimi-k2-6".into()),
             credits_consumed: Some(9_400),
             intent: None,
@@ -1750,7 +1750,7 @@ fn record_spending() -> Vec<SpendTrailEntry> {
             duration_ms: Some(3_300),
             attempt_number: 1,
             action_id: Some("act-3".into()),
-            action_type: Some("inference".into()),
+            action_type: Some(eidola_app_core::ActionType::Inference),
             model: Some("kimi-k2-6".into()),
             credits_consumed: Some(5_200),
             intent: None,
@@ -1889,8 +1889,8 @@ fn inspector_participants() -> (String, Vec<eidola_app_core::ParticipantInfo>) {
     let you = eidola_app_core::ParticipantInfo {
         id: eidola_app_core::HUMAN_PARTICIPANT_ID.into(),
         scope: "global".into(),
-        source: "referenced".into(),
-        kind: "human".into(),
+        source: eidola_app_core::ParticipantSource::Referenced,
+        kind: eidola_app_core::ParticipantKind::Human,
         // The **wire** label (task 64); the row shows "You".
         label: "User".into(),
         model_ref: None,

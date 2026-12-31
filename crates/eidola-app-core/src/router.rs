@@ -437,9 +437,9 @@ impl Inner {
                     .find(|m| m.participant_id == t.participant_id)?;
                 Some(RouterCandidate {
                     participant_id: m.participant_id.clone(),
-                    label: m.label.clone(),
-                    persona_digest: persona_digest(m.system_prompt.as_deref()),
-                    notify_policy: m.notify_policy.clone(),
+                    label: m.persona.label.clone(),
+                    persona_digest: persona_digest(m.persona.system_prompt.as_deref()),
+                    notify_policy: m.persona.notify_policy.clone(),
                 })
             })
             .collect();

@@ -330,10 +330,9 @@ pub(crate) struct LocalRuntime {
     #[cfg(feature = "test-support")]
     load_pause: StdMutex<Option<std::time::Duration>>,
     /// Test-only rendezvous at both ends of a wait for another caller's load
-    /// ([`Self::pause_in_join_window`]).
+    /// ([`Window::EngineJoin`](crate::test_seams::Window::EngineJoin)).
     #[cfg(feature = "test-support")]
-    join_window:
-        StdMutex<Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
+    pub(crate) join_window: crate::test_seams::Windows,
     /// Test-only count of `llama-server` processes actually started.
     ///
     /// The witness a test needs for "nothing was executed": a child that is
@@ -855,33 +854,6 @@ impl LocalRuntime {
     #[cfg(feature = "test-support")]
     pub(crate) fn set_load_pause_for_test(&self, pause: std::time::Duration) {
         *self.load_pause.lock().expect("load pause lock") = Some(pause);
-    }
-
-    /// Stop in the join window, when a test has opened one: as a caller joins
-    /// a load in flight, and again once that load is ready and before the
-    /// caller leases its engine. An unload can land in either gap, and a test
-    /// drives one there by holding the caller at it. Compiled only into test
-    /// builds.
-    #[cfg(feature = "test-support")]
-    async fn pause_in_join_window(&self) {
-        let window = self.join_window.lock().expect("join window lock").clone();
-        if let Some(window) = window {
-            let (resume, resumed) = tokio::sync::oneshot::channel();
-            if window.send(resume).is_ok() {
-                let _ = resumed.await;
-            }
-        }
-    }
-
-    /// Test seam: see [`Self::pause_in_join_window`].
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub(crate) fn open_join_window_for_test(
-        &self,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        *self.join_window.lock().expect("join window lock") = Some(tx);
-        rx
     }
 
     /// Test seam: see [`Self::detection_home`].
@@ -1956,13 +1928,19 @@ impl Inner {
     /// a timeout mirroring the loader's own budget.
     async fn await_engine_ready(&self, key: &EngineKey) -> Result<(), AppError> {
         #[cfg(feature = "test-support")]
-        self.local.pause_in_join_window().await;
+        self.local
+            .join_window
+            .pause(crate::test_seams::Window::EngineJoin)
+            .await;
         let budget = self.local.ready_timeout();
         let deadline = std::time::Instant::now() + budget;
         loop {
             if self.local.ready_engine(&key.0, &key.1).is_some() {
                 #[cfg(feature = "test-support")]
-                self.local.pause_in_join_window().await;
+                self.local
+                    .join_window
+                    .pause(crate::test_seams::Window::EngineJoin)
+                    .await;
                 return Ok(());
             }
             if !self.local.engine_present(key) {

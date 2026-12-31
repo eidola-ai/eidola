@@ -123,6 +123,7 @@ impl crate::Inner {
     ) -> Result<Vec<SocksEndpoint>, AppError> {
         #[cfg(feature = "test-support")]
         let url = self
+            .test
             .socks_list_url
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -181,8 +182,7 @@ impl crate::Inner {
         // of the pool as much as of its row.
         let _config = self.lock_eidola_configs().await?;
         let conn = self.db_conn().await?;
-        db::begin_write(&conn).await?;
-        let written = async {
+        let written = db::write_tx(&conn, async {
             let before = backends::socks_pool(&conn).await?;
             let domains_before = backends::eidola_domains(&conn).await?;
             // Read in the write's own transaction, so no preset can land
@@ -285,21 +285,10 @@ impl crate::Inner {
                 (0, Vec::new())
             };
             Ok(Some((moved, forgotten, retired)))
-        }
-        .await;
-        let (moved, forgotten, retired) = match written {
-            Ok(Some(done)) => {
-                conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-                done
-            }
-            Ok(None) => {
-                conn.execute("ROLLBACK", ()).await.map_err(AppError::db)?;
-                return Ok(());
-            }
-            Err(e) => {
-                let _ = conn.execute("ROLLBACK", ()).await;
-                return Err(e);
-            }
+        })
+        .await?;
+        let Some((moved, forgotten, retired)) = written else {
+            return Ok(());
         };
         for backend in &retired {
             self.client_pool.retire_backend(backend);

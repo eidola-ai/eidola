@@ -77,7 +77,7 @@ pub(crate) struct PendingReference {
     /// storage. The window showing it resolves the byline from them by the
     /// transcript's own rule; a quote made in a window carries the byline that
     /// window rendered.
-    pub(crate) author: Option<(String, String)>,
+    pub(crate) author: Option<(eidola_app_core::ParticipantKind, String)>,
 }
 
 /// One draft, as every window on its space sees it.

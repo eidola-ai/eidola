@@ -171,7 +171,7 @@ fn tree(core: &AppCore, space_id: &str) -> Vec<PostNode> {
 fn inference_count(nodes: &[PostNode]) -> usize {
     nodes
         .iter()
-        .filter(|n| n.action_type == "inference")
+        .filter(|n| n.action_type == eidola_app_core::ActionType::Inference)
         .count()
 }
 
@@ -264,8 +264,8 @@ fn a_delegated_room_takes_its_turns_with_nobody_watching() {
 
         let room = tree(&core, &out.space.id);
         assert_eq!(room.len(), 2, "brief + the helper's answer: {room:?}");
-        assert_eq!(room[0].action_type, "brief");
-        assert_eq!(room[1].action_type, "inference");
+        assert_eq!(room[0].action_type, eidola_app_core::ActionType::Brief);
+        assert_eq!(room[1].action_type, eidola_app_core::ActionType::Inference);
         assert_eq!(room[1].participant.label, "Surveyor");
 
         // Two requests: the helper's turn, and the owner's report.
@@ -302,8 +302,8 @@ fn a_solo_delegation_works_its_own_brief() {
             2,
             "brief + the owner's own answer to it: {room:?}"
         );
-        assert_eq!(room[0].action_type, "brief");
-        assert_eq!(room[1].action_type, "inference");
+        assert_eq!(room[0].action_type, eidola_app_core::ActionType::Brief);
+        assert_eq!(room[1].action_type, eidola_app_core::ActionType::Inference);
         assert_eq!(
             room[1].participant.label, "Navigator",
             "the agent that opened the room is the one that works in it"
@@ -419,7 +419,10 @@ fn a_router_that_selects_nobody_cannot_empty_a_brief() {
 
         let room_tree = tree(&core, &room);
         assert_eq!(room_tree.len(), 2, "brief + a worked turn: {room_tree:?}");
-        assert_eq!(room_tree[1].action_type, "inference");
+        assert_eq!(
+            room_tree[1].action_type,
+            eidola_app_core::ActionType::Inference
+        );
         assert_eq!(
             room_tree[1].participant.label, "Navigator",
             "the agent answerable for the delegation takes the turn the router emptied"
@@ -959,7 +962,7 @@ fn a_post_arriving_mid_walk_is_not_walked_past() {
         let helper = shared_agent(&core, &parent, "Surveyor");
         let out = spawn(&core, &parent, &owner, vec![helper]);
 
-        let mut window = core.test_open_cascade_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Cascade);
         let outsider = std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &out.space.id));
             let resume = core
@@ -1001,7 +1004,6 @@ fn a_post_arriving_mid_walk_is_not_walked_past() {
 #[test]
 fn a_regeneration_mid_walk_is_planned_once_at_its_visible_tip() {
     run(|| {
-        // The driver streams and `regenerate` does not.
         let (mock, core, _dir) = chat_harness::core_for(MockConfig {
             chat: ChatBehavior::OkEitherTransport,
             ..MockConfig::default()
@@ -1021,7 +1023,7 @@ fn a_regeneration_mid_walk_is_planned_once_at_its_visible_tip() {
             ))
             .expect("the reader joins so they can regenerate");
 
-        let mut window = core.test_open_cascade_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Cascade);
         let (old, tip) = std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &room));
             let resume = core
@@ -1030,7 +1032,7 @@ fn a_regeneration_mid_walk_is_planned_once_at_its_visible_tip() {
                 .expect("the walk reaches its window");
             let first = tree(&core, &room)
                 .into_iter()
-                .find(|n| n.action_type == "inference")
+                .find(|n| n.action_type == eidola_app_core::ActionType::Inference)
                 .expect("the first helper has answered");
             let old = first.action_id.clone();
             core.runtime()
@@ -1038,7 +1040,7 @@ fn a_regeneration_mid_walk_is_planned_once_at_its_visible_tip() {
                 .expect("regenerate the first helper's answer");
             let tip = tree(&core, &room)
                 .into_iter()
-                .find(|n| n.action_type == "inference")
+                .find(|n| n.action_type == eidola_app_core::ActionType::Inference)
                 .expect("the regenerated answer is visible")
                 .action_id;
             assert_ne!(tip, old, "it really is a new generation");
@@ -1116,7 +1118,7 @@ fn an_edit_of_a_fan_out_target_is_answered_at_its_visible_tip() {
             .expect("the watched-room post")
             .action_id;
 
-        let mut window = core.test_open_cascade_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Cascade);
         let (old, tip) = std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &room));
             let resume = core
@@ -1128,7 +1130,7 @@ fn an_edit_of_a_fan_out_target_is_answered_at_its_visible_tip() {
                 .block_on(core.test_space_actions(room.clone()))
                 .expect("actions")
                 .into_iter()
-                .find(|a| a.action_type == "inference")
+                .find(|a| a.action_type == eidola_app_core::ActionType::Inference)
                 .expect("the first helper has answered");
             assert_eq!(
                 first.reply_to.as_deref(),
@@ -1151,7 +1153,7 @@ fn an_edit_of_a_fan_out_target_is_answered_at_its_visible_tip() {
             .block_on(core.test_space_actions(room.clone()))
             .expect("actions")
             .into_iter()
-            .filter(|a| a.action_type == "inference")
+            .filter(|a| a.action_type == eidola_app_core::ActionType::Inference)
             .map(|a| (a.id, a.reply_to))
             .collect();
         let to_old = replies
@@ -1171,16 +1173,15 @@ fn an_edit_of_a_fan_out_target_is_answered_at_its_visible_tip() {
     });
 }
 
-/// **A failed regeneration of the starting tail is not quoted.** The walk
-/// snapshots the room's last word, then awaits before it remaps the first
-/// pop; a fail-regen in that window leaves a hidden `error` tip. Skipping it
+/// **A starting tail hidden behind an error generation is not quoted.** The
+/// walk snapshots the room's last word, then awaits before it remaps the first
+/// pop, and may find a hidden `error` tip there. Skipping it
 /// is right — and used to empty the leaf set, so `finish` fell back to the
 /// snapshot, which settlement no longer recognizes. The fallback is that
 /// tail as a reader can still see it, or the room's current last word.
 #[test]
-fn a_failed_regeneration_of_the_starting_tail_is_not_quoted() {
+fn a_hidden_starting_tail_is_not_quoted() {
     run(|| {
-        // The driver streams and `regenerate` does not.
         let (mock, core, _dir) = chat_harness::core_for(MockConfig {
             chat: ChatBehavior::OkEitherTransport,
             ..MockConfig::default()
@@ -1199,40 +1200,27 @@ fn a_failed_regeneration_of_the_starting_tail_is_not_quoted() {
             ))
             .expect("the reader joins so they can regenerate");
 
-        // The last word is an inference, so a failed regeneration can hide it.
+        // The last word is an inference, so an error generation can hide it.
         // A brief is the wrong kind.
         let brief = out.brief_action_id.clone();
         let old = ask(&core, &room, &helper, &brief);
 
-        let _broken = failing_backend(&core);
-        set_model(&core, &helper, EXT2_MODEL);
-
         // Drop the window so the settlement walk is not paused at the same seam.
-        {
-            let mut window = core.test_open_entry_window();
+        let error_tip = {
+            let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Entry);
             std::thread::scope(|scope| {
                 let walking = scope.spawn(|| drive(&core, &room));
                 let resume = core
                     .runtime()
                     .block_on(window.recv())
                     .expect("the walk reaches its opening window");
-                core.runtime()
-                    .block_on(core.regenerate(old.clone(), EXT2_MODEL.into()))
-                    .expect_err("the regeneration fails upstream");
-                set_model(&core, &helper, MODEL);
+                let error_tip = hide_behind_an_error(&core, &old);
                 resume.send(()).expect("the walk resumes");
                 walking.join().expect("the walk finishes").expect("driven");
-            });
-        }
+                error_tip
+            })
+        };
 
-        let error_tip = core
-            .runtime()
-            .block_on(core.test_space_actions(room.clone()))
-            .expect("actions")
-            .into_iter()
-            .find(|a| a.status == "error")
-            .expect("the failed regeneration left a hidden tip")
-            .id;
         let delivered = report(&core, &parent).expect("the delegation is reported");
         let quoted: Vec<&str> = delivered
             .references
@@ -1295,7 +1283,7 @@ fn a_regeneration_of_a_finding_is_quoted_at_its_visible_tip() {
             ))
             .expect("the reader joins so they can regenerate");
 
-        let mut window = core.test_open_anchor_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Anchor);
         let (old, tip) = std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &room));
             let resume = core
@@ -1304,7 +1292,7 @@ fn a_regeneration_of_a_finding_is_quoted_at_its_visible_tip() {
                 .expect("the walk reaches the report's window");
             let old = tree(&core, &room)
                 .into_iter()
-                .find(|n| n.action_type == "inference")
+                .find(|n| n.action_type == eidola_app_core::ActionType::Inference)
                 .expect("the helper has answered")
                 .action_id;
             core.runtime()
@@ -1312,7 +1300,7 @@ fn a_regeneration_of_a_finding_is_quoted_at_its_visible_tip() {
                 .expect("regenerate the finding");
             let tip = tree(&core, &room)
                 .into_iter()
-                .find(|n| n.action_type == "inference")
+                .find(|n| n.action_type == eidola_app_core::ActionType::Inference)
                 .expect("the regenerated finding is visible")
                 .action_id;
             assert_ne!(tip, old, "it really is a new generation");
@@ -1376,7 +1364,7 @@ fn a_regeneration_during_the_report_is_quoted_at_its_visible_tip() {
             ))
             .expect("the reader joins so they can regenerate");
 
-        let mut window = core.test_open_report_persist_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::ReportPersist);
         let (old, tip) = std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &room));
             let resume = core
@@ -1385,7 +1373,7 @@ fn a_regeneration_during_the_report_is_quoted_at_its_visible_tip() {
                 .expect("the walk reaches the report's persist window");
             let old = tree(&core, &room)
                 .into_iter()
-                .find(|n| n.action_type == "inference")
+                .find(|n| n.action_type == eidola_app_core::ActionType::Inference)
                 .expect("the helper has answered")
                 .action_id;
             core.runtime()
@@ -1393,7 +1381,7 @@ fn a_regeneration_during_the_report_is_quoted_at_its_visible_tip() {
                 .expect("regenerate the finding while the report is in flight");
             let tip = tree(&core, &room)
                 .into_iter()
-                .find(|n| n.action_type == "inference")
+                .find(|n| n.action_type == eidola_app_core::ActionType::Inference)
                 .expect("the regenerated finding is visible")
                 .action_id;
             assert_ne!(tip, old, "it really is a new generation");
@@ -1450,7 +1438,7 @@ fn a_regeneration_of_the_answer_during_the_report_reattaches() {
         let answer = ask(&core, &parent, &owner, &asked);
         let room = out.space.id.clone();
 
-        let mut window = core.test_open_report_persist_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::ReportPersist);
         let tip = std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &room));
             let resume = core
@@ -1506,13 +1494,12 @@ fn a_regeneration_of_the_answer_during_the_report_reattaches() {
     });
 }
 
-/// **A failed regeneration of the answer while the report is in flight
-/// holds the wait.** The selected target is no longer a visible generation,
+/// **An answer hidden while the report is in flight holds the wait.** The selected target is no longer a visible generation,
 /// so persist withdraws the report rather than planting it at the
 /// conversation root. The retry finds nothing visible to sit beneath and
 /// waits until a fresh answer exists.
 #[test]
-fn a_failed_regeneration_of_the_answer_during_the_report_waits() {
+fn an_answer_hidden_during_the_report_waits() {
     run(|| {
         let (mock, core, _dir) = chat_harness::core_for(MockConfig {
             chat: ChatBehavior::OkEitherTransport,
@@ -1527,19 +1514,14 @@ fn a_failed_regeneration_of_the_answer_during_the_report_waits() {
         let answer = ask(&core, &parent, &owner, &asked);
         let room = out.space.id.clone();
 
-        let mut window = core.test_open_report_persist_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::ReportPersist);
         std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &room));
             let resume = core
                 .runtime()
                 .block_on(window.recv())
                 .expect("the walk reaches the report's persist window");
-            let _broken = failing_backend(&core);
-            set_model(&core, &owner, EXT2_MODEL);
-            core.runtime()
-                .block_on(core.regenerate(answer.clone(), EXT2_MODEL.into()))
-                .expect_err("the regeneration fails upstream");
-            set_model(&core, &owner, MODEL);
+            hide_behind_an_error(&core, &answer);
             resume.send(()).expect("the walk resumes");
             walking.join().expect("the walk finishes").expect("driven");
         });
@@ -1579,7 +1561,7 @@ fn closing_the_delegated_room_during_its_report_writes_nothing() {
         ask(&core, &parent, &owner, &asked);
         let room = out.space.id.clone();
 
-        let mut window = core.test_open_report_persist_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::ReportPersist);
         std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &room));
             let resume = core
@@ -1629,7 +1611,7 @@ fn a_post_landing_between_a_walks_own_reads_is_not_lost() {
         let helper = shared_agent(&core, &parent, "Surveyor");
         let out = spawn(&core, &parent, &owner, vec![helper]);
 
-        let mut window = core.test_open_entry_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Entry);
         let outsider = std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &out.space.id));
             let resume = core
@@ -2094,7 +2076,7 @@ fn an_answer_landing_inside_the_anchor_window_is_not_lost() {
         let asked = tree(&core, &parent)[0].action_id.clone();
         let out = spawn_from(&core, &parent, &owner, vec![helper], Some(&asked));
 
-        let mut window = core.test_open_anchor_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Anchor);
         let answer = std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &out.space.id));
             let resume = core
@@ -2379,7 +2361,7 @@ fn a_grace_arriving_mid_walk_still_ends_the_wait() {
 
         // The window is open before the spawn, so the walk the spawn arms
         // registers its wait — setting the alarm — and is then held there.
-        let mut window = core.test_open_anchor_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Anchor);
         let out = spawn_from(&core, &parent, &owner, vec![helper], Some(&asked));
         let resume = core
             .runtime()
@@ -2441,7 +2423,7 @@ fn a_sweep_does_not_claim_a_room_this_process_opened() {
         // gets there only once the sweep's walk has ended, and only if that
         // walk left the delegation outstanding — a reported room has nothing
         // left to ask.
-        let mut window = core.test_open_anchor_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Anchor);
         core.start_subspace_driver();
         let next_walk = |window: &mut tokio::sync::mpsc::UnboundedReceiver<_>, what: &str| {
             core.runtime()
@@ -2579,7 +2561,7 @@ fn no_more_than_the_bound_of_rooms_is_walked_at_once() {
 
         // Every walk stops at its first read and stays there, which is what
         // makes "in flight" countable: one handle arrives per walk that ran.
-        let mut window = core.test_open_entry_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Entry);
         core.start_subspace_driver();
         let rooms: Vec<String> = (0..MAX_CONCURRENT_WALKS + 2)
             .map(|_| spawn(&core, &parent, &owner, vec![helper.clone()]).space.id)
@@ -3048,7 +3030,7 @@ fn a_budget_stopped_walk_reports_what_arrived_while_it_walked() {
             .expect("the reader joins the room they are watching");
 
         // The reader's question lands after the walk has started driving.
-        let mut window = core.test_open_cascade_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Cascade);
         let arrival = std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &room));
             let resume = core
@@ -3143,8 +3125,6 @@ fn a_retired_author_is_still_named_in_the_report() {
 #[test]
 fn regenerating_a_report_keeps_its_finding_and_its_ending() {
     run(|| {
-        // The driver streams and `regenerate` does not, so this one test needs
-        // an upstream that answers both twins.
         let (mock, core, _dir) = chat_harness::core_for(MockConfig {
             chat: ChatBehavior::OkEitherTransport,
             ..MockConfig::default()
@@ -3294,6 +3274,14 @@ fn failing_backend(core: &AppCore) -> MockServer {
     broken
 }
 
+/// Hide `action_id` behind a current `status = 'error'` generation of its item,
+/// as earlier releases wrote a failed regeneration. Returns the hidden tip.
+fn hide_behind_an_error(core: &AppCore, action_id: &str) -> String {
+    core.runtime()
+        .block_on(core.test_insert_error_generation(action_id.to_string()))
+        .expect("write the error generation")
+}
+
 fn set_model(core: &AppCore, participant: &str, model_ref: &str) {
     core.runtime()
         .block_on(core.update_space_participant(
@@ -3307,16 +3295,47 @@ fn set_model(core: &AppCore, participant: &str, model_ref: &str) {
         .expect("point the participant");
 }
 
-/// **A failed regeneration must not settle the room.** Regenerating a report
-/// against a failing upstream persists a **current `status = 'error'`**
-/// generation carrying the report's replicated edges, and the transcript hides
-/// it — so the parent shows no report, while a lifecycle read that counted any
-/// current edge kept the room settled: durably, across restarts, the paid
-/// result never recreated. Settlement reads by the transcript's own
+/// **A hidden error generation must not settle the room.** A profile may hold a
+/// report whose failed regeneration was written as a **current
+/// `status = 'error'`** generation carrying the report's edges, and the
+/// transcript hides it — so the parent shows no report, while a lifecycle read
+/// that counted any current edge would keep the room settled: durably, across
+/// restarts, the paid result never recreated. Settlement reads by the transcript's own
 /// visibility predicate, so a report the parent cannot show does not settle
 /// anything.
 #[test]
-fn a_failed_regeneration_does_not_settle_the_room() {
+fn a_hidden_error_generation_does_not_settle_the_room() {
+    run(|| {
+        let (_mock, core, _dir) = setup();
+        let parent = parent_with_a_post(&core);
+        let owner = shared_agent(&core, &parent, "Navigator");
+        let helper = shared_agent(&core, &parent, "Surveyor");
+        let out = spawn(&core, &parent, &owner, vec![helper]);
+        drive(&core, &out.space.id).expect("the room is driven");
+        let delivered = report(&core, &parent).expect("the delegation is reported");
+
+        hide_behind_an_error(&core, &delivered.action_id);
+        assert!(
+            reports(&core, &parent).is_empty(),
+            "the error generation is current, so the parent shows no report"
+        );
+
+        // The next walk re-reports: the room's last word is quoted by nothing
+        // the parent shows, so the delegation is outstanding again.
+        drive(&core, &out.space.id).expect("the room is re-walked");
+        assert_eq!(
+            reports(&core, &parent).len(),
+            1,
+            "the paid result is recreated rather than lost behind a hidden error"
+        );
+    });
+}
+
+/// **A failed regeneration leaves the report it was replacing standing**: it
+/// writes no generation, so the parent goes on showing the report and the room
+/// stays settled.
+#[test]
+fn a_failed_regeneration_leaves_the_room_settled() {
     run(|| {
         let (_mock, core, _dir) = setup();
         let parent = parent_with_a_post(&core);
@@ -3331,62 +3350,18 @@ fn a_failed_regeneration_does_not_settle_the_room() {
         core.runtime()
             .block_on(core.regenerate(delivered.action_id.clone(), EXT2_MODEL.into()))
             .expect_err("the regeneration fails upstream");
-        assert!(
-            reports(&core, &parent).is_empty(),
-            "the error generation is current, so the parent shows no report"
-        );
-
-        // Pointed back at a working upstream, the next walk re-reports: the
-        // room's last word is quoted by nothing the parent shows, so the
-        // delegation is outstanding again.
-        set_model(&core, &owner, MODEL);
-        drive(&core, &out.space.id).expect("the room is re-walked");
-        assert_eq!(
-            reports(&core, &parent).len(),
-            1,
-            "the paid result is recreated rather than lost behind a hidden error"
-        );
-    });
-}
-
-/// **A failed regeneration announces the rooms it hid.** The settlement read
-/// makes the room outstanding again the moment the error generation stands in
-/// front of its report — but outstanding is not armed: the parent's own
-/// emission maps back to no settled room (its wait ended at delivery, and the
-/// supervisor's cache knows the parent as ordinary), so without an
-/// announcement the paid result stays hidden until a restart's sweep. The
-/// failing turn therefore announces every room its replicated edges quoted,
-/// and the running driver takes it from there — no manual drive in this test.
-#[test]
-fn a_failed_regeneration_arms_the_room_it_unsettled() {
-    run(|| {
-        let (_mock, core, _dir) = setup();
-        core.start_subspace_driver();
-        let parent = parent_with_a_post(&core);
-        let owner = shared_agent(&core, &parent, "Navigator");
-        let helper = shared_agent(&core, &parent, "Surveyor");
-        let _out = spawn(&core, &parent, &owner, vec![helper]);
-        wait_until(&core, || report(&core, &parent).is_some());
-
-        let delivered = report(&core, &parent).expect("the delegation is reported");
-        let _broken = failing_backend(&core);
-        set_model(&core, &owner, EXT2_MODEL);
-        core.runtime()
-            .block_on(core.regenerate(delivered.action_id.clone(), EXT2_MODEL.into()))
-            .expect_err("the regeneration fails upstream");
         set_model(&core, &owner, MODEL);
 
-        // The announcement arms the room; the driver re-walks and re-reports
-        // on its own. (The driver may catch the owner still pointed at the
-        // failing upstream for its first attempt — the retry meter absorbs
-        // that, which is what it is for.)
-        wait_until(&core, || reports(&core, &parent).len() == 1);
+        let shown = report(&core, &parent).expect("the report still stands");
+        assert_eq!(shown.action_id, delivered.action_id);
+        drive(&core, &out.space.id).expect("a settled room is a no-op");
+        assert_eq!(reports(&core, &parent).len(), 1);
     });
 }
 
 /// **A hidden answer is not an answer.** The report waits for the owner's
-/// reply to the anchor, and a reply whose regeneration failed leaves a
-/// current `status = 'error'` tip the transcript hides — beneath which a
+/// reply to the anchor, and a profile may hold a reply behind a current
+/// `status = 'error'` tip the transcript hides — beneath which a
 /// report would render at the conversation root, attached to a word nobody
 /// can see. The anchor lookup reads by the transcript's predicate, so the
 /// wait holds until a visible answer exists.
@@ -3403,14 +3378,9 @@ fn a_report_does_not_attach_beneath_a_hidden_answer() {
         drive(&core, &out.space.id).expect("the walk runs");
         assert!(report(&core, &parent).is_none(), "it waits for the answer");
 
-        // The answer lands — and then a failed regeneration hides it.
+        // The answer lands — and then an error generation hides it.
         let answer = ask(&core, &parent, &owner, &asked);
-        let _broken = failing_backend(&core);
-        set_model(&core, &owner, EXT2_MODEL);
-        core.runtime()
-            .block_on(core.regenerate(answer, EXT2_MODEL.into()))
-            .expect_err("the regeneration fails upstream");
-        set_model(&core, &owner, MODEL);
+        hide_behind_an_error(&core, &answer);
 
         drive(&core, &out.space.id).expect("the room is woken");
         assert!(
@@ -3499,21 +3469,7 @@ fn a_spawn_cannot_anchor_to_a_hidden_tip() {
         let asked = tree(&core, &parent)[0].action_id.clone();
         let answer = ask(&core, &parent, &owner, &asked);
 
-        let _broken = failing_backend(&core);
-        set_model(&core, &owner, EXT2_MODEL);
-        core.runtime()
-            .block_on(core.regenerate(answer.clone(), EXT2_MODEL.into()))
-            .expect_err("the regeneration fails upstream");
-        set_model(&core, &owner, MODEL);
-
-        let error_tip = core
-            .runtime()
-            .block_on(core.test_space_actions(parent.clone()))
-            .expect("actions")
-            .into_iter()
-            .find(|a| a.status == "error")
-            .expect("the failed regeneration left a hidden tip")
-            .id;
+        let error_tip = hide_behind_an_error(&core, &answer);
 
         for (what, id) in [
             ("superseded wording", &answer),
@@ -3598,7 +3554,7 @@ fn a_branch_whose_responders_all_decline_is_still_reported() {
         let room = tree(&core, &out.space.id);
         let findings: Vec<String> = room
             .iter()
-            .filter(|n| n.action_type == "inference")
+            .filter(|n| n.action_type == eidola_app_core::ActionType::Inference)
             .map(|n| n.action_id.clone())
             .collect();
         assert_eq!(
@@ -3626,7 +3582,7 @@ fn a_branch_whose_responders_all_decline_is_still_reported() {
 
 /// **An old alarm cannot expire a new wait.** The grace alarm outlives the
 /// wait that set it, and a room can wait twice: an answer arrives (ending
-/// wait one), is hidden by a failed regeneration, and a continuation post
+/// wait one), is hidden by an error generation, and a continuation post
 /// opens a second wait. An alarm that fired without asking which wait set it
 /// would expire the second on the remainder of the first's clock and attach
 /// the report to the anchor prematurely.
@@ -3655,15 +3611,10 @@ fn an_old_alarms_grace_does_not_expire_a_new_wait() {
             .action_id
             .clone();
 
-        // A failed regeneration hides the answer, and a post into the room
+        // An error generation hides the answer, and a post into the room
         // re-opens the delegation — wait two, under a grace far beyond this
         // test, while wait one's alarm is still in flight.
-        let _broken = failing_backend(&core);
-        set_model(&core, &owner, EXT2_MODEL);
-        core.runtime()
-            .block_on(core.regenerate(answer, EXT2_MODEL.into()))
-            .expect_err("the regeneration fails upstream");
-        set_model(&core, &owner, MODEL);
+        hide_behind_an_error(&core, &answer);
         core.test_set_anchor_wait_grace(std::time::Duration::from_secs(3600));
         ask(&core, &out.space.id, &helper, &out.brief_action_id);
         wait_until(&core, || {
@@ -3764,15 +3715,11 @@ fn a_replicated_attachment_cannot_carry_a_hidden_block_into_the_regeneration() {
     });
 }
 
-/// **A caller cannot forge a delegation ending.** `annotation` holds either a
-/// person's note about their quote or this crate's own record of how a
-/// delegated conversation ended, and every reader tells them apart by the
-/// reserved prefix alone — so a supplied note claiming it would vanish from
-/// every surface that shows a note and appear on every surface that shows an
-/// ending. The refusal is on the prefix, so a note that merely mentions it is
-/// an ordinary note.
+/// **A note is only ever a note.** An ending has a column of its own that no
+/// caller can write, so a note worded like one is shown as it was written and
+/// nothing reads an ending from it.
 #[test]
-fn a_supplied_annotation_cannot_claim_the_ending_namespace() {
+fn a_note_worded_like_an_ending_is_a_note() {
     run(|| {
         let (_mock, core, _dir) = setup();
         let space = space(&core);
@@ -3796,33 +3743,15 @@ fn a_supplied_annotation_cannot_claim_the_ending_namespace() {
             ))
         };
 
-        let err = quote("eidola:delegation/concluded")
-            .expect_err("the reserved namespace is not a caller's to write");
-        assert!(
-            matches!(err, AppError::NotConfigured { .. }),
-            "a typed refusal, not a silent rewrite: {err:?}"
-        );
-        assert_eq!(
-            tree(&core, &space).len(),
-            1,
-            "and it leaves no trace — the post is refused whole"
-        );
-
-        // A note that mentions the prefix without claiming it stays a note, and
-        // reads back as one.
-        quote("not an eidola:delegation/concluded marker, just prose").expect("an ordinary note");
-        let quoting = tree(&core, &space)
-            .into_iter()
-            .find(|n| !n.references.is_empty())
-            .expect("the quoting post");
-        assert_eq!(
-            quoting.references[0].annotation.as_deref(),
-            Some("not an eidola:delegation/concluded marker, just prose")
-        );
-        assert_eq!(
-            quoting.references[0].delegation_end, None,
-            "and nothing reads it as an ending"
-        );
+        for note in ["eidola:delegation/concluded", "concluded"] {
+            let quoting = quote(note).expect("an ordinary note").action_id;
+            let quoting = tree(&core, &space)
+                .into_iter()
+                .find(|n| n.action_id == quoting)
+                .expect("the quoting post");
+            assert_eq!(quoting.references[0].annotation.as_deref(), Some(note));
+            assert_eq!(quoting.references[0].delegation_end, None);
+        }
     });
 }
 
@@ -3851,7 +3780,7 @@ fn a_fan_out_reports_every_branchs_finding() {
         let room = tree(&core, &out.space.id);
         let findings: Vec<String> = room
             .iter()
-            .filter(|n| n.action_type == "inference")
+            .filter(|n| n.action_type == eidola_app_core::ActionType::Inference)
             .map(|n| n.action_id.clone())
             .collect();
         assert_eq!(findings.len(), 2, "both helpers answered: {room:?}");
@@ -4013,7 +3942,7 @@ fn an_over_budget_burst_still_delivers_and_says_what_it_withheld() {
         // is a tip the report has to carry, and each is long enough that a
         // dozen of them cannot fit in one block.
         let long = |n: usize| format!("SOUNDING {n}. {}", "detail that runs on. ".repeat(120));
-        let mut window = core.test_open_entry_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Entry);
         std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &room));
             let resume = core
@@ -4226,7 +4155,7 @@ fn empty_router_hops_still_spend_the_delegation_budget() {
             ))
             .expect("the reader joins the room they are watching");
 
-        let mut window = core.test_open_cascade_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Cascade);
         std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &room));
             let resume = core
@@ -4312,7 +4241,7 @@ fn empty_router_hops_share_the_budget_with_persisted_turns() {
             .expect("set the room's router");
 
         {
-            let mut window = core.test_open_entry_window();
+            let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Entry);
             std::thread::scope(|scope| {
                 let walking = scope.spawn(|| drive(&core, &room));
                 let resume = core
@@ -4752,16 +4681,20 @@ fn a_combined_ask_does_not_double_drive_a_delegated_room() {
         wait_until(&core, || {
             tree(&core, &sub)
                 .iter()
-                .any(|n| n.action_type == "user_input")
+                .any(|n| n.action_type == eidola_app_core::ActionType::UserInput)
                 && tree(&core, &sub).len() >= 4
         });
         let room = tree(&core, &sub);
         assert!(
-            room.iter().any(|n| n.action_type == "user_input"),
+            room.iter()
+                .any(|n| n.action_type == eidola_app_core::ActionType::UserInput),
             "the joined post landed: {room:?}"
         );
         assert!(
-            room.iter().filter(|n| n.action_type == "inference").count() >= 2,
+            room.iter()
+                .filter(|n| n.action_type == eidola_app_core::ActionType::Inference)
+                .count()
+                >= 2,
             "the driver answered the brief and the human's post: {room:?}"
         );
     });
@@ -4900,7 +4833,7 @@ fn a_walk_paused_before_its_claim_cannot_retain_an_archived_room() {
         let parent = parent_with_a_post(&core);
         let owner = shared_agent(&core, &parent, "Navigator");
         let room = spawn(&core, &parent, &owner, vec![]).space.id;
-        let mut window = core.test_open_entry_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::Entry);
         std::thread::scope(|scope| {
             let walking = scope.spawn(|| drive(&core, &room));
             let resume = core

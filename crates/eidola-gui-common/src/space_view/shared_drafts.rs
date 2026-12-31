@@ -270,7 +270,7 @@ impl SpaceView {
             .map(|r| PendingReference {
                 byline: match &r.author {
                     Some((kind, label)) => {
-                        self.author_byline(&r.spec.antecedent_action_id, kind, label, cx)
+                        self.author_byline(&r.spec.antecedent_action_id, *kind, label, cx)
                     }
                     None => r.byline.clone(),
                 },

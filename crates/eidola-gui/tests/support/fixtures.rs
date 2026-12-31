@@ -86,8 +86,8 @@ pub fn agent_participant(id: &str, label: &str) -> eidola_app_core::ParticipantI
     eidola_app_core::ParticipantInfo {
         id: id.into(),
         scope: "space".into(),
-        source: "owned".into(),
-        kind: "agent".into(),
+        source: eidola_app_core::ParticipantSource::Owned,
+        kind: eidola_app_core::ParticipantKind::Agent,
         label: label.into(),
         model_ref: Some("kimi-k2-6".into()),
         model_notices: Vec::new(),

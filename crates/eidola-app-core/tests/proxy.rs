@@ -4942,7 +4942,7 @@ fn a_permission_withdrawn_mid_request_is_not_authorized_by_the_snapshot() {
         let core = Arc::new(core);
         let runtime = core.runtime();
 
-        let mut window = core.test_open_proxy_resolve_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::ProxyResolve);
         let asking = {
             let core = Arc::clone(&core);
             let key = key.clone();
@@ -5017,7 +5017,7 @@ fn a_local_exposure_withdrawn_mid_request_starts_no_engine() {
                 .key
         });
 
-        let mut window = core.test_open_proxy_resolve_window();
+        let mut window = core.test_open_window(eidola_app_core::test_seams::Window::ProxyResolve);
         let asking = {
             let core = Arc::clone(&core);
             runtime.spawn(async move {
@@ -5084,7 +5084,8 @@ fn a_backend_permission_withdrawn_mid_request_starts_no_engine() {
         let core = Arc::new(core);
         let runtime = core.runtime();
 
-        let mut window = core.test_open_proxy_authorized_window();
+        let mut window =
+            core.test_open_window(eidola_app_core::test_seams::Window::ProxyAuthorized);
         let asking = {
             let core = Arc::clone(&core);
             runtime.spawn(async move {
@@ -5181,7 +5182,9 @@ fn a_proxied_completion_whose_engine_does_not_come_up_is_refused_before_sending(
                 if unloaded {
                     core.test_register_warming_local_model("local", "m", port);
                 }
-                let mut window = unloaded.then(|| core.test_open_engine_join_window());
+                let mut window = unloaded.then(|| {
+                    core.test_open_window(eidola_app_core::test_seams::Window::EngineJoin)
+                });
                 let mut changes = core.subscribe_changes();
                 let body = format!(
                     r#"{{"model":"m@local","messages":[{{"role":"user","content":"hi"}}],"stream":{stream}}}"#
@@ -5521,7 +5524,8 @@ fn a_backend_replaced_mid_listing_is_never_asked_for_its_catalog() {
         let core = Arc::new(core);
         let runtime = core.runtime();
 
-        let mut window = core.test_open_proxy_authorized_window();
+        let mut window =
+            core.test_open_window(eidola_app_core::test_seams::Window::ProxyAuthorized);
         let listing = {
             let core = Arc::clone(&core);
             runtime.spawn(async move { exchange(&core, &get("/v1/models", Some(&key))).await })
@@ -5585,7 +5589,8 @@ fn a_listing_offers_only_the_engines_of_the_incarnation_it_authorized() {
             "a ready engine is offered: {body}"
         );
 
-        let mut window = core.test_open_proxy_authorized_window();
+        let mut window =
+            core.test_open_window(eidola_app_core::test_seams::Window::ProxyAuthorized);
         let listing = {
             let core = Arc::clone(&core);
             let key = key.clone();
@@ -5827,7 +5832,7 @@ fn a_replacement_engine_under_the_same_slug(
     let core = Arc::new(core);
     let runtime = core.runtime();
 
-    let mut window = core.test_open_proxy_authorized_window();
+    let mut window = core.test_open_window(eidola_app_core::test_seams::Window::ProxyAuthorized);
     let asking = {
         let core = Arc::clone(&core);
         runtime.spawn(async move {
@@ -5936,7 +5941,8 @@ fn an_authorized_incarnation_retired_mid_request_starts_nothing() {
         let core = Arc::new(core);
         let runtime = core.runtime();
 
-        let mut window = core.test_open_proxy_authorized_window();
+        let mut window =
+            core.test_open_window(eidola_app_core::test_seams::Window::ProxyAuthorized);
         let asking = {
             let core = Arc::clone(&core);
             runtime.spawn(async move {
@@ -7483,7 +7489,8 @@ fn a_lineage_withdrawn_mid_request_is_not_claimed_again() {
                 extra,
             );
 
-            let mut window = core.test_open_proxy_resolve_window();
+            let mut window =
+                core.test_open_window(eidola_app_core::test_seams::Window::ProxyResolve);
             let asking = {
                 let core = Arc::clone(&core);
                 let request = post("/v1/chat/completions", &key, &body);
@@ -8119,7 +8126,8 @@ fn an_engine_id_replaced_mid_request_never_pairs_one_token_with_anothers_address
             });
             let core = Arc::new(core);
             let runtime = core.runtime();
-            let mut window = core.test_open_proxy_authorized_window();
+            let mut window =
+                core.test_open_window(eidola_app_core::test_seams::Window::ProxyAuthorized);
             let model = fake_engine::engine_model();
             let asking = {
                 let core = Arc::clone(&core);
