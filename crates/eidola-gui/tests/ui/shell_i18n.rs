@@ -15,9 +15,8 @@ use eidola_app_core::updates::{
 };
 use eidola_app_core::{
     AppCore, BackendInfo, BackendKind, BackendTransport, ConfigState, EidolaRole, EidolaTrust,
-    LocalModelFailure, LocalModelInfo, LocalModelIntegrity, LocalModelOrigin, LocalModelStatus,
-    LocalModelsState, MeasurementInfo, MeasurementPlatform, SocksPoolInfo, TorState,
-    TransportSetting,
+    LaunchIdentity, LocalModelFailure, LocalModelInfo, LocalModelIntegrity, LocalModelOrigin,
+    LocalModelStatus, LocalModelsState, SocksPoolInfo, TorState, TransportSetting,
 };
 use eidola_gui::about::AboutView;
 use eidola_gui::actions::{About, GetStarted, NewSpace, OpenLibrary, OpenRecord, OpenSettings};
@@ -82,8 +81,7 @@ fn trust() -> EidolaTrust {
         base_url_is_override: false,
         trusted_measurements: Vec::new(),
         trusted_measurements_are_override: false,
-        pinned_measurement: MeasurementInfo {
-            platform: MeasurementPlatform::SevSnp,
+        pinned_measurement: LaunchIdentity::SevSnp {
             measurement: "11223344".repeat(12),
             host_data: "aabbccdd".repeat(8),
             guest_policy: "0x30133".into(),

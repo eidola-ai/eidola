@@ -1639,8 +1639,7 @@ fn probe_eidola_trust() -> eidola_app_core::EidolaTrust {
         base_url_is_override: false,
         trusted_measurements: Vec::new(),
         trusted_measurements_are_override: false,
-        pinned_measurement: eidola_app_core::MeasurementInfo {
-            platform: eidola_app_core::MeasurementPlatform::SevSnp,
+        pinned_measurement: eidola_app_core::LaunchIdentity::SevSnp {
             measurement: "112233445566778811223344556677881122334455667788112233445566778811223344556677881122334455667788".into(),
             host_data: "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899".into(),
             guest_policy: "0x30133".into(),
@@ -5133,8 +5132,7 @@ fn what_the_backends_pane_paints_as_a_warning_it_also_says(cx: &mut TestAppConte
     let mut trust = probe_eidola_trust();
     trust.base_url = "https://staging.eidola.example/v1".into();
     trust.base_url_is_override = true;
-    trust.trusted_measurements = vec![eidola_app_core::MeasurementInfo {
-        platform: eidola_app_core::MeasurementPlatform::SevSnp,
+    trust.trusted_measurements = vec![eidola_app_core::LaunchIdentity::SevSnp {
         measurement: "9".repeat(96),
         host_data: "0".repeat(64),
         guest_policy: "0x30133".into(),
@@ -5146,9 +5144,9 @@ fn what_the_backends_pane_paints_as_a_warning_it_also_says(cx: &mut TestAppConte
     let pin_summary = {
         // The line's own short form: launch digest and HOST_DATA, each
         // middle-truncated.
-        let m = &trust.pinned_measurement;
+        let (image, config) = trust.pinned_measurement.digests();
         let short = |h: &str| format!("{}…{}", &h[..6], &h[h.len() - 6..]);
-        format!("{} · {}", short(&m.measurement), short(&m.host_data))
+        format!("{} · {}", short(image), short(config))
     };
     let mut state = local_models_fixture();
     state.models[0].sha256 = Some("a".repeat(64));
@@ -5503,8 +5501,7 @@ fn eidola_trust_surface_probes_cover_editor_and_overrides(cx: &mut TestAppContex
     let mut trust = probe_eidola_trust();
     trust.base_url = "https://staging.eidola.example/v1".into();
     trust.base_url_is_override = true;
-    trust.trusted_measurements = vec![eidola_app_core::MeasurementInfo {
-        platform: eidola_app_core::MeasurementPlatform::SevSnp,
+    trust.trusted_measurements = vec![eidola_app_core::LaunchIdentity::SevSnp {
         measurement: "9d2bb3ef58af1e7c0c12f3b4a5d6e7f8901a2b3c4d5e6f708192a3b4c5d6e7f89d2bb3ef58af1e7c0c12f3b4a5d6e7f8".into(),
         host_data: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
         guest_policy: "0x30133".into(),
@@ -14356,8 +14353,7 @@ fn catalog_sha(tag: &str) -> &'static str {
 
 fn engine_pin(m: &str, h: &str, weights: Option<&str>) -> eidola_app_core::EnginePinInfo {
     eidola_app_core::EnginePinInfo {
-        measurement: eidola_app_core::MeasurementInfo {
-            platform: eidola_app_core::MeasurementPlatform::SevSnp,
+        measurement: eidola_app_core::LaunchIdentity::SevSnp {
             measurement: m.repeat(96 / m.len()),
             host_data: h.repeat(64 / h.len()),
             guest_policy: "0x30133".into(),
