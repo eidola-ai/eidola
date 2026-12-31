@@ -43,4 +43,5 @@ tower = { version = "0.5", features = ["util"] }
 
 [[test]]
 name = "http_metrics"
+path = "tests/http_metrics.rs"
 required-features = ["http"]
