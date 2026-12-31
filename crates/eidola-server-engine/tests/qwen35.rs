@@ -13,10 +13,11 @@ use common::api_suite::*;
 use common::*;
 use eidola_common::architecture::Architecture;
 use eidola_common::engine_protocol::declared_prompt;
+use eidola_common::prompt_rules::PromptFormat;
 use eidola_engine::engine::FinishReason;
 use eidola_engine::spec::Bucket;
 use eidola_engine_chat::{
-    ChatDelta, ChatFormat, ChatInput, OutputConfig, OutputParser, PrefixedCallIds, StopCause,
+    ChatDelta, ChatInput, OutputConfig, OutputParser, PrefixedCallIds, StopCause,
 };
 use eidola_engine_cpu::qwen::{QwenCpuExecutor, QwenCpuExecutorConfig};
 use eidola_engine_model::qwen::{QwenModel, WeightFormat};
@@ -42,9 +43,7 @@ fn user(text: &str) -> Value {
 /// options, rendered here (not by the node), request data never a control token.
 fn prompt(messages: &Value) -> (String, Vec<u32>) {
     let model = QWEN35.loaded();
-    let Served::Qwen { template, .. } = model.served() else {
-        panic!("the Qwen3.5 dev model")
-    };
+    let template = model.qwen_template();
     let input = ChatInput::from_json(&messages.to_string(), None).unwrap();
     let prompt = template.render_prompt(&input, &qwen_options(None)).unwrap();
     let ids = model.tokenizer().encode_prompt(&prompt).unwrap();
@@ -127,7 +126,7 @@ api_suite!(&QWEN35, continues: false);
 fn the_dev_model_is_qwen35() {
     let model = QWEN35.loaded();
     assert_eq!(model.architecture(), Architecture::Qwen35Dense2B);
-    assert_eq!(model.format(), Some(ChatFormat::Qwen3_5));
+    assert_eq!(model.codec().format(), PromptFormat::Qwen35);
     let config = model.qwen_config().unwrap();
     assert_eq!(
         (config.weights, config.tie_word_embeddings),
@@ -230,9 +229,7 @@ async fn every_prompt_answers_without_thinking() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reasoning_effort_turns_thinking_on() {
     let model = QWEN35.loaded();
-    let Served::Qwen { template, .. } = model.served() else {
-        panic!("the Qwen3.5 dev model")
-    };
+    let template = model.qwen_template();
     let messages = json!([user(LONG_TEXT)]);
     let input = ChatInput::from_json(&messages.to_string(), None).unwrap();
     let options = qwen_options(Some(eidola_common::prompt_rules::Thinks::On(None)));

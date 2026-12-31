@@ -37,8 +37,8 @@ pub const CONFIG_FILE: &str = "config.json";
 pub const MIMO_V2_6_TOKENIZER_SHA256: &str =
     "ff15eb925890d6b71b5160de4b846fbd13178438ab463b38ecc953e8cd1dcb3e";
 
-/// Every MiMo `tokenizer.json` this crate will load.
-pub const PINNED_TOKENIZER_SHA256: &[&str] = &[MIMO_V2_6_TOKENIZER_SHA256];
+/// Every MiMo-V2.6 `tokenizer.json` this crate will load.
+pub const PINNED_MIMO_V2_6_TOKENIZER_SHA256: &[&str] = &[MIMO_V2_6_TOKENIZER_SHA256];
 
 /// SHA-256 of the DeepSeek-V4.1-Flash `tokenizer.json`.
 pub const DEEPSEEK_V4_1_TOKENIZER_SHA256: &str =
@@ -64,10 +64,6 @@ pub const PINNED_QWEN3_5_TOKENIZER_SHA256: &[&str] = &[QWEN3_5_TOKENIZER_SHA256]
 
 /// The token that ends every turn of the Qwen formats' templates.
 const QWEN_TURN_END: &str = "<|im_end|>";
-
-/// The tokenizer of a MiMo model: [`Tokenizer`] loaded through its MiMo
-/// constructors.
-pub type MimoTokenizer = Tokenizer;
 
 /// A model's tokenizer plus the per-token byte table used for decoding.
 pub struct Tokenizer {
@@ -97,21 +93,6 @@ impl std::fmt::Debug for Tokenizer {
 }
 
 impl Tokenizer {
-    /// Loads a MiMo model's `tokenizer.json` and `generation_config.json` from
-    /// its model directory. The tokenizer must match a pinned hash.
-    pub fn from_model_dir(dir: &Path) -> Result<MimoTokenizer, ChatError> {
-        Tokenizer::for_format_from_model_dir(ChatFormat::MimoV2_6, dir)
-    }
-
-    /// Builds the tokenizer from file contents, refusing an unpinned
-    /// `tokenizer.json`.
-    pub fn from_bytes(
-        tokenizer_json: &[u8],
-        generation_config_json: &[u8],
-    ) -> Result<MimoTokenizer, ChatError> {
-        Tokenizer::for_format(ChatFormat::MimoV2_6, tokenizer_json, generation_config_json)
-    }
-
     /// Loads the tokenizer of a model in `format` from its model directory:
     /// `tokenizer.json` and the file its end-of-sequence ids are read from
     /// ([`ChatFormat::eos_config_file`]).
@@ -175,13 +156,13 @@ impl Tokenizer {
         }
     }
 
-    /// Like [`MimoTokenizer::from_bytes`] without the pin, for synthetic test
-    /// tokenizers.
+    /// A tokenizer without the pin, its end-of-sequence ids read from a
+    /// generation config, for synthetic test tokenizers.
     #[cfg(test)]
     pub(crate) fn from_unpinned_bytes(
         tokenizer_json: &[u8],
         generation_config_json: &[u8],
-    ) -> Result<MimoTokenizer, ChatError> {
+    ) -> Result<Tokenizer, ChatError> {
         let sha256 = sha256_hex(tokenizer_json);
         let eos = parse_eos_at(generation_config_json, GENERATION_CONFIG_FILE, &[])?;
         Tokenizer::build(tokenizer_json, eos, GENERATION_CONFIG_FILE, sha256, false)
@@ -768,8 +749,8 @@ pub(crate) mod tests {
         .to_string()
     }
 
-    pub(crate) fn synthetic() -> MimoTokenizer {
-        MimoTokenizer::from_unpinned_bytes(
+    pub(crate) fn synthetic() -> Tokenizer {
+        Tokenizer::from_unpinned_bytes(
             synthetic_tokenizer_json().as_bytes(),
             br#"{"eos_token_id": [260, 262]}"#,
         )
@@ -778,7 +759,11 @@ pub(crate) mod tests {
 
     #[test]
     fn rejects_unpinned_tokenizer() {
-        let err = MimoTokenizer::from_bytes(synthetic_tokenizer_json().as_bytes(), b"{}");
+        let err = Tokenizer::for_format(
+            ChatFormat::MimoV2_6,
+            synthetic_tokenizer_json().as_bytes(),
+            b"{}",
+        );
         assert!(matches!(err, Err(ChatError::UnpinnedArtifact { .. })));
     }
 
@@ -859,7 +844,7 @@ pub(crate) mod tests {
     /// `encode_with_data` by its definition: scan for added tokens, keep the
     /// ones clear of every data span, and encode the text between them plainly.
     fn encode_with_data_by_definition(
-        t: &MimoTokenizer,
+        t: &Tokenizer,
         text: &str,
         data: &[Range<usize>],
     ) -> Vec<u32> {
@@ -919,7 +904,7 @@ pub(crate) mod tests {
             let added = json["added_tokens"].as_array_mut().unwrap();
             added[5]["content"] = a.into();
             added[6]["content"] = b.into();
-            let built = MimoTokenizer::from_unpinned_bytes(
+            let built = Tokenizer::from_unpinned_bytes(
                 json.to_string().as_bytes(),
                 br#"{"eos_token_id": [260]}"#,
             );
@@ -931,7 +916,7 @@ pub(crate) mod tests {
         let mut json: serde_json::Value =
             serde_json::from_str(&synthetic_tokenizer_json()).unwrap();
         json["added_tokens"][3]["rstrip"] = true.into();
-        let built = MimoTokenizer::from_unpinned_bytes(
+        let built = Tokenizer::from_unpinned_bytes(
             json.to_string().as_bytes(),
             br#"{"eos_token_id": [260]}"#,
         );
@@ -1151,9 +1136,10 @@ mod reference_tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
     }
 
-    fn real() -> MimoTokenizer {
+    fn real() -> Tokenizer {
         if let Some(dir) = std::env::var_os(MODEL_DIR_ENV) {
-            return MimoTokenizer::from_model_dir(&PathBuf::from(dir)).expect("pinned tokenizer");
+            return Tokenizer::for_format_from_model_dir(ChatFormat::MimoV2_6, &PathBuf::from(dir))
+                .expect("pinned tokenizer");
         }
         let compressed = std::fs::read(fixtures_dir().join("mimo/tokenizer.json.gz")).unwrap();
         let mut tokenizer_json = Vec::new();
@@ -1162,7 +1148,8 @@ mod reference_tests {
             .unwrap();
         let generation_config =
             std::fs::read(fixtures_dir().join("mimo").join(GENERATION_CONFIG_FILE)).unwrap();
-        MimoTokenizer::from_bytes(&tokenizer_json, &generation_config).expect("pinned tokenizer")
+        Tokenizer::for_format(ChatFormat::MimoV2_6, &tokenizer_json, &generation_config)
+            .expect("pinned tokenizer")
     }
 
     fn token_fixtures() -> serde_json::Value {
@@ -1318,7 +1305,7 @@ mod reference_tests {
         let config = std::fs::read(dir.join(CONFIG_FILE)).unwrap();
         // Each format's pin refuses the other's tokenizer.
         assert!(matches!(
-            Tokenizer::from_bytes(&tokenizer_json, &config),
+            Tokenizer::for_format(ChatFormat::MimoV2_6, &tokenizer_json, &config),
             Err(ChatError::UnpinnedArtifact { .. })
         ));
         Tokenizer::for_format(ChatFormat::DeepSeekV4_1, &tokenizer_json, &config)

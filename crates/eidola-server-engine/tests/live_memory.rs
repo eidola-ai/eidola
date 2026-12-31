@@ -48,7 +48,7 @@ use eidola_engine::sampling::SamplingParams;
 use eidola_engine::secret::SaltDeriver;
 use eidola_server_engine::api::parse_request;
 use eidola_server_engine::http::{ResponseMeta, delta_event};
-use eidola_server_engine::model::{LoadedModel, Served};
+use eidola_server_engine::model::{Codec, LoadedModel};
 use eidola_server_engine::pipeline::{self, Decoder};
 use eidola_server_engine::worker::{self, Admission, Output};
 
@@ -84,18 +84,15 @@ fn body(tools: &str) -> String {
 
 /// The model's ordinary tokens' texts, by id.
 fn ordinary_tokens(model: &LoadedModel) -> Vec<(u32, Vec<u8>)> {
-    match model.served() {
-        Served::Qwen4 { tokenizer, .. } => (0..u32::MAX)
+    match model.codec() {
+        Codec::Qwen4(tokenizer) => (0..u32::MAX)
             .map_while(|id| tokenizer.token_bytes(id).map(|b| (id, b.to_vec())))
             .filter(|(id, _)| !tokenizer.is_special(*id))
             .collect(),
-        _ => {
-            let t = model.tokenizer();
-            (0..t.vocab_size() as u32)
-                .filter(|&id| !t.is_added(id))
-                .filter_map(|id| t.token_bytes(id).map(|b| (id, b.to_vec())))
-                .collect()
-        }
+        Codec::Text { tokenizer: t, .. } => (0..t.vocab_size() as u32)
+            .filter(|&id| !t.is_added(id))
+            .filter_map(|id| t.token_bytes(id).map(|b| (id, b.to_vec())))
+            .collect(),
     }
 }
 
@@ -165,9 +162,9 @@ fn call_closing(name: &str, model: &LoadedModel) -> Vec<u32> {
 }
 
 fn encode(model: &LoadedModel, text: &str) -> Vec<u32> {
-    match model.served() {
-        Served::Qwen4 { tokenizer, .. } => tokenizer.encode_with_specials(text).unwrap(),
-        _ => model.tokenizer().encode(text).unwrap(),
+    match model.codec() {
+        Codec::Qwen4(tokenizer) => tokenizer.encode_with_specials(text).unwrap(),
+        Codec::Text { tokenizer, .. } => tokenizer.encode(text).unwrap(),
     }
 }
 

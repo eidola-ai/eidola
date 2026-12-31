@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use common::api_suite::*;
 use common::*;
+use eidola_common::prompt_rules::PromptFormat;
 use eidola_engine::engine::FinishReason;
 use eidola_engine::spec::Bucket;
 use eidola_engine_chat::qwen4::{self, Qwen4Tokenizer, ReasoningEffort};
@@ -23,7 +24,7 @@ use serde_json::{Value, json};
 
 fn served(model: &LoadedModel) -> (Arc<Qwen4Model>, Arc<Qwen4Tokenizer>) {
     match model.served() {
-        Served::Qwen4 { model, tokenizer } => (model.clone(), tokenizer.clone()),
+        Served::Qwen4 { model: weights } => (weights.clone(), model.qwen4_tokenizer().clone()),
         _ => panic!("the Qwen4 dev model"),
     }
 }
@@ -72,7 +73,7 @@ fn direct_greedy(prompt: Vec<u32>, max_tokens: u32) -> (Vec<u32>, FinishReason) 
             record: false,
         },
     );
-    engine_greedy(exec, model.eos_token_ids(), prompt, max_tokens)
+    engine_greedy(exec, model.codec().eos_token_ids(), prompt, max_tokens)
 }
 
 /// What the format's output parser makes of `tokens` with thinking on.
@@ -117,8 +118,8 @@ fn the_dev_model_is_qwen4() {
         model.architecture(),
         eidola_common::architecture::Architecture::Qwen4Moe35BA3B
     );
-    assert_eq!(model.format(), None);
-    assert_eq!(model.vocab_size(), 248_320);
+    assert_eq!(model.codec().format(), PromptFormat::Qwen4);
+    assert_eq!(model.codec().vocab_size(), 248_320);
     assert_eq!(model.sampleable_vocab_size(), 248_320);
     assert_eq!(model.max_positions(), 4096);
     assert_eq!(
@@ -127,7 +128,7 @@ fn the_dev_model_is_qwen4() {
     );
     let d = model.defaults();
     assert_eq!((d.temperature, d.top_p, d.top_k), (1.0, 0.95, 20));
-    assert_eq!(model.eos_token_ids(), [248_046, 248_044]);
+    assert_eq!(model.codec().eos_token_ids(), [248_046, 248_044]);
 }
 
 /// A plain chat: the answer, joined from the stream, is the engine core's greedy
@@ -286,6 +287,7 @@ async fn a_tool_round_renders_and_calls_come_back_as_tool_calls() {
     let mut decoder = Decoder::new(
         model.clone(),
         Decoding::Qwen4 {
+            tokenizer: tokenizer.clone(),
             thinks: true,
             tools: Some(qwen4::tool_schemas(Some(&declared)).unwrap()),
         },
@@ -326,7 +328,7 @@ async fn a_tool_round_renders_and_calls_come_back_as_tool_calls() {
 fn the_final_end_of_sequence_id_is_not_parsed() {
     let model = QWEN4.loaded();
     let (_, tokenizer) = served(&model);
-    for &eos in model.eos_token_ids() {
+    for &eos in model.codec().eos_token_ids() {
         let mut tokens = tokenizer
             .encode_with_specials("reason</think>an answer")
             .unwrap();
@@ -334,6 +336,7 @@ fn the_final_end_of_sequence_id_is_not_parsed() {
         let mut decoder = Decoder::new(
             model.clone(),
             Decoding::Qwen4 {
+                tokenizer: tokenizer.clone(),
                 thinks: true,
                 tools: None,
             },

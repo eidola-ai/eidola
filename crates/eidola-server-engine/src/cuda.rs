@@ -281,7 +281,7 @@ pub fn mimo_config(
             max_seqs: sizing.max_seqs,
             max_tokens: sizing.max_batched_tokens,
         }],
-        sampleable_vocab_size: u32::try_from(model.vocab_size())
+        sampleable_vocab_size: u32::try_from(model.codec().vocab_size())
             .map_err(|_| BootError("the tokenizer's vocabulary does not fit u32".into()))?,
         image: None,
         graphs,

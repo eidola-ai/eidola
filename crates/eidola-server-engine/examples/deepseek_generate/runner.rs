@@ -25,7 +25,7 @@ use eidola_engine_chat::ChatDelta;
 use eidola_engine_chat::json::{self, BigInt, Json, ObjectBuilder};
 use eidola_engine_cpu::deepseek::DsCpuExecutor;
 use eidola_server_engine::config::{CacheConfig, ExecutorKind, Sizing, WeightsStorage};
-use eidola_server_engine::model::{LoadedModel, Served};
+use eidola_server_engine::model::{Codec, LoadedModel, Served};
 use eidola_server_engine::pipeline::{self, Decoder, Prepared};
 use eidola_server_engine::{api, deepseek_cpu_config, scheduler_config};
 use serde_json::{Value, json};
@@ -718,7 +718,9 @@ fn run_task(
         .flush()
         .map_err(|e| format!("{key}: the executor failed: {}", e.0))?;
     let stats = engine.stats();
-    let tokenizer = model.tokenizer();
+    let Codec::Text { tokenizer, .. } = model.codec() else {
+        return Err(format!("{key}: not a text model"));
+    };
     let prompt_text = tokenizer
         .decode(&prompt, false)
         .map_err(|e| format!("{key}: {e}"))?;

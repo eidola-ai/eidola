@@ -11,8 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use eidola_engine_chat::qwen4::Qwen4Tokenizer;
+use eidola_engine_chat::{Tokenizer, mimo, qwen};
 use eidola_server_engine::config::{Config, ExecutorKind, WeightsStorage, env};
-use eidola_server_engine::model::LoadedModel;
+use eidola_server_engine::model::{Codec, LoadedModel, TextPrompt};
 use eidola_server_engine::worker::{EngineHandle, Stats};
 use serde_json::{Value, json};
 
@@ -60,6 +62,53 @@ pub static QWEN35: DevModel = DevModel::new(
     "engine-dev-model-qwen35",
     fixture::ensure_qwen35_dev_model,
 );
+
+/// The chat parts of a model that a test knows its model has.
+pub trait ChatParts {
+    /// A text format's tokenizer.
+    fn tokenizer(&self) -> &Tokenizer;
+    /// MiMo-V2.6's chat template.
+    fn template(&self) -> &mimo::ChatTemplate;
+    /// A Qwen3.8 or Qwen3.5 model's chat template.
+    fn qwen_template(&self) -> &qwen::ChatTemplate;
+    fn qwen4_tokenizer(&self) -> &Arc<Qwen4Tokenizer>;
+}
+
+impl ChatParts for LoadedModel {
+    fn tokenizer(&self) -> &Tokenizer {
+        match self.codec() {
+            Codec::Text { tokenizer, .. } => tokenizer,
+            Codec::Qwen4(_) => panic!("Qwen4 has no text tokenizer"),
+        }
+    }
+
+    fn template(&self) -> &mimo::ChatTemplate {
+        match self.codec() {
+            Codec::Text {
+                prompt: TextPrompt::Mimo(template),
+                ..
+            } => template,
+            _ => panic!("not a MiMo model"),
+        }
+    }
+
+    fn qwen_template(&self) -> &qwen::ChatTemplate {
+        match self.codec() {
+            Codec::Text {
+                prompt: TextPrompt::Qwen(template),
+                ..
+            } => template,
+            _ => panic!("not a Qwen3.8 or Qwen3.5 model"),
+        }
+    }
+
+    fn qwen4_tokenizer(&self) -> &Arc<Qwen4Tokenizer> {
+        match self.codec() {
+            Codec::Qwen4(tokenizer) => tokenizer,
+            Codec::Text { .. } => panic!("not a Qwen4 model"),
+        }
+    }
+}
 
 pub const DEEPSEEK_MODEL_ID: &str = "deepseek-test";
 pub const QWEN_MODEL_ID: &str = "qwen-test";

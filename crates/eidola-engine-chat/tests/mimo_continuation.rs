@@ -15,9 +15,10 @@ use std::path::PathBuf;
 
 use eidola_engine_chat::json::Json;
 
-use eidola_engine_chat::mimo::{ChatTemplate, MimoTokenizer, RenderOptions};
+use eidola_engine_chat::mimo::{ChatTemplate, RenderOptions};
 use eidola_engine_chat::{
-    ChatInput, OutputConfig, OutputParser, PrefixedCallIds, Prompt, StopCause,
+    ChatFormat, ChatInput, OutputConfig, OutputParser, PrefixedCallIds, Prompt, StopCause,
+    Tokenizer,
 };
 
 fn fixtures() -> PathBuf {
@@ -28,14 +29,15 @@ fn template() -> ChatTemplate {
     ChatTemplate::from_model_dir(&fixtures()).expect("pinned template")
 }
 
-fn tokenizer() -> MimoTokenizer {
+fn tokenizer() -> Tokenizer {
     let compressed = std::fs::read(fixtures().join("tokenizer.json.gz")).unwrap();
     let mut tokenizer_json = Vec::new();
     flate2::read::GzDecoder::new(compressed.as_slice())
         .read_to_end(&mut tokenizer_json)
         .unwrap();
     let generation_config = std::fs::read(fixtures().join("generation_config.json")).unwrap();
-    MimoTokenizer::from_bytes(&tokenizer_json, &generation_config).expect("pinned tokenizer")
+    Tokenizer::for_format(ChatFormat::MimoV2_6, &tokenizer_json, &generation_config)
+        .expect("pinned tokenizer")
 }
 
 /// Parses model output: from the start of a new assistant turn (`None`), or

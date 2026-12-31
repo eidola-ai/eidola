@@ -18,6 +18,7 @@
 
 mod common;
 
+use common::ChatParts as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -28,7 +29,7 @@ use eidola_engine_chat::json as chat_json;
 use eidola_engine_chat::{ChatInput, deepseek, mimo, qwen, qwen4};
 use eidola_server_engine::api::parse_request;
 use eidola_server_engine::error::ApiError;
-use eidola_server_engine::model::{LoadedModel, Served};
+use eidola_server_engine::model::{Codec, LoadedModel, Served, TextPrompt};
 use eidola_server_engine::pipeline;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
@@ -555,7 +556,7 @@ fn verdicts(
 /// Holds `model`'s renderer to the rules: on every [`edges`] body, then on generated
 /// requests.
 fn holds(model: Arc<LoadedModel>, format: PromptFormat) {
-    assert_eq!(model.prompt_format(), format);
+    assert_eq!(model.codec().format(), format);
     let salts = SaltDeriver::new();
     let mut runner = TestRunner::new(Config {
         failure_persistence: None,
@@ -654,8 +655,17 @@ fn reference_tokens(model: &LoadedModel, input: &ChatInput, kwargs: Kwargs) -> O
         .reasoning_effort
         .map(|e| chat_json::parse(&json!(e).to_string()).unwrap());
     let enable = kwargs.enable_thinking.map(chat_json::Json::Bool);
-    let prompt = match model.served() {
-        Served::Qwen { template, .. } => {
+    let (tokenizer, prompt) = match model.codec() {
+        Codec::Text { tokenizer, prompt } => (tokenizer, prompt),
+        Codec::Qwen4(tokenizer) => {
+            let options =
+                qwen4::EncodeOptions::from_request(enable.as_ref(), effort.as_ref(), None).ok()?;
+            let prompt = qwen4::encode(input, &options).ok()?;
+            return tokenizer.encode_prompt(&prompt, usize::MAX).unwrap();
+        }
+    };
+    let prompt = match prompt {
+        TextPrompt::Qwen(template) => {
             let options = qwen::RenderOptions {
                 add_generation_prompt: true,
                 enable_thinking: kwargs.enable_thinking,
@@ -664,7 +674,7 @@ fn reference_tokens(model: &LoadedModel, input: &ChatInput, kwargs: Kwargs) -> O
             };
             template.render_prompt(input, &options).ok()?
         }
-        Served::Mimo { template, .. } => {
+        TextPrompt::Mimo(template) => {
             assert!(
                 kwargs.reasoning_effort.is_none(),
                 "MiMo's template has no effort"
@@ -676,20 +686,14 @@ fn reference_tokens(model: &LoadedModel, input: &ChatInput, kwargs: Kwargs) -> O
             };
             template.render_prompt(input, options).ok()?
         }
-        Served::DeepSeek { .. } => {
+        TextPrompt::DeepSeek => {
             let options =
                 deepseek::EncodeOptions::from_request(kwargs.enable_thinking, effort.as_ref())
                     .ok()?;
             deepseek::encode(input, options).ok()?
         }
-        Served::Qwen4 { tokenizer, .. } => {
-            let options =
-                qwen4::EncodeOptions::from_request(enable.as_ref(), effort.as_ref(), None).ok()?;
-            let prompt = qwen4::encode(input, &options).ok()?;
-            return tokenizer.encode_prompt(&prompt, usize::MAX).unwrap();
-        }
     };
-    Some(model.tokenizer().encode_prompt(&prompt).unwrap())
+    Some(tokenizer.encode_prompt(&prompt).unwrap())
 }
 
 /// What a reference is asked for each thinking member alone: the table of

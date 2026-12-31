@@ -11,12 +11,12 @@ use std::sync::Arc;
 use common::api_suite::*;
 use common::*;
 use eidola_common::engine_protocol::declared_prompt;
+use eidola_common::prompt_rules::PromptFormat;
 use eidola_engine::engine::FinishReason;
 use eidola_engine::spec::Bucket;
 use eidola_engine_chat::deepseek::{self, EncodeOptions, ReasoningEffort};
 use eidola_engine_chat::{
-    ChatDelta, ChatFormat, ChatInput, Detokenizer, OutputConfig, OutputParser, PrefixedCallIds,
-    StopCause,
+    ChatDelta, ChatInput, Detokenizer, OutputConfig, OutputParser, PrefixedCallIds, StopCause,
 };
 use eidola_engine_cpu::deepseek::{DsCpuExecutor, DsCpuExecutorConfig};
 use eidola_engine_model::deepseek::DsModel;
@@ -197,7 +197,7 @@ fn the_dev_model_is_deepseek() {
         model.architecture(),
         eidola_common::architecture::Architecture::DeepSeekV41Flash
     );
-    assert_eq!(model.format(), Some(ChatFormat::DeepSeekV4_1));
+    assert_eq!(model.codec().format(), PromptFormat::DeepSeekV41);
     assert_eq!(model.tokenizer().vocab_size(), fixture::DEEPSEEK_VOCAB);
     assert_eq!(model.sampleable_vocab_size(), fixture::DEEPSEEK_IMAGE_TOKEN);
     assert_eq!(model.max_positions(), 1024);
