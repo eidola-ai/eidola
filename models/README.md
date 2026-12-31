@@ -1,6 +1,6 @@
 # Model catalog
 
-One hand-written file per model the gateway sells: `models/<family>/<label>.toml` (each component `[a-z0-9][a-z0-9._-]*`; the names are for people). A model is identified by its **weights hash**, which the file holds as `sha256`, never by its file name or its tags. The gateway's build reads every file here, checks it, binds it to the engine pins in `releases/trust/engine-enclaves.json` and compiles the catalog in, so what `/v1/models` publishes is a function of this directory and the measured image. It holds four models: `mimo/mimo-v2.6-flash.toml`, pinned to the deployment under `deploy/engine/mimo-v2.6-flash/`, `qwen/qwen3.8-27b.toml`, pinned to the deployment under `deploy/engine/qwen3.8-27b/`, `qwen/qwen3.5-2b.toml`, pinned to the CPU deployment under `deploy/engine/qwen3.5-2b/`, which declares no engine prefix cache, and `qwen/qwen4-35b-a3b.toml`, pinned to the deployment under `deploy/engine/qwen4-35b-a3b/`.
+One hand-written file per model the gateway sells: `models/<family>/<label>.toml` (each component `[a-z0-9][a-z0-9._-]*`; the names are for people). A model is identified by its **weights hash**, which the file holds as `sha256`, never by its file name or its tags. The gateway's build reads every file here, checks it, binds it to the engine pins in `releases/trust/engine-enclaves.json` and compiles the catalog in, so what `/v1/models` publishes is a function of this directory and the measured image. The family directories beside this file hold the whole list; the deployment that serves a model is the one under `deploy/engine/` whose config names its `sha256`.
 
 The hash, its per-file manifest and how to reproduce both from the published files: [`docs/model-identity.md`](../docs/model-identity.md).
 
@@ -62,7 +62,7 @@ cached_input_per_m = 0.90
 output_per_m = 11.50
 ```
 
-Qwen4-35B-A3B declares two tiers. A request whose prompt is below 131,072 tokens pays the base price: $0.06 per million input tokens, $0.003 per million cached input tokens and $0.36 per million output tokens. From 131,072 prompt tokens it pays $0.41, $0.0205 and $0.91; from 524,288, $0.63, $0.0315 and $1.63. The other models declare none.
+A request whose prompt is below the first threshold pays the base price; from a threshold on, it pays that tier's rates.
 
 Thresholds are in real prompt tokens, as counted by the engine. They are inclusive, positive, strictly increasing and no greater than `capabilities.context_length`. Rates are finite and non-negative USD per million tokens. Each tier supplies its own input and output rates; it must supply a cached-input rate exactly when the base price does, and that rate cannot exceed the tier's input rate. Tiers are refused beside `per_request`. Unknown fields, missing rates, repeated or unordered thresholds, and more than two tiers are refused at build time. Rates need not increase across tiers.
 
