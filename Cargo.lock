@@ -3186,6 +3186,7 @@ name = "eidola-engine-cuda"
 version = "0.0.0"
 dependencies = [
  "cudarc",
+ "eidola-common",
  "eidola-engine",
  "eidola-engine-chat",
  "eidola-engine-cpu",

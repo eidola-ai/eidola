@@ -2,37 +2,8 @@
 //! padded to ([`draft_ladder`]), how such a step runs ([`CudaGraphs`], [`DecodePath`]) and
 //! the token its padding rows embed.
 
+pub use eidola_common::engine_deployment::CudaGraphs;
 use eidola_engine::spec::Bucket;
-
-/// Whether decode steps replay captured graphs: the executor's kill switch
-/// (its config's `graphs`, the inference node's `CUDA_GRAPHS`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CudaGraphs {
-    /// Every step runs eagerly; nothing is captured.
-    Off,
-    /// Decode graphs are captured at construction, one per rung, and every
-    /// pure-decode step that fits a rung replays one.
-    On,
-}
-
-impl CudaGraphs {
-    /// The configuration spelling: exactly `on` or `off`; anything else is
-    /// refused.
-    pub fn parse(s: &str) -> std::result::Result<CudaGraphs, String> {
-        match s {
-            "on" => Ok(CudaGraphs::On),
-            "off" => Ok(CudaGraphs::Off),
-            _ => Err("expected `on` or `off`".into()),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CudaGraphs::On => "on",
-            CudaGraphs::Off => "off",
-        }
-    }
-}
 
 /// How the executor runs a decode step that fits a rung. Serving uses
 /// `Replay` with graphs on and `Eager` with them off; the other choices are
@@ -108,18 +79,6 @@ pub struct DecodeStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_kill_switch_parses_exactly_on_and_off() {
-        assert_eq!(CudaGraphs::parse("on"), Ok(CudaGraphs::On));
-        assert_eq!(CudaGraphs::parse("off"), Ok(CudaGraphs::Off));
-        for bad in ["", "ON", "Off", "true", "1", "on ", " off", "yes", "auto"] {
-            assert!(CudaGraphs::parse(bad).is_err(), "{bad:?}");
-        }
-        for g in [CudaGraphs::On, CudaGraphs::Off] {
-            assert_eq!(CudaGraphs::parse(g.as_str()), Ok(g));
-        }
-    }
 
     fn bucket(max_seqs: u32, max_tokens: u32) -> Bucket {
         Bucket {
