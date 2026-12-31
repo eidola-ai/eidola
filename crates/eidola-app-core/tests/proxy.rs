@@ -615,6 +615,209 @@ fn ask_both_ways(core: &Arc<AppCore>, key: &str, model: &str) -> [(u16, String);
     })
 }
 
+/// Assert that both transports answer an upstream's refusal with its status,
+/// this `type` and `code`, and a message that has `said` in it.
+#[track_caller]
+fn assert_refusal(
+    core: &Arc<AppCore>,
+    key: &str,
+    model: &str,
+    (status, error): (u16, &str),
+    (kind, code, said): (&str, Option<&str>, &str),
+) {
+    for (stream, (answered, body)) in ask_both_ways(core, key, model).into_iter().enumerate() {
+        let case = format!("{status} {error}, stream {stream}: {body}");
+        assert_eq!(answered, status, "{case}");
+        let body: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(body["error"]["type"], kind, "{case}");
+        assert_eq!(body["error"]["code"], serde_json::json!(code), "{case}");
+        let message = body["error"]["message"].as_str().expect("a message");
+        assert!(message.contains(said), "{case}");
+        assert!(!message.contains("SECRET"), "{case}");
+    }
+}
+
+/// **An Eidola server's refusal of the caller's own request keeps its code, on
+/// either transport**, and one about the payment or the declared cache prefix
+/// says neither, in its code or its message. The Record keeps the answer.
+#[test]
+fn an_eidola_refusal_carries_only_the_codes_about_the_request() {
+    const REFUSED: &str = "the model's server refused this request";
+    run(|| {
+        for (status, error, kind, code, said) in [
+            (
+                400,
+                r#"{"message":"too long","type":"context_length_exceeded","code":null}"#,
+                "invalid_request_error",
+                Some("context_length_exceeded"),
+                "too long",
+            ),
+            (
+                413,
+                r#"{"message":"too big","type":"request_too_large","code":null}"#,
+                "invalid_request_error",
+                Some("request_too_large"),
+                "too big",
+            ),
+            (
+                410,
+                r#"{"message":"gone","type":"model_retired","code":null}"#,
+                "invalid_request_error",
+                Some("model_retired"),
+                "gone",
+            ),
+            (
+                400,
+                r#"{"message":"bad","type":"invalid_request_error","code":null}"#,
+                "invalid_request_error",
+                None,
+                "bad",
+            ),
+            (
+                402,
+                r#"{"message":"SECRET 5 credits","type":"insufficient_balance","code":null}"#,
+                "server_error",
+                None,
+                REFUSED,
+            ),
+            (
+                409,
+                r#"{"message":"SECRET spent","type":"conflict","code":null}"#,
+                "server_error",
+                None,
+                REFUSED,
+            ),
+            (
+                409,
+                r#"{"message":"SECRET prefix","type":"cached_prefix_missing","code":null}"#,
+                "server_error",
+                None,
+                REFUSED,
+            ),
+            (
+                409,
+                r#"{"message":"SECRET prefix","type":"prompt_budget_exceeded","code":null}"#,
+                "server_error",
+                None,
+                REFUSED,
+            ),
+            (
+                401,
+                r#"{"message":"SECRET proof","type":"authentication_error","code":null}"#,
+                "server_error",
+                None,
+                REFUSED,
+            ),
+            // A type no rule names is not a code, and neither is what a
+            // gateway might say in `code`.
+            (
+                503,
+                r#"{"message":"busy","type":"some_new_type","code":"some_code"}"#,
+                "server_error",
+                None,
+                "busy",
+            ),
+        ] {
+            let (_mock, core, _dir) = core_for(MockConfig {
+                chat: ChatBehavior::Refusal(status, error),
+                ..MockConfig::default()
+            });
+            with_account(&core);
+            let key = armed(&core);
+            let core = Arc::new(core);
+            assert_refusal(&core, &key, MODEL, (status, error), (kind, code, said));
+            for row in completion_rows(&core) {
+                let detail = core
+                    .runtime()
+                    .block_on(core.request_detail(row.id.clone()))
+                    .expect("detail")
+                    .expect("a recorded row");
+                let recorded = String::from_utf8(detail.response_body.unwrap_or_default());
+                let kind =
+                    serde_json::from_str::<serde_json::Value>(error).unwrap()["type"].clone();
+                assert!(
+                    recorded.unwrap().contains(kind.as_str().unwrap()),
+                    "the Record keeps {error}"
+                );
+            }
+        }
+    });
+}
+
+/// **An external server's own code reaches the caller**, on either transport:
+/// where it is a code, and is not that server refusing this machine's key,
+/// which the caller would read as its own refused.
+#[test]
+fn an_external_refusal_carries_its_servers_code() {
+    run(|| {
+        for (status, error, kind, code) in [
+            (
+                400,
+                r#"{"message":"m","type":"invalid_request_error","code":"context_length_exceeded"}"#,
+                "invalid_request_error",
+                Some("context_length_exceeded"),
+            ),
+            (
+                400,
+                r#"{"message":"m","type":"exceed_context_size_error","code":400}"#,
+                "invalid_request_error",
+                Some("context_length_exceeded"),
+            ),
+            (
+                429,
+                r#"{"message":"m","type":"tokens","code":"rate_limit_exceeded"}"#,
+                "rate_limit_error",
+                Some("rate_limit_exceeded"),
+            ),
+            (
+                429,
+                r#"{"message":"m","type":"insufficient_quota","code":"insufficient_quota"}"#,
+                "insufficient_quota",
+                Some("insufficient_quota"),
+            ),
+            (
+                401,
+                r#"{"message":"m","type":"invalid_request_error","code":"invalid_api_key"}"#,
+                "server_error",
+                None,
+            ),
+            (
+                400,
+                r#"{"message":"m","code":"invalid_api_key"}"#,
+                "invalid_request_error",
+                None,
+            ),
+            (
+                400,
+                r#"{"message":"m","code":"not a code"}"#,
+                "invalid_request_error",
+                None,
+            ),
+            (
+                400,
+                r#"{"message":"m","code":""}"#,
+                "invalid_request_error",
+                None,
+            ),
+            (
+                500,
+                r#"{"message":"m","type":"server_error"}"#,
+                "server_error",
+                None,
+            ),
+        ] {
+            let (mock, core, _dir) = core_for(MockConfig {
+                chat: ChatBehavior::Refusal(status, error),
+                ..MockConfig::default()
+            });
+            let key = external_key(&core, &mock);
+            let core = Arc::new(core);
+            let model = format!("{MODEL}@acme");
+            assert_refusal(&core, &key, &model, (status, error), (kind, code, "m"));
+        }
+    });
+}
+
 /// Every row a refusal before sending must be: one per ask, attached to no
 /// transport and no credential, saying it was refused before anything left.
 #[track_caller]

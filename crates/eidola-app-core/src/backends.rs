@@ -1695,6 +1695,7 @@ impl Inner {
                              if yours doesn't",
                             status.as_u16()
                         ),
+                        code: None,
                     });
                 }
                 let parsed: OpenAiModelList =

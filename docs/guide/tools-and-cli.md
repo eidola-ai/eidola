@@ -50,6 +50,10 @@ Each of Eidola's hosted models renders a conversation in its own prompt format, 
 - Continuing a final assistant message (`continue_final_message`) on a model whose answers cannot be continued exactly. Of Eidola's hosted models, MiMo and DeepSeek continue one. On DeepSeek, send the `reasoning_effort` or `enable_thinking` the answer began with: the setting still chooses how the continued message is rendered.
 - `enable_thinking: false` beside a `reasoning_effort` other than `none`, or `enable_thinking: true` beside `none`, and turning reasoning off while continuing a message's reasoning. One of the two would not apply.
 
+### Errors from a model's server
+
+When a model's server refuses a request, the proxy answers with the server's status and an OpenAI-style error. `code` names a problem with the request itself, such as `context_length_exceeded` when a conversation no longer fits the model, so a tool can shorten it and try again. It is `null` when the server gave no code, and when the refusal concerns something the proxy handles for the tool, such as paying for the request or the backend's own API key.
+
 ### Reasoning effort
 
 Eidola's hosted models reason before they answer at a level you can set per request with OpenAI's `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high` or `xhigh`), or switch on and off with `enable_thinking` (also read from vLLM's `chat_template_kwargs: {"enable_thinking": …}`). Without either, a model reasons at its own default. Each level runs at the model's nearest level at or above it, so a request never reasons less than it asked for:

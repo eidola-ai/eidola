@@ -2769,7 +2769,10 @@ impl ToolPolicy {
 /// could not render them (llama.cpp with `--jinja`). An upstream that failed
 /// for any other reason fails the turn as it is, and leaves the model armed.
 fn rejects_tools_field(err: &AppError) -> bool {
-    let AppError::Server { status, message } = err else {
+    let AppError::Server {
+        status, message, ..
+    } = err
+    else {
         return false;
     };
     if !matches!(status, 400 | 422 | 500 | 501) {
@@ -4705,6 +4708,7 @@ impl Inner {
                 None => AppError::Server {
                     status: status.as_u16(),
                     message: parse_server_error_message(&text),
+                    code: None,
                 },
             });
         }
@@ -18967,6 +18971,7 @@ impl TurnPrep {
         Some(AppError::Server {
             status: status.as_u16(),
             message: parse_server_error_message(text),
+            code: None,
         })
     }
 
@@ -19989,6 +19994,7 @@ async fn recover_refund(
                 "refund recovery failed: {}",
                 parse_server_error_message(&body_text)
             ),
+            code: None,
         });
     }
 
@@ -25159,6 +25165,7 @@ fn check_status(status: http::StatusCode, body: &str) -> Result<(), AppError> {
     Err(AppError::Server {
         status: status.as_u16(),
         message: parse_server_error_message(body),
+        code: None,
     })
 }
 
@@ -26004,6 +26011,7 @@ mod tests {
         AppError::Server {
             status,
             message: message.to_string(),
+            code: None,
         }
     }
 

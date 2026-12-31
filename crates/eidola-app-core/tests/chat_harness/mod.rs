@@ -332,6 +332,9 @@ pub enum ChatBehavior {
     /// credential is spent and the only copy of its refund may be in this body,
     /// because the server's own persistence of the token is best-effort.
     Non2xxWithRefund(u16),
+    /// A non-2xx whose `error` object is this JSON, verbatim, with the refund
+    /// a billed one carries.
+    Refusal(u16, &'static str),
     /// [`ChatBehavior::Non2xxWithRefund`] whose body stops after its JSON
     /// document: the `Content-Length` promises the padding a gateway adds,
     /// and the connection closes before it arrives. The refund is whole in
@@ -3451,6 +3454,11 @@ async fn handle_chat(
         ChatBehavior::Non2xxWithRefund(status) => {
             let body: serde_json::Value =
                 serde_json::from_str(&error_body("stream start failed")).expect("error body");
+            write_with_refunds(stream, status, body, full_refunds()).await
+        }
+        ChatBehavior::Refusal(status, error) => {
+            let error: serde_json::Value = serde_json::from_str(error).expect("an error object");
+            let body = serde_json::json!({ "error": error });
             write_with_refunds(stream, status, body, full_refunds()).await
         }
         ChatBehavior::Non2xxWithRefundCutShort(status) => {

@@ -150,9 +150,9 @@ pub fn parts_in(error: &AppError, tag: &str) -> ErrorCopy {
         }
         #[cfg(target_family = "wasm")]
         AppError::NoTransport => plain(msg_in::error_no_transport(tag)),
-        AppError::Server { status, message } => {
-            detailed(msg_in::error_server(tag, status.to_string()), message)
-        }
+        AppError::Server {
+            status, message, ..
+        } => detailed(msg_in::error_server(tag, status.to_string()), message),
         AppError::Credential { message } => detailed(msg_in::error_credential(tag), message),
         // The server's issuer key failed a check this client makes for
         // itself. Worded as what the reader needs: they were protected,
