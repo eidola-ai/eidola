@@ -18,6 +18,10 @@
 #![allow(dead_code)]
 
 pub mod compiled;
+#[path = "../support/memlock.rs"]
+mod memlock;
+
+pub use memlock::memlock_guard;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -62,24 +66,6 @@ impl TestRng {
             .map(|_| u32::try_from(self.below(u64::from(VOCAB))).unwrap())
             .collect()
     }
-}
-
-/// Raises the soft memory-lock limit for the reference executor's host-tier pools and
-/// serializes the tests that build them.
-pub fn memlock_guard() -> std::sync::MutexGuard<'static, ()> {
-    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let l = getrlimit(Resource::Memlock);
-    if l.current.is_some() && l.current != l.maximum {
-        let _ = setrlimit(
-            Resource::Memlock,
-            Rlimit {
-                current: l.maximum,
-                maximum: l.maximum,
-            },
-        );
-    }
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub fn salt(n: u8) -> Lineage {

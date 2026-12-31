@@ -9,9 +9,9 @@ use super::abi::{
 };
 use super::kernels::moe_groups_grid;
 use super::kernels::{NARROW_ROWS, NARROW_TILE_N, SKINNY_ROWS, SKINNY_STAGE_K};
-use crate::mimo::gemm::{BF16_SWAP_ROWS, GemmArgs, GemmKind};
-use crate::mimo::gemm_grouped::Group;
-use crate::mimo::tma::{TmaL2, TmaSpec, TmaSwizzle, TmaType};
+use crate::cutlass::gemm::{BF16_SWAP_ROWS, GemmArgs, GemmKind};
+use crate::cutlass::grouped::Group;
+use crate::cutlass::tma::{TmaL2, TmaSpec, TmaSwizzle, TmaType};
 use crate::qwen::abi::LinearParams;
 use crate::{CudaError, Result};
 
@@ -209,7 +209,7 @@ impl ExpertGemm {
 /// (i32), each pair's row in the experts' row space at `row_of` (i32), and each
 /// expert's end row at `ends` (256 i32, the psum layout: a run starts at the previous
 /// end rounded up to [`EXPERT_ROW_ALIGN`]), every run within `m_pad` rows. `scratch`
-/// holds `mimo::engine_ops::PERMUTE_SCRATCH_WORDS` words.
+/// holds `permute::PERMUTE_SCRATCH_WORDS` words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PermuteArgs {
     pub ends: u64,

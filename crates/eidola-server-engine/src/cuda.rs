@@ -47,32 +47,6 @@ fn refused(e: eidola_engine_cuda::CudaError) -> BootError {
 /// enabled (branch, regeneration, continuation: `eidola-engine`'s KV design).
 const RETENTION_POINTS: u64 = 3;
 
-/// Derives the executor's per-group KV block counts from `kv_device_bytes`.
-///
-/// `spec` is the executor's own [`ModelSpec`] (from [`CudaExecutor::preflight`]); only its
-/// group shapes are read, and `hidden` (the model's hidden size, the width of a drafter
-/// block's boundary tap). With `B` the block size and, for a sliding group of window `W`,
-/// `R = ceil((W - 1) / B) + 1` (the core's bound on one window's blocks):
-///
-/// * each **sliding** group gets `1 + max_seqs × ((1 + P) × R + 1) + ceil(max_batched_tokens / B)`
-///   blocks: the null block; per seated sequence its live window, the partly filled block
-///   after it, and `P` retained windows (`P` = 3 with the prefix cache, else 0); and the
-///   positions one step adds. So sliding blocks never run out while the global pool still
-///   has room, and the global pool is the one that bounds concurrency and context. The
-///   **drafter** group (MTP depths' KV, when drafting) is a sliding window too, and gets the
-///   same count by the same rule;
-/// * each **global** group gets what is left, `floor((kv_device_bytes − sliding bytes) /
-///   global block bytes) − 1`, and must hold at least one `MAX_MODEL_LEN` sequence plus the
-///   null block.
-///
-/// Every pool also holds one pad block past the counts given here (the executor's
-/// `GroupGeometry::pad_block`, where padding rows of a replayed decode graph write), so
-/// the bytes charged to the budget are one block more per group than the count. Block
-/// bytes are the executor's own (`GroupGeometry::block_bytes`). The rule reads only
-/// measured values, never the device, so the same configuration derives the same counts
-/// on every node. Its least accepted budget is
-/// `eidola_common::engine_deployment::cuda_kv_min_bytes`, the sizing aid's; the two are
-/// kept equal by a test here.
 /// The executor's bytes per block of group `g` (`GroupGeometry::block_bytes`: BF16 K and
 /// V of every layer, and a drafter block's boundary tap of `hidden` f32 per depth).
 fn group_block_bytes(g: &KvGroupSpec, sizing: &Sizing, hidden: u32) -> Result<u64, BootError> {
@@ -149,6 +123,32 @@ pub fn derive_host_blocks(
     Ok(host)
 }
 
+/// Derives the executor's per-group KV block counts from `kv_device_bytes`.
+///
+/// `spec` is the executor's own [`ModelSpec`] (from [`CudaExecutor::preflight`]); only its
+/// group shapes are read, and `hidden` (the model's hidden size, the width of a drafter
+/// block's boundary tap). With `B` the block size and, for a sliding group of window `W`,
+/// `R = ceil((W - 1) / B) + 1` (the core's bound on one window's blocks):
+///
+/// * each **sliding** group gets `1 + max_seqs × ((1 + P) × R + 1) + ceil(max_batched_tokens / B)`
+///   blocks: the null block; per seated sequence its live window, the partly filled block
+///   after it, and `P` retained windows (`P` = 3 with the prefix cache, else 0); and the
+///   positions one step adds. So sliding blocks never run out while the global pool still
+///   has room, and the global pool is the one that bounds concurrency and context. The
+///   **drafter** group (MTP depths' KV, when drafting) is a sliding window too, and gets the
+///   same count by the same rule;
+/// * each **global** group gets what is left, `floor((kv_device_bytes − sliding bytes) /
+///   global block bytes) − 1`, and must hold at least one `MAX_MODEL_LEN` sequence plus the
+///   null block.
+///
+/// Every pool also holds one pad block past the counts given here (the executor's
+/// `GroupGeometry::pad_block`, where padding rows of a replayed decode graph write), so
+/// the bytes charged to the budget are one block more per group than the count. Block
+/// bytes are the executor's own (`GroupGeometry::block_bytes`). The rule reads only
+/// measured values, never the device, so the same configuration derives the same counts
+/// on every node. Its least accepted budget is
+/// `eidola_common::engine_deployment::cuda_kv_min_bytes`, the sizing aid's; the two are
+/// kept equal by a test here.
 pub fn derive_kv_blocks(
     spec: &ModelSpec,
     hidden: u32,
@@ -880,7 +880,7 @@ pub fn qwen4_scratch_bound(
     config: &Qwen4CudaExecutorConfig,
     sm_count: u32,
 ) -> Result<ScratchBound, BootError> {
-    let workspace = eidola_engine_cuda::mimo::gemm_grouped::workspace_bytes(sm_count);
+    let workspace = eidola_engine_cuda::cutlass::grouped::workspace_bytes(sm_count);
     scratch_bound(
         qwen4,
         config,
@@ -910,7 +910,7 @@ pub fn open_qwen4(
     ordinal: usize,
     dir: &KernelDir,
     profile: QwenProfile,
-) -> Result<eidola_engine_cuda::qwen::cuda::CudaDevice, String> {
+) -> Result<eidola_engine_cuda::qwen4::cuda::CudaDevice, String> {
     eidola_engine_cuda::qwen4::cuda::open_profile(ordinal, dir, profile).map_err(|e| e.to_string())
 }
 
@@ -2203,7 +2203,7 @@ mod tests {
     #[test]
     fn the_shared_qwen4_scratch_bounds_the_executors() {
         use eidola_common::engine_deployment::sparse_moe_step_scratch_bytes;
-        let ws = |sms| eidola_engine_cuda::mimo::gemm_grouped::workspace_bytes(sms) as usize;
+        let ws = |sms| eidola_engine_cuda::cutlass::grouped::workspace_bytes(sms) as usize;
         for config in [qwen4_released(), qwen4_tiny()] {
             let dims = qwen4_dims(&config);
             for block in [4u32, 16, 64] {
@@ -2293,7 +2293,7 @@ mod tests {
     #[test]
     fn qwen4_step_tokens_cost_little_scratch() {
         let config = qwen4_released();
-        let ws = eidola_engine_cuda::mimo::gemm_grouped::workspace_bytes(148) as usize;
+        let ws = eidola_engine_cuda::cutlass::grouped::workspace_bytes(148) as usize;
         let bound = |step: u32, draft: u32, profile: QwenProfile| {
             let sizing = Sizing {
                 kv_block_size: 16,
@@ -2350,15 +2350,15 @@ mod tests {
             SPARSE_MOE_EXPERT_BLOCK_ROWS, SPARSE_MOE_LIST_SPLIT_KEYS, SPARSE_MOE_PLACEMENT_EXPERTS,
         };
         assert_eq!(
-            eidola_engine_cuda::mimo::support::EXPERTS as u64,
+            eidola_engine_cuda::permute::PERMUTE_GROUPS as u64,
             SPARSE_MOE_PLACEMENT_EXPERTS
         );
         assert_eq!(
-            eidola_engine_cuda::mimo::engine_ops::EXPERT_BLOCK_ROWS as u64,
+            eidola_engine_cuda::permute::EXPERT_BLOCK_ROWS as u64,
             SPARSE_MOE_EXPERT_BLOCK_ROWS
         );
         assert_eq!(
-            u64::from(eidola_engine_cuda::fa2_d256::LIST_SPLIT_KEYS),
+            u64::from(eidola_engine_cuda::fa2::d256::LIST_SPLIT_KEYS),
             SPARSE_MOE_LIST_SPLIT_KEYS
         );
     }

@@ -800,7 +800,7 @@ fn graphs_and_eager_agree_with_drafting() {
             match path {
                 DecodePath::Eager => assert_eq!(after.eager, before.eager + 1),
                 DecodePath::Direct => assert_eq!(after.direct, before.direct + 1),
-                DecodePath::Replay => assert_eq!(after.replayed, before.replayed + 1),
+                DecodePath::Replay => assert_eq!(after.replay, before.replay + 1),
             }
             for (i, &slot) in slots.iter().enumerate() {
                 let row = out.row(i);
@@ -849,7 +849,7 @@ fn graphs_and_eager_agree_with_drafting() {
         }
         println!("graphs {graphs:?}: {:?}", r.ex().decode_stats());
         if graphs == CudaGraphs::On {
-            assert!(r.ex().decode_stats().replayed > 0, "some steps replayed");
+            assert!(r.ex().decode_stats().replay > 0, "some steps replayed");
         }
         outs.push(r.outputs);
     }

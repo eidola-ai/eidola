@@ -38,7 +38,7 @@ fn qwen_fast_profile_is_invariant() {
 
 /// Both profiles on the fixture with 256-wide heads (the fast profile's attention kernels
 /// are compiled for them).
-fn run(dir: &str) {
+fn run(dir: &std::path::Path) {
     let mut failed = Vec::new();
     let mut books = Vec::new();
     for profile in [QwenProfile::Fast, QwenProfile::Exact] {

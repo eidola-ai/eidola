@@ -17,28 +17,18 @@ mod qwen4_common;
 
 use eidola_engine_cuda::KernelDir;
 use eidola_engine_cuda::qwen::QwenProfile;
-use eidola_engine_cuda::qwen::cuda::CudaDevice;
+use eidola_engine_cuda::qwen4::cuda::CudaDevice;
 use eidola_engine_cuda::qwen4::executor::DecodePath;
 use qwen4_common::{fast, hybrid, scenarios};
 
-fn device(dir: &str) -> CudaDevice {
+fn device(dir: &std::path::Path) -> CudaDevice {
     eidola_engine_cuda::qwen4::cuda::open_profile(0, &KernelDir::new(dir), QwenProfile::Fast)
         .expect("the device")
 }
 
 #[test]
 fn qwen4_fast_invariance_on_the_device() {
-    if !eidola_engine_cuda::Gpu::available() {
-        eprintln!(
-            "SKIPPED qwen4_fast_invariance_on_the_device: no CUDA device on this machine (a \
-             GPU session runs it)"
-        );
-        return;
-    }
-    let Ok(dir) = std::env::var("EIDOLA_ENGINE_KERNELS_DIR") else {
-        eprintln!(
-            "SKIPPED qwen4_fast_invariance_on_the_device: EIDOLA_ENGINE_KERNELS_DIR is not set"
-        );
+    let Some(dir) = qwen4_common::device_kernels("qwen4_fast_invariance_on_the_device") else {
         return;
     };
     let make = || device(&dir);
@@ -87,15 +77,7 @@ fn qwen4_fast_invariance_on_the_device() {
 
 #[test]
 fn qwen4_span_hybrid_on_the_device() {
-    if !eidola_engine_cuda::Gpu::available() {
-        eprintln!(
-            "SKIPPED qwen4_span_hybrid_on_the_device: no CUDA device on this machine (a GPU \
-             session runs it)"
-        );
-        return;
-    }
-    let Ok(dir) = std::env::var("EIDOLA_ENGINE_KERNELS_DIR") else {
-        eprintln!("SKIPPED qwen4_span_hybrid_on_the_device: EIDOLA_ENGINE_KERNELS_DIR is not set");
+    let Some(dir) = qwen4_common::device_kernels("qwen4_span_hybrid_on_the_device") else {
         return;
     };
     let make = || device(&dir);

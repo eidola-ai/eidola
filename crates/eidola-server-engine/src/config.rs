@@ -57,7 +57,7 @@ pub enum ExecutorConfig {
         /// budgets to the model's devices ([`crate::device_budgets`]).
         kv_device_bytes: DeviceBudgets,
         /// Whether decode steps replay captured graphs.
-        graphs: eidola_engine_cuda::mimo::CudaGraphs,
+        graphs: eidola_common::engine_deployment::CudaGraphs,
         /// Whether the GPUs must be in confidential-computing mode before the device opens
         /// (`crate::gpu_cc`).
         gpu_cc: GpuCc,
@@ -159,14 +159,7 @@ impl Config {
             } => ExecutorConfig::Cuda {
                 kernels_dir: PathBuf::from(kernels_dir),
                 kv_device_bytes,
-                graphs: match graphs {
-                    eidola_common::engine_deployment::CudaGraphs::On => {
-                        eidola_engine_cuda::mimo::CudaGraphs::On
-                    }
-                    eidola_common::engine_deployment::CudaGraphs::Off => {
-                        eidola_engine_cuda::mimo::CudaGraphs::Off
-                    }
-                },
+                graphs,
                 gpu_cc,
             },
             #[cfg(not(feature = "cuda"))]

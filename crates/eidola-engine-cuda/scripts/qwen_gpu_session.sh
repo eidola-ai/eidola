@@ -28,17 +28,16 @@
 #   under $OUT/ncu.
 #
 # Expected: build 25 to 35 minutes on 20 vCPUs; the device steps 1 to 15
-# minutes each (estimates). See qwen_session_lib.sh.
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/qwen_session_lib.sh"
+# minutes each (estimates). See gpu_session_lib.sh.
+WORK="${WORK:-$HOME/eidola-qwen}"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gpu_session_lib.sh"
 
 qwen_kernels() { device_tests qwen_ops; }
 qwen_host() { device_tests qwen_kernels_host qwen_host; }
 qwen_tiny() { device_tests qwen_tiny; }
 qwen_fast() { device_tests qwen_fast; }
 regressions() {
-    device_tests smoke sampler kv_cipher mimo_gemm mimo_moe_gemm mimo_attention mimo_kv \
-        mimo_copy_rows mimo_qkv_rope_kv mimo_quant_ops mimo_moe_ops mimo_preconditions \
-        deepseek_ops deepseek_gemm_ref deepseek_attention deepseek_index deepseek_tiny
+    device_tests smoke $MIMO_SUITES $DEEPSEEK_SUITES
 }
 
 qwen_bench() {
@@ -55,13 +54,13 @@ qwen_profile() {
     local ncu
     ncu="$(command -v ncu || ls /usr/local/cuda*/bin/ncu 2>/dev/null | head -1 || true)"
     if [ -z "$ncu" ]; then
-        x sudo apt-get install -y nsight-compute || die "no ncu, and nsight-compute did not install"
+        as_root apt-get install -y nsight-compute || die "no ncu, and nsight-compute did not install"
         ncu="$(command -v ncu || ls /opt/nvidia/nsight-compute/*/ncu 2>/dev/null | head -1)"
     fi
     mkdir -p "$OUT/ncu"
     local bin
     bin="$CARGO_TARGET_DIR/release/examples/qwen_kernel_bench"
-    x sudo "$ncu" --set full --launch-count 40 -o "$OUT/ncu/qwen_kernels" -f "$bin" "$KERNELS" --quick
+    as_root "$ncu" --set full --launch-count 40 -o "$OUT/ncu/qwen_kernels" -f "$bin" "$KERNELS" --quick
 }
 
 main "facts setup build kernels_build kernels qwen_kernels qwen_host qwen_tiny qwen_fast regressions qwen_bench summary" \

@@ -1,5 +1,8 @@
 //! Device smoke tests. They need a CC 10.x GPU and a kernel build output
-//! (`EIDOLA_ENGINE_KERNELS_DIR`); without either they print why and pass.
+//! (`EIDOLA_ENGINE_KERNELS_DIR`); without either they are skipped (`support/device.rs`).
+
+#[path = "support/device.rs"]
+mod device;
 
 use eidola_engine_cuda::KernelDir;
 use eidola_engine_cuda::ops::RmsNorm;
@@ -7,16 +10,13 @@ use eidola_engine_cuda::{Gpu, ImageArch, ImageSource, KernelModule, bf16};
 use eidola_engine_kernels::Manifest;
 
 fn setup() -> Option<(Gpu, KernelDir)> {
-    let Some(dir) = std::env::var_os("EIDOLA_ENGINE_KERNELS_DIR") else {
-        eprintln!("skipping: EIDOLA_ENGINE_KERNELS_DIR is not set");
-        return None;
-    };
-    if !Gpu::available() {
-        eprintln!("skipping: no CUDA device");
+    let test = device::this_test();
+    let dir = device::kernels(&test, Gpu::available())?;
+    let gpu = Gpu::open(0).expect("open device 0");
+    if gpu.image_arch().is_none() {
+        device::skip(&test, "no kernel image for this device's architecture");
         return None;
     }
-    let gpu = Gpu::open(0).expect("open device 0");
-    gpu.image_arch()?;
     Some((gpu, KernelDir::new(dir)))
 }
 
@@ -193,8 +193,8 @@ fn check_rmsnorm(out: &[u16], x: &[u16], w: &[u16], rows: usize, hidden: usize) 
 #[test]
 fn launches_from_another_thread() {
     use eidola_engine::executor::Maintenance;
+    use eidola_engine_cuda::cutlass::gemm::{Gemm, GemmArgs, GemmKind};
     use eidola_engine_cuda::launch::dptr;
-    use eidola_engine_cuda::mimo::gemm::{Gemm, GemmArgs, GemmKind};
     use eidola_engine_cuda::mimo::kv::{GroupGeometry, KvLayout, KvStore};
 
     let Some((gpu, dir)) = setup() else { return };

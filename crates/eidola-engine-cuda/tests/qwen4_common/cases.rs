@@ -24,7 +24,7 @@ use eidola_engine_model::rounding::{bf16_round, exp32, pinned_sum, sigmoid32, si
 use eidola_engine_model::tensor::{Matrix, dot};
 
 use eidola_engine_cuda::deltanet::{DnRecParams, DnSeq};
-use eidola_engine_cuda::mimo::engine_ops::expert_placement;
+use eidola_engine_cuda::permute::expert_placement;
 use eidola_engine_cuda::qwen::abi::CopyGroup;
 
 use super::*;

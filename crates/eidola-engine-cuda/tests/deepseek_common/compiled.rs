@@ -7,9 +7,10 @@
 //! fills, the wrappers' preconditions, the grids and the C++ a GPU compiles; what is
 //! left to a device is the entry points' thread placement and what the compiler emits.
 
+#[path = "../support/host_bodies.rs"]
+mod host_bodies;
+
 use std::any::Any;
-use std::path::PathBuf;
-use std::process::Command;
 use std::sync::Arc;
 
 use eidola_engine::kv_cipher::KvNonce;
@@ -24,47 +25,7 @@ use eidola_engine_cuda::{CudaError, Result};
 
 /// The compiled bodies, or `None` (after saying why) without a C++ compiler.
 pub fn library() -> Option<Arc<libloading::Library>> {
-    let cxx = std::env::var("CXX").unwrap_or_else(|_| "c++".into());
-    if Command::new(&cxx).arg("--version").output().is_err() {
-        eprintln!("ds_launch_host: no C++ compiler ({cxx}); the compiled-kernel run did not run");
-        return None;
-    }
-    let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    // One build per test process: tests of one binary share the file.
-    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "libds_launch_host-{}.{}",
-        std::process::id(),
-        std::env::consts::DLL_EXTENSION
-    ));
-    static BUILD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = BUILD.lock().unwrap_or_else(|e| e.into_inner());
-    if !out.exists() {
-        let status = Command::new(&cxx)
-            // No contraction, as the device build.
-            .args([
-                "-std=c++17",
-                "-O2",
-                "-ffp-contract=off",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-shared",
-                "-fPIC",
-            ])
-            .arg("-I")
-            .arg(crate_dir.join("../eidola-engine-kernels/csrc"))
-            .arg(crate_dir.join("oracle/ds_launch_host.cc"))
-            .arg("-o")
-            .arg(&out)
-            .status()
-            .expect("run the C++ compiler");
-        assert!(status.success(), "{cxx} failed on oracle/ds_launch_host.cc");
-    }
-    // SAFETY: a library this test just built from the crate's own source; it has no
-    // initialisers.
-    Some(Arc::new(
-        unsafe { libloading::Library::new(&out) }.expect("load the kernel bodies"),
-    ))
+    host_bodies::library(&["ds_launch_host.cc"], &[])
 }
 
 /// Host memory with the compiled kernel bodies.

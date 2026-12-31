@@ -253,13 +253,32 @@ pub struct CacheConfig {
     pub max_age_secs: u64,
 }
 
-/// Whether the CUDA executor replays captured graphs for decode steps.
+/// Whether the CUDA executors replay captured graphs for decode steps: their kill switch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CudaGraphs {
-    /// Every step runs eagerly.
+    /// Every step runs eagerly; nothing is captured.
     Off,
-    /// Pure-decode steps replay graphs captured at boot.
+    /// Decode graphs are captured at boot, one per rung, and every pure-decode step that
+    /// fits a rung replays one.
     On,
+}
+
+impl CudaGraphs {
+    /// The configuration spelling: exactly `on` or `off`; anything else is refused.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "on" => Ok(CudaGraphs::On),
+            "off" => Ok(CudaGraphs::Off),
+            _ => Err("expected `on` or `off`".into()),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CudaGraphs::On => "on",
+            CudaGraphs::Off => "off",
+        }
+    }
 }
 
 /// Whether the CUDA executor's node requires its GPUs in confidential-computing
@@ -519,16 +538,8 @@ pub fn parse_measured(
                     n(env::KERNELS_DIR)
                 )));
             }
-            let graphs = match get(env::CUDA_GRAPHS)?.as_str() {
-                "on" => CudaGraphs::On,
-                "off" => CudaGraphs::Off,
-                _ => {
-                    return Err(ConfigError(format!(
-                        "{}: expected `on` or `off`",
-                        n(env::CUDA_GRAPHS)
-                    )));
-                }
-            };
+            let graphs = CudaGraphs::parse(&get(env::CUDA_GRAPHS)?)
+                .map_err(|e| ConfigError(format!("{}: {e}", n(env::CUDA_GRAPHS))))?;
             let gpu_cc = match get(env::GPU_CC)?.as_str() {
                 "required" => GpuCc::Required,
                 "not-required" => GpuCc::NotRequired,
@@ -1128,6 +1139,18 @@ pub(super) mod tests {
         );
         cuda.insert(env::MAX_BATCHED_TOKENS, "256".into());
         parse_map(&cuda).expect("64 seats x 4 slots are 256");
+    }
+
+    #[test]
+    fn the_graphs_switch_parses_exactly_on_and_off() {
+        assert_eq!(CudaGraphs::parse("on"), Ok(CudaGraphs::On));
+        assert_eq!(CudaGraphs::parse("off"), Ok(CudaGraphs::Off));
+        for bad in ["", "ON", "Off", "true", "1", "on ", " off", "yes", "auto"] {
+            assert!(CudaGraphs::parse(bad).is_err(), "{bad:?}");
+        }
+        for g in [CudaGraphs::On, CudaGraphs::Off] {
+            assert_eq!(CudaGraphs::parse(g.as_str()), Ok(g));
+        }
     }
 
     #[test]

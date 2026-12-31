@@ -70,7 +70,7 @@
 use eidola_engine::sampling::{SamplingParams, Stream};
 use eidola_engine::spec::AttentionKind;
 
-use crate::mimo::attention::{AttnRequest, PassShape, Reduction};
+use crate::fa2::plan::{AttnRequest, PassShape, Reduction};
 use crate::sampler::SampleRow;
 
 /// Which of the target's hidden states every MTP depth conditions on.
@@ -457,7 +457,7 @@ pub(crate) fn plan(rows: &[Row], ctx: &PlanCtx, kv: &dyn KvMap) -> Plan {
             q_start,
             qo_len: last - first + 1,
             pages: (start..lo)
-                .map(|_| crate::mimo::attention::MASKED_PAGE)
+                .map(|_| crate::fa2::plan::MASKED_PAGE)
                 .chain((lo..=last).map(|x| kv.drafter_row(row.slot, x, false)))
                 .collect(),
             kv_start: start,
@@ -614,7 +614,7 @@ pub(crate) fn plan(rows: &[Row], ctx: &PlanCtx, kv: &dyn KvMap) -> Plan {
             let first = group.attention.first_visible(c);
             let kv_start = Reduction::target(group.attention).kv_start(first, bs);
             let mut pages: Vec<u32> = (kv_start / bs..first / bs)
-                .map(|_| crate::mimo::attention::MASKED_PAGE)
+                .map(|_| crate::fa2::plan::MASKED_PAGE)
                 .collect();
             pages.extend(kv.pages(row.slot, g, first / bs..=last / bs));
             requests[g].push(AttnRequest {
@@ -1000,7 +1000,7 @@ pub(crate) fn build(plan: &Plan, ctx: &PlanCtx) -> crate::Result<Built> {
                 page_bound: u32,
                 reduction: Reduction|
      -> crate::Result<PlanSpec> {
-        use crate::mimo::attention::{HostPlan, PassCaps};
+        use crate::mimo::attention::{host_plan, pass_caps};
         let words = |v: &[i32]| {
             HostArray::Words(
                 v.iter()
@@ -1014,7 +1014,7 @@ pub(crate) fn build(plan: &Plan, ctx: &PlanCtx) -> crate::Result<Built> {
             // launch shape and every array's length are the rung's (a step
             // whose rows are not uniform keeps exact arrays, and so another
             // launch list than any rung's).
-            let caps = PassCaps::new(
+            let caps = pass_caps(
                 reduction,
                 n32(requests.len())?,
                 queries,
@@ -1023,7 +1023,7 @@ pub(crate) fn build(plan: &Plan, ctx: &PlanCtx) -> crate::Result<Built> {
                 page_bound,
                 ctx.max_model_len,
             )?;
-            let h = HostPlan::new(
+            let h = host_plan(
                 requests,
                 group_size,
                 page_size,
@@ -1065,7 +1065,7 @@ pub(crate) fn build(plan: &Plan, ctx: &PlanCtx) -> crate::Result<Built> {
                 arrays: a,
             }]);
         }
-        let h = HostPlan::new(requests, group_size, page_size, reduction, ctx.partial_rows)?;
+        let h = host_plan(requests, group_size, page_size, reduction, ctx.partial_rows)?;
         h.passes()
             .iter()
             .map(|pass| {
@@ -1629,8 +1629,8 @@ pub(crate) unsafe fn run(
     layout: &Layout,
     a: &mut RunArgs<'_>,
 ) -> crate::Result<()> {
+    use crate::fa2::plan::PlanView;
     use crate::launch::dptr;
-    use crate::mimo::attention::PlanView;
     use crate::mimo::engine_ops::CopyArgs;
     use crate::mimo::model::{Indirect, MtpIndirect};
     let s = gpu.stream().clone();
@@ -1840,7 +1840,7 @@ pub(crate) fn pad_row(depths: u32, width: u32) -> Row {
     Row {
         slot: None,
         c: depths,
-        tokens: vec![crate::mimo::graph::PAD_TOKEN],
+        tokens: vec![crate::rungs::PAD_TOKEN],
         k: width,
         sample: true,
         sampling: SamplingParams::greedy(),
@@ -1962,7 +1962,7 @@ pub(crate) fn check_plan(
                     if let Some(&b) = reqs
                         .iter()
                         .flat_map(|r| &r.pages)
-                        .find(|&&b| !ok(b) && b != crate::mimo::attention::MASKED_PAGE)
+                        .find(|&&b| !ok(b) && b != crate::fa2::plan::MASKED_PAGE)
                     {
                         return bad(format!("group {g}: page {b}"));
                     }
@@ -1988,7 +1988,7 @@ pub(crate) fn check_plan(
                     requests
                         .iter()
                         .flat_map(|r| &r.pages)
-                        .find(|&&r| !ok(r) && r != crate::mimo::attention::MASKED_PAGE)
+                        .find(|&&r| !ok(r) && r != crate::fa2::plan::MASKED_PAGE)
                 }) {
                     return bad(format!("drafter row {r}"));
                 }
@@ -2008,36 +2008,6 @@ pub(crate) fn check_plan(
         }
     }
     Ok(())
-}
-
-/// The rungs of drafted decode steps of draft width `width`: like
-/// [`crate::mimo::graph::decode_ladder`] over rows that each cost `1 + width`
-/// tokens (`min(max_seqs, max_tokens / (1 + width))` per bucket).
-pub fn draft_ladder(buckets: &[eidola_engine::spec::Bucket], width: u32) -> Vec<u32> {
-    let rows = |b: &eidola_engine::spec::Bucket| b.max_seqs.min(b.max_tokens / (width + 1));
-    let cap = buckets.last().map_or(0, rows);
-    let mut rungs: Vec<u32> = (0..32)
-        .map(|i| 1u32 << i)
-        .take_while(|&r| r < cap)
-        .collect();
-    rungs.extend(buckets.iter().map(rows).filter(|&r| r > 0));
-    rungs.sort_unstable();
-    rungs.dedup();
-    rungs
-}
-
-/// The drafted ladders an executor of `depths` draft depths captures: the
-/// widths the serving core gives a whole step, `depths` and 0 (every row
-/// without drafts, as a step that ran short of KV is). A narrower uniform
-/// width arises only when every row is trimmed alike near the model length,
-/// and runs eagerly.
-pub fn draft_ladders(buckets: &[eidola_engine::spec::Bucket], depths: u32) -> Vec<(u32, Vec<u32>)> {
-    let mut widths = vec![0, depths];
-    widths.dedup();
-    widths
-        .into_iter()
-        .map(|w| (w, draft_ladder(buckets, w)))
-        .collect()
 }
 
 struct RungGraph {
@@ -2840,17 +2810,17 @@ mod tests {
                 .expect("the row has queries");
             let lo = window.first_visible(run_first).max(depth + 1);
             let start = last + 1 - kv_len;
-            let tile = crate::mimo::attention::KV_TILE;
+            let tile = crate::fa2::plan::KV_TILE;
             assert_eq!((first - start) / tile, (last - start) / tile);
             assert!(
                 start <= lo && start > depth,
                 "depth {depth} row {r}: {start}"
             );
-            assert_eq!((start - depth - 1) % crate::mimo::attention::KV_TILE, 0);
-            assert!(lo - start < crate::mimo::attention::KV_TILE);
+            assert_eq!((start - depth - 1) % crate::fa2::plan::KV_TILE, 0);
+            assert!(lo - start < crate::fa2::plan::KV_TILE);
             // Positions before the window: masked pages, never the pool's.
             let want: Vec<u32> = (start..lo)
-                .map(|_| crate::mimo::attention::MASKED_PAGE)
+                .map(|_| crate::fa2::plan::MASKED_PAGE)
                 .chain((lo..=last).map(|x| kv.drafter_row(row.slot, x, false)))
                 .collect();
             assert_eq!(
@@ -2875,7 +2845,7 @@ mod tests {
         g: usize,
         ctx: &PlanCtx,
     ) {
-        use crate::mimo::attention::{KV_TILE, MASKED_PAGE};
+        use crate::fa2::plan::{KV_TILE, MASKED_PAGE};
         let bs = ctx.block_size;
         let attention = ctx.targets[g].attention;
         let mut next = 0usize;
@@ -3108,60 +3078,6 @@ mod tests {
                 ..
             }
         )));
-    }
-
-    fn bucket(max_seqs: u32, max_tokens: u32) -> eidola_engine::spec::Bucket {
-        eidola_engine::spec::Bucket {
-            max_seqs,
-            max_tokens,
-        }
-    }
-
-    /// Rows of a drafted rung cost `1 + D` tokens each; the rungs are the
-    /// decode ladder's over that row capacity, and the smallest rung holding
-    /// a step pads it by under half.
-    #[test]
-    fn the_drafted_ladder_covers_every_row_count() {
-        assert_eq!(
-            draft_ladder(&[bucket(64, 8192)], 3),
-            vec![1, 2, 4, 8, 16, 32, 64]
-        );
-        assert_eq!(
-            draft_ladder(&[bucket(64, 8192)], 2),
-            vec![1, 2, 4, 8, 16, 32, 64]
-        );
-        // Tokens bound the rows: 100 tokens hold 25 rows of 1 + 3.
-        assert_eq!(
-            draft_ladder(&[bucket(64, 100)], 3),
-            vec![1, 2, 4, 8, 16, 25]
-        );
-        assert_eq!(draft_ladder(&[bucket(64, 3)], 3), Vec::<u32>::new());
-        for depths in 1..=3u32 {
-            for cap in 1..=300u32 {
-                let ladder = draft_ladder(&[bucket(cap, 8192)], depths);
-                assert!(ladder.windows(2).all(|w| w[0] < w[1]));
-                let rows_cap = cap.min(8192 / (depths + 1));
-                assert_eq!(*ladder.last().unwrap(), rows_cap);
-                for rows in 1..=rows_cap {
-                    let rung = *ladder.iter().find(|&&r| r >= rows).unwrap();
-                    if rung.is_power_of_two() && rung > 1 {
-                        assert!(
-                            rows > rung / 2,
-                            "D {depths} cap {cap}: {rows} rows in rung {rung}"
-                        );
-                    }
-                }
-            }
-        }
-        // The widths the serving core gives a whole step.
-        let widths = |depths| -> Vec<u32> {
-            draft_ladders(&[bucket(64, 8192)], depths)
-                .into_iter()
-                .map(|(w, _)| w)
-                .collect()
-        };
-        assert_eq!(widths(3), vec![0, 3]);
-        assert_eq!(widths(1), vec![0, 1]);
     }
 
     /// Every uniform drafted decode step (each row one host token, sampled,

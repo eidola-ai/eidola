@@ -21,8 +21,8 @@
 use eidola_engine::spec::NULL_BLOCK;
 
 use crate::deltanet::DnSeq;
-use crate::fa2_d256::{Fa2Geometry, Fa2Pass, SPLIT_KEYS, fa2_plan, own_passes};
-use crate::mimo::attention::{AttnRequest, PassCaps};
+use crate::fa2::d256::{Fa2Geometry, Fa2Pass, SPLIT_KEYS, fa2_plan, own_passes};
+use crate::fa2::plan::{AttnRequest, PassCaps};
 use crate::sampler::SampleRow;
 use crate::{CudaError, Result};
 
@@ -740,8 +740,8 @@ pub const NULL: u32 = NULL_BLOCK;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fa2_d256::{MAX_TILE, PARTIAL_KEYS, partial_rows, request};
-    use crate::mimo::attention::Reduction;
+    use crate::fa2::d256::{MAX_TILE, PARTIAL_KEYS, partial_rows, request};
+    use crate::fa2::plan::Reduction;
 
     fn geo(fast: bool) -> Geo {
         let g = |page_size| Fa2Geometry {
@@ -920,7 +920,7 @@ mod tests {
     fn fa2_requests_pack_into_a_rungs_reservation() {
         let g = geo(true);
         // A rung of 4 decode rows reaching key 2,200 (five chunks of 512).
-        let caps = PassCaps::with_split_keys(
+        let caps = PassCaps::new(
             Reduction::Split,
             4,
             1,

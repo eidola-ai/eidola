@@ -2,7 +2,7 @@
 //!
 //! A pure-decode step (every row one host token, sampled, no drafts) runs as
 //! one captured graph per rung of a fixed ladder of row counts
-//! ([`decode_ladder`]). The step is padded to its rung; everything it varies
+//! ([`draft_ladder`] at width 0). The step is padded to its rung; everything it varies
 //! is data in one device buffer, the **step table**, filled by one
 //! host-to-device copy before the graph launches ([`DecodeLayout`],
 //! [`pack`]); the launches read it through fixed addresses, with fixed
@@ -25,7 +25,7 @@
 //! replaying it computes what launching that sequence directly computes,
 //! bit for bit. Against the eager (unpadded) path each real row computes the
 //! same bits: attention is batch-invariant (one reduction order per row,
-//! whatever else the step holds: [`crate::mimo::attention`]), the expert layout
+//! whatever else the step holds: [`crate::fa2::plan`]), the expert layout
 //! places each routed row in its expert's run whatever the row count (only
 //! the layout's bound and the run boundaries move with the padding rows),
 //! and the GEMMs reduce each output row in an order that does not depend on
@@ -40,62 +40,17 @@
 use cudarc::driver::{CudaGraph, CudaSlice, sys};
 use eidola_engine::executor::StepInput;
 use eidola_engine::sampling::Stream;
-use eidola_engine::spec::{AttentionKind, Bucket};
+use eidola_engine::spec::AttentionKind;
 
+use crate::fa2::plan::{AttnRequest, PassCaps, PlanView, Reduction};
 use crate::launch::dptr;
-use crate::mimo::attention::{AttnRequest, HostPlan, PassCaps, PlanView, Reduction, SPLIT_KEYS};
+use crate::mimo::attention::{SPLIT_KEYS, host_plan, pass_caps};
 use crate::mimo::kv::KvStore;
 use crate::mimo::model::{GpuModel, Indirect};
+use crate::rungs::PAD_TOKEN;
 use crate::sampler::{STATUS_BAD_TOKEN, STATUS_NON_FINITE, SampleLaunch, SampleRow};
 use crate::{CudaError, Gpu, Result, narrow};
 
-/// Whether decode steps replay captured graphs: the executor's kill switch
-/// (`CudaExecutorConfig::graphs`, the inference node's
-/// `CUDA_GRAPHS`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CudaGraphs {
-    /// Every step runs eagerly; nothing is captured.
-    Off,
-    /// Decode graphs are captured at construction, one per rung, and every
-    /// pure-decode step that fits a rung replays one.
-    On,
-}
-
-impl CudaGraphs {
-    /// The configuration spelling: exactly `on` or `off`; anything else is
-    /// refused.
-    pub fn parse(s: &str) -> std::result::Result<CudaGraphs, String> {
-        match s {
-            "on" => Ok(CudaGraphs::On),
-            "off" => Ok(CudaGraphs::Off),
-            _ => Err("expected `on` or `off`".into()),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CudaGraphs::On => "on",
-            CudaGraphs::Off => "off",
-        }
-    }
-}
-
-/// How the executor runs a decode step that fits a rung. Serving uses
-/// `Replay` with graphs on and `Eager` with them off; the other choices are
-/// for tests and measurement on one executor
-/// (`CudaExecutor::set_decode_path`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DecodePath {
-    /// The eager path, unpadded (every step, as with graphs off).
-    Eager,
-    /// The padded launch sequence, launched directly rather than replayed.
-    Direct,
-    /// The captured graph.
-    Replay,
-}
-
-/// The token a padding row embeds.
-pub const PAD_TOKEN: u32 = 0;
 /// The position a padding row sits at (its RoPE row; its KV slot in the pad
 /// block).
 pub const PAD_POSITION: u32 = 0;
@@ -105,36 +60,6 @@ pub const PAD_POSITION: u32 = 0;
 pub const DECODE_TILE: u32 = 16;
 /// Words per [`SampleRow`] in the step table.
 const SAMPLE_ROW_WORDS: usize = 8;
-
-/// The rungs: powers of two below the largest bucket's row capacity
-/// (`min(max_seqs, max_tokens)`, one host token per decode row), each
-/// configured bucket's row capacity, and that largest capacity itself;
-/// ascending, without repeats.
-///
-/// Powers of two bound the padding at under half the rung, and padding is
-/// cheap where small rungs sit: a decode step is bound by reading weights,
-/// a GEMM's M tile is 128 rows, and padding rows are identical, so together
-/// they route to the same `top_k` experts.
-pub fn decode_ladder(buckets: &[Bucket]) -> Vec<u32> {
-    let rows = |b: &Bucket| b.max_seqs.min(b.max_tokens);
-    let cap = buckets.last().map_or(0, rows);
-    let mut rungs: Vec<u32> = (0..32)
-        .map(|i| 1u32 << i)
-        .take_while(|&r| r < cap)
-        .collect();
-    rungs.extend(buckets.iter().map(rows).filter(|&r| r > 0));
-    rungs.sort_unstable();
-    rungs.dedup();
-    rungs
-}
-
-/// The smallest rung holding `rows` rows (ladder ascending), if any.
-pub fn rung_for(ladder: &[u32], rows: usize) -> Option<usize> {
-    if rows == 0 {
-        return None;
-    }
-    ladder.iter().position(|&r| r as usize >= rows)
-}
 
 /// The rows of a step a decode graph can run, or `None`: every row one host
 /// token, sampled, with no drafts.
@@ -236,7 +161,7 @@ impl DecodeLayout {
         let mut fixed = Vec::with_capacity(groups.len());
         let mut all_caps = Vec::with_capacity(groups.len());
         for g in groups {
-            let caps = PassCaps::new(
+            let caps = pass_caps(
                 g.reduction,
                 rows,
                 1,
@@ -528,7 +453,7 @@ pub fn pack(
                 .map(|i| pad_request(u32::try_from(i).expect("rows is a u32"), slots.pad_block)),
         );
         let caps = &region.caps;
-        let plan = HostPlan::new(
+        let plan = host_plan(
             &padded,
             slots.group_size,
             slots.page_size,
@@ -893,75 +818,10 @@ pub(crate) fn free_memory() -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mimo::attention::{KV_TILE, MASKED_PAGE, PERSISTENT_CTAS};
+    use crate::fa2::plan::{KV_TILE, MASKED_PAGE, PERSISTENT_CTAS};
     use eidola_engine::executor::SeqEntry;
     use eidola_engine::sampling::SamplingParams;
-
-    #[test]
-    fn the_kill_switch_parses_exactly_on_and_off() {
-        assert_eq!(CudaGraphs::parse("on"), Ok(CudaGraphs::On));
-        assert_eq!(CudaGraphs::parse("off"), Ok(CudaGraphs::Off));
-        for bad in ["", "ON", "Off", "true", "1", "on ", " off", "yes", "auto"] {
-            assert!(CudaGraphs::parse(bad).is_err(), "{bad:?}");
-        }
-        for g in [CudaGraphs::On, CudaGraphs::Off] {
-            assert_eq!(CudaGraphs::parse(g.as_str()), Ok(g));
-        }
-    }
-
-    fn bucket(max_seqs: u32, max_tokens: u32) -> Bucket {
-        Bucket {
-            max_seqs,
-            max_tokens,
-        }
-    }
-
-    #[test]
-    fn the_ladder_is_powers_of_two_and_the_buckets() {
-        assert_eq!(
-            decode_ladder(&[bucket(64, 8192)]),
-            vec![1, 2, 4, 8, 16, 32, 64]
-        );
-        assert_eq!(
-            decode_ladder(&[bucket(48, 8192)]),
-            vec![1, 2, 4, 8, 16, 32, 48]
-        );
-        // Rows are bounded by tokens too: one host token per decode row.
-        assert_eq!(decode_ladder(&[bucket(64, 12)]), vec![1, 2, 4, 8, 12]);
-        assert_eq!(
-            decode_ladder(&[bucket(1, 16), bucket(6, 256), bucket(8, 256)]),
-            vec![1, 2, 4, 6, 8]
-        );
-        assert_eq!(decode_ladder(&[bucket(1, 1)]), vec![1]);
-        assert_eq!(decode_ladder(&[]), Vec::<u32>::new());
-    }
-
-    /// Every row count up to the capacity has a rung: the smallest that
-    /// fits, padded by under half past the first rungs.
-    #[test]
-    fn every_row_count_gets_the_smallest_rung() {
-        for cap in 1..=600u32 {
-            let ladder = decode_ladder(&[bucket(cap, 4096)]);
-            assert!(ladder.windows(2).all(|w| w[0] < w[1]), "{ladder:?}");
-            assert_eq!(*ladder.last().unwrap(), cap);
-            for rows in 1..=cap as usize {
-                let rung = ladder[rung_for(&ladder, rows).unwrap()] as usize;
-                assert!(rung >= rows, "cap {cap}: {rows} rows in rung {rung}");
-                // The smallest rung that fits.
-                assert!(
-                    ladder
-                        .iter()
-                        .all(|&r| r as usize >= rung || (r as usize) < rows)
-                );
-                // Padding stays under half the rung past the first rungs.
-                if rung.is_power_of_two() && rung > 1 {
-                    assert!(rows > rung / 2, "cap {cap}: {rows} rows in rung {rung}");
-                }
-            }
-            assert_eq!(rung_for(&ladder, cap as usize + 1), None);
-            assert_eq!(rung_for(&ladder, 0), None);
-        }
-    }
+    use eidola_engine::spec::Bucket;
 
     fn entry(num_tokens: u32, sample: bool, num_drafts: u32) -> SeqEntry {
         SeqEntry {
@@ -978,7 +838,10 @@ mod tests {
     fn step_of(seqs: Vec<SeqEntry>) -> StepInput {
         StepInput {
             kv_keys: Vec::new(),
-            bucket: bucket(8, 64),
+            bucket: Bucket {
+                max_seqs: 8,
+                max_tokens: 64,
+            },
             maintenance: vec![],
             table_updates: vec![],
             seqs,
@@ -1248,7 +1111,7 @@ mod tests {
             // Attention: the real rows' arrays are exactly the unpadded
             // plan's, as a prefix; each padding row reads one position of
             // the pad block, one chunk.
-            let eager = HostPlan::new(
+            let eager = host_plan(
                 &rows.requests[g],
                 s.group_size,
                 s.page_size,

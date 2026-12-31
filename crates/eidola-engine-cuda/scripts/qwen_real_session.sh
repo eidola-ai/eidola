@@ -40,8 +40,9 @@
 # Expected (estimates): fetch 15 to 30 minutes, whole_compare 10 to 20 (the
 # CPU forward and the exact profile's scalar GEMMs), whole_health 10 to 20,
 # whole_generate 5 to 10, whole_bench 20 to 30, golden_gpu 30 to 60, vLLM 40 to
-# 60 with its start-ups. See qwen_session_lib.sh.
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/qwen_session_lib.sh"
+# 60 with its start-ups. See gpu_session_lib.sh.
+WORK="${WORK:-$HOME/eidola-qwen}"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gpu_session_lib.sh"
 
 CKPT="${CKPT:-$WORK/checkpoint}"
 GOLDEN="$REPO/crates/eidola-engine-model/golden/qwen/full_session.sh"

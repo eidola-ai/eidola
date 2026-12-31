@@ -44,7 +44,7 @@
 //! returns, and the next read of the status word reports it.
 //!
 //! **Decode rungs.** A uniform decode step (every row one host token, sampled, every row
-//! drafting alike) is padded to a rung of the ladder ([`crate::mimo::draft::draft_ladders`]):
+//! drafting alike) is padded to a rung of the ladder ([`crate::rungs::draft_ladders`]):
 //! padding rows on the pad slot ([`Qwen4CudaExecutor::pad_slot`]), every list that varies
 //! with the rows' positions padded with inert items to what the rung reserves
 //! ([`plan::RungCaps`]), the tables in the rung's own table. Every launch of such a step is
@@ -97,18 +97,18 @@ use super::device::Qwen4Device;
 use super::gdn_chunk::{self, CHUNK};
 use super::host_times::{HostTimes, IDLE_BETWEEN, Stage};
 use super::weights::{Bf16W, BlockW, DevWeights, LayerW, MixerW};
+use crate::cutlass::gemm::{GemmArgs, GemmKind};
 use crate::deltanet::KEY_DIM;
+use crate::fa2::plan::{PassCaps, Reduction};
 pub use crate::live_state::StateStrategy;
 use crate::live_state::{SlotRec, Src, source};
 use crate::memory::{Alloc, HostAlloc, IdleTimes};
-use crate::mimo::attention::{PassCaps, Reduction};
-use crate::mimo::gemm::{GemmArgs, GemmKind};
-use crate::mimo::graph::PAD_TOKEN;
-pub use crate::mimo::graph::{CudaGraphs, DecodePath};
 use crate::pools::{KvPool, Maintained, Plane, PoolCounts, Pools};
 use crate::qwen::QwenProfile;
 use crate::qwen::abi::{NORM_MAX, ROPE_MAX};
 use crate::rungs::DecodeStats;
+use crate::rungs::PAD_TOKEN;
+pub use crate::rungs::{CudaGraphs, DecodePath};
 use crate::{CudaError, Result, narrow};
 use plan::{DraftRow, DrafterCaps, LANE, ListCaps, Op, Program, Run, RungCaps, TargetCaps};
 use program::{B, Need, Scratch, Words, buf};
@@ -631,7 +631,7 @@ fn rung_caps_of(
     let cap = d.list_cap();
     let list = |rows: u32, page_size: u32| -> Result<ListCaps> {
         let fa2 = if fast {
-            Some(PassCaps::with_split_keys(
+            Some(PassCaps::new(
                 Reduction::Split,
                 rows,
                 1,
@@ -639,8 +639,8 @@ fn rung_caps_of(
                 page_size,
                 cap.div_ceil(page_size),
                 cap,
-                crate::fa2_d256::MAX_TILE,
-                crate::fa2_d256::LIST_SPLIT_KEYS,
+                crate::fa2::d256::MAX_TILE,
+                crate::fa2::d256::LIST_SPLIT_KEYS,
             )?)
         } else {
             None
@@ -1675,7 +1675,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     fn ladder(&self) -> Result<Vec<Rung>> {
         let k = self.cfg.draft_tokens;
         let mut rungs = Vec::new();
-        for (w, rows) in crate::mimo::draft::draft_ladders(&self.cfg.buckets, k) {
+        for (w, rows) in crate::rungs::draft_ladders(&self.cfg.buckets, k) {
             for r in rows {
                 let caps = self.rung_caps(r, w)?;
                 rungs.push(Rung {

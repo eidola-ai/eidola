@@ -122,15 +122,15 @@ pub const ACCEPT_WORK_ROW_BYTES: u64 = 2_064;
 pub const SPARSE_ATTENTION_CHUNK: u64 = 32;
 
 /// Rows of the fast profile's expert blocks (`eidola-engine-cuda`'s
-/// `mimo::engine_ops::EXPERT_BLOCK_ROWS`): its placement rounds each expert's
+/// `permute::EXPERT_BLOCK_ROWS`): its placement rounds each expert's
 /// run of routed pairs to whole blocks.
 pub const SPARSE_MOE_EXPERT_BLOCK_ROWS: u64 = 128;
 
 /// Experts the fast profile's placement pads a block for
-/// (`mimo::support::EXPERTS`), whatever the model routes to.
+/// (`permute::PERMUTE_GROUPS`), whatever the model routes to.
 pub const SPARSE_MOE_PLACEMENT_EXPERTS: u64 = 256;
 
-/// Keys a fast-profile attention split covers (`fa2_d256::LIST_SPLIT_KEYS`):
+/// Keys a fast-profile attention split covers (`fa2::d256::LIST_SPLIT_KEYS`):
 /// a query's selection makes one partial state a split.
 pub const SPARSE_MOE_LIST_SPLIT_KEYS: u64 = 256;
 

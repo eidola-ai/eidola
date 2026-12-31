@@ -1084,7 +1084,7 @@ fn direct_attention_merge_matches_retained_bits() {
         let module = KernelModule::load_from(
             &su.gpu,
             &su.dir,
-            eidola_engine_cuda::fa2_d256::IMAGE,
+            eidola_engine_cuda::fa2::d256::IMAGE,
             ImageSource::Cubin(arch),
         )
         .unwrap();
@@ -1582,7 +1582,7 @@ fn cached_pages_match_retained_bits() {
 
 #[test]
 fn warp_permutation_matches_retained_bits() {
-    use eidola_engine_cuda::mimo::engine_ops::{PERMUTE_SCRATCH_WORDS, permute_grid, psum_rows};
+    use eidola_engine_cuda::permute::{PERMUTE_SCRATCH_WORDS, permute_grid, psum_rows};
     let Some(su) = setup("warp_permutation_matches_retained_bits") else {
         return;
     };
@@ -1675,8 +1675,8 @@ fn warp_permutation_matches_retained_bits() {
 /// CTA scheduling preserves every partial, score and merged output, including tails.
 #[test]
 fn list_attention_schedule_matches_retained_bits() {
-    use eidola_engine_cuda::fa2_d256::{self, Fa2Args, Fa2D256, list_schedule, pass_words};
-    use eidola_engine_cuda::mimo::attention::{
+    use eidola_engine_cuda::fa2::d256::{self, Fa2Args, Fa2D256, list_schedule, pass_words};
+    use eidola_engine_cuda::fa2::plan::{
         AttnLayer, AttnRequest, HostPlan, Partials, PassCaps, Reduction,
     };
     use eidola_engine_cuda::{ImageSource, KernelModule};
@@ -1703,7 +1703,7 @@ fn list_attention_schedule_matches_retained_bits() {
     cases.extend((1..=64).map(|rows| (rows, 257)));
     for &arch in &su.archs {
         let module =
-            KernelModule::load_from(&su.gpu, &su.dir, fa2_d256::IMAGE, ImageSource::Cubin(arch))
+            KernelModule::load_from(&su.gpu, &su.dir, d256::IMAGE, ImageSource::Cubin(arch))
                 .unwrap();
         let attn = Fa2D256::from_module(module).unwrap();
         for &(rows, keys) in &cases {
@@ -1731,8 +1731,8 @@ fn list_attention_schedule_matches_retained_bits() {
                         kv_len: keys,
                     })
                     .collect();
-                let partial_rows = rows * keys.div_ceil(fa2_d256::LIST_SPLIT_KEYS);
-                let caps = PassCaps::with_split_keys(
+                let partial_rows = rows * keys.div_ceil(d256::LIST_SPLIT_KEYS);
+                let caps = PassCaps::new(
                     Reduction::Split,
                     rows,
                     1,
@@ -1741,17 +1741,17 @@ fn list_attention_schedule_matches_retained_bits() {
                     pages,
                     keys,
                     16,
-                    fa2_d256::LIST_SPLIT_KEYS,
+                    d256::LIST_SPLIT_KEYS,
                 )
                 .unwrap();
-                let plan = HostPlan::with_split_keys(
+                let plan = HostPlan::new(
                     &requests,
                     8,
                     page_size,
                     Reduction::Split,
                     partial_rows,
                     16,
-                    fa2_d256::LIST_SPLIT_KEYS,
+                    d256::LIST_SPLIT_KEYS,
                 )
                 .unwrap();
                 assert_eq!(plan.passes().len(), 1);
@@ -1846,10 +1846,10 @@ fn list_attention_schedule_matches_retained_bits() {
 /// guards past the arrays untouched.
 #[test]
 fn shared_list_attention_matches_retained_bits() {
-    use eidola_engine_cuda::fa2_d256::{
+    use eidola_engine_cuda::fa2::d256::{
         self, Fa2Args, Fa2D256, KvStaging, list_schedule, pass_words,
     };
-    use eidola_engine_cuda::mimo::attention::{
+    use eidola_engine_cuda::fa2::plan::{
         AttnLayer, AttnRequest, HostPlan, Partials, PassCaps, Reduction,
     };
     use eidola_engine_cuda::{ImageSource, KernelModule};
@@ -1892,7 +1892,7 @@ fn shared_list_attention_matches_retained_bits() {
     );
     for &arch in &su.archs {
         let module =
-            KernelModule::load_from(&su.gpu, &su.dir, fa2_d256::IMAGE, ImageSource::Cubin(arch))
+            KernelModule::load_from(&su.gpu, &su.dir, d256::IMAGE, ImageSource::Cubin(arch))
                 .unwrap();
         let attn = Fa2D256::from_module(module).unwrap();
         for &(rows, keys, prefix) in &cases {
@@ -1929,8 +1929,8 @@ fn shared_list_attention_matches_retained_bits() {
                         kv_len: kv_len(r),
                     })
                     .collect();
-                let partial_rows = rows * max_keys.div_ceil(fa2_d256::LIST_SPLIT_KEYS);
-                let caps = PassCaps::with_split_keys(
+                let partial_rows = rows * max_keys.div_ceil(d256::LIST_SPLIT_KEYS);
+                let caps = PassCaps::new(
                     Reduction::Split,
                     rows,
                     1,
@@ -1939,17 +1939,17 @@ fn shared_list_attention_matches_retained_bits() {
                     pages,
                     max_keys,
                     16,
-                    fa2_d256::LIST_SPLIT_KEYS,
+                    d256::LIST_SPLIT_KEYS,
                 )
                 .unwrap();
-                let plan = HostPlan::with_split_keys(
+                let plan = HostPlan::new(
                     &requests,
                     8,
                     page_size,
                     Reduction::Split,
                     partial_rows,
                     16,
-                    fa2_d256::LIST_SPLIT_KEYS,
+                    d256::LIST_SPLIT_KEYS,
                 )
                 .unwrap();
                 assert_eq!(plan.passes().len(), 1);
@@ -2262,7 +2262,7 @@ fn chunked_sampler_pick_matches_retained_bits() {
 
 #[test]
 fn fused_placement_quantisation_matches_two_launches() {
-    use eidola_engine_cuda::mimo::engine_ops::PERMUTE_SCRATCH_WORDS;
+    use eidola_engine_cuda::permute::PERMUTE_SCRATCH_WORDS;
     use eidola_engine_cuda::qwen4::abi::{PermuteGatherParams, QuantGatherParams};
     let Some(su) = setup("fused_placement_quantisation_matches_two_launches") else {
         return;

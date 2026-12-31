@@ -1,6 +1,7 @@
 //! Both halves of the released DeepSeek-V4.1 model in one process, shared by the
 //! dev-only examples that run them together (`deepseek_whole`: one GPU, the routed experts
-//! staged; `deepseek_two`: two GPUs, every weight resident).
+//! staged; `deepseek_two`: two GPUs, every weight resident), and the helpers
+//! `deepseek_halves`, which runs one at a time, shares with them.
 //!
 //! A [`Layout`] is the halves' configuration for a few token sequences, each in its own
 //! state slot with its own blocks, every block of it mapped. A [`Seq`] runs one sequence
@@ -48,7 +49,7 @@ pub fn n32(x: usize) -> u32 {
     u32::try_from(x).expect("a count of this run")
 }
 
-/// Positions per KV block, as `deepseek_halves`.
+/// Positions per KV block.
 pub const BLOCK: u32 = 16;
 
 /// The halves' configuration for sequences of at most `positions` positions, one state
@@ -255,26 +256,6 @@ impl Seq<'_> {
         (rows, plan)
     }
 
-    /// Per Engram layer of the config, the table rows of `items`' positions.
-    fn engram_ids(&self, items: &[(Slot, usize)]) -> Result<Vec<Vec<u32>>> {
-        let (Some(e), Some(hasher)) = (&self.l.c.engram, &self.l.hasher) else {
-            return Ok(Vec::new());
-        };
-        let mut out = vec![Vec::new(); e.layers.len()];
-        for (slot, spec) in e.layers.iter().enumerate() {
-            if self.l.shape.engram_layer[slot].is_none() {
-                continue;
-            }
-            for &(_, pos) in items {
-                let lookback = &self.tokens[(pos + 1).saturating_sub(e.max_ngram)..=pos];
-                for row in hasher.rows(spec, lookback, pos) {
-                    out[slot].push(u32::try_from(row).map_err(fail)?);
-                }
-            }
-        }
-        Ok(out)
-    }
-
     /// The decoder half's part of the Engram lookups, gathered from the tables on its
     /// device (as the executor's step gathers them).
     fn gather(&self, n: &HalfNet, ids: &[Vec<u32>], rows: u32) -> Result<ToEncoder> {
@@ -325,7 +306,13 @@ impl Seq<'_> {
         let items: Vec<(Slot, usize)> = plan.items.iter().map(|it| (it.slot, us(it.pos))).collect();
         let tokens: Vec<u32> = items.iter().map(|(_, p)| self.tokens[*p]).collect();
         let (count, width) = (items.len(), self.l.width());
-        let ids = self.engram_ids(&items)?;
+        let ids = engram_ids(
+            &self.l.c,
+            &self.l.shape,
+            self.l.hasher.as_ref(),
+            self.tokens,
+            &items,
+        )?;
         let to_encoder = self.gather(dec, &ids, n32(count))?;
         let gather = began.elapsed().as_secs_f64();
         let at = Instant::now();
@@ -572,8 +559,35 @@ pub fn first_difference(name: &str, got: &[u32], want: &[u32], row: usize) -> Va
     })
 }
 
+/// Per Engram layer of `c`, the table rows of `items`' positions in `tokens`; none for a
+/// layer the halves of `shape` do not hold.
+pub fn engram_ids(
+    c: &DsConfig,
+    shape: &DsShape,
+    hasher: Option<&EngramHasher>,
+    tokens: &[u32],
+    items: &[(Slot, usize)],
+) -> Result<Vec<Vec<u32>>> {
+    let (Some(e), Some(hasher)) = (&c.engram, hasher) else {
+        return Ok(Vec::new());
+    };
+    let mut out = vec![Vec::new(); e.layers.len()];
+    for (slot, spec) in e.layers.iter().enumerate() {
+        if shape.engram_layer[slot].is_none() {
+            continue;
+        }
+        for &(_, pos) in items {
+            let lookback = &tokens[(pos + 1).saturating_sub(e.max_ngram)..=pos];
+            for row in hasher.rows(spec, lookback, pos) {
+                out[slot].push(u32::try_from(row).map_err(fail)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The text and the Engram map's file: the one named, else the checkpoint's pinned
-/// golden, else any of its reference goldens (as `deepseek_halves`).
+/// golden, else any of its reference goldens.
 pub fn golden(dir: &Path) -> PathBuf {
     if let Some(path) = std::env::var_os("EIDOLA_DS_HALVES_GOLDEN") {
         return PathBuf::from(path);

@@ -7,15 +7,22 @@
 #![allow(dead_code)]
 
 pub mod cases;
+#[path = "../support/device.rs"]
+pub mod device;
 pub mod fast;
+#[path = "../support/host_bodies.rs"]
+mod host_bodies;
 pub mod hybrid;
+#[path = "../support/memlock.rs"]
+mod memlock;
 pub mod pair;
 pub mod scenarios;
 
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::process::Command;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+
+pub use memlock::memlock_guard;
 
 use eidola_engine_cuda::deltanet::{DnRecParams, dn_rec_grid};
 use eidola_engine_cuda::launch::dptr;
@@ -576,54 +583,17 @@ pub fn device_part(name: &str) -> bool {
 /// The kernels' bodies compiled for the host, or `None` (after saying why) without a C++
 /// compiler. Built once per test process, always afresh.
 pub fn library() -> Option<Arc<libloading::Library>> {
-    static BUILT: OnceLock<Option<PathBuf>> = OnceLock::new();
-    let out = BUILT
-        .get_or_init(|| {
-            let cxx = std::env::var("CXX").unwrap_or_else(|_| "c++".into());
-            if Command::new(&cxx).arg("--version").output().is_err() {
-                eprintln!("no C++ compiler ({cxx}): the kernel bodies did not run on the host");
-                return None;
-            }
-            let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-                "libqwen4_launch_host-{}-{nanos}.{}",
-                std::process::id(),
-                std::env::consts::DLL_EXTENSION
-            ));
-            let status = Command::new(&cxx)
-                // No contraction, as the device build.
-                .args([
-                    "-std=c++17",
-                    "-O2",
-                    "-ffp-contract=off",
-                    // Bodies view one shared region through several element types.
-                    "-fno-strict-aliasing",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    "-shared",
-                    "-fPIC",
-                ])
-                .arg("-I")
-                .arg(crate_dir.join("../eidola-engine-kernels/csrc"))
-                .arg(crate_dir.join("oracle/qwen4_launch_host.cc"))
-                .arg(crate_dir.join("oracle/qwen_launch_host.cc"))
-                .arg("-o")
-                .arg(&out)
-                .status()
-                .expect("run the C++ compiler");
-            assert!(status.success(), "{cxx} failed on the host bodies");
-            Some(out)
-        })
-        .clone()?;
-    // SAFETY: a library this test process just built from the crate's own source; it has
-    // no initialisers.
-    Some(Arc::new(
-        unsafe { libloading::Library::new(&out) }.expect("load the kernel bodies"),
-    ))
+    host_bodies::library(
+        &["qwen4_launch_host.cc", "qwen_launch_host.cc"],
+        // Bodies view one shared region through several element types.
+        &["-fno-strict-aliasing"],
+    )
+}
+
+/// The kernel directory for device tests, or `None` after saying why a device test does
+/// not run here.
+pub fn device_kernels(test: &str) -> Option<PathBuf> {
+    device::kernels(test, Gpu::available())
 }
 
 type HostFn = unsafe extern "C" fn(*const c_void, u32, u32);
@@ -708,16 +678,12 @@ pub struct Setup {
 }
 
 pub fn setup(test: &str) -> Option<Setup> {
-    if !Gpu::available() {
-        eprintln!("SKIPPED {test}: no CUDA device on this machine (a GPU session runs it)");
-        return None;
-    }
-    let Some(dir) = std::env::var_os("EIDOLA_ENGINE_KERNELS_DIR") else {
-        eprintln!("SKIPPED {test}: EIDOLA_ENGINE_KERNELS_DIR is not set");
+    let dir = device_kernels(test)?;
+    let gpu = Gpu::open(0).expect("open device 0");
+    let Some(exact) = gpu.image_arch() else {
+        device::skip(test, "no kernel image for this device's architecture");
         return None;
     };
-    let gpu = Gpu::open(0).expect("open device 0");
-    let exact = gpu.image_arch()?;
     let mut archs = vec![exact];
     if exact != ImageArch::Sm100f {
         archs.push(ImageArch::Sm100f);
@@ -909,22 +875,4 @@ pub fn bits(x: &[f32]) -> Vec<u16> {
     x.iter()
         .map(|&v| eidola_engine_cuda::bf16::from_f32(v))
         .collect()
-}
-
-/// Raises the soft memory-lock limit to the hard one, for the reference executor's
-/// locked host tier, and serializes the tests of one binary that build one.
-pub fn memlock_guard() -> std::sync::MutexGuard<'static, ()> {
-    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let l = getrlimit(Resource::Memlock);
-    if l.current.is_some() && l.current != l.maximum {
-        let _ = setrlimit(
-            Resource::Memlock,
-            Rlimit {
-                current: l.maximum,
-                maximum: l.maximum,
-            },
-        );
-    }
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }

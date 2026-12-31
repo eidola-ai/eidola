@@ -3,16 +3,16 @@
 //! linear, the gates, the KV write, the exact attention, the DeltaNet's recurrence, the
 //! row copy and the sampler) with the Qwen4 kernel families ([`Qwen4Kernels`]).
 //!
-//! Two implementations: [`crate::qwen::cuda::CudaDevice`] with the Qwen4 images loaded
-//! ([`super::cuda`]) and [`crate::qwen::host::HostDevice`] ([`super::host`]).
+//! Two implementations: [`super::cuda::CudaDevice`] (one GPU)
+//! and [`crate::qwen::host::HostDevice`] ([`super::host`]).
 
 use super::abi::*;
 use super::cutlass::{ExpertGemmArgs, PermuteArgs};
 use super::gdn_chunk::{GdnChunkParams, Slice};
 use super::list::{ListAttnArgs, ListPagesArgs, PagesAttnArgs};
 use crate::Result;
+use crate::cutlass::gemm::GemmKind;
 use crate::deltanet::DnRecParams;
-use crate::mimo::gemm::GemmKind;
 use crate::qwen::QwenDevice;
 use crate::qwen::abi::LinearParams;
 

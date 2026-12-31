@@ -44,13 +44,13 @@ mod qwen4_common;
 
 use cudarc::driver::CudaSlice;
 use eidola_engine_cuda::bf16;
-use eidola_engine_cuda::launch::dptr;
-use eidola_engine_cuda::mimo::engine_ops::{expert_placement, psum_rows};
-use eidola_engine_cuda::mimo::gemm::{BF16_SWAP_ROWS, Gemm, GemmArgs, GemmKind, SwapTile};
-use eidola_engine_cuda::mimo::gemm_grouped::{
+use eidola_engine_cuda::cutlass::gemm::{BF16_SWAP_ROWS, Gemm, GemmArgs, GemmKind, SwapTile};
+use eidola_engine_cuda::cutlass::grouped::{
     GROUPED_KERNEL, Group, GroupArray, GroupArrays, GroupedArgs, GroupedGemm, workspace_bytes,
 };
+use eidola_engine_cuda::launch::dptr;
 use eidola_engine_cuda::mimo::support::EXPERTS;
+use eidola_engine_cuda::permute::{expert_placement, psum_rows};
 use eidola_engine_cuda::qwen4::abi::{
     GatherGroupsParams, MoeGroupsParams, QuantGatherParams, STATUS_BAD_GROUPS,
 };

@@ -12,7 +12,7 @@ use eidola_engine_cuda::qwen::cuda::CudaDevice;
 use eidola_engine_cuda::qwen::{CudaGraphs, DecodePath, QwenProfile};
 use qwen_common::scenarios;
 
-fn device(dir: &str) -> CudaDevice {
+fn device(dir: &std::path::Path) -> CudaDevice {
     CudaDevice::open(0, &KernelDir::new(dir), QwenProfile::Exact).expect("the device")
 }
 

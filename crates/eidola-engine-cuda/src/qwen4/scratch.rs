@@ -47,7 +47,7 @@ impl ScratchBound {
 
 /// The scratch the executor of `cfg` over a model of `config` holds at most in `profile`,
 /// on a device whose grouped GEMM takes `grouped_workspace` bytes of workspace
-/// (`crate::mimo::gemm_grouped::workspace_bytes` of its SMs). Decode graphs add none of
+/// (`crate::cutlass::grouped::workspace_bytes` of its SMs). Decode graphs add none of
 /// the scratch's own: the rungs' needs are counted whether or not they run.
 pub fn scratch_bound(
     config: &Qwen4Config,
@@ -102,7 +102,7 @@ pub(super) fn table_ring_bytes(words: usize) -> usize {
 
 /// Bytes of the decode rungs' one table: the largest rung's program.
 pub(super) fn rung_table_bytes(d: &Dims, cfg: &Qwen4CudaExecutorConfig) -> usize {
-    crate::mimo::draft::draft_ladders(&cfg.buckets, cfg.draft_tokens)
+    crate::rungs::draft_ladders(&cfg.buckets, cfg.draft_tokens)
         .into_iter()
         .flat_map(|(w, rows)| rows.into_iter().map(move |r| (w, r)))
         .map(|(w, r)| rung_table_words(d, cfg, r, w).max(1) * 4)
@@ -135,7 +135,7 @@ pub(super) fn need_bound(d: &Dims, cfg: &Qwen4CudaExecutorConfig, fast: bool) ->
         drafting: if drafting { s } else { 0 },
         pad: 0,
     };
-    for (w, rows) in crate::mimo::draft::draft_ladders(&cfg.buckets, cfg.draft_tokens) {
+    for (w, rows) in crate::rungs::draft_ladders(&cfg.buckets, cfg.draft_tokens) {
         for r in rows {
             let caps = rung_caps_of(d, cfg, fast, r, w)?;
             need = need.max(rung_need_of(d, cfg, r, w, &caps));

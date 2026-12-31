@@ -10,10 +10,11 @@ use common::{Lcg, setup};
 use eidola_engine_cuda::bf16;
 use eidola_engine_cuda::launch::dptr;
 use eidola_engine_cuda::mimo::engine_ops::{
-    COMBINE_WIDTH, EngineOps, PERMUTE_SCRATCH_WORDS, QUANT_WARPS, ROUTER_CLUSTER,
-    ROUTER_SCORES_SMEM, ROUTER_SCORES_THREADS, ROUTER_SELECT_WARPS, ROUTER_THREADS, RouterForm,
-    SWIGLU_WARPS, executor_router, expert_placement, psum_rows, router_scores_len,
+    COMBINE_WIDTH, EngineOps, QUANT_WARPS, ROUTER_CLUSTER, ROUTER_SCORES_SMEM,
+    ROUTER_SCORES_THREADS, ROUTER_SELECT_WARPS, ROUTER_THREADS, RouterForm, SWIGLU_WARPS,
+    executor_router, router_scores_len,
 };
+use eidola_engine_cuda::permute::{PERMUTE_SCRATCH_WORDS, expert_placement, psum_rows};
 use eidola_engine_cuda::{Gpu, ImageArch, Kernel};
 use eidola_engine_model::Matrix;
 use eidola_engine_model::mimo::config::MoeSpec;
@@ -573,17 +574,18 @@ fn permute(
         .unwrap();
     for _ in 0..2 {
         unsafe {
-            ops.moe_permute(
-                gpu,
-                dptr(&grouped, s),
-                dptr(&row_of, s),
-                dptr(&dids, s),
-                dptr(&scratch, s),
-                u32_of(tokens),
-                u32_of(TOP_K),
-                u32_of(layout.rows),
-            )
-            .unwrap();
+            ops.permute
+                .launch(
+                    gpu,
+                    dptr(&grouped, s),
+                    dptr(&row_of, s),
+                    dptr(&dids, s),
+                    dptr(&scratch, s),
+                    u32_of(tokens),
+                    u32_of(TOP_K),
+                    u32_of(layout.rows),
+                )
+                .unwrap();
         }
     }
     (

@@ -24,8 +24,8 @@ use super::super::kernels::{
 use super::super::plan::{AttnAt, DrafterAt, Fa2At, ItemsAt, Layout, SAMPLE_WORDS, TargetAt};
 use super::super::weights::{AttentionW, DeltaNetW, LayerW, MixerW, ab_rows};
 use super::{Alloc, DRAFTER, QwenCudaExecutor, TARGET};
-use crate::fa2_d256::{Fa2Args, HEAD_DIM, PARTIAL_BYTES_PER_HEAD};
-use crate::mimo::attention::{AttnLayer, Partials, PlanView};
+use crate::fa2::d256::{Fa2Args, HEAD_DIM, PARTIAL_BYTES_PER_HEAD};
+use crate::fa2::plan::{AttnLayer, Partials, PlanView};
 use crate::qwen_sampler::{accept_work_bytes, sample_work_bytes};
 use crate::{CudaError, Result};
 

@@ -57,14 +57,15 @@ use super::plan::{
     self, AttnRows, DrafterPass, Geo, Item, Layout, SAMPLE_WORDS, Shape, StepPlan, TargetPass, buf,
 };
 use super::weights::DevWeights;
-use crate::fa2_d256::{self, Fa2Geometry, Fa2Pass};
+use crate::fa2::d256::{self, Fa2Geometry, Fa2Pass};
+use crate::fa2::plan::{PassCaps, Reduction};
 use crate::live_state::{SlotRec, Src, StateStrategy, source};
 use crate::memory::Alloc;
-use crate::mimo::attention::{PassCaps, Reduction};
-pub use crate::mimo::graph::{CudaGraphs, DecodePath};
 use crate::pools::{KvPool, Maintained, Plane, PoolCounts, Pools};
 use crate::profile::QwenProfile;
-use crate::rungs::{DecodeStats, Rung, StepTable, pick_rung};
+use crate::qwen::rungs::{Rung, StepTable, pick_rung};
+pub use crate::rungs::{CudaGraphs, DecodePath};
+use crate::rungs::{DecodeStats, PAD_TOKEN};
 use crate::sampler::SampleRow;
 use crate::{CudaError, Result, narrow};
 use program::{Caps, Scratch};
@@ -195,7 +196,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
         if a.head_dim > 256 || a.head_dim > ROPE_MAX as usize || a.rotary_dim > a.head_dim {
             return Err(CudaError::new("attention head dim past the kernels'"));
         }
-        if dev.profile() == QwenProfile::Fast && a.head_dim != fa2_d256::HEAD_DIM as usize {
+        if dev.profile() == QwenProfile::Fast && a.head_dim != d256::HEAD_DIM as usize {
             return Err(CudaError::new(
                 "the fast profile's attention is compiled for 256-wide heads",
             ));
@@ -569,9 +570,6 @@ struct Placed {
     plain: Vec<Option<u32>>,
 }
 
-/// The token a padding row embeds.
-const PAD_TOKEN: u32 = 0;
-
 impl<D: QwenDevice> QwenCudaExecutor<D> {
     pub(super) fn slot_count(&self) -> usize {
         self.cfg.num_state_slots as usize + 1
@@ -812,7 +810,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
             if fast && n > 0 {
                 tp.attn
                     .requests
-                    .push(fa2_d256::request(t, n, r.start + n - 1, bs, &mut |j| {
+                    .push(d256::request(t, n, r.start + n - 1, bs, &mut |j| {
                         self.blk(r.slot, TARGET, j * bs)
                     }));
             }
@@ -848,18 +846,12 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
             if fast && !kv_only {
                 let last = rows[j - 1].1;
                 // Keys from position 1: relative key `x` is position `x + 1`.
-                a.requests.push(fa2_d256::request(
-                    n32(i),
-                    n32(j - i),
-                    last - 1,
-                    1,
-                    &mut |x| {
+                a.requests
+                    .push(d256::request(n32(i), n32(j - i), last - 1, 1, &mut |x| {
                         let pos = x + 1;
-                        let page =
-                            fa2_d256::drafter_page(self.blk(slot, DRAFTER, pos), pos % bs, bs);
+                        let page = d256::drafter_page(self.blk(slot, DRAFTER, pos), pos % bs, bs);
                         u32::try_from(page).expect("a page id within the pool")
-                    },
-                ));
+                    }));
             }
             let _ = s0;
             i = j;
@@ -1159,7 +1151,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
             let len = self.cfg.max_model_len + self.cfg.draft_tokens + 1;
             let blocks = self.spec.max_blocks_per_seq();
             let caps = |queries: u32, g: &Fa2Geometry, pages: u32| {
-                PassCaps::with_split_keys(
+                PassCaps::new(
                     Reduction::Split,
                     rows,
                     queries,
@@ -1167,8 +1159,8 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
                     g.page_size,
                     pages,
                     len,
-                    fa2_d256::MAX_TILE,
-                    fa2_d256::SPLIT_KEYS,
+                    d256::MAX_TILE,
+                    d256::SPLIT_KEYS,
                 )
             };
             s.target.attn.fa2 = vec![Fa2Pass {
@@ -1589,9 +1581,9 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
     /// all-padding step, captured, replayed once over it.
     fn prepare_rungs(&mut self, capture: bool) -> Result<()> {
         let k = self.cfg.draft_tokens;
-        let mut ladders = vec![(0, crate::mimo::draft::draft_ladder(&self.cfg.buckets, 0))];
+        let mut ladders = vec![(0, crate::rungs::draft_ladder(&self.cfg.buckets, 0))];
         if k > 0 {
-            ladders.push((k, crate::mimo::draft::draft_ladder(&self.cfg.buckets, k)));
+            ladders.push((k, crate::rungs::draft_ladder(&self.cfg.buckets, k)));
         }
         let mut rungs = Vec::new();
         for (w, ladder) in ladders {
@@ -1940,6 +1932,6 @@ fn capacities(cfg: &QwenCudaExecutorConfig, tail_cap: u32) -> Caps {
         readback: 1 + r + r * (k + 1) + r,
         score_stride: positions as usize,
         // A rung's rows: every sequence's host token and drafts.
-        partial_rows: fa2_d256::partial_rows(n32(rows), n32(r * (k + 1)), positions) as usize,
+        partial_rows: d256::partial_rows(n32(rows), n32(r * (k + 1)), positions) as usize,
     }
 }

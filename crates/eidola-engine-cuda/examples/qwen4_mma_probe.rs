@@ -50,8 +50,8 @@
 use std::ffi::c_void;
 use std::fmt::Write as _;
 
+use eidola_engine_cuda::cutlass::gemm::{Gemm, GemmArgs, GemmKind, SplitTile, SwapTile};
 use eidola_engine_cuda::memory::{DeviceMemory, GpuMemory};
-use eidola_engine_cuda::mimo::gemm::{Gemm, GemmArgs, GemmKind, SplitTile, SwapTile};
 use eidola_engine_cuda::module::bound_params;
 use eidola_engine_cuda::{Gpu, Kernel, KernelDir, KernelModule};
 

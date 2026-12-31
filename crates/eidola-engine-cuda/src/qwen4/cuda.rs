@@ -1,6 +1,6 @@
-//! The Qwen4 kernel families on [`CudaDevice`]: the `qwen4_ops`, `qwen4_moe` and
-//! `qwen4_index` images of the committed manifest, loaded beside the Qwen3.8 images the
-//! exact profile runs ([`open`]).
+//! [`CudaDevice`]: one GPU with the Qwen3.8 device it computes the shared families on and
+//! Qwen4's own images of the committed manifest, in the exact or the fast profile
+//! ([`open`], [`open_profile`]).
 
 use super::abi::*;
 use super::cutlass::{
@@ -13,19 +13,33 @@ use super::kernels::{
     Qwen4Dn, Qwen4DnRec, Qwen4Index, Qwen4Moe, Qwen4Narrow, Qwen4Ops, Qwen4Skinny,
 };
 use super::list::{ListAttnArgs, ListPagesArgs, PagesAttnArgs};
+use crate::cutlass::gemm::{Gemm, GemmKind};
+use crate::cutlass::grouped::{GROUPED_KERNEL, GroupedArgs, GroupedGemm, workspace_bytes};
 use crate::deltanet::DnRecParams;
-use crate::fa2_d256::HEAD_DIM;
-use crate::mimo::engine_ops::EngineOps;
-use crate::mimo::gemm::{Gemm, GemmKind};
-use crate::mimo::gemm_grouped::{GROUPED_KERNEL, GroupedArgs, GroupedGemm, workspace_bytes};
+use crate::fa2::d256::Fa2Args;
+use crate::fa2::d256::HEAD_DIM;
+use crate::memory::forward_memory;
 use crate::module::{KernelDir, KernelModule};
+use crate::permute::Permute;
 use crate::qwen::QwenProfile;
-use crate::qwen::abi::LinearParams;
-use crate::qwen::cuda::CudaDevice;
-use crate::{CudaError, Result, SideStream};
+use crate::qwen::abi::{
+    AttnParams, CopyParams, DnPrepParams, EmbedParams, GateParams, KvWriteParams, Lin8Params,
+    LinearParams, NormParams, QuantParams, RoundParams, WidenParams,
+};
+use crate::qwen::cuda::CudaDevice as QwenCudaDevice;
+use crate::qwen::kernels::{AcceptLaunch, QwenKernels, SampleArgs};
+use crate::qwen::{QwenDevice, abi as qwen_abi};
+use crate::{CudaError, Gpu, Result, SideStream};
+
+/// One GPU running the Qwen4 executor: a Qwen3.8 device in the same profile, whose memory,
+/// graphs and shared kernel families it uses, and Qwen4's images.
+pub struct CudaDevice {
+    base: QwenCudaDevice,
+    images: Images,
+}
 
 /// The Qwen4 images on a device.
-pub struct Images {
+struct Images {
     ops: Qwen4Ops,
     moe: Qwen4Moe,
     index: Qwen4Index,
@@ -35,7 +49,7 @@ pub struct Images {
 
 /// The fast profile's GEMMs: BF16 with f32 out, BF16 out, and f32 parts of a split K,
 /// each also swapped and on `mma.sync` for few rows; the grouped FP8 expert GEMM, its
-/// narrow form for few rows, and MiMo's placement of routed pairs; and its DeltaNet
+/// narrow form for few rows, and the placement of routed pairs; and its DeltaNet
 /// recurrence, its chunked forward and the side stream the recurrence runs on beside the
 /// chunked forward.
 struct Fast {
@@ -47,7 +61,7 @@ struct Fast {
     skinny: Qwen4Skinny,
     grouped: GroupedGemm,
     narrow: Qwen4Narrow,
-    permute: EngineOps,
+    permute: Permute,
     dn_rec: Qwen4DnRec,
     gdn_chunk: Qwen4GdnChunk,
     side: SideStream,
@@ -100,8 +114,8 @@ pub fn open(ordinal: usize, dir: &KernelDir) -> Result<CudaDevice> {
 /// the logistic functions' f32 path. Otherwise opening fails, naming the function and its
 /// first differing input.
 pub fn open_profile(ordinal: usize, dir: &KernelDir, profile: QwenProfile) -> Result<CudaDevice> {
-    let mut dev = CudaDevice::open(ordinal, dir, profile)?;
-    let gpu = dev.gpu();
+    let base = QwenCudaDevice::open(ordinal, dir, profile)?;
+    let gpu = base.gpu();
     let checked: &[CheckedFn] = match profile {
         QwenProfile::Exact => &CheckedFn::EXACT,
         QwenProfile::Fast => &CheckedFn::FAST,
@@ -126,7 +140,7 @@ pub fn open_profile(ordinal: usize, dir: &KernelDir, profile: QwenProfile) -> Re
                 skinny: Qwen4Skinny::load(gpu, dir)?,
                 grouped: GroupedGemm::from_module(&grouped)?,
                 narrow: Qwen4Narrow::load(gpu, dir)?,
-                permute: EngineOps::load(gpu, dir)?,
+                permute: Permute::load(gpu, dir)?,
                 dn_rec: Qwen4DnRec::load(gpu, dir)?,
                 gdn_chunk: Qwen4GdnChunk::load(gpu, dir)?,
                 side: SideStream::new(gpu)?,
@@ -141,34 +155,81 @@ pub fn open_profile(ordinal: usize, dir: &KernelDir, profile: QwenProfile) -> Re
         dn: Qwen4Dn::load(gpu, dir)?,
         fast,
     };
-    dev.qwen4 = Some(Box::new(images));
-    Ok(dev)
+    Ok(CudaDevice { base, images })
 }
 
-fn images(dev: &CudaDevice) -> Result<&Images> {
-    dev.qwen4
-        .as_deref()
-        .ok_or_else(|| CudaError::new("the Qwen4 images are not loaded on this device"))
+impl CudaDevice {
+    pub fn gpu(&self) -> &Gpu {
+        self.base.gpu()
+    }
+
+    /// The Qwen3.8 device underneath, for the kernels Qwen4 shares with it.
+    pub fn base(&self) -> &QwenCudaDevice {
+        &self.base
+    }
+
+    fn fast(&self) -> Result<&Fast> {
+        self.images
+            .fast
+            .as_ref()
+            .ok_or_else(|| CudaError::new("the fast GEMMs are the fast profile's"))
+    }
 }
 
-fn fast(dev: &CudaDevice) -> Result<&Fast> {
-    images(dev)?
-        .fast
-        .as_ref()
-        .ok_or_else(|| CudaError::new("the fast GEMMs are the fast profile's"))
+forward_memory!(CudaDevice, base);
+
+impl QwenDevice for CudaDevice {
+    fn profile(&self) -> QwenProfile {
+        self.base.profile()
+    }
+}
+
+/// The shared families, on the device underneath.
+macro_rules! forward_qwen_kernels {
+    ($($name:ident($($arg:ident: $t:ty),*);)*) => {
+        impl QwenKernels for CudaDevice {
+            $(unsafe fn $name(&self, $($arg: $t),*) -> Result<()> {
+                // SAFETY: the caller's.
+                unsafe { self.base.$name($($arg),*) }
+            })*
+        }
+    };
+}
+
+forward_qwen_kernels! {
+    embed(p: &EmbedParams);
+    norm(p: &NormParams);
+    quant(p: &QuantParams);
+    lin8(p: &Lin8Params, parts: Option<u64>);
+    lin8_parts(p: &Lin8Params, parts: u64);
+    linear(p: &LinearParams, fast: Option<u64>);
+    gemm_bf16(p: &LinearParams);
+    gate(p: &GateParams);
+    kv_write(p: &KvWriteParams);
+    attention(p: &AttnParams);
+    dn_prep(p: &DnPrepParams);
+    dn_rec(p: &DnRecParams);
+    dn_rec_short(p: &DnRecParams);
+    dn_norm(p: &qwen_abi::DnNormParams);
+    widen(p: &WidenParams);
+    round(p: &RoundParams);
+    copy_rows(p: &CopyParams);
+    sample(a: &SampleArgs);
+    accept(a: &AcceptLaunch);
+    fa2(a: &Fa2Args);
 }
 
 impl Qwen4Kernels for CudaDevice {
     unsafe fn q4_ngram_gather(&self, p: &NgramGatherParams) -> Result<()> {
         // SAFETY: the caller's.
-        unsafe { images(self)?.ops.ngram_gather(self.gpu(), p) }
+        unsafe { self.images.ops.ngram_gather(self.gpu(), p) }
     }
     unsafe fn q4_ngram_gate(&self, p: &NgramGateParams) -> Result<()> {
         // SAFETY: the caller's.
-        unsafe { images(self)?.ops.ngram_gate(self.gpu(), p) }
+        unsafe { self.images.ops.ngram_gate(self.gpu(), p) }
     }
     unsafe fn q4_ngram_inject(&self, p: &NgramInjectParams) -> Result<()> {
-        let i = images(self)?;
+        let i = &self.images;
         if i.fast.is_some() {
             // SAFETY: the caller's.
             unsafe { i.ops.ngram_inject_fast(self.gpu(), p) }
@@ -179,10 +240,10 @@ impl Qwen4Kernels for CudaDevice {
     }
     unsafe fn q4_mix_in(&self, p: &MixInParams) -> Result<()> {
         // SAFETY: the caller's.
-        unsafe { images(self)?.ops.mix_in(self.gpu(), p) }
+        unsafe { self.images.ops.mix_in(self.gpu(), p) }
     }
     unsafe fn q4_mix_act(&self, p: &MixActParams) -> Result<()> {
-        let i = images(self)?;
+        let i = &self.images;
         if i.fast.is_some() {
             // SAFETY: the caller's.
             unsafe { i.ops.mix_act_fast(self.gpu(), p) }
@@ -193,10 +254,10 @@ impl Qwen4Kernels for CudaDevice {
     }
     unsafe fn q4_mixer_up(&self, p: &MixerUpParams) -> Result<()> {
         // SAFETY: the caller's.
-        unsafe { fast(self)?.skinny.mixer_up(self.gpu(), p) }
+        unsafe { self.fast()?.skinny.mixer_up(self.gpu(), p) }
     }
     unsafe fn q4_mix_out(&self, p: &MixOutParams) -> Result<()> {
-        let i = images(self)?;
+        let i = &self.images;
         if i.fast.is_some() {
             // SAFETY: the caller's.
             unsafe { i.ops.mix_out_fast(self.gpu(), p) }
@@ -206,7 +267,7 @@ impl Qwen4Kernels for CudaDevice {
         }
     }
     unsafe fn q4_dn_norm(&self, p: &DnNormParams) -> Result<()> {
-        let i = images(self)?;
+        let i = &self.images;
         if i.fast.is_some() {
             // SAFETY: the caller's.
             unsafe { i.ops.dn_norm_fast(self.gpu(), p) }
@@ -217,10 +278,10 @@ impl Qwen4Kernels for CudaDevice {
     }
     unsafe fn q4_dn_widen(&self, p: &DnWidenParams) -> Result<()> {
         // SAFETY: the caller's.
-        unsafe { images(self)?.ops.dn_widen(self.gpu(), p) }
+        unsafe { self.images.ops.dn_widen(self.gpu(), p) }
     }
     unsafe fn q4_dn_in(&self, p: &DnInParams) -> Result<()> {
-        let i = images(self)?;
+        let i = &self.images;
         if i.fast.is_some() {
             // SAFETY: the caller's.
             unsafe { i.dn.dn_in_fast(self.gpu(), p) }
@@ -230,7 +291,7 @@ impl Qwen4Kernels for CudaDevice {
         }
     }
     unsafe fn q4_dn_out(&self, p: &DnOutParams) -> Result<()> {
-        let i = images(self)?;
+        let i = &self.images;
         if i.fast.is_some() {
             // SAFETY: the caller's.
             unsafe { i.dn.dn_out_fast(self.gpu(), p) }
@@ -241,21 +302,21 @@ impl Qwen4Kernels for CudaDevice {
     }
     unsafe fn q4_dn_rec(&self, p: &DnRecParams) -> Result<()> {
         // SAFETY: the caller's.
-        unsafe { fast(self)?.dn_rec.rec(self.gpu(), p) }
+        unsafe { self.fast()?.dn_rec.rec(self.gpu(), p) }
     }
     unsafe fn q4_dn_rec_short(&self, p: &DnRecParams) -> Result<()> {
         // SAFETY: the caller's.
-        unsafe { fast(self)?.dn_rec.rec_short(self.gpu(), p) }
+        unsafe { self.fast()?.dn_rec.rec_short(self.gpu(), p) }
     }
     unsafe fn q4_gdn_chunk(&self, p: &GdnChunkParams, slice: Slice) -> Result<()> {
         // SAFETY: the caller's.
-        unsafe { fast(self)?.gdn_chunk.forward(self.gpu(), p, slice) }
+        unsafe { self.fast()?.gdn_chunk.forward(self.gpu(), p, slice) }
     }
     unsafe fn q4_fork(&self) -> Result<()> {
-        fast(self)?.side.fork(self.gpu())
+        self.fast()?.side.fork(self.gpu())
     }
     unsafe fn q4_dn_rec_side(&self, p: &DnRecParams, short: bool) -> Result<()> {
-        let f = fast(self)?;
+        let f = self.fast()?;
         let side = f.side.gpu();
         // SAFETY: the caller's; the side stream waits for the work before the fork.
         unsafe {
@@ -267,18 +328,18 @@ impl Qwen4Kernels for CudaDevice {
         }
     }
     unsafe fn q4_join(&self) -> Result<()> {
-        fast(self)?.side.join(self.gpu())
+        self.fast()?.side.join(self.gpu())
     }
     unsafe fn q4_route(&self, p: &RouteParams) -> Result<()> {
         // SAFETY: the caller's.
-        unsafe { images(self)?.moe.route(self.gpu(), p) }
+        unsafe { self.images.moe.route(self.gpu(), p) }
     }
     unsafe fn q4_quant_gather(&self, p: &QuantGatherParams) -> Result<()> {
         // SAFETY: the caller's.
-        unsafe { images(self)?.moe.quant_gather(self.gpu(), p) }
+        unsafe { self.images.moe.quant_gather(self.gpu(), p) }
     }
     unsafe fn q4_swiglu_quant(&self, p: &SwigluQuantParams) -> Result<()> {
-        let i = images(self)?;
+        let i = &self.images;
         if i.fast.is_some() {
             // SAFETY: the caller's.
             unsafe { i.moe.swiglu_quant_fast(self.gpu(), p) }
@@ -289,35 +350,35 @@ impl Qwen4Kernels for CudaDevice {
     }
     unsafe fn q4_lin8_expert(&self, p: &Lin8ExpertParams) -> Result<()> {
         // SAFETY: the caller's.
-        unsafe { images(self)?.moe.lin8_expert(self.gpu(), p) }
+        unsafe { self.images.moe.lin8_expert(self.gpu(), p) }
     }
     unsafe fn q4_moe_finalize(&self, p: &MoeFinalizeParams) -> Result<()> {
         // SAFETY: the caller's.
-        unsafe { images(self)?.moe.moe_finalize(self.gpu(), p) }
+        unsafe { self.images.moe.moe_finalize(self.gpu(), p) }
     }
     unsafe fn q4_moe_groups(&self, p: &MoeGroupsParams) -> Result<()> {
         // SAFETY: the caller's.
-        unsafe { images(self)?.moe.moe_groups(self.gpu(), p) }
+        unsafe { self.images.moe.moe_groups(self.gpu(), p) }
     }
     unsafe fn q4_quant_gather_groups(&self, p: &GatherGroupsParams) -> Result<()> {
         // SAFETY: the caller's.
-        unsafe { images(self)?.moe.quant_gather_groups(self.gpu(), p) }
+        unsafe { self.images.moe.quant_gather_groups(self.gpu(), p) }
     }
     unsafe fn q4_index_raw(&self, p: &IndexKeyParams) -> Result<()> {
         // SAFETY: the caller's.
-        unsafe { images(self)?.index.index_raw(self.gpu(), p) }
+        unsafe { self.images.index.index_raw(self.gpu(), p) }
     }
     unsafe fn q4_index_compress(&self, p: &IndexKeyParams) -> Result<()> {
         // SAFETY: the caller's.
-        unsafe { images(self)?.index.index_compress(self.gpu(), p) }
+        unsafe { self.images.index.index_compress(self.gpu(), p) }
     }
     unsafe fn q4_index_score(&self, p: &IndexScoreParams) -> Result<()> {
         // SAFETY: the caller's.
-        unsafe { images(self)?.index.index_score(self.gpu(), p) }
+        unsafe { self.images.index.index_score(self.gpu(), p) }
     }
     unsafe fn q4_index_select(&self, p: &IndexSelectParams) -> Result<()> {
         // SAFETY: the caller's.
-        unsafe { images(self)?.index.index_select(self.gpu(), p) }
+        unsafe { self.images.index.index_select(self.gpu(), p) }
     }
     unsafe fn q4_gemm_bf16(&self, p: &LinearParams, kind: GemmKind) -> Result<()> {
         if p.rows == 0 {
@@ -325,7 +386,7 @@ impl Qwen4Kernels for CudaDevice {
         }
         // The form's arguments, checked whichever kernel runs it.
         gemm_args(p, kind)?;
-        let f = fast(self)?;
+        let f = self.fast()?;
         let kind = match bf16_route(kind, p.n, p.k, p.rows) {
             // SAFETY: the caller's rows, weight and outputs, dense (checked).
             Bf16Route::Skinny => {
@@ -348,16 +409,16 @@ impl Qwen4Kernels for CudaDevice {
     }
     unsafe fn q4_skinny_route(&self, p: &SkinnyRouteParams) -> Result<()> {
         // SAFETY: the caller's.
-        unsafe { fast(self)?.skinny.skinny_route(self.gpu(), p) }
+        unsafe { self.fast()?.skinny.skinny_route(self.gpu(), p) }
     }
     unsafe fn q4_permute_gather(&self, p: &PermuteGatherParams) -> Result<()> {
         // SAFETY: the caller's placement and quantisation arrays.
-        unsafe { images(self)?.moe.permute_gather(self.gpu(), p) }
+        unsafe { self.images.moe.permute_gather(self.gpu(), p) }
     }
     unsafe fn q4_permute(&self, p: &PermuteArgs) -> Result<()> {
         // SAFETY: the caller's arrays for `rows · top_k` pairs.
         unsafe {
-            fast(self)?.permute.moe_permute(
+            self.fast()?.permute.launch(
                 self.gpu(),
                 p.ends,
                 p.row_of,
@@ -372,7 +433,7 @@ impl Qwen4Kernels for CudaDevice {
     /// The groups' arrays written on the device from the placement's ends, then the
     /// grouped GEMM.
     unsafe fn q4_expert_gemm(&self, g: &ExpertGemmArgs) -> Result<()> {
-        let f = fast(self)?;
+        let f = self.fast()?;
         if let ExpertRoute::Narrow { slots } = g.route() {
             let mut p = g.narrow_params(slots, self.gpu().info().sm_count);
             let [w_map, a_map] = g.narrow_maps();
@@ -392,7 +453,7 @@ impl Qwen4Kernels for CudaDevice {
         // groups name the caller's operands over their placed rows.
         unsafe {
             if !g.written {
-                images(self)?.moe.moe_groups(self.gpu(), &p)?;
+                self.images.moe.moe_groups(self.gpu(), &p)?;
             }
             f.grouped.launch(self.gpu(), &args)
         }
@@ -402,7 +463,7 @@ impl Qwen4Kernels for CudaDevice {
     }
     unsafe fn q4_list_pages(&self, p: &ListPagesArgs) -> Result<()> {
         // SAFETY: the caller's.
-        unsafe { images(self)?.index.list_pages(self.gpu(), &p.params()) }
+        unsafe { self.images.index.list_pages(self.gpu(), &p.params()) }
     }
     unsafe fn q4_fa2(&self, a: &ListAttnArgs) -> Result<()> {
         if a.head_dim != HEAD_DIM {
@@ -412,7 +473,7 @@ impl Qwen4Kernels for CudaDevice {
             )));
         }
         // SAFETY: the caller's.
-        unsafe { self.fa2_list(&a.fa2, a.shared) }
+        unsafe { self.base.fa2_list(&a.fa2, a.shared) }
     }
     /// No launch reads anything back to the host.
     fn q4_graphs(&self) -> bool {
@@ -422,7 +483,7 @@ impl Qwen4Kernels for CudaDevice {
     /// scores scratch holds.
     unsafe fn q4_attend_pages(&self, p: &PagesAttnArgs) -> Result<()> {
         let chunk = p.gather.rows.max(1);
-        let x = &images(self)?.index;
+        let x = &self.images.index;
         for first in (0..p.rows).step_by(chunk as usize) {
             // SAFETY: the caller's; each launch's scores are the scratch's first rows.
             unsafe { x.attend_pages(self.gpu(), &p.params(first, chunk.min(p.rows - first)))? };

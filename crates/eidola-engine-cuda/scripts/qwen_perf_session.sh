@@ -66,8 +66,9 @@
 #
 # Expected (estimates): build 25 to 35 minutes; perf_tiny 5 to 10, perf_fast
 # 10 to 20; each serving step a checkpoint load (2 to 4 minutes, graphs
-# captured after it) and 5 to 20 minutes of traffic. See qwen_session_lib.sh.
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/qwen_session_lib.sh"
+# captured after it) and 5 to 20 minutes of traffic. See gpu_session_lib.sh.
+WORK="${WORK:-$HOME/eidola-qwen}"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gpu_session_lib.sh"
 
 CHECKPOINT="${CHECKPOINT:-$WORK/checkpoint}"
 PROMPTS="${PROMPTS:-}"
@@ -110,7 +111,7 @@ serve_profile() {
     local nsys
     nsys="$(command -v nsys || ls /opt/nvidia/nsight-systems/*/bin/nsys 2>/dev/null | head -1 || true)"
     if [ -z "$nsys" ]; then
-        x sudo apt-get install -y nsight-systems || die "no nsys, and nsight-systems did not install"
+        as_root apt-get install -y nsight-systems || die "no nsys, and nsight-systems did not install"
         nsys="$(command -v nsys || ls /opt/nvidia/nsight-systems/*/bin/nsys 2>/dev/null | head -1 || true)"
         [ -n "$nsys" ] || [ -n "$DRY_RUN" ] || die "nsight-systems installed no nsys"
         nsys="${nsys:-nsys}"

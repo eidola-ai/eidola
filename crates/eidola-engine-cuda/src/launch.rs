@@ -47,6 +47,15 @@ impl DeviceRange {
     }
 }
 
+/// A launch precondition: `what` as the error when `ok` is false.
+pub(crate) fn require(ok: bool, what: &str) -> Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(crate::CudaError::new(what))
+    }
+}
+
 /// Launches `kernel` on `gpu`'s stream over `grid` with `p`, a parameter struct, as its
 /// one argument, by value.
 ///
