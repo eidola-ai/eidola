@@ -3086,6 +3086,79 @@ fn a_refund_whole_before_the_gateway_went_silent_is_settled_on() {
     });
 }
 
+/// **A billed completion settles once, from the same place, on either
+/// transport**: the refund in the answer is the one that settles, an answer
+/// without one is settled by recovery, and an upstream refusal is an answer
+/// like any other. Whichever it was, the hold is over, the credential has one
+/// successor, and the exchange has one row.
+#[test]
+fn both_transports_settle_a_hold_alike() {
+    const CHARGED: u128 = 17;
+    let cases = [
+        // `RefundMode::NotStored`: the copy in the answer is the only one.
+        (
+            ChatBehavior::StreamingWithMetadataRefund,
+            RefundMode::NotStored,
+            200,
+        ),
+        (
+            ChatBehavior::Non2xxWithRefund(503),
+            RefundMode::NotStored,
+            503,
+        ),
+        (ChatBehavior::OkStreaming, RefundMode::Succeed, 200),
+        (ChatBehavior::Non2xx(503), RefundMode::Succeed, 503),
+    ];
+    for (case, (chat, refund, answered)) in cases.into_iter().enumerate() {
+        for stream in [false, true] {
+            run(move || {
+                let at = format!("case {case}, stream: {stream}");
+                let in_band = matches!(refund, RefundMode::NotStored);
+                let (mock, core, _dir) = core_for(MockConfig {
+                    chat,
+                    refund,
+                    settled_charge: Some(CHARGED),
+                    ..Default::default()
+                });
+                with_account(&core);
+                let key = armed(&core);
+                let core = Arc::new(core);
+                let (status, body) = core.runtime().block_on(exchange(
+                    &core,
+                    &post(
+                        "/v1/chat/completions",
+                        &key,
+                        &format!(
+                            r#"{{"model":"{MODEL}","stream":{stream},"messages":[{{"role":"user","content":"hi"}}]}}"#
+                        ),
+                    ),
+                ));
+                assert_eq!(status, answered, "{at}: {body}");
+                assert!(!body.contains("\"refund\""), "{at}: {body}");
+                assert_eq!(mock.refund_hits() == 0, in_band, "{at}");
+
+                let wallet = core
+                    .runtime()
+                    .block_on(core.wallet_lifecycle("eidola"))
+                    .expect("wallet");
+                let of = |state: &str| wallet.iter().filter(|c| c.state == state).count();
+                assert_eq!(of("spending"), 0, "{at}: {wallet:?}");
+                assert_eq!(of("spent"), 1, "{at}: {wallet:?}");
+                assert_eq!(of("active"), 1, "{at}: {wallet:?}");
+                let rows = core
+                    .runtime()
+                    .block_on(core.list_requests(20, 0))
+                    .expect("record");
+                let rows = rows
+                    .iter()
+                    .filter(|r| r.path == "/v1/chat/completions")
+                    .count();
+                assert_eq!(rows, 1, "{at}");
+            });
+        }
+    }
+}
+
 /// A billed error body cut after its refunds settles from them, on either
 /// transport: the read fails, but the credential's successor arrived whole.
 #[test]
@@ -3685,7 +3758,7 @@ fn a_ready_engine_offers_only_a_model_the_route_would_serve() {
                 .key
         });
         // One ready engine with no model behind it, one with an added model.
-        core.test_register_loaded_local_model("local", "orphaned", 5199, chat_harness::ANY_WEIGHTS);
+        core.test_register_loaded_local_model("orphaned", 5199, chat_harness::ANY_WEIGHTS);
         chat_harness::local_engine(&core, "added", mock.port());
         let core = Arc::new(core);
         let runtime = core.runtime();
@@ -5180,7 +5253,7 @@ fn a_proxied_completion_whose_engine_does_not_come_up_is_refused_before_sending(
             let port = mock.port();
             for (nth, stream) in [(1, false), (2, true)] {
                 if unloaded {
-                    core.test_register_warming_local_model("local", "m", port);
+                    core.test_register_warming_local_model("m", port);
                 }
                 let mut window = unloaded.then(|| {
                     core.test_open_window(eidola_app_core::test_seams::Window::EngineJoin)
@@ -5194,12 +5267,7 @@ fn a_proxied_completion_whose_engine_does_not_come_up_is_refused_before_sending(
                     tokio::join!(exchange(&core, &request), async {
                         let Some(window) = &mut window else { return };
                         let resume = window.recv().await.expect("the request joins the load");
-                        core.test_register_loaded_local_model(
-                            "local",
-                            "m",
-                            port,
-                            chat_harness::ANY_WEIGHTS,
-                        );
+                        core.test_register_loaded_local_model("m", port, chat_harness::ANY_WEIGHTS);
                         resume.send(()).expect("the request waits");
                         let resume = window.recv().await.expect("the request sees it ready");
                         core.unload_local_model("m@local".into())
@@ -5577,7 +5645,7 @@ fn a_listing_offers_only_the_engines_of_the_incarnation_it_authorized() {
                 .expect("mint")
                 .key
         });
-        core.test_register_loaded_local_model("local", "m", mock.port(), chat_harness::ANY_WEIGHTS);
+        core.test_register_loaded_local_model("m", mock.port(), chat_harness::ANY_WEIGHTS);
         let core = Arc::new(core);
         let runtime = core.runtime();
 
@@ -5601,12 +5669,7 @@ fn a_listing_offers_only_the_engines_of_the_incarnation_it_authorized() {
             retire_and_re_enable_local(&core).await;
             // The new incarnation loads the same slug: a ready engine under the
             // same key, belonging to an incarnation this listing never read.
-            core.test_register_loaded_local_model(
-                "local",
-                "m",
-                mock.port(),
-                chat_harness::ANY_WEIGHTS,
-            );
+            core.test_register_loaded_local_model("m", mock.port(), chat_harness::ANY_WEIGHTS);
             let _ = resume.send(());
             listing.await.expect("the listing finishes")
         });
@@ -5874,7 +5937,7 @@ fn a_replacement_engine_under_the_same_slug(
 fn a_ready_engine_of_the_replacement_is_never_leased() {
     run(|| {
         let (status, body, _, hits) = a_replacement_engine_under_the_same_slug(|core, port| {
-            core.test_register_loaded_local_model("local", "m", port, chat_harness::ANY_WEIGHTS);
+            core.test_register_loaded_local_model("m", port, chat_harness::ANY_WEIGHTS);
         });
         assert_ne!(status, 200, "the request cannot be served: {body}");
         assert_eq!(
@@ -5893,7 +5956,7 @@ fn a_ready_engine_of_the_replacement_is_never_leased() {
 fn a_warming_engine_of_the_replacement_is_never_joined() {
     run(|| {
         let (status, body, took, hits) = a_replacement_engine_under_the_same_slug(|core, port| {
-            core.test_register_warming_local_model("local", "m", port);
+            core.test_register_warming_local_model("m", port);
         });
         assert_ne!(status, 200, "{body}");
         assert!(
@@ -8092,6 +8155,102 @@ fn a_proxied_request_to_a_padding_node_is_ended_by_the_request_bound() {
                     "keyed={keyed} stream={stream}: never a whole answer: {status} {body}"
                 );
             }
+        }
+    });
+}
+
+/// **A completion goes to the backend it was authorized to use, whatever its
+/// id names by the time the route is opened**: the address and the key are the
+/// authorized row's, whether the reader has since edited that backend or put
+/// another in its place, and the new address is asked nothing.
+#[test]
+fn a_backend_replaced_after_a_completion_was_authorized_is_never_sent_it() {
+    run(|| {
+        for replaced in [false, true] {
+            let (authorized, core, _dir) = core_for(MockConfig {
+                chat: ChatBehavior::OkBlocking,
+                ..Default::default()
+            });
+            let other = core
+                .runtime()
+                .block_on(chat_harness::start(MockConfig::default()));
+            let external = |url: &str, key: &str| eidola_app_core::NewBackend {
+                id: "acme".into(),
+                kind: eidola_app_core::BackendKind::OpenAi,
+                display_name: "Acme".into(),
+                base_url: Some(url.into()),
+                api_key: Some(key.into()),
+                model_overrides: None,
+            };
+            let key = core.runtime().block_on(async {
+                core.add_backend(external(&authorized.base_url, "sk-authorized"))
+                    .await
+                    .expect("add");
+                core.set_proxy_backend_exposed("acme".to_string(), true)
+                    .await
+                    .expect("expose");
+                core.create_proxy_key("a tool".to_string())
+                    .await
+                    .expect("mint")
+                    .key
+            });
+            let core = Arc::new(core);
+            let runtime = core.runtime();
+            let mut window =
+                core.test_open_window(eidola_app_core::test_seams::Window::ProxyAuthorized);
+            let asking = {
+                let core = Arc::clone(&core);
+                let request = post(
+                    "/v1/chat/completions",
+                    &key,
+                    r#"{"model":"m@acme","messages":[{"role":"user","content":"hi"}]}"#,
+                );
+                runtime.spawn(async move { exchange(&core, &request).await })
+            };
+            let (status, body) = runtime.block_on(async {
+                let resume = window.recv().await.expect("the request is authorized");
+                if replaced {
+                    core.remove_backend("acme".to_string())
+                        .await
+                        .expect("remove");
+                    core.add_backend(external(&other.base_url, "sk-other"))
+                        .await
+                        .expect("re-add under the same id");
+                } else {
+                    core.update_backend(
+                        "acme".to_string(),
+                        eidola_app_core::BackendUpdate {
+                            base_url: Some(Some(other.base_url.clone())),
+                            api_key: Some(Some("sk-other".into())),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("edit");
+                }
+                let _ = resume.send(());
+                asking.await.expect("the request finishes")
+            });
+
+            assert_eq!(status, 200, "replaced={replaced}: {body}");
+            assert_eq!(authorized.chat_hits(), 1, "replaced={replaced}");
+            assert_eq!(other.chat_hits(), 0, "replaced={replaced}");
+            let sent = runtime
+                .block_on(core.list_requests(20, 0))
+                .expect("record")
+                .into_iter()
+                .find(|r| r.path == "/v1/chat/completions")
+                .expect("the completion's row");
+            let headers = runtime
+                .block_on(core.request_detail(sent.id))
+                .expect("read")
+                .expect("the row")
+                .request_headers
+                .unwrap_or_default();
+            assert!(
+                headers.contains("Bearer sk-authorized") && !headers.contains("sk-other"),
+                "replaced={replaced}: {headers}"
+            );
         }
     });
 }

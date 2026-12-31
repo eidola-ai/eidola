@@ -15,6 +15,7 @@ pub mod error;
 pub mod file_acl;
 #[cfg(feature = "desktop")]
 pub mod ipc;
+mod keyed;
 pub mod local_models;
 pub mod memory;
 pub mod model_catalog;
@@ -25,6 +26,7 @@ mod prefix_cache;
 pub mod proxy;
 mod proxy_cache;
 mod recorded;
+mod route;
 pub mod router;
 mod rt;
 pub mod search;
@@ -84,6 +86,7 @@ pub use direct_engine::EngineRefusal;
 pub use eidola_common::model_reference;
 pub use eidola_common::prompt_rules::ReasoningEffort;
 use error::{AppError, IssuerKeyRefusal};
+use keyed::CACHE_KEY_PLACEHOLDER;
 pub use local_models::{
     DetectedLocalModel, LoadRefusal, LocalModelFailure, LocalModelInfo, LocalModelIntegrity,
     LocalModelOrigin, LocalModelSource, LocalModelSpec, LocalModelStatus, LocalModelsState,
@@ -4551,6 +4554,20 @@ impl Inner {
         local_models::proxy_http_client(&self.transport)
     }
 
+    /// The client of `purpose` to a backend reached directly: a local engine,
+    /// or an external backend.
+    fn direct_client(
+        &self,
+        purpose: ExternalPurpose,
+    ) -> Result<crate::transport::Client, AppError> {
+        match purpose {
+            ExternalPurpose::Catalog => self.plain_client(),
+            ExternalPurpose::Completion => self.completion_client(),
+            #[cfg(feature = "desktop")]
+            ExternalPurpose::Proxy => self.proxy_client(),
+        }
+    }
+
     /// **The one place an external (OpenAI-compatible) backend's client is
     /// chosen**, from the transport its row resolves to now
     /// ([`backends::resolved_transport`]) — a turn's, a chore's, its catalog's
@@ -4578,13 +4595,7 @@ impl Inner {
         let network = self.network().await?;
         let transport = backends::resolved_transport(row, &network.transport)?;
         if transport.is_direct() {
-            let client = match purpose {
-                ExternalPurpose::Catalog => self.plain_client()?,
-                ExternalPurpose::Completion => self.completion_client()?,
-                #[cfg(feature = "desktop")]
-                ExternalPurpose::Proxy => self.proxy_client()?,
-            };
-            return Ok(client);
+            return self.direct_client(purpose);
         }
         self.check_transport_supported(&transport)?;
         backends::check_external_target(&transport, row.base_url.as_deref())?;
@@ -6607,16 +6618,11 @@ impl Inner {
         // A direct engine serves one model: the weights it says it serves,
         // once they are found to be a catalog row this build serves under a
         // pin bound to them, listed as its gateway would list them.
-        let models = match eidola.role {
-            backends::EidolaRole::Gateway => fetch_models(&client, &eidola.base_url).await?,
-            backends::EidolaRole::Engine => {
-                let (route, _) = self.open_engine_route(eidola, &client).await?;
-                self.engine_listing(&route)
-            }
-        };
-        Ok(models
+        let catalog = self.read_catalog(eidola, &client).await?;
+        Ok(catalog
+            .models
             .data
-            .into_iter()
+            .iter()
             .map(|m| ModelInfo {
                 sha256: m
                     .sha256
@@ -6650,7 +6656,7 @@ impl Inner {
                     .collect(),
                 availability: m.availability(),
                 architecture: m.architecture().map(|a| a.name().to_string()),
-                id: m.id,
+                id: m.id.clone(),
             })
             .collect())
     }
@@ -9567,42 +9573,11 @@ impl Inner {
         };
         let model = model.as_str();
 
-        // Resolve the selection to its backend, then route on the backend's
-        // *kind*: `eidola` keeps the attested + credential-spend path;
-        // `local` runs against its loopback llama.cpp engine; `openai` runs
-        // plain HTTPS with an
-        // optional bearer key. Only the eidola kind carries pricing —
-        // `remote_pricing` is `Some((prompt_rate, completion_rate,
-        // scale_factor))` there, and its absence is what disables the whole
-        // spend path below (no charge estimate, no credential, no refunds —
-        // which also means non-eidola inference needs no account or
-        // onboarding). `external_auth` is the non-spend Authorization header
-        // (an openai backend's key).
+        // Resolve the selection to its backend's row, which the route is opened
+        // from below.
         let mref = backends::parse_model_ref(model);
         let backend = self.require_backend(&db_conn, &mref.backend_id).await?;
-        let backend_kind =
-            backends::BackendKind::parse(&backend.kind).ok_or_else(|| AppError::Database {
-                message: format!("unknown backend kind `{}`", backend.kind),
-            })?;
-
-        // The canonical selection string (recorded on actions, shown in
-        // UIs) and the wire model (what the backend's HTTP API expects).
-        // Engine-backed aliases are spawned equal to the canonical id, so
-        // the two coincide there (as they do for eidola, where canonical is
-        // the bare model); openai backends get the bare model.
-        let canonical_model = backends::qualified_model_id(&mref.model, &backend.id);
-        // An Eidola model reference goes on the wire bare, without its
-        // `@eidola` qualifier: a pin's canonical spelling is qualified
-        // (`qualified_model_id`), and the gateway resolves the reference
-        // alone.
-        let mut wire_model = match backend_kind {
-            BackendKind::OpenAi | BackendKind::Eidola => mref.model.clone(),
-            _ => canonical_model.clone(),
-        };
-        // The weights hash an Eidola turn resolved to, recorded on the
-        // actions it writes (`action.model_sha256`).
-        let mut resolved_sha256: Option<String> = None;
-        let model = canonical_model.as_str();
+        let mut target = route::Target::new(backend, mref)?;
 
         // **A continuation is asked of the model that wrote what it continues,
         // and refused before anything acts if it cannot be.** The generation is
@@ -9618,7 +9593,7 @@ impl Inner {
             ResponseMode::Continue => {
                 let basis = continuation_basis(&db_conn, space_id, target_action_id)
                     .await?
-                    .filter(|b| backend_kind == BackendKind::Eidola && b.model == model)
+                    .filter(|b| target.kind == BackendKind::Eidola && b.model == target.canonical)
                     .ok_or_else(|| AppError::WrongPostKind {
                         message: "this answer cannot be continued: only an answer that stopped \
                                   at its length limit, from one of Eidola's models, whose author \
@@ -9639,248 +9614,40 @@ impl Inner {
         if continuation_basis.is_some()
             && let Some(sha256) = db::action_model_sha256(&db_conn, target_action_id).await?
             && let Ok(reference) =
-                eidola_common::model_reference::ModelReference::parse(&wire_model)
+                eidola_common::model_reference::ModelReference::parse(&target.model)
         {
-            wire_model = eidola_common::model_reference::pinned(reference.tag(), &sha256);
+            target.model = eidola_common::model_reference::pinned(reference.tag(), &sha256);
         }
 
-        let mut engine_lease: Option<local_models::EngineLease> = None;
-        // An Eidola turn's connection + trust bundle, kept so a fresh client
-        // can be built for it mid-turn ([`TurnPrep::send`]).
-        let mut turn_eidola: Option<EidolaResolved> = None;
-        // A direct engine's route: the weights it serves and the token every
-        // request carries ([`direct_engine`]).
-        let mut engine_route: Option<Arc<direct_engine::EngineRoute>> = None;
-        // The architecture an Eidola route's catalog row names: a route whose
-        // model's prompt format is known is the only one a participant's
-        // reasoning setting is sent on (`eidola_common::prompt_rules::thinking`
-        // says what it renders there; every level renders on every format).
-        let mut route_architecture: Option<eidola_common::architecture::Architecture> = None;
-        let (
-            client,
-            base_url,
-            context_length,
-            remote_pricing,
-            external_auth,
-            tool_policy,
-            cache_scope,
-            declared_max_output,
-        ) = match backend_kind {
-            BackendKind::Local => {
-                // **The change gate first** (`local_models`): the model must be
-                // added, its file present, and its bytes the hash the reader
-                // accepted. A changed or missing file refuses here, before
-                // anything is sent, whether or not an engine is already
-                // serving it.
-                self.gate_local_model_for_turn(&mref.model).await?;
-                // A request *is* the load trigger: an unloaded engine is
-                // loaded on demand (the eviction planner makes room by
-                // unloading LRU idle, unpinned engines first) and a warming
-                // one is awaited. The turn then holds a lease on the engine
-                // — bumping the LRU clock and shielding it from auto-unload
-                // until the turn ends (`TurnPrep` carries the lease; its
-                // drop releases). The hash this turn's actions record
-                // (`action.model_sha256`) is the leased engine's — the weights
-                // it was loaded from, as an Eidola turn records the weights its
-                // tag resolved to — never a second read of the row, which an
-                // accept can move after the gate.
-                let leased = match self.local.lease_engine(&backend.id, &mref.model) {
-                    Some(leased) => leased,
-                    None => {
-                        self.load_local_model(model).await?;
-                        self.local
-                            .lease_engine(&backend.id, &mref.model)
-                            .ok_or_else(|| AppError::LocalEngine {
-                                failure: crate::LocalModelFailure::EngineLoadStopped {
-                                    message: format!(
-                                        "`{model}` was unloaded while the request was starting"
-                                    ),
-                                },
-                            })?
-                    }
-                };
-                resolved_sha256 = Some(leased.sha256);
-                engine_lease = Some(leased.lease);
-                let (engine_url, context_tokens) = (leased.url, leased.context_tokens);
-                let engine_auth = leased.secret.bearer();
-                let client = client_pool::TurnClient::plain(
-                    self.next_client_serial(),
-                    self.completion_client()?,
-                );
-                (
-                    client,
-                    engine_url,
-                    context_tokens as u64,
-                    None,
-                    Some(engine_auth),
-                    ToolPolicy::Learned,
-                    None,
-                    None,
-                )
+        // The space's agent for a bare model selection is found here, before
+        // an Eidola route is opened, so the turn knows its lineage before its
+        // first request, the catalog's.
+        if responder.is_none() && target.kind == BackendKind::Eidola {
+            responder = self
+                .find_agent_by_model(&db_conn, space_id, &target.canonical)
+                .await?;
+        }
+        let lineage = responder
+            .as_ref()
+            .map(|responder| client_pool::Lineage::Space {
+                space_id: space_id.to_string(),
+                participant_id: responder.participant_id.clone(),
+            });
+        let opening = route::Opening {
+            by: route::Requester::App,
+            lineage: lineage.as_ref(),
+        };
+        let (route, client) = Box::pin(self.open_route(&db_conn, &target, opening)).await?;
+        // Whose catalog is this? Declarations are acted on only when the
+        // client is talking to the trust root it was built with: an overridden
+        // base URL or measurement set means some other server, whose catalog
+        // this binary cannot vouch for, and there the declaration is a hint and
+        // discovery stays armed.
+        let tool_policy = match route.upstream.listed() {
+            Some(listed) if self.declarations_are_authoritative(&listed.eidola) => {
+                ToolPolicy::from_declaration(listed.entry.declared_capabilities().tool_calling)
             }
-            BackendKind::OpenAi => {
-                let base_url = backend
-                    .base_url
-                    .clone()
-                    .ok_or_else(|| AppError::NotConfigured {
-                        message: format!("backend `{}` has no base URL", backend.id),
-                    })?;
-                let external = self
-                    .external_client(&backend, ExternalPurpose::Completion)
-                    .await?;
-                let client = client_pool::TurnClient::plain(self.next_client_serial(), external);
-                let auth = backend.api_key.as_ref().map(|k| format!("Bearer {k}"));
-                // Context length is unknown for a generic server — 0
-                // resolves to the fallback completion ceiling below.
-                (
-                    client,
-                    base_url,
-                    0u64,
-                    None,
-                    auth,
-                    ToolPolicy::Learned,
-                    None,
-                    None,
-                )
-            }
-            BackendKind::Eidola => {
-                // The eidola row was already fetched by `require_backend`
-                // above — resolve its connection + trust bundle straight from
-                // it (base URL / measurements / hardware CAs, falling back to
-                // the embedded pin per column).
-                let eidola = EidolaResolved::from_row(
-                    &backend.id,
-                    Some(&backend),
-                    &backends::network(&db_conn).await?,
-                )?;
-                let base_url = eidola.base_url.clone();
-
-                // **The client this turn's requests go out on** (see
-                // [`client_pool`]): its lineage's pooled one, if it has one
-                // whose prefix-cache key still holds under this trust
-                // configuration, and otherwise a fresh one. Whether the turn
-                // is keyed at all is known only from the catalog below; a
-                // turn that turns out not to be gives up a pooled client
-                // before its first completion request
-                // ([`client_pool::may_carry`] in [`TurnPrep::send`]), so only
-                // the catalog fetch of its own lineage rides it.
-                //
-                // The space's agent for a bare model selection is found here,
-                // before the catalog fetch, so the turn knows its lineage
-                // before its first request.
-                if responder.is_none() {
-                    responder = self.find_agent_by_model(&db_conn, space_id, model).await?;
-                }
-                let pooled = match &responder {
-                    Some(responder) => {
-                        self.client_pool
-                            .checkout(
-                                &client_pool::Lineage::Space {
-                                    space_id: space_id.to_string(),
-                                    participant_id: responder.participant_id.clone(),
-                                },
-                                &self.client_identity(&eidola),
-                                &db_conn,
-                            )
-                            .await
-                    }
-                    None => None,
-                };
-                let client = match pooled {
-                    Some(client) => client,
-                    None => self.fresh_turn_client(&eidola).await?,
-                };
-
-                // A gateway lists what it serves; a direct engine says which
-                // weights it serves, and they are listed from this build's
-                // catalog as its gateway would list them.
-                let models = match eidola.role {
-                    backends::EidolaRole::Gateway => {
-                        fetch_models(client.client(), &base_url).await?
-                    }
-                    backends::EidolaRole::Engine => {
-                        let (route, _) = self.open_engine_route(&eidola, client.client()).await?;
-                        let models = self.engine_listing(&route);
-                        engine_route = Some(Arc::new(route));
-                        models
-                    }
-                };
-                turn_eidola = Some(eidola.clone());
-
-                // The catalog is allowed to shrink, and removing a row does not
-                // un-pick the participant, router or recorded model that names
-                // it. A stale selection, or one the gateway lists with nothing
-                // serving it now, is refused **by name**, here — ahead of the
-                // credential and ahead of any completion request — because
-                // the only thing worse than this failure is quietly answering
-                // with a different model. See [`AppError::ModelUnavailable`]
-                // and [`AppError::ModelNotServing`].
-                let model_entry = self.catalog_entry_for_new_work(
-                    &eidola.backend_id,
-                    &models.data,
-                    &wire_model,
-                    model,
-                )?;
-                route_architecture = model_entry.architecture();
-                // **Every request of the turn names the weights the turn
-                // resolved to.** A followed tag is pinned here to the hash the
-                // catalog gives it now, so a tool round or continuation later
-                // in the turn cannot land on other weights if a release moves
-                // the tag mid-turn; a pin stays the pin it was.
-                // A node is named by its weights: every request names the
-                // hash it serves, bare.
-                if let Some(route) = &engine_route {
-                    wire_model = route.sha256.clone();
-                    resolved_sha256 = Some(route.sha256.clone());
-                } else if let Some(sha256) = model_entry.sha256.as_deref()
-                    && eidola_common::model_reference::is_digest_hex(sha256)
-                    && let Ok(reference) =
-                        eidola_common::model_reference::ModelReference::parse(&wire_model)
-                {
-                    wire_model = eidola_common::model_reference::pinned(reference.tag(), sha256);
-                    resolved_sha256 = Some(sha256.to_string());
-                }
-                // A direct engine bills nothing.
-                let pricing = engine_route.is_none().then(|| {
-                    ChargePricing::from_catalog(&model_entry.pricing, model_entry.context_length)
-                });
-                // Whose catalog is this? Declarations are acted on only when
-                // the client is talking to the trust root it was built with:
-                // an overridden base URL or measurement set means some other
-                // server, whose catalog this binary cannot vouch for, and
-                // there the declaration is a hint and discovery stays armed.
-                // The two predicates are already computed on the path this
-                // turn took, so the rule costs nothing.
-                let tool_policy = if self.declarations_are_authoritative(&eidola) {
-                    ToolPolicy::from_declaration(model_entry.declared_capabilities().tool_calling)
-                } else {
-                    ToolPolicy::Learned
-                };
-                (
-                    client,
-                    base_url,
-                    model_entry.context_length,
-                    pricing,
-                    None,
-                    tool_policy,
-                    // Whether this model's engine reuses a prompt prefix, and
-                    // for how long — the only input deciding whether the turn
-                    // sends a prefix-cache key (see [`prefix_cache`]). Read
-                    // whoever's catalog this is: it shapes the request and
-                    // vouches for nothing, and the server it describes already
-                    // reads every prompt it would link.
-                    model_entry
-                        .declared_prompt_cache()
-                        .map(|policy| prefix_cache::CacheScope {
-                            policy,
-                            trust_domain: eidola.cache_trust_domain(),
-                            backend_id: eidola.backend_id.clone(),
-                        }),
-                    // The largest completion the catalog says this model may
-                    // be asked for — what the turn's ceiling is, below.
-                    model_entry.max_output_tokens,
-                )
-            }
+            _ => ToolPolicy::Learned,
         };
 
         // Whether this turn's endpoint can be offered a `tools` field at all.
@@ -9913,10 +9680,10 @@ impl Inner {
         // the descend-further affordance is withdrawn.
         let backend_accepts_tools = match tool_policy {
             ToolPolicy::Declared(supported) => supported,
-            ToolPolicy::Learned => !self.model_rejects_tools(&backend.id, &wire_model),
+            ToolPolicy::Learned => !self.model_rejects_tools(&route.backend_id, &route.wire_model),
         };
 
-        let output_limit = completion_ceiling(declared_max_output, context_length);
+        let output_limit = completion_ceiling(route.max_output(), route.context_length());
 
         // The target (the post being replied to / the generation being revised)
         // must belong to this space — otherwise a caller could splice another
@@ -9931,9 +9698,15 @@ impl Inner {
             Some(responder) => responder,
             None => {
                 let provider_id =
-                    db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;
-                self.resolve_or_mint_agent_by_model(&db_conn, space_id, model, &provider_id, now)
-                    .await?
+                    db::ensure_provider(&db_conn, &route.backend_id, "inference", now).await?;
+                self.resolve_or_mint_agent_by_model(
+                    &db_conn,
+                    space_id,
+                    &route.canonical,
+                    &provider_id,
+                    now,
+                )
+                .await?
             }
         };
         let space_id = space_id.to_string();
@@ -9942,7 +9715,7 @@ impl Inner {
         // carries the setting its answer began under instead** — the one the
         // request it extends sent, from the Record (`continuation_basis`) — so
         // a setting changed since cannot re-render the prompt it continues.
-        let reasoning_effort = match (&continuation_basis, route_architecture) {
+        let reasoning_effort = match (&continuation_basis, route.architecture()) {
             (Some(basis), _) => basis.reasoning_effort,
             (None, Some(_)) => responder.reasoning_effort,
             (None, None) => None,
@@ -9966,39 +9739,19 @@ impl Inner {
             None => Box::pin(self.assemble_context(&frame, backend_accepts_tools)).await?,
         };
 
-        // The spend side runs only for eidola turns. Local and external
-        // turns carry no charge estimate, no credential, and no ACT header
-        // (a local engine's or an openai backend's bearer key rides in
-        // `external_auth` instead)
-        // — which also means non-eidola inference needs no account or
-        // onboarding.
-        let auth_value = match remote_pricing {
-            None => external_auth,
-            Some(_) => None,
-        };
-
         let mut prep = TurnPrep {
             db_conn,
-            backend_id: backend.id,
-            engine_lease,
             client_slot: Arc::new(Mutex::new(client)),
             pool: Arc::clone(&self.client_pool),
             lineage: client_pool::Lineage::Space {
                 space_id: space_id.clone(),
                 participant_id: responder.participant_id.clone(),
             },
-            eidola: turn_eidola,
             inner: self.self_ref.clone(),
-            base_url,
             now,
             space_id,
-            model: model.to_string(),
-            wire_model,
-            resolved_sha256,
             weights_moved: false,
             responder,
-            prompt_format: route_architecture
-                .map(eidola_common::architecture::Architecture::prompt_format),
             reasoning_effort,
             output_limit,
             answer: AnswerSoFar::default(),
@@ -10016,19 +9769,13 @@ impl Inner {
             trace_reply_to: attach.reply_to.clone(),
             attach,
             tool_policy,
-            cache_scope,
+            cache_scope: route.cache_scope(),
             cache_clock: self.cache_clock.clone(),
             claimed_key: Arc::new(Mutex::new(None)),
-            context_length,
-            remote_pricing,
             budget,
             hold: Hold::unpaid(output_limit),
             total_credits: 0,
-            external_auth: auth_value,
-            plain_route: backend_kind != BackendKind::Eidola,
-            strictness: whole_answer::WholeAnswer::for_route(backend_kind, engine_route.as_deref())
-                .strictness(),
-            engine: engine_route,
+            route,
             bus: self.bus.clone(),
         };
         // The spend side runs only for eidola turns (a no-op otherwise): the
@@ -10988,7 +10735,7 @@ impl Inner {
         funding: Funding,
         declare: bool,
     ) -> Result<(), AppError> {
-        let Some(pricing) = prep.remote_pricing else {
+        let Some(pricing) = prep.route.upstream.pricing() else {
             return Ok(());
         };
         self.settle_before_next(prep).await?;
@@ -11015,7 +10762,7 @@ impl Inner {
         // Validate the final projected request (messages, effective tools,
         // flags and continuation) before asking for a local spend hold when
         // the Eidola route's catalog row names a known prompt format.
-        if let Some(format) = prep.prompt_format {
+        if let Some(format) = prep.route.prompt_format() {
             let projected = prep.projected_request_body(false, max_completion_tokens, declared);
             preflight_eidola_prompt(format, &projected)?;
         }
@@ -11029,7 +10776,13 @@ impl Inner {
         // rounds re-check it against their own (grown) estimate.
         check_turn_budget(credits, prep.budget)?;
         let spend = self
-            .acquire_spend(&prep.backend_id, &prep.db_conn, credits, prep.now, funding)
+            .acquire_spend(
+                &prep.route.backend_id,
+                &prep.db_conn,
+                credits,
+                prep.now,
+                funding,
+            )
             .await?;
         prep.total_credits += credits;
         prep.hold = Hold {
@@ -11283,7 +11036,7 @@ impl Inner {
                 continue;
             }
             if std::mem::take(&mut withdrawn) && retry_was_answered(&outcome) {
-                self.remember_tool_incapable(&prep.backend_id, &prep.wire_model);
+                self.remember_tool_incapable(&prep.route.backend_id, &prep.route.wire_model);
             }
             match outcome? {
                 RoundOutcome::Final(result) => return self.finish_turn(result).await,
@@ -11426,11 +11179,14 @@ impl Inner {
         let request_body = prep.request_body();
         let mut request = prep.with_body(
             prep.client()
-                .post(format!("{}/v1/chat/completions", prep.base_url))
+                .post(format!("{}/v1/chat/completions", prep.route.base_url))
                 .header("Accept", "text/event-stream"),
             &request_body,
         );
-        request = with_authorization(request, prep.external_auth.as_deref());
+        request = with_authorization(
+            request,
+            prep.route.upstream.plain_authorization().as_deref(),
+        );
 
         let resp = match prep.send(request).await {
             Ok(resp) => resp,
@@ -11505,11 +11261,11 @@ impl Inner {
             // The ceiling decides first, whatever the status
             // (`peer_read::answer_past_ceiling`).
             if answer.over_ceiling {
-                let e = peer_read::answer_past_ceiling(&prep.backend_id);
+                let e = peer_read::answer_past_ceiling(&prep.route.backend_id);
                 return Err(self.fail_round(prep, record_id.as_deref(), e).await);
             }
             if status.is_success() {
-                let e = whole_answer::not_an_event_stream(&prep.backend_id, status.as_u16());
+                let e = whole_answer::not_an_event_stream(&prep.route.backend_id, status.as_u16());
                 return Err(self.fail_round(prep, record_id.as_deref(), e).await);
             }
             // A non-2xx read whole needs no verdict: its status already says
@@ -11562,9 +11318,9 @@ impl Inner {
             refund: inline_refund,
         } = whole_answer::read_events(
             resp,
-            &prep.backend_id,
+            &prep.route.backend_id,
             peer_read::MAX_ASSEMBLED_STREAM_BYTES,
-            prep.strictness,
+            prep.route.upstream.whole_answer().strictness(),
             |json| {
                 if answer_hold.past_ceiling() {
                     return;
@@ -11682,7 +11438,7 @@ impl Inner {
         // with the refusal as its error, and no answer is written from what
         // was taken in.
         if answer_hold.past_ceiling() {
-            let e = peer_read::answer_past_ceiling(&prep.backend_id);
+            let e = peer_read::answer_past_ceiling(&prep.route.backend_id);
             return Err(self.fail_round(prep, record_id.as_deref(), e).await);
         }
 
@@ -15730,24 +15486,15 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    /// Test-only seam: mark `slug` as a loaded engine model for
-    /// `backend_id` served at `127.0.0.1:<port>`, loaded from weights of
+    /// Test-only seam: mark `slug` as a loaded engine model served at `127.0.0.1:<port>`, loaded from weights of
     /// `sha256` (the hash a turn leasing it records), so integration tests
     /// can drive engine-backed chat turns against a mock upstream without
     /// spawning a real `llama-server`. Returns the engine's API key, which
     /// every request to it carries as a bearer token.
     #[doc(hidden)]
     #[cfg(feature = "test-support")]
-    pub fn test_register_loaded_local_model(
-        &self,
-        backend_id: &str,
-        slug: &str,
-        port: u16,
-        sha256: &str,
-    ) -> String {
-        self.inner
-            .local
-            .register_for_test(backend_id, slug, port, sha256)
+    pub fn test_register_loaded_local_model(&self, slug: &str, port: u16, sha256: &str) -> String {
+        self.inner.local.register_for_test(slug, port, sha256)
     }
 
     /// Test-only seam: add `slug` as a local model whose file is a small GGUF
@@ -15775,15 +15522,12 @@ impl AppCore {
         self.inner.local.set_detection_home_for_test(home);
     }
 
-    /// Test-only seam: register an engine that is **still warming** for
-    /// `backend_id`'s current incarnation — a load in flight, as another
+    /// Test-only seam: register an engine that is **still warming** — a load in flight, as another
     /// caller would find it.
     #[doc(hidden)]
     #[cfg(all(feature = "test-support", feature = "desktop"))]
-    pub fn test_register_warming_local_model(&self, backend_id: &str, slug: &str, port: u16) {
-        self.inner
-            .local
-            .register_warming_for_test(backend_id, slug, port);
+    pub fn test_register_warming_local_model(&self, slug: &str, port: u16) {
+        self.inner.local.register_warming_for_test(slug, port);
     }
 
     /// Test-only seam: register a fake ready engine with explicit
@@ -15793,21 +15537,15 @@ impl AppCore {
     #[allow(clippy::too_many_arguments)]
     pub fn test_register_engine(
         &self,
-        backend_id: &str,
         slug: &str,
         port: u16,
         footprint: u64,
         pinned: bool,
         last_used_ms: i64,
     ) {
-        self.inner.local.register_engine_for_test(
-            backend_id,
-            slug,
-            port,
-            footprint,
-            pinned,
-            last_used_ms,
-        );
+        self.inner
+            .local
+            .register_engine_for_test(slug, port, footprint, pinned, last_used_ms);
     }
 
     /// Test-only seam: `chat` with an explicit per-round spend `budget`.
@@ -17607,7 +17345,7 @@ struct IssueCredentialsResponse {
     credits: i64,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct ModelPricingInfo {
     per_prompt_token: ScaledPriceInfo,
     /// A prompt token declared cached (`cached_prefix`), where the model sells
@@ -17622,7 +17360,7 @@ struct ModelPricingInfo {
     prompt_tiers: Vec<PromptPriceTierInfo>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct PromptPriceTierInfo {
     prompt_tokens_gte: u64,
     per_prompt_token: ScaledPriceInfo,
@@ -17630,7 +17368,7 @@ struct PromptPriceTierInfo {
     per_completion_token: ScaledPriceInfo,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct ScaledPriceInfo {
     value: u64,
     scale_factor: u64,
@@ -17683,7 +17421,7 @@ pub(crate) fn find_catalog_entry<'a>(
 /// row fails the whole response, so a server that adds a modality name, omits
 /// a leaf, or ships a capability object this build has never heard of must
 /// degrade to "undeclared" rather than take every conversation down with it.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(crate) struct ModelListEntry {
     pub(crate) id: String,
     /// The model's weights hash (`docs/model-identity.md`), when the catalog
@@ -17713,7 +17451,7 @@ pub(crate) struct ModelListEntry {
     architecture: Option<String>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 struct ModelCapabilitiesInfo {
     #[serde(default)]
     tool_calling: Option<CapabilityInfo>,
@@ -17732,7 +17470,7 @@ struct ModelCapabilitiesInfo {
 
 /// A capability leaf. An object rather than a bare boolean so the wire can
 /// grow a sibling key without a deployed client having to change type.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct CapabilityInfo {
     #[serde(default)]
     supported: Option<bool>,
@@ -17836,63 +17574,13 @@ impl CacheClock {
     }
 }
 
-/// What a keyed request body carries in its `cache_key` member until the
-/// transport starts writing it: a well-formed key (32 zero bytes) of exactly a
-/// real key's length, so the body's length — and its `Content-Length` — is
-/// fixed before the key is chosen. Never sent: [`keyed_body`] replaces it.
-const CACHE_KEY_PLACEHOLDER: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-
-/// A keyed request's body, as the transport will write it: the serialized body
-/// with the lineage's key **claimed at the moment the transport first asks for
-/// the body's bytes** — after the connection is open, TLS is up and the peer's
-/// attestation has passed, which is when anything in the body can first be
-/// observed.
-///
-/// That is the one invariant the rotation rule needs: **a key is judged at the
-/// instant it becomes observable.** Judged earlier — when the request was
-/// prepared or built — a slow connection, a slow attestation, or a process
-/// suspended in between could carry a key past its idle TTL or maximum age
-/// before anyone saw it. And the claim stamps the lineage's use only then, so
-/// a request whose connection never opened (DNS, refused, a failed handshake
-/// or attestation) never asks for its body, claims nothing, and leaves the
-/// lineage's idle clock where it was; one that asked may have been delivered,
-/// and is counted at that instant.
-///
-/// **The claim is also what binds a client to a key** ([`client_pool`]). A
-/// request on a client that carries none yet claims as above, and the client
-/// is then bound to the key it was handed and kept for the lineage's later
-/// requests. A request on a client already bound may be handed only that key
-/// ([`db::ClaimOutcome::Moved`] otherwise), and a client whose key has moved,
-/// or whose lineage can no longer send, is retired, so the lineage's next key
-/// is claimed on a fresh client.
-///
-/// The body is one chunk of a length known up front ([`CACHE_KEY_PLACEHOLDER`]
-/// is a key's length), so it is sent with a `Content-Length` exactly as the
-/// unkeyed body is. If the lineage can no longer send
-/// ([`db::ClaimOutcome::Unsendable`]), its key has moved past the client
-/// carrying the request, or its key cannot be read or written, the body
-/// carries a fresh random key that is stored nowhere and used once — exactly
-/// as unlinkable as no key, and the same length. Only if the OS cannot supply
-/// randomness at all does the body fail, and the request with it.
+/// A keyed turn's body ([`keyed`]), its key claimed from the local database.
 fn keyed_body(prep: &TurnPrep, body: &serde_json::Value) -> (crate::transport::Body, usize) {
-    // Padded before the key goes in, which is the placeholder's length: the
-    // padding trails the value, so the member is found where it always was.
-    let mut bytes = wire_body(body, prep.padding());
-    // Object members serialize sorted, and `cache_key` sorts first among the
-    // body's members, so the first unescaped occurrence is the member itself
-    // (a message's text holding the same characters is escaped).
-    let needle = format!("\"cache_key\":\"{CACHE_KEY_PLACEHOLDER}\"");
-    let at = bytes
-        .windows(needle.len())
-        .position(|w| w == needle.as_bytes())
-        .expect("a keyed body carries the placeholder")
-        + "\"cache_key\":\"".len();
-    let len = bytes.len();
     let conn = prep.db_conn.clone();
     let space_id = prep.space_id.clone();
     let participant_id = prep.responder.participant_id.clone();
-    let model = prep.model.clone();
-    let weights = prep.resolved_sha256.clone();
+    let model = prep.route.canonical.clone();
+    let weights = prep.route.sha256.clone();
     let scope = prep
         .cache_scope
         .clone()
@@ -17903,7 +17591,7 @@ fn keyed_body(prep: &TurnPrep, body: &serde_json::Value) -> (crate::transport::B
     let client_slot = Arc::clone(&prep.client_slot);
     let pool = Arc::clone(&prep.pool);
     let lineage = prep.lineage.clone();
-    let chunk = async move {
+    keyed::KeyedBody::new(body, prep.padding()).claimed_by(async move {
         // The client sending this body: [`TurnPrep::send`] has chosen it by
         // now, and the transport asks for the body only once it is executing.
         let client = Arc::clone(&client_slot.lock().expect("turn client lock poisoned"));
@@ -17919,46 +17607,20 @@ fn keyed_body(prep: &TurnPrep, body: &serde_json::Value) -> (crate::transport::B
             clock.now_ms(),
         )
         .await;
-        let key = match claimed {
-            Ok(db::ClaimOutcome::Claimed(key, identity)) => {
-                *claimed_key.lock().expect("claimed key lock poisoned") = Some(identity);
-                if carrying.is_none()
-                    && client.bind(client_pool::Binding {
-                        lineage,
-                        key: identity,
-                        key_model: prefix_cache::key_model(&model, weights.as_deref()),
-                        scope,
-                    })
-                {
-                    pool.adopt(&client);
-                }
-                key
+        if claimed.is_err() {
+            eprintln!(
+                "warning: a turn's prefix-cache key could not be claimed; sending a one-use key"
+            );
+        }
+        pool.key_to_send(&client, carrying, claimed.ok(), &claimed_key, |key| {
+            client_pool::Binding {
+                lineage,
+                key,
+                key_model: prefix_cache::key_model(&model, weights.as_deref()),
+                scope,
             }
-            Ok(db::ClaimOutcome::Unsendable | db::ClaimOutcome::Moved) => {
-                if carrying.is_some() {
-                    pool.evict(&client);
-                }
-                one_use_key()?
-            }
-            Err(_) => {
-                eprintln!(
-                    "warning: a turn's prefix-cache key could not be claimed; sending a one-use key"
-                );
-                one_use_key()?
-            }
-        };
-        bytes[at..at + CACHE_KEY_PLACEHOLDER.len()].copy_from_slice(key.as_str().as_bytes());
-        Ok::<_, std::io::Error>(bytes::Bytes::from(bytes))
-    };
-    (transport::deferred_body(chunk), len)
-}
-
-/// A key stored nowhere and sent once: what a keyed body carries when its
-/// lineage cannot (or can no longer) hold one.
-fn one_use_key() -> Result<prefix_cache::CacheKey, std::io::Error> {
-    prefix_cache::mint()
-        .map(|bytes| prefix_cache::CacheKey::from_bytes(&bytes))
-        .ok_or_else(|| std::io::Error::other("the operating system supplied no randomness"))
+        })
+    })
 }
 
 /// The answer a continuation extends, and how the request asks for it.
@@ -18322,14 +17984,11 @@ impl Hold {
 /// durable before and after the wire lives here.
 struct TurnPrep {
     db_conn: turso::Connection,
-    /// The configured backend this turn routes through — recorded on the
-    /// request row (the forensic reference).
-    backend_id: String,
-    /// For engine-backed turns: the in-flight hold on the serving engine.
-    /// Held for the turn's whole life (this struct's) so the engine is
-    /// never auto-unloaded mid-request; dropping releases it.
-    #[allow(dead_code)]
-    engine_lease: Option<local_models::EngineLease>,
+    /// Where this turn's requests go: the backend, held with what only its
+    /// kind has. A local engine's lease is in it, so the engine is never
+    /// unloaded while the turn lives. An Eidola route is pinned to the weights
+    /// the catalog resolved, so every round of the turn names the same ones.
+    route: route::Route,
     /// The client the turn's next request goes out on
     /// ([`client_pool::TurnClient`]): its lineage's pooled one, or one of its
     /// own. Replaced by a fresh one in [`Self::send`] whenever it may no
@@ -18342,32 +18001,11 @@ struct TurnPrep {
     /// The lineage this turn answers in: the scope its key, and so any
     /// client it shares, belongs to.
     lineage: client_pool::Lineage,
-    /// An Eidola turn's connection + trust bundle, which a fresh client for
-    /// it is built from; `None` on a plain route.
-    eidola: Option<EidolaResolved>,
     /// What builds that fresh client ([`Inner::fresh_turn_client`]).
     inner: std::sync::Weak<Inner>,
-    /// Whether this turn's route is one **no enclave vouches for** — an
-    /// engine or an external backend — whose requests are sent unpadded.
-    plain_route: bool,
-    /// How this turn's streams are read.
-    strictness: whole_answer::Strictness,
-    base_url: String,
     /// The preparation timestamp — spend/refund rows key off it.
     now: i64,
     space_id: String,
-    /// The canonical selection string (`qualified_model_id`) — recorded on
-    /// actions, shown in UIs, returned in `ChatResult`.
-    model: String,
-    /// The model id the backend's HTTP API expects in the request body.
-    /// Equals `model` except for openai backends (bare wire model) and
-    /// Eidola references, which go bare and, once the catalog has resolved
-    /// them, pinned to the weights hash (`tag@sha256:<hex>`), so every round
-    /// of the turn names the same weights.
-    wire_model: String,
-    /// The weights hash an Eidola turn resolved to; `None` for every other
-    /// backend, and for a catalog that does not publish hashes.
-    resolved_sha256: Option<String>,
     /// Set by [`Self::record_resolved_hash`] when this turn's answer is the
     /// first from new weights after an answer from other ones, and taken by
     /// [`Self::announce_moved_weights`] once the write has committed.
@@ -18378,11 +18016,6 @@ struct TurnPrep {
     continues: bool,
     /// Who is answering.
     responder: Responder,
-    /// The prompt format of the architecture an Eidola route's catalog row
-    /// names (`eidola_common::prompt_rules::PromptFormat`), when known.
-    /// `None` on plain routes (`local` / `openai`) and on Eidola catalog rows
-    /// that name no architecture this build knows.
-    prompt_format: Option<eidola_common::prompt_rules::PromptFormat>,
     /// The responding participant's `reasoning_effort`, sent on every request
     /// of the turn; `None` where it set none, or the route's model names no
     /// prompt format. A continuation's is the one the request it extends sent
@@ -18426,12 +18059,6 @@ struct TurnPrep {
     /// written against ([`TurnPrep::note_answered`]). `None` until a claim,
     /// and for a request that carried a one-use key.
     claimed_key: Arc<Mutex<Option<prefix_cache::KeyIdentity>>>,
-    /// The model's context window as the catalog states it (`0` when it is not
-    /// known): a declaration whose prompt limit exceeds it is not sent.
-    context_length: u64,
-    /// The model's catalog pricing for eidola turns; `None` for every
-    /// non-spend backend. Kept so a later round can re-estimate.
-    remote_pricing: Option<ChargePricing>,
     /// The per-turn spend ceiling, checked **per round** against that round's
     /// own estimate over the grown messages array.
     budget: Option<i64>,
@@ -18441,14 +18068,6 @@ struct TurnPrep {
     /// reports. A hold released because its request never left
     /// is taken back out ([`Self::settle_failed_send`]).
     total_credits: u128,
-    /// An external backend's own `Authorization` value (an OpenAI-compatible
-    /// backend's key); `None` for every Eidola turn, whose spend travels in
-    /// the body ([`TurnPrep::with_body`]).
-    external_auth: Option<String>,
-    /// A direct engine's route: the weights every request names, the token it
-    /// carries, and what each response's connection must have attested
-    /// ([`direct_engine::EngineRoute`]). `None` for every other turn.
-    engine: Option<Arc<direct_engine::EngineRoute>>,
     /// The invalidation bus, so the one place a settled hold is durably
     /// committed ([`SpendPrep::settle`]) can emit at the write.
     bus: BroadcastSource,
@@ -19251,7 +18870,7 @@ impl TurnPrep {
         ChatResult {
             space_id: self.space_id.clone(),
             content,
-            model: self.model.clone(),
+            model: self.route.canonical.clone(),
             input_tokens: tokens.input,
             output_tokens: tokens.output,
             reasoning_tokens: tokens.reasoning,
@@ -19298,7 +18917,7 @@ impl TurnPrep {
         declared: Option<eidola_common::engine_protocol::CachedPrefix>,
     ) -> serde_json::Value {
         let mut body = eidola_common::chat_completion_request_body(
-            &self.wire_model,
+            &self.route.wire_model,
             &self.context.messages,
             max_completion_tokens,
             &self.context.tool_schemas,
@@ -19376,7 +18995,7 @@ impl TurnPrep {
             }
         };
         let point = point?;
-        let model = prefix_cache::key_model(&self.model, self.resolved_sha256.as_deref());
+        let model = self.route.key_model();
         // Judged at the client's send margin, as `client_pool::may_carry`
         // judges the key before the send: a key due to rotate before the
         // request could be written is claimed afresh at the write, and a
@@ -19402,7 +19021,7 @@ impl TurnPrep {
             },
             &self.context.tool_schemas,
             &self.context.messages,
-            self.context_length,
+            self.route.context_length(),
         )?;
         let declared = pricing.hold(
             Prompt::Declared {
@@ -19515,22 +19134,14 @@ impl TurnPrep {
 
     /// How this turn's chat bodies are padded ([`Padding`]).
     fn padding(&self) -> Padding {
-        Padding::of_route(!self.plain_route, self.engine.is_some())
+        self.route.upstream.padding()
     }
 
     /// The failure a non-2xx answer is: a direct engine's refusal before
     /// admission by its exact pair ([`direct_engine::refusal_of`]), and the
     /// server's status and message otherwise.
     fn upstream_error(&self, status: http::StatusCode, text: &str) -> AppError {
-        if self.engine.is_some()
-            && let Some(refusal) = direct_engine::refusal_of(status.as_u16(), text)
-        {
-            return direct_engine::refused(&self.backend_id, refusal);
-        }
-        AppError::Server {
-            status: status.as_u16(),
-            message: parse_server_error_message(text),
-        }
+        self.route.answered_error(status.as_u16(), text)
     }
 
     /// The output a request that stopped at its ceiling counts against the
@@ -19547,14 +19158,15 @@ impl TurnPrep {
     /// A known format must allow the request that would resume the answer.
     /// With older catalogs or unknown formats, defer to the engine's verdict.
     fn format_allows_continuation(&self) -> bool {
-        self.prompt_format
+        self.route
+            .prompt_format()
             .is_none_or(eidola_common::prompt_rules::PromptFormat::continues_messages)
     }
 
     /// Only paid Eidola turns use the ladder. A direct engine gets the whole
     /// limit up front and can still offer manual continuation.
     fn continues_automatically(&self) -> bool {
-        self.eidola.is_some() && self.remote_pricing.is_some() && self.format_allows_continuation()
+        self.route.upstream.pricing().is_some() && self.format_allows_continuation()
     }
 
     /// Whether an answer that just stopped at its ceiling, exactly
@@ -19683,12 +19295,12 @@ impl TurnPrep {
         // weights to the pin the carrying connection's handshake satisfied —
         // on every connection a request of the turn rides, not only the one
         // the discovery did.
-        let request = match &self.engine {
+        let request = match self.route.upstream.node() {
             Some(route) => route.prepare(request),
             None => request,
         };
         let request = request
-            .record_backend(&self.backend_id)
+            .record_backend(&self.route.backend_id)
             .record_credential(self.credential_nonce())
             .build()
             .map_err(|e| unsent(AppError::from_request(e)))?;
@@ -19708,10 +19320,10 @@ impl TurnPrep {
         #[cfg(feature = "test-support")]
         self.pool.note_send(&self.lineage, &client);
         let sent = client.client().execute(request);
-        let response = match &self.engine {
+        let response = match self.route.upstream.node() {
             Some(route) => route.exchange(sent).await.map_err(|e| SendFailure {
                 never_left: e.never_left(),
-                error: e.into_app_error(&self.backend_id),
+                error: e.into_app_error(&self.route.backend_id),
             })?,
             None => sent.await.map_err(|e| SendFailure {
                 never_left: e.never_left(),
@@ -19740,11 +19352,11 @@ impl TurnPrep {
     /// retired, so the lineage's next turn opens a fresh one too. A plain
     /// route's client is never pooled and is always the turn's own.
     async fn ready_client(&mut self) -> Result<(), AppError> {
-        let Some(eidola) = &self.eidola else {
+        let Some(listed) = self.route.upstream.listed() else {
             return Ok(());
         };
         let current = self.turn_client();
-        let key_model = prefix_cache::key_model(&self.model, self.resolved_sha256.as_deref());
+        let key_model = self.route.key_model();
         if self
             .pool
             .may_carry(
@@ -19763,7 +19375,7 @@ impl TurnPrep {
         let inner = self.inner.upgrade().ok_or_else(|| AppError::Internal {
             message: "the core closed while a turn was sending".into(),
         })?;
-        let fresh = inner.fresh_turn_client(eidola).await?;
+        let fresh = inner.fresh_turn_client(&listed.eidola).await?;
         *self.client_slot.lock().expect("turn client lock poisoned") = fresh;
         Ok(())
     }
@@ -19800,7 +19412,7 @@ impl TurnPrep {
         let (_, error) = spend
             .settle(
                 &client,
-                &self.base_url,
+                &self.route.base_url,
                 &self.db_conn,
                 &self.bus,
                 inline,
@@ -19848,14 +19460,14 @@ impl TurnPrep {
     /// ever recorded moves nothing a notice reads, and neither does a
     /// continuation's, which that read skips.
     async fn record_resolved_hash(&mut self, action_id: &str) -> Result<(), AppError> {
-        let Some(sha256) = self.resolved_sha256.clone() else {
+        let Some(sha256) = self.route.sha256.clone() else {
             return Ok(());
         };
         let previous = db::last_model_sha256(
             &self.db_conn,
             &self.space_id,
             &self.responder.participant_id,
-            &self.model,
+            &self.route.canonical,
         )
         .await?;
         db::set_action_model_sha256(&self.db_conn, action_id, Some(&sha256)).await?;
@@ -19965,7 +19577,7 @@ impl TurnPrep {
                 action_type: "tool_call".to_string(),
                 status: "complete".to_string(),
                 intent: self.action_intent(),
-                model: Some(self.model.clone()),
+                model: Some(self.route.canonical.clone()),
                 input_tokens: sum_tokens(answer.tokens.input, input_tokens),
                 output_tokens: sum_tokens(answer.tokens.output, output_tokens),
                 // This round's own holds — each round is a separate priced
@@ -20139,7 +19751,7 @@ impl TurnPrep {
     ) {
         let mut assistant =
             narrated_tool_call_message(calls.iter().map(|c| c.raw.clone()).collect(), narration);
-        if !self.plain_route {
+        if self.route.upstream.listed().is_some() {
             let _ = eidola_common::chat_request::prune_message(
                 &mut assistant,
                 eidola_common::chat_request::UnknownMember::Drop,
@@ -20209,7 +19821,7 @@ impl TurnPrep {
                 action_type: "decision".to_string(),
                 status: "complete".to_string(),
                 intent: Some("decline".to_string()),
-                model: Some(self.model.clone()),
+                model: Some(self.route.canonical.clone()),
                 input_tokens: None,
                 output_tokens: None,
                 credits_consumed: None,
@@ -20386,7 +19998,7 @@ impl TurnPrep {
                 action_type: "inference".to_string(),
                 status: "complete".to_string(),
                 intent: self.action_intent(),
-                model: Some(self.model.clone()),
+                model: Some(self.route.canonical.clone()),
                 input_tokens: tokens.input,
                 output_tokens: tokens.output,
                 // A turn that bills nothing records no charge (`None`), not a
@@ -20395,14 +20007,17 @@ impl TurnPrep {
                 // never left holds no spend (the unsent hold was released),
                 // and its earlier requests were still paid.
                 credits_consumed: self
-                    .remote_pricing
+                    .route
+                    .upstream
+                    .pricing()
                     .map(|_| (answer.credits + this_credits) as i64),
                 truncated,
                 // Never offer a continuation that paid prompt preflight
                 // would refuse. Direct engines decide for themselves.
                 resumable: truncated
                     && resumable
-                    && (self.remote_pricing.is_none() || self.format_allows_continuation()),
+                    && (self.route.upstream.pricing().is_none()
+                        || self.format_allows_continuation()),
                 created_at: now_ms(),
             },
         )
@@ -25417,16 +25032,6 @@ pub(crate) enum Padding {
 }
 
 impl Padding {
-    /// The padding of an Eidola route (`eidola`): a direct engine's, or a
-    /// gateway's; every other route sends its body as it is.
-    pub(crate) fn of_route(eidola: bool, engine: bool) -> Self {
-        match (eidola, engine) {
-            (true, true) => Padding::Node,
-            (true, false) => Padding::Gateway,
-            (false, _) => Padding::None,
-        }
-    }
-
     fn limit(self) -> Option<usize> {
         match self {
             Padding::None => None,
@@ -25434,6 +25039,14 @@ impl Padding {
                 Some(eidola_common::engine_protocol::GATEWAY_MAX_REQUEST_BODY_BYTES)
             }
             Padding::Node => Some(eidola_common::engine_protocol::MAX_REQUEST_BODY_BYTES),
+        }
+    }
+
+    /// `bytes`, a JSON text, with this padding's trailing spaces.
+    fn pad(self, bytes: Vec<u8>) -> Vec<u8> {
+        match self.limit() {
+            Some(limit) => eidola_common::stream_shape::pad_request_body(bytes, limit),
+            None => bytes,
         }
     }
 }
@@ -25448,10 +25061,7 @@ impl Padding {
 /// Local engines and external backends are sent the body as it is.
 pub(crate) fn wire_body(body: &serde_json::Value, padding: Padding) -> Vec<u8> {
     let bytes = serde_json::to_vec(body).expect("a JSON value serializes");
-    match padding.limit() {
-        Some(limit) => eidola_common::stream_shape::pad_request_body(bytes, limit),
-        None => bytes,
-    }
+    padding.pad(bytes)
 }
 
 /// `request` with `body` as its JSON, padded ([`wire_body`]) as `padding`
@@ -27060,7 +26670,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                assert!(matches!(claimed, db::ClaimOutcome::Claimed(..)));
+                assert!(matches!(claimed, prefix_cache::ClaimOutcome::Claimed(..)));
                 let mut rows = conn
                     .query(
                         "SELECT key_bytes FROM prefix_cache_key WHERE space_id = ?1",

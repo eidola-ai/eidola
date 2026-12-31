@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{DownloadEntry, HashEntry, PROGRESS_EMIT_INTERVAL, models_dir, prettify_stem};
+use super::{
+    DownloadEntry, HashEntry, PROGRESS_EMIT_INTERVAL, local_slug, models_dir, prettify_stem,
+};
 use crate::Inner;
 use crate::backends::LOCAL_BACKEND_ID;
 use crate::changes::Change;
@@ -16,7 +18,7 @@ use crate::local_models::rows::{self, FileStat, LocalModelRow, Observation};
 use crate::local_models::{
     DetectedLocalModel, LoadRefusal, LocalModelFailure, LocalModelInfo, LocalModelIntegrity,
     LocalModelOrigin, LocalModelSource, LocalModelSpec, LocalModelStatus, LocalModelsState,
-    engine_key_for_id, engine_model_id, load_refused, resolve_local_engine,
+    engine_model_id, load_refused, resolve_local_engine,
 };
 
 /// What passed the change gate: the row, its file as it stands, and the
@@ -208,13 +210,12 @@ impl Inner {
                 (Some(stat), _) if *stat == row.accepted.stat => LocalModelIntegrity::Intact,
                 (Some(_), _) => LocalModelIntegrity::Unverified,
             };
-            let key = (LOCAL_BACKEND_ID.to_string(), row.slug.clone());
-            let status = self.engine_status(&key).unwrap_or_else(|| {
+            let status = self.engine_status(&row.slug).unwrap_or_else(|| {
                 self.hash_status(&row.slug)
                     .unwrap_or(LocalModelStatus::Available)
             });
             let path = Path::new(&row.accepted.stat.path);
-            let failure = self.failure(&key);
+            let failure = self.failure(&row.slug);
             models.push(LocalModelInfo {
                 id: engine_model_id(LOCAL_BACKEND_ID, &row.slug),
                 slug: row.slug.clone(),
@@ -281,11 +282,8 @@ impl Inner {
         // error must stay visible.
         {
             let failures = self.local.failures.lock().expect("failures lock");
-            for ((backend_id, slug), failure) in failures.iter() {
-                if backend_id != LOCAL_BACKEND_ID
-                    || is_row(slug)
-                    || models.iter().any(|m| &m.slug == slug)
-                {
+            for (slug, failure) in failures.iter() {
+                if is_row(slug) || models.iter().any(|m| &m.slug == slug) {
                     continue;
                 }
                 models.push(LocalModelInfo {
@@ -313,9 +311,9 @@ impl Inner {
         })
     }
 
-    fn engine_status(&self, key: &super::EngineKey) -> Option<LocalModelStatus> {
+    fn engine_status(&self, slug: &str) -> Option<LocalModelStatus> {
         let engines = self.local.engines.lock().expect("engines lock");
-        engines.get(key).map(|e| {
+        engines.get(slug).map(|e| {
             if e.ready {
                 LocalModelStatus::Loaded {
                     port: e.port,
@@ -336,12 +334,12 @@ impl Inner {
         })
     }
 
-    fn failure(&self, key: &super::EngineKey) -> Option<LocalModelFailure> {
+    fn failure(&self, slug: &str) -> Option<LocalModelFailure> {
         self.local
             .failures
             .lock()
             .expect("failures lock")
-            .get(key)
+            .get(slug)
             .map(|f| f.failure.clone())
     }
 
@@ -703,8 +701,7 @@ impl Inner {
     /// Stop the engine serving `slug`, whatever instance it is: its file is
     /// no longer one the reader accepted, or its row is gone.
     fn retire_local_engine(&self, slug: &str) {
-        let key = (LOCAL_BACKEND_ID.to_string(), slug.to_string());
-        if let Some(entry) = self.local.take_engine(&key) {
+        if let Some(entry) = self.local.take_engine(slug) {
             let _ = entry.shutdown.send(());
         }
     }
@@ -772,7 +769,6 @@ impl Inner {
     /// [`Change::Participants`].
     pub(crate) async fn forget_local_model(&self, id: &str) -> Result<(), AppError> {
         let slug = local_slug(id)?;
-        let key = (LOCAL_BACKEND_ID.to_string(), slug.clone());
         let lock = self.local.gate_lock(&slug);
         let _checking = lock.lock().await;
         if self
@@ -780,7 +776,7 @@ impl Inner {
             .engines
             .lock()
             .expect("engines lock")
-            .contains_key(&key)
+            .contains_key(&slug)
         {
             return Err(AppError::LocalModel {
                 message: format!("`{slug}` is loaded — unload it before forgetting it"),
@@ -796,7 +792,7 @@ impl Inner {
             .failures
             .lock()
             .expect("failures lock")
-            .remove(&key);
+            .remove(&slug);
         self.bus.emit(Change::LocalModels);
         self.bus.emit(Change::Participants);
         Ok(())
@@ -832,17 +828,6 @@ impl Inner {
             })
         }
     }
-}
-
-/// The slug a local-model verb names: `<slug>@local`, or a bare slug.
-fn local_slug(id: &str) -> Result<String, AppError> {
-    let (backend, slug) = engine_key_for_id(id);
-    if backend != LOCAL_BACKEND_ID {
-        return Err(AppError::LocalModel {
-            message: format!("backend `{backend}` has no local models"),
-        });
-    }
-    Ok(slug)
 }
 
 /// The model a spec names, checked the way detection checks one.
