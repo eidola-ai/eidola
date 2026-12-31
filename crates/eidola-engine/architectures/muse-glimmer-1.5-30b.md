@@ -1,0 +1,31 @@
+# Muse Glimmer 1.5 30B
+
+`meta-models/Muse-Glimmer-1.5-30B-NVFP4`, text only, on one Blackwell GPU, with the DFlash-2 drafter of `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`.
+
+**Status: the architecture is described here; no code yet.** `eidola_common::architecture::Architecture` has no variant for it: a variant names its prompt format, and the chat layer has none for this model.
+
+## The model
+
+- **52 dense layers**, hidden size 6,656, each attention then a SwiGLU MLP of 19,968. The vocabulary is 202,048, the context 1,048,576 positions.
+- **Attention.** 32 query heads and 2 KV heads of 128. Three sliding layers then one global, thirteen times over, so the last layer is global. A sliding query sees 2,048 positions, its own included, with rotary position over the whole head (θ 500,000); a global query sees every earlier position with no rotary position at all. Queries and keys are RMS-normalised per head without a weight, queries are then multiplied by 3.87, and a sigmoid gate multiplies the output before `o_proj`.
+- **Sandwich norms.** Each block has a norm before it (ε 1e-5) and another between its output and the residual (ε 1e-8), all zero-centred (`1 + w`). The embedding goes through a norm with no weight. The final norm's weight is plain.
+- **Soft-capped logits.** `20 · tanh(l · 0.19611613 / 20)`, each step rounded to BF16. Values near ±20 are 0.125 apart, so ties at the top are ordinary; every choice breaks them by the lower token id, after the cap.
+- **Precision (NVFP4).** Every projection, the embedding and the head are FP4 E2M1 with an E4M3 scale per 16 consecutive columns of a row and one F32 scale a tensor. The MLP's inputs are FP4 too (W4A4), with a calibrated F32 scale a tensor; everything else takes BF16 inputs (W4A16). The norms and the KV cache are BF16. The model was trained for this format. The BF16 release is the same network.
+- **Size.** 17.4 GB in 5 shards, 1.7 GB of it a vision tower the text path never reads; the drafter is 1.9 GB. BF16 is 59.6 GB and 5.5 GB.
+- **KV.** 1,024 bytes a layer and position: 13,312 bytes a position in the global layers, and at most 81.8 MB a sequence in the sliding ones.
+
+## The drafter
+
+DFlash-2 drafts a whole block in one pass. Its context, for every position the target has run, is the target's residual streams after layers 1, 13, 25, 37 and 49, projected and normalised once, from which each of its five layers makes that position's keys and values. A block is the last chosen token and up to 15 mask tokens: its rows attend to one another in both directions and to the context in a 2,048-position window. Short convolutions over the block wrap each layer's attention and MLP. Each mask row proposes the 16 best tokens of the target's own head, and a rank-256 selector scores each pair of consecutive candidates and picks the path. A draft is kept only if it equals the token the target chooses, as everywhere in the engine.
+
+## Naming
+
+The module is `muse` in the model, chat, CPU and CUDA crates; test, example, script, fixture and kernel source files carry the prefix `muse_`.
+
+## How it will be verified
+
+As for the other architectures, each level is held to the one before it:
+
+1. **The reference forward** (`eidola-engine-model`): an f32 forward with the released model's rounding points, exact against the released modelling code (Transformers' `muse_glimmer`, and vLLM's for NVFP4 arithmetic and the drafter) with its unspecified operations pinned, and a health check on the real checkpoint (a known one-word answer and a next-token accuracy floor over a fixed passage).
+2. **The CPU executor** (`eidola-engine-cpu`) equal to that forward bit for bit through the real scheduler: chunkings, interleavings, prefix hits, contexts past the window, and drafts accepted and rejected.
+3. **The CUDA executor** (`eidola-engine-cuda`): held to measured bounds against the CPU executor, and reproducible (greedy and seeded sampled tokens) whatever the batch, the chunking, a cache hit or the draft width.
