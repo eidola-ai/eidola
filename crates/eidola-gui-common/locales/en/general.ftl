@@ -75,7 +75,6 @@ general-login-item-not-here = Opening at login is not available on this platform
 general-command-line = Command line
 general-cli-field = Terminal command
 general-cli-not-installed = Not installed. Installing puts an `eidola` command in { $dir }, linked to this copy of Eidola, so you can run it from Terminal.
-general-cli-needs-admin = macOS will ask for an administrator's password.
 general-cli-installed = Installed — `eidola` in Terminal runs this copy of Eidola, through { $path }.
 general-cli-dangling = { $path } points at a copy of Eidola that is no longer there ({ $target }) — the app was probably moved. Update the link to use this copy.
 general-cli-other-copy = { $path } runs another copy of Eidola, at { $target }. Update the link to use this copy.
@@ -88,20 +87,18 @@ general-cli-unreadable = Couldn't check { $path } — “{ $reason }”
 general-cli-not-bundled = Available only when Eidola runs as an installed app.
 general-cli-translocated = macOS is running this copy of Eidola from a temporary location, and a link to it would stop working. Move Eidola into your Applications folder, open it from there, then install.
 general-cli-missing = This copy of Eidola has no command-line tool inside it.
-# The verb. The "…" form is shown when a password prompt follows the press.
+# The verb.
 general-cli-install = Install
-general-cli-install-admin = Install…
 general-cli-install-name = Install the eidola command in { $dir }
 general-cli-update = Update link
-general-cli-update-admin = Update link…
 general-cli-update-name = Point { $path } at this copy of Eidola
 # Shown in place of the verb while it runs.
 general-cli-installing = Installing…
-general-cli-waiting = Waiting for an administrator's password…
-# After the password prompt was dismissed.
-general-cli-declined = Nothing was changed. To install it yourself, run this in Terminal:
 # $reason is what the operating system said, in its own words.
 general-cli-failed = Couldn't install the command — “{ $reason }”
+# Shown with the command where only an administrator can write.
+general-cli-terminal = Only an administrator can change { $dir }, so run this in Terminal. It will ask for your password:
+# Shown with the command after a failed install.
 general-cli-manual = To install it yourself, run this in Terminal:
 general-cli-copy = Copy
 general-cli-copy-name = Copy the install command

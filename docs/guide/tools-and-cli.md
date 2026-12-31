@@ -81,7 +81,7 @@ Every Eidola desktop installation bundles the `eidola` command-line tool built f
 
 ### Getting `eidola` on your `PATH`
 
-- **macOS:** Open **Settings → General**, find the **Command line** row, and click to install the `eidola` link onto your `PATH`.
+- **macOS:** Open **Settings → General**, and find the **Command line** row. Choose **Install** if it is offered; otherwise copy the command shown there and run it in Terminal, which asks for your password because only an administrator can change `/usr/local/bin`.
 - **Linux:** The `.deb` package installs `/usr/bin/eidola` automatically, and a Nix installation provides `eidola` in `bin/`. For servers or terminal-only machines, standalone static Linux binaries (`amd64` and `arm64`) are also published on [GitHub Releases](https://github.com/eidola-ai/eidola/releases).
 
 ### Sharing your profile with the desktop app

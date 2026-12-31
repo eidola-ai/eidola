@@ -33,15 +33,17 @@
 //!
 //! **Privilege.** [`LINK_DIR`] is on the default macOS `PATH`, but it may not
 //! exist and is usually root-owned. When the nearest existing directory on the
-//! way to it is writable the script runs directly; otherwise it runs through
-//! AppleScript's `do shell script … with administrator privileges`, the
-//! standard macOS authorization prompt. **No path is ever spliced into code**:
-//! the script is a constant, and the AppleScript passes the script and every
-//! path as `argv`, shell-quoted by AppleScript's own `quoted form of`. A bundle
-//! path containing quotes, `$( … )`, `;` or a newline therefore reaches `ln` as
-//! one literal argument — pinned by running the very same AppleScript, without
-//! the privilege clause, against hostile temporary paths
-//! (`the_applescript_route_passes_hostile_paths_literally`).
+//! way to it is writable the app makes the link itself; otherwise it shows the
+//! `sudo` command that would ([`Decision::Terminal`]) and the reader runs it.
+//! **The app never asks for an administrator's password here**: macOS words
+//! that prompt as a warning about an unverified script that may be malware,
+//! which nobody should be taught to accept for the sake of one link.
+//!
+//! **No path is ever spliced into code.** The script is a constant that takes
+//! every path as an argument, and the Terminal command quotes each one
+//! ([`shell_quote`]). A bundle path containing quotes, `$( … )`, `;` or a
+//! newline therefore reaches `ln` as one literal argument by either way
+//! (`hostile_paths_are_passed_literally`).
 
 use std::path::{Component, Path, PathBuf};
 
@@ -184,30 +186,33 @@ pub struct DirAccess {
     pub writable: bool,
 }
 
-/// What pressing the verb would do.
+/// What the row can offer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     /// Nothing to do; offer no verb.
     Nothing,
     /// Create the link, or replace an Eidola-bundle link with it.
-    Install { replace: bool, admin: bool },
+    Install { replace: bool },
+    /// The same, where only an administrator can write: offer the command to
+    /// run in Terminal, and no verb.
+    Terminal { replace: bool },
     /// Something not ours is there; never replace it.
     Refuse(Blocker),
 }
 
-/// The pure decision: create, replace, refuse — and whether it needs an
-/// administrator.
+/// The pure decision: create, replace or refuse — and whether the app does it
+/// or the reader does, in Terminal.
 pub fn decide(state: &LinkState, access: DirAccess) -> Decision {
-    let admin = !access.writable;
+    let link = |replace| {
+        if access.writable {
+            Decision::Install { replace }
+        } else {
+            Decision::Terminal { replace }
+        }
+    };
     match state {
-        LinkState::NotInstalled => Decision::Install {
-            replace: false,
-            admin,
-        },
-        LinkState::Stale { .. } => Decision::Install {
-            replace: true,
-            admin,
-        },
+        LinkState::NotInstalled => link(false),
+        LinkState::Stale { .. } => link(true),
         LinkState::Occupied(blocker) => Decision::Refuse(blocker.clone()),
         LinkState::Installed | LinkState::Unavailable(_) | LinkState::Unreadable(_) => {
             Decision::Nothing
@@ -236,13 +241,15 @@ impl Snapshot {
         decide(&self.state, self.access)
     }
 
-    /// The commands a reader can run in Terminal to do what the verb would
-    /// have done — offered when they decline the password prompt or the
-    /// install fails. `None` when the verb would do nothing or refuse: this
-    /// never suggests replacing something that is not ours.
+    /// The command a reader can run in Terminal to make the link — the only
+    /// way where it takes an administrator, and the fallback when the app's
+    /// own install fails. `None` when there is nothing to do or something not
+    /// ours is there: this never suggests replacing that.
     pub fn manual_command(&self) -> Option<String> {
-        let Decision::Install { replace, admin } = self.decision() else {
-            return None;
+        let (replace, admin) = match self.decision() {
+            Decision::Install { replace } => (replace, false),
+            Decision::Terminal { replace } => (replace, true),
+            Decision::Nothing | Decision::Refuse(_) => return None,
         };
         let source = self.source.as_deref()?;
         Some(manual_command(
@@ -261,7 +268,7 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// The Terminal fallback for an install. Pure, so the quoting is tested.
+/// The Terminal command for an install. Pure, so the quoting is tested.
 pub fn manual_command(
     source: &Path,
     dir: &Path,
@@ -307,34 +314,10 @@ exec /bin/ln -s -- "$src" "$dst"
 
 /// The exit status [`INSTALL_SCRIPT`] uses for "something not ours is there".
 const REFUSED_STATUS: i32 = 3;
-/// AppleScript's "User canceled." — the password prompt was dismissed.
-const USER_CANCELED: i32 = -128;
-
-/// The AppleScript that runs [`INSTALL_SCRIPT`]. Every input arrives as
-/// `argv` and is shell-quoted by `quoted form of`; nothing is interpolated
-/// into source. `privileged` adds the authorization clause — the only
-/// difference between what ships and what the tests run.
-// not localized: AppleScript source
-pub fn applescript(privileged: bool) -> String {
-    format!(
-        "on run argv\n\
-         do shell script \"/bin/sh -c \" & quoted form of (item 1 of argv) & \" eidola-install \" \
-         & quoted form of (item 2 of argv) & \" \" & quoted form of (item 3 of argv) & \" \" \
-         & quoted form of (item 4 of argv){}\n\
-         end run",
-        if privileged {
-            " with administrator privileges"
-        } else {
-            ""
-        }
-    )
-}
 
 /// How an install did not happen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallFailure {
-    /// The reader dismissed the administrator prompt. Nothing changed.
-    Declined,
     /// Something that is not an Eidola link is at the path. Nothing changed.
     Refused,
     /// The install stopped without an answer. Whether it finished is unknown.
@@ -343,77 +326,24 @@ pub enum InstallFailure {
     Failed(String),
 }
 
-/// How [`install`] runs the script.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Route {
-    /// `/bin/sh` as this user.
-    Direct,
-    /// Through `osascript`; `privileged` asks for an administrator.
-    AppleScript { privileged: bool },
-}
-
-impl Route {
-    /// The route a decision calls for.
-    pub fn for_admin(admin: bool) -> Self {
-        if admin {
-            Route::AppleScript { privileged: true }
-        } else {
-            Route::Direct
-        }
-    }
-}
-
-/// Map an `osascript` failure: its stderr ends `… (N)`, with `N` the error
-/// number — the script's own exit status, or AppleScript's.
-pub fn applescript_failure(stderr: &str) -> InstallFailure {
-    let text = stderr.trim();
-    let code = text
-        .strip_suffix(')')
-        .and_then(|t| t.rsplit_once('('))
-        .and_then(|(_, n)| n.parse::<i32>().ok());
-    match code {
-        Some(USER_CANCELED) => InstallFailure::Declined,
-        Some(REFUSED_STATUS) => InstallFailure::Refused,
-        _ => InstallFailure::Failed(
-            text.split_once("execution error: ")
-                .map_or(text, |(_, m)| m)
-                .to_string(),
-        ),
-    }
-}
-
-/// Link `dir/eidola` to `source`. Blocking: the privileged route waits on the
-/// reader's password, so callers run this off the main thread.
+/// Link `dir/eidola` to `source`, as this user. Blocking, so callers run it off
+/// the main thread.
 #[cfg(unix)]
-pub fn install(source: &Path, dir: &Path, route: Route) -> Result<(), InstallFailure> {
-    use std::process::Command;
-    let link = dir.join(LINK_NAME);
-    let args = [dir.as_os_str(), source.as_os_str(), link.as_os_str()];
-    let output = match route {
-        Route::Direct => Command::new("/bin/sh")
-            .arg("-c")
-            .arg(INSTALL_SCRIPT)
-            .arg("eidola-install")
-            .args(args)
-            .output(),
-        Route::AppleScript { privileged } => Command::new("/usr/bin/osascript")
-            .arg("-e")
-            .arg(applescript(privileged))
-            .arg(INSTALL_SCRIPT)
-            .args(args)
-            .output(),
-    }
-    .map_err(|e| InstallFailure::Failed(e.to_string()))?;
+pub fn install(source: &Path, dir: &Path) -> Result<(), InstallFailure> {
+    let output = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(INSTALL_SCRIPT)
+        .arg("eidola-install")
+        .args([dir, source, &dir.join(LINK_NAME)])
+        .output()
+        .map_err(|e| InstallFailure::Failed(e.to_string()))?;
     if output.status.success() {
-        return Ok(());
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    match route {
-        Route::Direct if output.status.code() == Some(REFUSED_STATUS) => {
-            Err(InstallFailure::Refused)
-        }
-        Route::Direct => Err(InstallFailure::Failed(stderr.trim().to_string())),
-        Route::AppleScript { .. } => Err(applescript_failure(&stderr)),
+        Ok(())
+    } else if output.status.code() == Some(REFUSED_STATUS) {
+        Err(InstallFailure::Refused)
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(InstallFailure::Failed(stderr.trim().to_string()))
     }
 }
 
@@ -673,7 +603,7 @@ mod tests {
     }
 
     #[test]
-    fn the_decision_says_create_replace_or_nothing_and_who_may_do_it() {
+    fn the_decision_says_create_replace_or_nothing_and_who_does_it() {
         let writable = DirAccess {
             exists: true,
             writable: true,
@@ -684,29 +614,17 @@ mod tests {
         };
         assert_eq!(
             decide(&LinkState::NotInstalled, writable),
-            Decision::Install {
-                replace: false,
-                admin: false
-            }
+            Decision::Install { replace: false }
         );
         assert_eq!(
             decide(&LinkState::NotInstalled, locked),
-            Decision::Install {
-                replace: false,
-                admin: true
-            }
+            Decision::Terminal { replace: false }
         );
         let stale = LinkState::Stale {
             target: PathBuf::from(CLI),
             dangling: true,
         };
-        assert_eq!(
-            decide(&stale, locked),
-            Decision::Install {
-                replace: true,
-                admin: true
-            }
-        );
+        assert_eq!(decide(&stale, locked), Decision::Terminal { replace: true });
         for state in [
             LinkState::Installed,
             LinkState::Unavailable(Unavailable::NotInBundle),
@@ -717,7 +635,7 @@ mod tests {
     }
 
     #[test]
-    fn the_terminal_fallback_quotes_every_path() {
+    fn the_terminal_command_quotes_every_path() {
         let source = Path::new("/Users/r/it's here/Eidola.app/Contents/MacOS/eidola-cli");
         assert_eq!(
             manual_command(source, Path::new("/usr/local/bin"), false, true, true),
@@ -730,37 +648,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn applescript_failures_are_read_by_their_number() {
-        assert_eq!(
-            applescript_failure("0:17: execution error: User canceled. (-128)\n"),
-            InstallFailure::Declined
-        );
-        assert_eq!(
-            applescript_failure(
-                "7:119: execution error: The command exited with a non-zero status. (3)"
-            ),
-            InstallFailure::Refused
-        );
-        assert_eq!(
-            applescript_failure("7:119: execution error: mkdir: /x: Read-only file system (1)"),
-            InstallFailure::Failed("mkdir: /x: Read-only file system (1)".into())
-        );
-    }
-
-    #[test]
-    fn only_the_shipped_script_asks_for_privileges() {
-        assert!(applescript(true).contains("with administrator privileges"));
-        assert!(!applescript(false).contains("administrator"));
-        // Nothing but `argv` reaches the shell, and only through
-        // `quoted form of`.
-        let script = applescript(true);
-        assert_eq!(script.matches("quoted form of").count(), 4);
-        assert_eq!(script.matches("item ").count(), 4);
-    }
-
-    /// The edge, against temporary directories only — never `LINK_DIR`, and
-    /// never the privileged route (that is a real authorization prompt; the
+    /// The edge, against temporary directories only — never `LINK_DIR` (the
     /// manual-verification checklist covers it). macOS only: the script names
     /// `/bin` and `/usr/bin` tools a Nix build sandbox does not have, and
     /// macOS is the only platform that runs it.
@@ -808,14 +696,8 @@ mod tests {
             let snap = snapshot_for(&first, &dir);
             assert_eq!(snap.state, LinkState::NotInstalled);
             assert!(!snap.access.exists && snap.access.writable);
-            assert_eq!(
-                snap.decision(),
-                Decision::Install {
-                    replace: false,
-                    admin: false
-                }
-            );
-            install(snap.source.as_deref().unwrap(), &dir, Route::Direct).unwrap();
+            assert_eq!(snap.decision(), Decision::Install { replace: false });
+            install(snap.source.as_deref().unwrap(), &dir).unwrap();
             assert_eq!(snapshot_for(&first, &dir).state, LinkState::Installed);
 
             // The app moves: the link dangles, and the moved app replaces it.
@@ -831,7 +713,7 @@ mod tests {
                     dangling: true
                 }
             );
-            install(snap.source.as_deref().unwrap(), &dir, Route::Direct).unwrap();
+            install(snap.source.as_deref().unwrap(), &dir).unwrap();
             assert_eq!(snapshot_for(&moved, &dir).state, LinkState::Installed);
 
             // A second, still-present copy is "another copy", and is replaced
@@ -864,10 +746,7 @@ mod tests {
             );
             // Asked anyway (the race the decision cannot see), the script still
             // refuses, and the file is untouched.
-            assert_eq!(
-                install(&source, &dir, Route::Direct),
-                Err(InstallFailure::Refused)
-            );
+            assert_eq!(install(&source, &dir), Err(InstallFailure::Refused));
             assert_eq!(fs::read(&link).unwrap(), b"#!/bin/sh\necho mine\n");
 
             // A link to something else.
@@ -878,10 +757,7 @@ mod tests {
                 snapshot_for(&exe, &dir).state,
                 LinkState::Occupied(Blocker::Link(own.clone()))
             );
-            assert_eq!(
-                install(&source, &dir, Route::Direct),
-                Err(InstallFailure::Refused)
-            );
+            assert_eq!(install(&source, &dir), Err(InstallFailure::Refused));
             assert_eq!(fs::read_link(&link).unwrap(), own);
 
             // A directory.
@@ -891,15 +767,12 @@ mod tests {
                 snapshot_for(&exe, &dir).state,
                 LinkState::Occupied(Blocker::Directory)
             );
-            assert_eq!(
-                install(&source, &dir, Route::Direct),
-                Err(InstallFailure::Refused)
-            );
+            assert_eq!(install(&source, &dir), Err(InstallFailure::Refused));
             assert!(link.is_dir());
         }
 
         #[test]
-        fn a_read_only_directory_needs_an_administrator() {
+        fn a_read_only_directory_is_left_to_the_terminal_command() {
             use std::os::unix::fs::PermissionsExt as _;
             let s = Scratch::new();
             let exe = bundle(&s.0.join("Eidola.app"));
@@ -909,49 +782,53 @@ mod tests {
             let snap = snapshot_for(&exe, &dir);
             let below = snapshot_for(&exe, &dir.join("bin"));
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-            assert_eq!(
-                snap.decision(),
-                Decision::Install {
-                    replace: false,
-                    admin: true
-                }
+            assert_eq!(snap.decision(), Decision::Terminal { replace: false });
+            assert!(snap.manual_command().unwrap().starts_with("sudo ln -s '"));
+            // A missing directory under a locked one is made the same way.
+            assert!(!below.access.exists);
+            assert!(
+                below
+                    .manual_command()
+                    .unwrap()
+                    .starts_with("sudo mkdir -p '")
             );
-            // A missing directory under a locked one needs one too.
-            assert!(!below.access.exists && !below.access.writable);
         }
 
-        /// The quoting the privileged route depends on, exercised through the
-        /// exact AppleScript that ships minus its authorization clause. The
-        /// bundle and link paths carry every shell and AppleScript
-        /// metacharacter, including two command substitutions that would each
-        /// create a file if any layer interpolated them.
+        /// The bundle and link paths carry every shell metacharacter,
+        /// including two command substitutions that would each create a file if
+        /// any layer interpolated them. Both ways of making the link are run:
+        /// the app's own, and the command a reader pastes into Terminal.
         #[test]
-        fn the_applescript_route_passes_hostile_paths_literally() {
+        fn hostile_paths_are_passed_literally() {
             let s = Scratch::new();
             let base = s.0.to_string_lossy().into_owned();
             let hostile =
                 format!("q'uo\"te $(touch {base}/pwned) ; `touch {base}/pwned2` \\ & \n|");
-            let root = s.0.join(&hostile).join("Eidola.app");
-            let exe = bundle(&root);
+            let exe = bundle(&s.0.join(&hostile).join("Eidola.app"));
             let dir = s.0.join("bin \"' $(touch x)");
+            let link = dir.join(LINK_NAME);
             let snap = snapshot_for(&exe, &dir);
             let source = snap.source.clone().unwrap();
             assert!(source.to_string_lossy().contains("$(touch"));
 
-            install(&source, &dir, Route::AppleScript { privileged: false }).unwrap();
-
-            assert_eq!(fs::read_link(dir.join(LINK_NAME)).unwrap(), source);
+            install(&source, &dir).unwrap();
+            assert_eq!(fs::read_link(&link).unwrap(), source);
             assert_eq!(snapshot_for(&exe, &dir).state, LinkState::Installed);
-            assert!(!s.0.join("pwned").exists(), "a $( ) was evaluated");
-            assert!(!s.0.join("pwned2").exists(), "a backtick was evaluated");
 
-            // The refusal travels back through AppleScript as its own number.
-            fs::remove_file(dir.join(LINK_NAME)).unwrap();
-            fs::write(dir.join(LINK_NAME), b"").unwrap();
-            assert_eq!(
-                install(&source, &dir, Route::AppleScript { privileged: false }),
-                Err(InstallFailure::Refused)
-            );
+            fs::remove_dir_all(&dir).unwrap();
+            let pasted = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(snap.manual_command().unwrap())
+                .current_dir(&s.0)
+                .status()
+                .unwrap();
+            assert!(pasted.success());
+            assert_eq!(fs::read_link(&link).unwrap(), source);
+            assert_eq!(snapshot_for(&exe, &dir).state, LinkState::Installed);
+
+            for made in ["pwned", "pwned2", "x"] {
+                assert!(!s.0.join(made).exists(), "{made}: a substitution ran");
+            }
         }
     }
 }

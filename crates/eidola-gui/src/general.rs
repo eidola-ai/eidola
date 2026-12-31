@@ -9,8 +9,9 @@
 //! store — the system owns both (see [`crate::login_item`] and
 //! [`crate::cli_link`]), so each is read at construction and re-read after
 //! every write; the command-line link is also re-read whenever the pane is
-//! shown, because the app moving is what leaves it dangling and no `Change`
-//! announces that. Everything about the Eidola *connection* lives in Settings
+//! shown and whenever its window is activated, because the app moving is what
+//! leaves it dangling, the reader may make it in Terminal, and no `Change`
+//! announces either. Everything about the Eidola *connection* lives in Settings
 //! → Backends → Eidola.
 //!
 //! **Language** chooses among the shipped locales, or follows the system. Each
@@ -41,8 +42,6 @@ use crate::stores::ConfigStore;
 /// re-words it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliOutcome {
-    /// The administrator prompt was dismissed; nothing changed.
-    Declined,
     /// The install stopped without an answer.
     Interrupted,
     /// The install failed, in the words of whatever failed.
@@ -57,12 +56,14 @@ struct CliRow {
     exe: PathBuf,
     dir: PathBuf,
     snapshot: Snapshot,
-    /// An install in flight; `Some(admin)` while it runs.
-    pending: Option<bool>,
+    /// An install is in flight.
+    pending: bool,
     outcome: Option<CliOutcome>,
     /// The verb row, which the press unmounts (the verb becomes the pending
     /// line) — so the press asks it whether it held the keyboard.
     verb_focus: FocusHandle,
+    /// The Copy button's row, which goes when the link turns out to be made.
+    copy_focus: FocusHandle,
     task: Option<Task<()>>,
 }
 
@@ -73,9 +74,10 @@ impl CliRow {
             exe,
             dir,
             snapshot,
-            pending: None,
+            pending: false,
             outcome: None,
             verb_focus: cx.focus_handle(),
+            copy_focus: cx.focus_handle(),
             task: None,
         }
     }
@@ -102,8 +104,15 @@ pub struct GeneralView {
 }
 
 impl GeneralView {
-    pub fn new(config: Entity<ConfigStore>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let _subscriptions = vec![cx.observe(&config, |_, _, cx| cx.notify())];
+    pub fn new(config: Entity<ConfigStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let _subscriptions = vec![
+            cx.observe(&config, |_, _, cx| cx.notify()),
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.window_activated(window, cx);
+                }
+            }),
+        ];
 
         // The command line needs a way onto `PATH` only on macOS: the `.deb`
         // installs `/usr/bin/eidola` and a Nix profile carries `bin/eidola`.
@@ -144,7 +153,7 @@ impl GeneralView {
     }
 
     pub fn cli_install_pending(&self) -> bool {
-        self.cli.as_ref().is_some_and(|row| row.pending.is_some())
+        self.cli.as_ref().is_some_and(|row| row.pending)
     }
 
     /// Point the command-line row at another executable and link directory —
@@ -156,7 +165,7 @@ impl GeneralView {
     }
 
     /// Land an install's result as its own task does. Public so tests can
-    /// stage an outcome (a declined prompt) that only a human can cause.
+    /// stage a failure the temporary directories never cause.
     pub fn finish_cli_install(
         &mut self,
         result: Result<(), InstallFailure>,
@@ -165,11 +174,10 @@ impl GeneralView {
         let Some(row) = self.cli.as_mut() else {
             return;
         };
-        row.pending = None;
+        row.pending = false;
         row.task = None;
         row.outcome = match result {
             Ok(()) => None,
-            Err(InstallFailure::Declined) => Some(CliOutcome::Declined),
             Err(InstallFailure::Interrupted) => Some(CliOutcome::Interrupted),
             Err(InstallFailure::Failed(reason)) => Some(CliOutcome::Failed(reason)),
             // Something appeared at the path that is not ours; the re-read
@@ -186,26 +194,45 @@ impl GeneralView {
     /// leaves it dangling — the app moving — is announced by nothing.
     pub fn pane_activated(&mut self, cx: &mut Context<Self>) {
         if let Some(row) = self.cli.as_mut()
-            && row.pending.is_none()
+            && !row.pending
         {
             row.reread();
             cx.notify();
         }
     }
 
+    /// The reader is back in this window, perhaps from running the command in
+    /// Terminal. When the re-read changes what the row offers, the button the
+    /// keyboard was on may unmount, so the pane takes the keyboard.
+    fn window_activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.cli.as_ref() else {
+            return;
+        };
+        let before = row.snapshot.decision();
+        let held = row.verb_focus.contains_focused(window, cx)
+            || row.copy_focus.contains_focused(window, cx);
+        self.pane_activated(cx);
+        let changed = self
+            .cli
+            .as_ref()
+            .is_some_and(|row| row.snapshot.decision() != before);
+        if held && changed {
+            self.focus_handle.focus(window, cx);
+        }
+    }
+
     /// Install or update the `eidola` link. Runs the write on a thread of its
-    /// own — the privileged route waits on an administrator's password for as
-    /// long as the reader takes — and lands the answer in this view's task
-    /// slot, so it dies with the window (the write itself completes either
-    /// way, and the next read sees it).
+    /// own and lands the answer in this view's task slot, so it dies with the
+    /// window (the write itself completes either way, and the next read sees
+    /// it).
     pub fn install_cli(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.cli.as_mut() else {
             return;
         };
-        if row.pending.is_some() {
+        if row.pending {
             return;
         }
-        let Decision::Install { admin, .. } = row.snapshot.decision() else {
+        let Decision::Install { .. } = row.snapshot.decision() else {
             return;
         };
         let Some(source) = row.snapshot.source.clone() else {
@@ -217,16 +244,12 @@ impl GeneralView {
             self.focus_handle.focus(window, cx);
         }
         let row = self.cli.as_mut().expect("checked above");
-        row.pending = Some(admin);
+        row.pending = true;
         row.outcome = None;
         let dir = row.dir.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(cli_link::install(
-                &source,
-                &dir,
-                cli_link::Route::for_admin(admin),
-            ));
+            let _ = tx.send(cli_link::install(&source, &dir));
         });
         row.task = Some(
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -685,8 +708,8 @@ impl Render for GeneralView {
 
 impl GeneralView {
     /// The command-line row: the link's state, the verb that would change it
-    /// (or the reason there is none), and — after a declined prompt or a
-    /// failure — the Terminal command that does the same thing.
+    /// (or the reason there is none), and the Terminal command that does the
+    /// same thing — where only an administrator can, or after a failure.
     fn render_cli(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
         let row = self.cli.as_ref()?;
         let theme = cx.theme();
@@ -713,12 +736,8 @@ impl GeneralView {
             // **A control over a settled decision is not a control**: while
             // the install runs, the verb is replaced by what is happening — a
             // status, so no tab stop and nothing to press twice.
-            (_, Some(admin)) => {
-                let words = if admin {
-                    msg::general_cli_waiting(cx)
-                } else {
-                    msg::general_cli_installing(cx)
-                };
+            (_, true) => {
+                let words = msg::general_cli_installing(cx);
                 Some(
                     div()
                         .id("cli-pending")
@@ -733,28 +752,19 @@ impl GeneralView {
                         .into_any_element(),
                 )
             }
-            (Decision::Install { replace, admin }, None) => {
-                let (probe_name, label, name) = match (replace, admin) {
-                    (false, false) => (
-                        "settings/general/cli/install",
-                        msg::general_cli_install(cx),
-                        msg::general_cli_install_name(cx, dir.clone()),
-                    ),
-                    (false, true) => (
-                        "settings/general/cli/install",
-                        msg::general_cli_install_admin(cx),
-                        msg::general_cli_install_name(cx, dir.clone()),
-                    ),
-                    (true, false) => (
+            (Decision::Install { replace }, false) => {
+                let (probe_name, label, name) = if *replace {
+                    (
                         "settings/general/cli/update",
                         msg::general_cli_update(cx),
                         msg::general_cli_update_name(cx, link_path.clone()),
-                    ),
-                    (true, true) => (
-                        "settings/general/cli/update",
-                        msg::general_cli_update_admin(cx),
-                        msg::general_cli_update_name(cx, link_path.clone()),
-                    ),
+                    )
+                } else {
+                    (
+                        "settings/general/cli/install",
+                        msg::general_cli_install(cx),
+                        msg::general_cli_install_name(cx, dir.clone()),
+                    )
                 };
                 Some(
                     ghost_button_labeled(
@@ -769,12 +779,9 @@ impl GeneralView {
                     .into_any_element(),
                 )
             }
-            (Decision::Nothing | Decision::Refuse(_), None) => None,
+            (Decision::Terminal { .. } | Decision::Nothing | Decision::Refuse(_), false) => None,
         };
         if let Some(verb) = verb {
-            if matches!(decision, Decision::Install { admin: true, .. }) && row.pending.is_none() {
-                body = body.child(note(msg::general_cli_needs_admin(cx), cx));
-            }
             body = body.child(
                 h_flex()
                     .id("cli-verb-row")
@@ -784,29 +791,32 @@ impl GeneralView {
             );
         }
 
-        // What to say after an install that did not happen — only while the
-        // verb is still the way forward, so the Terminal command and the state
-        // it would change cannot disagree.
-        if let (Some(outcome), Some(command)) = (&row.outcome, snapshot.manual_command()) {
-            let lead = match outcome {
-                CliOutcome::Declined => msg::general_cli_declined(cx),
-                CliOutcome::Interrupted | CliOutcome::Failed(_) => {
-                    let failed = match outcome {
-                        CliOutcome::Failed(reason) => msg::general_cli_failed(cx, reason.as_str()),
-                        _ => msg::general_cli_interrupted(cx),
-                    };
-                    body = body.child(
-                        div()
-                            .id("cli-failed")
-                            .probe(
-                                "settings/general/cli/error",
-                                gpui::Role::Alert,
-                                failed.clone(),
-                            )
-                            .child(error_banner(failed, cx)),
-                    );
-                    msg::general_cli_manual(cx)
-                }
+        // The failure and the command are shown only while making the link is
+        // still the way forward, so they cannot disagree with the state.
+        let command = snapshot
+            .manual_command()
+            .filter(|_| row.outcome.is_some() || matches!(decision, Decision::Terminal { .. }));
+        if let Some(command) = command {
+            if let Some(outcome) = &row.outcome {
+                let failed = match outcome {
+                    CliOutcome::Failed(reason) => msg::general_cli_failed(cx, reason.as_str()),
+                    CliOutcome::Interrupted => msg::general_cli_interrupted(cx),
+                };
+                body = body.child(
+                    div()
+                        .id("cli-failed")
+                        .probe(
+                            "settings/general/cli/error",
+                            gpui::Role::Alert,
+                            failed.clone(),
+                        )
+                        .child(error_banner(failed, cx)),
+                );
+            }
+            let lead = if matches!(decision, Decision::Terminal { .. }) {
+                msg::general_cli_terminal(cx, dir)
+            } else {
+                msg::general_cli_manual(cx)
             };
             let copy = command.clone();
             body = body.child(
@@ -831,17 +841,22 @@ impl GeneralView {
                             .text_color(theme.foreground)
                             .child(command),
                     )
-                    .child(h_flex().child(ghost_button_labeled(
-                        SharedString::from("cli-manual-copy"),
-                        SharedString::from("settings/general/cli/manual/copy"),
-                        msg::general_cli_copy(cx),
-                        msg::general_cli_copy_name(cx),
-                        false,
-                        cx,
-                        move |_, _, cx: &mut gpui::App| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                        },
-                    ))),
+                    .child(
+                        h_flex()
+                            .id("cli-manual-copy-row")
+                            .track_focus(&row.copy_focus)
+                            .child(ghost_button_labeled(
+                                SharedString::from("cli-manual-copy"),
+                                SharedString::from("settings/general/cli/manual/copy"),
+                                msg::general_cli_copy(cx),
+                                msg::general_cli_copy_name(cx),
+                                false,
+                                cx,
+                                move |_, _, cx: &mut gpui::App| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                                },
+                            )),
+                    ),
             );
         }
 
