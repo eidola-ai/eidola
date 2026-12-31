@@ -937,6 +937,12 @@ fn report(e: &Failure) {
     failure_hint(e);
 }
 
+/// How to end a running Eidola, so that it lets the profile go.
+#[cfg(target_os = "macos")]
+const QUIT: &str = "choose Quit Eidola from its icon in the menu bar (⌘Q leaves it running there)";
+#[cfg(not(target_os = "macos"))]
+const QUIT: &str = "quit the app, or `eidola service stop` if it runs as a service";
+
 /// Print why no session could be opened, plus its hint.
 ///
 /// Separate from [`report`] because the selection rule can fail in ways a
@@ -950,14 +956,14 @@ fn report_startup(e: &Startup) {
             eprintln!(
                 "hint: something holds the local profile without answering its \
                  control socket — an Eidola older than this one, or one whose \
-                 listener stopped. Quit it and run this again"
+                 listener stopped. End it and run this again: {QUIT}"
             );
         }
         Startup::OtherProfile { .. } => {
             eprintln!(
                 "hint: a profile is both roots, and only the data one is shared \
                  here — point this command's config root at the running Eidola's \
-                 (XDG_CONFIG_HOME on Linux), or quit that Eidola and run this again"
+                 (XDG_CONFIG_HOME on Linux), or end that Eidola and run this again: {QUIT}"
             );
         }
         Startup::Dial(e) => failure_hint(e),
@@ -981,7 +987,8 @@ fn failure_hint(e: &Failure) {
         Failure::Protocol(ProtocolError::UnknownVerb { verb }) => {
             eprintln!(
                 "hint: the running Eidola has no `{verb}` — it is older than \
-                 this `eidola`; quit it and run this again"
+                 this `eidola`; end it, start the app this `eidola` came with, and run \
+                 this again: {QUIT}"
             );
         }
         Failure::Protocol(ProtocolError::UnsupportedProtocol {
@@ -991,7 +998,7 @@ fn failure_hint(e: &Failure) {
             eprintln!(
                 "hint: the running Eidola speaks control protocol {supported} \
                  and this `eidola` speaks {requested} — run the `eidola` that \
-                 came with it, or quit it and run this again"
+                 came with it, or end it and run this again: {QUIT}"
             );
         }
         // A variant name this build has never heard of. The app's own
@@ -1015,7 +1022,7 @@ fn failure_hint(e: &Failure) {
         Failure::Incomplete { .. } => {
             eprintln!(
                 "hint: the running Eidola is a build from before this `eidola` \
-                 — quit it and run the app that came with this one"
+                 — end it and run the app that came with this one: {QUIT}"
             );
         }
         // Deliberately unhinted: the pipelining refusals
@@ -1057,9 +1064,8 @@ fn app_hint(e: &AppError) {
         }
         AppError::DatabaseInUse { .. } => {
             eprintln!(
-                "hint: the local database is single-writer, so only one Eidola \
-                 can hold it — quit the Eidola app (or the other `eidola` \
-                 command) and run this again"
+                "hint: only one Eidola can own a profile. Most `eidola` commands work \
+                 beside a running one; to end it: {QUIT}"
             );
         }
         AppError::LocalModelNotDownloaded { .. } => {
