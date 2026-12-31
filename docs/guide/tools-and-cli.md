@@ -89,9 +89,9 @@ Every Eidola desktop installation bundles the `eidola` command-line tool built f
 Eidola's local database allows only one writer at a time, so the CLI adapts automatically:
 
 - **When the desktop app is running,** `eidola` connects to it over a local socket. Both share the exact same wallet, buffered anonymous tokens, loaded local models, and conversation history with no conflicts.
-- **When the desktop app is closed,** `eidola` opens your profile directly. If a script launches two commands at once, the second waits politely for the first to finish instead of failing.
+- **When the desktop app is closed,** `eidola` opens your profile directly for as long as the command takes. If a script launches two commands at once, the second waits politely for the first to finish instead of failing.
 
-A few identity-sensitive setup commands — such as creating or resetting an account, or adding and removing backends — require direct access to the profile and will ask you to quit the desktop app first.
+Three things need Eidola to be running: `eidola chat`, which spends credits a running Eidola has converted ahead of time; `eidola proxy`; and loading or unloading a local model. Start the app first, or run `eidola serve` in another terminal on a machine without it.
 
 ### Common workflows
 

@@ -39,7 +39,7 @@ Prerequisites: `rustup`, `direnv`, `docker`. Run `just` (`just --list`) for all 
 
 ## Workspace invariants
 
-- **Shared core & single-writer DB:** Desktop GUI, CLI, and mobile link `eidola-app-core` directly (no FFI). `AppCore::new` holds an exclusive `flock` on the local DB; the GUI or foreground headless host serves IPC + local proxy; ordinary CLI commands never fall back to owning the profile.
+- **Shared core & single-writer DB:** Desktop GUI, CLI, and mobile link `eidola-app-core` directly (no FFI). `AppCore::new` holds an exclusive `flock` on the local DB; the GUI or foreground headless host serves IPC + local proxy. A CLI command asks that owner, or with none running holds the profile itself for as long as it takes.
 - **Local DB migrations:** `crates/eidola-app-core/schema/schema.sql` is the baseline a new database starts from. Since v0.1.0, every change to it also adds a numbered migration in `schema/migrations/` (never edit the anchor `0000_v0.1.0.sql`), applied on open. Turso defaults `foreign_keys` OFF — `db::connect()` enables it per connection.
 - **Live server schema (`crates/eidola-schema`):** Old and new binaries share the database during rollouts. Change `schema.sql` only together with a migration beside it, and defer contract steps until no running binary needs the old shape (README). Procedures go into binaries; invariants stay in the schema.
 - **Shared contracts (`eidola-common`):** Pricing, outer chat request schema, issuer calendar, engine protocol, traffic shaping, `models/` catalog parsing, spend credentials, and `EIDOLA_ENV_PREFIX` env reading live in `eidola-common` for bit-identical cross-boundary behavior. Only add deps already in every consumer's graph.
