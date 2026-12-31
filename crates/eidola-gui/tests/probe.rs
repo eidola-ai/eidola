@@ -491,7 +491,7 @@ fn minimap_labels_read_as_prose_not_markdown(cx: &mut TestAppContext) {
         cell.label
     );
     assert!(
-        cell.label.contains("This week: the shepherd's bargain."),
+        cell.label.contains("This week: the shepherd’s bargain."),
         "minimap label lost the prose: {:?}",
         cell.label
     );
