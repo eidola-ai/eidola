@@ -19,7 +19,7 @@ Two releases, built here into WORK_DIR and served from it over plain HTTP:
 `GET /update.json` answers v0.0.9 until its container has been downloaded (the
 approval of it), then v0.0.10 until that one's has, then v0.0.9 again. Each
 answer is the app's `StagedRelease`: a release index and its manifest (schema
-6, recording the bundle), which a development bundle takes as verified, and
+7, recording the bundle), which a development bundle takes as verified, and
 from which the real bundle reader, download, byte checks and staging run.
 Every request is logged to stdout, so a run shows when a container was fetched
 (and that none was before an approval). Standard library only.
@@ -48,7 +48,7 @@ def staged(base, version, row):
     tag = f"v{version}"
     manifest = json.dumps({"schema_version": 7, "artifacts": {"eidola-mobile-bundle": row}}).encode()
     return {"index": {
-        "schema_version": 2, "version": version,
+        "schema_version": 6, "version": version,
         "git_commit": "9c3a" + "0" * 34 + version.replace(".", "")[-2:],
         "git_tag": tag, "released_at": "2026-11-23T00:00:00Z",
         "artifact_manifest": {"url": f"{base}/download/{tag}/artifact-manifest.json",

@@ -11,9 +11,8 @@
 # release's digest, which the shell's native sheet shows on Android; a broken update approved),
 # launched again (the broken bundle's trial, which never confirms) and once more (phase 3: the
 # shell fell back to the confirmed update and recorded the failure; the user's revert).
-# The releases are served over HTTPS by the trusted shim: the captured v0.0.8 release (its CI
-# signature genuine; no attestant signature the updater accepts, so the app's verification of it
-# refuses until a fixture carries one) and two bundle containers whose releases the app takes as
+# The releases are served over HTTPS by the trusted shim: v0.1.1's published manifest, whose CI
+# signature the app verifies for real, and two bundle containers whose releases the app takes as
 # verified, since no manifest recording a bundle can be signed outside a release.
 # Reports, logs and screenshots go to OUT (default build/self-test/PLATFORM).
 #   self-test.sh ios|android [--out DIR]
@@ -102,35 +101,24 @@ cp -R "$T/bundle" "$T/update"
 echo "the self-update's target bundle" >"$T/update/update-marker.txt"
 mkdir -p "$T/broken"
 echo '<!doctype html><title>a bundle that never confirms</title>' >"$T/broken/index.html"
-FIXTURES="$ROOT/crates/eidola-app-core/tests/fixtures/v0.0.8"
+FIXTURES="$ROOT/crates/eidola-app-core/tests/fixtures/v0.1.1"
 # The broken release's version is this run's own: the shell remembers the last version that failed
 # its trial, and the app refuses to install that one again, so a device that keeps its install
 # from one run to the next must be offered a new one.
 BROKEN="0.0.$(date +%s)"
-mkdir -p "$T/www/latest/download" "$T/www/download/v0.0.8" "$T/www/download/v0.0.9" "$T/www/download/v$BROKEN"
+mkdir -p "$T/www/download/v0.1.1" "$T/www/download/v0.0.9" "$T/www/download/v$BROKEN"
 cp "$FIXTURES"/artifact-manifest.json "$FIXTURES"/artifact-manifest.json.sigstore \
-  "$FIXTURES"/attestation-throwaway.json "$T/www/download/v0.0.8/"
+  "$T/www/download/v0.1.1/"
 python3 "$HERE/tools/bundle_container.py" "$T/update" "$T/www/download/v0.0.9/eidola-mobile-bundle.tar" >"$T/update-row.json"
 python3 "$HERE/tools/bundle_container.py" "$T/broken" "$T/www/download/v$BROKEN/eidola-mobile-bundle.tar" >"$T/broken-row.json"
 python3 - "$T" "https://$HOST:18443" "$BROKEN" >"$T/www/selftest-update.json" <<'PY'
 import base64, json, sys
 t, base, broken = sys.argv[1:]
-v8 = f"{base}/download/v0.0.8"
-with open(f"{t}/www/latest/download/release.json", "w") as f:
-    json.dump({
-        "schema_version": 1, "version": "0.0.8", "git_commit": "bb7773fafbaa90d40e7c7634ff7f690b54dd9be9",
-        "git_tag": "v0.0.8", "released_at": "2026-05-31T23:53:54Z",
-        "previous_release": {"version": "0.0.6", "git_commit": "7ba323817820a04948ffc70e78955201c96c733f"},
-        "artifact_manifest": {"url": f"{v8}/artifact-manifest.json",
-                              "sigstore_bundle_url": f"{v8}/artifact-manifest.json.sigstore"},
-        "human_attestations": [{"attestant_id": "throwaway", "url": f"{v8}/attestation-throwaway.json",
-                                "bundle_url": f"{v8}/attestation-throwaway.bundle.json"}],
-    }, f)
 def staged(version, row):
     tag = f"v{version}"
     manifest = json.dumps({"schema_version": 7, "artifacts": {"eidola-mobile-bundle": row}}).encode()
     return {"index": {
-        "schema_version": 2, "version": version, "git_commit": "9c3a" + "0" * 34 + version.replace(".", "")[-2:],
+        "schema_version": 6, "version": version, "git_commit": "9c3a" + "0" * 34 + version.replace(".", "")[-2:],
         "git_tag": tag, "released_at": "2026-11-23T00:00:00Z",
         "artifact_manifest": {"url": f"{base}/download/{tag}/artifact-manifest.json",
                               "sigstore_bundle_url": f"{base}/download/{tag}/artifact-manifest.json.sigstore"},
@@ -138,9 +126,9 @@ def staged(version, row):
         "artifacts": {"eidola-mobile-bundle": {"url": f"{base}/download/{tag}/eidola-mobile-bundle.tar"}},
     }, "manifest": base64.b64encode(manifest).decode()}
 print(json.dumps({
-    "releases_url": base, "installed_version": "0.0.6",
-    "trusted_attestants": [],
-    "ci_identity_pattern": "https://github.com/eidola-ai/eidola/.github/workflows/tinfoil-build.yml@refs/tags/v*",
+    "signed_manifest_url": f"{base}/download/v0.1.1/artifact-manifest.json",
+    "signed_manifest_bundle_url": f"{base}/download/v0.1.1/artifact-manifest.json.sigstore",
+    "signed_manifest_commit": "e46bd4e59988d5891222513bff465f05159a19b8",
     "good": staged("0.0.9", json.load(open(f"{t}/update-row.json"))),
     "broken": staged(broken, json.load(open(f"{t}/broken-row.json"))),
 }, indent=1))

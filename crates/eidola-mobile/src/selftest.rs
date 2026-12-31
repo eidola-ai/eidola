@@ -28,9 +28,10 @@
 //! With `update` in the config, the self-update runs across those launches
 //! and two more (`self_update_*`):
 //!
-//! 1. The captured release the harness serves is verified over the shell's
-//!    pipe by `updater::verify_release` (the desktop's verification, for
-//!    real, against the throwaway attestant pin), and a release carrying a
+//! 1. The published release's manifest the harness serves is fetched over the
+//!    shell's pipe and its CI signature verified by
+//!    `updater::ci_sigstore::verify_ci_signature` (the desktop's verification,
+//!    for real, against the embedded pins), and a release carrying a
 //!    bundle — this bundle plus a marker file, as verified evidence the
 //!    harness supplies, since no manifest with a bundle row can be CI-signed
 //!    outside a release — is approved: downloaded, checked, staged, sealed
@@ -58,7 +59,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use eidola_app_core::updater::mobile::{BundleReport, BundleUpdate, PendingBundleUpdate};
-use eidola_app_core::updater::{Fetcher, ReleaseCheckError, ReleasePins};
+use eidola_app_core::updater::{Fetcher, ci_sigstore, trust};
 
 use crate::boot::{self, BootOptions};
 use crate::client::{ShellClient, TraceEntry, TraceEvent, Transport};
@@ -97,13 +98,11 @@ pub struct Config {
 /// What the self-update runs against.
 #[derive(Debug, Deserialize)]
 pub struct UpdateFixtures {
-    /// Serves a captured, genuinely signed release as the latest.
-    pub releases_url: String,
-    /// The version the verification treats as installed.
-    pub installed_version: String,
-    /// The pins that release verifies under.
-    pub trusted_attestants: Vec<eidola_app_core::updater::TrustedAttestant>,
-    pub ci_identity_pattern: String,
+    /// A published release's manifest, its CI signature bundle, and the commit
+    /// it was built from.
+    pub signed_manifest_url: String,
+    pub signed_manifest_bundle_url: String,
+    pub signed_manifest_commit: String,
     /// A release carrying a bundle that boots, and one carrying a bundle that
     /// never confirms.
     pub good: StagedRelease,
@@ -498,7 +497,7 @@ async fn relaunch<T: Transport>(
     );
 }
 
-/// The pins the captured release verifies under, and the fixtures.
+/// The self-update's fixtures, and the fetcher that reads them.
 async fn update_fixtures(core: &AppCore, url: &str) -> Result<(Fetcher, UpdateFixtures), String> {
     let fetcher = core.update_fetcher().await.map_err(|e| e.to_string())?;
     let bytes = fetcher
@@ -533,7 +532,7 @@ async fn approve_staged<T: Transport>(
     Ok((digest, activated.state, (env.now_ms)() - started))
 }
 
-/// Phase 1: verify the captured release for real, then approve the update.
+/// Phase 1: verify a published manifest's CI signature, then approve the update.
 async fn self_update_first<T: Transport>(
     client: &ShellClient<T>,
     core: &AppCore,
@@ -548,43 +547,32 @@ async fn self_update_first<T: Transport>(
             return None;
         }
     };
-    let mut pins = ReleasePins::embedded();
-    pins.trusted_attestants = match fixtures
-        .trusted_attestants
-        .iter()
-        .map(eidola_app_core::updater::AttestantKeys::from_entry)
-        .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(attestants) => attestants,
-        Err(e) => {
-            report.check(env, "self-update: fixtures", false, json!(format!("{e:#}")));
-            return None;
-        }
-    };
-    pins.ci_identity_pattern = fixtures.ci_identity_pattern.clone();
     let started = (env.now_ms)();
-    // The historical fixture predates signed transitions. Exercise its
-    // genuine CI and human signatures directly; native prepare tests cover
-    // the signed chain before the bundle reader.
+    // The human signatures and the release chain are covered natively: test
+    // keys are pinned only under `test-support`, which no bundle is built with.
     let verified = async {
-        let bytes = fetcher
-            .fetch_latest_release_json(&fixtures.releases_url)
-            .await?
-            .ok_or_else(|| ReleaseCheckError::Rejected("no fixture release".into()))?;
-        let index = serde_json::from_slice(&bytes)
-            .map_err(|e| ReleaseCheckError::Rejected(format!("fixture index: {e}")))?;
-        eidola_app_core::updater::verify_release(&fetcher, &index, &pins).await
+        let fetch = |url| fetcher.fetch_url_bounded(url, "the signed manifest", 1 << 20);
+        let manifest = fetch(&fixtures.signed_manifest_url)
+            .await
+            .map_err(|e| e.to_string())?;
+        let bundle = fetch(&fixtures.signed_manifest_bundle_url)
+            .await
+            .map_err(|e| e.to_string())?;
+        let trust = trust::load().map_err(|e| e.to_string())?;
+        let commit = &fixtures.signed_manifest_commit;
+        ci_sigstore::verify_ci_signature(&manifest, &bundle, &trust, commit)
+            .map_err(|e| e.to_string())
     }
     .await;
     let ms = (env.now_ms)() - started;
     report.check(
         env,
-        "self-update: a signed release verifies in the app",
+        "self-update: a published release's CI signature verifies in the app",
         verified.is_ok(),
         json!({
             "result": match &verified {
-                Ok(other) => format!("{other:?}"),
-                Err(e) => format!("refused after verification: {e}"),
+                Ok(verified) => verified.ci_identity.clone(),
+                Err(e) => format!("refused: {e}"),
             },
             "ms": ms,
         }),
