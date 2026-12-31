@@ -345,9 +345,6 @@ async fn mock_attesting_client_e2e() {
         inference_base_url: &base_url,
         trusted_ark_der: Some(&ark_der),
         trusted_ask_der: Some(&ask_der),
-        snp_min_tcb: None,
-        snp_observer: None,
-        attestation_observer: None,
         tls_roots,
     })
     .await
@@ -487,9 +484,6 @@ async fn attested_request(origin: &str, allowed: &[tinfoil_verifier::AllowedMeas
         inference_base_url: origin,
         trusted_ark_der: None,
         trusted_ask_der: None,
-        snp_min_tcb: None,
-        snp_observer: None,
-        attestation_observer: None,
         tls_roots: webpki_roots(),
     })
     .await

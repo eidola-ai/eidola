@@ -176,8 +176,8 @@ impl AttestingPipe {
     /// The connector `config` describes, with its pins compiled now (an
     /// invalid pin is refused here, as [`crate::attesting_client`] refuses
     /// it). No network I/O.
-    pub fn new(mut config: AttestingClientConfig<'_>) -> Result<Self, Error> {
-        let check = AttestationCheck::from_config(&mut config)?;
+    pub fn new(config: AttestingClientConfig<'_>) -> Result<Self, Error> {
+        let check = AttestationCheck::from_config(&config)?;
         Ok(Self {
             tls: Arc::new(crate::tls::attested_config(config.tls_roots)?),
             check: Arc::new(check),

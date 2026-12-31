@@ -17,9 +17,6 @@ let client = tinfoil_verifier::attesting_client(
         tls_roots,
         trusted_ark_der: None,
         trusted_ask_der: None,
-        snp_min_tcb: None,
-        snp_observer: None,
-        attestation_observer: None,
     },
 )
 .await?;
