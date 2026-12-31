@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use eidola_app_core::AppCore;
 use eidola_app_core::ipc::{
-    Call, HelloResult, PROTOCOL_VERSION, Request, ResponseBody, encode_line,
+    Call, HelloResult, PROTOCOL_VERSION, Request, ResponseBody, encode_line, verb,
 };
 use eidola_gui::ipc;
 
@@ -68,7 +68,7 @@ fn serve(core: &Arc<AppCore>) -> Option<Serving> {
 fn handshake(path: &std::path::Path) -> HelloResult {
     let mut stream = std::os::unix::net::UnixStream::connect(path).expect("connect");
     stream
-        .write_all(&encode_line(&Request::new(1, &Call::Hello)))
+        .write_all(&encode_line(&Request::new(1, &Call::from(verb::Hello {}))))
         .expect("write");
     stream.flush().expect("flush");
     let mut reader = BufReader::new(stream);
@@ -224,7 +224,7 @@ fn closing_ends_the_connections_it_had_already_accepted() {
     // connection, so what follows is about a peer the app already knows.
     assert!(
         matches!(
-            ask(&mut stream, &mut reader, 1, &Call::Hello),
+            ask(&mut stream, &mut reader, 1, &Call::from(verb::Hello {})),
             Some(ResponseBody::End { .. })
         ),
         "the connection is being served"
@@ -237,9 +237,9 @@ fn closing_ends_the_connections_it_had_already_accepted() {
             &mut stream,
             &mut reader,
             2,
-            &Call::SpacesList {
+            &Call::from(verb::SpacesList {
                 include_archived: false
-            },
+            }),
         )
         .is_none(),
         "a closed door went on answering the peers already through it"

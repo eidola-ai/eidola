@@ -47,7 +47,7 @@
 //! [`PROTOCOL_VERSION`] is independent of the app version and bumps only on a
 //! breaking change to frames or existing verbs — *adding* a verb is free, since
 //! an unknown one is already a typed refusal. Every connection opens with
-//! [`Call::Hello`], whose result states the protocol the server speaks and the
+//! [`verb::Hello`], whose result states the protocol the server speaks and the
 //! app version it is; a request carrying another `v` is refused by
 //! [`ProtocolError::UnsupportedProtocol`], which names both sides.
 //!
@@ -75,20 +75,19 @@ use crate::error::AppError;
 
 pub mod listener;
 pub mod serve;
+pub mod verb;
 
 pub use serve::{Shutdown, serve_connection, serve_connection_with_shutdown};
+pub use verb::{Call, VERBS, Verb};
 
 /// The protocol this build speaks. Bumped only for a breaking change to the
-/// frames or to an existing verb's shape; new verbs are additive.
+/// frames, to an existing verb's shape, or to the verbs there are; new verbs
+/// are additive.
 ///
-/// 4: the account and wallet verbs name the Eidola backend they are about
-/// (`backend`). A peer speaking 3 reads any parameter object for those verbs
-/// and ignores the field, so a request naming one backend would run against
-/// the default one's account or wallet: a destination selector an older peer
-/// would ignore is a breaking change. Those parameters are read strictly
-/// ([`AccountBackendParams`], [`AccountCheckoutParams`]), so a field added to
-/// them later is refused by this build rather than ignored.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// A field added to a verb that selects *where* it acts is breaking too: a
+/// peer that ignored it would act on the default. The account, wallet and
+/// proxy verbs are therefore read strictly (`deny_unknown_fields`).
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// The largest **request** line the app will read, in bytes.
 ///
@@ -228,845 +227,6 @@ impl Response {
 }
 
 // ---------------------------------------------------------------------------
-// Verbs
-// ---------------------------------------------------------------------------
-
-/// A typed call — the verb plus its parameters, parsed.
-///
-/// Each variant is a thin wrapper over one [`AppCore`] method. There is no
-/// general-purpose verb by design: the surface can only reach what it names.
-///
-/// [`AppCore`]: crate::AppCore
-#[derive(Clone, Debug, PartialEq)]
-pub enum Call {
-    Proxy(crate::proxy::Control),
-    /// Open the connection: state the protocol and the app version.
-    Hello,
-    /// `AppCore::list_spaces`.
-    SpacesList {
-        include_archived: bool,
-    },
-    /// `AppCore::archive_space`.
-    SpacesArchive {
-        space_id: String,
-    },
-    /// `AppCore::rename_space`.
-    SpacesRename {
-        space_id: String,
-        title: String,
-    },
-    /// `AppCore::account_show`. Every account and wallet verb names the
-    /// Eidola backend it is about (`backend`); `None` is the default one,
-    /// `eidola`.
-    AccountShow {
-        backend: Option<String>,
-    },
-    /// `AppCore::account_prices`.
-    AccountPrices {
-        backend: Option<String>,
-    },
-    /// `AppCore::account_balances`.
-    AccountBalances {
-        backend: Option<String>,
-    },
-    /// `AppCore::account_checkout` — the payment link. Opening it is the
-    /// caller's business; a browser belongs to whoever the human is looking at.
-    AccountCheckout {
-        price_id: String,
-        backend: Option<String>,
-    },
-    /// `AppCore::account_fingerprint` — the name of the credential pair the
-    /// backend holds now ([`crate::config::fingerprint_of`]), never the pair:
-    /// what a caller compares a checkout's `minted_for` against.
-    AccountFingerprint {
-        backend: Option<String>,
-    },
-    /// `AppCore::wallet_credentials`.
-    WalletCredentials {
-        backend: Option<String>,
-    },
-    /// `AppCore::wallet_spending_credentials`.
-    WalletSpending {
-        backend: Option<String>,
-    },
-    /// `AppCore::wallet_lifecycle` — every credential with its lifecycle
-    /// state, from **one** read of the `credential_lifecycle` view.
-    ///
-    /// This is the verb for a caller that needs more than one of those states,
-    /// and it exists because reading them separately cannot be made coherent:
-    /// settlement removes a `spending` credential and creates its `active`
-    /// successor atomically, so two reads either side of it can show a
-    /// credential in flight *and* the successor it turned into — a pair that
-    /// never existed. One view, one read, one answer.
-    WalletLifecycle {
-        backend: Option<String>,
-    },
-    /// `AppCore::wallet_expiry` — the wallet's value by issuer key and
-    /// deadline, from local rows.
-    WalletExpiry {
-        backend: Option<String>,
-    },
-    /// `AppCore::recover_spending_credentials`.
-    WalletRecover {
-        backend: Option<String>,
-    },
-    /// `AppCore::wallet_funding_timings`.
-    WalletTimings {
-        backend: Option<String>,
-    },
-    /// `AppCore::list_backends`.
-    BackendList,
-    /// `AppCore::set_backend_enabled`.
-    BackendSetEnabled {
-        id: String,
-        enabled: bool,
-    },
-    /// `AppCore::set_backend_transport` — what a backend's requests are
-    /// carried over: the profile's transport, or one of its own. A privacy
-    /// setting, not part of the trust bundle: it changes the path a request
-    /// takes, never what the client believes about the enclave.
-    BackendSetTransport {
-        id: String,
-        transport: crate::backends::TransportSetting,
-    },
-    /// `AppCore::transport_default` — the profile's transport.
-    TransportDefault,
-    /// `AppCore::set_transport_default` — set the profile's transport, which
-    /// every backend set to follow it, and the updater, are reached over.
-    TransportSetDefault {
-        transport: crate::backends::BackendTransport,
-    },
-    /// `AppCore::backend_models`.
-    BackendModels {
-        id: String,
-    },
-    /// `AppCore::local_models_state`, beside `AppCore::running_engines`.
-    ///
-    /// The two travel together because they answer one question between them
-    /// and disagree apart: the state is the added models' rows, while the
-    /// registry is what is actually running. Reading them over two round trips would
-    /// let an engine start or die between the halves, and the caller's whole
-    /// job with this pair is to reconcile them.
-    ModelList,
-    /// `AppCore::download_local_model`. Returns as soon as the transfer is
-    /// under way; the transfer belongs to the answering process, so it
-    /// outlives the connection.
-    ModelDownload {
-        url: String,
-    },
-    /// `AppCore::delete_local_model`.
-    ModelDelete {
-        id: String,
-    },
-    /// `AppCore::load_local_model`.
-    ModelLoad {
-        id: String,
-    },
-    /// `AppCore::unload_local_model`.
-    ModelUnload {
-        id: String,
-    },
-    /// `AppCore::set_local_model_pinned`.
-    ModelSetPinned {
-        id: String,
-        pinned: bool,
-    },
-    /// `AppCore::detect_local_models` — every GGUF model the answering
-    /// process can see on this machine, with the added model each already is.
-    ModelScan,
-    /// `AppCore::add_local_model`. Answers once the file is hashed and its
-    /// row written; the hash belongs to the answering process and finishes
-    /// even if the connection does not.
-    ModelAdd {
-        spec: crate::local_models::LocalModelSpec,
-    },
-    /// `AppCore::forget_local_model`.
-    ModelForget {
-        id: String,
-    },
-    /// `AppCore::accept_local_model_change`.
-    ModelAccept {
-        id: String,
-    },
-    /// `AppCore::verify_local_model`.
-    ModelVerify {
-        id: String,
-    },
-    /// `AppCore::add_local_model_folder`.
-    ModelAddFolder {
-        path: String,
-    },
-    /// `AppCore::remove_local_model_folder`.
-    ModelRemoveFolder {
-        path: String,
-    },
-    /// `AppCore::update_check`.
-    UpdateCheck,
-    /// `AppCore::update_install` — in the app's process, so the app is what
-    /// restarts into the new version.
-    UpdateInstall,
-    /// `AppCore::update_request_restart` — sent after `update.install`'s
-    /// result has arrived, so the app's quit cannot cut that response off.
-    UpdateRestart,
-    /// `AppCore::default_model` — which model a turn that names none will use.
-    ///
-    /// Resolving it needs the database, so a caller without one cannot say the
-    /// name of the model it is about to use; `chat.stream` accepts `None` for
-    /// the same reason. This verb is how a caller *narrates* that choice.
-    ChatDefaultModel,
-    /// `AppCore::chat_stream` — a turn, streamed as `chunk` frames with the
-    /// finished [`crate::ChatResult`] as its `end`.
-    ChatStream {
-        prompt: String,
-        /// `None` asks the server for the default template's agent model — the
-        /// resolution needs the database, so it belongs on this side.
-        model: Option<String>,
-        space_id: Option<String>,
-    },
-    /// `AppCore::continue_stream` — continue an answer that stopped at its
-    /// length limit, streamed like `chat.stream`: the text being continued
-    /// first, then what the model adds, with the finished
-    /// [`crate::ChatResult`] as its `end`.
-    ChatContinue {
-        action_id: String,
-    },
-    /// `AppCore::tor_status` — what the answering process's Tor client is
-    /// doing; the client belongs to the process that holds the profile.
-    TorStatus,
-    /// `AppCore::socks_pool` — the SOCKS pool: every proxy (its username,
-    /// never its password) and the provider whose list fills it.
-    SocksPool,
-    /// `AppCore::add_socks_proxy` — add a proxy, or replace the credentials
-    /// of the one at its address. Like the transports, a path setting, not
-    /// part of the trust bundle.
-    SocksAdd {
-        endpoint: crate::socks::SocksEndpoint,
-        credentials: Option<crate::socks::SocksCredentials>,
-    },
-    /// `AppCore::remove_socks_proxy`.
-    SocksRemove {
-        endpoint: crate::socks::SocksEndpoint,
-    },
-    /// `AppCore::set_socks_preset` — fill the pool from a provider's list,
-    /// fetched by the answering process, or (`None`) stop.
-    SocksSetPreset {
-        preset: Option<crate::socks::SocksPreset>,
-    },
-    /// `AppCore::refresh_socks_preset` — fetch the provider's list again.
-    SocksRefresh,
-}
-
-/// Every verb this build serves, in the order they appear in [`Call`].
-///
-/// Exposed so a client can tell "this build has no such verb" apart from "the
-/// server refused it", and so the tests can assert the two lists agree.
-pub const VERBS: &[&str] = &[
-    "hello",
-    "spaces.list",
-    "spaces.archive",
-    "spaces.rename",
-    "account.show",
-    "account.prices",
-    "account.balances",
-    "account.checkout",
-    "account.fingerprint",
-    "wallet.credentials",
-    "wallet.spending",
-    "wallet.lifecycle",
-    "wallet.expiry",
-    "wallet.recover",
-    "wallet.timings",
-    "backend.list",
-    "backend.set_enabled",
-    "backend.set_transport",
-    "transport.default",
-    "transport.set_default",
-    "backend.models",
-    "model.list",
-    "model.download",
-    "model.delete",
-    "model.load",
-    "model.unload",
-    "model.set_pinned",
-    "model.scan",
-    "model.add",
-    "model.forget",
-    "model.accept",
-    "model.verify",
-    "model.add_folder",
-    "model.remove_folder",
-    "update.check",
-    "update.install",
-    "update.restart",
-    "chat.default_model",
-    "chat.stream",
-    "chat.continue",
-    "tor.status",
-    "socks.pool",
-    "socks.add",
-    "socks.remove",
-    "socks.set_preset",
-    "socks.refresh",
-];
-
-/// Parameters of `spaces.list`.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct SpacesListParams {
-    /// Include archived conversations in the listing.
-    #[serde(default)]
-    pub include_archived: bool,
-}
-
-/// Parameters of `chat.stream`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ChatStreamParams {
-    pub prompt: String,
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub space_id: Option<String>,
-}
-
-/// Parameters of `chat.continue`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ChatContinueParams {
-    pub action_id: String,
-}
-
-/// Parameters of `spaces.archive`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SpaceIdParams {
-    pub space_id: String,
-}
-
-/// Parameters of `spaces.rename`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SpacesRenameParams {
-    pub space_id: String,
-    pub title: String,
-}
-
-/// Parameters of `account.checkout`. Strict: a field this build does not
-/// read may select something it would ignore, so it is refused.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AccountCheckoutParams {
-    pub price_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backend: Option<String>,
-}
-
-/// Parameters of the account and wallet verbs that name nothing but the
-/// Eidola backend they are about: absent (or `None`) is the default one.
-/// Strict, like [`AccountCheckoutParams`].
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AccountBackendParams {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backend: Option<String>,
-}
-
-/// The result of `account.fingerprint`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct AccountFingerprintResult {
-    /// `None` when the backend holds no account.
-    pub fingerprint: Option<String>,
-}
-
-/// Parameters of `backend.set_enabled`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct BackendSetEnabledParams {
-    pub id: String,
-    pub enabled: bool,
-}
-
-/// Parameters of `backend.set_transport`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct BackendSetTransportParams {
-    pub id: String,
-    pub transport: crate::backends::TransportSetting,
-}
-
-/// Parameters of `transport.set_default`, and the result of
-/// `transport.default`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TransportDefaultParams {
-    pub transport: crate::backends::BackendTransport,
-}
-
-/// The result of `tor.status`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TorStatusResult {
-    pub state: crate::tor::TorState,
-}
-
-/// Parameters of `socks.add`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SocksAddParams {
-    pub endpoint: crate::socks::SocksEndpoint,
-    #[serde(default)]
-    pub credentials: Option<crate::socks::SocksCredentials>,
-}
-
-/// Parameters of `socks.remove`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SocksRemoveParams {
-    pub endpoint: crate::socks::SocksEndpoint,
-}
-
-/// Parameters of `socks.set_preset`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SocksSetPresetParams {
-    #[serde(default)]
-    pub preset: Option<crate::socks::SocksPreset>,
-}
-
-/// Parameters of the verbs that name one backend (`backend.models`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct BackendIdParams {
-    pub id: String,
-}
-
-/// Parameters of `model.download`: a URL, which is what will be fetched.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ModelDownloadParams {
-    pub url: String,
-}
-
-/// Parameters of the verbs that name one model (`model.delete`, `model.load`,
-/// `model.unload`, `model.forget`, `model.accept`, `model.verify`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ModelIdParams {
-    pub id: String,
-}
-
-/// Parameters of `model.add`: what detection found, or a single file.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ModelAddParams {
-    pub spec: crate::local_models::LocalModelSpec,
-}
-
-/// Parameters of `model.add_folder` and `model.remove_folder`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ModelFolderParams {
-    pub path: String,
-}
-
-/// Parameters of `model.set_pinned`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ModelSetPinnedParams {
-    pub id: String,
-    pub pinned: bool,
-}
-
-impl Call {
-    /// The verb this call names.
-    pub fn verb(&self) -> &'static str {
-        match self {
-            Call::Hello => "hello",
-            Call::SpacesList { .. } => "spaces.list",
-            Call::SpacesArchive { .. } => "spaces.archive",
-            Call::SpacesRename { .. } => "spaces.rename",
-            Call::AccountShow { .. } => "account.show",
-            Call::AccountPrices { .. } => "account.prices",
-            Call::AccountBalances { .. } => "account.balances",
-            Call::AccountCheckout { .. } => "account.checkout",
-            Call::AccountFingerprint { .. } => "account.fingerprint",
-            Call::WalletCredentials { .. } => "wallet.credentials",
-            Call::WalletSpending { .. } => "wallet.spending",
-            Call::WalletLifecycle { .. } => "wallet.lifecycle",
-            Call::WalletExpiry { .. } => "wallet.expiry",
-            Call::WalletRecover { .. } => "wallet.recover",
-            Call::WalletTimings { .. } => "wallet.timings",
-            Call::BackendList => "backend.list",
-            Call::BackendSetEnabled { .. } => "backend.set_enabled",
-            Call::BackendSetTransport { .. } => "backend.set_transport",
-            Call::Proxy(_) => "proxy.control",
-            Call::TransportDefault => "transport.default",
-            Call::TransportSetDefault { .. } => "transport.set_default",
-            Call::BackendModels { .. } => "backend.models",
-            Call::ModelList => "model.list",
-            Call::ModelDownload { .. } => "model.download",
-            Call::ModelDelete { .. } => "model.delete",
-            Call::ModelLoad { .. } => "model.load",
-            Call::ModelUnload { .. } => "model.unload",
-            Call::ModelSetPinned { .. } => "model.set_pinned",
-            Call::ModelScan => "model.scan",
-            Call::ModelAdd { .. } => "model.add",
-            Call::ModelForget { .. } => "model.forget",
-            Call::ModelAccept { .. } => "model.accept",
-            Call::ModelVerify { .. } => "model.verify",
-            Call::ModelAddFolder { .. } => "model.add_folder",
-            Call::ModelRemoveFolder { .. } => "model.remove_folder",
-            Call::UpdateCheck => "update.check",
-            Call::UpdateInstall => "update.install",
-            Call::UpdateRestart => "update.restart",
-            Call::ChatDefaultModel => "chat.default_model",
-            Call::ChatStream { .. } => "chat.stream",
-            Call::ChatContinue { .. } => "chat.continue",
-            Call::TorStatus => "tor.status",
-            Call::SocksPool => "socks.pool",
-            Call::SocksAdd { .. } => "socks.add",
-            Call::SocksRemove { .. } => "socks.remove",
-            Call::SocksSetPreset { .. } => "socks.set_preset",
-            Call::SocksRefresh => "socks.refresh",
-        }
-    }
-
-    /// The call's parameters, as the frame carries them.
-    pub fn params(&self) -> serde_json::Value {
-        match self {
-            Call::AccountShow { backend }
-            | Call::AccountPrices { backend }
-            | Call::AccountBalances { backend }
-            | Call::AccountFingerprint { backend }
-            | Call::WalletCredentials { backend }
-            | Call::WalletSpending { backend }
-            | Call::WalletLifecycle { backend }
-            | Call::WalletExpiry { backend }
-            | Call::WalletRecover { backend }
-            | Call::WalletTimings { backend } => serde_json::to_value(AccountBackendParams {
-                backend: backend.clone(),
-            })
-            .unwrap_or_else(|_| serde_json::json!({})),
-            Call::Hello
-            | Call::BackendList
-            | Call::ModelList
-            | Call::ModelScan
-            | Call::UpdateCheck
-            | Call::UpdateInstall
-            | Call::UpdateRestart
-            | Call::TorStatus
-            | Call::SocksPool
-            | Call::SocksRefresh
-            | Call::TransportDefault
-            | Call::ChatDefaultModel => serde_json::json!({}),
-            Call::SpacesList { include_archived } => {
-                serde_json::json!({ "include_archived": include_archived })
-            }
-            Call::SpacesArchive { space_id } => serde_json::json!({ "space_id": space_id }),
-            Call::SpacesRename { space_id, title } => {
-                serde_json::json!({ "space_id": space_id, "title": title })
-            }
-            Call::AccountCheckout { price_id, backend } => {
-                serde_json::to_value(AccountCheckoutParams {
-                    price_id: price_id.clone(),
-                    backend: backend.clone(),
-                })
-                .unwrap_or_else(|_| serde_json::json!({ "price_id": price_id }))
-            }
-            Call::BackendSetEnabled { id, enabled } => {
-                serde_json::json!({ "id": id, "enabled": enabled })
-            }
-            Call::BackendSetTransport { id, transport } => {
-                serde_json::json!({ "id": id, "transport": transport })
-            }
-            Call::Proxy(action) => serde_json::json!(action),
-            Call::TransportSetDefault { transport } => {
-                serde_json::json!({ "transport": transport })
-            }
-            Call::SocksAdd {
-                endpoint,
-                credentials,
-            } => serde_json::json!({ "endpoint": endpoint, "credentials": credentials }),
-            Call::SocksRemove { endpoint } => serde_json::json!({ "endpoint": endpoint }),
-            Call::SocksSetPreset { preset } => serde_json::json!({ "preset": preset }),
-            Call::BackendModels { id }
-            | Call::ModelDelete { id }
-            | Call::ModelLoad { id }
-            | Call::ModelUnload { id }
-            | Call::ModelForget { id }
-            | Call::ModelAccept { id }
-            | Call::ModelVerify { id } => serde_json::json!({ "id": id }),
-            Call::ModelDownload { url } => serde_json::json!({ "url": url }),
-            Call::ModelAdd { spec } => serde_json::json!({ "spec": spec }),
-            Call::ModelAddFolder { path } | Call::ModelRemoveFolder { path } => {
-                serde_json::json!({ "path": path })
-            }
-            Call::ModelSetPinned { id, pinned } => {
-                serde_json::json!({ "id": id, "pinned": pinned })
-            }
-            Call::ChatStream {
-                prompt,
-                model,
-                space_id,
-            } => serde_json::json!({
-                "prompt": prompt,
-                "model": model,
-                "space_id": space_id,
-            }),
-            Call::ChatContinue { action_id } => serde_json::json!({ "action_id": action_id }),
-        }
-    }
-
-    /// Parse a verb and its parameters.
-    ///
-    /// Both failures are typed refusals of *one request*: an unknown verb
-    /// (which is what a newer caller's additive verb looks like here) and
-    /// parameters that do not fit the verb's shape.
-    pub fn parse(verb: &str, params: &serde_json::Value) -> Result<Call, ProtocolError> {
-        fn of<T: serde::de::DeserializeOwned>(
-            verb: &str,
-            params: &serde_json::Value,
-        ) -> Result<T, ProtocolError> {
-            // `null` is how an omitted `params` arrives; treat it as `{}` so a
-            // verb whose fields all have defaults can be called bare.
-            let params = if params.is_null() {
-                serde_json::Value::Object(Default::default())
-            } else {
-                params.clone()
-            };
-            serde_json::from_value(params).map_err(|e| ProtocolError::BadParams {
-                verb: verb.to_string(),
-                message: e.to_string(),
-            })
-        }
-        /// The check a verb that takes no parameters still owes.
-        ///
-        /// **A verb with no fields to read is not a verb with nothing to
-        /// check.** Constructing the call directly let anything at all through
-        /// as `params` — `"hello"` with a bare string succeeded and *completed
-        /// the handshake*, which is the one exchange whose whole job is
-        /// establishing that both sides agree on the protocol.
-        ///
-        /// Accepted: **absent (`null`) or any object**. That is the same shape
-        /// the parameterized verbs accept, since `of` folds `null` into `{}`
-        /// and serde ignores fields a struct does not name — so a newer caller
-        /// adding a field to a verb this build reads as parameterless keeps
-        /// working, which is how this protocol grows. What is refused is a
-        /// `params` that is not an object at all: a string, a number, a
-        /// boolean, an array. None of those is a parameter set under any
-        /// version, so refusing them forecloses nothing.
-        fn none(verb: &str, params: &serde_json::Value) -> Result<(), ProtocolError> {
-            if params.is_null() || params.is_object() {
-                return Ok(());
-            }
-            let found = match params {
-                serde_json::Value::Bool(_) => "a boolean",
-                serde_json::Value::Number(_) => "a number",
-                serde_json::Value::String(_) => "a string",
-                serde_json::Value::Array(_) => "an array",
-                // Both answered `Ok` above.
-                serde_json::Value::Null | serde_json::Value::Object(_) => unreachable!(),
-            };
-            Err(ProtocolError::BadParams {
-                verb: verb.to_string(),
-                message: format!("expected an object or no parameters, found {found}"),
-            })
-        }
-        match verb {
-            "hello" => {
-                none(verb, params)?;
-                Ok(Call::Hello)
-            }
-            "spaces.list" => {
-                let p: SpacesListParams = of(verb, params)?;
-                Ok(Call::SpacesList {
-                    include_archived: p.include_archived,
-                })
-            }
-            "spaces.archive" => {
-                let p: SpaceIdParams = of(verb, params)?;
-                Ok(Call::SpacesArchive {
-                    space_id: p.space_id,
-                })
-            }
-            "spaces.rename" => {
-                let p: SpacesRenameParams = of(verb, params)?;
-                Ok(Call::SpacesRename {
-                    space_id: p.space_id,
-                    title: p.title,
-                })
-            }
-            "account.show"
-            | "account.prices"
-            | "account.balances"
-            | "account.fingerprint"
-            | "wallet.credentials"
-            | "wallet.spending"
-            | "wallet.lifecycle"
-            | "wallet.expiry"
-            | "wallet.recover"
-            | "wallet.timings" => {
-                // An object or nothing, as for a verb with no parameters;
-                // then the one field these verbs read.
-                none(verb, params)?;
-                let backend = of::<AccountBackendParams>(verb, params)?.backend;
-                Ok(match verb {
-                    "account.show" => Call::AccountShow { backend },
-                    "account.prices" => Call::AccountPrices { backend },
-                    "account.balances" => Call::AccountBalances { backend },
-                    "account.fingerprint" => Call::AccountFingerprint { backend },
-                    "wallet.credentials" => Call::WalletCredentials { backend },
-                    "wallet.spending" => Call::WalletSpending { backend },
-                    "wallet.lifecycle" => Call::WalletLifecycle { backend },
-                    "wallet.expiry" => Call::WalletExpiry { backend },
-                    "wallet.timings" => Call::WalletTimings { backend },
-                    _ => Call::WalletRecover { backend },
-                })
-            }
-            "account.checkout" => {
-                let p: AccountCheckoutParams = of(verb, params)?;
-                Ok(Call::AccountCheckout {
-                    price_id: p.price_id,
-                    backend: p.backend,
-                })
-            }
-            "backend.list" => {
-                none(verb, params)?;
-                Ok(Call::BackendList)
-            }
-            "backend.set_enabled" => {
-                let p: BackendSetEnabledParams = of(verb, params)?;
-                Ok(Call::BackendSetEnabled {
-                    id: p.id,
-                    enabled: p.enabled,
-                })
-            }
-            "backend.set_transport" => {
-                let p: BackendSetTransportParams = of(verb, params)?;
-                Ok(Call::BackendSetTransport {
-                    id: p.id,
-                    transport: p.transport,
-                })
-            }
-            "proxy.control" => Ok(Call::Proxy(of(verb, params)?)),
-            "transport.default" => {
-                none(verb, params)?;
-                Ok(Call::TransportDefault)
-            }
-            "transport.set_default" => {
-                let p: TransportDefaultParams = of(verb, params)?;
-                Ok(Call::TransportSetDefault {
-                    transport: p.transport,
-                })
-            }
-            "backend.models" => {
-                let p: BackendIdParams = of(verb, params)?;
-                Ok(Call::BackendModels { id: p.id })
-            }
-            "tor.status" => {
-                none(verb, params)?;
-                Ok(Call::TorStatus)
-            }
-            "socks.pool" => {
-                none(verb, params)?;
-                Ok(Call::SocksPool)
-            }
-            "socks.add" => {
-                let p: SocksAddParams = of(verb, params)?;
-                Ok(Call::SocksAdd {
-                    endpoint: p.endpoint,
-                    credentials: p.credentials,
-                })
-            }
-            "socks.remove" => {
-                let p: SocksRemoveParams = of(verb, params)?;
-                Ok(Call::SocksRemove {
-                    endpoint: p.endpoint,
-                })
-            }
-            "socks.set_preset" => {
-                let p: SocksSetPresetParams = of(verb, params)?;
-                Ok(Call::SocksSetPreset { preset: p.preset })
-            }
-            "socks.refresh" => {
-                none(verb, params)?;
-                Ok(Call::SocksRefresh)
-            }
-            "model.list" => {
-                none(verb, params)?;
-                Ok(Call::ModelList)
-            }
-            "model.download" => {
-                let p: ModelDownloadParams = of(verb, params)?;
-                Ok(Call::ModelDownload { url: p.url })
-            }
-            "model.delete" => {
-                let p: ModelIdParams = of(verb, params)?;
-                Ok(Call::ModelDelete { id: p.id })
-            }
-            "model.load" => {
-                let p: ModelIdParams = of(verb, params)?;
-                Ok(Call::ModelLoad { id: p.id })
-            }
-            "model.unload" => {
-                let p: ModelIdParams = of(verb, params)?;
-                Ok(Call::ModelUnload { id: p.id })
-            }
-            "model.set_pinned" => {
-                let p: ModelSetPinnedParams = of(verb, params)?;
-                Ok(Call::ModelSetPinned {
-                    id: p.id,
-                    pinned: p.pinned,
-                })
-            }
-            "model.scan" => {
-                none(verb, params)?;
-                Ok(Call::ModelScan)
-            }
-            "model.add" => {
-                let p: ModelAddParams = of(verb, params)?;
-                Ok(Call::ModelAdd { spec: p.spec })
-            }
-            "model.forget" => {
-                let p: ModelIdParams = of(verb, params)?;
-                Ok(Call::ModelForget { id: p.id })
-            }
-            "model.accept" => {
-                let p: ModelIdParams = of(verb, params)?;
-                Ok(Call::ModelAccept { id: p.id })
-            }
-            "model.verify" => {
-                let p: ModelIdParams = of(verb, params)?;
-                Ok(Call::ModelVerify { id: p.id })
-            }
-            "model.add_folder" => {
-                let p: ModelFolderParams = of(verb, params)?;
-                Ok(Call::ModelAddFolder { path: p.path })
-            }
-            "model.remove_folder" => {
-                let p: ModelFolderParams = of(verb, params)?;
-                Ok(Call::ModelRemoveFolder { path: p.path })
-            }
-            "update.check" => {
-                none(verb, params)?;
-                Ok(Call::UpdateCheck)
-            }
-            "update.install" => {
-                none(verb, params)?;
-                Ok(Call::UpdateInstall)
-            }
-            "update.restart" => {
-                none(verb, params)?;
-                Ok(Call::UpdateRestart)
-            }
-            "chat.default_model" => {
-                none(verb, params)?;
-                Ok(Call::ChatDefaultModel)
-            }
-            "chat.stream" => {
-                let p: ChatStreamParams = of(verb, params)?;
-                Ok(Call::ChatStream {
-                    prompt: p.prompt,
-                    model: p.model,
-                    space_id: p.space_id,
-                })
-            }
-            "chat.continue" => {
-                let p: ChatContinueParams = of(verb, params)?;
-                Ok(Call::ChatContinue {
-                    action_id: p.action_id,
-                })
-            }
-            other => Err(ProtocolError::UnknownVerb {
-                verb: other.to_string(),
-            }),
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Verb results
 // ---------------------------------------------------------------------------
 
@@ -1134,10 +294,23 @@ pub struct SpacesListResult {
     pub spaces: Vec<crate::SpaceInfo>,
 }
 
-/// The `end` payload of `wallet.credentials`.
+/// The `end` payload of `account.fingerprint`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AccountFingerprintResult {
+    /// `None` when the backend holds no account.
+    pub fingerprint: Option<String>,
+}
+
+/// The `end` payload of `transport.default`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct WalletCredentialsResult {
-    pub credentials: Vec<crate::CredentialInfo>,
+pub struct TransportDefaultResult {
+    pub transport: crate::backends::BackendTransport,
+}
+
+/// The `end` payload of `tor.status`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TorStatusResult {
+    pub state: crate::tor::TorState,
 }
 
 /// The `end` payload of `backend.list`.
@@ -1260,12 +433,6 @@ pub struct ModelScanResult {
 pub struct ModelAddResult {
     /// The `<slug>@local` id the model was added as.
     pub id: String,
-}
-
-/// The `end` payload of `chat.default_model`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DefaultModelResult {
-    pub model: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -2123,15 +1290,15 @@ mod tests {
     fn a_request_frame_looks_like_the_protocol_says() {
         let req = Request::new(
             7,
-            &Call::ChatStream {
+            &Call::from(verb::ChatStream {
                 prompt: "hi".into(),
                 model: None,
                 space_id: None,
-            },
+            }),
         );
         let line = String::from_utf8(encode_line(&req)).unwrap();
         let value: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
-        assert_eq!(value["v"], 4);
+        assert_eq!(value["v"], PROTOCOL_VERSION);
         assert_eq!(value["id"], 7);
         assert_eq!(value["verb"], "chat.stream");
         assert_eq!(value["params"]["prompt"], "hi");
@@ -2198,7 +1365,7 @@ mod tests {
     /// a backend is about that backend.
     #[test]
     fn an_account_verb_names_its_backend_or_none() {
-        let bare = Call::AccountBalances { backend: None };
+        let bare = Call::from(verb::AccountBalances { backend: None });
         assert_eq!(bare.params(), serde_json::json!({}));
         assert_eq!(
             Call::parse("account.balances", &serde_json::Value::Null).unwrap(),
@@ -2210,28 +1377,18 @@ mod tests {
                 &serde_json::json!({ "backend": "gateway-2" })
             )
             .unwrap(),
-            Call::WalletLifecycle {
+            Call::from(verb::WalletLifecycle {
                 backend: Some("gateway-2".into())
-            }
+            })
         );
         assert_eq!(
-            Call::AccountCheckout {
+            Call::from(verb::AccountCheckout {
                 price_id: "p".into(),
                 backend: None
-            }
+            })
             .params(),
             serde_json::json!({ "price_id": "p" })
         );
-        for shape in [
-            serde_json::json!("eidola"),
-            serde_json::json!(["eidola"]),
-            serde_json::json!(1),
-        ] {
-            assert!(
-                Call::parse("wallet.credentials", &shape).is_err(),
-                "{shape} read as parameters"
-            );
-        }
         // A field these verbs do not read is refused, not ignored: it may
         // select something this build would otherwise act on the default of.
         for verb in [
@@ -2239,7 +1396,6 @@ mod tests {
             "account.prices",
             "account.balances",
             "account.fingerprint",
-            "wallet.credentials",
             "wallet.spending",
             "wallet.lifecycle",
             "wallet.expiry",
@@ -2263,110 +1419,129 @@ mod tests {
     #[test]
     fn every_call_round_trips_through_its_verb_and_params() {
         let calls = [
-            Call::Hello,
-            Call::SpacesList {
+            Call::from(verb::Hello {}),
+            Call::from(verb::SpacesList {
                 include_archived: true,
-            },
-            Call::SpacesArchive {
+            }),
+            Call::from(verb::SpacesArchive {
                 space_id: "sp".into(),
-            },
-            Call::SpacesRename {
+            }),
+            Call::from(verb::SpacesRename {
                 space_id: "sp".into(),
                 title: "a title".into(),
-            },
-            Call::AccountShow { backend: None },
-            Call::AccountPrices {
+            }),
+            Call::from(verb::AccountShow { backend: None }),
+            Call::from(verb::AccountPrices {
                 backend: Some("gateway-2".into()),
-            },
-            Call::AccountBalances { backend: None },
-            Call::AccountCheckout {
+            }),
+            Call::from(verb::AccountBalances { backend: None }),
+            Call::from(verb::AccountCheckout {
                 price_id: "price_1".into(),
                 backend: Some("gateway-2".into()),
-            },
-            Call::AccountFingerprint { backend: None },
-            Call::WalletCredentials { backend: None },
-            Call::WalletSpending {
+            }),
+            Call::from(verb::AccountFingerprint { backend: None }),
+            Call::from(verb::WalletSpending {
                 backend: Some("gateway-2".into()),
-            },
-            Call::WalletLifecycle { backend: None },
-            Call::WalletExpiry {
+            }),
+            Call::from(verb::WalletLifecycle { backend: None }),
+            Call::from(verb::WalletExpiry {
                 backend: Some("gateway-2".into()),
-            },
-            Call::WalletRecover { backend: None },
-            Call::WalletTimings {
+            }),
+            Call::from(verb::WalletRecover { backend: None }),
+            Call::from(verb::WalletTimings {
                 backend: Some("gateway-2".into()),
-            },
-            Call::BackendList,
-            Call::BackendSetEnabled {
+            }),
+            Call::from(verb::ProxyStatus {}),
+            Call::from(verb::ProxyConfigure {
+                update: crate::proxy::ProxySettingsUpdate {
+                    enabled: Some(true),
+                    bind_port: Some(1234),
+                    ..Default::default()
+                },
+            }),
+            Call::from(verb::ProxyExposeBackend {
+                id: "local".into(),
+                exposed: true,
+            }),
+            Call::from(verb::ProxyKeys {}),
+            Call::from(verb::ProxyCreateKey {
+                label: "editor".into(),
+            }),
+            Call::from(verb::ProxyRevokeKey { id: "k".into() }),
+            Call::from(verb::ProxySetKeyFields {
+                id: "k".into(),
+                strict: true,
+            }),
+            Call::from(verb::BackendList {}),
+            Call::from(verb::BackendSetEnabled {
                 id: "eidola".into(),
                 enabled: false,
-            },
-            Call::BackendSetTransport {
+            }),
+            Call::from(verb::BackendSetTransport {
                 id: "eidola".into(),
                 transport: crate::backends::TransportSetting::TOR,
-            },
-            Call::TransportDefault,
-            Call::TransportSetDefault {
+            }),
+            Call::from(verb::TransportDefault {}),
+            Call::from(verb::TransportSetDefault {
                 transport: crate::backends::BackendTransport::Tor,
-            },
-            Call::BackendModels {
+            }),
+            Call::from(verb::BackendModels {
                 id: "eidola".into(),
-            },
-            Call::ModelList,
-            Call::ModelDownload {
+            }),
+            Call::from(verb::ModelList {}),
+            Call::from(verb::ModelDownload {
                 url: "https://example.invalid/m.gguf".into(),
-            },
-            Call::ModelDelete {
+            }),
+            Call::from(verb::ModelDelete {
                 id: "m@local".into(),
-            },
-            Call::ModelLoad {
+            }),
+            Call::from(verb::ModelLoad {
                 id: "m@local".into(),
-            },
-            Call::ModelUnload {
+            }),
+            Call::from(verb::ModelUnload {
                 id: "m@local".into(),
-            },
-            Call::ModelSetPinned {
+            }),
+            Call::from(verb::ModelSetPinned {
                 id: "m@local".into(),
                 pinned: true,
-            },
-            Call::ModelScan,
-            Call::ModelAdd {
+            }),
+            Call::from(verb::ModelScan {}),
+            Call::from(verb::ModelAdd {
                 spec: crate::local_models::LocalModelSpec {
                     source: crate::local_models::LocalModelSource::Ollama,
                     root: Some("/o".into()),
                     locator: "llama3:latest".into(),
                 },
-            },
-            Call::ModelForget {
+            }),
+            Call::from(verb::ModelForget {
                 id: "m@local".into(),
-            },
-            Call::ModelAccept {
+            }),
+            Call::from(verb::ModelAccept {
                 id: "m@local".into(),
-            },
-            Call::ModelVerify {
+            }),
+            Call::from(verb::ModelVerify {
                 id: "m@local".into(),
-            },
-            Call::ModelAddFolder {
+            }),
+            Call::from(verb::ModelAddFolder {
                 path: "/models".into(),
-            },
-            Call::ModelRemoveFolder {
+            }),
+            Call::from(verb::ModelRemoveFolder {
                 path: "/models".into(),
-            },
-            Call::UpdateCheck,
-            Call::UpdateInstall,
-            Call::UpdateRestart,
-            Call::ChatDefaultModel,
-            Call::ChatStream {
+            }),
+            Call::from(verb::UpdateCheck {}),
+            Call::from(verb::UpdateInstall {}),
+            Call::from(verb::UpdateRestart {}),
+            Call::from(verb::ChatStream {
                 prompt: "hello".into(),
                 model: Some("m@b".into()),
                 space_id: Some("sp".into()),
-            },
-            Call::ChatContinue {
+            }),
+            Call::from(verb::ChatContinue {
                 action_id: "a".into(),
-            },
-            Call::TorStatus,
-            Call::SocksPool,
-            Call::SocksAdd {
+            }),
+            Call::from(verb::TorStatus {}),
+            Call::from(verb::SocksPool {}),
+            Call::from(verb::SocksAdd {
                 endpoint: crate::socks::SocksEndpoint {
                     host: "socks5.nl1.wg.ivpn.net".into(),
                     port: 1080,
@@ -2375,22 +1550,22 @@ mod tests {
                     username: "u".into(),
                     password: "p".into(),
                 }),
-            },
-            Call::SocksRemove {
+            }),
+            Call::from(verb::SocksRemove {
                 endpoint: crate::socks::SocksEndpoint {
                     host: "::1".into(),
                     port: 9050,
                 },
-            },
-            Call::SocksSetPreset {
+            }),
+            Call::from(verb::SocksSetPreset {
                 preset: Some(crate::socks::SocksPreset {
                     provider: crate::socks::SocksProvider::Mullvad,
                     countries: vec!["se".into()],
                 }),
-            },
-            Call::SocksRefresh,
+            }),
+            Call::from(verb::SocksRefresh {}),
         ];
-        let cleared = Call::SocksSetPreset { preset: None };
+        let cleared = Call::from(verb::SocksSetPreset { preset: None });
         let req = Request::new(1, &cleared);
         assert_eq!(Call::parse(&req.verb, &req.params).unwrap(), cleared);
         for call in &calls {
@@ -2398,10 +1573,11 @@ mod tests {
             let back = Call::parse(&req.verb, &req.params).expect("parse");
             assert_eq!(&back, call);
         }
-        // The exported list and the parser agree — a verb added to one and not
-        // the other is the drift this catches.
-        let named: Vec<&str> = calls.iter().map(|c| c.verb()).collect();
-        assert_eq!(named, VERBS);
+        let mut named: Vec<&str> = calls.iter().map(|c| c.verb()).collect();
+        let mut served = VERBS.to_vec();
+        named.sort_unstable();
+        served.sort_unstable();
+        assert_eq!(named, served, "every verb has its case above");
     }
 
     #[test]
@@ -2410,9 +1586,9 @@ mod tests {
         let req = decode_request(line).expect("decode");
         assert_eq!(
             Call::parse(&req.verb, &req.params).unwrap(),
-            Call::SpacesList {
+            Call::from(verb::SpacesList {
                 include_archived: false
-            }
+            })
         );
     }
 
@@ -2874,13 +2050,9 @@ mod tests {
     }
 
     #[test]
-    fn a_parameterless_verb_still_checks_the_shape_of_its_params() {
-        // Every verb that reads no fields used to build its call without
-        // looking at `params` at all, so anything whatsoever rode through. `hello` is the sharp one: a malformed frame completed
-        // the handshake, which is the exchange whose entire job is agreeing on
-        // the protocol.
-        // The account and wallet verbs read one field strictly (see
-        // `an_account_verb_names_its_backend_or_none`).
+    fn no_verb_reads_params_that_are_not_an_object() {
+        // `hello` is the sharp one: a malformed frame must not complete the
+        // exchange whose entire job is agreeing on the protocol.
         for verb in [
             "hello",
             "backend.list",
@@ -2888,7 +2060,6 @@ mod tests {
             "update.check",
             "update.install",
             "update.restart",
-            "chat.default_model",
         ] {
             for accepted in [
                 serde_json::Value::Null,
@@ -2902,6 +2073,8 @@ mod tests {
                     "`{verb}` refused {accepted}, which is a parameter set"
                 );
             }
+        }
+        for verb in VERBS {
             for refused in [
                 serde_json::json!("not-an-object"),
                 serde_json::json!(7),
@@ -2910,7 +2083,7 @@ mod tests {
             ] {
                 match Call::parse(verb, &refused) {
                     Err(ProtocolError::BadParams { verb: named, .. }) => {
-                        assert_eq!(named, verb, "the refusal names the verb");
+                        assert_eq!(&named, verb, "the refusal names the verb");
                     }
                     other => panic!("`{verb}` accepted {refused}: {other:?}"),
                 }

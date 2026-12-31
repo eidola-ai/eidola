@@ -2,7 +2,8 @@
 //! authorize these calls: they travel over the local control socket.
 use crate::{Failure, Session};
 use clap::Subcommand;
-use eidola_app_core::proxy::{Control, MintedProxyKey, ProxyKeyInfo, ProxySettingsUpdate, Status};
+use eidola_app_core::ipc::verb;
+use eidola_app_core::proxy::ProxySettingsUpdate;
 use std::net::IpAddr;
 
 #[derive(Subcommand)]
@@ -66,12 +67,11 @@ pub enum Fields {
 }
 
 pub async fn run(session: &Session, command: Command) -> Result<(), Failure> {
-    let action = match command {
+    let state = match command {
         Command::Key { command } => {
             match command {
                 Key::List => {
-                    let keys: Vec<ProxyKeyInfo> = session.proxy(Control::Keys).await?;
-                    for key in keys {
+                    for key in session.call(verb::ProxyKeys {}).await? {
                         println!(
                             "{}\t{}\t{}\t{}",
                             key.id,
@@ -86,13 +86,12 @@ pub async fn run(session: &Session, command: Command) -> Result<(), Failure> {
                     }
                 }
                 Key::Create { label } => {
-                    let minted: MintedProxyKey =
-                        session.proxy(Control::CreateKey { label }).await?;
+                    let minted = session.call(verb::ProxyCreateKey { label }).await?;
                     println!("{}", minted.key);
                 }
                 Key::Fields { id, mode } => {
                     let strict = matches!(mode, Fields::Strict);
-                    let wrote: bool = session.proxy(Control::KeyFields { id, strict }).await?;
+                    let wrote = session.call(verb::ProxySetKeyFields { id, strict }).await?;
                     println!(
                         "{}",
                         if wrote {
@@ -103,7 +102,7 @@ pub async fn run(session: &Session, command: Command) -> Result<(), Failure> {
                     );
                 }
                 Key::Revoke { id } => {
-                    let revoked: bool = session.proxy(Control::RevokeKey { id }).await?;
+                    let revoked = session.call(verb::ProxyRevokeKey { id }).await?;
                     println!(
                         "{}",
                         if revoked {
@@ -116,19 +115,20 @@ pub async fn run(session: &Session, command: Command) -> Result<(), Failure> {
             }
             return Ok(());
         }
-        Command::Status => Control::Status,
-        Command::Start | Command::Stop => Control::Configure {
-            update: ProxySettingsUpdate {
+        Command::Status => session.call(verb::ProxyStatus {}).await?,
+        Command::Start | Command::Stop => {
+            let update = ProxySettingsUpdate {
                 enabled: Some(matches!(command, Command::Start)),
                 ..Default::default()
-            },
-        },
+            };
+            session.call(verb::ProxyConfigure { update }).await?
+        }
         Command::Configure {
             bind,
             port,
             local_models,
-        } => Control::Configure {
-            update: ProxySettingsUpdate {
+        } => {
+            let update = ProxySettingsUpdate {
                 bind_address: bind.map(|ip| ip.to_string()),
                 bind_port: port,
                 local_exposure: local_models.map(|m| match m {
@@ -136,18 +136,22 @@ pub async fn run(session: &Session, command: Command) -> Result<(), Failure> {
                     LocalModels::Downloaded => eidola_app_core::proxy::LocalExposure::Downloaded,
                 }),
                 enabled: None,
-            },
-        },
-        Command::Expose { backend } => Control::Backend {
-            id: backend,
-            exposed: true,
-        },
-        Command::Withdraw { backend } => Control::Backend {
-            id: backend,
-            exposed: false,
-        },
+            };
+            session.call(verb::ProxyConfigure { update }).await?
+        }
+        Command::Expose { backend: id } => {
+            let exposed = true;
+            session
+                .call(verb::ProxyExposeBackend { id, exposed })
+                .await?
+        }
+        Command::Withdraw { backend: id } => {
+            let exposed = false;
+            session
+                .call(verb::ProxyExposeBackend { id, exposed })
+                .await?
+        }
     };
-    let state: Status = session.proxy(action).await?;
     let settings = state.settings;
     println!(
         "listening: {}",

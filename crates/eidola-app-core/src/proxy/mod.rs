@@ -80,20 +80,8 @@ pub mod listener;
 pub mod route;
 pub mod work;
 
-/// Profile administration over the same-user Unix socket only. Never route
-/// these operations from the proxy's bearer-authenticated HTTP listener.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Control {
-    Status,
-    Configure { update: ProxySettingsUpdate },
-    Backend { id: String, exposed: bool },
-    Keys,
-    CreateKey { label: String },
-    RevokeKey { id: String },
-    KeyFields { id: String, strict: bool },
-}
-
+/// The proxy as its owner is shown it over the control socket
+/// ([`crate::ipc::verb::ProxyStatus`]).
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Status {
     pub settings: ProxySettings,

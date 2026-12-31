@@ -123,13 +123,8 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use super::{
-    Call, FrameReader, HelloResult, MAX_RESPONSE_BYTES, NO_REQUEST, PROTOCOL_VERSION,
-    ProtocolError, Request, SpacesListResult, WalletCredentialsResult, WireError, chunk_lines,
-    decode_request, path_bytes, terminal_error_line, terminal_line,
-};
+use super::*;
 use crate::AppCore;
-use crate::error::AppError;
 
 /// How many requests one connection may have in flight at once.
 ///
@@ -530,7 +525,7 @@ async fn read_frames<R: AsyncRead + Unpin>(
         // version-gated, parsed, and holds its id claim while it answers — so
         // the refusal ordering is unchanged; only where the answer is produced
         // has moved.
-        if matches!(call, Call::Hello) {
+        if matches!(call, Call::Hello(_)) {
             let line = match answer(&core, &app_version, request.id, call, &out).await {
                 Ok(data) => terminal_line(request.id, verb, data, MAX_RESPONSE_BYTES),
                 Err(error) => terminal_error_line(request.id, error, MAX_RESPONSE_BYTES),
@@ -697,60 +692,19 @@ async fn answer(
     call: Call,
     out: &mpsc::Sender<Vec<u8>>,
 ) -> Result<serde_json::Value, WireError> {
-    fn ok<T: serde::Serialize>(value: T) -> Result<serde_json::Value, WireError> {
-        serde_json::to_value(value).map_err(|e| {
+    /// `verb`'s answer as its `end` payload.
+    fn reply<V: Verb>(answer: Result<V::Answer, AppError>) -> Result<serde_json::Value, WireError> {
+        let answer = answer.map_err(|e| WireError::from_app_error(&e))?;
+        serde_json::to_value(answer).map_err(|e| {
             WireError::from_app_error(&AppError::Internal {
                 message: format!("could not render the result: {e}"),
             })
         })
     }
-    fn failed(e: AppError) -> WireError {
-        WireError::from_app_error(&e)
-    }
     use crate::accounts::backend_or_default;
 
     match call {
-        Call::Proxy(action) => {
-            use crate::proxy::{Control, Status};
-            let listener = &core.proxy_listener;
-            let settings = match action {
-                Control::Status => core.proxy_settings().await.map_err(failed)?,
-                Control::Configure { update } => {
-                    let (settings, bound) = listener
-                        .reconcile(core, Some(update))
-                        .await
-                        .map_err(failed)?;
-                    bound.map_err(failed)?;
-                    settings
-                }
-                Control::Backend { id, exposed } => core
-                    .set_proxy_backend_exposed(id, exposed)
-                    .await
-                    .map_err(failed)?,
-                Control::Keys => return ok(core.proxy_keys().await.map_err(failed)?),
-                Control::CreateKey { label } => {
-                    return ok(core.create_proxy_key(label).await.map_err(failed)?);
-                }
-                Control::RevokeKey { id } => {
-                    return ok(core.revoke_proxy_key(id).await.map_err(failed)?);
-                }
-                Control::KeyFields { id, strict } => {
-                    return ok(core
-                        .set_proxy_key_strict_fields(id, strict)
-                        .await
-                        .map_err(failed)?);
-                }
-            };
-            ok(Status {
-                settings,
-                listening: listener.address(),
-                failure: listener
-                    .accept_failure()
-                    .or_else(|| listener.bind_refusal().map(|e| e.to_string())),
-                terms_required: core.terms_required_backends(),
-            })
-        }
-        Call::Hello => ok(HelloResult {
+        Call::Hello(_) => reply::<verb::Hello>(Ok(HelloResult {
             protocol: PROTOCOL_VERSION,
             app_version: app_version.to_string(),
             // The socket is in the data directory; the config root is the
@@ -758,252 +712,263 @@ async fn answer(
             // own bytes, because the caller compares it against a path of
             // its own and a lossy rendering would not survive that.
             config_dir: Some(path_bytes(core.config_dir())),
-        }),
-        Call::SpacesList { include_archived } => {
-            let spaces = core.list_spaces(include_archived).await.map_err(failed)?;
-            ok(SpacesListResult { spaces })
+        })),
+        Call::SpacesList(v) => {
+            let spaces = core.list_spaces(v.include_archived).await;
+            reply::<verb::SpacesList>(spaces.map(|spaces| SpacesListResult { spaces }))
         }
-        Call::AccountShow { backend } => {
-            let account = core
-                .account_show(backend_or_default(backend.as_deref()))
-                .await
-                .map_err(failed)?;
-            ok(account)
+        Call::SpacesArchive(v) => {
+            let archived = core.archive_space(v.space_id).await;
+            reply::<verb::SpacesArchive>(archived.map(|archived| SpacesArchiveResult { archived }))
         }
-        Call::WalletCredentials { backend } => {
-            let credentials = core
-                .wallet_credentials(backend_or_default(backend.as_deref()))
-                .await
-                .map_err(failed)?;
-            ok(WalletCredentialsResult { credentials })
+        Call::SpacesRename(v) => {
+            let done = core.rename_space(v.space_id, v.title).await;
+            reply::<verb::SpacesRename>(done.map(|()| Done {}))
         }
-        Call::SpacesArchive { space_id } => {
-            let archived = core.archive_space(space_id).await.map_err(failed)?;
-            ok(super::SpacesArchiveResult { archived })
+        Call::AccountShow(v) => {
+            let backend = backend_or_default(v.backend.as_deref());
+            reply::<verb::AccountShow>(core.account_show(backend).await)
         }
-        Call::SpacesRename { space_id, title } => {
-            core.rename_space(space_id, title).await.map_err(failed)?;
-            ok(super::Done {})
-        }
-        Call::AccountPrices { backend } => {
+        Call::AccountPrices(v) => {
             let prices = core
-                .account_prices(backend_or_default(backend.as_deref()))
-                .await
-                .map_err(failed)?;
-            ok(super::AccountPricesResult { prices })
+                .account_prices(backend_or_default(v.backend.as_deref()))
+                .await;
+            reply::<verb::AccountPrices>(prices.map(|prices| AccountPricesResult { prices }))
         }
-        Call::AccountBalances { backend } => {
-            let balances = core
-                .account_balances(backend_or_default(backend.as_deref()))
-                .await
-                .map_err(failed)?;
-            ok(balances)
+        Call::AccountBalances(v) => {
+            let backend = backend_or_default(v.backend.as_deref());
+            reply::<verb::AccountBalances>(core.account_balances(backend).await)
         }
-        Call::AccountCheckout { price_id, backend } => {
+        Call::AccountCheckout(v) => {
             let mint = core
-                .account_checkout(backend_or_default(backend.as_deref()), price_id)
-                .await
-                .map_err(failed)?;
-            ok(super::AccountCheckoutResult {
+                .account_checkout(backend_or_default(v.backend.as_deref()), v.price_id)
+                .await;
+            reply::<verb::AccountCheckout>(mint.map(|mint| AccountCheckoutResult {
                 url: mint.url,
                 minted_for: Some(mint.minted_for),
-            })
+            }))
         }
-        Call::AccountFingerprint { backend } => ok(super::AccountFingerprintResult {
-            fingerprint: core.account_fingerprint(backend_or_default(backend.as_deref())),
-        }),
-        Call::WalletSpending { backend } => {
+        Call::AccountFingerprint(v) => {
+            let fingerprint = core.account_fingerprint(backend_or_default(v.backend.as_deref()));
+            reply::<verb::AccountFingerprint>(Ok(AccountFingerprintResult { fingerprint }))
+        }
+        Call::WalletSpending(v) => {
             let credentials = core
-                .wallet_spending_credentials(backend_or_default(backend.as_deref()))
-                .await
-                .map_err(failed)?;
-            ok(super::WalletSpendingResult { credentials })
+                .wallet_spending_credentials(backend_or_default(v.backend.as_deref()))
+                .await;
+            reply::<verb::WalletSpending>(
+                credentials.map(|credentials| WalletSpendingResult { credentials }),
+            )
         }
-        Call::WalletTimings { backend } => {
-            let timings = core
-                .wallet_funding_timings(backend_or_default(backend.as_deref()))
-                .await
-                .map_err(failed)?;
-            ok(super::WalletTimingsResult { timings })
-        }
-        Call::WalletLifecycle { backend } => {
+        Call::WalletLifecycle(v) => {
             let credentials = core
-                .wallet_lifecycle(backend_or_default(backend.as_deref()))
-                .await
-                .map_err(failed)?;
-            ok(super::WalletLifecycleResult { credentials })
+                .wallet_lifecycle(backend_or_default(v.backend.as_deref()))
+                .await;
+            reply::<verb::WalletLifecycle>(
+                credentials.map(|credentials| WalletLifecycleResult { credentials }),
+            )
         }
-        Call::WalletExpiry { backend } => {
+        Call::WalletExpiry(v) => {
             let expiry = core
-                .wallet_expiry(backend_or_default(backend.as_deref()))
-                .await
-                .map_err(failed)?;
-            ok(super::WalletExpiryResult { expiry })
+                .wallet_expiry(backend_or_default(v.backend.as_deref()))
+                .await;
+            reply::<verb::WalletExpiry>(expiry.map(|expiry| WalletExpiryResult { expiry }))
         }
-        Call::WalletRecover { backend } => {
+        Call::WalletRecover(v) => {
             let recovered = core
-                .recover_spending_credentials(backend_or_default(backend.as_deref()))
-                .await
-                .map_err(failed)?;
-            ok(super::WalletRecoverResult { recovered })
+                .recover_spending_credentials(backend_or_default(v.backend.as_deref()))
+                .await;
+            reply::<verb::WalletRecover>(
+                recovered.map(|recovered| WalletRecoverResult { recovered }),
+            )
         }
-        Call::BackendList => {
-            let backends = core.list_backends().await.map_err(failed)?;
-            ok(super::BackendListResult { backends })
+        Call::WalletTimings(v) => {
+            let timings = core
+                .wallet_funding_timings(backend_or_default(v.backend.as_deref()))
+                .await;
+            reply::<verb::WalletTimings>(timings.map(|timings| WalletTimingsResult { timings }))
         }
-        Call::BackendSetEnabled { id, enabled } => {
-            core.set_backend_enabled(id, enabled)
-                .await
-                .map_err(failed)?;
-            ok(super::Done {})
+        Call::ProxyStatus(_) => {
+            let settings = core.proxy_settings().await;
+            reply::<verb::ProxyStatus>(settings.map(|settings| proxy_status(core, settings)))
         }
-        Call::BackendSetTransport { id, transport } => {
-            core.set_backend_transport(id, transport)
-                .await
-                .map_err(failed)?;
-            ok(super::Done {})
+        Call::ProxyConfigure(v) => {
+            let settings = match core.proxy_listener.reconcile(core, Some(v.update)).await {
+                Ok((settings, bound)) => bound.map(|_| settings),
+                Err(e) => Err(e),
+            };
+            reply::<verb::ProxyConfigure>(settings.map(|settings| proxy_status(core, settings)))
         }
-        Call::TransportDefault => {
-            let transport = core.transport_default().await.map_err(failed)?;
-            ok(super::TransportDefaultParams { transport })
+        Call::ProxyExposeBackend(v) => {
+            let settings = core.set_proxy_backend_exposed(v.id, v.exposed).await;
+            reply::<verb::ProxyExposeBackend>(settings.map(|settings| proxy_status(core, settings)))
         }
-        Call::TransportSetDefault { transport } => {
-            core.set_transport_default(transport)
-                .await
-                .map_err(failed)?;
-            ok(super::Done {})
+        Call::ProxyKeys(_) => reply::<verb::ProxyKeys>(core.proxy_keys().await),
+        Call::ProxyCreateKey(v) => {
+            reply::<verb::ProxyCreateKey>(core.create_proxy_key(v.label).await)
         }
-        Call::TorStatus => {
-            let state = core.tor_status().await.map_err(failed)?;
-            ok(super::TorStatusResult { state })
+        Call::ProxyRevokeKey(v) => reply::<verb::ProxyRevokeKey>(core.revoke_proxy_key(v.id).await),
+        Call::ProxySetKeyFields(v) => {
+            reply::<verb::ProxySetKeyFields>(core.set_proxy_key_strict_fields(v.id, v.strict).await)
         }
-        Call::SocksPool => ok(core.socks_pool().await.map_err(failed)?),
-        Call::SocksAdd {
-            endpoint,
-            credentials,
-        } => {
-            core.add_socks_proxy(endpoint, credentials)
-                .await
-                .map_err(failed)?;
-            ok(super::Done {})
+        Call::BackendList(_) => {
+            let backends = core.list_backends().await;
+            reply::<verb::BackendList>(backends.map(|backends| BackendListResult { backends }))
         }
-        Call::SocksRemove { endpoint } => {
-            core.remove_socks_proxy(endpoint).await.map_err(failed)?;
-            ok(super::Done {})
+        Call::BackendSetEnabled(v) => {
+            let done = core.set_backend_enabled(v.id, v.enabled).await;
+            reply::<verb::BackendSetEnabled>(done.map(|_| Done {}))
         }
-        Call::SocksSetPreset { preset } => {
-            core.set_socks_preset(preset).await.map_err(failed)?;
-            ok(super::Done {})
+        Call::BackendSetTransport(v) => {
+            let done = core.set_backend_transport(v.id, v.transport).await;
+            reply::<verb::BackendSetTransport>(done.map(|_| Done {}))
         }
-        Call::SocksRefresh => {
-            core.refresh_socks_preset().await.map_err(failed)?;
-            ok(super::Done {})
+        Call::TransportDefault(_) => {
+            let transport = core.transport_default().await;
+            reply::<verb::TransportDefault>(
+                transport.map(|transport| TransportDefaultResult { transport }),
+            )
         }
-        Call::BackendModels { id } => {
-            let models = core.backend_models(id).await.map_err(failed)?;
-            ok(super::BackendModelsResult { models })
+        Call::TransportSetDefault(v) => {
+            let done = core.set_transport_default(v.transport).await;
+            reply::<verb::TransportSetDefault>(done.map(|_| Done {}))
         }
-        Call::ModelList => {
-            let state = core.local_models_state().await.map_err(failed)?;
-            // Read after the snapshot, deliberately: the caller reconciles the
-            // two, and an engine that started during the snapshot is better
-            // reported as running-but-unlisted than as listed-but-not-running.
-            let running = core.running_engines();
-            ok(super::ModelListResult { state, running })
+        Call::TorStatus(_) => {
+            let state = core.tor_status().await;
+            reply::<verb::TorStatus>(state.map(|state| TorStatusResult { state }))
         }
-        Call::ModelDownload { url } => {
-            let id = core.download_local_model(url).await.map_err(failed)?;
-            ok(super::ModelDownloadResult { id })
+        Call::SocksPool(_) => reply::<verb::SocksPool>(core.socks_pool().await),
+        Call::SocksAdd(v) => {
+            let done = core.add_socks_proxy(v.endpoint, v.credentials).await;
+            reply::<verb::SocksAdd>(done.map(|_| Done {}))
         }
-        Call::ModelDelete { id } => {
-            core.delete_local_model(id).await.map_err(failed)?;
-            ok(super::Done {})
+        Call::SocksRemove(v) => {
+            let done = core.remove_socks_proxy(v.endpoint).await;
+            reply::<verb::SocksRemove>(done.map(|_| Done {}))
         }
-        Call::ModelLoad { id } => {
-            core.load_local_model(id).await.map_err(failed)?;
-            ok(super::Done {})
+        Call::SocksSetPreset(v) => {
+            let done = core.set_socks_preset(v.preset).await;
+            reply::<verb::SocksSetPreset>(done.map(|_| Done {}))
         }
-        Call::ModelUnload { id } => {
-            core.unload_local_model(id).await.map_err(failed)?;
-            ok(super::Done {})
+        Call::SocksRefresh(_) => {
+            let done = core.refresh_socks_preset().await;
+            reply::<verb::SocksRefresh>(done.map(|_| Done {}))
         }
-        Call::ModelSetPinned { id, pinned } => {
-            core.set_local_model_pinned(id, pinned)
-                .await
-                .map_err(failed)?;
-            ok(super::Done {})
+        Call::BackendModels(v) => {
+            let models = core.backend_models(v.id).await;
+            reply::<verb::BackendModels>(models.map(|models| BackendModelsResult { models }))
         }
-        Call::ModelScan => {
-            let models = core.detect_local_models().await.map_err(failed)?;
-            ok(super::ModelScanResult { models })
+        Call::ModelList(_) => {
+            let state = core.local_models_state().await;
+            reply::<verb::ModelList>(state.map(|state| ModelListResult {
+                state,
+                // Read after the snapshot, deliberately: the caller reconciles
+                // the two, and an engine that started during the snapshot is
+                // better reported as running-but-unlisted than as
+                // listed-but-not-running.
+                running: core.running_engines(),
+            }))
         }
-        Call::ModelAdd { spec } => {
-            let id = core.add_local_model(spec).await.map_err(failed)?;
-            ok(super::ModelAddResult { id })
+        Call::ModelDownload(v) => {
+            let id = core.download_local_model(v.url).await;
+            reply::<verb::ModelDownload>(id.map(|id| ModelDownloadResult { id }))
         }
-        Call::ModelForget { id } => {
-            core.forget_local_model(id).await.map_err(failed)?;
-            ok(super::Done {})
+        Call::ModelDelete(v) => {
+            let done = core.delete_local_model(v.id).await;
+            reply::<verb::ModelDelete>(done.map(|_| Done {}))
         }
-        Call::ModelAccept { id } => {
-            core.accept_local_model_change(id).await.map_err(failed)?;
-            ok(super::Done {})
+        Call::ModelLoad(v) => {
+            let done = core.load_local_model(v.id).await;
+            reply::<verb::ModelLoad>(done.map(|_| Done {}))
         }
-        Call::ModelVerify { id } => {
-            core.verify_local_model(id).await.map_err(failed)?;
-            ok(super::Done {})
+        Call::ModelUnload(v) => {
+            let done = core.unload_local_model(v.id).await;
+            reply::<verb::ModelUnload>(done.map(|_| Done {}))
         }
-        Call::ModelAddFolder { path } => {
-            core.add_local_model_folder(path).await.map_err(failed)?;
-            ok(super::Done {})
+        Call::ModelSetPinned(v) => {
+            let done = core.set_local_model_pinned(v.id, v.pinned).await;
+            reply::<verb::ModelSetPinned>(done.map(|_| Done {}))
         }
-        Call::ModelRemoveFolder { path } => {
-            core.remove_local_model_folder(path).await.map_err(failed)?;
-            ok(super::Done {})
+        Call::ModelScan(_) => {
+            let models = core.detect_local_models().await;
+            reply::<verb::ModelScan>(models.map(|models| ModelScanResult { models }))
         }
-        Call::UpdateCheck => ok(core.update_check().await),
-        Call::UpdateInstall => ok(core.update_install().await),
-        Call::UpdateRestart => {
-            core.update_request_restart().map_err(failed)?;
-            ok(super::Done {})
+        Call::ModelAdd(v) => {
+            let id = core.add_local_model(v.spec).await;
+            reply::<verb::ModelAdd>(id.map(|id| ModelAddResult { id }))
         }
-        Call::ChatDefaultModel => {
-            let model = core.default_model().await.map_err(failed)?;
-            ok(super::DefaultModelResult { model })
+        Call::ModelForget(v) => {
+            let done = core.forget_local_model(v.id).await;
+            reply::<verb::ModelForget>(done.map(|_| Done {}))
         }
-        Call::ChatStream {
-            prompt,
-            model,
-            space_id,
-        } => {
+        Call::ModelAccept(v) => {
+            let done = core.accept_local_model_change(v.id).await;
+            reply::<verb::ModelAccept>(done.map(|_| Done {}))
+        }
+        Call::ModelVerify(v) => {
+            let done = core.verify_local_model(v.id).await;
+            reply::<verb::ModelVerify>(done.map(|_| Done {}))
+        }
+        Call::ModelAddFolder(v) => {
+            let done = core.add_local_model_folder(v.path).await;
+            reply::<verb::ModelAddFolder>(done.map(|_| Done {}))
+        }
+        Call::ModelRemoveFolder(v) => {
+            let done = core.remove_local_model_folder(v.path).await;
+            reply::<verb::ModelRemoveFolder>(done.map(|_| Done {}))
+        }
+        Call::UpdateCheck(_) => reply::<verb::UpdateCheck>(Ok(core.update_check().await)),
+        Call::UpdateInstall(_) => reply::<verb::UpdateInstall>(Ok(core.update_install().await)),
+        Call::UpdateRestart(_) => {
+            reply::<verb::UpdateRestart>(core.update_request_restart().map(|()| Done {}))
+        }
+        Call::ChatStream(v) => {
             // Resolving the default model needs the database, which is exactly
             // what the caller does not have — so it is resolved here rather
             // than being something a client has to guess.
+            let model = match v.model {
+                Some(model) => Ok(model),
+                None => core.default_model().await,
+            };
             let model = match model {
-                Some(model) => model,
-                None => core.default_model().await.map_err(failed)?,
+                Ok(model) => model,
+                Err(e) => return reply::<verb::ChatStream>(Err(e)),
             };
             let (tx, mut pump) = forward_turn_events(id, out);
             // Detached by construction: `chat_stream` spawns the turn on the
             // core's runtime, so a caller that disappears mid-turn stops being
             // written to and the turn still lands. That is deliberate — see
             // the module docs.
-            let result = core.chat_stream(prompt, model, space_id, tx).await;
+            let result = core.chat_stream(v.prompt, model, v.space_id, tx).await;
             // `chat_stream` drops the sender as it returns, so this completes
             // once the last chunk has been queued — which is what puts every
             // `chunk` ahead of the `end` on the wire. Guarded, so a request
             // task cancelled mid-turn takes its forwarder rather than leaving
             // it queueing frames at a connection that has ended.
             pump.join().await;
-            ok(result.map_err(failed)?)
+            reply::<verb::ChatStream>(result)
         }
-        Call::ChatContinue { action_id } => {
+        Call::ChatContinue(v) => {
             // The same delivery as `chat.stream`, for the same reasons.
             let (tx, mut pump) = forward_turn_events(id, out);
-            let result = core.continue_stream(action_id, tx).await;
+            let result = core.continue_stream(v.action_id, tx).await;
             pump.join().await;
-            ok(result.map_err(failed)?)
+            reply::<verb::ChatContinue>(result)
         }
+    }
+}
+
+/// What the proxy's owner is shown: `settings`, and what the listener bound to
+/// them is doing.
+fn proxy_status(core: &AppCore, settings: crate::proxy::ProxySettings) -> crate::proxy::Status {
+    let listener = &core.proxy_listener;
+    crate::proxy::Status {
+        settings,
+        listening: listener.address(),
+        failure: listener
+            .accept_failure()
+            .or_else(|| listener.bind_refusal().map(|e| e.to_string())),
+        terms_required: core.terms_required_backends(),
     }
 }
 

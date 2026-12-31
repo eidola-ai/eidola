@@ -15511,6 +15511,7 @@ fn the_full_shutdown_closes_the_control_socket(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn retiring_leaves_the_control_socket_and_the_callers_on_it_answering(cx: &mut TestAppContext) {
+    use eidola_app_core::ipc::{Call, verb};
     // The socket's side of the same retire. ⌘Q is not a shutdown, so the door
     // another process knocks on stays open with the process, the stores and the
     // engines — and so do the peers already through it, which is the half a
@@ -15549,7 +15550,7 @@ fn retiring_leaves_the_control_socket_and_the_callers_on_it_answering(cx: &mut T
         .set_read_timeout(Some(std::time::Duration::from_secs(5)))
         .expect("read timeout");
     let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone"));
-    let mut ask = |stream: &mut std::os::unix::net::UnixStream, id: u64, call| {
+    let mut ask = |stream: &mut std::os::unix::net::UnixStream, id: u64, call: Call| {
         stream
             .write_all(&eidola_app_core::ipc::encode_line(
                 &eidola_app_core::ipc::Request::new(id, &call),
@@ -15561,7 +15562,7 @@ fn retiring_leaves_the_control_socket_and_the_callers_on_it_answering(cx: &mut T
         assert!(read > 0, "the connection was ended");
         eidola_app_core::ipc::decode_response(line.trim_end().as_bytes()).expect("a frame")
     };
-    let hello = ask(&mut stream, 1, eidola_app_core::ipc::Call::Hello);
+    let hello = ask(&mut stream, 1, verb::Hello {}.into());
     assert!(matches!(
         hello.body,
         eidola_app_core::ipc::ResponseBody::End { .. }
@@ -15575,9 +15576,10 @@ fn retiring_leaves_the_control_socket_and_the_callers_on_it_answering(cx: &mut T
     let answer = ask(
         &mut stream,
         2,
-        eidola_app_core::ipc::Call::SpacesList {
+        verb::SpacesList {
             include_archived: false,
-        },
+        }
+        .into(),
     );
     assert!(
         matches!(answer.body, eidola_app_core::ipc::ResponseBody::End { .. }),

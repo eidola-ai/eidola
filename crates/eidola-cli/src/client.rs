@@ -55,12 +55,12 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
+use eidola_app_core::ChatStreamEvent;
 use eidola_app_core::error::AppError;
 use eidola_app_core::ipc::{
-    Call, FrameReader, HelloResult, NO_REQUEST, PROTOCOL_VERSION, ProtocolError, RemoteError,
-    Request, Response, ResponseBody, decode_response, encode_line, path_from_bytes, socket_path,
+    Call, FrameReader, NO_REQUEST, PROTOCOL_VERSION, ProtocolError, RemoteError, Request, Response,
+    ResponseBody, Verb, decode_response, encode_line, path_from_bytes, socket_path, verb,
 };
-use eidola_app_core::{ChatResult, ChatStreamEvent};
 use serde::de::DeserializeOwned;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
@@ -90,11 +90,6 @@ pub enum Failure {
     /// The conversation broke: the socket died, or said something that is not
     /// a frame.
     Transport { message: String },
-    /// The command needs the profile open in *this* process, and a running
-    /// Eidola has it. Named rather than dressed up as an app error, because
-    /// nothing was attempted and the remedy is about which process should be
-    /// running, not about the command's arguments.
-    EmbeddedOnly { what: &'static str },
     /// The account was replaced while something was being minted against it,
     /// so what came back belongs to an account this machine no longer speaks
     /// for. Its own variant because nothing failed — the work succeeded, for
@@ -119,10 +114,6 @@ impl std::fmt::Display for Failure {
             Failure::Protocol(e) => write!(f, "{e}"),
             Failure::Unrecognized { message, .. } => write!(f, "{message}"),
             Failure::Transport { message } => write!(f, "{message}"),
-            Failure::EmbeddedOnly { what } => write!(
-                f,
-                "{what} needs the local profile in this process, and Eidola is running"
-            ),
             Failure::AccountReplaced { what } => write!(
                 f,
                 "the account changed while {what} was being prepared, so nothing was opened"
@@ -277,7 +268,7 @@ impl Client {
             app_version: String::new(),
             unread_events: 0,
         };
-        let greeting = client.call::<HelloResult>(&Call::Hello);
+        let greeting = client.call(verb::Hello {});
         let hello = match tokio::time::timeout(HANDSHAKE_TIMEOUT, greeting).await {
             Ok(Ok(hello)) => hello,
             Ok(Err(e)) => return Err(Dial::Failed(e)),
@@ -335,8 +326,8 @@ impl Client {
     }
 
     /// Run one non-streaming verb and decode its `end` payload.
-    pub async fn call<T: DeserializeOwned>(&mut self, call: &Call) -> Result<T, Failure> {
-        let id = self.send(call).await?;
+    pub async fn call<V: Verb>(&mut self, verb: V) -> Result<V::Answer, Failure> {
+        let id = self.send(&verb.into()).await?;
         loop {
             match self.step(id).await? {
                 // A verb this build reads as one-shot that the far side chose
@@ -360,12 +351,12 @@ impl Client {
     /// costs carries the whole rule, including the one racy edge (a caller that
     /// vanishes before the turn is handed to the runtime, where nothing runs
     /// and nothing is spent).
-    pub async fn chat_stream(
+    pub async fn stream<V: Verb>(
         &mut self,
-        call: &Call,
+        verb: V,
         events: &tokio::sync::mpsc::UnboundedSender<ChatStreamEvent>,
-    ) -> Result<ChatResult, Failure> {
-        let id = self.send(call).await?;
+    ) -> Result<V::Answer, Failure> {
+        let id = self.send(&verb.into()).await?;
         loop {
             match self.step(id).await? {
                 Step::Chunk(data) => match serde_json::from_value::<ChatStreamEvent>(data) {
@@ -445,57 +436,19 @@ fn transport(message: String) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake_app::{FakeApp, greeting};
     use eidola_app_core::ipc::{
-        AccountPricesResult, DefaultModelResult, Request, WireError, decode_request, path_bytes,
+        AccountFingerprintResult, HelloResult, Request, WireError, path_bytes,
     };
 
-    /// A stand-in for the app: one connection, every request answered from
-    /// `script`. Written with the protocol's own codec rather than hand-rolled
-    /// bytes, so what it proves is the contract and not a spelling.
-    fn serve<F>(dir: &std::path::Path, script: F)
-    where
-        F: Fn(&Request) -> Vec<Response> + Send + 'static,
-    {
-        let listener = tokio::net::UnixListener::bind(socket_path(dir)).expect("bind");
-        tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("accept");
-            let (reader, mut writer) = stream.into_split();
-            let mut frames = FrameReader::new(tokio::io::BufReader::new(reader));
-            while let Ok(Some(line)) = frames.next_line().await {
-                let request = decode_request(line).expect("a frame");
-                for response in script(&request) {
-                    if writer.write_all(&encode_line(&response)).await.is_err() {
-                        return;
-                    }
-                }
-            }
-        });
-    }
-
-    /// The greeting an app serving `dir` as its profile gives. Every process
-    /// speaking this protocol states its config root, so a fixture that wants
-    /// to be adopted has to state one too.
-    fn greeting(dir: &std::path::Path) -> HelloResult {
-        HelloResult {
-            protocol: PROTOCOL_VERSION,
-            app_version: "9.9.9".into(),
-            config_dir: Some(path_bytes(dir)),
-        }
-    }
-
-    /// The ordinary app: greets, and answers the two verbs these tests ask for.
-    fn ordinary(dir: &std::path::Path) -> impl Fn(&Request) -> Vec<Response> + Send + 'static {
-        let hello = greeting(dir);
-        move |request: &Request| ordinary_with(&hello, request)
-    }
-
-    fn ordinary_with(hello: &HelloResult, request: &Request) -> Vec<Response> {
+    /// The app's answers to the one verb these tests ask for, and its refusal
+    /// of every other.
+    fn ordinary(request: &Request) -> Vec<Response> {
         match request.verb.as_str() {
-            "hello" => vec![Response::end(request.id, hello)],
-            "chat.default_model" => vec![Response::end(
+            "account.fingerprint" => vec![Response::end(
                 request.id,
-                &DefaultModelResult {
-                    model: "m@local".into(),
+                &AccountFingerprintResult {
+                    fingerprint: Some("f1".into()),
                 },
             )],
             other => vec![Response::err(
@@ -564,7 +517,7 @@ mod tests {
     /// its profile from, and answers nothing else — reaching a verb at all
     /// would mean the gate did not hold.
     fn serve_profile(dir: &std::path::Path, config_dir: Option<Vec<u8>>) {
-        serve(dir, move |request| {
+        FakeApp::start_ungreeted(dir, move |request| {
             assert_eq!(
                 request.verb, "hello",
                 "the profile gate has to refuse before any verb is dispatched"
@@ -727,16 +680,16 @@ mod tests {
     #[tokio::test]
     async fn the_handshake_names_the_app_and_the_verbs_answer() {
         let dir = tempfile::tempdir().expect("tempdir");
-        serve(dir.path(), ordinary(dir.path()));
+        FakeApp::start(dir.path(), ordinary);
         let mut client = Client::connect(dir.path(), dir.path())
             .await
             .expect("connect");
         assert_eq!(client.app_version(), "9.9.9");
-        let model: DefaultModelResult = client
-            .call(&Call::ChatDefaultModel)
+        let answer = client
+            .call(verb::AccountFingerprint { backend: None })
             .await
             .expect("the verb answers");
-        assert_eq!(model.model, "m@local");
+        assert_eq!(answer.fingerprint.as_deref(), Some("f1"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -761,7 +714,7 @@ mod tests {
     #[tokio::test]
     async fn an_app_speaking_another_protocol_names_both_versions() {
         let dir = tempfile::tempdir().expect("tempdir");
-        serve(dir.path(), |request| {
+        FakeApp::start_ungreeted(dir.path(), |request| {
             vec![Response::end(
                 request.id,
                 &HelloResult {
@@ -786,7 +739,7 @@ mod tests {
     #[tokio::test]
     async fn an_app_that_refuses_our_protocol_is_reported_as_it_said_it() {
         let dir = tempfile::tempdir().expect("tempdir");
-        serve(dir.path(), |request| {
+        FakeApp::start_ungreeted(dir.path(), |request| {
             vec![Response::err(
                 request.id,
                 WireError::from_protocol(&ProtocolError::UnsupportedProtocol {
@@ -826,7 +779,7 @@ mod tests {
         );
 
         let hello = greeting(dir.path());
-        serve(dir.path(), move |request| match request.verb.as_str() {
+        FakeApp::start_ungreeted(dir.path(), move |request| match request.verb.as_str() {
             "hello" => vec![Response::end(request.id, &hello)],
             _ => vec![Response::end(
                 request.id,
@@ -838,8 +791,8 @@ mod tests {
         let mut client = Client::connect(dir.path(), dir.path())
             .await
             .expect("connect");
-        let listing: WalletRecoverResult = client
-            .call(&Call::WalletRecover { backend: None })
+        let listing = client
+            .call(verb::WalletRecover { backend: None })
             .await
             .expect("a large listing is an answer, not a malfunction");
         assert_eq!(listing.recovered.len(), expected);
@@ -852,13 +805,11 @@ mod tests {
     #[tokio::test]
     async fn a_verb_the_app_does_not_have_costs_one_command() {
         let dir = tempfile::tempdir().expect("tempdir");
-        serve(dir.path(), ordinary(dir.path()));
+        FakeApp::start(dir.path(), ordinary);
         let mut client = Client::connect(dir.path(), dir.path())
             .await
             .expect("connect");
-        let refused = client
-            .call::<AccountPricesResult>(&Call::AccountPrices { backend: None })
-            .await;
+        let refused = client.call(verb::AccountPrices { backend: None }).await;
         match refused {
             Err(Failure::Protocol(ProtocolError::UnknownVerb { verb })) => {
                 assert_eq!(verb, "account.prices");
@@ -866,8 +817,11 @@ mod tests {
             other => panic!("unexpected: {:?}", other.map(|_| ())),
         }
         // The connection is still good: one refusal is one request's.
-        let model: DefaultModelResult = client.call(&Call::ChatDefaultModel).await.expect("still");
-        assert_eq!(model.model, "m@local");
+        let answer = client
+            .call(verb::AccountFingerprint { backend: None })
+            .await
+            .expect("still");
+        assert_eq!(answer.fingerprint.as_deref(), Some("f1"));
     }
 
     #[tokio::test]
@@ -891,7 +845,7 @@ mod tests {
             let dir = tempfile::tempdir().expect("tempdir");
             let refusal = refusal.clone();
             let hello = greeting(dir.path());
-            serve(dir.path(), move |request| match request.verb.as_str() {
+            FakeApp::start_ungreeted(dir.path(), move |request| match request.verb.as_str() {
                 "hello" => vec![Response::end(request.id, &hello)],
                 _ => vec![Response::err(
                     NO_REQUEST,
@@ -902,7 +856,7 @@ mod tests {
                 .await
                 .expect("connect");
             match client
-                .call::<DefaultModelResult>(&Call::ChatDefaultModel)
+                .call(verb::AccountFingerprint { backend: None })
                 .await
             {
                 Err(Failure::Protocol(e)) => {
@@ -926,7 +880,7 @@ mod tests {
     async fn a_typed_app_failure_arrives_typed() {
         let dir = tempfile::tempdir().expect("tempdir");
         let hello = greeting(dir.path());
-        serve(dir.path(), move |request| match request.verb.as_str() {
+        FakeApp::start_ungreeted(dir.path(), move |request| match request.verb.as_str() {
             "hello" => vec![Response::end(request.id, &hello)],
             _ => vec![Response::err(
                 request.id,
@@ -939,10 +893,7 @@ mod tests {
         let mut client = Client::connect(dir.path(), dir.path())
             .await
             .expect("connect");
-        match client
-            .call::<AccountPricesResult>(&Call::AccountPrices { backend: None })
-            .await
-        {
+        match client.call(verb::AccountPrices { backend: None }).await {
             Err(Failure::App(AppError::InsufficientBalance {
                 available,
                 required,
@@ -957,7 +908,7 @@ mod tests {
     async fn a_turn_streams_its_events_and_ends_with_its_result() {
         let dir = tempfile::tempdir().expect("tempdir");
         let hello = greeting(dir.path());
-        serve(dir.path(), move |request| match request.verb.as_str() {
+        FakeApp::start_ungreeted(dir.path(), move |request| match request.verb.as_str() {
             "hello" => vec![Response::end(request.id, &hello)],
             _ => vec![
                 // A frame answering another request: this connection has one
@@ -995,12 +946,12 @@ mod tests {
             .await
             .expect("connect");
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let call = Call::ChatStream {
+        let ask = verb::ChatStream {
             prompt: "hi".into(),
             model: None,
             space_id: None,
         };
-        let result = client.chat_stream(&call, &tx).await.expect("a turn");
+        let result = client.stream(ask, &tx).await.expect("a turn");
         drop(tx);
         let mut seen = Vec::new();
         while let Some(event) = rx.recv().await {
