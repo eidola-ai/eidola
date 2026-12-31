@@ -8,12 +8,10 @@ mod common;
 
 use std::sync::Arc;
 
-use base64::Engine as _;
+use common::api_suite::*;
 use common::*;
-use eidola_common::engine_protocol::{CachedPrefix, declared_prompt};
-use eidola_engine::engine::{CacheScope, Engine, FinishReason, Request, SchedulerConfig};
-use eidola_engine::kv::CachePolicy;
-use eidola_engine::sampling::SamplingParams;
+use eidola_common::engine_protocol::declared_prompt;
+use eidola_engine::engine::FinishReason;
 use eidola_engine::spec::Bucket;
 use eidola_engine_chat::deepseek::{self, EncodeOptions, ReasoningEffort};
 use eidola_engine_chat::{
@@ -27,13 +25,6 @@ use eidola_server_engine::model::{LoadedModel, Served};
 use eidola_server_engine::pipeline::{Decoder, deepseek_options};
 use serde_json::{Value, json};
 
-const LONG_TEXT: &str = "The quick brown fox jumps over the lazy dog while the five boxing \
-    wizards jump quickly, and a wizard's job is to vex chumps quickly in fog. Pack my box \
-    with five dozen liquor jugs; how vexingly quick daft zebras jump!";
-
-/// The dev model's window in tokens, which bounds what a declaration budgets.
-const WINDOW: u64 = 1_024;
-
 fn reference(model: &LoadedModel) -> Arc<DsModel> {
     match model.served() {
         Served::DeepSeek { model: Some(m), .. } => m.clone(),
@@ -41,24 +32,10 @@ fn reference(model: &LoadedModel) -> Arc<DsModel> {
     }
 }
 
-/// A greedy request for `messages`.
-fn body(messages: Value, max_tokens: u32) -> Value {
-    json!({
-        "model": DEEPSEEK_MODEL_ID,
-        "messages": messages,
-        "max_completion_tokens": max_tokens,
-        "temperature": 0.0,
-    })
-}
-
-fn user(text: &str, max_tokens: u32) -> Value {
-    body(json!([{"role": "user", "content": text}]), max_tokens)
-}
-
 /// The prompt tokens the format encodes for `messages` and `tools` under `options`,
 /// encoded here (not by the node).
 fn prompt_tokens(messages: &Value, tools: Option<&Value>, options: EncodeOptions) -> Vec<u32> {
-    let model = deepseek_loaded();
+    let model = DEEPSEEK.loaded();
     let input = ChatInput::from_json(
         &messages.to_string(),
         tools.map(|t| t.to_string()).as_deref(),
@@ -71,7 +48,7 @@ fn prompt_tokens(messages: &Value, tools: Option<&Value>, options: EncodeOptions
 /// Greedy generation through the engine core and the DeepSeek CPU executor, without
 /// speculation.
 fn direct_greedy(prompt: Vec<u32>, max_tokens: u32) -> (Vec<u32>, FinishReason) {
-    let model = deepseek_loaded();
+    let model = DEEPSEEK.loaded();
     let exec = DsCpuExecutor::new(
         reference(&model),
         DsCpuExecutorConfig {
@@ -90,41 +67,7 @@ fn direct_greedy(prompt: Vec<u32>, max_tokens: u32) -> (Vec<u32>, FinishReason) 
             record: false,
         },
     );
-    let mut engine = Engine::new(
-        exec,
-        SchedulerConfig {
-            max_batched_tokens: 256,
-            max_seqs: 4,
-            max_prefill_chunk: 256,
-            eos_token_ids: model.tokenizer().eos_token_ids().to_vec(),
-            speculative: false,
-            cache: CachePolicy::default(),
-            sweep_interval_ms: 1000,
-        },
-    )
-    .unwrap();
-    engine
-        .submit(Request {
-            id: 1,
-            prompt,
-            sampling: SamplingParams::greedy(),
-            max_tokens,
-            required_cached_tokens: 0,
-            generated_spans: Vec::new(),
-            stop_token_ids: Vec::new(),
-            cache: CacheScope::Private,
-        })
-        .unwrap();
-    let mut out = Vec::new();
-    for now in 0.. {
-        for ev in engine.step(now).unwrap() {
-            out.extend(ev.tokens);
-            if let Some(f) = ev.finish {
-                return (out, f);
-            }
-        }
-    }
-    unreachable!()
+    engine_greedy(exec, model.tokenizer().eos_token_ids(), prompt, max_tokens)
 }
 
 /// What the format's output parser makes of `tokens` in thinking mode.
@@ -140,7 +83,7 @@ fn expected_output_in(
     thinking: bool,
     continuing: Option<&'static str>,
 ) -> (ChatDelta, &'static str) {
-    let model = deepseek_loaded();
+    let model = DEEPSEEK.loaded();
     let mut parser = OutputParser::new(
         OutputConfig::deepseek_v4_1(thinking, None).continuing_in(continuing),
         PrefixedCallIds("c".into()),
@@ -173,7 +116,7 @@ fn expected_output_in(
 /// of its own (the window, KV memory, a held stop sequence) makes a continuation
 /// impossible.
 fn chat_verdict(tokens: &[u32], thinking: bool, continuing: Option<&'static str>) -> bool {
-    let model = deepseek_loaded();
+    let model = DEEPSEEK.loaded();
     let tokenizer = model.tokenizer();
     let mut detok = Detokenizer::new(true);
     let mut parser = OutputParser::new(
@@ -204,7 +147,7 @@ fn chat_verdict(tokens: &[u32], thinking: bool, continuing: Option<&'static str>
 /// `reasoning`) to `LONG_TEXT`, asking for `field` the way a client does, at `effort`
 /// (the format's default when `None`).
 fn continued(content: &str, reasoning: &str, field: Value, effort: Option<&str>) -> Value {
-    let mut b = body(
+    let mut b = DEEPSEEK.body(
         json!([
             {"role": "user", "content": LONG_TEXT},
             {"role": "assistant", "reasoning_content": reasoning, "content": content},
@@ -238,22 +181,7 @@ fn continued_prompt_tokens(body: &Value, thinking: bool, field: &'static str) ->
     prompt_tokens(&body["messages"], None, options)
 }
 
-fn text_of(message: &Value, key: &str) -> String {
-    message[key].as_str().unwrap_or("").to_string()
-}
-
-fn usage(v: &Value, member: &str) -> u64 {
-    v["usage"][member].as_u64().unwrap()
-}
-
-fn assert_invalid(status: u16, v: &Value, needle: &str) {
-    assert_eq!(status, 400, "{v}");
-    assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
-    assert!(
-        v["error"]["message"].as_str().unwrap().contains(needle),
-        "{v}"
-    );
-}
+api_suite!(&DEEPSEEK, continues: true);
 
 // ---------------------------------------------------------------------------------------
 // The served model.
@@ -264,7 +192,7 @@ fn assert_invalid(status: u16, v: &Value, needle: &str) {
 /// sampled.
 #[test]
 fn the_dev_model_is_deepseek() {
-    let model = deepseek_loaded();
+    let model = DEEPSEEK.loaded();
     assert_eq!(
         model.architecture(),
         eidola_common::architecture::Architecture::DeepSeekV41Flash
@@ -286,7 +214,7 @@ fn the_engram_map_is_derived_from_the_tokenizer() {
     use eidola_engine_model::deepseek::engram::EngramHasher;
     use eidola_server_engine::model::ENGRAM_TOKEN_MAP_TENSOR;
 
-    let model = deepseek_loaded();
+    let model = DEEPSEEK.loaded();
     assert!(model.store().get(ENGRAM_TOKEN_MAP_TENSOR).is_err());
     let reference = reference(&model);
     let spec = reference.config().engram.as_ref().expect("Engram layers");
@@ -328,24 +256,14 @@ fn the_engram_map_is_derived_from_the_tokenizer() {
 /// completion counted.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plain_chat_is_what_the_engine_computes() {
-    let node = TestNode::start_deepseek(&[]).await;
     let messages = json!([{"role": "user", "content": LONG_TEXT}]);
     let prompt = prompt_tokens(&messages, None, deepseek_options(None).unwrap());
     let (tokens, finish) = direct_greedy(prompt.clone(), 12);
-    let (expected, reason) = expected_output(&tokens, finish);
-
-    let (status, v) = node.chat_json(&body(messages, 12)).await;
-    assert_eq!(status, 200, "{v}");
-    let message = &v["choices"][0]["message"];
-    assert_eq!(
-        text_of(message, "reasoning_content"),
-        expected.reasoning_content
-    );
-    assert_eq!(text_of(message, "content"), expected.content);
-    assert_eq!(v["choices"][0]["finish_reason"], reason);
-    assert_eq!(usage(&v, "prompt_tokens"), prompt.len() as u64);
-    assert_eq!(usage(&v, "completion_tokens"), tokens.len() as u64);
-    assert_eq!(v["model"], DEEPSEEK_MODEL_ID);
+    let expected = expected_output(&tokens, finish);
+    api_suite::a_plain_chat_is_what_the_engine_computes(
+        &DEEPSEEK, messages, &prompt, &tokens, expected,
+    )
+    .await;
 }
 
 /// A request that sets no thinking setting is rendered at the format's request default:
@@ -380,45 +298,20 @@ async fn every_prompt_thinks_at_the_default_effort() {
     );
     assert!(chat.text().ends_with("<｜Assistant｜></think>"));
 
-    let node = TestNode::start_deepseek(&[]).await;
-    let (status, v) = node.chat_json(&body(messages.clone(), 2)).await;
+    let node = DEEPSEEK.start(&[]).await;
+    let (status, v) = node.chat_json(&DEEPSEEK.body(messages.clone(), 2)).await;
     assert_eq!(status, 200, "{v}");
     let on = prompt_tokens(&messages, None, options);
     let off = prompt_tokens(&messages, None, EncodeOptions::new(false));
     assert_eq!(usage(&v, "prompt_tokens"), on.len() as u64);
     assert_ne!(on, off);
     // The BOS is the prompt's own text: one, at the start.
-    let bos = deepseek_loaded()
+    let bos = DEEPSEEK
+        .loaded()
         .tokenizer()
         .encode(deepseek::BOS_TOKEN)
         .unwrap();
     assert_eq!(&on[..bos.len()], &bos[..]);
-}
-
-/// The stream has the node's shape whatever the model: a role chunk, deltas carrying the
-/// running usage, a finish chunk, the usage chunk with no choices, `[DONE]`, in frames.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_stream_is_the_nodes() {
-    let node = TestNode::start_deepseek(&[]).await;
-    let events = node.chat_stream(&user(LONG_TEXT, 6)).await;
-    assert_eq!(events.last().unwrap(), "[DONE]");
-    let chunks: Vec<Value> = events[..events.len() - 1]
-        .iter()
-        .map(|e| serde_json::from_str(e).unwrap())
-        .collect();
-    assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
-    let usage_chunk = chunks.last().unwrap();
-    assert_eq!(usage_chunk["choices"], json!([]));
-    assert_eq!(usage_chunk["usage"]["completion_tokens"], 6);
-    let finish = &chunks[chunks.len() - 2]["choices"][0];
-    assert_eq!(finish["finish_reason"], "length");
-    assert!(finish["continuable"].is_boolean(), "{finish}");
-    let mut last = 0;
-    for chunk in &chunks[..chunks.len() - 2] {
-        let n = chunk["usage"]["completion_tokens"].as_u64().unwrap();
-        assert!(n >= last && n <= 6, "{chunk}");
-        last = n;
-    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -430,7 +323,7 @@ async fn the_stream_is_the_nodes() {
 /// in thinking and chat mode, on both transports, and absent on any other ending.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_length_ending_says_whether_it_can_be_continued_exactly() {
-    let node = TestNode::start_deepseek(&[]).await;
+    let node = DEEPSEEK.start(&[]).await;
     let messages = json!([{"role": "user", "content": LONG_TEXT}]);
     let (mut checked, mut continuable) = (0, 0);
     for (thinking, effort) in [(true, None), (false, Some("none"))] {
@@ -438,7 +331,7 @@ async fn a_length_ending_says_whether_it_can_be_continued_exactly() {
         let prompt = prompt_tokens(&messages, None, options);
         for max in [1u32, 2, 3, 5, 8, 13] {
             let (tokens, finish) = direct_greedy(prompt.clone(), max);
-            let mut b = body(messages.clone(), max);
+            let mut b = DEEPSEEK.body(messages.clone(), max);
             if let Some(effort) = effort {
                 b["reasoning_effort"] = effort.into();
             }
@@ -478,7 +371,7 @@ async fn a_length_ending_says_whether_it_can_be_continued_exactly() {
 /// both spellings of a content continuation and with the generation prompt omitted.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_continuation_resumes_inside_the_final_message() {
-    let node = TestNode::start_deepseek(&[]).await;
+    let node = DEEPSEEK.start(&[]).await;
     let cases = [
         (
             continued("The answer so far", "a thought", json!(true), None),
@@ -559,7 +452,7 @@ async fn a_continuation_resumes_inside_the_final_message() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cut_answer_continues_into_the_uninterrupted_answer() {
     const MAX: u32 = 16;
-    let node = TestNode::start_deepseek(&[]).await;
+    let node = DEEPSEEK.start(&[]).await;
     let messages = json!([{"role": "user", "content": LONG_TEXT}]);
     let mut checked = 0;
     for (thinking, effort) in [(true, None), (false, Some("none"))] {
@@ -567,7 +460,7 @@ async fn a_cut_answer_continues_into_the_uninterrupted_answer() {
         let (tokens, finish) = direct_greedy(prompt.clone(), MAX);
         let (whole, _) = expected_output_in(&tokens, finish, thinking, None);
         for cut in 1..tokens.len() as u32 {
-            let mut first = body(messages.clone(), cut);
+            let mut first = DEEPSEEK.body(messages.clone(), cut);
             if let Some(effort) = effort {
                 first["reasoning_effort"] = effort.into();
             }
@@ -628,13 +521,13 @@ async fn a_cut_answer_continues_into_the_uninterrupted_answer() {
 /// generated text after it. Under another key it reuses nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_continuation_reuses_what_its_generation_cached() {
-    let node = TestNode::start_deepseek(&[]).await;
+    let node = DEEPSEEK.start(&[]).await;
     let cached = |v: &Value| {
         v["usage"]["prompt_tokens_details"]["cached_tokens"]
             .as_u64()
             .unwrap()
     };
-    let mut first = user(&LONG_TEXT.repeat(3), 40);
+    let mut first = DEEPSEEK.user(&LONG_TEXT.repeat(3), 40);
     first["cache_key"] = key(7).into();
     let (status, answered) = node.chat_json(&first).await;
     assert_eq!(status, 200, "{answered}");
@@ -677,7 +570,7 @@ async fn a_length_ending_at_the_context_window_is_not_continuable() {
     let prompt = continued_prompt_tokens(&base, true, "content");
     let room = 6u32;
     let len = (prompt.len() as u32 + room).to_string();
-    let node = TestNode::start_deepseek(&[(env::MAX_MODEL_LEN, len.as_str())]).await;
+    let node = DEEPSEEK.start(&[(env::MAX_MODEL_LEN, len.as_str())]).await;
     let (tokens, finish) = direct_greedy(prompt.clone(), room);
     assert_eq!(
         finish,
@@ -731,43 +624,14 @@ async fn a_length_ending_at_the_context_window_is_not_continuable() {
 // Tools.
 // ---------------------------------------------------------------------------------------
 
-fn tools() -> Value {
-    json!([{
-        "type": "function",
-        "function": {
-            "name": "lookup",
-            "description": "Look something up.",
-            "parameters": {
-                "type": "object",
-                "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
-                "required": ["query"]
-            }
-        }
-    }])
-}
-
 /// The request's tools go on the system message the format reads them from, and
 /// `tool_choice: none` encodes the prompt without them.
 #[tokio::test(flavor = "multi_thread")]
 async fn tools_are_offered_on_the_system_message() {
-    let node = TestNode::start_deepseek(&[]).await;
-    let messages = json!([
-        {"role": "system", "content": "Be brief."},
-        {"role": "user", "content": "Find the answer."},
-    ]);
-    let with = prompt_tokens(&messages, Some(&tools()), deepseek_options(None).unwrap());
-    let without = prompt_tokens(&messages, None, deepseek_options(None).unwrap());
-    assert!(with.len() > without.len());
-
-    let mut b = body(messages.clone(), 2);
-    b["tools"] = tools();
-    let (status, v) = node.chat_json(&b).await;
-    assert_eq!(status, 200, "{v}");
-    assert_eq!(usage(&v, "prompt_tokens"), with.len() as u64);
-    b["tool_choice"] = "none".into();
-    let (status, v) = node.chat_json(&b).await;
-    assert_eq!(status, 200, "{v}");
-    assert_eq!(usage(&v, "prompt_tokens"), without.len() as u64);
+    api_suite::tools_are_offered_unless_none_is_chosen(&DEEPSEEK, |messages, tools| {
+        prompt_tokens(messages, tools, deepseek_options(None).unwrap())
+    })
+    .await;
 }
 
 /// A tool round: the assistant's call (arguments as the client sent them, a JSON
@@ -775,7 +639,7 @@ async fn tools_are_offered_on_the_system_message() {
 /// encodes them, and the turn is answered.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tool_round_is_encoded_as_the_format_does() {
-    let node = TestNode::start_deepseek(&[]).await;
+    let node = DEEPSEEK.start(&[]).await;
     let messages = json!([
         {"role": "user", "content": "Find the answer."},
         {"role": "assistant", "reasoning_content": "I should look.", "content": "",
@@ -784,7 +648,7 @@ async fn a_tool_round_is_encoded_as_the_format_does() {
         {"role": "tool", "tool_call_id": "call_1", "content": "42"},
     ]);
     let expected = prompt_tokens(&messages, Some(&tools()), deepseek_options(None).unwrap());
-    let mut b = body(messages, 4);
+    let mut b = DEEPSEEK.body(messages, 4);
     b["tools"] = tools();
     let (status, v) = node.chat_json(&b).await;
     assert_eq!(status, 200, "{v}");
@@ -797,7 +661,7 @@ async fn a_tool_round_is_encoded_as_the_format_does() {
          </｜DSML｜ invoke>\n</｜DSML｜ calls>{}",
         deepseek::EOS_TOKEN
     );
-    let model = deepseek_loaded();
+    let model = DEEPSEEK.loaded();
     let tokens = model.tokenizer().encode(&text).unwrap();
     let declared = eidola_engine_chat::json::parse(&tools().to_string()).unwrap();
     let schemas = deepseek::tool_schemas(&declared).unwrap();
@@ -836,49 +700,6 @@ async fn a_tool_round_is_encoded_as_the_format_does() {
 // The prefix cache.
 // ---------------------------------------------------------------------------------------
 
-fn key(byte: u8) -> String {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([byte; 32])
-}
-
-fn declaring(mut b: Value, prefix: CachedPrefix) -> Value {
-    b["cached_prefix"] = prefix.to_value();
-    b
-}
-
-/// A regeneration declaring its own prompt is served from the cache with the same
-/// answer; under another key it is refused before anything is computed.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_cached_prefix_is_served_under_its_key_only() {
-    let node = TestNode::start_deepseek(&[]).await;
-    let mut first = user(&LONG_TEXT.repeat(6), 6);
-    first["cache_key"] = key(1).into();
-    let (status, answer) = node.chat_json(&first).await;
-    assert_eq!(status, 200, "{answer}");
-    let prompt = usage(&answer, "prompt_tokens");
-    assert!(prompt > 256, "{answer}");
-    let prefix = declared_prompt(prompt, 0, 0, WINDOW).unwrap();
-    let (status, again) = node.chat_json(&declaring(first.clone(), prefix)).await;
-    assert_eq!(status, 200, "{again}");
-    let cached = again["usage"]["prompt_tokens_details"]["cached_tokens"]
-        .as_u64()
-        .unwrap();
-    assert!(cached >= u64::from(prefix.cached_tokens), "{again}");
-    assert_eq!(again["choices"], answer["choices"]);
-
-    let mut other = declaring(first, prefix);
-    other["cache_key"] = key(2).into();
-    let wait = std::time::Duration::from_secs(5);
-    let before = node
-        .wait_for(wait, |s| s.in_engine == 0 && s.kv_keys_held == 0)
-        .await;
-    let (status, v) = node.chat_json(&other).await;
-    assert_eq!(status, 409, "{v}");
-    assert_eq!(v["error"]["type"], "cached_prefix_missing", "{v}");
-    let after = node.wait_for(wait, |s| s.in_engine == 0).await;
-    assert_eq!(after.engine_steps, before.engine_steps, "a step ran for it");
-    assert_eq!(after.prefix_refused, before.prefix_refused + 1);
-}
-
 /// What the client keeps of a lineage's last new-turn request: how many messages it
 /// sent and the prompt tokens the node reported (`eidola-app-core`'s `ResumePoint`).
 struct Anchor {
@@ -899,7 +720,7 @@ async fn declared_turn(
     tools: Option<&Value>,
     anchor: Option<&Anchor>,
 ) -> (Value, Anchor) {
-    let mut b = body(messages.clone(), 6);
+    let mut b = DEEPSEEK.body(messages.clone(), 6);
     if let Some(tools) = tools {
         b["tools"] = tools.clone();
     }
@@ -961,7 +782,7 @@ fn push(messages: &Value, more: &[Value]) -> Value {
 /// declaration is served from the cache with the answer an undeclared request gets.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plain_multi_turn_chat_declares_each_anchor() {
-    let node = TestNode::start_deepseek(&[]).await;
+    let node = DEEPSEEK.start(&[]).await;
     let k = key(3);
     let first = json!([{"role": "user", "content": LONG_TEXT.repeat(6)}]);
     let (answer, anchor) = declared_turn(&node, &k, &first, None, None).await;
@@ -990,7 +811,7 @@ async fn a_plain_multi_turn_chat_declares_each_anchor() {
 /// the call, and the follow-up user turn declares the tool round's.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tool_conversation_declares_each_anchor() {
-    let node = TestNode::start_deepseek(&[]).await;
+    let node = DEEPSEEK.start(&[]).await;
     let k = key(4);
     let first = json!([
         {"role": "system", "content": "Be brief."},
@@ -1028,58 +849,13 @@ async fn a_tool_conversation_declares_each_anchor() {
 // Refusals.
 // ---------------------------------------------------------------------------------------
 
-/// An image part is refused by the strict subset, and text spelling the format's image
-/// placeholder by the encoder: this model is text only.
+/// Text spelling the format's image placeholder is refused by the encoder.
 #[tokio::test(flavor = "multi_thread")]
-async fn images_are_refused() {
-    let node = TestNode::start_deepseek(&[]).await;
-    let part = body(
-        json!([{"role": "user", "content": [
-            {"type": "text", "text": "what is this?"},
-            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
-        ]}]),
-        2,
-    );
-    let (status, v) = node.chat_json(&part).await;
-    assert_eq!(status, 400, "{v}");
-    let image = body(
-        json!([{"role": "user", "content": [{"type": "image", "image": "x"}]}]),
-        2,
-    );
-    let (status, v) = node.chat_json(&image).await;
-    assert_eq!(status, 400, "{v}");
-    let spelled = user(&format!("look: {}", deepseek::IMAGE_PLACEHOLDER), 2);
+async fn text_spelling_the_image_placeholder_is_refused() {
+    let node = DEEPSEEK.start(&[]).await;
+    let spelled = DEEPSEEK.user(&format!("look: {}", deepseek::IMAGE_PLACEHOLDER), 2);
     let (status, v) = node.chat_json(&spelled).await;
     assert_invalid(status, &v, "image placeholder");
-}
-
-/// A wrong or missing weights hash is refused on the header alone.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_weights_hash_is_checked() {
-    let node = TestNode::start_deepseek(&[]).await;
-    let url = format!("{}/v1/chat/completions", node.base);
-    let r = node
-        .client
-        .post(&url)
-        .bearer_auth(TOKEN)
-        .header("x-eidola-weights-sha256", weights_hash())
-        .body("not json")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 412);
-    let r = node
-        .client
-        .post(&url)
-        .bearer_auth(TOKEN)
-        .body("not json")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 428);
-    // The MiMo model's id is not this node's.
-    let (status, v) = node.chat_json(&request("hi", 2)).await;
-    assert_eq!(status, 404, "{v}");
 }
 
 /// Fields outside the strict subset (an effort no OpenAI level names, the template's
@@ -1090,23 +866,23 @@ async fn the_weights_hash_is_checked() {
 /// tool calls (the wire subset's own refusals).
 #[tokio::test(flavor = "multi_thread")]
 async fn what_the_subset_or_the_format_does_not_have_is_refused() {
-    let node = TestNode::start_deepseek(&[]).await;
+    let node = DEEPSEEK.start(&[]).await;
     for (field, value) in [
         ("reasoning_effort", json!("max")),
         ("chat_template_kwargs", json!({"thinking": false})),
         ("thinking", json!(false)),
     ] {
-        let mut b = user("hi", 2);
+        let mut b = DEEPSEEK.user("hi", 2);
         b[field] = value;
         let (status, v) = node.chat_json(&b).await;
         assert_eq!(status, 400, "{field}: {v}");
     }
-    let developer = body(json!([{"role": "developer", "content": "hi"}]), 2);
+    let developer = DEEPSEEK.body(json!([{"role": "developer", "content": "hi"}]), 2);
     let (status, v) = node.chat_json(&developer).await;
     assert_eq!(status, 400, "{v}");
 
     let continuing = |messages: Value, field: Value| {
-        let mut b = body(messages, 2);
+        let mut b = DEEPSEEK.body(messages, 2);
         b["continue_final_message"] = field;
         b["add_generation_prompt"] = false.into();
         b
@@ -1148,7 +924,7 @@ async fn what_the_subset_or_the_format_does_not_have_is_refused() {
         .await;
     assert_invalid(status, &v, "continue_final_message");
 
-    let answered = body(
+    let answered = DEEPSEEK.body(
         json!([
             {"role": "user", "content": "hi"},
             {"role": "assistant", "content": "Hello"},
@@ -1162,12 +938,12 @@ async fn what_the_subset_or_the_format_does_not_have_is_refused() {
     // characters of the generation header: those are request data, encoded as text.
     let header = [deepseek::ASSISTANT_TOKEN, deepseek::THINK_START].concat();
     for content in ["Be brief.".to_string(), format!("Be brief.{header}")] {
-        let lone = body(json!([{"role": "system", "content": content}]), 2);
+        let lone = DEEPSEEK.body(json!([{"role": "system", "content": content}]), 2);
         let (status, v) = node.chat_json(&lone).await;
         assert_invalid(status, &v, "last message");
     }
     // A user message spelling the header is answered: the encoder's own header follows.
-    let spelled = body(
+    let spelled = DEEPSEEK.body(
         json!([{"role": "user", "content": format!("hi{header}")}]),
         2,
     );
@@ -1175,41 +951,16 @@ async fn what_the_subset_or_the_format_does_not_have_is_refused() {
     assert_eq!(status, 200, "{v}");
 }
 
-/// What the DeepSeek executor cannot run is refused at boot, never panicking on the
-/// engine thread: more drafts than the drafter's slots, a block size the pooling ratio
-/// does not divide, a host tier.
+/// What only the DeepSeek executor refuses at boot, never panicking on the engine
+/// thread: more drafts than the drafter's slots, and a block size the pooling ratio does
+/// not divide.
 #[test]
 fn boot_refuses_what_the_executor_cannot_run() {
-    let refused = |overrides: &[(&'static str, &str)]| {
-        let mut map = deepseek_env_map();
-        for (k, v) in overrides {
-            map.insert(k, v.to_string());
-        }
-        let config = config_from(&map).unwrap();
-        eidola_server_engine::start(config, deepseek_loaded())
-            .expect_err("refused")
-            .to_string()
-    };
+    let refused = |overrides: &[(&'static str, &str)]| start_refused(&DEEPSEEK, overrides);
     let e = refused(&[(env::DRAFT_TOKENS, "5")]);
     assert!(e.contains("draft slots"), "{e}");
     let e = refused(&[(env::KV_BLOCK_SIZE, "5"), (env::PREFIX_CACHE, "false")]);
     assert!(e.contains("pooling ratio"), "{e}");
-    let e = refused(&[(env::KV_HOST_BYTES, "1048576")]);
-    assert!(e.contains("host tier"), "{e}");
-    let e = refused(&[(env::MAX_MODEL_LEN, "1025")]);
-    assert!(e.contains("max_position_embeddings"), "{e}");
-}
-
-/// A full boot from the directory, and a wrong expected hash refused before loading.
-#[test]
-fn boot_verifies_the_deepseek_weights() {
-    let config = config_from(&deepseek_env_map()).unwrap();
-    let node = boot_without_swap(config).unwrap();
-    assert_eq!(node.weights_hash, deepseek_weights_hash());
-    let mut map = deepseek_env_map();
-    map.insert(env::WEIGHTS_SHA256, "00".repeat(32));
-    let e = boot_without_swap(config_from(&map).unwrap()).unwrap_err();
-    assert!(e.to_string().contains("weights hash"), "{e}");
 }
 
 /// A generation that KV memory cannot grow ends `length` like one cut by its limit, but
@@ -1249,7 +1000,7 @@ async fn a_length_ending_out_of_kv_memory_is_not_continuable() {
         let prompt = continued_prompt_tokens(&base, true, "content");
         // The null block, the prompt's blocks, and two more.
         let blocks = (1 + prompt.len().div_ceil(16) + 2).to_string();
-        let node = TestNode::start_deepseek(&[(env::KV_BLOCKS, blocks.as_str())]).await;
+        let node = DEEPSEEK.start(&[(env::KV_BLOCKS, blocks.as_str())]).await;
         let mut body = base.clone();
         body["stream"] = true.into();
         body["stream_options"] = json!({"include_usage": true});

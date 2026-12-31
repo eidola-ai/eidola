@@ -448,7 +448,7 @@ fn parse_chunks(events: &[String]) -> Vec<Value> {
 /// request in the engine.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stop_ends_the_answer_and_the_request() {
-    let node = TestNode::start_qwen4(&[]).await;
+    let node = QWEN4.start(&[]).await;
     let max = 32;
     let request = |max: u32| {
         json!({
