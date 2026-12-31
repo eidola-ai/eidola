@@ -13,6 +13,8 @@ mod visual {
     pub mod cases;
     pub mod fixtures;
     pub mod harness;
+    #[path = "../support/fixtures.rs"]
+    pub mod support;
 }
 
 #[cfg(target_os = "macos")]

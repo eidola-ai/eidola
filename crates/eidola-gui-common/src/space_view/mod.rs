@@ -279,6 +279,11 @@ pub(crate) struct Draft {
     /// app-core as `Vec<ReferenceSpec>` when the draft is posted; a **rejected**
     /// post leaves them (and the draft) exactly as they were.
     pub(crate) references: Vec<PendingReference>,
+    /// References taken off this draft while its editor may still give their
+    /// markers back: undo restores the words, and a marker among them needs
+    /// the quote it names ([`Self::restore_removed_references`]). Their
+    /// ordinals stay taken meanwhile.
+    pub(crate) removed_references: Vec<PendingReference>,
     /// The space's draft this node shows; `None` while nothing is written.
     pub(crate) shared: Option<SharedLink>,
     /// Focus → activate; `PressEnter` → submit/post-only. Held so it outlives
@@ -298,7 +303,47 @@ impl Draft {
     /// reference leaves a gap rather than renumbering the survivors (whose
     /// markers already address them).
     pub(crate) fn next_ordinal(&self) -> u64 {
-        self.references.iter().map(|r| r.ordinal).max().unwrap_or(0) + 1
+        self.references
+            .iter()
+            .chain(&self.removed_references)
+            .map(|r| r.ordinal)
+            .max()
+            .unwrap_or(0)
+            + 1
+    }
+
+    /// Take `references` as the draft's, keeping what that drops for undo.
+    pub(crate) fn set_references(&mut self, references: Vec<PendingReference>) {
+        let mut removed = std::mem::replace(&mut self.references, references);
+        removed.append(&mut self.removed_references);
+        removed.retain(|r| !self.references.iter().any(|kept| kept.ordinal == r.ordinal));
+        self.removed_references = removed;
+    }
+
+    /// Bring back every removed reference whose marker the body holds again,
+    /// so that undoing a quote's removal restores the quote and not a marker
+    /// for nothing. Whether any was.
+    pub(crate) fn restore_removed_references(&mut self, body: &str) -> bool {
+        if self.removed_references.is_empty() {
+            return false;
+        }
+        let removed = gpui_markdown_editor::EmbedMap::new(
+            self.removed_references
+                .iter()
+                .map(|r| (r.ordinal, String::new())),
+        );
+        let placed: HashSet<u64> = gpui_markdown_editor::embed::embed_blocks(body, &removed)
+            .into_iter()
+            .map(|block| block.ordinal)
+            .collect();
+        let (back, still_removed): (Vec<_>, Vec<_>) = std::mem::take(&mut self.removed_references)
+            .into_iter()
+            .partition(|r| placed.contains(&r.ordinal));
+        self.removed_references = still_removed;
+        let any = !back.is_empty();
+        self.references.extend(back);
+        self.references.sort_by_key(|r| r.ordinal);
+        any
     }
 
     /// The draft's embed map — ordinal → quoted markdown — fed straight to

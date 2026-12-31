@@ -517,7 +517,8 @@ async fn approve_staged<T: Transport>(
     env: &Env,
 ) -> Result<(String, BundleState, f64), String> {
     let evidence = crate::fixture::staged_evidence(release)?;
-    let pending = match PendingBundleUpdate::from_evidence(&release.index, evidence)
+    let claims = evidence.compare_claims(&eidola_app_core::updates::expected_claims())?;
+    let pending = match PendingBundleUpdate::from_evidence(&release.index, evidence, claims)
         .map_err(|e| e.to_string())?
     {
         BundleUpdate::Available(pending) => *pending,

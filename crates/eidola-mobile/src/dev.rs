@@ -101,7 +101,10 @@ pub fn fixture_update_check(url: String) -> CheckUpdate {
             let release: StagedRelease = serde_json::from_slice(&bytes)
                 .map_err(|e| ReleaseCheckError::Rejected(e.to_string()))?;
             let evidence = staged_evidence(&release).map_err(ReleaseCheckError::Rejected)?;
-            PendingBundleUpdate::from_evidence(&release.index, evidence)
+            let claims = evidence
+                .compare_claims(&eidola_app_core::updates::expected_claims())
+                .map_err(ReleaseCheckError::Rejected)?;
+            PendingBundleUpdate::from_evidence(&release.index, evidence, claims)
         })
     })
 }

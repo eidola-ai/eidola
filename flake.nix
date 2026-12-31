@@ -187,40 +187,22 @@
 
         # The non-Cargo inputs a build or its tests read, which
         # `craneLib.filterCargoSources` would drop because they are not Rust
-        # or Cargo files. One predicate for both source filters
-        # (`mkFilteredSrc`, scoped to a crate set, and `fullSrc`, the whole
-        # workspace), so they cannot diverge: a new input is added here once.
-        # `crateInSet name` says whether crate `name` is being built;
-        # `wholeWorkspace` is set for the workspace-wide checks only.
+        # or Cargo files. `crateInSet name` says whether crate `name` is being
+        # built.
         keepNonCargoInput =
-          { crateInSet, wholeWorkspace }:
-          relPath: path: type:
+          crateInSet: relPath: path: type:
           let
             matchingCrate = getCrateForPath relPath;
-            # Both `eidola-app-core/build.rs` and `eidola-server-gateway/build.rs`
-            # consume pinned trust data from `releases/`, each exactly the
-            # files it reads, so nothing else there moves its sources:
-            #   * eidola-app-core → the files `appCoreTrustInputs` names (the
-            #     client trust root); not the engine pins, the vendored
-            #     platform material or the Linux desktop files
-            #   * eidola-server-gateway → the files `gatewayTrustInputs` names:
-            #     the engine pins, the Sigstore trusted root, and the two
-            #     vendored platform release trees, whole, because its build
-            #     walks them and refuses a file nothing names; not the client
-            #     trust root, which is a function of the gateway's own image
-            # The workspace checks take all of `releases/`: they run every
-            # crate's tests, release tooling's among them.
-            # `artifact-manifest.json` (at the root, not under `releases/`)
-            # is deliberately excluded — it records the eidola-cli narHash
-            # itself, so including it would create a self-reference that
-            # prevents the build from reaching a fixed point.
-            isReleasesPath = relPath == "/releases" || pkgs.lib.hasPrefix "/releases/" relPath;
             # What app-core's build reads (its `build.rs`, and
             # eidola-attestation's `include_str!` of the templates), with the
-            # directories that hold them: the gateway's trust root, and the
-            # engine pins a direct engine is verified against.
-            # Also keep the installed privacy baseline. No other docs are
-            # inputs to the client binaries.
+            # directories that hold them: the client trust root, the engine
+            # pins a direct engine is verified against, and the installed
+            # privacy baseline. Exactly these files, so nothing else under
+            # `releases/` or `docs/` moves the client's sources.
+            #
+            # `artifact-manifest.json` is deliberately not one: it records the
+            # clients' own hashes, so including it would keep the build from
+            # reaching a fixed point.
             appCoreTrustInputs = [
               "/docs"
               "/docs/privacy-guarantees.md"
@@ -234,103 +216,25 @@
               "/releases/schema"
               "/releases/schema/attestation-templates.json"
             ];
-            # What the gateway's build reads, with the directories that hold
-            # it.
-            gatewayTrustInputs = [
-              "/releases"
-              "/releases/trust"
-              "/releases/trust/engine-enclaves.json"
-              "/releases/trust/sigstore-trusted-root.json"
-            ];
-            isVendoredPlatformPath = pkgs.lib.any (
-              root: relPath == root || pkgs.lib.hasPrefix "${root}/" relPath
-            ) [ "/releases/trust/platform-endorsements" "/releases/trust/cvm-releases" ];
-            # Markdown under `deploy/engine/` and `models/` is for people:
-            # neither build reads it, and the OCI build context
-            # (`.dockerignore`) drops it too, so both builds see one tree.
+            # The model catalog, one file per set of weights under `models/`.
+            # Markdown there is for people: no build reads it.
             isMarkdown = type == "regular" && pkgs.lib.hasSuffix ".md" relPath;
-            # `eidola-server-gateway/build.rs` also checks every engine pin in
-            # `releases/trust/engine-enclaves.json` against the committed
-            # deployment configs it names, and every deployment directory
-            # against the pins.
-            isEngineDeployPath =
-              !isMarkdown
-              && (
-                relPath == "/deploy"
-                || relPath == "/deploy/engine"
-                || pkgs.lib.hasPrefix "/deploy/engine/" relPath
-              );
-            # ... and compiles in the model catalog, one file per set of
-            # weights under `models/`, bound to those pins by weights hash.
             isModelCatalogPath =
               !isMarkdown && (relPath == "/models" || pkgs.lib.hasPrefix "/models/" relPath);
           in
           (crateInSet "eidola-app-core" && builtins.elem relPath appCoreTrustInputs)
-          || (crateInSet "eidola-server-gateway" && builtins.elem relPath gatewayTrustInputs)
-          || (crateInSet "eidola-server-gateway" && isVendoredPlatformPath)
-          || (wholeWorkspace && isReleasesPath)
-          || (crateInSet "eidola-server-gateway" && isEngineDeployPath)
-          || (crateInSet "eidola-server-gateway" && isModelCatalogPath)
-          # app-core compiles the same catalog in, to tell a user what a model
+          # app-core compiles the catalog in, to tell a user what a model
           # choice resolves to, when a tag has moved and when weights retire.
           || (crateInSet "eidola-app-core" && isModelCatalogPath)
           # Test fixtures and data of a crate being built: a package build
-          # runs that crate's tests (`doCheck`), and the workspace checks run
-          # every crate's; fixtures are rarely Rust source (the gateway's
-          # engine-trust fixtures are YAML and JSON, the engine crates' test
-          # data JSON).
+          # may run that crate's tests (`doCheck`), and fixtures are rarely
+          # Rust source.
           || (
             matchingCrate != null
             && crateInSet matchingCrate
             && (
               pkgs.lib.hasInfix "/tests/fixtures/" relPath || pkgs.lib.hasInfix "/tests/data/" relPath
             )
-          )
-          # The kernel crate whole: its library embeds the committed
-          # `kernels.manifest.json`, and its tests hash every input of the
-          # kernel build the manifest lists (CUDA sources, Nix expressions,
-          # scripts) against it.
-          || (matchingCrate == "eidola-engine-kernels" && crateInSet matchingCrate)
-          # eidola-apple's tests read the synthetic universal app the
-          # round-trip checks use. Only the workspace checks run those tests
-          # (the desktop packages compile eidola-apple but test only
-          # themselves), so the desktop sources stay as they are.
-          || (
-            wholeWorkspace
-            && (
-              relPath == "/scripts"
-              || relPath == "/scripts/fixtures"
-              || relPath == "/scripts/fixtures/apple-roundtrip"
-              || pkgs.lib.hasPrefix "/scripts/fixtures/apple-roundtrip/" relPath
-            )
-          )
-          # The manifest fixtures app-core's and release-tool's tests read
-          # (`include_bytes!` of the schema-6 shapes the determinism gate also
-          # checks). Only the workspace checks take them, exactly these files.
-          || (
-            wholeWorkspace
-            && builtins.elem relPath [
-              "/scripts"
-              "/scripts/fixtures"
-              "/scripts/fixtures/manifest-determinism"
-              "/scripts/fixtures/manifest-determinism/good-schema-6.json"
-              "/scripts/fixtures/manifest-determinism/good-schema-6-emitted.json"
-              "/scripts/fixtures/manifest-determinism/bad-bundle-digest.json"
-            ]
-          )
-          # The committed `artifact-manifest.json`, which app-core's tests
-          # hold to the claim set this build expects. Only the workspace
-          # checks take it: a package source that included it would be an
-          # input to the very hashes the manifest records (see above).
-          || (wholeWorkspace && relPath == "/artifact-manifest.json")
-          # The property lists that declare the apps' languages, which the
-          # desktop app's tests hold to the locales each app ships.
-          || (
-            wholeWorkspace
-            && builtins.elem relPath [
-              "/crates/eidola-gui/Support/Info.plist"
-              "/mobile/ios/Info.plist"
-            ]
           )
           # .sql files (include_str! in the CLI), .ttf font files
           # (include_bytes! in the GUI), .ftl localization files (read by the
@@ -383,10 +287,7 @@
                 if isIrrelevantCrate then
                   false
                 else if
-                  keepNonCargoInput {
-                    crateInSet = name: crateSet ? ${name};
-                    wholeWorkspace = false;
-                  } relPath path type
+                  keepNonCargoInput (name: crateSet ? ${name}) relPath path type
                 then
                   true
                 # Inside a crate being built, crane's filter (which handles
@@ -470,24 +371,6 @@
             '') prunedManifests}
           '';
 
-        # Full repo source for checks that compare committed vs generated files
-        repoSrc = craneLib.path ./.;
-
-        # Full source for workspace-wide operations (`checks.clippy`,
-        # `checks.tests`, `checks.rust-formatting`): every crate is built, so
-        # every crate's non-Cargo inputs are kept, by the same predicate the
-        # per-package sources use.
-        fullSrc = pkgs.lib.cleanSourceWith {
-          src = ./.;
-          filter =
-            path: type:
-            craneLib.filterCargoSources path type
-            || keepNonCargoInput {
-              crateInSet = _: true;
-              wholeWorkspace = true;
-            } (pkgs.lib.removePrefix (toString ./.) (toString path)) path type;
-        };
-
         # Base RUSTFLAGS for deterministic builds (extended per-target in mkTargetConfig)
         baseRustFlags = "-C debuginfo=0 -C target-cpu=generic";
 
@@ -565,6 +448,18 @@
           done < <(find ${dir} -type f -print0)
         '';
 
+        # Shell that joins `bin` out of a derivation's `$arm64` and `$x86_64`
+        # builds into the universal binary `output`, with LC_UUID zeroed in
+        # each slice so the output is a function of source.
+        # autoSignDarwinBinariesHook signs it in postFixup, with the
+        # deterministic ad-hoc signature Apple silicon needs to launch it.
+        lipoUniversal = bin: output: ''
+          lipo -create "$arm64/bin/${bin}" "$x86_64/bin/${bin}" -output "${output}"
+          chmod +w "${output}"
+          python3 -I ${./scripts/zero-macho-uuid.py} "${output}"
+          chmod -w "${output}"
+        '';
+
         # Target configuration helper
         # Takes explicit Rust target and optional Nix cross-system (pkgsCross attr name).
         # - rustTarget: Rust target triple (e.g., "aarch64-apple-darwin")
@@ -631,16 +526,6 @@
               ;
           };
 
-        # Build dependencies separately for caching (uses full workspace)
-        # This is used for workspace-wide operations like clippy and tests
-        cargoArtifacts = craneLib.buildDepsOnly (
-          commonArgs
-          // {
-            src = fullSrc;
-            pname = "workspace";
-          }
-        );
-
         # Build per-package dependencies (only compiles deps that package needs)
         mkPackageDeps =
           {
@@ -673,8 +558,7 @@
         # integration tests can't run in the Nix sandbox — e.g. the GUI's
         # `tests/visual.rs`, which talks to live AppKit and is documented
         # in crates/eidola-gui/AGENTS.md as a local-only debug aid.
-        # The workspace-wide `checks.tests` target still runs the full
-        # test suite separately, so coverage isn't lost.
+        # `cargo test` in CI (`rust-checks`) runs the full suite.
         mkPackage =
           {
             pname,
@@ -729,25 +613,6 @@
               cargoExtraArgs = "-p ${pname} ${extraCargoArgs}";
             }
           );
-
-        # Build the generate-openapi binary crate (native only, used for spec generation)
-        generateOpenapiBin = mkPackage {
-          pname = "generate-openapi";
-          rustTarget = nativeRustTarget;
-          nixCrossSystem = null;
-        };
-
-        # Generate OpenAPI specification from the gateway code
-        gatewayOpenApiSpec =
-          pkgs.runCommand "eidola-openapi-spec"
-            {
-              nativeBuildInputs = [ generateOpenapiBin ];
-              SOURCE_DATE_EPOCH = "0";
-            }
-            ''
-              mkdir -p $out
-              generate-openapi > $out/openapi.json
-            '';
 
         # ── ELF assertions for the shipped Linux executables ────────────────
         #
@@ -969,35 +834,7 @@
               # the sidecar NAR itself is a function of source; autoSign
               # re-signs in postFixup.
               chmod u+w "$out/bin/llama-server"
-              python3 -c '
-              import struct, sys
-              def zero_uuid(data, offset):
-                  magic = struct.unpack_from("<I", data, offset)[0]
-                  assert magic == 0xFEEDFACF, f"bad Mach-O magic at {offset:#x}"
-                  ncmds = struct.unpack_from("<I", data, offset + 16)[0]
-                  pos = offset + 32
-                  for _ in range(ncmds):
-                      cmd, cmdsize = struct.unpack_from("<II", data, pos)
-                      if cmd == 0x1B:
-                          data[pos + 8 : pos + 24] = b"\x00" * 16
-                          return
-                      pos += cmdsize
-                  sys.exit(f"LC_UUID not found at offset {offset:#x}")
-
-              path = sys.argv[1]
-              with open(path, "r+b") as f:
-                  data = bytearray(f.read())
-              magic = struct.unpack_from(">I", data, 0)[0]
-              if magic == 0xCAFEBABE:
-                  nfat = struct.unpack_from(">I", data, 4)[0]
-                  for i in range(nfat):
-                      offset = struct.unpack_from(">I", data, 8 + i * 20 + 8)[0]
-                      zero_uuid(data, offset)
-              else:
-                  zero_uuid(data, 0)
-              with open(path, "wb") as f:
-                  f.write(data)
-              ' "$out/bin/llama-server"
+              python3 -I ${./scripts/zero-macho-uuid.py} "$out/bin/llama-server"
             '';
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
@@ -1006,7 +843,7 @@
           # recipe that adds a library input fails here instead of shipping
           # a nix-store reference that does not exist on a user's machine.
           postFixup = (o.postFixup or "") + ''
-            python3 -c '
+            python3 -I -c '
             import struct, sys
             LOAD_CMDS = {0xC, 0x20, 0x80000018, 0x8000001F, 0x80000023}
             def dylibs(data, offset):
@@ -1164,48 +1001,7 @@
 
               buildPhase = ''
                 mkdir -p $out/bin
-                lipo -create \
-                  "$arm64/bin/eidola" \
-                  "$x86_64/bin/eidola" \
-                  -output "$out/bin/eidola"
-
-                # Zero LC_UUID in each Mach-O slice for reproducibility.
-                # lld computes the UUID from a hash that includes nondeterministic
-                # linker state, producing different values across macOS environments
-                # even when the compiled code is byte-for-byte identical.
-                chmod +w "$out/bin/eidola"
-                python3 -c '
-import struct, sys
-def zero_uuid(data, offset):
-    magic = struct.unpack_from("<I", data, offset)[0]
-    assert magic == 0xFEEDFACF, f"bad Mach-O magic at {offset:#x}"
-    ncmds = struct.unpack_from("<I", data, offset + 16)[0]
-    pos = offset + 32
-    for _ in range(ncmds):
-        cmd, cmdsize = struct.unpack_from("<II", data, pos)
-        if cmd == 0x1B:
-            data[pos + 8 : pos + 24] = b"\x00" * 16
-            return
-        pos += cmdsize
-    sys.exit(f"LC_UUID not found at offset {offset:#x}")
-
-path = sys.argv[1]
-with open(path, "r+b") as f:
-    data = bytearray(f.read())
-magic = struct.unpack_from(">I", data, 0)[0]
-if magic == 0xCAFEBABE:
-    nfat = struct.unpack_from(">I", data, 4)[0]
-    for i in range(nfat):
-        offset = struct.unpack_from(">I", data, 8 + i * 20 + 8)[0]
-        zero_uuid(data, offset)
-else:
-    zero_uuid(data, 0)
-with open(path, "wb") as f:
-    f.write(data)
-' "$out/bin/eidola"
-
-                # autoSignDarwinBinariesHook re-signs in postFixup
-                chmod -w "$out/bin/eidola"
+                ${lipoUniversal "eidola" "$out/bin/eidola"}
 
                 # Ship the on-device inference engine sidecar next to the CLI
                 # binary; app-core accepts a sibling `llama-server` next to the
@@ -1278,53 +1074,7 @@ with open(path, "wb") as f:
                 # Lipo into Contents/MacOS/Eidola. The binary is renamed to
                 # match CFBundleExecutable in Info.plist; mismatch makes
                 # AppKit fall back to tool-mode and breaks menu dispatch.
-                lipo -create \
-                  "$arm64/bin/eidola-gui" \
-                  "$x86_64/bin/eidola-gui" \
-                  -output "$APP/Contents/MacOS/Eidola"
-
-                # Zero LC_UUID in each Mach-O slice. lld computes the UUID
-                # from a hash that includes nondeterministic linker state,
-                # producing different values across macOS environments even
-                # when the compiled code is byte-for-byte identical. Same
-                # trick as the cli universal-binary build above.
-                chmod +w "$APP/Contents/MacOS/Eidola"
-                python3 -c '
-import struct, sys
-def zero_uuid(data, offset):
-    magic = struct.unpack_from("<I", data, offset)[0]
-    assert magic == 0xFEEDFACF, f"bad Mach-O magic at {offset:#x}"
-    ncmds = struct.unpack_from("<I", data, offset + 16)[0]
-    pos = offset + 32
-    for _ in range(ncmds):
-        cmd, cmdsize = struct.unpack_from("<II", data, pos)
-        if cmd == 0x1B:
-            data[pos + 8 : pos + 24] = b"\x00" * 16
-            return
-        pos += cmdsize
-    sys.exit(f"LC_UUID not found at offset {offset:#x}")
-
-path = sys.argv[1]
-with open(path, "r+b") as f:
-    data = bytearray(f.read())
-magic = struct.unpack_from(">I", data, 0)[0]
-if magic == 0xCAFEBABE:
-    nfat = struct.unpack_from(">I", data, 4)[0]
-    for i in range(nfat):
-        offset = struct.unpack_from(">I", data, 8 + i * 20 + 8)[0]
-        zero_uuid(data, offset)
-else:
-    zero_uuid(data, 0)
-with open(path, "wb") as f:
-    f.write(data)
-' "$APP/Contents/MacOS/Eidola"
-
-                # autoSignDarwinBinariesHook re-signs the binary in
-                # postFixup. The hook uses Nix's sigtool to produce a
-                # deterministic ad-hoc signature, which is sufficient to
-                # launch the binary on Apple Silicon (the bundle wraps it
-                # for AppKit's benefit; signing happens at the Mach-O level).
-                chmod -w "$APP/Contents/MacOS/Eidola"
+                ${lipoUniversal "eidola-gui" "$APP/Contents/MacOS/Eidola"}
 
                 # Static bundle resources. Info.plist is referenced as a
                 # direct path (outside the filtered cargo source) so its
@@ -1447,8 +1197,7 @@ with open(path, "wb") as f:
                 .${system};
               nixCrossSystem = null;
               # Parity with the macOS GUI build: integration tests that need a
-              # windowing/GPU environment can't run in the Nix sandbox; the
-              # workspace-wide `checks.tests` target covers the test suite.
+              # windowing/GPU environment can't run in the Nix sandbox.
               doCheck = false;
               extraBuildArgs = {
                 nativeBuildInputs = [
@@ -1632,7 +1381,7 @@ with open(path, "wb") as f:
                 }
                 .${system};
               nixCrossSystem = null;
-              # The workspace-wide `checks.tests` target runs its tests.
+              # Its tests run with the workspace's (`rust-checks`).
               doCheck = false;
             };
 
@@ -1999,12 +1748,6 @@ with open(path, "wb") as f:
       in
       {
         packages = {
-          gateway = mkPackage {
-            pname = "eidola-server-gateway";
-            rustTarget = nativeRustTarget;
-            nixCrossSystem = null;
-          };
-          gateway-openapi-spec = gatewayOpenApiSpec;
           # Static llama.cpp `llama-server` — the bundled on-device inference
           # engine sidecar. Buildable on its own (`nix build .#llama-server`)
           # for the dev-path `just engine` recipe.
@@ -2024,10 +1767,6 @@ with open(path, "wb") as f:
         }
         // pkgs.lib.optionalAttrs (eidolaCliMacosUniversal != null) {
           eidola-cli-macos-universal = eidolaCliMacosUniversal;
-          eidola-cli-macos-universal-archive = mkReproducibleArchive {
-            pname = "eidola-cli-macos-universal";
-            payload = eidolaCliMacosUniversal;
-          };
         }
         // pkgs.lib.optionalAttrs (eidolaGuiMacosUniversal != null) {
           eidola-gui-macos-universal = eidolaGuiMacosUniversal;
@@ -2083,126 +1822,6 @@ with open(path, "wb") as f:
             ]
             ++ guiLinuxLibs
           );
-        };
-
-        # Checks (run with `nix flake check`)
-        checks = {
-          # Verify Rust code formatting
-          rust-formatting = craneLib.cargoFmt {
-            src = fullSrc;
-            pname = "rust-fmt";
-          };
-
-          # Verify no Clippy warnings
-          clippy = craneLib.cargoClippy (
-            commonArgs
-            // {
-              src = fullSrc;
-              inherit cargoArtifacts;
-              pname = "clippy";
-              cargoClippyExtraArgs = "--all-targets -- --deny warnings";
-            }
-          );
-
-          # Run unit tests
-          tests = craneLib.cargoTest (
-            commonArgs
-            // {
-              src = fullSrc;
-              inherit cargoArtifacts;
-              pname = "tests";
-            }
-          );
-
-          # Checks that committed OpenAPI spec is up to date with the generated one
-          openapi-current =
-            pkgs.runCommand "check-openapi-spec"
-              {
-                buildInputs = [ pkgs.diffutils ];
-              }
-              ''
-                echo "Checking if committed OpenAPI spec matches generated one..."
-
-                GENERATED="${self.packages.${system}.gateway-openapi-spec}/openapi.json"
-                COMMITTED="${repoSrc}/crates/eidola-server-gateway/openapi.json"
-
-                if [ ! -f "$COMMITTED" ]; then
-                  echo "ERROR: No committed OpenAPI spec found at crates/eidola-server-gateway/openapi.json"
-                  echo "Run: nix run '.#update-gateway-openapi'"
-                  echo "Then commit the generated file."
-                  exit 1
-                fi
-
-                if ! diff "$GENERATED" "$COMMITTED"; then
-                  echo ""
-                  echo "ERROR: Committed OpenAPI spec doesn't match generated one!"
-                  echo ""
-                  echo "To fix this:"
-                  echo "  1. Run: nix run '.#update-gateway-openapi'"
-                  echo "  2. Review the changes"
-                  echo "  3. Commit the updated spec"
-                  echo ""
-                  exit 1
-                fi
-
-                echo "OpenAPI spec is up to date"
-                touch $out
-              '';
-
-        };
-
-        apps = {
-          update-gateway-openapi = {
-            type = "app";
-            meta.description = "Update committed OpenAPI spec from generated sources";
-            program = "${
-              pkgs.writeShellApplication {
-                name = "update-gateway-openapi";
-                runtimeInputs = [
-                  pkgs.coreutils
-                  pkgs.git
-                ];
-
-                text = ''
-                  ${./scripts/update-gateway-openapi.sh} "${self.packages.${system}.gateway-openapi-spec}/openapi.json"
-                '';
-              }
-            }/bin/update-gateway-openapi";
-          };
-
-          format-rust = {
-            type = "app";
-            meta.description = "Format all Rust files in the repo";
-            program = "${
-              pkgs.writeShellApplication {
-                name = "format-rust";
-                runtimeInputs = [
-                  rustToolchain
-                  pkgs.git
-                ];
-
-                text = ''
-                  set -euo pipefail
-
-                  # Sanity check: must run from repo root (or adjust logic)
-                  if ! git rev-parse --show-toplevel >/dev/null 2>&1; then
-                    echo "error: not in a git repository" >&2
-                    exit 1
-                  fi
-
-                  repo_root="$(git rev-parse --show-toplevel)"
-                  cd "$repo_root"
-
-                  echo "Formatting Rust files..."
-                  cargo fmt
-
-                  echo "Done. Review changes and commit:"
-                  echo "  git status"
-                '';
-              }
-            }/bin/format-rust";
-          };
-
         };
       }
     );

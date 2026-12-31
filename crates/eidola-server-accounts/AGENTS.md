@@ -1,6 +1,6 @@
 # eidola-server-accounts — Agent Development Guide
 
-The linked account service: accounts, terms acceptance, prices, checkout and the portal, balances and the ledger, repair requests, the debit for a credential issuance, and the Stripe webhook receiver. Ordinary Axum server outside the attested boundary; static StageX `FROM scratch` image (`oci/eidola-server-accounts/Containerfile`, manifest schema 7+). Every change must satisfy the anonymous-credits checklist in `crates/eidola-server-gateway/AGENTS.md` and keep [docs/anonymous-credits.md](../../docs/anonymous-credits.md) accurate.
+The linked account service: accounts, terms acceptance, prices, checkout and the portal, balances and the ledger, repair requests, the debit for a credential issuance, and the Stripe webhook receiver. Ordinary Axum server outside the attested boundary; static StageX `FROM scratch` image (`oci/eidola-server-accounts/Containerfile`). Every change must satisfy the anonymous-credits checklist in `crates/eidola-server-gateway/AGENTS.md` and keep [docs/anonymous-credits.md](../../docs/anonymous-credits.md) accurate.
 
 ## Invariants
 

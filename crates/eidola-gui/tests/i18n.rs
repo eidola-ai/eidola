@@ -218,8 +218,7 @@ fn an_explicit_locale_builds_its_bundle_once(cx: &mut TestAppContext) {
         "an explicit-locale lookup must reuse the bundle its locale already built"
     );
 
-    // And the active-locale path reaches the installed global, which is not a
-    // bundle this cache has to hold at all.
+    // And so does a lookup in the active locale.
     let before = i18n::bundles_built_for_test();
     for _ in 0..50 {
         let _ = cx.update(|cx| i18n::format(cx, "plans-list", None));
@@ -227,7 +226,7 @@ fn an_explicit_locale_builds_its_bundle_once(cx: &mut TestAppContext) {
     assert_eq!(
         i18n::bundles_built_for_test(),
         before,
-        "the active locale is answered by the installed global, not by a fresh bundle"
+        "a lookup in the active locale must reuse its bundle too"
     );
 }
 

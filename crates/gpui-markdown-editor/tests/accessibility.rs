@@ -13,8 +13,8 @@ use gpui::accesskit::{Action, ActionData, TextPosition, TextSelection};
 use gpui::{AnyWindowHandle, AppContext, Entity, Focusable, Role, TestAppContext, px, size};
 use gpui_markdown_editor::accessibility::roles;
 use gpui_markdown_editor::{
-    Accessibility, AccessibilityWords, AlertTitles, EditorState, EmbedMap, LinkTarget,
-    MarkdownEditor, MarkdownEditorState, MarkdownStyle, Selection,
+    Accessibility, AccessibilityWords, AlertTitles, EditorState, LinkTarget, MarkdownEditor,
+    MarkdownEditorState, MarkdownStyle, Selection,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -361,12 +361,15 @@ fn the_words_an_editor_adds_are_the_hosts(cx: &mut TestAppContext) {
 fn an_embed_reads_as_the_quote_it_shows_and_opens(cx: &mut TestAppContext) {
     let pressed: Rc<RefCell<Vec<Pressed>>> = Rc::default();
     let handler = pressed.clone();
-    let mut state = EditorState::with_markdown("Before\n\n{{ embed 7 }}\n");
-    state.embeds = EmbedMap::new([(7, "The **quoted** words".to_owned())]);
-    let (window, _) = open(cx, state, |harness| {
+    let state = EditorState::with_markdown("Before\n\n{{ embed 7 }}\n");
+    let (window, editor) = open(cx, state, |harness| {
         harness.disabled = true;
         harness.pressed = Some(handler);
     });
+    editor.update(cx, |editor, cx| {
+        editor.set_embeds([(7, "The **quoted** words".to_owned())], cx)
+    });
+    cx.run_until_parked();
     let tree = a11y::tree(cx, window);
     assert_outline(
         &tree,
@@ -753,10 +756,13 @@ fn an_embed_in_a_field_reads_as_it_is_drawn(cx: &mut TestAppContext) {
     let mut state = EditorState::with_markdown("{{ embed 1 }}\n\nend");
     state.selection = Selection::Cursor(15);
     let embed = "> [!NOTE]\n> careful\n\n$$\nx^2\n$$\n\n![a cat](c.png)";
-    state.embeds = EmbedMap::new([(1, embed.to_owned())]);
     let (window, editor) = open(cx, state, |harness| {
         harness.titles.note = "Remarque".into();
     });
+    editor.update(cx, |editor, cx| {
+        editor.set_embeds([(1, embed.to_owned())], cx)
+    });
+    cx.run_until_parked();
     let field = Field { window, editor };
     assert_eq!(field.value(cx), "Remarque careful x^2 a cat\nend");
 }
@@ -799,9 +805,12 @@ fn the_field_holds_together_wherever_the_caret_is(cx: &mut TestAppContext) {
                     > [!TIP]\n> \n> quoted\n>\n> - [x] done\n\n1. one $x^2$\n   - two ![alt](a.png)\n\n\
                     | a | *b* |\n| --- | --- |\n| c |  |\n\n```sh\nls\n\nls\n```\n\n$$\nx\n$$\n\n---\n\n\
                     {{ embed 3 }}\n\n[l](u)\n\nend";
-    let mut state = EditorState::with_markdown(markdown);
-    state.embeds = EmbedMap::new([(3, "an *embedded*\n\nnote".to_owned())]);
+    let state = EditorState::with_markdown(markdown);
     let (window, editor) = open(cx, state, |_| {});
+    editor.update(cx, |editor, cx| {
+        editor.set_embeds([(3, "an *embedded*\n\nnote".to_owned())], cx)
+    });
+    cx.run_until_parked();
     let field = Field { window, editor };
     for caret in (0..=markdown.len()).filter(|&at| markdown.is_char_boundary(at)) {
         field.editor.update(cx, |editor, cx| {
@@ -889,8 +898,11 @@ impl Field {
 fn open_with_embed(cx: &mut TestAppContext, source: &str) -> Field {
     let mut state = EditorState::with_markdown(source);
     state.selection = Selection::Cursor(source.len());
-    state.embeds = EmbedMap::new([(3, "an *embedded*\n\nnote".to_owned())]);
     let (window, editor) = open(cx, state, |_| {});
+    editor.update(cx, |editor, cx| {
+        editor.set_embeds([(3, "an *embedded*\n\nnote".to_owned())], cx)
+    });
+    cx.run_until_parked();
     Field { window, editor }
 }
 

@@ -100,7 +100,7 @@ fi
 mkdir -p "$test_root/unsigned" "$test_root/detached"
 
 run_verify_bounded() {
-  python3 -c '
+  python3 -I -c '
 import os
 import subprocess
 import sys
@@ -163,7 +163,7 @@ find "$test_root/detached/Fixture.app" -type d -exec chmod 0555 {} +
 
 (cd "$test_root/unsigned" && zip -qry "$test_root/unsigned.zip" Fixture.app)
 (cd "$test_root/detached" && zip -qry "$test_root/detached.zip" Fixture.app eidola-placement.json)
-python3 -c '
+python3 -I -c '
 import shutil
 import sys
 import warnings
@@ -225,7 +225,7 @@ with zipfile.ZipFile(sys.argv[8], "a") as archive:
   "$test_root/unsigned-case-alias.zip" \
   "$test_root/unsigned-unicode-alias.zip" \
   "$test_root/detached-unicode.zip"
-filesystem_equivalence=$(python3 -c '
+filesystem_equivalence=$(python3 -I -c '
 from pathlib import Path
 import sys
 
@@ -365,7 +365,7 @@ assert_verify_refused \
 # out to tar, because bsdtar has no --sort/--mtime/--mode. They are packed
 # from the fixture roots rather than the staging copies above, which the zip
 # cases mutate.
-python3 -c '
+python3 -I -c '
 import copy
 import io
 import os

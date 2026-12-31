@@ -294,10 +294,20 @@ fn a_supported_configuration_without_a_device_fails_closed() {
     }
 }
 
-/// Whether the driver here reports the GPUs in production confidential-computing mode.
-fn driver_reports_cc() -> bool {
-    eidola_server_engine::gpu_cc::query()
-        .is_ok_and(|state| eidola_server_engine::gpu_cc::check(&state).is_ok())
+/// Whether the driver here reports at least `devices` GPUs in production
+/// confidential-computing mode.
+fn driver_reports_cc(devices: u32) -> bool {
+    eidola_server_engine::gpu_cc::query_devices().is_ok_and(|(state, n)| {
+        eidola_server_engine::gpu_cc::check_devices(&state, n, devices).is_ok()
+    })
+}
+
+/// The refusal of `GPU_CC=required` for a model on `devices` GPUs.
+fn cc_refusal(devices: u32) -> String {
+    format!(
+        "GPU_CC is required, but the driver does not report the model's {devices} GPU(s) in \
+         production confidential-computing mode"
+    )
 }
 
 /// With `GPU_CC=required`, a configuration the executor accepts on the host is refused
@@ -311,12 +321,11 @@ fn gpu_cc_required_is_checked_before_the_device() {
     let mut map = cuda_env(dir, hash);
     map.insert(env::GPU_CC, "required".into());
     let err = boot_err(&map);
-    let refusal = "GPU_CC is required, but the GPUs are not in production \
-                   confidential-computing mode";
-    if driver_reports_cc() {
+    let refusal = cc_refusal(1);
+    if driver_reports_cc(1) {
         assert!(!err.contains(env::GPU_CC), "{err}");
     } else {
-        assert!(err.contains(refusal), "{err}");
+        assert!(err.contains(&refusal), "{err}");
         assert!(!err.contains(NO_DEVICE), "{err}");
 
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_eidola-server-engine"))
@@ -326,7 +335,7 @@ fn gpu_cc_required_is_checked_before_the_device() {
             .unwrap();
         let log = String::from_utf8_lossy(&output.stdout);
         assert!(!output.status.success(), "{log}");
-        assert!(log.contains(refusal), "{log}");
+        assert!(log.contains(&refusal), "{log}");
         assert!(!log.contains("listening"), "{log}");
     }
 }
@@ -362,13 +371,6 @@ fn ds_cuda_env() -> HashMap<&'static str, String> {
     map.insert(env::MODEL_ID, DEEPSEEK_MODEL_ID.into());
     map.insert(env::KV_DEVICE_BYTES, format!("{0},{0}", 64u64 << 20));
     map
-}
-
-/// Whether the driver here reports the GPUs in production confidential-computing mode,
-/// and at least two of them.
-fn driver_reports_two_cc_gpus() -> bool {
-    eidola_server_engine::gpu_cc::query_devices()
-        .is_ok_and(|(state, n)| eidola_server_engine::gpu_cc::check_devices(&state, n, 2).is_ok())
 }
 
 /// A DeepSeek-V4.1 configuration the executor accepts on the host goes on to the devices
@@ -480,21 +482,24 @@ fn deepseek_budgets_are_refused_before_the_devices() {
     );
 }
 
-/// With `GPU_CC=required`, DeepSeek-V4.1 is refused before any device opens unless the
-/// driver reports the production CC state and at least two GPUs; where it does, the
-/// boot goes on to the devices.
+/// With `GPU_CC=required`, every other model is refused by the same check, over its own
+/// number of GPUs, before any device opens; where the driver reports them, the boot goes on
+/// to the devices.
 #[test]
-fn deepseek_gpu_cc_required_is_checked_before_the_devices() {
-    let mut map = ds_cuda_env();
-    map.insert(env::GPU_CC, "required".into());
-    let err = boot_err(&map);
-    let refusal = "GPU_CC is required, but the driver does not report 2 GPUs in \
-                   production confidential-computing mode";
-    if driver_reports_two_cc_gpus() {
-        assert!(!err.contains(env::GPU_CC), "{err}");
-    } else {
-        assert!(err.contains(refusal), "{err}");
-        assert!(!err.contains(NO_DEVICE), "{err}");
+fn every_model_checks_gpu_cc_before_its_devices() {
+    for (mut map, devices) in [
+        (ds_cuda_env(), 2),
+        (qwen_cuda_env(), 1),
+        (qwen4_cuda_env(), 1),
+    ] {
+        map.insert(env::GPU_CC, "required".into());
+        let err = boot_err(&map);
+        if driver_reports_cc(devices) {
+            assert!(!err.contains(env::GPU_CC), "{err}");
+        } else {
+            assert!(err.contains(&cc_refusal(devices)), "{err}");
+            assert!(!err.contains(NO_DEVICE), "{err}");
+        }
     }
 }
 
@@ -607,7 +612,6 @@ fn the_nodes_deepseek_configuration_computes_what_the_cpu_executor_does() {
         let config = config_from(&map).unwrap();
         let ExecutorConfig::Cuda {
             kv_device_bytes,
-            further_kv_device_bytes,
             graphs,
             ..
         } = &config.executor
@@ -618,7 +622,7 @@ fn the_nodes_deepseek_configuration_computes_what_the_cpu_executor_does() {
             ds,
             &config.sizing,
             &config.cache,
-            [*kv_device_bytes, further_kv_device_bytes[0]],
+            kv_device_bytes.for_devices().unwrap(),
             config.kv_host_bytes,
             *graphs,
             model.sampleable_vocab_size(),
@@ -652,6 +656,13 @@ fn qwen_cuda_env() -> HashMap<&'static str, String> {
     let mut map = cuda_env(qwen_model_dir(), qwen_weights_hash());
     map.insert(env::MODEL_ID, QWEN_MODEL_ID.into());
     map.insert(env::KV_DEVICE_BYTES, (64u64 << 20).to_string());
+    map
+}
+
+/// The CUDA executor's settings over the Qwen4 dev model.
+fn qwen4_cuda_env() -> HashMap<&'static str, String> {
+    let mut map = cuda_env(qwen4_model_dir(), qwen4_weights_hash());
+    map.insert(env::MODEL_ID, QWEN4_MODEL_ID.into());
     map
 }
 
@@ -1144,7 +1155,7 @@ fn qwen_cuda_config_for(
         qwen,
         &config.sizing,
         &config.cache,
-        *kv_device_bytes,
+        kv_device_bytes.for_devices::<1>().unwrap()[0],
         config.kv_host_bytes,
         *graphs,
         sampleable,
@@ -1308,7 +1319,12 @@ async fn real_flash_serves_what_the_executor_computes() {
             graphs,
             gpu_cc,
             ..
-        } => (kernels_dir.clone(), *kv_device_bytes, *graphs, *gpu_cc),
+        } => (
+            kernels_dir.clone(),
+            kv_device_bytes.clone(),
+            *graphs,
+            *gpu_cc,
+        ),
         _ => unreachable!(),
     };
 
@@ -1455,16 +1471,16 @@ async fn real_flash_serves_what_the_executor_computes() {
             )
             .unwrap();
         let prompt = model.tokenizer().encode(&prompt).unwrap();
-        let exec = eidola_server_engine::cuda::prepare(
-            &model,
-            &sizing,
-            &cache,
-            &kernels_dir,
-            kv_device_bytes,
+        let settings = eidola_server_engine::cuda::boot::CudaSettings {
+            kernels_dir: &kernels_dir,
+            kv_device_bytes: &kv_device_bytes,
             kv_host_bytes,
             graphs,
             gpu_cc,
-        )
+        };
+        let exec = eidola_server_engine::cuda::boot::prepare::<
+            eidola_server_engine::cuda::boot::Mimo,
+        >(&model, &sizing, &cache, &settings)
         .unwrap()
         .build()
         .unwrap();
@@ -1598,7 +1614,12 @@ async fn real_qwen4_serves_what_the_executor_computes() {
             graphs,
             gpu_cc,
             ..
-        } => (kernels_dir.clone(), *kv_device_bytes, *graphs, *gpu_cc),
+        } => (
+            kernels_dir.clone(),
+            kv_device_bytes.clone(),
+            *graphs,
+            *gpu_cc,
+        ),
         _ => unreachable!(),
     };
 
@@ -1701,15 +1722,16 @@ async fn real_qwen4_serves_what_the_executor_computes() {
     // configuration, on the same prompt tokens, one request after another as the node
     // took them.
     let expected = tokio::task::spawn_blocking(move || {
-        let exec = eidola_server_engine::cuda::prepare_qwen4(
-            &model,
-            &sizing,
-            &kernels_dir,
-            kv_device_bytes,
+        let settings = eidola_server_engine::cuda::boot::CudaSettings {
+            kernels_dir: &kernels_dir,
+            kv_device_bytes: &kv_device_bytes,
             kv_host_bytes,
             graphs,
             gpu_cc,
-        )
+        };
+        let exec = eidola_server_engine::cuda::boot::prepare::<
+            eidola_server_engine::cuda::boot::Qwen4,
+        >(&model, &sizing, &cache, &settings)
         .unwrap()
         .build()
         .unwrap();

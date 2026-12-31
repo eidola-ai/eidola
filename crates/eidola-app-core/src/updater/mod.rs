@@ -49,10 +49,12 @@
 use crate::rt::Instant;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
 use crate::error::AppError;
 use crate::trust_root;
+use claims::ClaimsComparison;
 
 pub use eidola_attestation::attestant_keys::AttestantKeys;
 pub use eidola_attestation::{
@@ -60,6 +62,7 @@ pub use eidola_attestation::{
 };
 
 pub mod ci_sigstore;
+pub mod claims;
 pub mod human_attestation;
 #[cfg(feature = "desktop")]
 pub mod install;
@@ -206,6 +209,56 @@ pub fn release_page_url(releases_url: &str, tag: &str) -> String {
     format!("{}/tag/{tag}", releases_url.trim_end_matches('/'))
 }
 
+/// Why a check reached no verdict, for a surface that speaks the reader's
+/// language to word. Every `reason` is the system's own, to be quoted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CheckFailure {
+    /// The request got no answer, or its answer broke off.
+    Unreachable { reason: String },
+    /// The server was silent for this long.
+    Silent { seconds: u64 },
+    /// The server answered with an error status.
+    Status { status: u16 },
+    /// What answered is not a release feed this build can read.
+    Unreadable,
+    /// Tor carries this app's requests and could not be set up.
+    TorSetup { reason: String },
+    /// The SOCKS pool carries this app's requests and holds no proxy.
+    NoProxies,
+    /// The client that asks could not be made ready.
+    Setup { reason: String },
+    /// Anything else, in the words of the result's `message`.
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+impl CheckFailure {
+    /// What kept the updater's client from being made ready
+    /// (`Inner::update_client`).
+    pub(crate) fn of_client(error: &crate::error::AppError) -> Self {
+        use crate::error::AppError;
+        match error {
+            AppError::Tor { failure } => Self::TorSetup {
+                reason: match failure {
+                    crate::tor::TorFailure::Setup { message } => message.clone(),
+                    other => other.to_string(),
+                },
+            },
+            AppError::Socks {
+                failure: crate::socks::SocksFailure::EmptyPool,
+            } => Self::NoProxies,
+            AppError::Database { message } | AppError::Update { message } => Self::Setup {
+                reason: message.clone(),
+            },
+            other => Self::Setup {
+                reason: other.to_string(),
+            },
+        }
+    }
+}
+
 /// Why a release could not be read or could not be believed.
 ///
 /// The two are different facts and a caller has to be able to tell them
@@ -224,7 +277,7 @@ pub enum ReleaseCheckError {
     /// The bytes could not be fetched, and `cause` says why as data. Not a
     /// security signal.
     Unanswered {
-        cause: crate::updates::CheckFailure,
+        cause: CheckFailure,
         message: String,
     },
     /// The bytes were fetched, or were missing where the release said they
@@ -235,7 +288,7 @@ pub enum ReleaseCheckError {
     Insufficient {
         version: String,
         reason: String,
-        review: Box<crate::updates::ReleaseReview>,
+        review: Box<ReleaseReview>,
     },
 }
 
@@ -250,8 +303,7 @@ impl ReleaseCheckError {
     }
 
     /// Why a check this error ended reached no verdict.
-    pub fn check_failure(&self) -> crate::updates::CheckFailure {
-        use crate::updates::CheckFailure;
+    pub fn check_failure(&self) -> CheckFailure {
         match self {
             Self::Unanswered { cause, .. } => cause.clone(),
             Self::Unreachable(_) => CheckFailure::Other,
@@ -300,7 +352,7 @@ pub(crate) enum FetchFailure {
     /// Transport failure, a timeout, or a status that says the server could
     /// not answer (a 5xx, a rate limit, an authorization wall).
     Unanswered {
-        cause: crate::updates::CheckFailure,
+        cause: CheckFailure,
         message: String,
     },
     /// The server answered that there is no such file (404 or 410).
@@ -465,7 +517,7 @@ impl Tracer {
 /// before invoking install.
 #[derive(Debug, Clone)]
 pub struct ReleaseSummary {
-    pub review: Option<Box<crate::updates::ReleaseReview>>,
+    pub review: Option<Box<ReleaseReview>>,
     pub version: String,
     pub git_commit: String,
     pub git_tag: String,
@@ -479,24 +531,70 @@ pub struct ReleaseSummary {
 }
 
 impl ReleaseSummary {
-    pub fn has_omissions(&self) -> bool {
-        self.attestations.iter().any(|a| !a.unaffirmed.is_empty())
-    }
-
     pub fn approval_digest<'a>(&'a self, manifest: &'a str) -> &'a str {
         self.review.as_ref().map_or(manifest, |r| &r.digest)
     }
+}
 
-    pub fn omission_deltas(&self) -> impl Iterator<Item = crate::updates::ClaimDelta> + '_ {
-        self.attestations.iter().flat_map(|att| {
-            att.unaffirmed
-                .iter()
-                .map(move |claim| crate::updates::ClaimDelta {
-                    key: format!("unaffirmed/{}/{}", att.fingerprint_hex, claim.claim_id),
-                    expected: Some(claim.statement.clone()),
-                    attested: claim.note.clone(),
-                })
-        })
+/// Display data for a fully authenticated release inventory. The verifier
+/// also returns this on insufficient complete claims, without an install path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseReview {
+    pub ci: ManifestSignature,
+    pub attestations: Vec<VerifiedAttestation>,
+    pub required: u32,
+    pub eligible: Vec<String>,
+    pub release_signers: Vec<String>,
+    pub notes: String,
+    pub privacy_sha256: String,
+    pub previous_commit: Option<String>,
+    /// SHA-256 of the exact signed release statement including the inventory.
+    pub digest: String,
+}
+
+/// Verified signing context. A manifest signature says nothing about
+/// which machine built the artifacts or whether CI reproduced them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestSignature {
+    pub identity: String,
+    pub issuer: String,
+    pub source_commit: String,
+    pub environment: String,
+    pub invocation: Option<String>,
+    pub rekor_log_index: u64,
+    pub manifest_sha256: String,
+}
+
+impl ReleaseReview {
+    pub fn complete(&self) -> usize {
+        self.attestations
+            .iter()
+            .filter(|a| a.unaffirmed.is_empty())
+            .count()
+    }
+
+    pub(crate) fn blocked_reason(&self) -> String {
+        let mut message = format!(
+            "Self-update blocked. Only {} of {} required complete attestations.\n{}",
+            self.complete(),
+            self.required,
+            self.notes
+        );
+        for att in &self.attestations {
+            for claim in &att.unaffirmed {
+                message.push_str(&format!(
+                    "\nKey {} did not affirm {}. ",
+                    att.fingerprint_hex, claim.claim_id,
+                ));
+                if let Some(note) = &claim.note {
+                    message.push_str("Signed note\n");
+                    message.push_str(note);
+                } else {
+                    message.push_str("No note provided.");
+                }
+            }
+        }
+        message
     }
 }
 
@@ -554,29 +652,8 @@ pub struct VerifiedClaim {
 // Entry points
 // ---------------------------------------------------------------------------
 
-/// Fetch the latest release index, run the verification pipeline, and
-/// return a [`ReleaseSummary`] ready for the UI to display.
-///
-/// Returns `Ok(None)` if no update is available (nothing is marked latest,
-/// or the latest release matches or is older than the installed version).
-/// Returns `Err` if the latest release fails any pipeline stage — the UI
-/// surfaces the error and the installed version stays put.
-///
-/// Production callers should use this entry point — it constructs the
-/// default network `Fetcher` and emits no diagnostics. The dev loop uses
-/// [`check_for_update_with`] with a `Fetcher::Fixtures` and/or
-/// `VerifyOptions { verbose: true }`.
-pub async fn check_for_update(installed_version: &str) -> Result<Option<ReleaseSummary>, AppError> {
-    check_for_update_with(
-        &Fetcher::network()?,
-        VerifyOptions::default(),
-        installed_version,
-    )
-    .await
-}
-
 /// Check the authenticated release chain with an explicit byte source.
-pub async fn check_for_update_with(
+pub async fn check_for_update(
     fetcher: &Fetcher,
     opts: VerifyOptions,
     installed_version: &str,
@@ -588,7 +665,7 @@ pub async fn check_for_update_with(
         trust_root::UPDATE_RELEASES_URL,
         installed_version,
         &ReleasePins::embedded(),
-        &crate::updates::expected_claims(),
+        &claims::expected_claims(),
         &tracer,
     )
     .await
@@ -726,6 +803,9 @@ pub enum Discovery {
     Next {
         release: Box<ReleaseIndex>,
         evidence: Box<ReleaseEvidence>,
+        /// Its claims against this build's. Any delta needs the user's
+        /// explicit acceptance.
+        claims: ClaimsComparison,
         latest_version: String,
     },
 }
@@ -750,7 +830,7 @@ pub async fn discover_next_release(
     releases_url: &str,
     installed_version: &str,
     pins: &ReleasePins,
-    expected_claims: &[crate::updates::Claim],
+    expected_claims: &[claims::ExpectedClaim],
 ) -> Result<Discovery, DiscoveryError> {
     discover_next_release_traced(
         fetcher,
@@ -768,7 +848,7 @@ async fn discover_next_release_traced(
     releases_url: &str,
     installed_version: &str,
     pins: &ReleasePins,
-    expected_claims: &[crate::updates::Claim],
+    expected_claims: &[claims::ExpectedClaim],
     tracer: &Tracer,
 ) -> Result<Discovery, DiscoveryError> {
     let latest_bytes = match fetcher.fetch_latest_release_json(releases_url).await {
@@ -854,7 +934,7 @@ async fn discover_next_release_traced(
         }
     }
 
-    let (release, evidence) = verify_chain(
+    let (release, evidence, claims) = verify_chain(
         chain,
         installed_version,
         &pins.update_policy_sha256,
@@ -866,6 +946,7 @@ async fn discover_next_release_traced(
     Ok(Discovery::Next {
         release,
         evidence: Box::new(evidence),
+        claims,
         latest_version,
     })
 }
@@ -879,9 +960,9 @@ async fn verify_chain<
     chain: Vec<Vec<u8>>,
     installed_version: &str,
     policy_sha256: &str,
-    expected_claims: &[crate::updates::Claim],
+    expected_claims: &[claims::ExpectedClaim],
     verify: impl Fn(ReleaseIndex) -> Fut,
-) -> Result<(Box<ReleaseIndex>, ReleaseEvidence), ReleaseCheckError> {
+) -> Result<(Box<ReleaseIndex>, ReleaseEvidence, ClaimsComparison), ReleaseCheckError> {
     let refuse = ReleaseCheckError::Rejected;
     let mut previous_version = installed_version.to_string();
     let mut previous_commit: Option<String> = None;
@@ -921,29 +1002,20 @@ async fn verify_chain<
         let checkpoint = transition.installed_policy_sha256 != policy_sha256;
         // A structural manifest change must also be presented, never hidden
         // inside a skipped release. Existing explicit-acceptance UI handles it.
-        let manifest: serde_json::Value = serde_json::from_slice(&evidence.manifest_bytes)
-            .map_err(|e| refuse(format!("artifact manifest failed to parse: {e}")))?;
-        let changes = crate::updates::compare_claims(
-            expected_claims,
-            &crate::updates::attested_claims(&manifest),
-        );
+        let claims = evidence.compare_claims(expected_claims).map_err(refuse)?;
         if installed_commit.is_none() {
             installed_commit = release
                 .previous_release
                 .as_ref()
                 .map(|p| p.git_commit.clone());
         }
-        if checkpoint
-            || !changes.is_empty()
-            || evidence.summary.has_omissions()
-            || remaining.peek().is_none()
-        {
+        if checkpoint || !claims.deltas.is_empty() || remaining.peek().is_none() {
             if let Some(review) = &mut evidence.summary.review {
                 review.previous_commit = installed_commit;
             }
             evidence.summary.skipped_versions = skipped_versions;
             evidence.summary.checkpoint = checkpoint;
-            return Ok((release, evidence));
+            return Ok((release, evidence, claims));
         }
         previous_version = release.version.clone();
         previous_commit = Some(release.git_commit.clone());
@@ -997,6 +1069,22 @@ pub struct ReleaseEvidence {
     pub ci_identity: String,
     /// Rekor log index of CI's manifest signature.
     pub ci_rekor_log_index: u64,
+}
+
+impl ReleaseEvidence {
+    /// What the release states against what this build expects of one.
+    pub fn compare_claims(
+        &self,
+        expected: &[claims::ExpectedClaim],
+    ) -> Result<ClaimsComparison, String> {
+        let manifest = serde_json::from_slice(&self.manifest_bytes)
+            .map_err(|e| format!("artifact manifest failed to parse: {e}"))?;
+        Ok(ClaimsComparison::new(
+            expected,
+            &manifest,
+            &self.summary.attestations,
+        ))
+    }
 }
 
 /// Verify a gated release: CI's signature over the manifest, bound to the
@@ -1163,11 +1251,8 @@ async fn authenticate_release(
     // ── verify each human attestation (signature + content) ─────────────
     let mut verified_attestations: Vec<VerifiedAttestation> =
         Vec::with_capacity(release.human_attestations.len());
-    let mut inventory = release
-        .release_notes
-        .as_deref()
-        .map(eidola_attestation::trust_shapes::ReleaseContents::new)
-        .transpose()
+    let notes = release.release_notes.as_deref().unwrap_or_default();
+    let mut inventory = eidola_attestation::trust_shapes::ReleaseContents::new(notes)
         .map_err(|e| ReleaseCheckError::Rejected(e.to_string()))?;
     for human in &release.human_attestations {
         let att_label = format!("attestation-{}.json", human.attestant_id);
@@ -1244,11 +1329,9 @@ async fn authenticate_release(
                 verified.attestant_id, verified.fingerprint_hex, verified.rekor_log_index
             ),
         );
-        if let Some(contents) = &mut inventory {
-            contents
-                .record(&human.attestant_id, &attestation_bytes)
-                .map_err(|e| ReleaseCheckError::Rejected(e.to_string()))?;
-        }
+        inventory
+            .record(&human.attestant_id, &attestation_bytes)
+            .map_err(|e| ReleaseCheckError::Rejected(e.to_string()))?;
         verified_attestations.push(verified);
     }
 
@@ -1288,105 +1371,101 @@ async fn authenticate_release(
         ),
     );
 
-    let mut review = None;
-    if let Some(transition) = &release.transition {
-        if inventory != transition.contents {
+    let Some(transition) = &release.transition else {
+        return Err(ReleaseCheckError::Rejected(
+            "release has no authenticated transition".into(),
+        ));
+    };
+    if transition.contents.as_ref() != Some(&inventory) {
+        return Err(ReleaseCheckError::Rejected(
+            "attestation set differs from the signed inventory".into(),
+        ));
+    }
+    if transition.artifact_manifest_sha256 != manifest_sha256_hex {
+        return Err(ReleaseCheckError::Rejected(
+            "release transition names another artifact manifest".into(),
+        ));
+    }
+    let statement = eidola_attestation::update_policy::release_statement(release)
+        .map_err(|e| ReleaseCheckError::Rejected(e.to_string()))?;
+    let mut signers = std::collections::HashSet::new();
+    for reference in release.release_signatures.as_deref().unwrap_or_default() {
+        let bundle = fetcher
+            .fetch_url(&reference.url, "release signature")
+            .await?;
+        let ml_dsa_url = reference
+            .ml_dsa_87_signature_url
+            .as_deref()
+            .ok_or_else(|| {
+                ReleaseCheckError::Rejected("a release signature has no ML-DSA-87 signature".into())
+            })?;
+        let ml_dsa_signature = fetcher
+            .fetch_url(ml_dsa_url, "release ML-DSA-87 signature")
+            .await?;
+        let (signer, _) = human_attestation::verify_signed_blob(
+            &statement,
+            &bundle,
+            &ml_dsa_signature,
+            eidola_attestation::attestant_keys::RELEASE_STATEMENT_CONTEXT,
+            &trust,
+            &pins.trusted_attestants,
+        )?;
+        if !signers.insert(signer.ecdsa_p384_fingerprint()) {
             return Err(ReleaseCheckError::Rejected(
-                "attestation set differs from the signed inventory".into(),
+                "release signatures repeat a signing key".into(),
             ));
-        }
-        if transition.artifact_manifest_sha256 != manifest_sha256_hex {
-            return Err(ReleaseCheckError::Rejected(
-                "release transition names another artifact manifest".into(),
-            ));
-        }
-        let statement = eidola_attestation::update_policy::release_statement(release)
-            .map_err(|e| ReleaseCheckError::Rejected(e.to_string()))?;
-        let mut signers = std::collections::HashSet::new();
-        for reference in release.release_signatures.as_deref().unwrap_or_default() {
-            let bundle = fetcher
-                .fetch_url(&reference.url, "release signature")
-                .await?;
-            let ml_dsa_url = reference
-                .ml_dsa_87_signature_url
-                .as_deref()
-                .ok_or_else(|| {
-                    ReleaseCheckError::Rejected(
-                        "a release signature has no ML-DSA-87 signature".into(),
-                    )
-                })?;
-            let ml_dsa_signature = fetcher
-                .fetch_url(ml_dsa_url, "release ML-DSA-87 signature")
-                .await?;
-            let (signer, _) = human_attestation::verify_signed_blob(
-                &statement,
-                &bundle,
-                &ml_dsa_signature,
-                eidola_attestation::attestant_keys::RELEASE_STATEMENT_CONTEXT,
-                &trust,
-                &pins.trusted_attestants,
-            )?;
-            if !signers.insert(signer.ecdsa_p384_fingerprint()) {
-                return Err(ReleaseCheckError::Rejected(
-                    "release signatures repeat a signing key".into(),
-                ));
-            }
-        }
-        if signers.len() < pins.min_human_attestations as usize {
-            return Err(ReleaseCheckError::Rejected(
-                "release signatures do not meet the installed threshold".into(),
-            ));
-        }
-        if let Some(notes) = &release.release_notes {
-            let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)
-                .map_err(|e| ReleaseCheckError::Rejected(format!("invalid manifest: {e}")))?;
-            let privacy_sha256 = manifest
-                .get("privacy_guarantees_sha256")
-                .and_then(|v| v.as_str())
-                .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-                .ok_or_else(|| {
-                    ReleaseCheckError::Rejected(
-                        "manifest has no valid privacy document digest".into(),
-                    )
-                })?;
-            if verified_attestations
-                .iter()
-                .any(|a| a.privacy_guarantees_doc_sha256 != privacy_sha256)
-            {
-                return Err(ReleaseCheckError::Rejected(
-                    "privacy document digest differs from the manifest".into(),
-                ));
-            }
-            let mut release_signers: Vec<_> = signers.into_iter().collect();
-            release_signers.sort();
-            review = Some(Box::new(crate::updates::ReleaseReview {
-                ci: crate::updates::ManifestSignature {
-                    identity: verified_ci.ci_identity.clone(),
-                    issuer: verified_ci.ci_issuer,
-                    source_commit: verified_ci.source_repository_digest,
-                    environment: verified_ci.runner_environment,
-                    invocation: verified_ci.run_invocation_uri,
-                    rekor_log_index: verified_ci.rekor_log_index,
-                    manifest_sha256: manifest_sha256_hex.clone(),
-                },
-                attestations: verified_attestations.clone(),
-                eligible: pins
-                    .trusted_attestants
-                    .iter()
-                    .map(AttestantKeys::ecdsa_p384_fingerprint)
-                    .collect(),
-                required: pins.min_human_attestations,
-                release_signers,
-                notes: notes.clone(),
-                privacy_sha256: privacy_sha256.to_string(),
-                previous_commit: release
-                    .previous_release
-                    .as_ref()
-                    .map(|p| p.git_commit.clone()),
-                digest: human_attestation::hex_encode(&sha2::Sha256::digest(&statement)),
-            }));
         }
     }
+    if signers.len() < pins.min_human_attestations as usize {
+        return Err(ReleaseCheckError::Rejected(
+            "release signatures do not meet the installed threshold".into(),
+        ));
+    }
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| ReleaseCheckError::Rejected(format!("invalid manifest: {e}")))?;
+    let privacy_sha256 = manifest
+        .get("privacy_guarantees_sha256")
+        .and_then(|v| v.as_str())
+        .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            ReleaseCheckError::Rejected("manifest has no valid privacy document digest".into())
+        })?;
+    if verified_attestations
+        .iter()
+        .any(|a| a.privacy_guarantees_doc_sha256 != privacy_sha256)
+    {
+        return Err(ReleaseCheckError::Rejected(
+            "privacy document digest differs from the manifest".into(),
+        ));
+    }
+    let mut release_signers: Vec<_> = signers.into_iter().collect();
+    release_signers.sort();
+    let review = Box::new(ReleaseReview {
+        ci: ManifestSignature {
+            identity: verified_ci.ci_identity.clone(),
+            issuer: verified_ci.ci_issuer,
+            source_commit: verified_ci.source_repository_digest,
+            environment: verified_ci.runner_environment,
+            invocation: verified_ci.run_invocation_uri,
+            rekor_log_index: verified_ci.rekor_log_index,
+            manifest_sha256: manifest_sha256_hex.clone(),
+        },
+        attestations: verified_attestations.clone(),
+        eligible: pins
+            .trusted_attestants
+            .iter()
+            .map(AttestantKeys::ecdsa_p384_fingerprint)
+            .collect(),
+        required: pins.min_human_attestations,
+        release_signers,
+        notes: notes.to_string(),
+        privacy_sha256: privacy_sha256.to_string(),
+        previous_commit: release
+            .previous_release
+            .as_ref()
+            .map(|p| p.git_commit.clone()),
+        digest: human_attestation::hex_encode(&sha2::Sha256::digest(&statement)),
+    });
 
     // Turning "manifest authentic" into "downloaded bytes authentic" is
     // [`install::stage`]'s job, not this function's: it hashes each
@@ -1397,7 +1476,7 @@ async fn authenticate_release(
 
     Ok(ReleaseEvidence {
         summary: ReleaseSummary {
-            review,
+            review: Some(review),
             skipped_versions: Vec::new(),
             checkpoint: false,
             version: release.version.clone(),
@@ -1446,60 +1525,23 @@ fn parse_and_gate_release(
     }
 }
 
-/// The schema a release document *declares* is the shape it is held to.
-///
-/// Both directions matter, and for the same reason a manifest is held to
-/// its own declared schema (`releases/README.md`, and `crate::updates`):
-/// a rotation ships acceptance one release before emission, so between
-/// those releases this client reads the old shape and the new one as
-/// equally authentic — but a document that declares the old version while
-/// carrying the new fields, or declares the new one and omits what it
-/// promises, is not a shape either release ever produced. Tolerating
-/// either would make the version number decorative.
+/// What a release document of the accepted schema has to carry: where to
+/// download its artifacts, its signed transition with the notes and
+/// inventory that covers, and both halves of every signature.
 ///
 /// Public for the release tooling, which holds a `release.json` to this
 /// before publishing the first release of a chain, the one [`gate_release`]
 /// has no installed version to gate against.
 pub fn check_schema_shape(release: &ReleaseIndex) -> Result<(), AppError> {
-    const ARTIFACT_INDEX_SINCE: u32 = 2;
-    const CHAINED_SINCE: u32 = 3;
-    const POST_QUANTUM_SINCE: u32 = 4;
-    const APPLE_HASHES_SINCE: u32 = 5;
-
     let refuse = |message: String| AppError::Update { message };
 
-    if release.schema_version < ARTIFACT_INDEX_SINCE {
-        if release.artifacts.is_some() {
-            return Err(refuse(format!(
-                "release.json declares schema_version `{}` but carries an `artifacts` \
-                 index, which releases record only from schema {ARTIFACT_INDEX_SINCE} on",
-                release.schema_version,
-            )));
-        }
-        if release.apple_signature_bundle.is_some() {
-            return Err(refuse(format!(
-                "release.json declares schema_version `{}` but carries \
-                 `apple_signature_bundle`, which releases record only from schema \
-                 {ARTIFACT_INDEX_SINCE} on",
-                release.schema_version,
-            )));
-        }
-    } else if release.artifacts.is_none() {
-        // The Apple entries stay optional: a release with no signed macOS
-        // app publishes none.
-        return Err(refuse(format!(
-            "release.json declares schema_version `{}` but carries no `artifacts` \
-             index, which every release from schema {ARTIFACT_INDEX_SINCE} on records",
-            release.schema_version,
-        )));
+    if release.artifacts.is_none() {
+        return Err(refuse(
+            "release.json carries no `artifacts` index".to_string(),
+        ));
     }
-    if release.schema_version < APPLE_HASHES_SINCE && release.apple_shipped_artifact.is_some() {
-        return Err(refuse(format!(
-            "release.json declares schema_version `{}` but carries `apple_shipped_artifact`, \
-             which releases record only from schema {APPLE_HASHES_SINCE} on",
-            release.schema_version,
-        )));
-    }
+    // The Apple entries are optional: a release with no signed macOS app
+    // publishes none.
     for (name, entry) in [
         ("apple_signature_bundle", &release.apple_signature_bundle),
         ("apple_shipped_artifact", &release.apple_shipped_artifact),
@@ -1517,36 +1559,28 @@ pub fn check_schema_shape(release: &ReleaseIndex) -> Result<(), AppError> {
         }
     }
 
-    let chained = release.schema_version >= CHAINED_SINCE;
-    if chained != release.transition.is_some() || chained != release.release_signatures.is_some() {
-        return Err(refuse(format!(
-            "release transition and signatures must be present exactly from schema {CHAINED_SINCE}"
-        )));
-    }
-    // Each signer's detached ML-DSA-87 signature, beside every P-384 bundle.
-    let post_quantum = release.schema_version >= POST_QUANTUM_SINCE;
-    let attestation_urls = release
+    let Some(release_signatures) = &release.release_signatures else {
+        return Err(refuse(
+            "release.json carries no `release_signatures`".to_string(),
+        ));
+    };
+    if release
         .human_attestations
         .iter()
-        .map(|a| a.ml_dsa_87_signature_url.is_some());
-    let statement_urls = release
-        .release_signatures
-        .iter()
-        .flatten()
-        .map(|r| r.ml_dsa_87_signature_url.is_some());
-    if attestation_urls
-        .chain(statement_urls)
-        .any(|has| has != post_quantum)
+        .map(|a| &a.ml_dsa_87_signature_url)
+        .chain(
+            release_signatures
+                .iter()
+                .map(|r| &r.ml_dsa_87_signature_url),
+        )
+        .any(Option::is_none)
     {
-        return Err(refuse(format!(
-            "every signature carries an ML-DSA-87 signature exactly from schema \
-             {POST_QUANTUM_SINCE}"
-        )));
+        return Err(refuse(
+            "release.json lists a signature without its ML-DSA-87 signature".to_string(),
+        ));
     }
-    if chained {
-        eidola_attestation::update_policy::release_statement(release)
-            .map_err(|e| refuse(e.to_string()))?;
-    }
+    eidola_attestation::update_policy::release_statement(release)
+        .map_err(|e| refuse(e.to_string()))?;
 
     Ok(())
 }
@@ -1676,7 +1710,6 @@ async fn fetch_url_network_with(
     max_bytes: u64,
     stall: std::time::Duration,
 ) -> Result<Vec<u8>, FetchFailure> {
-    use crate::updates::CheckFailure;
     use futures_util::StreamExt;
 
     // Connecting is bounded on the client and each body read is bounded
@@ -1812,11 +1845,13 @@ mod tests {
             }
             None => String::new(),
         };
-        let schema = 5;
         let hash = "a".repeat(64);
+        let notes = "Notes.";
+        let notes_hash = human_attestation::hex_encode(&sha2::Sha256::digest(notes));
         format!(
             r#"{{
-                "schema_version": {schema},
+                "schema_version": 6,
+                "release_notes": "{notes}",
                 "version": "{version}",
                 "git_commit": "9c3a000000000000000000000000000000000001",
                 "git_tag": "v{version}",
@@ -1836,7 +1871,8 @@ mod tests {
                 "transition": {{
                     "artifact_manifest_sha256": "{hash}",
                     "required_policy_sha256": "{hash}",
-                    "installed_policy_sha256": "{hash}"
+                    "installed_policy_sha256": "{hash}",
+                    "contents": {{"notes_sha256": "{notes_hash}", "attestations": {{}}}}
                 }},
                 "release_signatures": [{{
                     "url": "https://example/r.bundle.json",
@@ -1866,7 +1902,7 @@ mod tests {
     /// much as a newer one's.
     #[test]
     fn a_release_of_another_schema_is_refused_by_its_declared_schema() {
-        for schema in [4, 7] {
+        for schema in [5, 7] {
             let mut value: serde_json::Value = serde_json::from_slice(&release_json(
                 "1.1.0",
                 Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
@@ -2138,127 +2174,48 @@ mod tests {
         }
     }
 
-    /// Both halves of the artifact-index rotation, on the shape a release
-    /// declares rather than on the shape this build would prefer.
-    ///
-    /// Between the release that accepts schema 2 and the release that
-    /// emits it, both shapes are authentic — but a document that declares
-    /// one and carries the other is neither, and reading it as whichever
-    /// it resembles would make the version number decorative.
-    mod artifact_index_rotation {
-        use super::*;
-
-        fn release(schema: u32, extra: &str) -> Vec<u8> {
-            format!(
-                r#"{{
-                    "schema_version": {schema},
-                    "version": "1.1.0",
-                    "git_commit": "9c3a000000000000000000000000000000000001",
-                    "git_tag": "v1.1.0",
-                    "previous_release": {{"version": "1.0.0", "git_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
-                    "released_at": "2026-05-26T17:00:00Z",
-                    "artifact_manifest": {{"url":"x","sigstore_bundle_url":"x"}},
-                    "human_attestations": [{{"attestant_id":"x","url":"x","bundle_url":"x"}}]
-                    {extra}
-                }}"#
-            )
-            .into_bytes()
+    /// Every part of the one accepted shape is mandatory, except the Apple
+    /// entries: a release with no signed macOS app publishes none.
+    #[test]
+    fn a_release_missing_any_part_of_its_shape_is_refused() {
+        let whole: serde_json::Value =
+            serde_json::from_slice(&release_json("1.1.0", Some(&"a".repeat(40)))).unwrap();
+        let shape = |value: &serde_json::Value| {
+            check_schema_shape(&serde_json::from_value(value.clone()).unwrap())
+        };
+        shape(&whole).unwrap();
+        for pointer in [
+            "/artifacts",
+            "/release_notes",
+            "/transition",
+            "/transition/contents",
+            "/release_signatures",
+            "/release_signatures/0/ml_dsa_87_signature_url",
+            "/human_attestations/0/ml_dsa_87_signature_url",
+        ] {
+            let mut value = whole.clone();
+            let (parent, member) = pointer.rsplit_once('/').unwrap();
+            value
+                .pointer_mut(parent)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove(member)
+                .unwrap();
+            assert!(shape(&value).is_err(), "accepted without {pointer}");
         }
 
-        /// The shape rules alone: this build supports none of these
-        /// schemas, so the gate refuses them before their shape is read.
-        fn shape(bytes: &[u8]) -> Result<ReleaseIndex, AppError> {
-            let release: ReleaseIndex = serde_json::from_slice(bytes).unwrap();
-            check_schema_shape(&release).map(|()| release)
-        }
-
-        const INDEX: &str = r#", "artifacts": {"eidola-gui-macos-universal-zip": {"url": "https://example.com/p.zip"}}"#;
-
-        #[test]
-        fn schema_1_without_an_index_is_the_shape_releases_emit_today() {
-            let release =
-                shape(&release(1, "")).expect("today's emitted shape must keep verifying");
-            assert!(release.artifacts.is_none());
-        }
-
-        #[test]
-        fn schema_2_with_an_index_is_accepted_before_anything_emits_it() {
-            let release = shape(&release(2, INDEX))
-                .expect("the shape the next rotation emits must already verify");
-            assert_eq!(release.artifacts.unwrap().len(), 1);
-        }
-
-        #[test]
-        fn schema_1_carrying_an_index_is_refused() {
-            let err = shape(&release(1, INDEX)).unwrap_err();
-            let msg = format!("{err}");
-            assert!(msg.contains("only from schema 2 on"), "got: {msg}");
-        }
-
-        #[test]
-        fn schema_2_without_an_index_is_refused() {
-            let err = shape(&release(2, "")).unwrap_err();
-            let msg = format!("{err}");
-            assert!(msg.contains("carries no `artifacts`"), "got: {msg}");
-        }
-
-        #[test]
-        fn schema_1_carrying_signature_material_is_refused() {
-            let extra = format!(
-                r#", "apple_signature_bundle": {{"url": "https://example.com/s.zip", "sha256": "{}"}}"#,
-                "a".repeat(64)
-            );
-            let err = shape(&release(1, &extra)).unwrap_err();
-            let msg = format!("{err}");
-            assert!(msg.contains("apple_signature_bundle"), "got: {msg}");
-        }
-
-        #[test]
-        fn schema_2_may_omit_signature_material() {
-            // A release with no signed macOS installable publishes none;
-            // that is an absence, not an omission.
-            shape(&release(2, INDEX)).expect("a release without an envelope must still verify");
-        }
-
-        /// The signed-zip entry and the hashes beside both Apple entries
-        /// belong to schema 5; a hash that is not a SHA-256 is refused
-        /// rather than compared.
-        #[test]
-        fn the_apple_entries_carry_a_sha256_from_schema_5() {
-            let entries = |hash: &str| {
-                format!(
-                    r#"{INDEX}, "apple_signature_bundle": {{"url": "b", "sha256": "{hash}"}},
-                    "apple_shipped_artifact": {{"url": "s", "sha256": "{hash}"}}"#
-                )
-            };
-            let unchained = |release: &mut ReleaseIndex| {
-                release.transition = None;
-                release.release_signatures = None;
-            };
-            let mut five: ReleaseIndex =
-                serde_json::from_slice(&release(5, &entries(&"a".repeat(64)))).unwrap();
-            unchained(&mut five);
-            // Only the chain rules object to this unchained document.
-            let err = check_schema_shape(&five).unwrap_err();
-            assert!(err.to_string().contains("transition"), "got: {err}");
-
-            let mut two: ReleaseIndex =
-                serde_json::from_slice(&release(2, &entries(&"a".repeat(64)))).unwrap();
-            unchained(&mut two);
-            let err = check_schema_shape(&two).unwrap_err();
-            assert!(
-                err.to_string().contains("apple_shipped_artifact"),
-                "got: {err}"
-            );
-
+        for entry in ["apple_signature_bundle", "apple_shipped_artifact"] {
+            let mut value = whole.clone();
+            value[entry] = serde_json::json!({"url": "b", "sha256": "a".repeat(64)});
+            shape(&value).unwrap();
             for bad in [
                 "A".repeat(64),
                 "a".repeat(63),
                 format!("sha256:{}", "a".repeat(57)),
             ] {
-                let release: ReleaseIndex =
-                    serde_json::from_slice(&release(5, &entries(&bad))).unwrap();
-                let err = check_schema_shape(&release).unwrap_err();
+                value[entry]["sha256"] = bad.clone().into();
+                let err = shape(&value).unwrap_err();
                 assert!(err.to_string().contains("lowercase hex"), "{bad}: {err}");
             }
         }
@@ -2306,7 +2263,7 @@ mod tests {
     fn release_index_deserializes_minimal_form() {
         let bytes = release_json("0.5.0", None);
         let parsed: ReleaseIndex = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(parsed.schema_version, 5);
+        assert_eq!(parsed.schema_version, 6);
         assert_eq!(parsed.version, "0.5.0");
         assert!(parsed.previous_release.is_none());
         assert_eq!(parsed.human_attestations.len(), 1);

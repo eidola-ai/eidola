@@ -2336,7 +2336,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             };
             let opts = eidola_app_core::updater::VerifyOptions { verbose };
             let summary =
-                eidola_app_core::updater::check_for_update_with(&fetcher, opts, &installed_version)
+                eidola_app_core::updater::check_for_update(&fetcher, opts, &installed_version)
                     .await?;
 
             match summary {

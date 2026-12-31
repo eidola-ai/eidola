@@ -2,10 +2,9 @@
 //! annotation layer that feeds both the AccessKit tree and the UI driver
 //! (`examples/driver.rs`).
 //!
-//! Probes record during prepaint into a process-global registry, and the
-//! enabled flag is process-global too, so these tests serialize on a local
-//! mutex: parallel libtest threads would otherwise collide on window ids
-//! (each `TestAppContext` numbers its windows from zero) and on the flag.
+//! Probes record during prepaint into a process-global registry, so these
+//! tests serialize on a local mutex: parallel libtest threads would otherwise
+//! collide on window ids (each `TestAppContext` numbers its windows from zero).
 //! This file is its own test binary, so the lock never blocks other suites.
 
 use std::sync::{Mutex, MutexGuard};
@@ -14,7 +13,10 @@ use std::sync::{Mutex, MutexGuard};
 mod a11y;
 #[path = "support/backing.rs"]
 mod backing;
+#[path = "support/fixtures.rs"]
+mod fixtures;
 use backing::Backing;
+use fixtures::{network_backends_fixture, stub_stores};
 
 use eidola_app_core::error::AppError;
 use eidola_app_core::{
@@ -31,7 +33,7 @@ use eidola_gui::onboarding::{OnboardingView, Slide};
 use eidola_gui::probe;
 use eidola_gui::record::{RecordSection, RecordView};
 use eidola_gui::space_view::SpaceView;
-use eidola_gui::stores::{Stores, StoresStub};
+use eidola_gui::stores::Stores;
 use eidola_gui::templates_settings::TemplatesSettingsView;
 use eidola_gui::wallet::WalletView;
 use eidola_gui::window_input::WindowInput;
@@ -1038,7 +1040,7 @@ fn outstanding_terms_are_announced_with_the_documents_to_accept(cx: &mut TestApp
 
     cx.update(|cx| {
         account.update(cx, |s, cx| {
-            s.set_balances(
+            s.set_balances_for_test(
                 eidola_app_core::EIDOLA_BACKEND_ID,
                 BalancesResult {
                     available: 4_200_000,
@@ -1152,7 +1154,7 @@ fn upcoming_terms_are_a_note_with_the_date_and_the_same_control(cx: &mut TestApp
     );
 
     account.update(cx, |s, cx| {
-        s.set_balances(
+        s.set_balances_for_test(
             eidola_app_core::EIDOLA_BACKEND_ID,
             balances_with_terms(
                 &["privacy_policy"],
@@ -1174,7 +1176,7 @@ fn upcoming_terms_are_a_note_with_the_date_and_the_same_control(cx: &mut TestApp
     // Named by a background read, whose documents nothing has asked for: the
     // note stands alone, and offers nothing to agree to.
     account.update(cx, |s, cx| {
-        s.set_balances(
+        s.set_balances_for_test(
             eidola_app_core::EIDOLA_BACKEND_ID,
             balances_with_terms(&[], &[("terms_of_service", 5, "2027-01-15")]),
             cx,
@@ -1612,14 +1614,6 @@ fn draw(cx: &mut TestAppContext, window: AnyWindowHandle) {
     cx.update_window(window, |_, window, _| window.refresh())
         .unwrap();
     cx.run_until_parked();
-}
-
-fn stub_stores(cx: &mut TestAppContext, setup: impl FnOnce(&mut StoresStub)) -> Stores {
-    cx.update(|cx| {
-        let mut fixture = StoresStub::default();
-        setup(&mut fixture);
-        Stores::stub_with(fixture, cx)
-    })
 }
 
 fn probe_config_state() -> ConfigState {
@@ -4692,7 +4686,7 @@ fn a_late_answer_for_the_previous_gateway_never_lands_on_the_account_pane(cx: &m
     // The seeded gateway's balance lands after the switch.
     cx.update(|cx| {
         stores.account.update(cx, |s, cx| {
-            s.set_balances(
+            s.set_balances_for_test(
                 eidola_app_core::EIDOLA_BACKEND_ID,
                 BalancesResult {
                     available: 9_999_999,
@@ -13465,50 +13459,6 @@ fn a_declined_install_offers_the_terminal_command_in_the_readers_language(cx: &m
 // ---------------------------------------------------------------------------
 // Settings ▸ Network, and each backend's own transport in Settings ▸ Backends
 // ---------------------------------------------------------------------------
-
-/// The registry the Network scenes share: the Eidola service following the
-/// default, one OpenAI-compatible server with a setting of its own, and the
-/// on-device engine (which offers no choice).
-fn network_backends_fixture() -> Vec<eidola_app_core::BackendInfo> {
-    use eidola_app_core::{BackendInfo, BackendKind, BackendTransport, TransportSetting};
-    let row = |id: &str, kind, name: &str, url: Option<&str>, transport| BackendInfo {
-        id: id.into(),
-        kind,
-        role: (kind == eidola_app_core::BackendKind::Eidola)
-            .then_some(eidola_app_core::EidolaRole::Gateway),
-        display_name: name.into(),
-        enabled: true,
-        base_url: url.map(Into::into),
-        has_api_key: false,
-        model_overrides: None,
-        transport,
-        resolved_transport: BackendTransport::Direct,
-        created_at: 0,
-    };
-    vec![
-        row(
-            "eidola",
-            BackendKind::Eidola,
-            "Eidola",
-            None,
-            TransportSetting::Default,
-        ),
-        row(
-            "local",
-            BackendKind::Local,
-            "Local",
-            None,
-            TransportSetting::DIRECT,
-        ),
-        row(
-            "my-server",
-            BackendKind::OpenAi,
-            "My server",
-            Some("https://llm.example.com/v1"),
-            TransportSetting::DIRECT,
-        ),
-    ]
-}
 
 fn socks_row(host: &str, username: Option<&str>, mullvad: bool) -> eidola_app_core::SocksProxyInfo {
     eidola_app_core::SocksProxyInfo {

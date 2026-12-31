@@ -54,7 +54,7 @@ pub fn refresh_balances(&mut self, cx: &mut Context<Self>) {
 - **Slots:** `Option<Task<()>>` (supersede/debounce/throttle), `HashMap<K, Task<()>>` (keyed), `VecDeque<Op>` + runner (ordered).
 - **Separate refresh & mutation slots:** Mutations cancel any in-flight refresh (owning an unconditional reload on every exit) and defer bus refreshes until the last mutation settles.
 - **Resolve both arms:** Run post-mutation re-lists through `Loadable::resolve` (`stores::settle_mutation`) on `Ok` and `Err` so failures never strand `Loading`.
-- **Keyed slots & chaining:** Key task and `op_error` slots per control/item. Same-key writes **chain** (successor awaits predecessor; generation settles only newest) because dropping a `Task` does not abort `bridge`. Duplicate doors make pending re-entry a no-op.
+- **Keyed slots & chaining:** Key task and `op_error` slots per control/item. Same-key writes **chain** (successor awaits predecessor; only the newest reports) because dropping a `Task` does not abort `bridge`: use `stores::write_queue::WriteQueue`, which documents the rules. Duplicate doors make pending re-entry a no-op.
 - **Optimistic-edit rollback:** Controls deriving their next value from cached state advance it on send:
   - Issue the resolving read only **after** the last write settles.
   - Use `WriteVerdict` (applied / already-so / refused); only **refused** writes roll back, before the resolving read.

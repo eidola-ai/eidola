@@ -619,36 +619,13 @@ mod tests {
     }
 
     #[test]
-    fn a_schema_6_manifest_reads_like_any_other() {
-        // The tool reads a manifest by artifact key and is indifferent to
-        // the rows it does not ask about, so the mobile rows schema 6 adds
-        // (one of a type of its own, with a nested listing) change nothing
-        // it does. The same accepted fixture the determinism gate and the
-        // client both read.
-        let manifest =
-            include_bytes!("../../../scripts/fixtures/manifest-determinism/good-schema-6.json");
-        assert_eq!(
-            manifest_recorded_sha256(manifest, MACOS_UNSIGNED_ZIP_KEY).unwrap(),
-            None
-        );
-        assert_eq!(
-            manifest_recorded_sha256(manifest, "eidola-mobile-android-apk").unwrap(),
-            Some("8".repeat(64))
-        );
-        assert_eq!(
-            manifest_recorded_sha256(manifest, "eidola-mobile-bundle").unwrap(),
-            Some("7".repeat(64))
-        );
-    }
-
-    #[test]
-    fn the_emitter_s_schema_6_manifest_records_what_publish_reads() {
-        // What `scripts/artifact-manifest.sh` composes once it emits schema
-        // 6 (`scripts/test-manifest-schema-flip.sh` holds this file to the
+    fn the_emitter_s_manifest_records_what_publish_reads() {
+        // What `scripts/artifact-manifest.sh` composes
+        // (`scripts/test-manifest-composition.sh` holds this file to the
         // bytes its producers write): the unsigned macOS zip the signed app
         // is reconstructed from is recorded, and so is the unsigned APK.
         let manifest = include_bytes!(
-            "../../../scripts/fixtures/manifest-determinism/good-schema-6-emitted.json"
+            "../../../scripts/fixtures/manifest-determinism/good-schema-7-emitted.json"
         );
         assert_eq!(
             manifest_recorded_sha256(manifest, MACOS_UNSIGNED_ZIP_KEY).unwrap(),
@@ -656,7 +633,7 @@ mod tests {
         );
         let apk = manifest_recorded_sha256(manifest, "eidola-mobile-android-apk")
             .unwrap()
-            .expect("schema 6 records the unsigned APK");
+            .expect("the manifest records the unsigned APK");
         assert_eq!(apk.len(), 64);
         assert!(
             manifest_recorded_sha256(manifest, "eidola-mobile-bundle")

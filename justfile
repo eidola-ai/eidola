@@ -34,7 +34,7 @@ dev-test:
 
 # Check local orchestration, checkpoint verification and Compose without starting services.
 test-dev:
-    python3 scripts/test-dev.py
+    python3 -I scripts/test-dev.py
     ./scripts/test-weights-hash.sh
     docker compose --profile '*' config --quiet
 
@@ -337,24 +337,7 @@ check:
     rumdl check .
     cargo-deny check licenses bans sources
     cargo-deny --manifest-path crates/devtools/Cargo.toml check licenses sources
-    ./scripts/check-manifest-determinism.sh
-    python3 -I scripts/check-server-crate-versions.py
-    ./scripts/test-workspace-version.sh
-    ./scripts/check-rust-toolchain.sh
-    ./scripts/test-check-rust-toolchain.sh
-    python3 -I scripts/check-containerfile-fetch.py
-    python3 -I scripts/check-containerfile-fetch.py --self-test
-    ./scripts/test-require-needs-success.sh
-    ./scripts/artifact-manifest.sh check-complete
-    ./scripts/test-release-assets.sh
-    python3 -I scripts/test-release-notes.py
-    python3 -I .github/scripts/test-promotion-review.py
-    ./scripts/test-manifest-schema-flip.sh
-    python3 -I scripts/test-manifest-client-jobs.py
-    ./scripts/test-check-signing-identity.sh
-    ./scripts/test-weights-hash.sh
-    python3 -I scripts/test-monitor-rekor.py
-    ./scripts/test-platform-endorsements-drift.sh
+    ./scripts/check-scripts.sh
 
 # Apply auto-fixable markdown formatting via rumdl
 format:
@@ -451,7 +434,7 @@ update-openapi:
 # the .icns needs iconutil; Assets.car needs actool + ictool). See
 # brand/AGENTS.md.
 update-brand:
-    python3 brand/generate.py
+    python3 -I brand/generate.py
 
 # Re-run the Apple detached-signature round-trip checks (macOS only) against
 # a built universal .app: ad-hoc signing determinism, detach -> apply byte
@@ -529,12 +512,11 @@ release-sign-macos tag *args:
 
 # --- CI / Release ---
 
-# Assert no key-dependent value can reach artifact-manifest.json: the
-# per-type field allow-list, the signing-material key deny-list, and the
-# job-graph rule that keeps signing out of the manifest's inputs. Runs the
-# bad fixtures too, so the check is proven to still bite.
+# Hold artifact-manifest.json to values anyone can regenerate without a key:
+# the per-type field allow-list and the signing-material key deny-list. Runs
+# its fixtures too, so the check is proven to still bite.
 check-manifest-determinism:
-    ./scripts/check-manifest-determinism.sh
+    python3 -I scripts/check-manifest-determinism.py
 
 # Pack a directory tree into the macOS shipping container, byte for byte —
 # the re-zip half of forward verification, for the tree `just verify-apple`
@@ -556,10 +538,10 @@ test-release-assets:
     ./scripts/test-release-assets.sh
     ./scripts/test-weights-hash.sh
 
-# Run the next manifest schema's emit side over fixtures, with the emitted
-# schema flipped in a copy of the script; --update rewrites its fixture.
-test-manifest-schema-flip *args:
-    ./scripts/test-manifest-schema-flip.sh {{args}}
+# Compose a manifest from fixtures with the generator's own producers;
+# --update rewrites the committed result.
+test-manifest-composition *args:
+    ./scripts/test-manifest-composition.sh {{args}}
 
 # Compute enclave measurements from deploy/gateway/tinfoil-config.yml and CVM artifacts
 measure:

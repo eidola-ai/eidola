@@ -1,9 +1,7 @@
 # About (Spanish). See the English source for what each message is.
 about-title = Acerca de
 about-name = Eidola
-about-purpose-lead = Una página tranquila para pensar con una máquina: privada por construcción, no por política.
 about-purpose-attestation = Cada solicitud se ejecuta dentro de enclaves sellados y atestiguados por hardware, y esta app verifica la evidencia criptográfica antes de que una sola palabra salga de tu teléfono.
-about-app-version = Versión
 about-section-shell = El shell
 about-shell-reports = El shell nativo que rodea esta app la sirve y dice qué paquete sirvió. Estas son sus palabras, no las de esta app.
 about-shell = Shell

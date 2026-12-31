@@ -141,12 +141,9 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY .cargo/config.toml ./.cargo/config.toml
 COPY --parents crates/*/Cargo.toml ./
 
-RUN find . -name Cargo.toml -not -path ./Cargo.toml | while read -r manifest; do \
-      dir="$(dirname "$manifest")/src"; mkdir -p "$dir"; \
-      touch "$dir/lib.rs"; \
-      if grep -q '^\[\[bin\]\]' "$manifest"; then echo 'fn main(){}' > "$dir/main.rs"; fi; \
-      if grep -Eq '^\[(.+\.)?build-dependencies[].]' "$manifest"; then echo 'fn main(){}' > "$(dirname "$manifest")/build.rs"; fi; \
-    done
+# Stub sources, so cargo resolves the workspace from its manifests alone.
+COPY --chmod=0755 oci/stub-workspace.sh /usr/local/bin/stub-workspace
+RUN stub-workspace
 
 # Crates through the build-input mirror when CRATES names it
 # (oci/cargo-fetch.sh, copied in by the std stage).

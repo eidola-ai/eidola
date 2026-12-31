@@ -30,7 +30,8 @@ use eidola_app_core::changes::{Change, ChangeOrigin};
 use eidola_app_core::{AppCore, SpaceMessage};
 use gpui::{AppContext, TestAppContext};
 
-use eidola_gui::stores::proxy::{Landing, ProxyOp, SettingsEdit};
+use eidola_gui::stores::proxy::{ProxyOp, SettingsEdit};
+use eidola_gui::stores::write_queue::Landing;
 use eidola_gui::stores::{self, SpacesStore, Stores};
 
 /// A real `AppCore` over tempdirs with an unreachable base URL. Its async
@@ -52,7 +53,10 @@ fn test_core() -> (Arc<AppCore>, tempfile::TempDir) {
 
 #[path = "support/backing.rs"]
 mod backing;
+#[path = "support/fixtures.rs"]
+mod fixtures;
 use backing::Backing;
+use fixtures::wait_until;
 
 fn backed_stores(cx: &mut TestAppContext) -> (Stores, Backing) {
     // Declare the real tokio runtime to the test scheduler (see module docs).
@@ -482,6 +486,80 @@ fn refresh_supersede_cancels_predecessor(cx: &mut TestAppContext) {
     });
 }
 
+/// What the config store shows of the database is read and written off the UI
+/// thread: asking for either comes back before the answer does, and the answer
+/// lands by itself.
+#[gpui::test]
+fn the_config_projection_is_read_and_written_off_the_ui_thread(cx: &mut TestAppContext) {
+    const GATEWAY: &str = eidola_app_core::EIDOLA_BACKEND_ID;
+    let (stores, backing) = backed_stores(cx);
+    let core = &backing.core;
+    let shown = |cx: &mut TestAppContext| {
+        stores.config.read_with(cx, |c, _| {
+            c.eidola_trust(GATEWAY).map(|t| t.base_url.clone())
+        })
+    };
+    let first = shown(cx);
+    assert!(first.is_some(), "read once before there is a window");
+
+    let elsewhere = "https://elsewhere.example".to_string();
+    core.runtime()
+        .block_on(core.set_base_url(GATEWAY, elsewhere.clone()))
+        .expect("write");
+    let at_once = stores.config.update(cx, |c, cx| {
+        c.refresh(cx);
+        c.eidola_trust(GATEWAY).map(|t| t.base_url.clone())
+    });
+    assert_eq!(at_once, first, "the read did not hold the UI thread");
+    wait_until(cx, "the read to land", |cx| {
+        shown(cx) == Some(elsewhere.clone())
+    });
+
+    let here = "https://here.example".to_string();
+    let (saved, writing, at_once) = stores.config.update(cx, |c, cx| {
+        let saved = c.set_base_url(GATEWAY, here.clone(), cx);
+        let at_once = c.eidola_trust(GATEWAY).map(|t| t.base_url.clone());
+        (saved, c.writing(), at_once)
+    });
+    assert!(writing);
+    assert_eq!(at_once, Some(elsewhere), "nor did the write");
+    wait_until(cx, "the write to land", |cx| {
+        shown(cx) == Some(here.clone())
+    });
+    assert_eq!(cx.foreground_executor.block_test(saved), Ok(true));
+}
+
+/// A refused write that a later one on the same control has replaced reports
+/// nothing: the reader is waiting on the newer outcome.
+#[gpui::test]
+fn a_replaced_gateway_write_does_not_report_its_refusal(cx: &mut TestAppContext) {
+    const GATEWAY: &str = eidola_app_core::EIDOLA_BACKEND_ID;
+    let (stores, _backing) = backed_stores(cx);
+    let here = "https://here.example".to_string();
+    let (refused, saved) = stores.config.update(cx, |c, cx| {
+        (
+            c.set_base_url(GATEWAY, "not a url".into(), cx),
+            c.set_base_url(GATEWAY, here.clone(), cx),
+        )
+    });
+    wait_until(cx, "both writes to land", |cx| {
+        stores.config.read_with(cx, |c, _| !c.writing())
+    });
+    assert_eq!(cx.foreground_executor.block_test(refused), Ok(false));
+    assert_eq!(cx.foreground_executor.block_test(saved), Ok(true));
+    assert!(stores.config.read_with(cx, |c, _| c.error().is_none()));
+
+    // The last one on its control does report, whatever else was written.
+    stores.config.update(cx, |c, cx| {
+        drop(c.set_base_url(GATEWAY, "not a url".into(), cx));
+        drop(c.revert_trusted_measurements(GATEWAY, cx));
+    });
+    wait_until(cx, "both writes to land", |cx| {
+        stores.config.read_with(cx, |c, _| !c.writing())
+    });
+    assert!(stores.config.read_with(cx, |c, _| c.error().is_some()));
+}
+
 /// The circadian appearance settings are synchronous config writes: the
 /// `ConfigStore` writes through `AppCore` (persisting `config.toml`) and
 /// re-reads the snapshot in the same update — no task, no bus round-trip
@@ -681,29 +759,6 @@ fn template_router_write_survives_a_refresh_landing_mid_op(cx: &mut TestAppConte
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-}
-
-/// Poll `run_until_parked` until `pred` holds — a write-then-relist round-trips
-/// through the tokio runtime, which `run_until_parked` alone can return before.
-///
-/// The predicate must observe the **gpui** side of that round-trip when the
-/// next step is a store call that depends on it. `backed_stores` allows
-/// parking, so a `block_on` of the core can see the durable write while the
-/// store's continuation is still queued. The reopen-before-verdict
-/// regression is the one that caught that window.
-fn wait_until(
-    cx: &mut TestAppContext,
-    what: &str,
-    mut pred: impl FnMut(&mut TestAppContext) -> bool,
-) {
-    for _ in 0..400 {
-        cx.run_until_parked();
-        if pred(cx) {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    panic!("timed out waiting until {what}");
 }
 
 /// **A bus-driven refresh must not cancel a mutation's completion.** Both
@@ -2554,7 +2609,7 @@ fn an_identity_switch_drops_the_previous_accounts_subscription(cx: &mut TestAppC
     });
 
     stores.account.update(cx, |s, cx| {
-        s.account_identity_changed(eidola_app_core::EIDOLA_BACKEND_ID, cx)
+        s.account_identity_changed(eidola_app_core::EIDOLA_BACKEND_ID, None, cx)
     });
 
     stores.account.read_with(cx, |s, _| {
@@ -2570,6 +2625,99 @@ fn an_identity_switch_drops_the_previous_accounts_subscription(cx: &mut TestAppC
             "and the new account's standing must already be on its way"
         );
     });
+}
+
+/// Seat what a surface would have read for the seeded gateway's account.
+fn seat_account_standing(stores: &Stores, cx: &mut TestAppContext) {
+    use eidola_app_core::{BalancesResult, SubscriptionInfo, SubscriptionState};
+    use eidola_gui::loadable::Loadable;
+
+    let backend = eidola_app_core::EIDOLA_BACKEND_ID;
+    stores.account.update(cx, |s, cx| {
+        s.set_balances_for_test(
+            backend,
+            BalancesResult {
+                available: 5,
+                pools: Vec::new(),
+                terms_outstanding: Vec::new(),
+                terms_upcoming: Vec::new(),
+            },
+            cx,
+        );
+        s.set_subscription_for_test(
+            backend,
+            Loadable::loaded(SubscriptionInfo {
+                state: SubscriptionState::Active,
+                status: Some("active".into()),
+                current_period_end: None,
+            }),
+            cx,
+        );
+    });
+}
+
+/// Whether the seeded gateway's cells hold a balance and a subscription.
+fn account_standing(stores: &Stores, cx: &mut TestAppContext) -> (bool, bool) {
+    let backend = eidola_app_core::EIDOLA_BACKEND_ID;
+    stores.account.read_with(cx, |s, _| {
+        (
+            s.balances(backend).has_value(),
+            s.subscription(backend).has_value(),
+        )
+    })
+}
+
+/// **Credentials changed from outside this store take the last account's
+/// balance and subscription with them** — a reset the command line asked this
+/// process for, say. Another setting changing leaves them alone.
+#[gpui::test]
+fn an_account_changed_elsewhere_drops_what_described_the_last_one(cx: &mut TestAppContext) {
+    let (stores, _backing) = backed_stores(cx);
+    let backend = eidola_app_core::EIDOLA_BACKEND_ID;
+    let core = stores.app_core().unwrap();
+    core.runtime()
+        .block_on(core.set_account_credentials(backend, "acct_a".into(), "secret".into()))
+        .unwrap();
+    let config_changed = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            eidola_gui::stores::dispatch_change_for_test(
+                &stores,
+                Some(eidola_app_core::changes::Change::Config),
+                cx,
+            )
+        })
+    };
+
+    seat_account_standing(&stores, cx);
+    core.set_font_scale(1.25).unwrap();
+    config_changed(cx);
+    assert_eq!(account_standing(&stores, cx), (true, true));
+
+    core.runtime()
+        .block_on(core.reset_account(backend))
+        .unwrap();
+    config_changed(cx);
+    assert_eq!(account_standing(&stores, cx), (false, false));
+}
+
+/// A reset from the pane commits, then drops the same things.
+#[gpui::test]
+fn a_reset_drops_what_described_the_account(cx: &mut TestAppContext) {
+    let (stores, _backing) = backed_stores(cx);
+    let backend = eidola_app_core::EIDOLA_BACKEND_ID;
+    let core = stores.app_core().unwrap();
+    core.runtime()
+        .block_on(core.set_account_credentials(backend, "acct_a".into(), "secret".into()))
+        .unwrap();
+    seat_account_standing(&stores, cx);
+
+    stores
+        .account
+        .update(cx, |s, cx| s.reset_account(backend, cx));
+    wait_until(cx, "the reset lands", |cx| {
+        account_standing(&stores, cx) == (false, false)
+    });
+    assert!(core.account_fingerprint(backend).is_none());
 }
 
 /// An account operation that *refuses* must leave the cell alone.
@@ -4282,7 +4430,7 @@ fn a_refused_proxy_add_stands_under_the_form_and_a_sibling_lands(cx: &mut TestAp
 /// a read on demand at the moment the test needs.
 #[gpui::test]
 fn a_refused_pool_write_is_taken_back_before_a_failing_read(cx: &mut TestAppContext) {
-    use eidola_gui::stores::network::{Landing, NetworkEdit, NetworkOp};
+    use eidola_gui::stores::network::{NetworkEdit, NetworkOp};
     let (stores, _backing) = backed_stores(cx);
     settle_network(&stores, cx);
     let row = |host: &str| eidola_app_core::SocksProxyInfo {
@@ -4331,7 +4479,7 @@ fn a_refused_pool_write_is_taken_back_before_a_failing_read(cx: &mut TestAppCont
 /// that is what comes back, not the row as it was before the chain.
 #[gpui::test]
 fn a_refused_pool_write_restores_its_chains_confirmed_value(cx: &mut TestAppContext) {
-    use eidola_gui::stores::network::{Landing, NetworkEdit, NetworkOp};
+    use eidola_gui::stores::network::{NetworkEdit, NetworkOp};
     let (stores, _backing) = backed_stores(cx);
     settle_network(&stores, cx);
     let with = |user: &str| NetworkEdit::Proxy {
@@ -4378,7 +4526,7 @@ fn a_refused_pool_write_restores_its_chains_confirmed_value(cx: &mut TestAppCont
 #[gpui::test]
 fn a_refused_clear_behind_a_preset_change_brings_its_rows_back(cx: &mut TestAppContext) {
     use eidola_app_core::{SocksPoolInfo, SocksPreset, SocksProvider, SocksProxyInfo};
-    use eidola_gui::stores::network::{Landing, NetworkEdit, NetworkOp};
+    use eidola_gui::stores::network::{NetworkEdit, NetworkOp};
     let (stores, _backing) = backed_stores(cx);
     settle_network(&stores, cx);
     let mullvad = |countries: &[&str]| SocksPreset {
@@ -4477,7 +4625,7 @@ fn a_refused_proxy_add_and_a_clear_of_the_list_leave_each_others_rows_alone(
 ) {
     use eidola_app_core::{SocksPoolInfo, SocksPreset, SocksProvider, SocksProxyInfo};
     use eidola_gui::stores::NetworkStore;
-    use eidola_gui::stores::network::{Landing, NetworkEdit, NetworkOp};
+    use eidola_gui::stores::network::{NetworkEdit, NetworkOp};
     let (stores, _backing) = backed_stores(cx);
     settle_network(&stores, cx);
     let address = endpoint("se-sto-wg-socks5-001.relays.mullvad.net");
@@ -4607,7 +4755,7 @@ fn a_refused_proxy_add_and_a_clear_of_the_list_leave_each_others_rows_alone(
 #[gpui::test]
 fn a_refused_default_is_taken_back_and_reported_under_the_choice(cx: &mut TestAppContext) {
     use eidola_app_core::BackendTransport;
-    use eidola_gui::stores::network::{Landing, NetworkEdit, NetworkOp};
+    use eidola_gui::stores::network::{NetworkEdit, NetworkOp};
     let (stores, _backing) = backed_stores(cx);
     settle_network(&stores, cx);
     stores.network.update(cx, |s, cx| {

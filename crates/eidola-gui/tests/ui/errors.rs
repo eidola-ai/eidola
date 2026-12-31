@@ -2,6 +2,7 @@
 //! every failure app-core can report has words in every shipped language, and
 //! one already on screen follows a language change.
 
+use crate::fixtures::stub_stores;
 use eidola_app_core::error::{AccountSecret, AppError, IssuerKeyRefusal, UnsavedAccount};
 use eidola_app_core::proxy::ProxyRefusal;
 use eidola_app_core::proxy::contract::{RefusalKind, RequestRefusal};
@@ -16,7 +17,6 @@ use eidola_gui::i18n::{self, msg_in};
 use eidola_gui::probe;
 use eidola_gui::record::{RecordError, RecordView, record_error_copy};
 use eidola_gui::stores::spaces::SpaceRefusal;
-use eidola_gui::stores::{Stores, StoresStub};
 use gpui::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 use gpui_component::Root;
 
@@ -471,14 +471,6 @@ fn a_named_attestation_refusal_is_said_whole_in_every_language() {
             assert!(words.detail.is_none(), "{tag}: no English left over");
         }
     }
-}
-
-fn stub_stores(cx: &mut TestAppContext, setup: impl FnOnce(&mut StoresStub)) -> Stores {
-    cx.update(|cx| {
-        let mut fixture = StoresStub::default();
-        setup(&mut fixture);
-        Stores::stub_with(fixture, cx)
-    })
 }
 
 fn open_view<V: gpui::Render + 'static>(

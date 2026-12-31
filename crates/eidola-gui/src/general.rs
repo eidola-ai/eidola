@@ -24,15 +24,16 @@ use gpui::{
     WeakEntity, Window, div, prelude::FluentBuilder,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, Sizable, StyledExt, h_flex, label::Label, switch::Switch, v_flex,
+    ActiveTheme, Disableable, Sizable, h_flex, label::Label, switch::Switch, v_flex,
 };
 use std::path::{Path, PathBuf};
 
 use crate::cli_link::{self, Blocker, Decision, InstallFailure, LinkState, Snapshot, Unavailable};
 use crate::i18n::{self, LanguagePreference, fmt, msg, msg_in};
 use crate::login_item::{self, LoginItemRefusal, LoginItemState};
-use crate::participants::ghost_button_labeled;
+use crate::participants::{error_banner, ghost_button_labeled};
 use crate::probe::{Probe as _, readable};
+use crate::settings_kit::{choice_chip, field_row, section_header};
 use crate::stores::ConfigStore;
 
 /// How the last command-line install ended, when it left something to say.
@@ -674,7 +675,7 @@ impl Render for GeneralView {
                 div()
                     .id("general-error")
                     .probe("settings/general/error", gpui::Role::Alert, err.clone())
-                    .child(error_banner(err.into(), cx)),
+                    .child(error_banner(err, cx)),
             );
         }
 
@@ -894,75 +895,10 @@ impl GeneralView {
     }
 }
 
-fn section_header(label: SharedString, cx: &gpui::App) -> impl IntoElement {
-    let theme = cx.theme();
-    div()
-        .text_color(theme.muted_foreground)
-        .text_sm()
-        .font_medium()
-        .child(readable(label))
-}
-
 /// The muted explanatory line under a control.
 fn note(text: SharedString, cx: &gpui::App) -> impl IntoElement {
     div()
         .text_xs()
         .text_color(cx.theme().muted_foreground.opacity(0.8))
         .child(readable(text))
-}
-
-fn field_row<C: IntoElement>(label: SharedString, cx: &gpui::App, child: C) -> impl IntoElement {
-    let theme = cx.theme();
-    h_flex()
-        .w_full()
-        .gap_4()
-        .py_1()
-        .items_start()
-        .child(
-            div()
-                .w(gpui::px(144.))
-                .flex_none()
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child(label),
-        )
-        .child(div().flex_1().min_w_0().child(child))
-}
-
-/// One selectable option in a small chip row (the appearance settings).
-/// The active chip gets the sidebar-accent pill, matching the settings nav.
-fn choice_chip(
-    id: impl Into<gpui::ElementId>,
-    label: SharedString,
-    active: bool,
-    cx: &gpui::App,
-) -> gpui::Stateful<gpui::Div> {
-    let theme = cx.theme();
-    let el = div()
-        .id(id)
-        .cursor_pointer()
-        .px_2()
-        .py_0p5()
-        .rounded_md()
-        .text_sm();
-    let el = if active {
-        el.bg(theme.sidebar_accent)
-            .text_color(theme.sidebar_accent_foreground)
-    } else {
-        el.text_color(theme.muted_foreground)
-            .hover(|s| s.text_color(theme.foreground))
-    };
-    el.child(label)
-}
-
-fn error_banner(message: SharedString, cx: &gpui::App) -> impl IntoElement {
-    let theme = cx.theme();
-    h_flex()
-        .gap_2()
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .bg(theme.danger.opacity(0.08))
-        .text_color(theme.danger)
-        .child(Label::new(message))
 }

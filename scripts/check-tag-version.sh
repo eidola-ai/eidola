@@ -24,40 +24,22 @@ if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
   exit 2
 fi
 tag="$1"
-repo="${2:-$(cd "$(dirname "$0")/.." && pwd)}"
+here="$(cd "$(dirname "$0")" && pwd)"
+repo="${2:-$here/..}"
 
-python3 -I - "$tag" "$repo/Cargo.toml" <<'PY'
-import re, sys
+version="$(python3 -I "$here/workspace-version.py" "$repo/Cargo.toml")" || {
+  echo "The tagged commit must build a final version; tag a release candidate vX.Y.Z-rc.N on a commit building X.Y.Z." >&2
+  exit 1
+}
 
-tag, manifest = sys.argv[1], sys.argv[2]
-
-version = None
-in_table = False
-for line in open(manifest, encoding="utf-8"):
-    line = line.strip()
-    if line.startswith("["):
-        in_table = line == "[workspace.package]"
-        continue
-    m = re.fullmatch(r'version\s*=\s*"([^"]*)"\s*(#.*)?', line) if in_table else None
-    if m:
-        version = m.group(1)
-        break
-if version is None:
-    sys.exit("error: Cargo.toml declares no [workspace.package] version")
-
-m = re.fullmatch(r"v(\d+\.\d+\.\d+)(-[0-9A-Za-z.-]+)?", tag)
-if not m:
-    sys.exit(f"error: `{tag}` is not a release tag (vMAJOR.MINOR.PATCH[-PRE])")
-if "-" in version or "+" in version:
-    sys.exit(
-        f"error: the workspace version {version} is not a final version; release "
-        f"candidates are tagged vX.Y.Z-rc.N on a commit building X.Y.Z"
-    )
-if m.group(1) != version:
-    sys.exit(
-        f"error: tag `{tag}` names {tag[1:]}, but the binaries built from it report "
-        f"{version} ([workspace.package] version in Cargo.toml); bump the workspace "
-        f"version in a commit, then tag that commit"
-    )
-print(f"{tag} names the version its binaries report ({version}).")
-PY
+if [[ ! "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
+  echo "error: \`$tag\` is not a release tag (vMAJOR.MINOR.PATCH[-PRE])" >&2
+  exit 1
+fi
+if [ "${BASH_REMATCH[1]}" != "$version" ]; then
+  echo "error: tag \`$tag\` names ${tag#v}, but the binaries built from it report" \
+    "$version ([workspace.package] version in Cargo.toml); bump the workspace" \
+    "version in a commit, then tag that commit" >&2
+  exit 1
+fi
+echo "$tag names the version its binaries report ($version)."

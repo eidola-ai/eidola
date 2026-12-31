@@ -34,7 +34,7 @@
 //! deterministic archive of them. Nothing here depends on a key.
 //!
 //! [`BundleRow::from_value`] is the one reader of this shape. The update
-//! notification's claims check (`crate::updates::describe_artifact`) and the
+//! notification's claims check (`crate::updater::claims`) and the
 //! installer both go through it, so a row the notification calls well
 //! formed is a row the installer can act on.
 
@@ -417,11 +417,11 @@ mod tests {
 
     #[test]
     fn the_determinism_gate_s_accepted_fixture_reads_here_too() {
-        // `scripts/check-manifest-determinism.sh` computes the digest in
-        // Python and accepts this file; the client must read the same row
+        // `scripts/check-manifest-determinism.py` computes the digest too and
+        // accepts this file; the client must read the same row
         // the same way, or the gate and the client disagree on the shape.
         let bytes = include_bytes!(
-            "../../../../../scripts/fixtures/manifest-determinism/good-schema-6.json"
+            "../../../../../scripts/fixtures/manifest-determinism/good-schema-7-emitted.json"
         );
         let manifest: serde_json::Value = serde_json::from_slice(bytes).unwrap();
         let row = BundleRow::from_value(&manifest["artifacts"][BUNDLE_KEY]).unwrap();
