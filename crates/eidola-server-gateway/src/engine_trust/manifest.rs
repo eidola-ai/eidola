@@ -12,8 +12,8 @@
 //!
 //! # What is checked
 //!
-//! - The file's shape, strictly (the runtime's typed parse first, then every
-//!   member's width and form).
+//! - The file's shape, strictly: the runtime's typed parse, which the file
+//!   must say exactly and in full ([`parse_exactly`]), then every hash's width.
 //! - Each model is listed under its weights hash, and each deployment's
 //!   `config` names `deploy/engine/<name>/<variant>/tinfoil-config.yml` (the
 //!   `<name>` a label for people, the identity the hash), and that file
@@ -71,6 +71,9 @@ use std::collections::BTreeMap;
 use eidola_common::engine_deployment::{
     Architecture, CacheConfig, Tee, deployment, is_safe_component,
 };
+use tinfoil_verifier::{PlatformMeasurement, TdxPin};
+
+use super::file::{Deployment, EngineEnclaves, PromptCache, Weights};
 
 /// The schema version this gateway reads.
 pub const SCHEMA_VERSION: u64 = 1;
@@ -86,8 +89,8 @@ pub struct CheckedModel {
     pub id: String,
     /// The architecture its deployments' sidecars name.
     pub architecture: Architecture,
-    pub weights: CheckedWeights,
-    pub prompt_cache: CheckedCachePolicy,
+    pub weights: Weights,
+    pub prompt_cache: PromptCache,
     /// The config path of every accepted deployment, in file order.
     pub deployments: Vec<String>,
     /// The longest sequence its deployments serve: the `MAX_MODEL_LEN` they
@@ -95,24 +98,28 @@ pub struct CheckedModel {
     pub max_model_len: u32,
 }
 
-/// A model's weights: the engine's weights hash and where the bytes came
-/// from.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CheckedWeights {
-    pub sha256: String,
-    pub repo: String,
-    pub revision: String,
+/// One deployment, checked against the committed files it names.
+struct CheckedDeployment {
+    identity: deployment::ModelIdentity,
+    max_model_len: u32,
 }
 
-/// A model's prompt-cache retention, as its deployments' configs set it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CheckedCachePolicy {
-    pub enabled: bool,
-    pub idle_ttl_secs: u64,
-    pub max_age_secs: u64,
+/// The file as the running gateway reads it, refused unless it spells that
+/// reading exactly: a member written as `null`, or an object as an array,
+/// which the typed parse would take, is not a form the file has.
+fn parse_exactly(json: &[u8]) -> Result<EngineEnclaves, String> {
+    let file = super::file::parse(json)?;
+    let written: serde_json::Value =
+        serde_json::from_slice(json).map_err(|e| format!("engine-enclaves.json: {e}"))?;
+    let read = serde_json::to_value(&file).map_err(|e| format!("engine-enclaves.json: {e}"))?;
+    if written != read {
+        return Err(
+            "engine-enclaves.json: must spell every member in full, as measure-enclave writes it"
+                .into(),
+        );
+    }
+    Ok(file)
 }
-
-type Object = serde_json::Map<String, serde_json::Value>;
 
 /// Check `releases/trust/engine-enclaves.json` (`json`) against the committed
 /// deployments it names, reading each committed file through `read` (a path
@@ -124,47 +131,33 @@ pub fn check(
     json: &[u8],
     read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<CheckedModel>, String> {
-    // The typed parse the running gateway reads its pins with, first: a file
-    // it cannot read (a repeated member at any level, say, which the value
-    // reading below would collapse) is refused here.
-    super::file::parse(json)?;
-    let root: serde_json::Value =
-        serde_json::from_slice(json).map_err(|e| format!("engine-enclaves.json: {e}"))?;
-    let root = object(&root, "engine-enclaves.json")?;
-    exact_keys(
-        root,
-        &["schema_version", "models"],
-        &[],
-        "engine-enclaves.json",
-    )?;
-    let version = root["schema_version"].as_u64();
-    if version != Some(SCHEMA_VERSION) {
+    let file = parse_exactly(json)?;
+    if file.schema_version != SCHEMA_VERSION {
         return Err(format!(
             "engine-enclaves.json: schema_version must be {SCHEMA_VERSION}"
         ));
     }
-    let models = object(&root["models"], "engine-enclaves.json: models")?;
 
     let mut seen_configs = BTreeMap::new();
     let mut checked = Vec::new();
-    for (id, deployments) in models {
+    for (id, deployments) in &file.models {
         let at = format!("engine-enclaves.json: model {id:?}");
         if !is_lower_hex(id, 32) {
             return Err(format!(
                 "{at}: a model is listed under its weights hash, 64 lowercase hex digits"
             ));
         }
-        let deployments = deployments
-            .as_array()
-            .filter(|d| !d.is_empty())
-            .ok_or_else(|| format!("{at}: must be a non-empty array of deployments"))?;
-        let mut configs = Vec::new();
+        if deployments.is_empty() {
+            return Err(format!("{at}: must be a non-empty array of deployments"));
+        }
         let mut identities = Vec::new();
         let mut max_model_len = u32::MAX;
         for (index, deployment) in deployments.iter().enumerate() {
             let at = format!("{at}, deployment {index}");
-            let (config, weights, prompt_cache, architecture, model_len) =
-                check_deployment(deployment, &at, read)?;
+            let CheckedDeployment {
+                identity,
+                max_model_len: model_len,
+            } = check_deployment(deployment, &at, read)?;
             if max_model_len != u32::MAX && model_len != max_model_len {
                 return Err(format!(
                     "{at}: MAX_MODEL_LEN is {model_len}, but another deployment of this model \
@@ -172,26 +165,13 @@ pub fn check(
                 ));
             }
             max_model_len = model_len;
+            let config = &deployment.config;
             if let Some(previous) = seen_configs.insert(config.clone(), id.clone()) {
                 return Err(format!(
                     "{at}: {config} is already pinned under model {previous:?}"
                 ));
             }
-            configs.push(config);
-            identities.push((
-                at,
-                deployment::ModelIdentity {
-                    weights_sha256: weights.sha256,
-                    architecture,
-                    weights_repo: weights.repo,
-                    weights_revision: weights.revision,
-                    prompt_cache: CacheConfig {
-                        enabled: prompt_cache.enabled,
-                        idle_ttl_secs: prompt_cache.idle_ttl_secs,
-                        max_age_secs: prompt_cache.max_age_secs,
-                    },
-                },
-            ));
+            identities.push((at, identity));
         }
         // The per-model rule `measure-enclave` also runs before it renders.
         let identity = deployment::check_model_agreement(
@@ -201,17 +181,17 @@ pub fn check(
         checked.push(CheckedModel {
             id: id.clone(),
             architecture: identity.architecture,
-            weights: CheckedWeights {
+            weights: Weights {
                 sha256: identity.weights_sha256,
                 repo: identity.weights_repo,
                 revision: identity.weights_revision,
             },
-            prompt_cache: CheckedCachePolicy {
+            prompt_cache: PromptCache {
                 enabled: identity.prompt_cache.enabled,
                 idle_ttl_secs: identity.prompt_cache.idle_ttl_secs,
                 max_age_secs: identity.prompt_cache.max_age_secs,
             },
-            deployments: configs,
+            deployments: deployments.iter().map(|d| d.config.clone()).collect(),
             max_model_len,
         });
     }
@@ -347,36 +327,12 @@ pub fn require_vendored_releases_named(
 }
 
 fn check_deployment(
-    deployment: &serde_json::Value,
+    deployment: &Deployment,
     at: &str,
     read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
-) -> Result<
-    (
-        String,
-        CheckedWeights,
-        CheckedCachePolicy,
-        Architecture,
-        u32,
-    ),
-    String,
-> {
-    let deployment = object(deployment, at)?;
-    exact_keys(
-        deployment,
-        &[
-            "config",
-            "config_sha256",
-            "cvm_version",
-            "pin",
-            "weights",
-            "prompt_cache",
-        ],
-        &[],
-        at,
-    )?;
-
+) -> Result<CheckedDeployment, String> {
     // The config's path, and the config itself.
-    let config_path = string(&deployment["config"], &format!("{at}: config"))?;
+    let config_path = deployment.config.as_str();
     let directory = config_path
         .strip_prefix(&format!("{DEPLOY_ROOT}/"))
         .and_then(|rest| rest.strip_suffix("/tinfoil-config.yml"))
@@ -403,46 +359,22 @@ fn check_deployment(
     // release that introduced it, its own bytes before.
     let config_sha256 =
         eidola_common::platform_config::measured_sha256_hex(&config_bytes, config_path)?;
-    let pinned_sha256 = hex_string(
-        &deployment["config_sha256"],
-        32,
-        &format!("{at}: config_sha256"),
-    )?;
+    let pinned_sha256 = hex(&deployment.config_sha256, 32, at, "config_sha256")?;
     if pinned_sha256 != config_sha256 {
         return Err(format!(
             "{at}: config_sha256 is {pinned_sha256}, but {config_path} measures as {config_sha256}"
         ));
     }
-    let cvm_version = string(&deployment["cvm_version"], &format!("{at}: cvm_version"))?;
-    if cvm_version != checked.cvm_version {
+    if deployment.cvm_version != checked.cvm_version {
         return Err(format!(
-            "{at}: cvm_version is {cvm_version:?}, but the config selects {:?}",
-            checked.cvm_version
+            "{at}: cvm_version is {:?}, but the config selects {:?}",
+            deployment.cvm_version, checked.cvm_version
         ));
     }
 
-    let weights_value = object(&deployment["weights"], &format!("{at}: weights"))?;
-    exact_keys(
-        weights_value,
-        &["sha256", "repo", "revision"],
-        &[],
-        &format!("{at}: weights"),
-    )?;
-    let weights = CheckedWeights {
-        sha256: hex_string(
-            &weights_value["sha256"],
-            32,
-            &format!("{at}: weights.sha256"),
-        )?
-        .to_owned(),
-        repo: string(&weights_value["repo"], &format!("{at}: weights.repo"))?.to_owned(),
-        revision: hex_string(
-            &weights_value["revision"],
-            20,
-            &format!("{at}: weights.revision"),
-        )?
-        .to_owned(),
-    };
+    let weights = &deployment.weights;
+    hex(&weights.sha256, 32, at, "weights.sha256")?;
+    hex(&weights.revision, 20, at, "weights.revision")?;
     if weights.sha256 != checked.measured.weights_sha256 {
         return Err(format!(
             "{at}: {} is {}, but the pin requires {}",
@@ -459,25 +391,8 @@ fn check_deployment(
         ));
     }
 
-    let cache_value = object(&deployment["prompt_cache"], &format!("{at}: prompt_cache"))?;
-    exact_keys(
-        cache_value,
-        &["enabled", "idle_ttl_secs", "max_age_secs"],
-        &[],
-        &format!("{at}: prompt_cache"),
-    )?;
-    let prompt_cache = CheckedCachePolicy {
-        enabled: cache_value["enabled"]
-            .as_bool()
-            .ok_or_else(|| format!("{at}: prompt_cache.enabled must be a boolean"))?,
-        idle_ttl_secs: cache_value["idle_ttl_secs"]
-            .as_u64()
-            .ok_or_else(|| format!("{at}: prompt_cache.idle_ttl_secs must be an integer"))?,
-        max_age_secs: cache_value["max_age_secs"]
-            .as_u64()
-            .ok_or_else(|| format!("{at}: prompt_cache.max_age_secs must be an integer"))?,
-    };
-    let configured = CheckedCachePolicy {
+    let prompt_cache = deployment.prompt_cache;
+    let configured = PromptCache {
         enabled: checked.measured.cache.enabled,
         idle_ttl_secs: checked.measured.cache.idle_ttl_secs,
         max_age_secs: checked.measured.cache.max_age_secs,
@@ -488,42 +403,15 @@ fn check_deployment(
         ));
     }
 
-    let pin = object(&deployment["pin"], &format!("{at}: pin"))?;
-    exact_keys(
-        pin,
-        &["platform"],
-        &["expected_gpus"],
-        &format!("{at}: pin"),
-    )?;
-    let expected_gpus = match pin.get("expected_gpus") {
-        None => None,
-        Some(v) => Some(
-            v.as_u64()
-                .filter(|n| u32::try_from(*n).is_ok())
-                .ok_or_else(|| format!("{at}: pin.expected_gpus must be a u32"))?,
-        ),
-    };
-    if expected_gpus != checked.expected_gpus {
+    let pin = &deployment.pin;
+    if pin.expected_gpus.map(u64::from) != checked.expected_gpus {
         return Err(format!(
             "{at}: pin.expected_gpus differs from {sidecar_path}"
         ));
     }
-    let platform = object(&pin["platform"], &format!("{at}: pin.platform"))?;
-    match platform
-        .keys()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        ["tdx"] => {
-            let tdx = object(&platform["tdx"], &format!("{at}: pin.platform.tdx"))?;
-            exact_keys(
-                tdx,
-                &["mrtd", "mrconfigid", "policy"],
-                &[],
-                &format!("{at}: pin.platform.tdx"),
-            )?;
-            let mrtd = hex_string(&tdx["mrtd"], 48, &format!("{at}: pin.platform.tdx.mrtd"))?;
+    match &pin.platform {
+        PlatformMeasurement::Tdx(tdx) => {
+            let mrtd = hex(&tdx.mrtd, 48, at, "pin.platform.tdx.mrtd")?;
             check_launch_measurement(
                 Tee::Tdx,
                 mrtd,
@@ -531,11 +419,7 @@ fn check_deployment(
                 &format!("{at} ({config_path})"),
                 read,
             )?;
-            let mrconfigid = hex_string(
-                &tdx["mrconfigid"],
-                48,
-                &format!("{at}: pin.platform.tdx.mrconfigid"),
-            )?;
+            let mrconfigid = hex(&tdx.mrconfigid, 48, at, "pin.platform.tdx.mrconfigid")?;
             let expected = format!("{config_sha256}{}", "00".repeat(16));
             if mrconfigid != expected {
                 return Err(format!(
@@ -543,36 +427,14 @@ fn check_deployment(
                      (expected {expected})"
                 ));
             }
-            object(&tdx["policy"], &format!("{at}: pin.platform.tdx.policy"))?;
             let machines = checked
                 .platform
                 .tdx()
                 .ok_or_else(|| format!("{at}: a TDX pin, but {sidecar_path} names sev_snp"))?;
-            let derived = derive_tdx_policy(machines, read)
-                .map_err(|e| format!("{at}: {sidecar_path}: tdx.platform_endorsements: {e}"))?;
-            let derived = serde_json::to_value(&derived)
-                .map_err(|e| format!("{at}: serializing the derived policy: {e}"))?;
-            if tdx["policy"] != derived {
-                return Err(format!(
-                    "{at}: pin.platform.tdx.policy is not the policy derived from {sidecar_path}'s \
-                     platform endorsements ({} {}): expected {derived}",
-                    machines.release, machines.policy
-                ));
-            }
+            check_tdx_policy(tdx, machines, at, &sidecar_path, read)?;
         }
-        ["sev_snp"] => {
-            let snp = object(&platform["sev_snp"], &format!("{at}: pin.platform.sev_snp"))?;
-            exact_keys(
-                snp,
-                &["measurement", "host_data", "guest_policy"],
-                &[],
-                &format!("{at}: pin.platform.sev_snp"),
-            )?;
-            let measurement = hex_string(
-                &snp["measurement"],
-                48,
-                &format!("{at}: pin.platform.sev_snp.measurement"),
-            )?;
+        PlatformMeasurement::SevSnp(snp) => {
+            let measurement = hex(&snp.measurement, 48, at, "pin.platform.sev_snp.measurement")?;
             check_launch_measurement(
                 Tee::SevSnp,
                 measurement,
@@ -580,11 +442,7 @@ fn check_deployment(
                 &format!("{at} ({config_path})"),
                 read,
             )?;
-            let host_data = hex_string(
-                &snp["host_data"],
-                32,
-                &format!("{at}: pin.platform.sev_snp.host_data"),
-            )?;
+            let host_data = hex(&snp.host_data, 32, at, "pin.platform.sev_snp.host_data")?;
             if host_data != config_sha256 {
                 return Err(format!(
                     "{at}: pin.platform.sev_snp.host_data is not the hash of {config_path} \
@@ -597,29 +455,51 @@ fn check_deployment(
                 ));
             }
         }
-        _ => {
-            return Err(format!(
-                "{at}: pin.platform must have exactly one member, tdx or sev_snp"
-            ));
-        }
     }
 
-    // The pin as the attesting client will read it: its own type, compiled by
-    // its own pin compiler (every field at its width, a TDX policy's safety
-    // bits and MR_SEAM allowlist), so a pin that builds is one it accepts.
-    let typed: tinfoil_verifier::AllowedMeasurement =
-        serde_json::from_value(deployment["pin"].clone())
-            .map_err(|e| format!("{at}: pin is not a tinfoil-verifier pin: {e}"))?;
-    tinfoil_verifier::validate_pins(std::slice::from_ref(&typed))
+    // The attesting client's own pin compiler (every field at its width, a
+    // TDX policy's safety bits and MR_SEAM allowlist), so a pin that builds is
+    // one it accepts.
+    tinfoil_verifier::validate_pins(std::slice::from_ref(pin))
         .map_err(|e| format!("{at}: the attesting client refuses this pin: {e}"))?;
 
-    Ok((
-        config_path.to_owned(),
-        weights,
-        prompt_cache,
-        checked.architecture,
-        checked.measured.sizing.max_model_len,
-    ))
+    Ok(CheckedDeployment {
+        identity: deployment::ModelIdentity {
+            weights_sha256: weights.sha256.clone(),
+            architecture: checked.architecture,
+            weights_repo: weights.repo.clone(),
+            weights_revision: weights.revision.clone(),
+            prompt_cache: CacheConfig {
+                enabled: prompt_cache.enabled,
+                idle_ttl_secs: prompt_cache.idle_ttl_secs,
+                max_age_secs: prompt_cache.max_age_secs,
+            },
+        },
+        max_model_len: checked.measured.sizing.max_model_len,
+    })
+}
+
+/// A TDX pin's machine policy is exactly the one derived from the platform
+/// endorsements `machines` names.
+fn check_tdx_policy(
+    pin: &TdxPin,
+    machines: &deployment::TdxMachines,
+    at: &str,
+    sidecar_path: &str,
+    read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
+    let derived = derive_tdx_policy(machines, read)
+        .map_err(|e| format!("{at}: {sidecar_path}: tdx.platform_endorsements: {e}"))?;
+    if pin.policy != derived {
+        let derived = serde_json::to_string(&derived)
+            .map_err(|e| format!("{at}: serializing the derived policy: {e}"))?;
+        return Err(format!(
+            "{at}: pin.platform.tdx.policy is not the policy derived from {sidecar_path}'s \
+             platform endorsements ({} {}): expected {derived}",
+            machines.release, machines.policy
+        ));
+    }
+    Ok(())
 }
 
 /// A pin's launch measurement (`measurement`: the MRTD of a TDX pin, the
@@ -695,47 +575,17 @@ fn derive_tdx_policy(
         .map_err(|e| e.to_string())
 }
 
-fn object<'a>(value: &'a serde_json::Value, at: &str) -> Result<&'a Object, String> {
-    value
-        .as_object()
-        .ok_or_else(|| format!("{at}: must be an object"))
-}
-
-fn string<'a>(value: &'a serde_json::Value, at: &str) -> Result<&'a str, String> {
-    value
-        .as_str()
-        .ok_or_else(|| format!("{at}: must be a string"))
-}
-
-/// A string of exactly `bytes` bytes as lowercase hex.
-fn hex_string<'a>(value: &'a serde_json::Value, bytes: usize, at: &str) -> Result<&'a str, String> {
-    let s = string(value, at)?;
-    if is_lower_hex(s, bytes) {
-        Ok(s)
+/// `value`, the member `name` of the deployment at `at`, as exactly `bytes`
+/// bytes of lowercase hex.
+fn hex<'a>(value: &'a str, bytes: usize, at: &str, name: &str) -> Result<&'a str, String> {
+    if is_lower_hex(value, bytes) {
+        Ok(value)
     } else {
-        Err(format!("{at}: must be {} lowercase hex digits", bytes * 2))
+        Err(format!(
+            "{at}: {name}: must be {} lowercase hex digits",
+            bytes * 2
+        ))
     }
-}
-
-/// `required` keys must all be present, `optional` ones may be, and nothing
-/// else is allowed.
-fn exact_keys(
-    object: &Object,
-    required: &[&str],
-    optional: &[&str],
-    at: &str,
-) -> Result<(), String> {
-    for key in required {
-        if !object.contains_key(*key) {
-            return Err(format!("{at}: missing member {key:?}"));
-        }
-    }
-    for key in object.keys() {
-        if !required.contains(&key.as_str()) && !optional.contains(&key.as_str()) {
-            return Err(format!("{at}: unknown member {key:?}"));
-        }
-    }
-    Ok(())
 }
 
 fn is_lower_hex(s: &str, bytes: usize) -> bool {

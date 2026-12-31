@@ -96,14 +96,16 @@ pub struct EngineModel {
     #[cfg(feature = "local-dev")]
     development: bool,
     pinned: PinnedModel,
-    /// The config hash of every accepted deployment.
-    deployments: Vec<String>,
-    /// Each accepted deployment's `deployment` log label, in the order of
-    /// `deployments` ([`labels::deployment_label`]).
-    deployment_labels: Vec<String>,
-    /// Every accepted deployment's pin: what each upstream's client attests
-    /// against.
-    pins: Vec<AllowedMeasurement>,
+    deployments: Vec<ModelDeployment>,
+}
+
+/// One accepted deployment of a model.
+struct ModelDeployment {
+    config_sha256: String,
+    /// Its `deployment` log label ([`labels::deployment_label`]).
+    label: String,
+    /// One of the pins each upstream's client attests against.
+    pin: AllowedMeasurement,
 }
 
 impl EngineModel {
@@ -120,12 +122,14 @@ impl EngineModel {
                     #[cfg(feature = "local-dev")]
                     development: false,
                     pinned: *pinned,
-                    deployments: accepted.iter().map(|d| d.config_sha256.clone()).collect(),
-                    deployment_labels: accepted
-                        .iter()
-                        .map(|d| labels::deployment_label(Some(&d.config), &d.config_sha256))
+                    deployments: accepted
+                        .into_iter()
+                        .map(|d| ModelDeployment {
+                            label: labels::deployment_label(Some(&d.config), &d.config_sha256),
+                            config_sha256: d.config_sha256,
+                            pin: d.pin,
+                        })
                         .collect(),
-                    pins: accepted.into_iter().map(|d| d.pin).collect(),
                 })
             })
             .collect()
@@ -141,12 +145,14 @@ impl EngineModel {
             #[cfg(feature = "local-dev")]
             development: false,
             pinned,
-            deployments: deployments.iter().map(|(d, _)| d.clone()).collect(),
-            deployment_labels: deployments
-                .iter()
-                .map(|(d, _)| labels::deployment_label(None, d))
+            deployments: deployments
+                .into_iter()
+                .map(|(config_sha256, pin)| ModelDeployment {
+                    label: labels::deployment_label(None, &config_sha256),
+                    config_sha256,
+                    pin,
+                })
                 .collect(),
-            pins: deployments.into_iter().map(|(_, p)| p).collect(),
         }
     }
 
@@ -171,11 +177,10 @@ impl EngineModel {
     fn deployment_label(&self, config_sha256: &str) -> String {
         self.deployments
             .iter()
-            .zip(&self.deployment_labels)
-            .find(|(d, _)| *d == config_sha256)
+            .find(|d| d.config_sha256 == config_sha256)
             .map_or_else(
                 || labels::deployment_label(None, config_sha256),
-                |(_, label)| label.clone(),
+                |d| d.label.clone(),
             )
     }
 }
@@ -607,11 +612,14 @@ impl EngineRouter {
     /// again. Rows by reason are the `engine.placement.rows` gauge.
     pub async fn apply_placement(&self, rows: &[EnginePlacementRow]) {
         let mut report = self.inner.placement.lock().await;
-        let (candidates, mut skipped) = placement::admissible(rows, |model| {
-            self.inner
-                .models
-                .get(model)
-                .map(|m| m.deployments.as_slice())
+        let (candidates, mut skipped) = placement::admissible(rows, |model, deployment| {
+            let model = self.inner.models.get(model)?;
+            Some(
+                model
+                    .deployments
+                    .iter()
+                    .any(|d| d.config_sha256 == deployment),
+            )
         });
         let current = self.inner.upstreams.load_full();
         let mut next: BTreeMap<String, Vec<Arc<Upstream>>> = BTreeMap::new();
@@ -632,7 +640,7 @@ impl EngineRouter {
                     continue;
                 }
                 let spec = ClientSpec {
-                    pins: model.pins.clone(),
+                    pins: model.deployments.iter().map(|d| d.pin.clone()).collect(),
                     base_url: placement.base_url.clone(),
                 };
                 match (self.inner.factory)(spec).await {

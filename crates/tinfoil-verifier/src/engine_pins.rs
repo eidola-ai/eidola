@@ -17,10 +17,10 @@
 use std::collections::BTreeMap;
 
 use crate::measurement::AllowedMeasurement;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// The whole file.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineEnclaves {
     pub schema_version: u64,
@@ -29,7 +29,7 @@ pub struct EngineEnclaves {
 }
 
 /// One accepted deployment of a model.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Deployment {
     pub config: String,
@@ -41,7 +41,9 @@ pub struct Deployment {
     pub prompt_cache: PromptCache,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+/// A model's weights: the engine's weights hash and where the bytes came
+/// from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Weights {
     pub sha256: String,
@@ -49,7 +51,8 @@ pub struct Weights {
     pub revision: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+/// A model's prompt-cache retention, as its deployments' configs set it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PromptCache {
     pub enabled: bool,

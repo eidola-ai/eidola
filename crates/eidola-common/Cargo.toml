@@ -67,3 +67,5 @@ catalog = ["dep:toml", "dep:sha2", "dep:serde"]
 issuance-authorization = ["dep:hmac", "dep:sha2", "dep:base64"]
 chat-request = ["dep:serde", "dep:zeroize", "spend-credentials"]
 openapi = ["chat-request", "dep:utoipa"]
+# `test_fixtures`: deployments for tests. Enabled only by dev-dependencies.
+test-fixtures = []
