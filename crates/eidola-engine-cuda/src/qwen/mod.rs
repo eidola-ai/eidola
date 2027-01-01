@@ -12,7 +12,7 @@ pub mod executor;
 pub mod host;
 pub mod kernels;
 pub mod plan;
-mod rungs;
+pub(crate) mod rungs;
 pub mod weights;
 
 pub use crate::profile::QwenProfile;
