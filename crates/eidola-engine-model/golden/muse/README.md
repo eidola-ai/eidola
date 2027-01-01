@@ -50,3 +50,5 @@ EIDOLA_MUSE_LAYERS=52 cargo test --release -p eidola-engine-model --test muse_re
 - **`real_golden.py`** runs the passage through the pinned reference and writes the most likely token at every position, the last 32 positions' logits and every layer's stream there, and at full depth one drafted block of 15 and the context it reads.
 - **`tests/muse_health.rs`** holds our forward to facts outside this tooling: next-token accuracy of at least 0.99 over the passage's copied text; a visible reply beginning "Paris"; and a drafter whose drafts are kept. Over recalled text it asks for 0.94, a bound set under this forward's own 0.957 and 0.966. No serving stack has measured the model on the passage, so that bound guards against regressions and says nothing about whether the figure is the model's.
 - **`tests/muse_real.rs`** asserts exact equality with `real_golden.py`'s output, as one call and in calls of assorted lengths.
+
+Measured on a 16-core Mac shared with other work: `real_golden.py` takes about 50 minutes at full depth with a 25 GB peak, and each full-depth pass of our forward 25 to 45 minutes with 20 GB resident, most of it the mapped checkpoint.
