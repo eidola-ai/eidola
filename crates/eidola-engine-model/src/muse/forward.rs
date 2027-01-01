@@ -159,6 +159,17 @@ pub struct MuseOutput {
     pub streams: Vec<Matrix>,
 }
 
+/// One attention block's rows, before any KV is read.
+pub struct AttentionRows {
+    /// Normed, scaled and, in a sliding layer, rotated queries.
+    pub q: Matrix,
+    /// The rows' own KV: normed (and rotated) keys, and values.
+    pub k: Matrix,
+    pub v: Matrix,
+    /// The output gate, before the sigmoid.
+    pub gate: Matrix,
+}
+
 pub struct MuseModel {
     pub weights: MuseWeights,
     inv_freq: Vec<f32>,
@@ -202,6 +213,64 @@ impl MuseModel {
         Ok(out)
     }
 
+    /// The attention block's projections of normed rows, row `r` at
+    /// `positions[r]`: everything it computes before it reads any KV.
+    pub fn attention_rows(
+        &self,
+        w: &AttentionWeights,
+        kind: LayerKind,
+        x: &Matrix,
+        positions: &[usize],
+    ) -> AttentionRows {
+        assert_eq!(x.rows, positions.len(), "a position per row");
+        let c = self.config();
+        let d = c.attention.head_dim;
+        let mut q = w.q_proj.apply(x);
+        let mut k = w.k_proj.apply(x);
+        for (r, &at) in positions.iter().enumerate() {
+            for h in q.row_mut(r).chunks_exact_mut(d) {
+                rms_norm(h, None, c.rms_norm_eps);
+                h.iter_mut().for_each(|v| *v = bf16_round(*v * c.qk_scale));
+            }
+            for h in k.row_mut(r).chunks_exact_mut(d) {
+                rms_norm(h, None, c.rms_norm_eps);
+            }
+            if kind == LayerKind::Sliding {
+                let (cos, sin) = rope_cos_sin(&self.inv_freq, at);
+                let (q, k) = (q.row_mut(r), k.row_mut(r));
+                for h in q.chunks_exact_mut(d).chain(k.chunks_exact_mut(d)) {
+                    apply_rope(h, &cos, &sin);
+                }
+            }
+        }
+        AttentionRows {
+            q,
+            k,
+            v: w.v_proj.apply(x),
+            gate: w.gate_proj.apply(x),
+        }
+    }
+
+    /// Query head `h` of row `r` over its KV head's `keys` and `values` at the
+    /// positions it sees, ascending, gated: `o_proj`'s input.
+    pub fn attend_head(
+        &self,
+        rows: &AttentionRows,
+        r: usize,
+        h: usize,
+        keys: &[&[f32]],
+        values: &[&[f32]],
+        out: &mut [f32],
+    ) {
+        let a = &self.config().attention;
+        let head = h * a.head_dim..(h + 1) * a.head_dim;
+        let q = &rows.q.row(r)[head.clone()];
+        attend(q, keys, values, a.softmax_scale, out);
+        for (o, &g) in out.iter_mut().zip(&rows.gate.row(r)[head]) {
+            *o = bf16_round(*o * bf16_round(sigmoid32(g)));
+        }
+    }
+
     /// The attention block over normed rows at positions
     /// `start..start + rows`. `cache` holds exactly the positions before, and
     /// gains the rows' keys and values.
@@ -213,8 +282,7 @@ impl MuseModel {
         x: &Matrix,
         start: usize,
     ) -> Result<Matrix> {
-        let c = self.config();
-        let a = &c.attention;
+        let a = &self.config().attention;
         let (d, nq, width) = (a.head_dim, a.num_q_heads, a.kv_width());
         if cache.len(width) != start {
             return Err(Error::Input(format!(
@@ -222,30 +290,10 @@ impl MuseModel {
                 cache.len(width)
             )));
         }
-        let mut q = w.q_proj.apply(x);
-        let mut k = w.k_proj.apply(x);
-        let v = w.v_proj.apply(x);
-        let gate = w.gate_proj.apply(x);
-        for r in 0..x.rows {
-            for h in q.row_mut(r).chunks_exact_mut(d) {
-                rms_norm(h, None, c.rms_norm_eps);
-                h.iter_mut().for_each(|v| *v = bf16_round(*v * c.qk_scale));
-            }
-            for h in k.row_mut(r).chunks_exact_mut(d) {
-                rms_norm(h, None, c.rms_norm_eps);
-            }
-            if kind == LayerKind::Sliding {
-                let (cos, sin) = rope_cos_sin(&self.inv_freq, start + r);
-                for h in q.row_mut(r).chunks_exact_mut(d) {
-                    apply_rope(h, &cos, &sin);
-                }
-                for h in k.row_mut(r).chunks_exact_mut(d) {
-                    apply_rope(h, &cos, &sin);
-                }
-            }
-        }
-        cache.keys.extend_from_slice(&k.data);
-        cache.values.extend_from_slice(&v.data);
+        let positions: Vec<usize> = (start..start + x.rows).collect();
+        let rows = self.attention_rows(w, kind, x, &positions);
+        cache.keys.extend_from_slice(&rows.k.data);
+        cache.values.extend_from_slice(&rows.v.data);
         let cache = &*cache;
         let mut y = Matrix::zeros(x.rows, nq * d);
         y.data.par_chunks_mut(d).enumerate().for_each(|(i, out)| {
@@ -256,33 +304,21 @@ impl MuseModel {
                 LayerKind::Sliding => (at + 1).saturating_sub(a.window),
             };
             let (keys, values) = cache.head(width, h / a.group(), d, first..at + 1);
-            let heads = h * d..(h + 1) * d;
-            attend(
-                &q.row(r)[heads.clone()],
-                &keys,
-                &values,
-                a.softmax_scale,
-                out,
-            );
-            for (o, &g) in out.iter_mut().zip(&gate.row(r)[heads]) {
-                *o = bf16_round(*o * bf16_round(sigmoid32(g)));
-            }
+            self.attend_head(&rows, r, h, &keys, &values, out);
         });
         Ok(w.o_proj.apply(&y))
     }
 
-    /// One layer over the residual rows `h` at positions
-    /// `start..start + rows`.
-    pub fn layer_forward(
+    /// One layer over the residual rows `h`, its attention block given: a
+    /// function of the normed rows.
+    pub fn layer_with<E>(
         &self,
         w: &LayerWeights,
-        cache: &mut KvCache,
         mut h: Matrix,
-        start: usize,
-    ) -> Result<Matrix> {
+        attention: impl FnOnce(&Matrix) -> std::result::Result<Matrix, E>,
+    ) -> std::result::Result<Matrix, E> {
         let (eps, post) = (self.config().rms_norm_eps, self.config().post_norm_eps);
-        let x = rms_norm_rows(h.clone(), Some(&w.input_norm), eps);
-        let a = self.attention(&w.attention, w.kind, cache, &x, start)?;
+        let a = attention(&rms_norm_rows(h.clone(), Some(&w.input_norm), eps))?;
         residual_add(
             &mut h,
             &rms_norm_rows(a, Some(&w.post_attention_norm), post),
@@ -294,6 +330,35 @@ impl MuseModel {
             &rms_norm_rows(m, Some(&w.post_feedforward_norm), post),
         );
         Ok(h)
+    }
+
+    /// One layer over the residual rows `h` at positions
+    /// `start..start + rows`.
+    pub fn layer_forward(
+        &self,
+        w: &LayerWeights,
+        cache: &mut KvCache,
+        h: Matrix,
+        start: usize,
+    ) -> Result<Matrix> {
+        self.layer_with(w, h, |x| {
+            self.attention(&w.attention, w.kind, cache, x, start)
+        })
+    }
+
+    /// The residual stream the first layer reads: the embedding of `tokens`,
+    /// normed.
+    pub fn first_stream(&self, tokens: &[u32]) -> Result<Matrix> {
+        Ok(rms_norm_rows(
+            self.embed(tokens)?,
+            None,
+            self.config().rms_norm_eps,
+        ))
+    }
+
+    /// The last layer's stream `h` after the final norm, which the head reads.
+    pub fn final_norm(&self, h: Matrix) -> Matrix {
+        rms_norm_rows(h, Some(&self.weights.norm), self.config().rms_norm_eps)
     }
 
     /// The head's logits before the multiplier and the soft cap, which the
@@ -337,8 +402,7 @@ impl MuseModel {
         if let Some(bad) = opts.streams.iter().find(|&&l| l >= layers.len()) {
             return Err(Error::Input(format!("no layer {bad} to keep")));
         }
-        let c = self.config();
-        let mut h = rms_norm_rows(self.embed(tokens)?, None, c.rms_norm_eps);
+        let mut h = self.first_stream(tokens)?;
         let mut streams = vec![Matrix::zeros(0, 0); opts.streams.len()];
         for (i, (w, cache)) in layers.iter().zip(&mut state.layers).enumerate() {
             h = self.layer_forward(w, cache, h, state.position)?;
@@ -351,7 +415,7 @@ impl MuseModel {
             }
         }
         state.position += n;
-        let normed = rms_norm_rows(h, Some(&self.weights.norm), c.rms_norm_eps);
+        let normed = self.final_norm(h);
         let logits = self.logits(&normed.select_rows(&logit_rows));
         Ok(MuseOutput {
             logit_rows,

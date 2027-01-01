@@ -21,7 +21,9 @@ use std::sync::Arc;
 
 pub use config::{DrafterConfig, LayerKind, MuseConfig, WeightFormat};
 pub use drafter::{DraftBlock, MuseDrafter};
-pub use forward::{KvCache, LogitRows, MuseModel, MuseOptions, MuseOutput, SequenceState};
+pub use forward::{
+    AttentionRows, KvCache, LogitRows, MuseModel, MuseOptions, MuseOutput, SequenceState,
+};
 pub use weights::{DrafterWeights, MuseWeights};
 
 use crate::error::Result;
