@@ -19,7 +19,7 @@ use eidola_server_engine::model::{Codec, LoadedModel};
 use eidola_server_engine::pipeline::{self, Decoder};
 use eidola_server_engine::replay::Checked;
 use proptest::prelude::*;
-use proptest::test_runner::{Config, TestRunner};
+use proptest::test_runner::{Config, TestCaseError, TestRunner};
 use serde_json::{Value, json};
 
 const MODELS: [&DevModel; 5] = [&MIMO, &DEEPSEEK, &QWEN, &QWEN35, &QWEN4];
@@ -252,6 +252,14 @@ fn apply(model: &LoadedModel, ids: &mut Vec<u32>, edit: &Edit) -> ControlFlow<()
     ControlFlow::Continue(())
 }
 
+/// What came of an answer sent back with its `replay`.
+#[derive(Default)]
+struct Held {
+    with_lengths: bool,
+    /// The next prompt's text begins with the answer's, so its ids had to.
+    kept: bool,
+}
+
 /// **A `replay` that is given reproduces the sampled ids**: whatever was sampled, the
 /// items sent back with it, in the next turn of their conversation, are a prompt that
 /// begins with the one before and then those ids, wherever they are its text at all.
@@ -266,64 +274,65 @@ fn a_given_replay_is_the_sampled_ids() {
             "The café wants a forecast, naïvely put.",
             "Let me look — über quickly.",
         );
-        let (mut given, mut with_lengths, mut kept, mut none) = (0, 0, 0, 0);
         let mut runner = TestRunner::new(Config {
             cases: 600,
             failure_persistence: None,
             ..Config::default()
         });
-        let edits = prop::collection::vec(edit(), 0..6);
-        let counts = (&mut given, &mut with_lengths, &mut kept, &mut none);
-        let counts = std::cell::RefCell::new(counts);
+        let check = |edits: &[Edit]| -> Result<Held, TestCaseError> {
+            let mut sampled = canonical.clone();
+            let _ = edits
+                .iter()
+                .try_for_each(|edit| apply(&model, &mut sampled, edit));
+            let Some(answer) = read(&model, &asked, &sampled) else {
+                return Ok(Held::default());
+            };
+            let Checkable {
+                prompt,
+                items,
+                checked,
+            } = answer;
+            let Some(replay) = checked.replay(&model, items.clone(), &|| false) else {
+                return Ok(Held::default());
+            };
+            let with_lengths = replay.tokens.iter().any(Option::is_some);
+            let held = [prompt, sampled].concat();
+            let text = |ids: &[u32]| -> Vec<u8> {
+                ids.iter()
+                    .flat_map(|id| bytes_of(&model, *id).unwrap().0)
+                    .collect()
+            };
+            let (canonically, _) = prepare(&model, &next(&asked, &items, None)).unwrap();
+            let (sent_back, _) = prepare(&model, &next(&asked, &items, Some(&replay))).unwrap();
+            let (canonically, sent_back) = (canonically.request.prompt, sent_back.request.prompt);
+            // The lengths change no text.
+            prop_assert_eq!(text(&canonically), text(&sent_back));
+            let kept = text(&canonically).starts_with(&text(&held));
+            if kept {
+                prop_assert!(sent_back.starts_with(&held));
+            }
+            Ok(Held { with_lengths, kept })
+        };
+        // The answer as it is, then each of its tokens in turn as its bytes.
+        assert!(check(&[]).unwrap().kept, "{}", dev.id);
+        let (mut with_lengths, mut kept) = (0, 0);
+        for at in 0..canonical.len() {
+            let at = (at << 16).div_ceil(canonical.len() - 1).min(0xffff);
+            let held = check(&[Edit::Bytes(at as u16)]).unwrap();
+            with_lengths += usize::from(held.with_lengths && held.kept);
+            kept += usize::from(held.kept);
+        }
+        eprintln!(
+            "{}: {with_lengths} with lengths, {kept} kept, of {}",
+            dev.id,
+            canonical.len()
+        );
+        assert!(with_lengths > 10, "{}: {with_lengths}", dev.id);
         runner
-            .run(&edits, |edits| {
-                let mut sampled = canonical.clone();
-                let _ = edits
-                    .iter()
-                    .try_for_each(|edit| apply(&model, &mut sampled, edit));
-                let Some(answer) = read(&model, &asked, &sampled) else {
-                    return Ok(());
-                };
-                let Checkable {
-                    prompt,
-                    items,
-                    checked,
-                } = answer;
-                let mut counts = counts.borrow_mut();
-                let Some(replay) = checked.replay(&model, items.clone(), &|| false) else {
-                    *counts.3 += 1;
-                    return Ok(());
-                };
-                *counts.0 += 1;
-                *counts.1 += usize::from(replay.tokens.iter().any(Option::is_some));
-                let held = [prompt, sampled].concat();
-                let text = |ids: &[u32]| -> Vec<u8> {
-                    ids.iter()
-                        .flat_map(|id| bytes_of(&model, *id).unwrap().0)
-                        .collect()
-                };
-                let (canonically, _) = prepare(&model, &next(&asked, &items, None)).unwrap();
-                let (sent_back, _) = prepare(&model, &next(&asked, &items, Some(&replay))).unwrap();
-                let (canonically, sent_back) =
-                    (canonically.request.prompt, sent_back.request.prompt);
-                // The lengths change no text.
-                prop_assert_eq!(text(&canonically), text(&sent_back));
-                if text(&canonically).starts_with(&text(&held)) {
-                    *counts.2 += 1;
-                    prop_assert!(sent_back.starts_with(&held));
-                }
-                Ok(())
+            .run(&prop::collection::vec(edit(), 0..6), |edits| {
+                check(&edits).map(|_| ())
             })
             .unwrap();
-        eprintln!(
-            "{}: {given} given ({with_lengths} with lengths, {kept} kept), {none} without",
-            dev.id
-        );
-        assert!(
-            with_lengths > 10 && kept > 100,
-            "{}: {with_lengths} {kept}",
-            dev.id
-        );
     }
 }
 

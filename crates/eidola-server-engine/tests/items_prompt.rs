@@ -9,7 +9,7 @@
 mod chat_requests;
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -525,13 +525,13 @@ fn holds(dev: &DevModel) {
         fixtures.same
     );
 
-    // The first ones are the same on every run, to be frozen; the rest are not.
-    let (mut generated, mut sayable) = (Tally::default(), Tally::default());
-    for (runner, cases) in [
-        (TestRunner::deterministic(), 1500),
-        (TestRunner::default(), 1500),
+    // The first ones are the same on every run, to be frozen and to say that enough of
+    // them render; the rest are not.
+    for (mut runner, cases, same_every_run) in [
+        (TestRunner::deterministic(), 1500, true),
+        (TestRunner::default(), 1500, false),
     ] {
-        let mut runner = runner;
+        let (mut generated, mut sayable) = (Tally::default(), Tally::default());
         for case in 0..cases {
             let body = chat_requests::request()
                 .new_tree(&mut runner)
@@ -539,16 +539,18 @@ fn holds(dev: &DevModel) {
                 .current();
             compare(&model, &salts, &body, &mut generated);
             let same = compare(&model, &salts, &put_right(&body), &mut sayable);
-            if kept.len() < fixtures.same + FROZEN_GENERATED {
+            if same_every_run && kept.len() < fixtures.same + FROZEN_GENERATED {
                 let name = format!("generated/{case}");
                 kept.extend(same.map(|(request, ids)| (name, request, ids)));
             }
         }
-    }
-    for (name, tally) in [("generated", generated), ("put right", sayable)] {
-        eprintln!("{format:?} {name}: {tally:#?}");
-        assert!(tally.differ.is_empty(), "{}", tally.differ[0]);
-        assert!(tally.same > 50, "only {} {name} rendered", tally.same);
+        for (name, tally) in [("generated", generated), ("put right", sayable)] {
+            eprintln!("{format:?} {name}: {tally:#?}");
+            assert!(tally.differ.is_empty(), "{}", tally.differ[0]);
+            if same_every_run {
+                assert!(tally.same > 40, "only {} {name} rendered", tally.same);
+            }
+        }
     }
 
     if std::env::var_os("EIDOLA_WRITE_ITEM_FIXTURES").is_some() {
@@ -789,6 +791,10 @@ fn pricings() -> [TokenPricing; 3] {
 /// The most tokens a format writes of its own where a request has tools.
 const TOOLS_PREAMBLE: u64 = 400;
 
+/// The most tokens a call costs as part of a chat message beyond what it does as an item:
+/// the 21 bytes more of its JSON, with a `namespace` of `null`.
+const CHAT_CALL_TOKENS: i64 = 14;
+
 /// Holds every price of `request` to what the node counted of it.
 fn priced(request: &eidola_common::items::Request, tokens: u64, name: &str) -> u64 {
     let chargeable = eidola_common::items::prompt_tokens(&request.input, request.tools.as_deref());
@@ -816,35 +822,65 @@ fn priced(request: &eidola_common::items::Request, tokens: u64, name: &str) -> u
 
 /// **No request the node renders is charged past its hold**, by the node's own count of
 /// its prompt, whatever token lengths it gives: every fixture's conversation and
-/// generated ones, each as it is, with a length for every byte, and with lengths that
-/// are not its text's.
+/// generated ones, each as it is, with a length for every byte (and for the blank line
+/// some formats write before an answer's text), and with lengths that are not its text's.
 fn prices(dev: &DevModel) {
     let model: Arc<LoadedModel> = dev.loaded();
     let format = model.codec().format();
     let salts = SaltDeriver::new();
     let mut bodies = fixture_bodies(format);
+    let chat = |messages: Value| {
+        json!({"model": "m", "stream": true, "stream_options": {"include_usage": true},
+               "messages": messages})
+        .to_string()
+    };
+    let long = "a b".repeat(2000);
+    bodies.push((
+        "long".into(),
+        chat(json!([
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "reasoning_content": long, "content": long},
+            {"role": "user", "content": "q"},
+        ])),
+    ));
+    // Turns still going on, which every format writes whole, so that a token a byte makes
+    // each of them longer.
+    let denser = [("a turn", "hello there"), ("a long turn", &long)];
+    for (name, text) in denser {
+        let call = json!({"id": "c", "type": "function",
+                          "function": {"name": "look", "arguments": "{\"q\": \"the tides\"}"}});
+        let turn = chat(json!([
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "reasoning_content": text, "content": text,
+             "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "c", "content": "q"},
+        ]));
+        bodies.push((name.into(), turn));
+    }
+    // The call that costs the most more as a chat message.
+    bodies.push((
+        "a bare call".into(),
+        chat(json!([
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function",
+                "namespace": null, "function": {"name": "f", "arguments": "{}"}}]},
+        ])),
+    ));
+    let same_every_run = bodies.len();
     let mut runner = TestRunner::default();
     for case in 0..1000 {
         let body = chat_requests::request().new_tree(&mut runner).unwrap();
         bodies.push((format!("generated/{case}"), put_right(&body.current())));
     }
-    let long = "a b".repeat(2000);
-    bodies.push((
-        "long".into(),
-        json!({"model": "m", "stream": true, "stream_options": {"include_usage": true},
-               "messages": [{"role": "user", "content": "q"},
-                            {"role": "assistant", "reasoning_content": long, "content": long},
-                            {"role": "user", "content": "q"}]})
-        .to_string(),
-    ));
     let count = |request: &str| {
         let parsed = items::parse_request(request.as_bytes(), "m").map(|(request, _)| request);
         rendered(&model, &salts, parsed).map(|(ids, _)| ids.len() as u64)
     };
-    let (mut counted, mut denser) = (0, 0);
+    let (mut counted, mut priced_every_run) = (0, 0);
+    let mut found_denser = BTreeSet::new();
     let mut worst = (0i64, 0u64, String::new());
     let mut against_chat = (i64::MAX, String::new());
-    for (name, body) in bodies {
+    for (at, (case, body)) in bodies.into_iter().enumerate() {
         let chat = api::parse_request(body.as_bytes(), "m");
         if rendered(&model, &salts, chat).is_err() {
             continue;
@@ -862,19 +898,27 @@ fn prices(dev: &DevModel) {
                 }),
             ),
             (
+                "dense after a blank line",
+                with_lengths(&request, |text| {
+                    TokenLengths::from_lengths((0..text.len() + 2).map(|_| 1))
+                }),
+            ),
+            (
                 "odd",
                 with_lengths(&request, |text| {
                     TokenLengths::from_lengths((0..text.len() * 2).map(|i| i % 7 + 1))
                 }),
             ),
         ] {
-            let name = format!("{name}, {kind}");
+            // Generated cases differ by run, so a failure says what was sent.
+            let name = format!("{case}, {kind}: {body}");
             let tokens = count(&serde_json::to_string(&sent).unwrap())
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
             let chargeable = priced(&sent, tokens, &name);
             counted += 1;
-            if kind == "dense" && tokens > plain {
-                denser += 1;
+            priced_every_run += usize::from(at < same_every_run);
+            if kind.starts_with("dense") && tokens > plain {
+                found_denser.insert(case.clone());
             }
             // What the contract says of a prompt's count: the clamp lets through at most
             // half again what is charged, and a format's own words about tools.
@@ -898,32 +942,41 @@ fn prices(dev: &DevModel) {
             assert!(chargeable >= said, "{name}: {said} lengths, {chargeable}");
             let under = tokens as i64 - chargeable as i64;
             if under > worst.0 {
-                worst = (under, tokens, name.clone());
+                worst = (under, tokens, format!("{case}, {kind}"));
             }
             if kind == "plain" {
                 let chat: Value = serde_json::from_str(&body).unwrap();
-                let chat = eidola_common::prompt_charge(
+                let as_chat = eidola_common::prompt_charge(
                     chat["messages"].as_array().unwrap(),
                     chat["tools"].as_array().map(Vec::as_slice),
                 );
-                let over = chargeable as i64 - chat.chargeable_prompt_tokens() as i64;
-                // The same conversation costs what it does as chat messages, but for the
-                // allowance of an item more or less.
-                let allowance = eidola_common::PER_MESSAGE_TOKENS as i64;
-                assert!(
-                    over > -allowance * sent.input.len() as i64,
-                    "{name}: {over}"
-                );
+                let over = chargeable as i64 - as_chat.chargeable_prompt_tokens() as i64;
+                // The same conversation costs no less than it does as chat messages, but
+                // for what a call is written with there and not here.
+                let calls: usize = chat["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|message| message["tool_calls"].as_array().map_or(0, Vec::len))
+                    .sum();
+                assert!(over >= -CHAT_CALL_TOKENS * calls as i64, "{name}: {over}");
                 if over < against_chat.0 {
-                    against_chat = (over, name);
+                    against_chat = (over, case.clone());
                 }
             }
         }
     }
     eprintln!(
-        "{format:?}: {counted} priced, {denser} denser; most under {worst:?}; least against chat {against_chat:?}"
+        "{format:?}: {counted} priced, {} requests denser; most under {worst:?}; least against chat {against_chat:?}",
+        found_denser.len()
     );
-    assert!(counted > 300 && denser > 10, "{counted} {denser}");
+    assert!(priced_every_run > 300, "{priced_every_run}");
+    for (name, _) in denser {
+        assert!(
+            found_denser.contains(name),
+            "{format:?}: {name} is no denser"
+        );
+    }
 }
 
 #[test]
