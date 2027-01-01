@@ -1,7 +1,7 @@
-//! The host memory a chat request takes before any spend is verified,
+//! The host memory a paid request takes before any spend is verified,
 //! measured.
 //!
-//! The gateway holds a body with its strict parse (`ValidatedRequest`) while
+//! The gateway holds a body with its strict parse (`Validated`) while
 //! it refuses what a node would refuse: the node's subset, and the prompt
 //! rules of the model's format, which read the conversation from the bytes
 //! as the node does. A counting global allocator measures the peak over the
@@ -19,7 +19,7 @@ use eidola_common::engine_protocol::{
     GATEWAY_MAX_REQUEST_BODY_BYTES, MAX_REQUEST_JSON_VALUES, check_request_json,
 };
 use eidola_server_gateway::engine_router::subset;
-use eidola_server_gateway::engine_trust::protocol::ValidatedRequest;
+use eidola_server_gateway::engine_trust::protocol::{ValidatedItems, ValidatedRequest};
 
 struct Counting;
 
@@ -144,22 +144,89 @@ fn the_densest_bodies_stay_within_a_read_slot_before_any_spend() {
             )),
         ),
     ];
+    let items = |input: &str, tools: &str| format!(r#"{{"model":"m","input":[{input}]{tools}}}"#);
+    let asks = r#"{"type":"message","role":"user","content":"hi"}"#;
+    let items_shapes: Vec<(&str, String)> = vec![
+        (
+            "items: one-member objects nested 30 deep in a tool schema",
+            at_cap(&|n| {
+                let tools = format!(
+                    r#","tools":[{{"type":"function","name":"f","parameters":{{"a":[{}]}}}}]"#,
+                    repeated(&nested, n)
+                );
+                items(asks, &tools)
+            }),
+        ),
+        (
+            "items: minimal messages",
+            at_cap(&|n| {
+                items(
+                    &repeated(r#"{"type":"message","role":"user","content":""}"#, n),
+                    "",
+                )
+            }),
+        ),
+        (
+            "items: reasoning with token lengths",
+            at_cap(&|n| {
+                let item = r#"{"type":"reasoning","content":"a","tokens":"B"}"#;
+                items(&format!("{},{asks}", repeated(item, n)), "")
+            }),
+        ),
+        (
+            "items: calls",
+            at_cap(&|n| {
+                let item = r#"{"type":"function_call","call_id":"","name":"","arguments":""}"#;
+                items(&format!("{},{asks}", repeated(item, n)), "")
+            }),
+        ),
+        (
+            "items: text parts",
+            at_cap(&|n| {
+                let parts = repeated(r#"{"type":"text","text":""}"#, n);
+                items(
+                    &format!(r#"{{"type":"message","role":"user","content":[{parts}]}}"#),
+                    "",
+                )
+            }),
+        ),
+        (
+            "items: long text",
+            items(
+                &format!(
+                    r#"{{"type":"message","role":"user","content":"{}\n"}}"#,
+                    "a".repeat(GATEWAY_MAX_REQUEST_BODY_BYTES - 200)
+                ),
+                "",
+            ),
+        ),
+    ];
     let mut over = Vec::new();
-    for (name, body) in &shapes {
+    for (name, body) in shapes.iter().chain(&items_shapes) {
         let values = check_request_json(body.as_bytes())
             .expect("within the cap")
             .values;
         let raw = bytes::Bytes::from(body.clone().into_bytes());
         let before = CURRENT.load(Ordering::SeqCst);
         PEAK.store(before, Ordering::SeqCst);
-        let mut validated = ValidatedRequest::from_bytes(raw.clone()).expect("the type reads it");
-        drop(raw);
-        let _ = subset::check(&validated);
-        for architecture in [Architecture::Qwen35Dense2B, Architecture::DeepSeekV41Flash] {
-            let _ = subset::check_prompt(&mut validated, architecture);
+        let architectures = [Architecture::Qwen35Dense2B, Architecture::DeepSeekV41Flash];
+        if name.starts_with("items") {
+            let validated = ValidatedItems::from_bytes(raw.clone()).expect("the type reads it");
+            drop(raw);
+            let _ = subset::check_items(&validated);
+            for architecture in architectures {
+                let _ = subset::check_items_prompt(&validated, architecture);
+            }
+        } else {
+            let mut validated =
+                ValidatedRequest::from_bytes(raw.clone()).expect("the type reads it");
+            drop(raw);
+            let _ = subset::check(&validated);
+            for architecture in architectures {
+                let _ = subset::check_prompt(&mut validated, architecture);
+            }
         }
         let peak = PEAK.load(Ordering::SeqCst) - before + body.len();
-        drop(validated);
         let budget = read_slot_bytes(body.len() as u64, values as u64);
         println!(
             "{name}: {} bytes, {values} values; peak {peak} ({:.1} per value), budget {budget}",

@@ -526,3 +526,5 @@ mod tests;
 
 #[cfg(test)]
 mod delivery_tests;
+#[cfg(test)]
+mod items_tests;
