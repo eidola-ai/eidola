@@ -20,6 +20,7 @@ use eidola_common::chat_request::{ReasoningEffort, check_subset};
 use eidola_common::engine_protocol::{CachedPrefix, ContinueField, ToolChoice};
 use eidola_engine::secret::CacheKey;
 use eidola_engine_chat::json::{self as chat_json, Json};
+use eidola_engine_chat::replay::TurnLengths;
 use zeroize::Zeroize;
 
 use crate::error::ApiError;
@@ -71,6 +72,9 @@ pub struct ValidRequest {
     /// (`prompt_rules::thinking`).
     pub enable_thinking: Option<bool>,
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// The token lengths of each of `messages`' assistant messages, in order, where the
+    /// request has any (`eidola_engine_chat::replay`); a chat request has none.
+    pub turns: Vec<TurnLengths>,
 }
 
 impl std::fmt::Debug for ValidRequest {
@@ -173,6 +177,7 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<ValidRequest, ApiErr
         cached_prefix,
         enable_thinking,
         reasoning_effort,
+        turns: Vec::new(),
     })
 }
 

@@ -25,6 +25,7 @@ use tokenizers::tokenizer::{Model, Normalizer, OffsetType, PreTokenizedString, P
 use crate::ChatFormat;
 use crate::error::ChatError;
 use crate::prompt::{Prompt, sha256_hex};
+use crate::replay::{Codec, Given, Marks, MarksOf, Pieces, TurnLengths};
 
 /// File name of the tokenizer inside a model directory.
 pub const TOKENIZER_FILE: &str = "tokenizer.json";
@@ -80,6 +81,54 @@ pub struct Tokenizer {
     self_overlapping: Vec<String>,
     eos: Vec<u32>,
     sha256: String,
+    /// The ordinary tokens' ids in the order of their bytes.
+    by_bytes: Vec<u32>,
+    /// The added tokens that place a prompt's runs.
+    marks: MarksOf,
+}
+
+impl Codec for Tokenizer {
+    type Prompt = Prompt;
+
+    fn pieces(&self, prompt: &Prompt) -> Result<Pieces, ChatError> {
+        let encoder = self.ids.as_ref().ok_or_else(unpinned)?;
+        let mut pieces = Vec::new();
+        encoder.split_added(self, prompt.text(), prompt.data_spans(), |piece| {
+            pieces.push(piece);
+            Ok(true)
+        })?;
+        Ok(Pieces(pieces))
+    }
+
+    fn encode_run(&self, prompt: &Prompt, range: Range<usize>) -> Result<Vec<u32>, ChatError> {
+        let encoder = self.ids.as_ref().ok_or_else(unpinned)?;
+        encoder.encode_run(&prompt.text()[range])
+    }
+
+    fn ordinary_token(&self, bytes: &[u8]) -> Option<u32> {
+        let at = self
+            .by_bytes
+            .binary_search_by_key(&bytes, |id| &self.token_bytes[*id as usize])
+            .ok()?;
+        Some(self.by_bytes[at])
+    }
+
+    fn token(&self, id: u32) -> Option<(&[u8], bool)> {
+        Some((self.token_bytes(id)?, self.is_added(id)))
+    }
+
+    fn text(prompt: &Prompt) -> &str {
+        prompt.text()
+    }
+
+    fn marks(&self) -> &MarksOf {
+        &self.marks
+    }
+}
+
+/// Only a pinned tokenizer replays tokens; a synthetic test one does not.
+fn unpinned() -> ChatError {
+    ChatError::InvalidArtifact("tokenizer.json: not one that replays tokens".into())
 }
 
 impl std::fmt::Debug for Tokenizer {
@@ -248,6 +297,13 @@ impl Tokenizer {
                 )));
             }
         }
+        let mut by_bytes: Vec<u32> = (0..size as u32).filter(|id| !added[*id as usize]).collect();
+        by_bytes.sort_unstable_by_key(|id| &token_bytes[*id as usize]);
+        let marks = MarksOf(Marks::of(|name| {
+            inner
+                .token_to_id(name)
+                .filter(|id| added.get(*id as usize) == Some(&true))
+        }));
         Ok(Tokenizer {
             inner,
             ids,
@@ -257,6 +313,8 @@ impl Tokenizer {
             self_overlapping,
             eos,
             sha256,
+            by_bytes,
+            marks,
         })
     }
 
@@ -278,7 +336,7 @@ impl Tokenizer {
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, ChatError> {
         if let Some(encoder) = &self.ids {
             return encoder
-                .encode(self, text, &[], usize::MAX)
+                .encode(self, text, &[], usize::MAX, None)
                 .map(|ids| ids.expect("unlimited encoding"));
         }
         self.inner
@@ -305,8 +363,21 @@ impl Tokenizer {
         prompt: &Prompt,
         limit: usize,
     ) -> Result<Option<Vec<u32>>, ChatError> {
+        self.encode_prompt_as_sampled(prompt, &[], limit)
+    }
+
+    /// [`Self::encode_prompt_with_limit`], the texts of each of the prompt's assistant
+    /// messages encoded as they were sampled where `turns` has their lengths
+    /// ([`crate::replay`]): one entry per assistant message, in order.
+    pub fn encode_prompt_as_sampled(
+        &self,
+        prompt: &Prompt,
+        turns: &[TurnLengths],
+        limit: usize,
+    ) -> Result<Option<Vec<u32>>, ChatError> {
         if let Some(encoder) = &self.ids {
-            return encoder.encode(self, prompt.text(), prompt.data_spans(), limit);
+            let given = Given::new(&self.marks.0, turns);
+            return encoder.encode(self, prompt.text(), prompt.data_spans(), limit, given);
         }
         self.encode_prompt(prompt)
             .map(|ids| (ids.len() < limit).then_some(ids))
@@ -321,7 +392,7 @@ impl Tokenizer {
     ) -> Result<Vec<u32>, ChatError> {
         if let Some(encoder) = &self.ids {
             return encoder
-                .encode(self, text, data, usize::MAX)
+                .encode(self, text, data, usize::MAX, None)
                 .map(|ids| ids.expect("unlimited encoding"));
         }
         self.encode_with_data_reference(text, data)

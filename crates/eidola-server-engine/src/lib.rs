@@ -29,8 +29,10 @@ pub mod drain;
 pub mod error;
 pub mod gpu_cc;
 pub mod http;
+pub mod items;
 pub mod model;
 pub mod pipeline;
+pub mod replay;
 pub mod storage;
 pub mod swap;
 pub mod telemetry;
@@ -80,6 +82,8 @@ pub struct Node {
     pub admission: Arc<Admission>,
     /// The preparation slots (their count is content-free).
     pub preparing: Arc<tokio::sync::Semaphore>,
+    /// The slots answers are checked in (their count is content-free).
+    pub checks: Arc<tokio::sync::Semaphore>,
     /// The graceful shutdown's state, over [`Node::admission`].
     pub drain: Arc<Drain>,
     pub weights_hash: String,
@@ -755,6 +759,9 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
     let preparing = Arc::new(tokio::sync::Semaphore::new(
         eidola_common::engine_deployment::preparation_slots(&sizing) as usize,
     ));
+    let checks = Arc::new(tokio::sync::Semaphore::new(
+        crate::replay::CONCURRENT_CHECKS,
+    ));
     let state = Arc::new(AppState {
         model_id: config.model_id,
         executor: config.executor.kind().as_str(),
@@ -766,6 +773,7 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
         engine: engine.clone(),
         admission: admission.clone(),
         preparing: preparing.clone(),
+        checks: checks.clone(),
         drain: drain.clone(),
         body_read_deadline: config.body_read_deadline,
         overloaded: Default::default(),
@@ -779,6 +787,7 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
         engine,
         admission,
         preparing,
+        checks,
         drain,
         weights_hash,
         engine_stopped: stopped_rx,

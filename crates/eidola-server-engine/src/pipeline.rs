@@ -36,7 +36,7 @@ use std::sync::Arc;
 use eidola_common::engine_protocol::ContinueField;
 use eidola_common::engine_protocol::DeclaredPrefixRefusal;
 use eidola_common::engine_protocol::MAX_COMPLETION_TOKENS;
-use eidola_common::prompt_rules::{self, Conversation, Thinking, Thinks};
+use eidola_common::prompt_rules::{self, Conversation, ReasoningEffort, Thinking, Thinks};
 use eidola_engine::engine::{CacheScope, FinishReason as EngineFinish, Request, RequestId};
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::secret::SaltDeriver;
@@ -185,6 +185,7 @@ pub fn prepare_checked(
         cache_key,
         continuation,
         cached_prefix,
+        turns,
         ..
     } = req;
     let defaults = model.defaults();
@@ -217,7 +218,7 @@ pub fn prepare_checked(
                 tools,
             };
             match tokenizer
-                .encode_prompt_spans(&prompt, limit)
+                .encode_prompt_as_sampled(&prompt, &turns, limit)
                 .map_err(invalid)?
             {
                 Some((tokens, spans)) => (Some(tokens), spans, output),
@@ -237,7 +238,7 @@ pub fn prepare_checked(
                 }
             };
             let tokens = tokenizer
-                .encode_prompt_with_limit(&prompt, limit)
+                .encode_prompt_as_sampled(&prompt, &turns, limit)
                 .map_err(invalid)?;
             let output = Decoding::Text {
                 tokenizer: tokenizer.clone(),
@@ -552,6 +553,62 @@ fn render_qwen4(
     Ok((prompt, schemas))
 }
 
+/// An answer rendered back after a question, by [`render_answer`].
+pub enum RenderedAnswer {
+    Text(Prompt),
+    Qwen4(qwen4::Qwen4Prompt),
+}
+
+/// Renders `messages`, which end with an answer, as an earlier turn of a prompt of
+/// `model`'s is: with the same `tools` and thinking setting, and nothing after it.
+pub fn render_answer(
+    model: &LoadedModel,
+    messages: Json,
+    tools: Option<Json>,
+    reasoning_effort: Option<ReasoningEffort>,
+) -> Result<RenderedAnswer, ApiError> {
+    let invalid = |e: eidola_engine_chat::ChatError| ApiError::invalid(e.to_string());
+    let thinking = Thinking {
+        enable_thinking: None,
+        reasoning_effort,
+        continuation: None,
+    };
+    let thinks = prompt_rules::thinking(model.codec().format(), thinking)
+        .map_err(|refusal| ApiError::invalid(refusal.to_string()))?;
+    let mut input = ChatInput { messages, tools };
+    Ok(match model.codec() {
+        Codec::Qwen4(_) => {
+            let options = qwen4::EncodeOptions {
+                add_generation_prompt: false,
+                ..qwen4_options(thinks)?
+            };
+            RenderedAnswer::Qwen4(qwen4::encode(&input, &options).map_err(invalid)?)
+        }
+        Codec::Text { prompt, .. } => RenderedAnswer::Text(
+            match prompt {
+                TextPrompt::Mimo(template) => {
+                    input.normalize_tool_call_arguments().map_err(invalid)?;
+                    let options = RenderOptions {
+                        add_generation_prompt: false,
+                        enable_thinking: enable_thinking(thinks),
+                        continue_final_message: None,
+                    };
+                    template.render_prompt(&input, options)
+                }
+                TextPrompt::DeepSeek => deepseek::encode(&input, deepseek_options(thinks)?),
+                TextPrompt::Qwen(template) => {
+                    let options = qwen::RenderOptions {
+                        add_generation_prompt: false,
+                        ..qwen_options(thinks)
+                    };
+                    template.render_prompt(&input, &options)
+                }
+            }
+            .map_err(invalid)?,
+        ),
+    })
+}
+
 /// A per-response random hex id.
 pub fn random_id(prefix: &str) -> String {
     let mut b = [0u8; 12];
@@ -569,8 +626,14 @@ pub struct Step {
     pub stopped_by_sequence: bool,
     /// On a `length` finish, whether the response can be continued exactly from what
     /// it gave out: the same text and control tokens
-    /// (`OutputParser::resumes_exactly_as_tokens`); `None` on any other ending.
+    /// (`OutputParser::resumes_exactly_as_tokens`), with room left to do so; `None` on
+    /// any other ending.
     pub continuable: Option<bool>,
+    /// On a `length` finish, the same but for whether there is room to continue.
+    pub resumes: bool,
+    /// On a `length` finish, the room is what ran out: the context window's
+    /// ([`Prepared::window_bound`]) or the node's KV memory.
+    pub out_of_room: bool,
 }
 
 /// Turns one request's engine tokens into OpenAI deltas.
@@ -710,12 +773,14 @@ impl Decoder {
             return Ok(Step::default());
         }
         let completion_tokens = &mut self.completion_tokens;
-        let step = match &mut self.reading {
-            Reading::Text(text) => {
-                text.push(completion_tokens, self.window_bound, tokens, finish)?
-            }
+        let mut step = match &mut self.reading {
+            Reading::Text(text) => text.push(completion_tokens, tokens, finish)?,
             Reading::Qwen4(qwen4) => qwen4.push(completion_tokens, tokens, finish)?,
         };
+        if step.finish == Some(FinishReason::Length) {
+            step.out_of_room = self.window_bound || finish == Some(EngineFinish::KvExhausted);
+            step.continuable = Some(step.resumes && !step.out_of_room);
+        }
         self.done = step.finish.is_some();
         Ok(step)
     }
@@ -794,13 +859,9 @@ impl Qwen4Reading {
             }
             let (tail, reason) = self.parser.finish(cause);
             append(&mut step.delta, tail);
-            if cause == StopCause::StopSequence {
-                step.stopped_by_sequence = true;
-            } else if reason == FinishReason::Length {
-                // The encoder strips a past answer's outer whitespace: no
-                // continuation is exact.
-                step.continuable = Some(false);
-            }
+            // `resumes` stays false: the encoder strips a past answer's outer whitespace,
+            // so no continuation is exact.
+            step.stopped_by_sequence = cause == StopCause::StopSequence;
             step.finish = Some(reason);
         }
         Ok(step)
@@ -811,7 +872,6 @@ impl TextReading {
     fn push(
         &mut self,
         completion_tokens: &mut u32,
-        window_bound: bool,
         tokens: &[u32],
         finish: Option<EngineFinish>,
     ) -> Result<Step, ApiError> {
@@ -857,7 +917,6 @@ impl TextReading {
         }
         self.reasoning.settle(self.parser.reasoning_extent());
         if let Some(f) = finish {
-            let memory_bound = f == EngineFinish::KvExhausted;
             let cause = finish_cause(f)?;
             let rest = self.detok.finish();
             if self.detok.is_lossy() {
@@ -882,20 +941,14 @@ impl TextReading {
             append(&mut step.delta, tail);
             self.reasoning.finish(self.parser.reasoning_extent());
             if reason == FinishReason::Length {
-                // Continuable only where a continuation would be exact and could
-                // run: not at the context window (no room is left for one), not out
-                // of KV memory, not inside a held stop sequence, not after a sampled token the text
-                // does not show, and only where the chat layer says what it gave
+                // Exact not inside a held stop sequence, not after a sampled token the
+                // text does not show, and only where the chat layer says what it gave
                 // out renders the generated text, encodes to the added tokens the
                 // model sampled, and resumes its parse. The ordinary tokens between
                 // them are not compared: their text comes back canonically encoded.
-                step.continuable = Some(
-                    !window_bound
-                        && !memory_bound
-                        && !stop_held
-                        && !self.dropped_token
-                        && self.parser.resumes_exactly_as_tokens(&self.added),
-                );
+                step.resumes = !stop_held
+                    && !self.dropped_token
+                    && self.parser.resumes_exactly_as_tokens(&self.added);
             }
             step.finish = Some(reason);
         }

@@ -1,0 +1,425 @@
+//! An earlier answer as the tokens it was generated in.
+//!
+//! A tokenizer encodes a text one way, and a model may have sampled it split another
+//! way. A prompt that holds an answer given before can encode it as it was sampled,
+//! from the lengths of its tokens ([`TurnLengths`]), so that it repeats the sampled ids
+//! and a prefix cache still holds them. [`sampled_lengths`] is the other half: whether
+//! an answer, rendered back, is exactly the ids sampled, and with which lengths.
+//!
+//! # Runs
+//!
+//! Every format's added tokens (`<think>`, `<|im_end|>`, `｜DSML｜`, …) split a prompt
+//! before anything is encoded, so the ordinary text between two of them, a **run**, is
+//! encoded on its own. One run holds one text of an assistant message, with whatever
+//! the format writes around it there (Qwen's newlines around the reasoning, the whole
+//! markup of a call), and its lengths cover the whole run: a sampled token may span
+//! both. Which text a run holds follows from the added token before it ([`Mark`]).
+//! DeepSeek writes a call in many runs, and its calls have no lengths.
+//!
+//! # Lengths never change a text
+//!
+//! They are used only where they add up to the run and every piece is an ordinary
+//! token's bytes; anything else is encoded as if none had been given. So a prompt's
+//! bytes and its added tokens are the same with any lengths as without.
+
+use std::ops::Range;
+
+use crate::error::ChatError;
+
+/// One text of an assistant message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    Reasoning,
+    Content,
+    /// The call at this index.
+    Call(usize),
+}
+
+/// The token lengths of one run, in bytes. No token is longer than a byte can say
+/// (`tests/replay.rs`).
+pub type Lengths = Vec<u8>;
+
+/// `lengths` in the form a run's are kept in; `None` where no tokens have them.
+pub fn run_lengths(lengths: impl IntoIterator<Item = usize>) -> Option<Lengths> {
+    lengths
+        .into_iter()
+        .map(|length| u8::try_from(length).ok())
+        .collect()
+}
+
+/// The lengths one assistant message's texts were sampled in, where they are known.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct TurnLengths {
+    pub reasoning: Option<Lengths>,
+    pub content: Option<Lengths>,
+    /// By the call's index; a call past the end has none.
+    pub calls: Vec<Option<Lengths>>,
+}
+
+/// They say how a text was split, so only how many there are is printed.
+impl std::fmt::Debug for TurnLengths {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let given = self.reasoning.is_some() as usize
+            + self.content.is_some() as usize
+            + self.calls.iter().flatten().count();
+        write!(f, "TurnLengths(<{given}>)")
+    }
+}
+
+impl TurnLengths {
+    pub fn is_empty(&self) -> bool {
+        self.reasoning.is_none() && self.content.is_none() && self.calls.iter().all(Option::is_none)
+    }
+
+    fn get(&self, slot: Slot) -> Option<&[u8]> {
+        match slot {
+            Slot::Reasoning => self.reasoning.as_deref(),
+            Slot::Content => self.content.as_deref(),
+            Slot::Call(call) => self.calls.get(call)?.as_deref(),
+        }
+    }
+}
+
+/// What an added token says about the text after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mark {
+    /// Opens a turn whose author is the first line after it.
+    Open,
+    /// Opens an assistant's turn.
+    OpenAssistant,
+    /// Opens a turn that is not an assistant's.
+    OpenOther,
+    /// Ends a turn.
+    End,
+    /// Ends an assistant's turn; another may follow with nothing between.
+    EndAssistant,
+    ThinkStart,
+    ThinkEnd,
+    CallStart,
+}
+
+/// The added tokens that place a run, in every format's spelling.
+const MARKS: [(&str, Mark); 10] = [
+    ("<|im_start|>", Mark::Open),
+    ("<|im_end|>", Mark::End),
+    ("<｜Assistant｜>", Mark::OpenAssistant),
+    ("<｜User｜>", Mark::OpenOther),
+    ("<｜System｜>", Mark::OpenOther),
+    ("<｜latest_reminder｜>", Mark::OpenOther),
+    ("<｜end▁of▁sentence｜>", Mark::EndAssistant),
+    ("<think>", Mark::ThinkStart),
+    ("</think>", Mark::ThinkEnd),
+    ("<tool_call>", Mark::CallStart),
+];
+
+/// The first line of an assistant's turn, where the turn names its author.
+const ASSISTANT: &str = "assistant\n";
+
+/// A tokenizer's [`MARKS`], by id.
+#[derive(Debug, Default)]
+pub(crate) struct Marks(Vec<(u32, Mark)>);
+
+impl Marks {
+    /// Those of a tokenizer whose added token of a name has the id `id` says.
+    pub(crate) fn of(id: impl Fn(&str) -> Option<u32>) -> Marks {
+        Marks(
+            MARKS
+                .iter()
+                .filter_map(|(name, mark)| Some((id(name)?, *mark)))
+                .collect(),
+        )
+    }
+
+    fn get(&self, id: u32) -> Option<Mark> {
+        self.0
+            .iter()
+            .find_map(|(marked, mark)| (*marked == id).then_some(*mark))
+    }
+
+    /// Where the last turn of `ids` starts: at the added token that opens it. Text
+    /// spells no added token, so an id that opens a turn does.
+    fn last_turn(
+        &self,
+        ids: impl DoubleEndedIterator<Item = Option<u32>> + ExactSizeIterator,
+    ) -> Option<usize> {
+        let mut ids = ids;
+        ids.rposition(|id| {
+            id.and_then(|id| self.get(id))
+                .is_some_and(|mark| matches!(mark, Mark::Open | Mark::OpenAssistant))
+        })
+    }
+}
+
+/// A prompt as its tokenizer splits it before it encodes anything.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Piece {
+    Added(u32),
+    /// The ordinary text between two added tokens, by its range in the prompt; never
+    /// empty.
+    Run(Range<usize>),
+}
+
+/// Walks a prompt's pieces, saying which text of which assistant message each run
+/// holds.
+#[derive(Debug)]
+pub(crate) struct Walk<'m> {
+    marks: &'m Marks,
+    /// The assistant turns ended so far: the index of the one being walked.
+    turn: usize,
+    /// In an assistant's turn.
+    assistant: bool,
+    /// A turn was opened whose author the next run names.
+    opened: bool,
+    calls: usize,
+    slot: Option<Slot>,
+}
+
+impl<'m> Walk<'m> {
+    pub(crate) fn new(marks: &'m Marks) -> Walk<'m> {
+        Walk {
+            marks,
+            turn: 0,
+            assistant: false,
+            opened: false,
+            calls: 0,
+            slot: None,
+        }
+    }
+
+    pub(crate) fn added(&mut self, id: u32) {
+        let mark = self.marks.get(id);
+        (self.slot, self.opened) = (None, mark == Some(Mark::Open));
+        match mark {
+            Some(Mark::Open | Mark::OpenOther) => self.assistant = false,
+            Some(Mark::OpenAssistant) => self.assistant = true,
+            Some(Mark::End | Mark::EndAssistant) => {
+                self.turn += usize::from(self.assistant);
+                self.calls = 0;
+                self.assistant &= mark == Some(Mark::EndAssistant);
+            }
+            Some(Mark::ThinkStart) => self.slot = Some(Slot::Reasoning),
+            Some(Mark::ThinkEnd) => self.slot = Some(Slot::Content),
+            Some(Mark::CallStart) if self.assistant => {
+                self.slot = Some(Slot::Call(self.calls));
+                self.calls += 1;
+            }
+            Some(Mark::CallStart) | None => {}
+        }
+    }
+
+    /// What the run `text` holds, and of which assistant message.
+    pub(crate) fn run(&mut self, text: &str) -> Option<(usize, Slot)> {
+        if std::mem::take(&mut self.opened) {
+            self.assistant = text.starts_with(ASSISTANT);
+        }
+        let slot = self.slot.take()?;
+        self.assistant.then_some((self.turn, slot))
+    }
+}
+
+/// The lengths to encode a prompt's runs with: of its assistant messages, in order.
+pub(crate) struct Given<'a> {
+    walk: Walk<'a>,
+    turns: &'a [TurnLengths],
+}
+
+impl<'a> Given<'a> {
+    /// `None` where no message has any: the prompt is then encoded as its text alone.
+    pub(crate) fn new(marks: &'a Marks, turns: &'a [TurnLengths]) -> Option<Given<'a>> {
+        turns.iter().any(|turn| !turn.is_empty()).then(|| Given {
+            walk: Walk::new(marks),
+            turns,
+        })
+    }
+
+    pub(crate) fn added(&mut self, id: u32) {
+        self.walk.added(id);
+    }
+
+    /// Gives `push` the ids of the run `text` and answers `true`, if lengths were given
+    /// for it that are its tokens'. On `false` what was given is not the run's.
+    ///
+    /// Every piece is looked up, however few ids `push` keeps: whether the lengths are
+    /// the run's does not depend on a limit.
+    pub(crate) fn run(
+        &mut self,
+        text: &str,
+        token: impl Fn(&[u8]) -> Option<u32>,
+        push: impl FnMut(u32),
+    ) -> bool {
+        self.walk
+            .run(text)
+            .and_then(|(turn, slot)| self.turns.get(turn)?.get(slot))
+            .is_some_and(|lengths| split(text.as_bytes(), lengths, token, push))
+    }
+}
+
+/// Gives `push` the ordinary tokens `text` splits into at `lengths`; `false` where it
+/// does not, when some may have been given.
+fn split(
+    text: &[u8],
+    lengths: &[u8],
+    token: impl Fn(&[u8]) -> Option<u32>,
+    push: impl FnMut(u32),
+) -> bool {
+    let total: usize = lengths.iter().map(|length| usize::from(*length)).sum();
+    let mut rest = text;
+    total == text.len()
+        && lengths
+            .iter()
+            .map_while(|length| {
+                let (piece, after) = rest.split_at(usize::from(*length));
+                rest = after;
+                token(piece)
+            })
+            .map(push)
+            .count()
+            == lengths.len()
+}
+
+/// A tokenizer an answer is checked against, and the prompts it encodes.
+pub trait Codec {
+    type Prompt;
+    /// The pieces of `prompt`.
+    #[doc(hidden)]
+    fn pieces(&self, prompt: &Self::Prompt) -> Result<Pieces, ChatError>;
+    /// The ids the run at `range` of `prompt` encodes to by itself.
+    #[doc(hidden)]
+    fn encode_run(&self, prompt: &Self::Prompt, range: Range<usize>)
+    -> Result<Vec<u32>, ChatError>;
+    /// The ordinary token with these bytes.
+    #[doc(hidden)]
+    fn ordinary_token(&self, bytes: &[u8]) -> Option<u32>;
+    /// The bytes of `id`, and whether it is an added token.
+    #[doc(hidden)]
+    fn token(&self, id: u32) -> Option<(&[u8], bool)>;
+    #[doc(hidden)]
+    fn text(prompt: &Self::Prompt) -> &str;
+    #[doc(hidden)]
+    fn marks(&self) -> &MarksOf;
+}
+
+/// Opaque outside this crate.
+#[derive(Debug, Default)]
+pub struct MarksOf(pub(crate) Marks);
+
+/// Opaque outside this crate.
+#[derive(Debug, Default)]
+pub struct Pieces(pub(crate) Vec<Piece>);
+
+/// Where the last turn of a prompt starts in its ids: the assistant's that the
+/// generation prompt opens, or that the prompt continues.
+pub fn last_turn<C: Codec>(codec: &C, prompt: &[u32]) -> Option<usize> {
+    let ids = prompt
+        .iter()
+        .map(|&id| codec.token(id).filter(|(_, added)| *added).map(|_| id));
+    codec.marks().0.last_turn(ids)
+}
+
+/// Whether the last turn of `rendered`, a conversation that ends with an answer sent
+/// back, begins with exactly `turn`: the ids of the turn as the answer was generated,
+/// from the one that opens it ([`last_turn`]) through the last one sampled, the first
+/// `prompt` of them the prompt's.
+///
+/// `Some` holds the lengths to send with each text that would otherwise encode to other
+/// ids; with them, the prompt `rendered` encodes to those ids. Runs wholly in the prompt
+/// were encoded from what the request sent, and are not compared. `None` where the turn
+/// differs in an added token or in a byte, where a run no text holds was not sampled as
+/// it encodes, or once `cancelled` says so.
+pub fn sampled_lengths<C: Codec>(
+    codec: &C,
+    rendered: &C::Prompt,
+    turn: &[u32],
+    prompt: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<Vec<(Slot, Lengths)>>, ChatError> {
+    let text = C::text(rendered);
+    let pieces = codec.pieces(rendered)?.0;
+    let marks = &codec.marks().0;
+    let start = marks.last_turn(pieces.iter().map(|piece| match piece {
+        Piece::Added(id) => Some(*id),
+        Piece::Run(_) => None,
+    }));
+    let Some(start) = start else {
+        return Ok(None);
+    };
+    // The rendered turn: each added token, and the run after it with what it holds.
+    let mut walk = Walk::new(marks);
+    let mut expected: Vec<(u32, Range<usize>, Option<Slot>)> = Vec::new();
+    for piece in &pieces[start..] {
+        match piece {
+            Piece::Added(id) => {
+                walk.added(*id);
+                expected.push((*id, 0..0, None));
+            }
+            Piece::Run(range) => {
+                let held = walk.run(&text[range.clone()]).map(|(_, slot)| slot);
+                if let Some(last) = expected.last_mut() {
+                    (last.1, last.2) = (range.clone(), held);
+                }
+            }
+        }
+    }
+
+    let mut lengths = Vec::new();
+    let mut expected = expected.into_iter();
+    let mut at = 0;
+    while at < turn.len() {
+        if cancelled() {
+            return Ok(None);
+        }
+        let Some((_, true)) = codec.token(turn[at]) else {
+            return Ok(None);
+        };
+        let Some((id, range, slot)) = expected.next().filter(|(id, ..)| *id == turn[at]) else {
+            return Ok(None);
+        };
+        debug_assert_eq!(id, turn[at]);
+        let from = at + 1;
+        let run = &text[range.clone()];
+        // The run's bytes yet to be sampled; `None` once one differs.
+        let mut left = Some(run.as_bytes());
+        let mut sizes = Vec::new();
+        at = from;
+        while let Some(&id) = turn.get(at) {
+            let Some((token, added)) = codec.token(id) else {
+                return Ok(None);
+            };
+            if added {
+                break;
+            }
+            left = left.and_then(|left| left.strip_prefix(token));
+            sizes.push(token.len());
+            at += 1;
+        }
+        // Wholly the prompt's, or nothing was sampled after the last added token.
+        if at < prompt || (at == turn.len() && from == at) {
+            continue;
+        }
+        if left != Some(&[]) {
+            return Ok(None);
+        }
+        let sampled = &turn[from..at];
+        let encoded = if range.is_empty() {
+            Vec::new()
+        } else {
+            codec.encode_run(rendered, range.clone())?
+        };
+        if encoded == sampled {
+            continue;
+        }
+        let Some(slot) = slot else {
+            return Ok(None);
+        };
+        let Some(sizes) = run_lengths(sizes) else {
+            return Ok(None);
+        };
+        let mut read_back = Vec::with_capacity(sampled.len());
+        let token = |piece: &[u8]| codec.ordinary_token(piece);
+        if !split(run.as_bytes(), &sizes, token, |id| read_back.push(id)) || read_back != sampled {
+            return Ok(None);
+        }
+        lengths.push((slot, sizes));
+    }
+    Ok(Some(lengths))
+}

@@ -1,0 +1,317 @@
+//! Whether an answer, sent back, is the tokens it was generated in.
+//!
+//! When an answer to `POST /v1/responses` ends, its items are rendered back as the one
+//! assistant message they are and compared with the ids the engine computed
+//! (`eidola_engine_chat::replay`). Where they match, `response.done` carries `replay`:
+//! what to send back with the items so that the next prompt repeats those ids, and a
+//! prefix cache that holds them still does. Where anything differs there is none, and
+//! the client sends the answer as its text.
+//!
+//! **The check is never in the way.** It starts once the engine has finished the request,
+//! whose seat and KV are then another's, and runs on the blocking pool, at most
+//! [`CONCURRENT_CHECKS`] at once, while the answer's frames go on being written. The
+//! request keeps its admission permit, which is what bounds its memory, until its
+//! response ends, as every response does. An
+//! answer that is not checked within [`CHECK_LIMIT`], or whose check is refused, fails
+//! or panics, ends as it would have without `replay`. Dropping a [`Check`] (its client
+//! has gone) ends the work at the next run of text.
+//!
+//! Its work follows the answer's length and its tools', never the prompt's: what it
+//! renders is a question of one letter, and the answer.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use eidola_common::items::events::Replay;
+use eidola_common::items::{Content, Item};
+use eidola_engine_chat::json::Json;
+use eidola_engine_chat::replay::{Codec, Lengths, Slot, last_turn, sampled_lengths};
+use tokio::sync::{Semaphore, oneshot};
+use tokio::time::Instant;
+
+use crate::items::{AnswerOf, chat_messages, chat_tools, item_lengths, slots};
+use crate::model::{Codec as ModelCodec, LoadedModel};
+use crate::pipeline::{self, RenderedAnswer};
+
+/// How long an answer that has ended waits for its check.
+pub const CHECK_LIMIT: Duration = Duration::from_secs(1);
+
+/// The most checks that run at once. The rest wait their turn within
+/// [`CHECK_LIMIT`]: as many answers ending together take no more of the machine's
+/// cores, which the engine's own thread and every stream's share.
+pub const CONCURRENT_CHECKS: usize = 4;
+
+/// The most text an answer that is checked has, per token it was generated in: what the
+/// check holds is a few copies of it, within what a live request reserves for its
+/// output (`engine_deployment::live_request_bytes`). Ordinary text is four or five bytes
+/// a token.
+pub const CHECKED_BYTES_PER_TOKEN: usize = 32;
+
+/// What a request keeps for its answer's check.
+pub struct Checked {
+    request: AnswerOf,
+    /// The turn the answer is, as it was generated: the prompt's last, which the answer
+    /// continues (its generation header, or for a continuation the message so far), and
+    /// the ids sampled.
+    turn: Vec<u32>,
+    /// How many of them are the prompt's.
+    prompt: usize,
+}
+
+impl Checked {
+    /// For an answer to `prompt`, the ids `request` was rendered to. `None` for one that
+    /// will not be checked.
+    pub fn new(model: &LoadedModel, request: AnswerOf, prompt: &[u32]) -> Option<Checked> {
+        let start = match model.codec() {
+            ModelCodec::Text { tokenizer, .. } => last_turn(&**tokenizer, prompt),
+            ModelCodec::Qwen4(tokenizer) => last_turn(&**tokenizer, prompt),
+        }?;
+        request.tools.is_ok().then(|| Checked {
+            request,
+            turn: prompt[start..].to_vec(),
+            prompt: prompt.len() - start,
+        })
+    }
+
+    /// The next ids the answer was generated in, its end-of-sequence included.
+    pub fn sampled(&mut self, ids: &[u32]) {
+        self.turn.extend_from_slice(ids);
+    }
+
+    /// The `replay` of the answer, given out as `items`.
+    pub fn replay(
+        self,
+        model: &LoadedModel,
+        items: Vec<Item>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<Replay> {
+        let Checked {
+            request,
+            turn,
+            prompt,
+        } = self;
+        let text: usize = items.iter().map(text_bytes).sum();
+        if text > CHECKED_BYTES_PER_TOKEN * (turn.len() + 1024) {
+            return None;
+        }
+        // A continued message's reasoning is not among them: it is the prompt's, which is
+        // not compared.
+        let slots = slots(&items);
+        let mut messages = chat_messages(&items);
+        drop(items);
+        // More than one message is an order no prompt format writes as one turn.
+        if messages.len() != 1 {
+            return None;
+        }
+        let question = Json::Object(vec![
+            ("role".to_string(), Json::Str("user".to_string())),
+            ("content".to_string(), Json::Str("q".to_string())),
+        ]);
+        messages.insert(0, question);
+        let tools = match request.tools.ok()? {
+            Some(tools) => Some(chat_tools(&tools).ok()?),
+            None => None,
+        };
+        let rendered = pipeline::render_answer(
+            model,
+            Json::Array(messages),
+            tools,
+            request.reasoning_effort,
+        )
+        .ok()?;
+        let lengths = match (model.codec(), rendered) {
+            (ModelCodec::Text { tokenizer, .. }, RenderedAnswer::Text(rendered)) => {
+                lengths(&**tokenizer, &rendered, &turn, prompt, cancelled)
+            }
+            (ModelCodec::Qwen4(tokenizer), RenderedAnswer::Qwen4(rendered)) => {
+                lengths(&**tokenizer, &rendered, &turn, prompt, cancelled)
+            }
+            _ => None,
+        }?;
+        Some(Replay {
+            tokens: item_lengths(&slots, lengths)?,
+        })
+    }
+}
+
+fn text_bytes(item: &Item) -> usize {
+    match item {
+        Item::Message { content, .. } => match content {
+            Content::Text(text) => text.len(),
+            Content::Parts(parts) => parts.iter().map(|part| part.text.len()).sum(),
+        },
+        Item::Reasoning { content, .. } => content.len(),
+        Item::FunctionCall {
+            name, arguments, ..
+        } => name.len() + arguments.len(),
+        Item::FunctionCallOutput { .. } => 0,
+    }
+}
+
+fn lengths<C: Codec>(
+    codec: &C,
+    rendered: &C::Prompt,
+    turn: &[u32],
+    prompt: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Vec<(Slot, Lengths)>> {
+    sampled_lengths(codec, rendered, turn, prompt, cancelled)
+        .ok()
+        .flatten()
+}
+
+/// A check under way.
+pub struct Check {
+    found: oneshot::Receiver<Option<Replay>>,
+    until: Instant,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Check {
+    /// Runs `work`, which is told when nothing waits for it any more, on the blocking
+    /// pool once one of `slots` is free.
+    pub fn start(
+        slots: Arc<Semaphore>,
+        work: impl FnOnce(&dyn Fn() -> bool) -> Option<Replay> + Send + 'static,
+    ) -> Check {
+        let (found, receiver) = oneshot::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let until = Instant::now() + CHECK_LIMIT;
+        let told = cancelled.clone();
+        tokio::spawn(async move {
+            // What is waiting for a slot holds the answer and nothing else, until then.
+            let Ok(Ok(slot)) = tokio::time::timeout_at(until, slots.acquire_owned()).await else {
+                return;
+            };
+            tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                let cancelled = || told.load(Ordering::Relaxed);
+                if !cancelled() {
+                    let _ = found.send(work(&cancelled));
+                }
+            });
+        });
+        Check {
+            found: receiver,
+            until,
+            cancelled,
+        }
+    }
+
+    /// The check's answer, or `None` while it still has time. A check that failed, or
+    /// ran out of it, found no replay.
+    pub fn poll(&mut self, now: Instant) -> Option<Option<Replay>> {
+        use oneshot::error::TryRecvError;
+        match self.found.try_recv() {
+            Ok(found) => Some(found),
+            Err(TryRecvError::Closed) => Some(None),
+            Err(TryRecvError::Empty) if now < self.until => None,
+            Err(TryRecvError::Empty) => {
+                self.cancelled.store(true, Ordering::Relaxed);
+                Some(None)
+            }
+        }
+    }
+}
+
+impl Drop for Check {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slots(free: usize) -> Arc<Semaphore> {
+        Arc::new(Semaphore::new(free))
+    }
+
+    async fn found(check: &mut Check) -> Option<Replay> {
+        loop {
+            if let Some(found) = check.poll(Instant::now()) {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_check_answers_once_it_has_run() {
+        let replay = Replay { tokens: vec![None] };
+        let given = replay.clone();
+        let slots = slots(1);
+        let mut check = Check::start(slots.clone(), move |_| Some(given));
+        assert_eq!(found(&mut check).await, Some(replay));
+        // The slot is the next check's.
+        let mut next = Check::start(slots, |_| None);
+        assert_eq!(found(&mut next).await, None);
+    }
+
+    /// A check that panics is one that found nothing, at once, and gives its slot back.
+    #[tokio::test]
+    async fn a_check_that_panics_finds_nothing() {
+        let slots = slots(1);
+        let start = Instant::now();
+        let mut check = Check::start(slots.clone(), |_| panic!("a check's own"));
+        assert_eq!(found(&mut check).await, None);
+        assert!(start.elapsed() < CHECK_LIMIT);
+        drop(slots.acquire().await.unwrap());
+    }
+
+    /// Past its limit a check is over, whatever it still does, and is told to stop.
+    #[tokio::test]
+    async fn a_check_past_its_limit_is_over_and_told() {
+        let (told, stopped) = std::sync::mpsc::channel();
+        let (starts, started) = oneshot::channel();
+        let mut check = Check::start(slots(1), move |cancelled| {
+            starts.send(()).unwrap();
+            while !cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            told.send(()).unwrap();
+            Some(Replay { tokens: Vec::new() })
+        });
+        started.await.unwrap();
+        assert_eq!(check.poll(check.until - Duration::from_millis(1)), None);
+        assert_eq!(check.poll(check.until), Some(None));
+        stopped
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the work ended");
+    }
+
+    /// A client that leaves while its answer is checked ends the work.
+    #[tokio::test]
+    async fn a_check_whose_client_leaves_is_told() {
+        let (told, stopped) = std::sync::mpsc::channel();
+        let (starts, started) = oneshot::channel();
+        let check = Check::start(slots(1), move |cancelled| {
+            starts.send(()).unwrap();
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while !cancelled() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            told.send(cancelled()).unwrap();
+            None
+        });
+        started.await.unwrap();
+        drop(check);
+        assert_eq!(stopped.recv_timeout(Duration::from_secs(10)), Ok(true));
+    }
+
+    /// One that never had a slot, and one whose client left while it waited, do no work.
+    #[tokio::test]
+    async fn a_check_without_a_slot_does_nothing() {
+        let slots = slots(1);
+        let held = slots.clone().acquire_owned().await.unwrap();
+        let mut waits = Check::start(slots.clone(), |_| unreachable!("it has no slot"));
+        let left = Check::start(slots.clone(), |_| unreachable!("its client left"));
+        drop(left);
+        assert_eq!(found(&mut waits).await, None);
+        drop(held);
+        tokio::task::yield_now().await;
+        drop(slots.acquire().await.unwrap());
+    }
+}

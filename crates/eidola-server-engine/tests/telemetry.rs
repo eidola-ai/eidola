@@ -357,15 +357,41 @@ async fn a_seed_reaches_no_log_metric_or_refusal() {
     assert_eq!(status, 400, "{v}");
     assert!(!v.to_string().contains(&seed), "{v}");
 
+    // The same by the items route, with a cache key and what was said.
+    const SAID: &str = "xylophone-confidence";
+    let key = common::api_suite::key(0x5a);
+    let items = serde_json::json!({
+        "model": common::MODEL_ID,
+        "input": [{"type": "message", "role": "user", "content": SAID}],
+        "max_output_tokens": 4,
+        "temperature": 1.0,
+        "seed": SEED,
+        "cache_key": key,
+    });
+    let answered = format!("{:?}", node.answer(&items).await);
+    let mut refused = items.clone();
+    refused["stop"] = serde_json::json!(["a", "b", "c", "d", "e"]);
+    let refused = node.respond(&refused).send().await.unwrap();
+    assert_eq!(refused.status().as_u16(), 400);
+    let refused = refused.text().await.unwrap();
+    for secret in [seed.as_str(), key.as_str(), SAID] {
+        assert!(!answered.contains(secret), "{answered}");
+        assert!(!refused.contains(secret), "{refused}");
+    }
+
     provider.force_flush().unwrap();
     let exported = format!("{:?}", exporter.get_finished_metrics().unwrap());
     assert!(
         exported.contains("engine.node.requests"),
         "metrics were exported"
     );
-    assert!(!exported.contains(&seed), "{exported}");
+    for secret in [seed.as_str(), key.as_str(), SAID] {
+        assert!(!exported.contains(secret), "{exported}");
+    }
     let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
     assert!(!logged.is_empty(), "the node logged its lifecycle");
-    assert!(!logged.contains(&seed), "{logged}");
+    for secret in [seed.as_str(), key.as_str(), SAID] {
+        assert!(!logged.contains(secret), "{logged}");
+    }
     provider.shutdown().unwrap();
 }

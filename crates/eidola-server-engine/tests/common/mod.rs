@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use eidola_common::items::events::Event;
 use eidola_engine_chat::qwen4::Qwen4Tokenizer;
 use eidola_engine_chat::{Tokenizer, mimo, qwen};
 use eidola_server_engine::config::{Config, ExecutorKind, WeightsStorage, env};
@@ -321,6 +322,8 @@ pub struct TestNode {
     pub admission: Arc<eidola_server_engine::worker::Admission>,
     /// The node's preparation slots.
     pub preparing: Arc<tokio::sync::Semaphore>,
+    /// The slots it checks answers in.
+    pub checks: Arc<tokio::sync::Semaphore>,
     pub client: reqwest::Client,
     /// What the node's telemetry instruments observe when they are read.
     pub telemetry: eidola_server_engine::telemetry::Source,
@@ -388,6 +391,7 @@ impl TestNode {
             engine: node.engine,
             admission: node.admission,
             preparing: node.preparing,
+            checks: node.checks,
             client: http_client(),
             telemetry: node.telemetry,
             server,
@@ -414,6 +418,30 @@ impl TestNode {
             .bearer_auth(TOKEN)
             .header("x-eidola-weights-sha256", &self.weights)
             .json(&body)
+    }
+
+    /// An items request with valid gateway headers.
+    pub fn respond(&self, body: &Value) -> reqwest::RequestBuilder {
+        self.client
+            .post(format!("{}/v1/responses", self.base))
+            .bearer_auth(TOKEN)
+            .header("x-eidola-weights-sha256", &self.weights)
+            .json(body)
+    }
+
+    /// The events an items request is answered by, all but its `[DONE]`, which is
+    /// checked to end them.
+    pub async fn answer(&self, body: &Value) -> Vec<Event> {
+        let r = self.respond(body).send().await.unwrap();
+        let status = r.status().as_u16();
+        let wire = r.bytes().await.unwrap();
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&wire));
+        let mut events = events_of(&wire);
+        assert_eq!(events.pop().as_deref(), Some("[DONE]"), "{events:?}");
+        events
+            .iter()
+            .map(|e| serde_json::from_str(e).unwrap_or_else(|_| panic!("{e}")))
+            .collect()
     }
 
     /// The status and the answer as one completion: a refusal's body as it is, and a

@@ -2,13 +2,14 @@
 //!
 //! | Route | Auth | Purpose |
 //! |---|---|---|
+//! | `POST /v1/responses` | gateway token + weights hash | a list of items, answered as a stream of them |
 //! | `POST /v1/chat/completions` | gateway token + weights hash | the strict chat subset, answered as a stream |
 //! | `GET /v1/engine/info` | gateway token | model id, weights hash, build, executor, device, instance id |
 //! | `GET /health/live` | none | engine thread health |
 //! | `GET /health/ready` | none | model loaded, engine healthy, not draining |
 //! | `GET /healthz` | none | gateway probe with storage mode; `503 draining` while draining |
 //!
-//! A chat request is refused, in this order and before anything is computed: a missing
+//! Either request is refused, in this order and before anything is computed: a missing
 //! or wrong gateway token; a missing or different `X-Eidola-Weights-Sha256` (checked
 //! before the body is read); a draining node or a full admission bound (checked before
 //! the body is read, `crate::drain`); a
@@ -27,6 +28,10 @@
 //! around every route). The host and the network between this node and the gateway see
 //! how long a response ran and a padded one's bucket, not the size or timing of its
 //! steps.
+//!
+//! **A finished answer to `/v1/responses` may be checked** (`crate::replay`) before its
+//! `response.done` is written: after the engine is done with it, while its frames go on
+//! being written, and for [`crate::replay::CHECK_LIMIT`] at most.
 //!
 //! **Memory is bounded at every stage.** A request takes an admission permit
 //! (`AppState::admission`, `MAX_REQUESTS` of them) before its first body byte is read,
@@ -66,9 +71,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use eidola_common::engine_protocol::DeclaredPrefixRefusal;
 use eidola_common::engine_protocol::STREAM_CADENCE;
+use eidola_common::items::Item;
+use eidola_common::items::events::{Event, IncompleteReason, Status, Usage};
 use eidola_common::stream_shape::{Framer, StreamEvent, pad_body};
 use eidola_engine::engine::{FinishReason, SubmitError};
 use eidola_engine::secret::SaltDeriver;
+use eidola_engine_chat::{ChatDelta, FinishReason as DecodedFinish};
 use futures_util::stream::Stream;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -80,8 +88,10 @@ use crate::auth::CallerTokens;
 use crate::config::WeightsStorage;
 use crate::drain::Drain;
 use crate::error::ApiError;
+use crate::items::{self, Answer};
 use crate::model::LoadedModel;
 use crate::pipeline::{self, Decoder, Prepared};
+use crate::replay::{Check, Checked};
 use crate::worker::{Admission, EngineHandle, Output, Refused, RequestGuard};
 
 /// The request header carrying the weights hash the gateway expects.
@@ -119,6 +129,8 @@ pub struct AppState {
     /// The preparation slots: requests whose body is being read or parsed, or whose
     /// prompt is being rendered and tokenized (module docs).
     pub preparing: Arc<tokio::sync::Semaphore>,
+    /// The answers being checked (`crate::replay`).
+    pub checks: Arc<tokio::sync::Semaphore>,
     /// The graceful shutdown's state, over `admission`.
     pub drain: Arc<Drain>,
     /// How long a body may take to arrive once its preparation slot is held.
@@ -295,6 +307,7 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WriteDeadline<S
 /// The node's router, every response shaped ([`shape_response`]).
 pub fn router(state: Arc<AppState>) -> Router {
     let authenticated = Router::new()
+        .route("/v1/responses", post(responses))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/engine/info", get(engine_info))
         .route_layer(middleware::from_fn_with_state(
@@ -448,7 +461,19 @@ fn check_weights_header(state: &AppState, headers: &HeaderMap) -> Result<(), Api
 }
 
 async fn chat_completions(State(state): State<Arc<AppState>>, request: Request) -> Response {
-    match chat(state.clone(), request).await {
+    answered(state.clone(), chat(state, request)).await
+}
+
+async fn responses(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    answered(state.clone(), respond(state, request)).await
+}
+
+/// `answer`, a refusal counted where it is the node's own failure.
+async fn answered(
+    state: Arc<AppState>,
+    answer: impl Future<Output = Result<Response, ApiError>>,
+) -> Response {
+    match answer.await {
         Ok(r) => r,
         Err(e) => {
             // Counted, never logged: a line per request would be a record of it.
@@ -461,6 +486,64 @@ async fn chat_completions(State(state): State<Arc<AppState>>, request: Request) 
 }
 
 async fn chat(state: Arc<AppState>, request: Request) -> Result<Response, ApiError> {
+    let parse = |body: &[u8], model: &str| Ok((api::parse_request(body, model)?, ()));
+    let Admitted { run, decoder, .. } =
+        admit(state, request, "chatcmpl-", parse, |_, (), _| ()).await?;
+    Ok(stream_response(ChatEvents {
+        run,
+        decoder,
+        reported: 0,
+    }))
+}
+
+async fn respond(state: Arc<AppState>, request: Request) -> Result<Response, ApiError> {
+    let Admitted {
+        run,
+        decoder,
+        declared,
+        kept: (continued, checked),
+    } = admit(
+        state,
+        request,
+        "resp_",
+        items::parse_request,
+        |model, mut answer, prompt| {
+            let continued = answer.continued.take();
+            (continued, Checked::new(model, answer, prompt))
+        },
+    )
+    .await?;
+    Ok(stream_response(ItemEvents {
+        run,
+        decoder: Some(decoder),
+        declared,
+        continued,
+        checked,
+        answer: Answer::default(),
+        reported: 0,
+        ending: None,
+    }))
+}
+
+/// A request in the engine, and what is kept of it to answer it by.
+struct Admitted<K> {
+    run: Run,
+    decoder: Decoder,
+    /// The tokens it declared cached.
+    declared: u32,
+    kept: K,
+}
+
+/// Takes `request` from its headers to the engine (module docs). `parse` reads its body,
+/// and `keep` what its answer needs of it and of the ids it was rendered to; both run
+/// off the async runtime.
+async fn admit<A: Send + 'static, K: Send + 'static>(
+    state: Arc<AppState>,
+    request: Request,
+    id_prefix: &str,
+    parse: impl FnOnce(&[u8], &str) -> Result<(ValidRequest, A), ApiError> + Send + 'static,
+    keep: impl FnOnce(&LoadedModel, A, &[u32]) -> K + Send + 'static,
+) -> Result<Admitted<K>, ApiError> {
     check_weights_header(&state, request.headers())?;
     // Held from before the first body byte until the request's last token, so it bounds
     // the requests waiting for a preparation slot too. `Draining` and `Overloaded` only
@@ -503,8 +586,8 @@ async fn chat(state: Arc<AppState>, request: Request) -> Result<Response, ApiErr
     // preparation slot go with the body and its parse and come back with the result: a
     // handler dropped meanwhile leaves the parse to finish inside both.
     let parse_state = state.clone();
-    let (req, permit, preparing) = spawn_parse(permit, preparing, move || {
-        let req = api::parse_request(&body, &parse_state.model_id);
+    let ((req, answer), permit, preparing) = spawn_parse(permit, preparing, move || {
+        let req = parse(&body, &parse_state.model_id);
         drop(body);
         req
     })
@@ -518,10 +601,13 @@ async fn chat(state: Arc<AppState>, request: Request) -> Result<Response, ApiErr
     // disconnect). The slot is released there once the request is prepared; the permit
     // comes back with the prepared request and goes on into the engine with the
     // submission, released only when the work it admitted has ended.
-    let (prepared, permit) =
-        spawn_preparation(permit, preparing, move || prepare(&prep_state, id, req))
-            .await
-            .map_err(|_| ApiError::Internal("request preparation panicked"))??;
+    let ((prepared, kept), permit) = spawn_preparation(permit, preparing, move || {
+        let prepared = prepare(&prep_state, id, req)?;
+        let kept = keep(&prep_state.model, answer, &prepared.request.prompt);
+        Ok((prepared, kept))
+    })
+    .await
+    .map_err(|_| ApiError::Internal("request preparation panicked"))??;
     let Prepared {
         request,
         prompt_tokens,
@@ -530,6 +616,7 @@ async fn chat(state: Arc<AppState>, request: Request) -> Result<Response, ApiErr
         window_bound,
         declared,
     } = prepared;
+    let declared_tokens = request.required_cached_tokens;
 
     // Past the drain's deadline nothing new reaches the engine: refused as before
     // admission, since nothing of it is computed.
@@ -544,7 +631,7 @@ async fn chat(state: Arc<AppState>, request: Request) -> Result<Response, ApiErr
         await_admission(guard, events, prompt_tokens, declared, &state.drain).await?;
 
     let response = ResponseMeta {
-        id: pipeline::random_id("chatcmpl-"),
+        id: pipeline::random_id(id_prefix),
         created: unix_now(),
         model: state.model_id.clone(),
         prompt_tokens,
@@ -559,7 +646,12 @@ async fn chat(state: Arc<AppState>, request: Request) -> Result<Response, ApiErr
         response,
         cached_prompt_tokens: 0,
     };
-    Ok(stream_response(run, decoder))
+    Ok(Admitted {
+        run,
+        decoder,
+        declared: declared_tokens,
+        kept,
+    })
 }
 
 /// Waits for the engine to accept a submitted request and, when the request declares a
@@ -658,7 +750,7 @@ fn submit_error(e: SubmitError, prompt_tokens: u32) -> ApiError {
             format!("the prompt ({prompt_tokens} tokens) does not fit this node"),
         ),
         SubmitError::EmptyPrompt => ApiError::invalid("the prompt is empty"),
-        SubmitError::ZeroMaxTokens => ApiError::invalid("max_completion_tokens must be at least 1"),
+        SubmitError::ZeroMaxTokens => ApiError::invalid("the output limit must be at least 1"),
         // The requirement reaches the final prompt token, which is always recomputed: the
         // cache can never hold it.
         SubmitError::UnsatisfiablePrefix => {
@@ -718,8 +810,11 @@ enum Polled {
 }
 
 impl Run {
-    /// What one engine event (or the channel's end, `None`) produced.
-    fn on_output(&mut self, output: Option<Output>, decoder: &mut Decoder) -> Polled {
+    /// The tokens one engine event generated, and the engine's finish.
+    fn take(
+        &mut self,
+        output: Option<Output>,
+    ) -> Result<(Vec<u32>, Option<FinishReason>), ApiError> {
         match output {
             Some(Output::Tokens {
                 tokens,
@@ -732,23 +827,54 @@ impl Run {
                 if finish.is_some() {
                     self.guard.finished();
                 }
-                match decoder.push(&tokens, finish) {
-                    Ok(step) => {
-                        if step.stopped_by_sequence {
-                            self.guard.cancel();
-                        }
-                        Polled::Step(step)
-                    }
-                    Err(e) => Polled::Failed(e),
-                }
+                Ok((tokens, finish))
             }
             Some(Output::Failed) | None => {
                 self.guard.finished();
-                Polled::Failed(ApiError::Unavailable)
+                Err(ApiError::Unavailable)
             }
             Some(Output::Accepted) | Some(Output::Rejected(_)) | Some(Output::Admitted) => {
-                Polled::Failed(ApiError::Internal("unexpected engine message"))
+                Err(ApiError::Internal("unexpected engine message"))
             }
+        }
+    }
+
+    /// What one engine event (or the channel's end, `None`) produced.
+    fn on_output(&mut self, output: Option<Output>, decoder: &mut Decoder) -> Polled {
+        let step = self
+            .take(output)
+            .and_then(|(tokens, finish)| decoder.push(&tokens, finish));
+        match step {
+            Ok(step) => {
+                if step.stopped_by_sequence {
+                    self.guard.cancel();
+                }
+                Polled::Step(step)
+            }
+            Err(e) => Polled::Failed(e),
+        }
+    }
+
+    /// Ends the response with `error`.
+    fn fail(&self, error: ApiError, framer: &mut Framer) {
+        // Counted, never logged: a line per stream would be a record of it.
+        self.state.streams_failed.fetch_add(1, Ordering::Relaxed);
+        framer.push(&StreamEvent::Error(error.to_body().to_string()));
+    }
+
+    /// Ends the stream at the drain's deadline (`crate::drain`): the request is cancelled
+    /// in the engine, and the stream ends as one that reached its output limit there, a
+    /// `length` ending with the final usage of what it gave out, continuable where an
+    /// ending at that token would be. Output the engine made that was not yet read is
+    /// neither given out nor counted.
+    fn cut(&mut self, decoder: &mut Decoder) -> Output {
+        self.guard.cancel();
+        self.state.drain.count_cut();
+        decoder.cut_short();
+        Output::Tokens {
+            tokens: Vec::new(),
+            cached_prompt_tokens: None,
+            finish: Some(FinishReason::Length),
         }
     }
 }
@@ -791,39 +917,43 @@ fn chunk(r: &ResponseMeta, choices: Value, usage: Option<Value>) -> StreamEvent 
     StreamEvent::Json(c.to_string())
 }
 
-/// The only answer to an admitted request (`api::parse_request` refuses any request that
-/// does not ask for a stream with `stream_options.include_usage`): a role chunk, one
-/// chunk per non-empty delta, a finish chunk, the usage chunk (`choices: []`), then
-/// `[DONE]`; a failure partway ends it with an `event: error`. Dropping the stream (the
-/// client went away) drops the request's guard, which cancels it in the engine. A
-/// client's blocking request is the gateway's to assemble from this.
+/// What a streamed response's events come from.
+trait Source: Unpin + Send + 'static {
+    fn run(&mut self) -> &mut Run;
+
+    /// Queues the events a response opens with, before the first token is computed.
+    fn open(&mut self, framer: &mut Framer);
+
+    /// Queues the events one engine event (or the channel's end) produced.
+    fn on_output(&mut self, output: Option<Output>, framer: &mut Framer);
+
+    /// Ends the response now, short of the engine's own end.
+    fn cut(&mut self, framer: &mut Framer);
+
+    /// Whether the engine's output is over and only the response's last events are to
+    /// come; queues them on `framer` once they can be.
+    fn ending(&mut self, _framer: &mut Framer) -> bool {
+        false
+    }
+}
+
+/// The answer to an admitted request, **written in frames** ([`Shaped`]): the events go
+/// into a [`Framer`], and the body is one frame of [`STREAM_CADENCE`]'s size per tick,
+/// from the moment the response opens (its first event is in the first) until the frame
+/// that carries the last event. A failure partway ends it with an `event: error`.
+/// Dropping the stream (the client went away) drops the request's guard, which cancels
+/// it in the engine.
 ///
-/// The role chunk and every delta chunk also carry the running `usage` (the prompt, and the completion tokens decoded so far, held-back text
-/// included), and a step that moved the count while giving out no delta (a tool call
-/// still being read, a held stop prefix or partial tag, a skipped special token) sends
-/// a chunk with an empty delta carrying the count alone: the gateway, which bills,
-/// keeps the last count it received, so a request it cuts short (its client went
-/// away, or it reached its deadline) is charged for what was generated rather than
-/// for nothing or for everything. The gateway forwards only the final usage chunk to
-/// its client, and never a chunk that carries the count alone.
-///
-/// **Written in frames** ([`Shaped`]): the events go into a [`Framer`], and the body is
-/// one frame of [`STREAM_CADENCE`]'s size per tick, from the moment the response opens
-/// (the role chunk is in the first) until the frame that carries the last event.
-fn stream_response(run: Run, decoder: Decoder) -> Response {
-    let mut events = Events {
-        run,
-        decoder,
-        reported: 0,
-    };
+/// Every event that gives out text also carries the running count of completion tokens
+/// decoded so far, held-back text included, and a step that moved the count while giving
+/// out nothing (a tool call still being read, a held stop prefix or partial tag, a
+/// skipped special token) sends the count alone: the gateway, which bills, keeps the last
+/// count it received, so a request it cuts short (its client went away, or it reached
+/// its deadline) is charged for what was generated rather than for nothing or for
+/// everything. The gateway forwards none of these counts but the final one.
+fn stream_response(mut events: impl Source) -> Response {
     let mut framer = Framer::new(STREAM_CADENCE);
-    // The role chunk goes out at once, before the first token is computed.
-    let running = events.running_usage();
-    framer.push(&chunk(
-        &events.run.response,
-        json!([{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]),
-        Some(running),
-    ));
+    events.open(&mut framer);
     let mut interval = tokio::time::interval(STREAM_CADENCE.tick());
     // A late tick moves the schedule rather than writing two frames back to back.
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -845,15 +975,17 @@ fn stream_response(run: Run, decoder: Decoder) -> Response {
     response
 }
 
-/// A streamed request's events, as the engine's output turns into them.
-struct Events {
+/// A chat request's events: a role chunk, one chunk per non-empty delta, a finish chunk,
+/// the usage chunk (`choices: []`), then `[DONE]`. The role chunk, every delta chunk and a
+/// chunk with an empty delta that is the count alone carry the running `usage`.
+struct ChatEvents {
     run: Run,
     decoder: Decoder,
     /// The completion count the last chunk sent carried.
     reported: u32,
 }
 
-impl Events {
+impl ChatEvents {
     /// The running `usage`.
     fn running_usage(&mut self) -> Value {
         self.reported = self.decoder.completion_tokens();
@@ -863,8 +995,22 @@ impl Events {
             self.run.cached_prompt_tokens,
         )
     }
+}
 
-    /// Queue on `framer` the events one engine event (or the channel's end) produced.
+impl Source for ChatEvents {
+    fn run(&mut self) -> &mut Run {
+        &mut self.run
+    }
+
+    fn open(&mut self, framer: &mut Framer) {
+        let running = self.running_usage();
+        framer.push(&chunk(
+            &self.run.response,
+            json!([{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]),
+            Some(running),
+        ));
+    }
+
     fn on_output(&mut self, output: Option<Output>, framer: &mut Framer) {
         match self.run.on_output(output, &mut self.decoder) {
             Polled::Step(step) => {
@@ -903,32 +1049,224 @@ impl Events {
                     framer.push(&StreamEvent::Done);
                 }
             }
-            Polled::Failed(e) => {
-                // Counted, never logged: a line per stream would be a record of it.
-                self.run
-                    .state
-                    .streams_failed
-                    .fetch_add(1, Ordering::Relaxed);
-                framer.push(&StreamEvent::Error(e.to_body().to_string()));
-            }
+            Polled::Failed(e) => self.run.fail(e, framer),
         }
     }
 
-    /// Ends the stream at the drain's deadline (`crate::drain`): the request is cancelled
-    /// in the engine, and the stream ends as one that reached its output limit there, a
-    /// `length` ending with the final usage of what it gave out, continuable where an
-    /// ending at that token would be. Output the engine made that was not yet read is
-    /// neither given out nor counted.
     fn cut(&mut self, framer: &mut Framer) {
-        self.run.guard.cancel();
-        self.run.state.drain.count_cut();
-        self.decoder.cut_short();
-        let ending = Output::Tokens {
-            tokens: Vec::new(),
-            cached_prompt_tokens: None,
-            finish: Some(FinishReason::Length),
-        };
+        let ending = self.run.cut(&mut self.decoder);
         self.on_output(Some(ending), framer);
+    }
+}
+
+/// An items request's events (`eidola_common::items::events`).
+struct ItemEvents {
+    run: Run,
+    /// Until the answer ends.
+    decoder: Option<Decoder>,
+    declared: u32,
+    /// The item the answer continues, until it opens.
+    continued: Option<Item>,
+    /// What the answer's check needs, if it is to be checked.
+    checked: Option<Checked>,
+    answer: Answer,
+    /// The count the last event sent carried.
+    reported: u32,
+    ending: Option<Ending>,
+}
+
+/// How an answer ended, until its check says how it is to be sent back.
+struct Ending {
+    status: Status,
+    reason: Option<IncompleteReason>,
+    usage: Usage,
+    continuable: Option<bool>,
+    check: Option<Check>,
+}
+
+impl ItemEvents {
+    /// Reads what one engine event generated, a token at a time: the events are then the
+    /// same however the engine grouped its steps.
+    fn read(
+        &mut self,
+        decoder: &mut Decoder,
+        tokens: &[u32],
+        finish: Option<FinishReason>,
+        events: &mut Vec<Event>,
+    ) -> Result<pipeline::Step, ApiError> {
+        let (rest, last) = tokens.split_at(tokens.len().saturating_sub(1));
+        for token in rest {
+            let step = decoder.push(std::slice::from_ref(token), None)?;
+            self.answer.push(step.delta, events);
+            if step.finish.is_some() {
+                return Ok(pipeline::Step {
+                    delta: ChatDelta::default(),
+                    ..step
+                });
+            }
+        }
+        let mut step = decoder.push(last, finish)?;
+        self.answer.push(std::mem::take(&mut step.delta), events);
+        Ok(step)
+    }
+
+    /// Ends the answer: its last item, and the check of what it gave out.
+    fn finish(
+        &mut self,
+        decoder: &Decoder,
+        step: &pipeline::Step,
+        reason: DecodedFinish,
+        events: &mut Vec<Event>,
+    ) {
+        self.answer.finish(events);
+        let (status, reason) = match reason {
+            DecodedFinish::Length if step.out_of_room => {
+                (Status::Incomplete, Some(IncompleteReason::Context))
+            }
+            DecodedFinish::Length => (Status::Incomplete, Some(IncompleteReason::MaxOutputTokens)),
+            DecodedFinish::Stop | DecodedFinish::ToolCalls => (Status::Completed, None),
+        };
+        let usage = Usage {
+            input_tokens: self.run.response.prompt_tokens,
+            cached_tokens: self.run.cached_prompt_tokens,
+            output_tokens: decoder.completion_tokens(),
+            reasoning_tokens: decoder.reasoning_tokens(),
+        };
+        // A matched stop sequence was generated and not given out; and where the format
+        // continues an answer cut off, one that would not resume as it was being read
+        // (half a tag, half a stop sequence) is not checked either.
+        let continues = self.run.state.model.codec().format().continues_messages();
+        let whole = !step.stopped_by_sequence
+            && (status == Status::Completed || step.resumes || !continues);
+        let items = std::mem::take(&mut self.answer).into_items();
+        let draining = self.run.state.drain.draining();
+        let check = self
+            .checked
+            .take()
+            .filter(|_| whole && !draining)
+            .map(|checked| {
+                let state = self.run.state.clone();
+                Check::start(state.checks.clone(), move |cancelled| {
+                    checked.replay(&state.model, items, cancelled)
+                })
+            });
+        self.ending = Some(Ending {
+            status,
+            reason,
+            usage,
+            continuable: step.continuable,
+            check,
+        });
+    }
+}
+
+impl Source for ItemEvents {
+    fn run(&mut self) -> &mut Run {
+        &mut self.run
+    }
+
+    fn open(&mut self, framer: &mut Framer) {
+        // What the prefix cache held beyond what the request declared is not known
+        // before the first token; `response.done` says.
+        let mut events = vec![Event::Created {
+            id: self.run.response.id.clone(),
+            model: self.run.response.model.clone(),
+            input_tokens: self.run.response.prompt_tokens,
+            cached_tokens: self.declared,
+        }];
+        if let Some(item) = self.continued.take() {
+            self.answer = Answer::continuing(item, &mut events);
+        }
+        push_events(framer, &events);
+    }
+
+    fn on_output(&mut self, output: Option<Output>, framer: &mut Framer) {
+        let mut events = Vec::new();
+        let Some(mut decoder) = self.decoder.take() else {
+            return;
+        };
+        let read = match self.run.take(output) {
+            Ok((tokens, finish)) => {
+                if let Some(checked) = &mut self.checked {
+                    checked.sampled(&tokens);
+                }
+                self.read(&mut decoder, &tokens, finish, &mut events)
+            }
+            Err(e) => Err(e),
+        };
+        let step = match read {
+            Ok(step) => step,
+            Err(e) => return self.run.fail(e, framer),
+        };
+        if step.stopped_by_sequence {
+            self.run.guard.cancel();
+        }
+        let generated = decoder.completion_tokens();
+        let mut told = false;
+        for event in &mut events {
+            if let Event::ItemDelta { output_tokens, .. } = event {
+                *output_tokens = Some(generated);
+                told = true;
+            }
+        }
+        if let Some(reason) = step.finish {
+            self.finish(&decoder, &step, reason, &mut events);
+        } else {
+            self.decoder = Some(decoder);
+            if !told && generated != self.reported {
+                // The count moved and no text came of it: the count alone.
+                events.push(Event::Usage {
+                    output_tokens: generated,
+                });
+                told = true;
+            }
+        }
+        if told {
+            self.reported = generated;
+        }
+        push_events(framer, &events);
+        self.ending(framer);
+    }
+
+    fn cut(&mut self, framer: &mut Framer) {
+        if let Some(decoder) = &mut self.decoder {
+            let ending = self.run.cut(decoder);
+            self.on_output(Some(ending), framer);
+        }
+    }
+
+    fn ending(&mut self, framer: &mut Framer) -> bool {
+        let Some(ending) = &mut self.ending else {
+            return false;
+        };
+        // A draining node has no time to wait, or to write a long `replay` in.
+        let replay = match &mut ending.check {
+            Some(check) if !self.run.state.drain.draining() => {
+                match check.poll(tokio::time::Instant::now()) {
+                    Some(found) => found,
+                    None => return true,
+                }
+            }
+            _ => None,
+        };
+        let done = Event::Done {
+            status: ending.status,
+            reason: ending.reason,
+            usage: ending.usage,
+            continuable: ending.continuable,
+            replay,
+        };
+        self.ending = None;
+        push_events(framer, &[done]);
+        framer.push(&StreamEvent::Done);
+        true
+    }
+}
+
+fn push_events(framer: &mut Framer, events: &[Event]) {
+    for event in events {
+        let json = serde_json::to_string(event).expect("an event serializes");
+        framer.push(&StreamEvent::Json(json));
     }
 }
 
@@ -941,15 +1279,15 @@ impl Events {
 /// the ticks, and so the reading of the engine's output: the engine cuts the request off
 /// once its buffer is full, and the connection fails once its writes have stalled for
 /// [`WRITE_STALL_DEADLINE`], which drops this stream. Past the drain's deadline the
-/// next tick ends the stream ([`Events::cut`]), and sooner when it holds as much as it
+/// next tick ends the stream ([`Source::cut`]), and sooner when it holds as much as it
 /// can still deliver before serving stops (`Drain::stream_budget`).
-struct Shaped {
-    events: Events,
+struct Shaped<S> {
+    events: S,
     framer: Framer,
     interval: Interval,
 }
 
-impl Stream for Shaped {
+impl<S: Source> Stream for Shaped<S> {
     type Item = Result<Vec<u8>, Infallible>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -964,21 +1302,24 @@ impl Stream for Shaped {
         // included, before serving stops; once it holds that much it ends.
         let budget = this
             .events
-            .run
+            .run()
             .state
             .drain
             .stream_budget(tokio::time::Instant::now());
         let limit = budget.map_or(STREAM_BACKLOG_BYTES, |b| b.min(STREAM_BACKLOG_BYTES));
-        while !this.framer.done() && this.framer.backlog() < limit {
-            let output = match this.events.run.events.try_recv() {
+        // An answer whose output is over reads no more of it.
+        let mut ending = this.events.ending(&mut this.framer);
+        while !ending && !this.framer.done() && this.framer.backlog() < limit {
+            let output = match this.events.run().events.try_recv() {
                 Ok(output) => Some(output),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => None,
             };
             this.events.on_output(output, &mut this.framer);
+            ending = this.events.ending(&mut this.framer);
         }
         let full = budget.is_some_and(|b| this.framer.backlog() >= b);
-        if !this.framer.done() && (full || this.events.run.state.drain.cutting()) {
+        if !ending && !this.framer.done() && (full || this.events.run().state.drain.cutting()) {
             this.events.cut(&mut this.framer);
         }
         Poll::Ready(Some(Ok(this.framer.frame())))

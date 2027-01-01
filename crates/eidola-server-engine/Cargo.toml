@@ -52,7 +52,8 @@ eidola-tls = { path = "../eidola-tls" }
 webpki-roots = "1"
 rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# `raw_value` finds a request's tools in its body without copying the rest.
+serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.11"
 subtle = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }

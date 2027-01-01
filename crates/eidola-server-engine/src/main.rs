@@ -71,6 +71,7 @@ fn run(otel: Option<&telemetry::OtelGuard>) -> Result<(), Box<dyn std::error::Er
         preparing: _,
         drain,
         weights_hash: _,
+        checks: _,
         telemetry: _,
     } = node;
     drop(engine);

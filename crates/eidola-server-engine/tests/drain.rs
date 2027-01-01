@@ -94,6 +94,7 @@ fn parts(config: DrainConfig, max_seqs: u32, step: Duration) -> Parts {
         engine: engine.clone(),
         admission,
         preparing: Arc::new(tokio::sync::Semaphore::new(4)),
+        checks: Arc::new(tokio::sync::Semaphore::new(1)),
         drain: drain.clone(),
         body_read_deadline: http::BODY_READ_DEADLINE,
         overloaded: Default::default(),
