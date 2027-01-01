@@ -309,6 +309,7 @@ impl Bench {
                     max_tokens: out,
                     required_cached_tokens: 0,
                     generated_spans: Vec::new(),
+                    resumed_prompt_tokens: 0,
                     stop_token_ids: Vec::new(),
                     cache: lineages[conv]
                         .clone()
@@ -497,6 +498,7 @@ fn main() {
                     max_tokens: 16,
                     required_cached_tokens: 0,
                     generated_spans: Vec::new(),
+                    resumed_prompt_tokens: 0,
                     stop_token_ids: stops.clone(),
                     cache: CacheScope::Private,
                 };
@@ -537,6 +539,7 @@ fn main() {
                         max_tokens: 48,
                         required_cached_tokens: 0,
                         generated_spans: Vec::new(),
+                        resumed_prompt_tokens: 0,
                         stop_token_ids: Vec::new(),
                         cache: CacheScope::Private,
                     },
@@ -547,6 +550,7 @@ fn main() {
                         max_tokens: 96,
                         required_cached_tokens: 0,
                         generated_spans: Vec::new(),
+                        resumed_prompt_tokens: 0,
                         stop_token_ids: Vec::new(),
                         cache: CacheScope::Private,
                     },
@@ -676,6 +680,7 @@ fn main() {
                     max_tokens: 1,
                     required_cached_tokens: 0,
                     generated_spans: Vec::new(),
+                    resumed_prompt_tokens: 0,
                     stop_token_ids: Vec::new(),
                     cache: CacheScope::Private,
                 };

@@ -28,7 +28,7 @@
 //! [`crate::hash`]. A cache entry always holds its full-attention blocks. Sliding-window
 //! blocks are attached to entries only where they complete the window of a *hit point*,
 //! a boundary a later request under the same salt resumes from. A keyed sequence retains
-//! the window at three such points:
+//! the window at three such points, and at a fourth if its request names one:
 //!
 //! - **branch**: the boundary where its chain left the cached trie at admission (the
 //!   deepest boundary whose blocks were cached, if their window was not). A request that
@@ -38,15 +38,20 @@
 //!   and diverges anywhere after it hits there;
 //! - **regeneration**: the last full block of its prompt before the final token;
 //! - **continuation**: its last sealed boundary, where a continuation of the
-//!   conversation resumes.
+//!   conversation resumes;
+//! - **held**: the boundary its request says a later one will resume from
+//!   ([`KvManager::hold_point`]), where that lies behind its own points: a turn after a
+//!   tool loop goes back to the prompt the loop began with.
 //!
-//! The first two are attached as soon as the boundary is sealed (before the window slides
-//! past it), so requests that arrive while the sequence is still running can hit them;
-//! the third is attached at release. A lookup accepts a hit of `m` blocks only if every
-//! full-attention block `0..m` is cached and every sliding-window group has its blocks
-//! covering `[first_visible(m * block_size), m * block_size)` attached. Hits are therefore
-//! always correct, and windows are retained only where they can be used: at most
-//! `ceil((window - 1) / block_size) + 1` blocks per sliding group per point, three points
+//! The held point's window is usually cached already and only kept. The branch and
+//! regeneration windows, and a held one computed again, are attached as soon as the
+//! boundary is sealed (before the window slides past it), so requests that arrive while
+//! the sequence is still running can hit them; the continuation's is attached at release.
+//! A lookup accepts a hit of `m` blocks only if every full-attention block `0..m` is
+//! cached and every sliding-window group has its blocks covering
+//! `[first_visible(m * block_size), m * block_size)` attached. Hits are therefore always
+//! correct, and windows are retained only where they can be used: at most
+//! `ceil((window - 1) / block_size) + 1` blocks per sliding group per point, four points
 //! per sequence.
 //!
 //! Entries form a tree (each chains its parent). Eviction under pressure takes the least
@@ -56,6 +61,17 @@
 //! subtree, both by [`KvManager::sweep`] and lazily by any lookup that walks into it. An
 //! in-use entry past its max age is detached (no further hits); its blocks are freed and
 //! zeroed when the last sequence using them releases.
+//!
+//! A conversation leaves points behind: once a later turn's point is retained, its next
+//! turn resumes from there, and only an edit or a retry of an older message would use the
+//! windows before it. Those window blocks are *superseded* (`KvManager::supersede`). They
+//! stay, and still serve such a request, while there is room; when a sliding-window group
+//! has no free block they are taken back first, the longest superseded first, before any
+//! entry is evicted or demoted. Otherwise the windows of a running conversation's past
+//! turns would outlive the one point an idle conversation is about to resume from. The
+//! window of a point where the cached chain branches is never superseded (many
+//! conversations may resume there), and a hit at a superseded point makes its window
+//! current again. In the host tier superseded blocks likewise go before any entry.
 //!
 //! When nothing unreferenced is left to evict and a sliding-window group still has no
 //! free block, an idle window block is taken back from the entry holding it, even one a
@@ -311,8 +327,8 @@ pub struct TierStats {
     pub demoted_blocks: u64,
     /// Blocks promoted back to the device for a hit.
     pub promoted_blocks: u64,
-    /// Entries dropped (with what their removal cascades to) to make room in the host
-    /// tier.
+    /// Entries dropped (with what their removal cascades to), and superseded window
+    /// blocks taken back, to make room in the host tier.
     pub host_drops: u64,
     /// Device-pressure evictions that dropped an entry because none could be demoted.
     pub device_drops: u64,
@@ -407,6 +423,13 @@ struct Entry {
     /// Transient protections ([`KvManager::protect`]) on the entry: while non-zero, no
     /// window block is taken from it to make room ([`KvManager::strip_window`]).
     shield: u32,
+    /// Per group, when the window block the entry holds was superseded, as a position in
+    /// the order of [`KvManager::next_mark`]; 0 while a point still needs it, or where the
+    /// entry holds none.
+    superseded: Vec<u64>,
+    /// Whether a sequence resumed from or retained the boundary that ends the entry's
+    /// block, and none has since retained a later one in its place.
+    point: bool,
     /// When the entry's state snapshot was last attached, resumed from, or released by
     /// the sequence that attached it: what snapshots are reclaimed by.
     state_used: Millis,
@@ -455,6 +478,12 @@ struct SeqKv {
     /// `(entry, group, block)`, while it runs (so [`KvManager::unpin`] can take them back).
     attached: Vec<(EntryId, usize, u32)>,
     slide_cursor: Vec<u32>,
+    /// The entries on its chain that end at a current point ([`Entry::point`]): those it
+    /// found when it was admitted, and its own.
+    line: Vec<EntryId>,
+    /// The boundary a later request resumes from although this one runs past it
+    /// ([`KvManager::hold_point`]), in blocks; 0 for none.
+    held: u32,
     /// With a window chain: the position from which every chain layer's KV is valid up
     /// to `computed` (equal to `computed` when none is).
     deep_from: u32,
@@ -557,8 +586,14 @@ pub struct KvManager {
     pending_promote: BTreeMap<(u32, u32), u32>,
     pending_host_zero: BTreeSet<(u32, u32)>,
     tier: TierStats,
-    /// Window blocks taken from referenced entries to make room.
+    /// Window blocks taken from entries that stay, to make room.
     stripped_windows: u64,
+    /// The next superseded window block's place in the order they are taken back in.
+    next_mark: u64,
+    /// Per group: entries holding a superseded, idle device block of it, in that order.
+    dev_superseded: Vec<BTreeSet<(u64, EntryId)>>,
+    /// Per group: entries holding a superseded host block of it, in that order.
+    host_superseded: Vec<BTreeSet<(u64, EntryId)>>,
     /// KV groups: pools `0..kv_groups` are theirs.
     kv_groups: usize,
     /// The state pool's index (`kv_groups`), for a model with recurrent state.
@@ -624,6 +659,9 @@ impl KvManager {
             pending_host_zero: BTreeSet::new(),
             tier: TierStats::default(),
             stripped_windows: 0,
+            next_mark: 1,
+            dev_superseded: vec![BTreeSet::new(); spec.kv_groups.len()],
+            host_superseded: vec![BTreeSet::new(); spec.kv_groups.len()],
             kv_groups: spec.kv_groups.len(),
             state: spec.state_pool().map(|p| p as usize),
             stripped_states: 0,
@@ -677,8 +715,9 @@ impl KvManager {
             .collect()
     }
 
-    /// Window blocks taken from entries that running sequences' chains keep, because no
-    /// unreferenced entry was left to evict or demote ([`KvManager::strip_window`]).
+    /// Window blocks taken from entries that stay, to make room on the device: superseded
+    /// ones, and those of entries running sequences' chains keep when no unreferenced
+    /// entry was left to evict or demote ([`KvManager::strip_window`]).
     pub fn stripped_windows(&self) -> u64 {
         self.stripped_windows
     }
@@ -822,6 +861,8 @@ impl KvManager {
             points: Vec::new(),
             attached: Vec::new(),
             slide_cursor: vec![0; groups],
+            line: Vec::new(),
+            held: 0,
             deep_from: 0,
             state: self.state.map(|_| SeqState {
                 base: NULL_STATE,
@@ -846,6 +887,9 @@ impl KvManager {
             if let Some(eid) = expired {
                 self.remove_subtree(eid);
             }
+            if let Some(&last) = chain[..m as usize].last() {
+                self.retain_point(last);
+            }
             if self.has_host_tier()
                 && let Some(&deepest) = chain.last()
             {
@@ -863,6 +907,9 @@ impl KvManager {
                         while m > 0 && !self.hit_at(&chain, m, methods) {
                             m -= 1;
                         }
+                        if let Some(&last) = chain[..m as usize].last() {
+                            self.retain_point(last);
+                        }
                     }
                 }
                 self.unprotect(deepest);
@@ -873,6 +920,9 @@ impl KvManager {
                 let entry = self.entries.get_mut(&eid).expect("chain entry exists");
                 entry.users += 1;
                 entry.last_used = now;
+                if entry.point {
+                    seq.line.push(eid);
+                }
                 let blocks = entry.blocks.clone();
                 self.lru_refresh(eid);
                 for (g, &cached) in blocks.iter().enumerate().take(groups) {
@@ -1097,8 +1147,10 @@ impl KvManager {
     /// one at a time), then, in a sliding group, the idle blocks no queued promotion lands
     /// in of other entries ([`Self::strip_window`]). In the state pool, the free buffers
     /// and the idle snapshots no promotion lands in of entries outside the chain
-    /// ([`Self::alloc_state`]). Walks the pool's blocks only when the free blocks and the
-    /// unreferenced entries fall short, as the allocation it stands for would.
+    /// ([`Self::alloc_state`]). Superseded blocks go first but are among those counted,
+    /// but for the chain's own: the count can only come out low. Walks the pool's blocks
+    /// only when the free blocks and the unreferenced entries fall short, as the
+    /// allocation it stands for would.
     fn device_room(&self, g: usize, chain: &[EntryId], cap: u32) -> u32 {
         let pool = &self.pools[g];
         let mut n = pool.free.len() as u32;
@@ -1214,6 +1266,40 @@ impl KvManager {
         self.seqs.insert(id, seq);
     }
 
+    /// Keeps the window before `id`'s position `at` for a later request, although `id`
+    /// runs past it: the last block boundary before the final token of a prompt of `at`
+    /// tokens, which `id`'s own begins with. Until a request under the same lineage retains
+    /// a point without holding this one, it is a point like a sequence's newest. Called
+    /// once `id` is admitted; does nothing for a sequence whose entries do not outlive it.
+    pub fn hold_point(&mut self, id: SeqId, at: u32) {
+        let bs = self.block_size;
+        let seq = self.seqs.get_mut(&id).expect("live sequence");
+        let point = legal_block(seq.methods.as_ref(), bs, at.saturating_sub(1) / bs);
+        if point == 0 || !seq.retain || self.attention.iter().all(|a| *a == AttentionKind::Full) {
+            return;
+        }
+        seq.held = point;
+        if let Some(&eid) = seq.entries.get(point as usize - 1) {
+            if !seq.line.contains(&eid) {
+                seq.line.push(eid);
+            }
+            self.retain_point(eid);
+            // A prompt cached whole retains no point of its own, so the ones behind it, an
+            // earlier request's held one among them, are given up here.
+            if let Some(mut seq) = self.seqs.remove(&id) {
+                if seq.points.is_empty() {
+                    let last = seq.entries.len() as u32;
+                    self.supersede(&mut seq, last);
+                }
+                self.seqs.insert(id, seq);
+            }
+        } else if let Err(i) = seq.points.binary_search(&point)
+            && i < seq.points.len()
+        {
+            seq.points.insert(i, point);
+        }
+    }
+
     /// Gives up `id`'s branch and regeneration retention: forgets the points not yet
     /// sealed and takes back the window blocks it already attached to cache entries at the
     /// others, freeing those no sequence maps any more (the ones already behind its own
@@ -1259,6 +1345,7 @@ impl KvManager {
             entry.blocks[g] = NULL_BLOCK;
             entry.valid_from[g] = 0;
             entry.attachment[g] = 0;
+            self.set_superseded(eid, g, 0);
             self.pools[g].holder[b as usize] = NO_ENTRY;
             freed |= self.pools[g].refs[b as usize] == 1;
             self.decref(g, b);
@@ -1470,6 +1557,12 @@ impl KvManager {
                 let attached = self.attach_window(&seq, point);
                 seq.attached.extend(attached);
                 self.attach_state_point(&mut seq, point, now);
+                let eid = seq.entries[point as usize - 1];
+                self.retain_point(eid);
+                seq.line.push(eid);
+                if seq.retain && seq.points.is_empty() && self.window_covered(&seq.entries, point) {
+                    self.supersede(&mut seq, point);
+                }
             }
         }
         self.apply_state_plan(&mut seq);
@@ -1502,7 +1595,11 @@ impl KvManager {
         if self.policy.enabled && retain {
             // The continuation point; branch and regeneration points were attached when
             // they were sealed.
-            self.attach_window(&seq, seq.entries.len() as u32);
+            let point = seq.entries.len() as u32;
+            self.attach_window(&seq, point);
+            if let Some(&last) = seq.entries.last() {
+                self.retain_point(last);
+            }
         }
         self.release_state(&mut seq, retain, now);
 
@@ -1582,6 +1679,12 @@ impl KvManager {
             }
         }
         out
+    }
+
+    /// Boundaries sequences resumed from or retained and no later one replaced: what keeps
+    /// window blocks from being superseded, besides branches (testing).
+    pub fn current_points(&self) -> usize {
+        self.entries.values().filter(|e| e.point).count()
     }
 
     /// Physical blocks mapped by live sequences, as `(group, block)` pairs (testing).
@@ -1883,6 +1986,7 @@ impl KvManager {
         }
         assert_eq!(self.map.len(), self.entries.len());
         self.check_hit_points();
+        self.check_superseded();
         self.check_state_victims();
         assert_eq!(
             self.lru.len(),
@@ -1936,6 +2040,47 @@ impl KvManager {
         let used_slots: Vec<Slot> = self.seqs.values().map(|s| s.slot).collect();
         for s in &used_slots {
             assert!(!self.free_slots.contains(s), "slot both used and free");
+        }
+    }
+
+    /// Every superseded block is a sliding group's that its entry still holds, listed
+    /// where it can be taken from: exactly the idle ones on the device, all on the host.
+    fn check_superseded(&self) {
+        for g in 0..self.kv_groups {
+            let (mut dev, mut host) = (BTreeSet::new(), BTreeSet::new());
+            for (&eid, e) in &self.entries {
+                if e.superseded[g] == 0 {
+                    continue;
+                }
+                assert_ne!(self.attention[g], AttentionKind::Full);
+                assert!(
+                    e.holds(g),
+                    "entry {eid}: a mark on a block it does not hold"
+                );
+                if e.host[g] != NULL_BLOCK {
+                    host.insert((e.superseded[g], eid));
+                } else if self.pools[g].idle(e.blocks[g]) {
+                    dev.insert((e.superseded[g], eid));
+                }
+            }
+            for &eid in self.entries.keys().filter(|&&e| self.needed(e)) {
+                let point = self.entries[&eid].depth + 1;
+                let mut cur = Some(eid);
+                for _ in self.window_start(g, point)..point {
+                    let Some(id) = cur else { break };
+                    let e = &self.entries[&id];
+                    assert_eq!(
+                        e.superseded[g], 0,
+                        "group {g}: entry {id} is marked and entry {eid}'s boundary needs it"
+                    );
+                    cur = e.parent;
+                }
+            }
+            assert_eq!(dev, self.dev_superseded[g], "group {g}: superseded blocks");
+            assert_eq!(
+                host, self.host_superseded[g],
+                "group {g}: superseded blocks"
+            );
         }
     }
 
@@ -2204,6 +2349,10 @@ impl KvManager {
         if pool.encrypted[b as usize] == want {
             return;
         }
+        let holder = pool.holder[b as usize];
+        if want && g < self.kv_groups {
+            self.index_superseded(holder, g);
+        }
         let key = key.expect("only a sequence moves a block between idle and mapped");
         self.pools[g].encrypted[b as usize] = want;
         if let Some(p) = self.pending_crypt.remove(&(g as u32, b)) {
@@ -2214,7 +2363,6 @@ impl KvManager {
         }
         // The nonce comes from the holding entry now, while one holds the block (a decrypt
         // may run after the entry was detached).
-        let holder = self.pools[g].holder[b as usize];
         assert_ne!(
             holder, NO_ENTRY,
             "group {g}: block {b} changes encryption with no entry holding it"
@@ -2507,6 +2655,12 @@ impl KvManager {
                 self.pools[g].refs[b as usize] = 1;
                 return Some(b);
             }
+            if let Some(&(_, eid)) = self.dev_superseded[g].first() {
+                self.detach_block(eid, g);
+                self.lru_refresh(eid);
+                self.stripped_windows += 1;
+                continue;
+            }
             let reclaimed = if self.has_host_tier() {
                 self.reclaim(g)
             } else {
@@ -2686,9 +2840,156 @@ impl KvManager {
         attached
     }
 
-    /// Takes group `g`'s block away from a referenced entry, wherever it is: a device
+    /// The blocks of sliding group `g` a hit at boundary `point` needs, as the first one.
+    fn window_start(&self, g: usize, point: u32) -> u32 {
+        self.attention[g].first_visible(point * self.block_size) / self.block_size
+    }
+
+    /// Makes the boundary ending entry `eid`'s block a current point: a sequence resumes
+    /// there, or has retained it.
+    fn retain_point(&mut self, eid: EntryId) {
+        if let Some(e) = self.entries.get_mut(&eid) {
+            e.point = true;
+            self.need_window(eid);
+        }
+    }
+
+    /// Takes the window before the boundary ending `eid`'s block off the superseded ones.
+    fn need_window(&mut self, eid: EntryId) {
+        let point = self.entries[&eid].depth + 1;
+        let starts = self.window_starts(point);
+        let first = starts.iter().map(|&(_, lo)| lo).min().unwrap_or(point);
+        let mut cur = Some(eid);
+        for idx in (first..point).rev() {
+            let Some(id) = cur else { break };
+            for &(g, lo) in &starts {
+                if idx >= lo && self.entries[&id].superseded[g] != 0 {
+                    self.set_superseded(id, g, 0);
+                }
+            }
+            cur = self.entries[&id].parent;
+        }
+    }
+
+    /// Per sliding group, the first block a hit at boundary `point` needs.
+    fn window_starts(&self, point: u32) -> Vec<(usize, u32)> {
+        (0..self.kv_groups)
+            .filter(|&g| self.attention[g] != AttentionKind::Full)
+            .map(|g| (g, self.window_start(g, point)))
+            .collect()
+    }
+
+    /// Whether requests may resume from the boundary ending `eid`'s block: it is a current
+    /// point, or the chain branches there.
+    fn needed(&self, eid: EntryId) -> bool {
+        let e = &self.entries[&eid];
+        e.point || e.children.len() > 1
+    }
+
+    /// Gives up the points behind boundary `point`, which `seq` has just retained: a
+    /// continuation resumes there or later. All but the one it holds for a later request.
+    fn supersede(&mut self, seq: &mut SeqKv, point: u32) {
+        let line = std::mem::take(&mut seq.line);
+        for eid in line {
+            let Some(e) = self.entries.get_mut(&eid) else {
+                continue;
+            };
+            if e.depth + 1 >= point || e.depth + 1 == seq.held {
+                seq.line.push(eid);
+                continue;
+            }
+            e.point = false;
+            self.judge(eid);
+        }
+    }
+
+    /// Marks the window blocks that only the boundary ending `eid`'s block needed, if it
+    /// is no longer one to resume from. The nearest such boundary after it needs
+    /// everything any later one does, so this reads two windows' entries, whatever the
+    /// chain's length.
+    fn judge(&mut self, eid: EntryId) {
+        if self.needed(eid) {
+            return;
+        }
+        let point = self.entries[&eid].depth + 1;
+        let starts = self.window_starts(point);
+        let Some(first) = starts.iter().map(|&(_, lo)| lo).min() else {
+            return;
+        };
+        // The next boundary needed after it, if its window reaches back before `point`.
+        let reaches = |m: &Self, n: u32| starts.iter().any(|&(g, _)| m.window_start(g, n) < point);
+        let mut next = None;
+        let mut cur = eid;
+        while let Some(&child) = self.entries[&cur].children.first() {
+            let boundary = self.entries[&child].depth + 1;
+            if !reaches(self, boundary) {
+                break;
+            }
+            if self.needed(child) {
+                next = Some(boundary);
+                break;
+            }
+            cur = child;
+        }
+        // Per group, the first block needed: what it is from there on, going down.
+        let mut keep: Vec<u32> = (starts.iter())
+            .map(|&(g, _)| next.map_or(point, |n| self.window_start(g, n)))
+            .collect();
+        let mut marks = Vec::new();
+        let mut cur = Some(eid);
+        for idx in (first..point).rev() {
+            let Some(id) = cur else { break };
+            let needed = self.needed(id);
+            let e = &self.entries[&id];
+            for (keep, &(g, lo)) in keep.iter_mut().zip(&starts) {
+                if needed {
+                    *keep = (*keep).min(self.window_start(g, idx + 1));
+                }
+                if idx >= lo && idx < *keep && e.holds(g) && e.superseded[g] == 0 {
+                    marks.push((id, g));
+                }
+            }
+            cur = e.parent;
+        }
+        // The oldest first, so that what is left of them still serves the latest points.
+        for (eid, g) in marks.into_iter().rev() {
+            self.set_superseded(eid, g, self.next_mark);
+            self.next_mark += 1;
+        }
+    }
+
+    /// Sets when `eid`'s block of group `g` was superseded (0: it is needed).
+    fn set_superseded(&mut self, eid: EntryId, g: usize, mark: u64) {
+        let e = self.entries.get_mut(&eid).expect("entry exists");
+        let old = std::mem::replace(&mut e.superseded[g], mark);
+        if old != 0 {
+            self.dev_superseded[g].remove(&(old, eid));
+            self.host_superseded[g].remove(&(old, eid));
+        }
+        self.index_superseded(eid, g);
+    }
+
+    /// Lists `eid`'s block of group `g`, if it is superseded, where it can be taken from.
+    fn index_superseded(&mut self, eid: EntryId, g: usize) {
+        let e = &self.entries[&eid];
+        let key = (e.superseded[g], eid);
+        if key.0 == 0 {
+            return;
+        }
+        if e.blocks[g] != NULL_BLOCK && self.pools[g].idle(e.blocks[g]) {
+            self.dev_superseded[g].insert(key);
+        }
+        if e.host[g] != NULL_BLOCK {
+            self.host_superseded[g].insert(key);
+        }
+    }
+
+    /// Takes group `g`'s block away from an entry that stays, wherever it is: a device
     /// block is freed and zeroed once no sequence maps it, a host block at once.
     fn detach_block(&mut self, eid: EntryId, g: usize) {
+        if g < self.kv_groups {
+            self.set_superseded(eid, g, 0);
+        }
         let entry = self.entries.get_mut(&eid).expect("entry exists");
         let b = std::mem::replace(&mut entry.blocks[g], NULL_BLOCK);
         let h = std::mem::replace(&mut entry.host[g], NULL_BLOCK);
@@ -2886,6 +3187,8 @@ impl KvManager {
             let e = self.entries.get_mut(&eid).expect("demoted entry exists");
             let d = std::mem::replace(&mut e.blocks[g], NULL_BLOCK);
             e.host[g] = h;
+            let mark = e.superseded[g];
+            self.set_superseded(eid, g, mark);
             self.host[g].holder[h as usize] = eid;
             self.pools[g].holder[d as usize] = NO_ENTRY;
             self.pending_demote.push(Maintenance::Demote {
@@ -2908,6 +3211,12 @@ impl KvManager {
                 // The demotion that takes it overwrites every byte.
                 self.pending_host_zero.remove(&(g as u32, h));
                 return Some(h);
+            }
+            if let Some(&(_, eid)) = self.host_superseded[g].first() {
+                self.detach_block(eid, g);
+                self.lru_refresh(eid);
+                self.tier.host_drops += 1;
+                continue;
             }
             if !self.drop_from(g, true) {
                 return None;
@@ -2997,6 +3306,10 @@ impl KvManager {
                 self.host_leaf[g].remove(&(k, eid));
             }
         }
+        for (g, &mark) in e.superseded.iter().enumerate().take(self.kv_groups) {
+            self.dev_superseded[g].remove(&(mark, eid));
+            self.host_superseded[g].remove(&(mark, eid));
+        }
         if self.map.get(&e.hash) == Some(&eid) {
             self.map.remove(&e.hash);
         }
@@ -3016,6 +3329,9 @@ impl KvManager {
             && let Some(parent) = self.entries.get_mut(&p)
         {
             parent.children.retain(|c| *c != eid);
+            if parent.children.len() == 1 {
+                self.judge(p);
+            }
             self.lru_refresh(p);
         }
     }
@@ -3081,6 +3397,8 @@ impl KvManager {
                 valid_from: vec![0; groups],
                 attachment: vec![0; groups],
                 shield: 0,
+                superseded: vec![0; groups],
+                point: false,
                 state_used: now,
                 state_rank: RANK_BRANCH,
                 awaited: 0,
@@ -3088,7 +3406,11 @@ impl KvManager {
         );
         self.map.insert(h, eid);
         if let Some(p) = parent {
-            self.entries.get_mut(&p).expect("parent").children.push(eid);
+            let parent = self.entries.get_mut(&p).expect("parent");
+            parent.children.push(eid);
+            if parent.children.len() == 2 {
+                self.need_window(p);
+            }
             self.lru_refresh(p);
         }
         seq.entries.push(eid);

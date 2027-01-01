@@ -871,6 +871,7 @@ fn requiring(id: u64, prompt: Vec<u32>, max: u32, cache: CacheScope, required: u
     Request {
         required_cached_tokens: required,
         generated_spans: Vec::new(),
+        resumed_prompt_tokens: 0,
         ..request(id, prompt, SamplingParams::greedy(), max, cache)
     }
 }

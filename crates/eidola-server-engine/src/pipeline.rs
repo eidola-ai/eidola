@@ -277,6 +277,7 @@ pub fn prepare_checked(
             cache,
             required_cached_tokens: cached_prefix.map_or(0, |p| p.cached_tokens),
             generated_spans,
+            resumed_prompt_tokens: 0,
         },
         prompt_tokens,
         output,
