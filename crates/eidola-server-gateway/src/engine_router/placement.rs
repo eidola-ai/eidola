@@ -46,7 +46,7 @@ pub struct Placement {
     /// The deployment's config hash.
     pub deployment: String,
     /// The engine's base URL, normalized (`https://host[:port][/path]`, no
-    /// trailing slash). Requests go to `{base_url}/v1/chat/completions`.
+    /// trailing slash). Requests go to `{base_url}/v1/responses`.
     pub base_url: String,
 }
 

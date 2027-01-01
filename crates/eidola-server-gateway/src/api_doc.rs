@@ -2,15 +2,11 @@
 
 use utoipa::OpenApi;
 
-use crate::response::EidolaStreamMetadata;
-use crate::types::{ChatCompletionChunk, ChunkChoice, ChunkDelta};
-
 /// OpenAPI documentation for the Eidola API.
 ///
 /// Paths and schemas are collected automatically by `OpenApiRouter` from
 /// `#[utoipa::path]` annotations and their referenced `ToSchema` types.
-/// Only streaming SSE types (not referenced from path annotations) and
-/// metadata are declared here.
+/// Only the metadata is declared here.
 #[derive(OpenApi)]
 #[openapi(
     info(
@@ -30,13 +26,5 @@ use crate::types::{ChatCompletionChunk, ChunkChoice, ChunkDelta};
         (name = "Linked", description = "Endpoints that carry an account's authorization: credential issuance, relayed from the account service (see GET /v1/accounts). Nothing in them identifies the account."),
         (name = "Unlinked", description = "Endpoints authenticated with anonymous credentials — usage cannot be linked back to an account."),
     ),
-    components(schemas(
-        // SSE streaming types — not referenced from #[utoipa::path] response
-        // bodies so they must be registered explicitly.
-        ChatCompletionChunk,
-        ChunkChoice,
-        ChunkDelta,
-        EidolaStreamMetadata,
-    )),
 )]
 pub struct ApiDoc;

@@ -7,11 +7,11 @@ use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, Request};
 use axum::response::IntoResponse;
+use eidola_common::items;
 use serde::de::DeserializeOwned;
 
-use crate::engine_trust::protocol::{Validated, ValidatedItems, ValidatedRequest};
+use crate::engine_trust::protocol::ValidatedRequest;
 use crate::error::ServerError;
-use crate::request::PaidRequest;
 use crate::types::ErrorResponse;
 
 /// `Json<T>` wrapper that counts the rejection's class on failure
@@ -21,8 +21,7 @@ use crate::types::ErrorResponse;
 /// Why we need this: `Json<T>` rejections fail the request before the
 /// handler runs (the extractor runs first), so the handler's own counters
 /// can't see them. With `#[serde(deny_unknown_fields)]` on
-/// `ChatCompletionRequest`, an unrecognized field — for instance a
-/// client sending an OpenAI-extension key the server hasn't added —
+/// the request type, an unrecognized field (a member of another API's, say)
 /// becomes a 422, and the client sees an opaque "(422): unknown error".
 /// This wrapper makes those failures visible to operators, as a rate by
 /// class: a refusal is a per-request condition, so it is counted, never
@@ -370,59 +369,37 @@ fn refusal(status: axum::http::StatusCode, message: &'static str) -> axum::respo
 
 /// A paid request: [`LoggedJson`]'s checks and refusals, keeping the body's
 /// bytes with the strict parse. A request bound for an Eidola-hosted engine
-/// is forwarded from its bytes (`engine_trust::protocol::Validated`), whose
-/// only constructor parses exactly those bytes.
+/// is forwarded from its bytes ([`ValidatedRequest`]), whose only constructor
+/// parses exactly those bytes.
 ///
 /// The content type and the JSON syntax are checked first by axum's own
 /// extractor over a parse that keeps nothing; a body that fails any check is
 /// refused by axum's parse of the strict type.
-#[allow(clippy::result_large_err)]
-async fn paid_request<R: PaidRequest, S: Send + Sync>(
-    req: Request,
-    state: &S,
-) -> Result<(Validated<R>, BodyPermit), axum::response::Response> {
-    let (parts, bytes, permit) = checked_body::<R>(req).await?;
-    let shape_ok =
-        Json::<serde::de::IgnoredAny>::from_request(read_body(parts.clone(), bytes.clone()), state)
+pub struct PaidRequest(pub ValidatedRequest, pub BodyPermit);
+
+impl<S: Send + Sync> FromRequest<S> for PaidRequest {
+    type Rejection = axum::response::Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let (parts, bytes, permit) = checked_body::<items::Request>(req).await?;
+        let body = read_body(parts.clone(), bytes.clone());
+        let shape_ok = Json::<serde::de::IgnoredAny>::from_request(body, state)
             .await
             .is_ok();
-    if shape_ok && let Ok(validated) = Validated::from_bytes(bytes.clone()) {
-        return Ok((validated, permit));
-    }
-    parse_logged::<R, S>(parts, bytes.clone(), state).await?;
-    // axum accepted a body the strict parse refused; both parse the same
-    // bytes with the same type, so this is not reached.
-    Validated::from_bytes(bytes)
-        .map(|validated| (validated, permit))
-        .map_err(|_| {
-            ServerError::BadRequest {
-                message: "invalid request body".to_string(),
-            }
-            .into_response()
-        })
-}
-
-/// A chat completion request ([`paid_request`]).
-pub struct ChatRequest(pub ValidatedRequest, pub BodyPermit);
-
-impl<S: Send + Sync> FromRequest<S> for ChatRequest {
-    type Rejection = axum::response::Response;
-
-    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let (validated, permit) = paid_request(req, state).await?;
-        Ok(Self(validated, permit))
-    }
-}
-
-/// A request for an answer to a list of items ([`paid_request`]).
-pub struct ItemsRequest(pub ValidatedItems, pub BodyPermit);
-
-impl<S: Send + Sync> FromRequest<S> for ItemsRequest {
-    type Rejection = axum::response::Response;
-
-    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let (validated, permit) = paid_request(req, state).await?;
-        Ok(Self(validated, permit))
+        if shape_ok && let Ok(validated) = ValidatedRequest::from_bytes(bytes.clone()) {
+            return Ok(Self(validated, permit));
+        }
+        parse_logged::<items::Request, S>(parts, bytes.clone(), state).await?;
+        // axum accepted a body the strict parse refused; both parse the same
+        // bytes with the same type, so this is not reached.
+        ValidatedRequest::from_bytes(bytes)
+            .map(|validated| Self(validated, permit))
+            .map_err(|_| {
+                ServerError::BadRequest {
+                    message: "invalid request body".to_string(),
+                }
+                .into_response()
+            })
     }
 }
 
@@ -430,7 +407,6 @@ impl<S: Send + Sync> FromRequest<S> for ItemsRequest {
 pub(crate) mod tests {
     use super::*;
     use crate::padding;
-    use crate::types::ChatCompletionRequest;
 
     /// The extractor's result over `body`: the value, or the refusal's status and text.
     pub(crate) async fn extract(
@@ -462,7 +438,7 @@ pub(crate) mod tests {
         (status, String::from_utf8_lossy(&text).into_owned())
     }
 
-    fn chat_request(body: &str, content_type: Option<&str>) -> Request {
+    fn posted(body: &str, content_type: Option<&str>) -> Request {
         let mut builder = Request::builder().method("POST");
         if let Some(content_type) = content_type {
             builder = builder.header("content-type", content_type);
@@ -472,13 +448,13 @@ pub(crate) mod tests {
             .unwrap()
     }
 
-    /// The chat extractor keeps the exact body bytes with the strict parse,
+    /// The paid route's extractor keeps the exact body bytes with the strict parse,
     /// and refuses everything the plain extractor refuses, identically.
     #[tokio::test]
-    async fn the_chat_extractor_keeps_the_bytes_and_refuses_as_before() {
-        let valid = r#"{"model":"m", "messages":[{"role":"user","content":"hi"}]}"#;
-        let ChatRequest(validated, _) =
-            ChatRequest::from_request(chat_request(valid, Some("application/json")), &())
+    async fn the_paid_extractor_keeps_the_bytes_and_refuses_as_the_plain_one() {
+        let valid = r#"{"model":"m", "input":[{"type":"message","role":"user","content":"hi"}]}"#;
+        let PaidRequest(validated, _) =
+            PaidRequest::from_request(posted(valid, Some("application/json")), &())
                 .await
                 .unwrap_or_else(|_| panic!("accepted"));
         assert_eq!(validated.raw(), valid.as_bytes());
@@ -487,41 +463,32 @@ pub(crate) mod tests {
         let deep = format!("{}{}", "[".repeat(65), "]".repeat(65));
         let cases: Vec<(String, Option<&str>)> = vec![
             (
-                r#"{"model":"m","messages":[],"extra":1}"#.into(),
+                r#"{"model":"m","input":[],"extra":1}"#.into(),
                 Some("application/json"),
             ),
-            (
-                r#"{"model":"m","messages":"#.into(),
-                Some("application/json"),
-            ),
-            (
-                r#"{"model":7,"messages":[]}"#.into(),
-                Some("application/json"),
-            ),
+            (r#"{"model":"m","input":"#.into(), Some("application/json")),
+            (r#"{"model":7,"input":[]}"#.into(), Some("application/json")),
             (valid.into(), None),
             (valid.into(), Some("text/plain")),
             (deep, Some("application/json")),
         ];
         for (body, content_type) in cases {
-            let chat = match ChatRequest::from_request(chat_request(&body, content_type), &()).await
-            {
+            let paid = match PaidRequest::from_request(posted(&body, content_type), &()).await {
                 Ok(_) => panic!("accepted {body:?}"),
                 Err(response) => refusal_of(response).await,
             };
-            let plain = match LoggedJson::<ChatCompletionRequest>::from_request(
-                chat_request(&body, content_type),
-                &(),
-            )
-            .await
-            {
-                Ok(_) => panic!("the plain extractor accepted {body:?}"),
-                Err(response) => refusal_of(response).await,
-            };
-            assert_eq!(chat, plain, "{body:?} {content_type:?}");
+            let plain =
+                match LoggedJson::<items::Request>::from_request(posted(&body, content_type), &())
+                    .await
+                {
+                    Ok(_) => panic!("the plain extractor accepted {body:?}"),
+                    Err(response) => refusal_of(response).await,
+                };
+            assert_eq!(paid, plain, "{body:?} {content_type:?}");
         }
         // A suffixed JSON media type is JSON to both.
         assert!(
-            ChatRequest::from_request(chat_request(valid, Some("application/vnd.x+json")), &())
+            PaidRequest::from_request(posted(valid, Some("application/vnd.x+json")), &())
                 .await
                 .is_ok()
         );
@@ -772,7 +739,7 @@ pub(crate) mod tests {
         assert_eq!(room.small.available_permits(), read + parse);
     }
 
-    /// Chat, recovery and issuance read their bodies through the same
+    /// Paid requests, recovery and issuance read their bodies through the same
     /// checks: each refuses a body past the JSON value limit with the same
     /// fixed refusal, which only that collection path gives.
     #[tokio::test]
@@ -788,7 +755,7 @@ pub(crate) mod tests {
             "0,".repeat(eidola_common::engine_protocol::MAX_REQUEST_JSON_VALUES)
         );
         for path in [
-            "/v1/chat/completions",
+            items::ROUTE,
             "/v1/credentials/refund",
             "/v1/credentials/issue",
         ] {

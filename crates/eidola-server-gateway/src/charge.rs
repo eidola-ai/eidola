@@ -1,59 +1,27 @@
 //! What a request is charged: its hold, and its cost once it ends.
 
+use eidola_common::items::Request;
 use eidola_common::pricing::{self, Prompt, TokenPricing};
 
+use crate::answer::Usage;
 use crate::error::ServerError;
-use crate::request::PaidRequest;
-use crate::types::{ChatCompletionRequest, Model, Usage};
+use crate::types::Model;
 
-/// Extract the shared pricing contract's inputs from a request and compute
-/// its chargeable prompt tokens.
-///
-/// The walk itself is [`eidola_common::prompt_charge`] — the single
-/// implementation the client calls too, which is what makes "both sides
-/// compute the same function of the same request" structural rather than a
-/// convention two crates maintain in parallel. The only server-side work is
-/// handing it the request's `messages` and `tools` arrays as JSON.
-///
-/// The `to_value` conversion is deliberate and cheap in context: this runs
-/// two or three times per chat completion, against a request the server
-/// already fully re-serializes to forward upstream, on the far side of an
-/// LLM call. Reconstructing the walk over the typed struct to avoid it would
-/// reintroduce exactly the drift the consolidation removed.
-pub(crate) fn chargeable_prompt_tokens_for(request: &ChatCompletionRequest) -> u64 {
-    let Ok(value) = serde_json::to_value(request) else {
-        // Unreachable in practice (the request was deserialized from JSON and
-        // every field is serializable). Falling back to the message count
-        // alone keeps the constants' floor rather than charging nothing.
-        return eidola_common::chargeable_prompt_tokens(0, request.messages.len() as u64);
-    };
-    let messages = value
-        .get("messages")
-        .and_then(|m| m.as_array())
-        .map(|m| m.as_slice())
-        .unwrap_or(&[]);
-    let tools = value
-        .get("tools")
-        .and_then(|t| t.as_array())
-        .map(Vec::as_slice);
-    eidola_common::prompt_charge(messages, tools).chargeable_prompt_tokens()
-}
-
-/// The effective completion-token ceiling for a request: what it asks for
-/// ([`PaidRequest::ceiling`]), falling back to the model's declared
-/// `max_output_tokens`, and to its context length only for a row that
+/// The effective completion-token ceiling for a request: the
+/// `max_output_tokens` it asks for, falling back to the model's declared one,
+/// and to its context length only for a row that
 /// declares none.
 ///
 /// A request that reaches pricing never has the field absent when its model
 /// declares a ceiling: the handler writes the declared ceiling into a
 /// request that named none
-/// (`engine_trust::protocol::Validated::default_completion_ceiling`),
+/// (`engine_trust::protocol::ValidatedRequest::default_ceiling`),
 /// so the node is asked for exactly what was priced. The fallbacks keep this
 /// total for any caller.
-pub(crate) fn effective_max_completion(request: &impl PaidRequest, model: &Model) -> u64 {
+pub(crate) fn effective_max_completion(request: &Request, model: &Model) -> u64 {
     request
-        .ceiling()
-        .map(|t| t as u64)
+        .max_output_tokens
+        .map(u64::from)
         .or(model.max_output_tokens)
         .unwrap_or(model.context_length)
 }
@@ -70,14 +38,14 @@ pub(crate) fn effective_max_completion(request: &impl PaidRequest, model: &Model
 /// refusal is, and is padded like every other response. With the ceiling
 /// written into a request that named none, every accepted request's
 /// completion side is the declared ceiling at most, whoever the client is.
-pub(crate) fn check_completion_ceiling<R: PaidRequest>(
-    request: &R,
+pub(crate) fn check_completion_ceiling(
+    request: &Request,
     model: &Model,
 ) -> Result<(), ServerError> {
-    match (request.ceiling(), model.max_output_tokens) {
+    match (request.max_output_tokens, model.max_output_tokens) {
         (Some(asked), Some(declared)) if u64::from(asked) > declared => {
             Err(ServerError::BadRequest {
-                message: format!("{} exceeds this model's max_output_tokens", R::CEILING),
+                message: "max_output_tokens exceeds this model's".to_string(),
             })
         }
         _ => Ok(()),
@@ -89,8 +57,8 @@ pub(crate) fn check_completion_ceiling<R: PaidRequest>(
 /// model's window, [`check_declared_prompt`]), otherwise by the byte
 /// contract's chargeable tokens capped at the model's window
 /// (`eidola_common::pricing::Prompt::counted`, the client's function too).
-pub(crate) fn priced_prompt(request: &impl PaidRequest, model: &Model) -> Prompt {
-    match request.cached_prefix() {
+pub(crate) fn priced_prompt(request: &Request, model: &Model) -> Prompt {
+    match request.declared() {
         Some(prefix) => Prompt::Declared {
             cached_tokens: u64::from(prefix.cached_tokens),
             new_tokens: u64::from(prefix.new_tokens),
@@ -113,7 +81,7 @@ pub(crate) struct RequestPrice {
 
 impl RequestPrice {
     /// The price of `request` to `model`.
-    pub(crate) fn of(request: &impl PaidRequest, model: &Model) -> Self {
+    pub(crate) fn of(request: &Request, model: &Model) -> Self {
         let prompt = priced_prompt(request, model);
         Self {
             per_request: model
@@ -189,7 +157,7 @@ impl RequestPrice {
 /// gateway's count is the one it can vouch for.
 pub(crate) fn early_cost(usage: Option<&Usage>, price: &RequestPrice, hold: u128) -> u128 {
     match usage {
-        Some(u) => price.charge(u64::from(u.prompt_tokens), u64::from(u.completion_tokens)),
+        Some(u) => price.charge(u64::from(u.input_tokens), u64::from(u.output_tokens)),
         None => price.unreported_prompt_charge(),
     }
     .unwrap_or(hold)
@@ -200,15 +168,14 @@ pub(crate) fn early_cost(usage: Option<&Usage>, price: &RequestPrice, hold: u128
 /// contract (`eidola_common::pricing::TokenPricing::charge`), or the whole hold when
 /// the upstream reported no usage.
 ///
-/// Only `prompt_tokens` and `completion_tokens` are read: what the engine
-/// reports about its prefix cache (`prompt_tokens_details.cached_tokens`) is
-/// never an input, nor its reasoning breakdown
-/// (`completion_tokens_details.reasoning_tokens`, part of `completion_tokens`
-/// and forwarded to the client as reported). A declared prompt is priced by
+/// Only the engine's two counts are read ([`Usage`]): what it reports about
+/// its prefix cache (`cached_tokens`) is never an input, nor its reasoning
+/// breakdown (`reasoning_tokens`, part of `output_tokens` and forwarded to
+/// the client as reported). A declared prompt is priced by
 /// its declaration.
 pub(crate) fn settled_cost(usage: Option<&Usage>, price: &RequestPrice, hold: u128) -> u128 {
     usage
-        .and_then(|u| price.charge(u64::from(u.prompt_tokens), u64::from(u.completion_tokens)))
+        .and_then(|u| price.charge(u64::from(u.input_tokens), u64::from(u.output_tokens)))
         .unwrap_or(hold)
         .min(hold)
 }
@@ -218,11 +185,8 @@ pub(crate) fn settled_cost(usage: Option<&Usage>, price: &RequestPrice, hold: u1
 /// whose prompt limit (`cached_tokens + new_tokens`) is past the model's
 /// context window (no prompt it covers could be served whole). Fixed messages:
 /// the declared numbers are request-derived and never logged.
-pub(crate) fn check_declared_prompt(
-    request: &impl PaidRequest,
-    model: &Model,
-) -> Result<(), ServerError> {
-    let Some(prefix) = request.cached_prefix() else {
+pub(crate) fn check_declared_prompt(request: &Request, model: &Model) -> Result<(), ServerError> {
+    let Some(prefix) = request.declared() else {
         return Ok(());
     };
     if model.pricing.per_request.is_some() || model.pricing.per_cached_prompt_token.is_none() {
@@ -247,9 +211,10 @@ pub(crate) mod tests {
     use crate::backend::PRICING_SCALE_FACTOR;
     use crate::handlers::check_hold_equals_worst_case;
     use crate::types::{
-        CachedPrefixMember, Capability, Modality, ModelCapabilities, ModelPricing,
-        OutputBudgetClass, PinnedWeightsCapability, PromptCacheCapability, ScaledPrice,
+        Capability, Modality, ModelCapabilities, ModelPricing, OutputBudgetClass,
+        PinnedWeightsCapability, PromptCacheCapability, ScaledPrice,
     };
+    use eidola_common::items::CachedPrefixMember;
 
     /// Compute the worst-case cost in credits for a request — the hold it must
     /// present, exactly ([`RequestPrice::hold`]).
@@ -257,7 +222,7 @@ pub(crate) mod tests {
     /// The client sizes its hold with the identical function of the identical
     /// request (`eidola_common::pricing`), so the client and server go/no-go
     /// decisions agree bit-for-bit.
-    pub(crate) fn worst_case_cost(request: &ChatCompletionRequest, model: &Model) -> Option<u128> {
+    pub(crate) fn worst_case_cost(request: &Request, model: &Model) -> Option<u128> {
         RequestPrice::of(request, model).hold()
     }
 
@@ -313,17 +278,24 @@ pub(crate) mod tests {
 
     /// Parse a request from the exact JSON shape a client sends, so byte
     /// counting exercises the real deserialization path.
-    pub(crate) fn request(contents: &[&str], max_completion_tokens: u32) -> ChatCompletionRequest {
-        let messages: Vec<serde_json::Value> = contents
+    pub(crate) fn request(contents: &[&str], max_output_tokens: u32) -> Request {
+        let input: Vec<serde_json::Value> = contents
             .iter()
-            .map(|c| serde_json::json!({"role": "user", "content": c}))
+            .map(|c| serde_json::json!({"type": "message", "role": "user", "content": c}))
             .collect();
         serde_json::from_value(serde_json::json!({
             "model": "test-model",
-            "messages": messages,
-            "max_completion_tokens": max_completion_tokens,
+            "input": input,
+            "max_output_tokens": max_output_tokens,
         }))
         .expect("valid request")
+    }
+
+    fn usage(input_tokens: u32, output_tokens: u32) -> Usage {
+        Usage {
+            input_tokens,
+            output_tokens,
+        }
     }
 
     fn tiered_model() -> Model {
@@ -396,11 +368,11 @@ pub(crate) mod tests {
     fn a_counted_bound_past_the_window_is_held_at_the_window() {
         let model = test_model();
         let req = request(&[&"x".repeat(30_000)], 100);
-        assert!(chargeable_prompt_tokens_for(&req) > model.context_length);
+        assert!(req.prompt_tokens() > model.context_length);
         let price = RequestPrice::of(&req, &model);
         assert_eq!(
             price.prompt,
-            Prompt::counted(chargeable_prompt_tokens_for(&req), model.context_length)
+            Prompt::counted(req.prompt_tokens(), model.context_length)
         );
         assert_eq!(price.prompt.token_limit(), 8192);
         let hold = FEE + 8192 + 100 * 2;
@@ -426,7 +398,7 @@ pub(crate) mod tests {
             &[&"hello ".repeat(900_000)],
             u32::try_from(ceiling).unwrap(),
         );
-        let bound = chargeable_prompt_tokens_for(&req);
+        let bound = req.prompt_tokens();
         assert!(bound > 3 * model.context_length, "{bound}");
         let price = RequestPrice::of(&req, &model);
         let at_window = Prompt::Counted {
@@ -500,24 +472,14 @@ pub(crate) mod tests {
                     completion: o,
                 };
                 for completion in [0, 3, 100, u32::MAX] {
-                    for cached in [0, 1000] {
-                        let usage: Usage = serde_json::from_value(serde_json::json!({
-                            "prompt_tokens": reported, "completion_tokens": completion, "total_tokens": 0,
-                            "prompt_tokens_details": {"cached_tokens": cached},
-                        })).unwrap();
-                        let expected = pricing::token_charge(
-                            &rates,
-                            prompt,
-                            100,
-                            capped,
-                            u64::from(completion),
-                        )
-                        .unwrap();
-                        assert_eq!(settled_cost(Some(&usage), &price, hold), expected);
-                        assert_eq!(early_cost(Some(&usage), &price, hold), expected);
-                        assert!((FEE..=hold).contains(&expected));
-                        assert_eq!(early_cost(Some(&usage), &price, FEE), FEE);
-                    }
+                    let usage = usage(reported, completion);
+                    let expected =
+                        pricing::token_charge(&rates, prompt, 100, capped, u64::from(completion))
+                            .unwrap();
+                    assert_eq!(settled_cost(Some(&usage), &price, hold), expected);
+                    assert_eq!(early_cost(Some(&usage), &price, hold), expected);
+                    assert!((FEE..=hold).contains(&expected));
+                    assert_eq!(early_cost(Some(&usage), &price, FEE), FEE);
                 }
             }
             assert_eq!(early_cost(None, &price, FEE), FEE);
@@ -534,7 +496,7 @@ pub(crate) mod tests {
     pub(crate) const FEE: u128 = pricing::REQUEST_FEE_CREDITS as u128;
 
     /// What `usage` settles `req` to model `model` at.
-    pub(crate) fn charge(usage: &Usage, req: &ChatCompletionRequest, model: &Model) -> u128 {
+    pub(crate) fn charge(usage: &Usage, req: &Request, model: &Model) -> u128 {
         settled_cost(Some(usage), &RequestPrice::of(req, model), u128::MAX)
     }
 
@@ -548,14 +510,14 @@ pub(crate) mod tests {
         model
     }
 
-    /// `request(contents, max_completion_tokens)` declaring a cached prefix.
+    /// `request(contents, max_output_tokens)` declaring a cached prefix.
     pub(crate) fn declared(
         contents: &[&str],
-        max_completion_tokens: u32,
+        max_output_tokens: u32,
         cached_tokens: u32,
         new_tokens: u32,
-    ) -> ChatCompletionRequest {
-        let mut req = request(contents, max_completion_tokens);
+    ) -> Request {
+        let mut req = request(contents, max_output_tokens);
         req.cached_prefix = Some(CachedPrefixMember(
             eidola_common::engine_protocol::CachedPrefix {
                 cached_tokens,
@@ -571,7 +533,7 @@ pub(crate) mod tests {
         // chargeable prompt = ceil(12*2/3) + 8*1 + 32 = 8 + 8 + 32 = 48.
         // wc = fee + 48 * 1 credit + 100 * 2 credits = 1,248.
         let req = request(&["hello world!"], 100);
-        assert_eq!(chargeable_prompt_tokens_for(&req), 48);
+        assert_eq!(req.prompt_tokens(), 48);
         assert_eq!(worst_case_cost(&req, &test_model()), Some(1_248));
         // The cached rate prices nothing for a request that declares nothing.
         assert_eq!(worst_case_cost(&req, &cached_model()), Some(1_248));
@@ -589,12 +551,6 @@ pub(crate) mod tests {
         let model = cached_model();
         let price = RequestPrice::of(&req, &model);
         assert_eq!(price.hold(), Some(FEE + 256 + 300 + 200));
-        let usage = |prompt: u32, completion: u32| Usage {
-            prompt_tokens: prompt,
-            completion_tokens: completion,
-            total_tokens: prompt + completion,
-            completion_tokens_details: None,
-        };
         // 1,100 reported: 76 computed past the declared prefix.
         assert_eq!(charge(&usage(1_100, 40), &req, &model), FEE + 256 + 76 + 80);
         // Shorter than the prefix: the prefix is still charged whole.
@@ -656,15 +612,9 @@ pub(crate) mod tests {
     fn an_early_ending_is_charged_for_what_was_generated() {
         let req = request(&["hello world!"], 100);
         let model = test_model();
-        let chargeable = chargeable_prompt_tokens_for(&req);
+        let chargeable = req.prompt_tokens();
         let price = RequestPrice::of(&req, &model);
         let hold = price.hold().unwrap();
-        let usage = |prompt: u32, completion: u32| Usage {
-            prompt_tokens: prompt,
-            completion_tokens: completion,
-            total_tokens: prompt + completion,
-            completion_tokens_details: None,
-        };
         // The test model charges one credit a prompt token, two a completion
         // token.
         let prompt = u32::try_from(chargeable).unwrap();
@@ -693,12 +643,7 @@ pub(crate) mod tests {
 
         // Upstream reports 1000 actual prompt tokens (> chargeable): the
         // prompt component is charged at the clamp, not the actual count.
-        let usage = Usage {
-            prompt_tokens: 1000,
-            completion_tokens: 50,
-            total_tokens: 1050,
-            completion_tokens_details: None,
-        };
+        let usage = usage(1000, 50);
         let cost = charge(&usage, &req, &model);
         assert_eq!(
             cost,
@@ -713,16 +658,11 @@ pub(crate) mod tests {
 
     #[test]
     fn completion_usage_is_clamped_defensively() {
-        // The model already stops at max_completion_tokens; a usage report
+        // The model already stops at max_output_tokens; a usage report
         // claiming more is clamped anyway.
         let req = request(&["hello world!"], 100);
         let model = test_model();
-        let usage = Usage {
-            prompt_tokens: 10,
-            completion_tokens: 500,
-            total_tokens: 510,
-            completion_tokens_details: None,
-        };
+        let usage = usage(10, 500);
         assert_eq!(charge(&usage, &req, &model), FEE + 10 + 100 * 2);
     }
 
@@ -735,12 +675,7 @@ pub(crate) mod tests {
         });
         let req = request(&["hi"], 100);
         assert_eq!(worst_case_cost(&req, &model), Some(FEE + 5));
-        let usage = Usage {
-            prompt_tokens: 1_000_000,
-            completion_tokens: 1_000_000,
-            total_tokens: 2_000_000,
-            completion_tokens_details: None,
-        };
+        let usage = usage(1_000_000, 1_000_000);
         assert_eq!(charge(&usage, &req, &model), FEE + 5);
         assert_eq!(
             early_cost(None, &RequestPrice::of(&req, &model), u128::MAX),
@@ -761,9 +696,9 @@ pub(crate) mod tests {
         let refused = check_completion_ceiling(&request(&["hi"], 4_097), &model).unwrap_err();
         assert_eq!(refused.status_code(), axum::http::StatusCode::BAD_REQUEST);
 
-        let absent: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+        let absent: Request = serde_json::from_value(serde_json::json!({
             "model": "test-model",
-            "messages": [{"role": "user", "content": "hi"}],
+            "input": [{"type": "message", "role": "user", "content": "hi"}],
         }))
         .unwrap();
         assert!(check_completion_ceiling(&absent, &model).is_ok());
@@ -782,28 +717,36 @@ pub(crate) mod tests {
     }
 
     /// **A request's charge never depends on whether its prompt was served
-    /// from an engine's prefix cache.** Two usage reports in the exact shape
-    /// an Eidola engine sends (`eidola-server-engine`'s `usage()`), alike but
-    /// for `prompt_tokens_details.cached_tokens` — none of the prompt cached,
-    /// and nearly all of it — settle to one charge, for a token-priced model
-    /// (with and without a cached rate) and a per-request-priced one, with and
-    /// without the contract's clamp biting, and for a counted prompt and a
-    /// declared one. A discount for a cache hit would make the charge, which
-    /// the refund reveals, say whether this prompt's prefix was seen before;
-    /// a declared prompt is priced by its declaration alone.
+    /// from an engine's prefix cache, nor on how much of its output was
+    /// reasoning.** Answers alike but for the `cached_tokens` and
+    /// `reasoning_tokens` their engine reports (none, and nearly all) are
+    /// counted, and settle, to one charge, for a token-priced model (with and
+    /// without a cached rate) and a per-request-priced one, with and without
+    /// the contract's clamp biting, and for a counted prompt and a declared
+    /// one. A discount for a cache hit would make the charge, which the refund
+    /// reveals, say whether this prompt's prefix was seen before; a declared
+    /// prompt is priced by its declaration alone.
     #[test]
-    fn the_settled_charge_ignores_prefix_cache_hits() {
-        let engine_usage = |cached: u32| -> Usage {
-            serde_json::from_value(serde_json::json!({
-                "prompt_tokens": 900,
-                "completion_tokens": 250,
-                "total_tokens": 1_150,
-                "prompt_tokens_details": {"cached_tokens": cached},
-            }))
-            .expect("the engine's usage shape parses")
+    fn the_settled_charge_ignores_cache_hits_and_reasoning() {
+        let counted = |cached: u32, reasoning: u32| -> Usage {
+            let mut reading = crate::answer::Reading::default();
+            for event in [
+                serde_json::json!({"type": "response.created", "id": "r", "model": "m",
+                    "input_tokens": 900, "cached_tokens": cached}),
+                serde_json::json!({"type": "response.done", "status": "completed",
+                    "usage": {"input_tokens": 900, "cached_tokens": cached,
+                              "output_tokens": 250, "reasoning_tokens": reasoning}}),
+            ] {
+                if let Some(count) = reading.read(&event.to_string()).unwrap().count
+                    && reading.done().is_ok()
+                {
+                    return count;
+                }
+            }
+            panic!("the answer ends");
         };
-        let cold = engine_usage(0);
-        let warm = engine_usage(896);
+        let cold = counted(0, 0);
+        let warm = counted(896, 250);
 
         let token_priced = test_model();
         let cached = cached_model();
@@ -862,269 +805,5 @@ pub(crate) mod tests {
             settled_cost(Some(&cold), &price(&cached, declared), 99_999),
             FEE + 192 + 132 + 2 * 250
         );
-    }
-
-    /// **The reasoning breakdown is forwarded, never priced.** Usage reports
-    /// alike but for `completion_tokens_details.reasoning_tokens` (none of the
-    /// output, all of it, or absent) settle, and cut early, to one charge:
-    /// reasoning tokens are completion tokens, charged once as such.
-    #[test]
-    fn the_charge_ignores_the_reasoning_breakdown() {
-        let engine_usage = |reasoning: Option<u32>| -> Usage {
-            let mut usage = serde_json::json!({
-                "prompt_tokens": 900,
-                "completion_tokens": 250,
-                "total_tokens": 1_150,
-                "prompt_tokens_details": {"cached_tokens": 0},
-            });
-            if let Some(r) = reasoning {
-                usage["completion_tokens_details"] = serde_json::json!({"reasoning_tokens": r});
-            }
-            serde_json::from_value(usage).expect("the engine's usage shape parses")
-        };
-        let reports = [
-            engine_usage(None),
-            engine_usage(Some(0)),
-            engine_usage(Some(250)),
-        ];
-        assert_eq!(
-            reports[2].completion_tokens_details,
-            Some(crate::types::CompletionTokensDetails {
-                reasoning_tokens: 250
-            })
-        );
-        let price = RequestPrice {
-            prompt: Prompt::Counted {
-                chargeable_tokens: 2_000,
-            },
-            max_completion: 4_096,
-            ..RequestPrice::of(&request(&["hi"], 1), &test_model())
-        };
-        for usage in &reports {
-            assert_eq!(
-                settled_cost(Some(usage), &price, 99_999),
-                FEE + 900 + 2 * 250
-            );
-            assert_eq!(
-                early_cost(Some(usage), &price, 99_999),
-                settled_cost(Some(&reports[0]), &price, 99_999)
-            );
-        }
-    }
-
-    /// Tripwire against client/server drift: the client sizes its hold from
-    /// the (role, content) string pairs it sends (summing `content.len()`
-    /// and counting messages — see `prepare_turn` in eidola-app-core); the
-    /// server recomputes from the parsed `ChatCompletionRequest`. Both must
-    /// feed identical inputs into the one shared formula.
-    #[test]
-    fn client_and_server_prompt_terms_agree() {
-        // Multi-byte UTF-8 included: byte length, not char count, is the input.
-        let contents = ["hello", "héllo wörld", "日本語のテキスト", ""];
-
-        // Client side: raw content strings, exactly as app-core computes.
-        let client_bytes: u64 = contents.iter().map(|c| c.len() as u64).sum();
-        let client_term =
-            eidola_common::chargeable_prompt_tokens(client_bytes, contents.len() as u64);
-
-        // Server side: the parsed request.
-        let req = request(&contents, 100);
-        let server_term = chargeable_prompt_tokens_for(&req);
-
-        assert_eq!(client_term, server_term);
-    }
-
-    /// The cross-crate pricing fixture: one user post, one assistant tool
-    /// call, one tool result, and one advertised tool.
-    ///
-    /// The same logical request is pinned three times — here (the server's
-    /// walk over the parsed struct), in `eidola-common`'s
-    /// `cross_crate_tool_round_fixture` (the arithmetic), and in
-    /// `eidola-app-core`'s `prompt_charge_matches_the_shared_contract_fixture`
-    /// (the client's walk over its `serde_json::Value` messages). All three
-    /// must produce 230 chargeable prompt tokens; change one and the other
-    /// two fail.
-    const TOOL_ROUND_FIXTURE: &str = r#"{
-        "model": "test-model",
-        "messages": [
-            {"role": "user", "content": "what is 2+2?"},
-            {"role": "assistant", "content": null, "tool_calls": [
-                {"id": "call_1", "type": "function",
-                 "function": {"name": "calc", "arguments": "{\"expr\":\"2+2\"}"}}
-            ]},
-            {"role": "tool", "tool_call_id": "call_1", "content": "4"}
-        ],
-        "tools": [
-            {"type": "function", "function": {
-                "name": "calc",
-                "description": "Evaluate arithmetic.",
-                "parameters": {"type": "object", "properties": {"expr": {"type": "string"}}}
-            }}
-        ]
-    }"#;
-
-    #[test]
-    fn tool_round_fixture_charges_the_pinned_contract_value() {
-        let req: ChatCompletionRequest = serde_json::from_str(TOOL_ROUND_FIXTURE).unwrap();
-        // Content bytes: 12 ("what is 2+2?") + 0 (null) + 1 ("4") = 13.
-        // Tool call:     93 (the whole entry, compact JSON).
-        // Tool schema:   154 (compact JSON).
-        // ceil(260*2/3) + 8*3 + 32 = 174 + 24 + 32 = 230.
-        let call_bytes =
-            eidola_common::json_text_bytes(&req.messages[1].tool_calls.as_ref().unwrap()[0].0);
-        assert_eq!(
-            call_bytes, 93,
-            "the fixture's call entry must stay 93 bytes"
-        );
-        let tool_bytes = eidola_common::json_text_bytes(&req.tools.as_ref().unwrap()[0].0);
-        assert_eq!(tool_bytes, 154, "the fixture's schema must stay 154 bytes");
-        assert_eq!(chargeable_prompt_tokens_for(&req), 230);
-    }
-
-    #[test]
-    fn tool_call_arguments_are_charged() {
-        // The margin leak this closes: an assistant message whose whole
-        // payload is a tool call has no `content` string at all.
-        let with_call: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
-            "model": "test-model",
-            "messages": [{"role": "assistant", "content": null, "tool_calls": [
-                {"id": "c", "type": "function",
-                 "function": {"name": "calc", "arguments": "{\"expr\":\"2+2\"}"}}
-            ]}],
-        }))
-        .unwrap();
-        let without: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
-            "model": "test-model",
-            "messages": [{"role": "assistant", "content": null}],
-        }))
-        .unwrap();
-
-        // The whole 88-byte entry ⇒ ceil(88*2/3) = 59 more tokens.
-        assert_eq!(
-            chargeable_prompt_tokens_for(&with_call) - chargeable_prompt_tokens_for(&without),
-            59
-        );
-    }
-
-    #[test]
-    fn tool_call_framing_bytes_are_charged() {
-        // The proxy forwards the *whole* call entry upstream, and the chat
-        // template — which the proxy cannot see — decides what it renders
-        // into the prompt. Mistral's renders the call id; Qwen's and
-        // Llama's don't. Charging only `function.{name,arguments}` would let
-        // the id, the `type`, and any provider extension ride free while
-        // still counting toward upstream `prompt_tokens`, which the clamp
-        // then discards. So the whole entry is measured.
-        let with_long_id = |id: &str| -> ChatCompletionRequest {
-            serde_json::from_value(serde_json::json!({
-                "model": "test-model",
-                "messages": [{"role": "assistant", "content": null, "tool_calls": [
-                    {"id": id, "type": "function",
-                     "function": {"name": "calc", "arguments": "{}"}}
-                ]}],
-            }))
-            .unwrap()
-        };
-
-        let short = with_long_id("c");
-        let realistic = with_long_id("call_9tK2mQz7Xb4LpR1vN8sYcE0d");
-        assert!(
-            chargeable_prompt_tokens_for(&realistic) > chargeable_prompt_tokens_for(&short),
-            "a longer call id is more forwarded bytes and must cost more"
-        );
-
-        // Every member of the entry counts, a namespace a format renders
-        // included: the entry is forwarded as it arrived.
-        let with_namespace: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
-            "model": "test-model",
-            "messages": [{"role": "assistant", "content": null, "tool_calls": [
-                {"id": "c", "type": "function",
-                 "function": {"name": "calc", "arguments": "{}"},
-                 "namespace": "0123456789abcdef"}
-            ]}],
-        }))
-        .unwrap();
-        assert!(
-            chargeable_prompt_tokens_for(&with_namespace) > chargeable_prompt_tokens_for(&short),
-            "a forwarded member must not ride free"
-        );
-    }
-
-    #[test]
-    fn advertised_tool_schemas_are_charged() {
-        let base = serde_json::json!({
-            "model": "test-model",
-            "messages": [{"role": "user", "content": "hi"}],
-        });
-        let mut with_tools = base.clone();
-        with_tools["tools"] = serde_json::json!([
-            {"type": "function", "function": {
-                "name": "calc",
-                "description": "Evaluate arithmetic.",
-                "parameters": {"type": "object", "properties": {"expr": {"type": "string"}}}
-            }}
-        ]);
-
-        let plain: ChatCompletionRequest = serde_json::from_value(base).unwrap();
-        let tooled: ChatCompletionRequest = serde_json::from_value(with_tools).unwrap();
-
-        // 2 content bytes alone ⇒ ceil(4/3) = 2 byte-term tokens; with the
-        // 154-byte schema ⇒ ceil(312/3) = 104. The schema costs 102 tokens.
-        assert_eq!(
-            chargeable_prompt_tokens_for(&tooled) - chargeable_prompt_tokens_for(&plain),
-            102
-        );
-    }
-
-    #[test]
-    fn tool_result_content_is_charged_once_as_ordinary_content() {
-        // `role: "tool"` content is an ordinary content string — pinned so
-        // the tool-call accounting can never start double-counting it.
-        let as_tool: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
-            "model": "test-model",
-            "messages": [{"role": "tool", "tool_call_id": "c", "content": "a result"}],
-        }))
-        .unwrap();
-        let as_user: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
-            "model": "test-model",
-            "messages": [{"role": "user", "content": "a result"}],
-        }))
-        .unwrap();
-        assert_eq!(
-            chargeable_prompt_tokens_for(&as_tool),
-            chargeable_prompt_tokens_for(&as_user)
-        );
-    }
-
-    #[test]
-    fn a_tool_less_request_charges_exactly_what_it_did_before() {
-        // Regression guard for the overwhelming majority of traffic: no
-        // `tools`, no `tool_calls` ⇒ the pre-tool-calling value, unchanged.
-        let req = request(&["hello world!"], 100);
-        assert_eq!(chargeable_prompt_tokens_for(&req), 48);
-    }
-
-    #[test]
-    fn the_clamp_rises_with_the_tool_bytes_it_charges() {
-        // The contract's third role: `charged_prompt = min(actual,
-        // chargeable)`. The tools schema really is in the upstream prompt,
-        // so charging its bytes must also *raise* the cap — otherwise the
-        // server would keep clamping real tool-round usage down to a
-        // content-only ceiling and eat the difference.
-        let req: ChatCompletionRequest = serde_json::from_str(TOOL_ROUND_FIXTURE).unwrap();
-        let model = test_model();
-        let chargeable = chargeable_prompt_tokens_for(&req);
-        assert_eq!(chargeable, 230);
-
-        // Upstream reports 150 real prompt tokens — above a content-only
-        // ceiling (13 bytes ⇒ ceil(26/3) + 24 + 32 = 65), below the extended
-        // one, so it is now charged in full instead of being clamped away.
-        let usage = Usage {
-            prompt_tokens: 150,
-            completion_tokens: 10,
-            total_tokens: 160,
-            completion_tokens_details: None,
-        };
-        assert_eq!(charge(&usage, &req, &model), FEE + 150 + 10 * 2);
     }
 }

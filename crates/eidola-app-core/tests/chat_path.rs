@@ -143,9 +143,11 @@ async fn until_engine_started(core: &AppCore, count: u64) {
     }
 }
 
-/// The shared constructor is the only outer request shape app-core may send.
-/// Read every input from the harness-captured body, so a field added at either
-/// dispatch call site makes this exact-body comparison fail.
+/// The captured request holds what the shared constructor puts in one, and
+/// nothing else: the harness shows a request for items in that shape
+/// (`chat_harness::items::as_chat`), having read what was sent by the
+/// gateway's strict type. Every input is read from the capture, so a field
+/// added at either dispatch call site makes this comparison fail.
 fn assert_shared_request_body(body: &serde_json::Value) {
     let model = body["model"].as_str().expect("wire model");
     let messages = body["messages"].as_array().expect("messages array");
@@ -189,8 +191,6 @@ fn assert_shared_request_body(body: &serde_json::Value) {
         body.get("cache_key").is_none(),
         "the client sends no prefix-cache key"
     );
-    eidola_server_gateway::types::test_chat_completion_request_is_accepted(body.clone())
-        .expect("captured body must satisfy the server's strict request type");
 }
 
 // ===========================================================================
@@ -10084,8 +10084,6 @@ fn assert_continues(original: &serde_json::Value, continued: &serde_json::Value,
         ),
         "the shared construction, and nothing else"
     );
-    eidola_server_gateway::types::test_chat_completion_request_is_accepted(continued.clone())
-        .expect("the server's strict request type accepts a continuation");
 }
 
 /// **The reasoning-only answer, continued**, on the streaming door: the
@@ -11834,8 +11832,6 @@ fn a_participants_reasoning_is_sent_to_a_model_whose_prompt_format_is_known() {
         assert!(bodies[0].get("reasoning_effort").is_none(), "none set");
         assert_eq!(bodies[1]["reasoning_effort"], "low");
         assert!(bodies[2].get("reasoning_effort").is_none(), "the default");
-        eidola_server_gateway::types::test_chat_completion_request_is_accepted(bodies[1].clone())
-            .expect("the gateway's strict request type accepts it");
     });
 }
 
@@ -14142,8 +14138,6 @@ fn assert_shared_keyed_body(body: &serde_json::Value, stream: bool, key: &str) {
         ),
         "the shared body, plus the key and nothing else"
     );
-    eidola_server_gateway::types::test_chat_completion_request_is_accepted(body.clone())
-        .expect("the server's strict request type accepts the keyed body");
 }
 
 #[test]

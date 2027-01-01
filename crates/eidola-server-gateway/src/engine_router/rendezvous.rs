@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::Upstream;
-use crate::types::CacheKey;
+use eidola_common::items::CacheKey;
 
 /// The domain separator of the route key.
 pub const ROUTE_DOMAIN: &[u8] = b"eidola/route/v1";

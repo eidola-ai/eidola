@@ -26,11 +26,11 @@ use crate::types::{
 /// Metadata about a backend's execution of a request.
 #[derive(Debug, Clone)]
 pub struct BackendMeta {
-    /// The chat completion ID returned by the backend.
-    pub chat_id: Option<String>,
+    /// The answer's id, as the engine gave it.
+    pub answer_id: Option<String>,
 
-    /// Token usage statistics (from the response or final streaming chunk).
-    pub usage: Option<crate::types::Usage>,
+    /// The engine's last count.
+    pub usage: Option<crate::answer::Usage>,
 }
 
 /// Events emitted by a streaming backend.

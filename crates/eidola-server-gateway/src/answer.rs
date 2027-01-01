@@ -1,5 +1,5 @@
-//! An engine's answer as the relay reads it and the client is given it: the
-//! events of either route, and what the gateway bills by.
+//! An engine's answer as the relay reads it and the client is given it, and
+//! what the gateway bills by.
 //!
 //! A node tells the gateway more than a client is told: a running count of
 //! the tokens generated, on every event that gives out text and alone where
@@ -12,52 +12,34 @@ use serde::{Serialize, Serializer};
 
 use crate::coalesce;
 use crate::error::ServerError;
-use crate::types::{ChatCompletionChunk, Usage};
+
+/// The tokens an engine counts for an answer: what it is billed by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Usage {
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+}
 
 /// One event of an answer.
 #[derive(Debug, Clone)]
-pub enum Chunk {
-    Chat(ChatCompletionChunk),
-    Item {
-        event: Event,
-        /// What the answer has come to, where the event moved it.
-        count: Option<Usage>,
-    },
-}
-
-impl From<ChatCompletionChunk> for Chunk {
-    fn from(chunk: ChatCompletionChunk) -> Self {
-        Chunk::Chat(chunk)
-    }
+pub struct Chunk {
+    pub event: Event,
+    /// What the answer has come to, where the event moved it.
+    pub count: Option<Usage>,
 }
 
 impl Serialize for Chunk {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Chunk::Chat(chunk) => chunk.serialize(serializer),
-            Chunk::Item { event, .. } => event.serialize(serializer),
-        }
+        self.event.serialize(serializer)
     }
 }
 
 impl Chunk {
     /// The answer's id, where the event gives it.
     pub fn id(&self) -> Option<&str> {
-        match self {
-            Chunk::Chat(chunk) => Some(&chunk.id),
-            Chunk::Item {
-                event: Event::Created { id, .. },
-                ..
-            } => Some(id),
-            Chunk::Item { .. } => None,
-        }
-    }
-
-    /// The prompt and the output generated so far, where the event says.
-    pub fn count(&self) -> Option<&Usage> {
-        match self {
-            Chunk::Chat(chunk) => chunk.usage.as_ref(),
-            Chunk::Item { count, .. } => count.as_ref(),
+        match &self.event {
+            Event::Created { id, .. } => Some(id),
+            _ => None,
         }
     }
 
@@ -66,10 +48,7 @@ impl Chunk {
     /// (a tool call still being read, held-back text). Kept for billing and
     /// never offered to the client.
     pub fn counts_only(&self) -> bool {
-        match self {
-            Chunk::Chat(chunk) => carries_only_a_count(chunk),
-            Chunk::Item { event, .. } => matches!(event, Event::Usage { .. }),
-        }
+        matches!(self.event, Event::Usage { .. })
     }
 
     /// Whether the event gives out generated text: an answer, reasoning or a
@@ -78,109 +57,39 @@ impl Chunk {
     /// clock before the first generated token and stretch the window the
     /// output rate and the largest gap are measured over.
     pub fn carries_output(&self) -> bool {
-        match self {
-            Chunk::Chat(chunk) => carries_output(chunk),
-            Chunk::Item { event, .. } => {
-                matches!(event, Event::ItemDelta { delta, .. } if !delta.is_empty())
-            }
-        }
+        matches!(&self.event, Event::ItemDelta { delta, .. } if !delta.is_empty())
     }
 
     /// The event as the client is given it: the model named as `echo`, the
     /// client's reference resolved, and no running count.
     pub fn for_client(mut self, echo: &str) -> Chunk {
-        match &mut self {
-            Chunk::Chat(chunk) => {
-                echo.clone_into(&mut chunk.model);
-                // The final usage chunk, which has no choices, is the
-                // client's.
-                if !chunk.choices.is_empty() {
-                    chunk.usage = None;
-                }
-            }
-            Chunk::Item { event, .. } => match event {
-                Event::Created { model, .. } => echo.clone_into(model),
-                Event::ItemDelta { output_tokens, .. } => *output_tokens = None,
-                _ => {}
-            },
+        match &mut self.event {
+            Event::Created { model, .. } => echo.clone_into(model),
+            Event::ItemDelta { output_tokens, .. } => *output_tokens = None,
+            _ => {}
         }
         self
     }
 
     /// Whether a later event could be merged into this one.
     pub fn extendable(&self) -> bool {
-        match self {
-            Chunk::Chat(chunk) => coalesce::extendable(chunk),
-            Chunk::Item { event, .. } => matches!(event, Event::ItemDelta { .. }),
-        }
+        matches!(self.event, Event::ItemDelta { .. })
     }
 
     /// The bytes merging `next` into this event adds to its serialization, if
     /// `next` only gives out more of the same text.
     pub fn extended_by(&self, next: &Chunk) -> Option<usize> {
-        match (self, next) {
-            (Chunk::Chat(tail), Chunk::Chat(next)) => {
-                coalesce::extension(tail, next).map(|extension| extension.encoded_len())
-            }
-            (Chunk::Item { event: tail, .. }, Chunk::Item { event: next, .. }) => {
-                coalesce::item_extension(tail, next).map(coalesce::text_len)
-            }
-            _ => None,
-        }
+        coalesce::extension(&self.event, &next.event).map(coalesce::text_len)
     }
 
     /// Merge `next`, which [`Chunk::extended_by`] said extends this event.
     pub fn extend(&mut self, next: &Chunk) {
-        match (self, next) {
-            (Chunk::Chat(tail), Chunk::Chat(next)) => {
-                if let Some(extension) = coalesce::extension(tail, next) {
-                    extension.apply(tail);
-                }
-            }
-            (Chunk::Item { event: tail, .. }, Chunk::Item { event: next, .. }) => {
-                if let Some(more) = coalesce::item_extension(tail, next).map(str::to_owned)
-                    && let Event::ItemDelta { delta, .. } = tail
-                {
-                    delta.push_str(&more);
-                }
-            }
-            _ => {}
+        if let Some(more) = coalesce::extension(&self.event, &next.event)
+            && let Event::ItemDelta { delta, .. } = &mut self.event
+        {
+            delta.push_str(more);
         }
     }
-}
-
-/// Whether a streamed chunk carries generated output: content, reasoning, or
-/// tool-call fragments. The role preamble, the bare finish-reason chunk, and
-/// the usage-only final chunk carry none.
-fn carries_output(chunk: &ChatCompletionChunk) -> bool {
-    chunk.choices.iter().any(|choice| {
-        let delta = &choice.delta;
-        delta.content.as_deref().is_some_and(|s| !s.is_empty())
-            || delta
-                .reasoning_content
-                .as_deref()
-                .is_some_and(|s| !s.is_empty())
-            || delta.reasoning.as_deref().is_some_and(|s| !s.is_empty())
-            || delta.tool_calls.as_ref().is_some_and(|t| !t.is_empty())
-    })
-}
-
-/// [`Chunk::counts_only`] of a chat chunk: `usage`, on choices that say
-/// nothing (no role, output, finish reason or `continuable`). The final usage
-/// chunk has no choices and is not one of these.
-fn carries_only_a_count(chunk: &ChatCompletionChunk) -> bool {
-    chunk.usage.is_some()
-        && !chunk.choices.is_empty()
-        && chunk.choices.iter().all(|choice| {
-            let delta = &choice.delta;
-            choice.finish_reason.is_none()
-                && choice.continuable.is_none()
-                && delta.role.is_none()
-                && delta.content.is_none()
-                && delta.reasoning_content.is_none()
-                && delta.reasoning.is_none()
-                && delta.tool_calls.is_none()
-        })
 }
 
 /// Why an event of an engine's stream ends it: the failure's label
@@ -191,17 +100,10 @@ pub struct Unread {
     pub error: ServerError,
 }
 
-/// An engine's stream as it is read, event by event.
-pub struct Reading(Kind);
-
-enum Kind {
-    Chat,
-    Items(Items),
-}
-
-/// Where an items answer has got to.
+/// An engine's stream as it is read, event by event: where its answer has
+/// got to.
 #[derive(Default)]
-struct Items {
+pub struct Reading {
     /// The prompt's length, once the answer has begun.
     input_tokens: Option<u32>,
     output_tokens: u32,
@@ -213,55 +115,31 @@ struct Items {
 }
 
 impl Reading {
-    pub fn chat() -> Self {
-        Self(Kind::Chat)
-    }
-
-    pub fn items() -> Self {
-        Self(Kind::Items(Items::default()))
-    }
-
     /// The event `data` is.
     ///
-    /// An event that is none of its route's, or is not where a node writes
-    /// it, ends the stream: passing it over, or on, would give the client a
-    /// broken answer, and a later `[DONE]` would bill it as a whole one.
+    /// One that is no event of an answer, or is not where a node writes it,
+    /// ends the stream: passing it over, or on, would give the client a broken
+    /// answer, and a later `[DONE]` would bill it as a whole one.
     pub fn read(&mut self, data: &str) -> Result<Chunk, Unread> {
-        let unparsed = |e: serde_json::Error| Unread {
+        let event: Event = serde_json::from_str(data).map_err(|e| Unread {
             reason: "unparsed_chunk",
             error: ServerError::Parse(crate::error::parse_error_summary(&e)),
-        };
-        match &mut self.0 {
-            Kind::Chat => serde_json::from_str(data)
-                .map(Chunk::Chat)
-                .map_err(unparsed),
-            Kind::Items(answer) => {
-                let event: Event = serde_json::from_str(data).map_err(unparsed)?;
-                match answer.take(&event) {
-                    Some(count) => Ok(Chunk::Item { event, count }),
-                    None => Err(out_of_order()),
-                }
-            }
+        })?;
+        match self.take(&event) {
+            Some(count) => Ok(Chunk { event, count }),
+            None => Err(out_of_order()),
         }
     }
 
     /// The engine said its stream is over (`[DONE]`).
     pub fn done(&self) -> Result<(), Unread> {
-        match &self.0 {
-            Kind::Items(answer) if !answer.done => Err(out_of_order()),
-            _ => Ok(()),
+        if self.done {
+            Ok(())
+        } else {
+            Err(out_of_order())
         }
     }
-}
 
-fn out_of_order() -> Unread {
-    Unread {
-        reason: "out_of_order",
-        error: ServerError::Parse("the engine's events were out of order".to_string()),
-    }
-}
-
-impl Items {
     /// Takes `event`, and says what the answer has come to where it moved
     /// that; `None` where a node writes no such event.
     fn take(&mut self, event: &Event) -> Option<Option<Usage>> {
@@ -329,11 +207,16 @@ impl Items {
 
     fn usage(&self, input_tokens: u32) -> Usage {
         Usage {
-            prompt_tokens: input_tokens,
-            completion_tokens: self.output_tokens,
-            total_tokens: input_tokens.saturating_add(self.output_tokens),
-            completion_tokens_details: None,
+            input_tokens,
+            output_tokens: self.output_tokens,
         }
+    }
+}
+
+fn out_of_order() -> Unread {
+    Unread {
+        reason: "out_of_order",
+        error: ServerError::Parse("the engine's events were out of order".to_string()),
     }
 }
 
@@ -341,45 +224,41 @@ impl Items {
 mod tests {
     use super::*;
 
-    /// Parse a chunk from the exact JSON shape the upstream sends.
-    fn chunk(json: serde_json::Value) -> ChatCompletionChunk {
-        serde_json::from_value(json).expect("valid chunk")
-    }
-
+    /// What an engine opens, closes and counts an answer with gives out no
+    /// text, and only a count alone is kept from the client whole.
     #[test]
-    fn carries_output_ignores_non_token_chunks() {
-        // Role preamble with an empty content string.
-        assert!(!carries_output(&chunk(serde_json::json!({
-            "id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "m",
-            "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]
-        }))));
-        // Bare finish-reason chunk.
-        assert!(!carries_output(&chunk(serde_json::json!({
-            "id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "m",
-            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
-        }))));
-        // Forced usage-only final chunk (empty choices).
-        assert!(!carries_output(&chunk(serde_json::json!({
-            "id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "m",
-            "choices": [],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}
-        }))));
-    }
-
-    #[test]
-    fn carries_output_accepts_content_reasoning_and_tool_calls() {
-        for delta in [
-            serde_json::json!({"content": "Hi"}),
-            serde_json::json!({"reasoning_content": "hmm"}),
-            serde_json::json!({"reasoning": "hmm"}),
-            serde_json::json!({"tool_calls": [{"index": 0, "function": {"arguments": "{"}}]}),
+    fn only_text_is_output_and_only_a_count_is_kept_back() {
+        for (event, output, count) in [
+            (
+                r#"{"type":"response.created","id":"r","model":"m","input_tokens":1,"cached_tokens":0}"#,
+                false,
+                false,
+            ),
+            (
+                r#"{"type":"item.started","index":0,"item":{"type":"message"}}"#,
+                false,
+                false,
+            ),
+            (
+                r#"{"type":"item.delta","index":0,"delta":"","output_tokens":1}"#,
+                false,
+                false,
+            ),
+            (
+                r#"{"type":"item.delta","index":0,"delta":"Hi","output_tokens":1}"#,
+                true,
+                false,
+            ),
+            (r#"{"type":"usage","output_tokens":4}"#, false, true),
         ] {
-            assert!(
-                carries_output(&chunk(serde_json::json!({
-                    "id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "m",
-                    "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
-                }))),
-                "delta should count as output: {delta}"
+            let chunk = Chunk {
+                event: serde_json::from_str(event).expect(event),
+                count: None,
+            };
+            assert_eq!(
+                (chunk.carries_output(), chunk.counts_only()),
+                (output, count),
+                "{event}"
             );
         }
     }

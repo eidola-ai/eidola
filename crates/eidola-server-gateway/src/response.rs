@@ -1,9 +1,9 @@
 //! Eidola-specific response types with inline privacy and verification metadata.
 //!
 //! These types define the public API contract between the Eidola gateway and its clients.
-//! They wrap standard chat completion data with privacy transparency and cryptographic
-//! verification information.
+//! They go with an answer's refunds, in its last event.
 
+use eidola_common::items::events::{self, Event};
 use serde::Serialize;
 use utoipa::ToSchema;
 
@@ -122,85 +122,22 @@ pub struct RefundInfo {
     pub issuer_key_id: String,
 }
 
-// ---------------------------------------------------------------------------
-// Streaming metadata event
-// ---------------------------------------------------------------------------
-
-/// Metadata event sent as the final SSE event before [DONE] in streaming responses.
-///
-/// Clients identify this by checking `object == "eidola.chat.completion.metadata"`.
-/// Standard OpenAI clients will ignore it.
-#[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct EidolaStreamMetadata {
-    /// The object type.
-    pub object: String,
-
-    /// The completion ID this metadata belongs to.
-    pub id: String,
-
-    /// Privacy metadata.
-    pub privacy: PrivacyMetadata,
-
-    /// Verification metadata.
-    pub verification: VerificationMetadata,
-
-    /// One refund per spend, in the order the request presented them.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub refunds: Vec<RefundInfo>,
-}
-
-impl EidolaStreamMetadata {
-    pub fn new(id: String, refunds: Vec<RefundInfo>) -> Self {
-        Self {
-            object: "eidola.chat.completion.metadata".to_string(),
-            id,
-            privacy: PrivacyMetadata::engine_served(),
-            verification: VerificationMetadata {},
-            refunds,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The event's wire form, member for member.
-    #[test]
-    fn the_metadata_event_is_exactly_this() {
-        let event = EidolaStreamMetadata::new(
-            "eid-123".to_string(),
-            vec![RefundInfo {
-                refund: "r".to_string(),
-                issuer_key_id: "k".to_string(),
-            }],
-        );
-        assert_eq!(
-            serde_json::to_value(&event).unwrap(),
-            serde_json::json!({
-                "object": "eidola.chat.completion.metadata",
-                "id": "eid-123",
-                "privacy": {
-                    "authorization": {"method": "anonymous_credential", "linkable": false},
-                    "data_exposure": [
-                        {
-                            "party": "eidola-proxy",
-                            "sees": ["prompt", "response", "token_count"],
-                            "confidentiality": "process",
-                            "logged": "none",
-                        },
-                        {
-                            "party": "eidola-engine-tee",
-                            "sees": ["prompt", "response"],
-                            "confidentiality": "tee",
-                            "logged": "none",
-                        },
-                    ],
-                    "transport": {"client_to_proxy": "tls-1.3", "proxy_to_backend": "tls-1.3"},
-                },
-                "verification": {},
-                "refunds": [{"refund": "r", "issuer_key_id": "k"}],
+/// The JSON of the event that gives a request's refunds back, for the answer
+/// `id`.
+pub(crate) fn refund_event(id: String, refunds: Vec<RefundInfo>) -> String {
+    serde_json::to_string(&Event::Refund {
+        id,
+        privacy: serde_json::to_value(PrivacyMetadata::engine_served())
+            .expect("the metadata serializes"),
+        verification: serde_json::to_value(VerificationMetadata {})
+            .expect("the metadata serializes"),
+        refunds: refunds
+            .into_iter()
+            .map(|refund| events::Refund {
+                refund: refund.refund,
+                issuer_key_id: refund.issuer_key_id,
             })
-        );
-    }
+            .collect(),
+    })
+    .expect("the refund event serializes")
 }

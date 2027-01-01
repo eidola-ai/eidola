@@ -9,17 +9,16 @@ use tokio::sync::mpsc;
 use crate::AppState;
 #[cfg(doc)]
 use crate::answer::Chunk;
+use crate::answer::Usage;
 use crate::backend::{BackendStreamEvent, ResolvedModel};
 use crate::charge::{RequestPrice, early_cost, settled_cost};
 use crate::credentials;
-use crate::engine_trust::protocol::Validated;
+use crate::engine_trust::protocol::ValidatedRequest;
 use crate::error::ServerError;
 use crate::handlers::{Opened, open_upstream};
 use crate::padding::{self, Cadence, StreamEvent};
-use crate::request::PaidRequest;
-use crate::response::RefundInfo;
+use crate::response::{RefundInfo, refund_event};
 use crate::settlement::{PaidInputs, settle_inputs};
-use crate::types::Usage;
 
 /// The longest this gateway lets a paid request run: a request still running
 /// then is ended, and settled as a request that ended early. A resource bound
@@ -256,9 +255,9 @@ impl StreamTiming {
 }
 
 /// Answer a paid request with its stream.
-pub(crate) async fn handle_streaming_request<R: PaidRequest>(
+pub(crate) async fn handle_streaming_request(
     state: AppState,
-    validated: &Validated<R>,
+    validated: &ValidatedRequest,
     inputs: PaidInputs,
     resolved: &ResolvedModel,
     price: RequestPrice,
@@ -287,7 +286,7 @@ pub(crate) async fn handle_streaming_request<R: PaidRequest>(
     let echo = resolved.echo.clone();
 
     tokio::spawn(async move {
-        // Every terminal metadata write is abandoned by then.
+        // Every terminal write is abandoned by then.
         let delivery_until = limit.deadline + DEADLINE_DELIVERY_GRACE;
         let mut timing = StreamTiming::new(model_id.clone(), dispatched_at);
         let (ending, final_usage) =
@@ -296,7 +295,7 @@ pub(crate) async fn handle_streaming_request<R: PaidRequest>(
             StreamEnding::Done(meta, at) => {
                 timing.finish(
                     "done",
-                    final_usage.as_ref().map(|u| u.completion_tokens as u64),
+                    final_usage.as_ref().map(|u| u.output_tokens as u64),
                     at,
                 );
 
@@ -304,11 +303,11 @@ pub(crate) async fn handle_streaming_request<R: PaidRequest>(
                 if let Some(usage) = &final_usage {
                     let model_attr = KeyValue::new("model", model_id.clone());
                     crate::telemetry::metrics::CHAT_TOKENS.add(
-                        usage.prompt_tokens as u64,
+                        usage.input_tokens as u64,
                         &[model_attr.clone(), KeyValue::new("type", "prompt")],
                     );
                     crate::telemetry::metrics::CHAT_TOKENS.add(
-                        usage.completion_tokens as u64,
+                        usage.output_tokens as u64,
                         &[model_attr, KeyValue::new("type", "completion")],
                     );
                 }
@@ -333,10 +332,10 @@ pub(crate) async fn handle_streaming_request<R: PaidRequest>(
                 // are handed over, which may take as long as the client.
                 drop(spent);
 
-                send_metadata_event::<R>(
+                send_refunds(
                     &tx,
                     refunds,
-                    meta.chat_id.unwrap_or_default(),
+                    meta.answer_id.unwrap_or_default(),
                     true,
                     delivery_until,
                 )
@@ -364,7 +363,7 @@ pub(crate) async fn handle_streaming_request<R: PaidRequest>(
                     };
                     // No `[DONE]`: the answer did not finish, and the
                     // client must not take what arrived for a whole one.
-                    send_metadata_event::<R>(&tx, refunds, String::new(), false, until).await;
+                    send_refunds(&tx, refunds, String::new(), false, until).await;
                 }
             }
         }
@@ -373,9 +372,9 @@ pub(crate) async fn handle_streaming_request<R: PaidRequest>(
     Ok(padding::padded_sse_response(padded))
 }
 
-/// Send the stream's metadata event, carrying its refunds, then `[DONE]` when
-/// `finished` (the engine said it was done). A stream that ended early gets
-/// the metadata and no `[DONE]`, so a client reads it as the interrupted
+/// Send the stream's `response.refund` event, then `[DONE]` when `finished`
+/// (the engine said it was done). A stream that ended early gets its refunds
+/// and no `[DONE]`, so a client reads it as the interrupted
 /// answer it is and still finds its refund in band.
 ///
 /// Abandoned at `until`, whatever ending it closes, and as soon as the client
@@ -383,14 +382,14 @@ pub(crate) async fn handle_streaming_request<R: PaidRequest>(
 /// connection open without reading holds the task no longer than it could
 /// while the engine was still answering, and the refund is stored before
 /// this runs.
-async fn send_metadata_event<R: PaidRequest>(
+async fn send_refunds(
     tx: &padding::EventSender,
     refunds: Vec<RefundInfo>,
-    chat_id: String,
+    answer_id: String,
     finished: bool,
     until: tokio::time::Instant,
 ) {
-    let event = R::refund_event(chat_id, refunds);
+    let event = refund_event(answer_id, refunds);
     let delivered = async {
         let _ = tx.send(StreamEvent::Json(event)).await;
         if finished {
@@ -490,8 +489,8 @@ async fn forward_stream(
                 if chunk.carries_output() {
                     timing.on_chunk(at);
                 }
-                if let Some(count) = chunk.count() {
-                    final_usage = Some(count.clone());
+                if let Some(count) = chunk.count {
+                    final_usage = Some(count);
                 }
                 if chunk.counts_only() {
                     continue;
@@ -515,7 +514,7 @@ async fn forward_stream(
             Ok(BackendStreamEvent::Done(meta, at)) => {
                 // Prefer usage from the chunks, then from meta.
                 if final_usage.is_none() {
-                    final_usage.clone_from(&meta.usage);
+                    final_usage = meta.usage;
                 }
                 return (StreamEnding::Done(meta, at), final_usage);
             }
@@ -541,9 +540,9 @@ fn read_queued_counts(
     upstream_rx.close();
     while let Ok(event) = upstream_rx.try_recv() {
         if let Ok(BackendStreamEvent::Chunk(chunk, _)) = event
-            && let Some(count) = chunk.count()
+            && let Some(count) = chunk.count
         {
-            *final_usage = Some(count.clone());
+            *final_usage = Some(count);
         }
     }
 }
@@ -634,29 +633,43 @@ pub(crate) mod tests {
     /// engine's relay, and a padded stream standing in for the client.
     mod forwarding {
         use super::*;
+        use crate::answer::Chunk;
         use crate::backend::BackendMeta;
+        use eidola_common::items::events::Event;
 
         const CADENCE: Cadence = Cadence {
             frames: eidola_common::stream_shape::Cadence::new(256, Duration::from_millis(5)),
             max_backlog_bytes: 1 << 20,
         };
 
-        fn delta(text: &str, running: Option<(u32, u32)>) -> BackendStreamEvent {
-            let mut chunk = serde_json::json!({
-                "id": "c", "object": "chat.completion.chunk", "created": 0, "model": "m",
-                "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": null}],
+        /// `event` as the relay hands it over, having moved the answer to
+        /// `count` tokens of prompt and output.
+        fn read(event: Event, count: Option<(u32, u32)>) -> BackendStreamEvent {
+            let count = count.map(|(input_tokens, output_tokens)| Usage {
+                input_tokens,
+                output_tokens,
             });
-            if let Some((p, c)) = running {
-                chunk["usage"] = serde_json::json!({
-                    "prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c,
-                });
-            }
-            chat_event(chunk)
+            BackendStreamEvent::Chunk(Chunk { event, count }, Instant::now())
         }
 
-        fn chat_event(chunk: serde_json::Value) -> BackendStreamEvent {
-            let chunk: crate::types::ChatCompletionChunk = serde_json::from_value(chunk).unwrap();
-            BackendStreamEvent::Chunk(chunk.into(), Instant::now())
+        fn delta(text: &str, running: Option<(u32, u32)>) -> BackendStreamEvent {
+            let event = Event::ItemDelta {
+                index: 0,
+                delta: text.to_string(),
+                output_tokens: running.map(|(_, output)| output),
+            };
+            read(event, running)
+        }
+
+        /// The end of an answer of 5 tokens, 4 of them reasoning, to a prompt
+        /// of 30.
+        fn done() -> BackendStreamEvent {
+            let event = serde_json::json!({
+                "type": "response.done", "status": "completed",
+                "usage": {"input_tokens": 30, "cached_tokens": 0, "output_tokens": 5,
+                          "reasoning_tokens": 4},
+            });
+            read(serde_json::from_value(event).unwrap(), Some((30, 5)))
         }
 
         fn timing() -> StreamTiming {
@@ -694,7 +707,7 @@ pub(crate) mod tests {
                 ending,
                 StreamEnding::Early(EarlyEnding::ClientGone)
             ));
-            assert_eq!(usage.map(|u| u.completion_tokens), Some(9));
+            assert_eq!(usage.map(|u| u.output_tokens), Some(9));
             assert!(up_tx.is_closed(), "the engine's receiver was dropped");
         }
 
@@ -725,7 +738,7 @@ pub(crate) mod tests {
                     && waited < CLIENT_STALL_LIMIT + Duration::from_secs(1),
                 "{waited:?}"
             );
-            assert_eq!(usage.map(|u| u.completion_tokens), Some(7));
+            assert_eq!(usage.map(|u| u.output_tokens), Some(7));
             assert!(up_tx.is_closed(), "the engine's receiver was dropped");
         }
 
@@ -752,7 +765,7 @@ pub(crate) mod tests {
                     up_tx.send(Ok(delta(&text, Some((30, c))))).await.unwrap();
                 }
                 let meta = BackendMeta {
-                    chat_id: Some("c".to_string()),
+                    answer_id: Some("c".to_string()),
                     usage: None,
                 };
                 let _ = up_tx
@@ -827,7 +840,7 @@ pub(crate) mod tests {
                     "{expected:?}"
                 );
                 assert_eq!(
-                    usage.map(|u| u.completion_tokens),
+                    usage.map(|u| u.output_tokens),
                     Some(9),
                     "{expected:?}: the latest count that reached the gateway"
                 );
@@ -877,7 +890,7 @@ pub(crate) mod tests {
             ] {
                 let (up_tx, up_rx) = mpsc::channel(8);
                 let (tx, padded) = padding::channel(Cadence::CLIENT_FACING);
-                let mut reading = crate::answer::Reading::items();
+                let mut reading = crate::answer::Reading::default();
                 let sent = if ended { &events[..] } else { &events[..5] };
                 for event in sent {
                     let chunk = reading.read(event).unwrap();
@@ -886,7 +899,7 @@ pub(crate) mod tests {
                 }
                 if ended {
                     let meta = BackendMeta {
-                        chat_id: Some("r".to_string()),
+                        answer_id: Some("r".to_string()),
                         usage: None,
                     };
                     let done = BackendStreamEvent::Done(meta, Instant::now());
@@ -933,7 +946,7 @@ pub(crate) mod tests {
             .await
             .expect("the deadline ends it");
             assert!(matches!(ending, StreamEnding::Early(EarlyEnding::Deadline)));
-            assert_eq!(usage.map(|u| u.completion_tokens), Some(4));
+            assert_eq!(usage.map(|u| u.output_tokens), Some(4));
             assert!(up_tx.is_closed());
         }
 
@@ -949,7 +962,7 @@ pub(crate) mod tests {
                     refund: "r".to_string(),
                     issuer_key_id: "k".to_string(),
                 };
-                send_metadata_event::<crate::types::ChatCompletionRequest>(
+                send_refunds(
                     &tx,
                     vec![refund],
                     String::new(),
@@ -965,17 +978,17 @@ pub(crate) mod tests {
             }
         }
 
-        /// **The terminal metadata write is abandoned once its client has
+        /// **The terminal write is abandoned once its client has
         /// stopped reading**, not at the request's deadline: with the stream
         /// full and nothing taking its frames, the write gives up within the
         /// stall limit though its own bound is the deadline thirty minutes on,
         /// so a client that stops reading after the engine has finished holds
         /// the task no longer than one that stops while it is answering.
         #[tokio::test(start_paused = true)]
-        async fn a_metadata_write_to_a_client_that_stopped_reading_is_abandoned() {
+        async fn a_last_write_to_a_client_that_stopped_reading_is_abandoned() {
             // Held, never read.
             let (tx, _padded) = padding::channel(CADENCE);
-            // The stream full: the metadata event must wait for room.
+            // The stream full: the refunds must wait for room.
             tx.send(StreamEvent::Json("x".repeat(CADENCE.max_backlog_bytes)))
                 .await
                 .unwrap();
@@ -984,7 +997,7 @@ pub(crate) mod tests {
                 issuer_key_id: "k".to_string(),
             };
             let started = tokio::time::Instant::now();
-            send_metadata_event::<crate::types::ChatCompletionRequest>(
+            send_refunds(
                 &tx,
                 vec![refund],
                 String::new(),
@@ -1007,14 +1020,7 @@ pub(crate) mod tests {
         #[tokio::test]
         async fn a_count_alone_is_kept_and_never_forwarded() {
             use futures_util::StreamExt;
-            let count_alone = |p: u32, c: u32| {
-                let chunk = serde_json::json!({
-                    "id": "c", "object": "chat.completion.chunk", "created": 0, "model": "m",
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": null}],
-                    "usage": {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c},
-                });
-                chat_event(chunk)
-            };
+            let count_alone = |p, c| read(Event::Usage { output_tokens: c }, Some((p, c)));
             let run = async |with_counts: bool| {
                 let (up_tx, up_rx) = mpsc::channel(8);
                 let (tx, padded) = padding::channel(CADENCE);
@@ -1043,7 +1049,7 @@ pub(crate) mod tests {
                     .filter(|line| line.starts_with("data:"))
                     .map(|line| line.trim_end().to_string())
                     .collect();
-                (usage.map(|u| u.completion_tokens), events)
+                (usage.map(|u| u.output_tokens), events)
             };
             let (count, events) = run(true).await;
             assert_eq!(count, Some(80), "the cut is charged by the last count");
@@ -1054,21 +1060,16 @@ pub(crate) mod tests {
         }
 
         /// A completed stream forwards no running count to the client: only
-        /// the final usage chunk (no choices) carries usage, as it always did.
+        /// its `response.done` carries usage, as the engine reported it.
         #[tokio::test]
         async fn the_running_count_never_reaches_the_client() {
             use futures_util::StreamExt;
             let (up_tx, up_rx) = mpsc::channel(8);
             let (tx, padded) = padding::channel(CADENCE);
             up_tx.send(Ok(delta("a", Some((30, 3))))).await.unwrap();
-            let final_usage = serde_json::json!({
-                "id": "c", "object": "chat.completion.chunk", "created": 0, "model": "m",
-                "choices": [],
-                "usage": {"prompt_tokens": 30, "completion_tokens": 5, "total_tokens": 35},
-            });
-            up_tx.send(Ok(chat_event(final_usage))).await.unwrap();
+            up_tx.send(Ok(done())).await.unwrap();
             let meta = BackendMeta {
-                chat_id: Some("c".to_string()),
+                answer_id: Some("c".to_string()),
                 usage: None,
             };
             up_tx
@@ -1080,45 +1081,13 @@ pub(crate) mod tests {
             let limit = RequestLimit::at(deadline);
             let (ending, usage) = forward_stream(up_rx, &tx, &limit, "m", &mut timing).await;
             assert!(matches!(ending, StreamEnding::Done(..)));
-            assert_eq!(usage.map(|u| u.completion_tokens), Some(5));
+            assert_eq!(usage.map(|u| u.output_tokens), Some(5));
             drop(tx);
             let bytes: Vec<u8> = padded.map(|frame| frame.unwrap().to_vec()).concat().await;
             let text = String::from_utf8(bytes).unwrap();
-            assert_eq!(text.matches("\"usage\"").count(), 1, "{text}");
-            assert!(text.contains("\"completion_tokens\":5"));
-            assert!(!text.contains("\"completion_tokens\":3"));
-        }
-
-        /// The final usage chunk reaches the client with the engine's
-        /// reasoning breakdown, as the engine reported it.
-        #[tokio::test]
-        async fn the_final_usage_carries_the_reasoning_breakdown() {
-            use futures_util::StreamExt;
-            let (up_tx, up_rx) = mpsc::channel(8);
-            let (tx, padded) = padding::channel(CADENCE);
-            let final_usage = serde_json::json!({
-                "id": "c", "object": "chat.completion.chunk", "created": 0, "model": "m",
-                "choices": [],
-                "usage": {"prompt_tokens": 30, "completion_tokens": 5, "total_tokens": 35,
-                    "completion_tokens_details": {"reasoning_tokens": 4}},
-            });
-            up_tx.send(Ok(chat_event(final_usage))).await.unwrap();
-            drop(up_tx);
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-            let mut timing = timing();
-            let limit = RequestLimit::at(deadline);
-            let (_, usage) = forward_stream(up_rx, &tx, &limit, "m", &mut timing).await;
-            assert_eq!(
-                usage.and_then(|u| u.completion_tokens_details),
-                Some(crate::types::CompletionTokensDetails {
-                    reasoning_tokens: 4
-                })
-            );
-            drop(tx);
-            let bytes: Vec<u8> = padded.map(|frame| frame.unwrap().to_vec()).concat().await;
-            let text = String::from_utf8(bytes).unwrap();
+            assert_eq!(text.matches("\"output_tokens\"").count(), 1, "{text}");
             assert!(
-                text.contains(r#""completion_tokens_details":{"reasoning_tokens":4}"#),
+                text.contains(r#""output_tokens":5,"reasoning_tokens":4"#),
                 "{text}"
             );
         }

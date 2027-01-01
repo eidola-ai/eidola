@@ -1,7 +1,6 @@
 //! Eidola gateway - A privacy-transparent AI proxy.
 //!
-//! The gateway accepts requests in OpenAI Chat Completions API format and
-//! routes them to Eidola's own inference engines, in confidential VMs it
+//! The gateway takes a conversation as a list of items and routes it to Eidola's own inference engines, in confidential VMs it
 //! attests against the deployments pinned in its own build, enriching
 //! responses with inline privacy metadata and cryptographic verification.
 
@@ -427,10 +426,12 @@ mod tests {
             spec.paths.paths.contains_key("/v1/models"),
             "missing /v1/models path"
         );
-        for path in ["/v1/chat/completions", "/v1/responses"] {
-            assert!(spec.paths.paths.contains_key(path), "missing {path}");
-        }
-        for path in ["/v1/keys", "/v1/accounts", "/v1/credentials/issue"] {
+        for path in [
+            "/v1/responses",
+            "/v1/keys",
+            "/v1/accounts",
+            "/v1/credentials/issue",
+        ] {
             assert!(spec.paths.paths.contains_key(path), "missing {path}");
         }
         // The gateway authenticates no account: HTTP Basic is the account
@@ -444,19 +445,43 @@ mod tests {
         // Verify schemas exist
         let schemas = spec.components.as_ref().unwrap();
         assert!(
-            schemas.schemas.contains_key("ChatCompletionRequest"),
-            "missing ChatCompletionRequest schema"
+            schemas.schemas.contains_key("ResponseRequest"),
+            "missing ResponseRequest schema"
         );
-
-        // Both routes' tools are published, neither in the other's place.
         let schema = |name: &str| serde_json::to_string(&schemas.schemas[name]).unwrap();
-        assert!(schema("Tool").contains("schemas/FunctionTool"));
         assert!(schema("ItemToolDefinition").contains("schemas/ItemTool"));
         assert!(schema("ResponseRequest").contains("schemas/ItemToolDefinition"));
+
+        // The published `cache_key` pattern admits exactly the texts the
+        // decoder accepts: every byte leading, in the middle and last in an
+        // otherwise valid key, and keys of the wrong length.
+        let request: serde_json::Value = serde_json::from_str(&schema("ResponseRequest")).unwrap();
+        let pattern = request["properties"]["cache_key"]["pattern"]
+            .as_str()
+            .expect("cache_key publishes a pattern");
+        let pattern = regex::Regex::new(pattern).unwrap();
+        // 32 bytes 0x00..0x1f.
+        const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+        let mut texts = vec![String::new(), KEY[..42].to_string(), format!("{KEY}A")];
+        for c in (0u8..=255).map(char::from) {
+            texts.push(format!("{}{c}", &KEY[..42]));
+            texts.push(format!("{c}{}", &KEY[1..]));
+            texts.push(format!("{}{c}{}", &KEY[..20], &KEY[21..]));
+        }
+        let mut accepted = 0;
+        for text in texts {
+            let published = pattern.is_match(&text);
+            let key: Result<eidola_common::items::CacheKey, _> =
+                serde_json::from_value(text.clone().into());
+            assert_eq!(published, key.is_ok(), "{text:?}");
+            accepted += usize::from(published);
+        }
+        // 16 canonical last characters, 64 leading and 64 in the middle.
+        assert_eq!(accepted, 16 + 64 + 64);
 
         // Verify JSON serialization works
         let json = spec.to_json().expect("failed to serialize to JSON");
         assert!(json.contains("Eidola API"));
-        assert!(json.contains("/v1/chat/completions"));
+        assert!(json.contains("/v1/responses"));
     }
 }

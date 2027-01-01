@@ -249,11 +249,10 @@ pub mod metrics {
             .build()
     });
 
-    /// Total chat completion requests reaching the handler (by model,
-    /// stream, status, reason). `status` is `ok` (2xx response opened),
+    /// Total paid requests reaching the handler (by model, status, reason). `status` is `ok` (2xx response opened),
     /// `error` (a refund-bearing error response built after the credential
-    /// was spent), or `rejected` (pre-flight refusal: a request not asking
-    /// for a stream, an invalid or duplicate credential). `reason` is `none`
+    /// was spent), or `rejected` (pre-flight refusal: a request no node
+    /// serves, an invalid or duplicate credential). `reason` is `none`
     /// for `ok`, and otherwise the refusal's fixed class
     /// (`ServerError::label`): `bad_request`, `payment_required`,
     /// `unavailable` (no engine took it), an engine's error type resolved

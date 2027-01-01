@@ -1,5 +1,5 @@
 //! When a realistic answer's text reaches its client through the padded
-//! stream, and how many bytes each event of it takes, with chunks merged
+//! stream, and how many bytes each event of it takes, with events merged
 //! ([`EventSender::send_chunk`]) and sent one event each
 //! ([`EventSender::send`]): merging changes what the client reads and how
 //! soon, never a frame's size or time.
@@ -11,7 +11,8 @@ use proptest::prelude::*;
 use tokio::time::Instant;
 
 use super::*;
-use crate::types::{ChatCompletionChunk, ChunkChoice, ChunkDelta, FinishReason, Role, Usage};
+use crate::coalesce::tests::{assemble, delta, done};
+use eidola_common::items::events::Event;
 
 /// What a response's `model` echoes: a pinned reference, as shipped clients
 /// send it.
@@ -48,7 +49,7 @@ fn tokens(n: usize) -> Vec<String> {
 /// What the handler sends, and when it arrived from the engine.
 #[derive(Clone)]
 enum Outgoing {
-    Chunk(ChatCompletionChunk),
+    Chunk(Event),
     Event(StreamEvent),
 }
 
@@ -59,60 +60,33 @@ struct Scheduled {
     text: usize,
 }
 
-fn chunk(delta: ChunkDelta, finish: Option<FinishReason>) -> ChatCompletionChunk {
-    ChatCompletionChunk {
-        id: "chatcmpl-0123456789abcdef01234567".to_string(),
-        object: "chat.completion.chunk".to_string(),
-        created: 1_766_300_000,
-        model: ECHO.to_string(),
-        choices: vec![ChunkChoice {
-            index: 0,
-            delta,
-            finish_reason: finish,
-            continuable: None,
-        }],
-        usage: None,
+/// An event of the answer, arriving at `at`.
+fn arrives(at: Duration, event: Event) -> Scheduled {
+    Scheduled {
+        at,
+        text: match &event {
+            Event::ItemDelta { delta, .. } => delta.len(),
+            _ => 0,
+        },
+        item: Outgoing::Chunk(event),
     }
 }
 
-fn empty_delta() -> ChunkDelta {
-    ChunkDelta {
-        role: None,
-        content: None,
-        reasoning_content: None,
-        reasoning: None,
-        tool_calls: None,
+fn started(index: u32, item: serde_json::Value) -> Event {
+    Event::ItemStarted {
+        index,
+        item: serde_json::from_value(item).unwrap(),
     }
 }
 
-/// The text a chunk gives out: reasoning, content and tool calls.
-fn text_of(chunk: &ChatCompletionChunk) -> usize {
-    chunk
-        .choices
-        .iter()
-        .map(|c| {
-            let d = &c.delta;
-            d.content.as_ref().map_or(0, String::len)
-                + d.reasoning_content.as_ref().map_or(0, String::len)
-                + d.reasoning.as_ref().map_or(0, String::len)
-                + d.tool_calls.as_ref().map_or(0, |calls| {
-                    calls
-                        .iter()
-                        .map(|c| {
-                            c["function"]["name"].as_str().map_or(0, str::len)
-                                + c["function"]["arguments"].as_str().map_or(0, str::len)
-                        })
-                        .sum()
-                })
-        })
-        .sum()
+fn item_done(index: u32) -> Event {
+    Event::ItemDone { index, phase: None }
 }
 
-/// A reasoning model's answer as the gateway relays it: the role chunk at
+/// A reasoning model's answer as the gateway relays it: `response.created` at
 /// once, `reasoning` tokens then `content` tokens at `rate` a second after a
-/// prefill of `prefill`, then `calls` tool calls (each given out whole once
-/// its tokens are decoded), the finish chunk, usage, the metadata event and
-/// `[DONE]`.
+/// prefill of `prefill`, then `calls` function calls (each given out whole
+/// once its tokens are decoded), `response.done`, the refund and `[DONE]`.
 fn answer(
     prefill: Duration,
     rate: f64,
@@ -121,39 +95,30 @@ fn answer(
     calls: usize,
 ) -> Vec<Scheduled> {
     let step = Duration::from_secs_f64(1.0 / rate);
-    let mut out = Vec::new();
-    let mut role = empty_delta();
-    role.role = Some(Role::Assistant);
-    role.content = Some(String::new());
-    out.push(Scheduled {
-        at: Duration::ZERO,
-        item: Outgoing::Chunk(chunk(role, None)),
-        text: 0,
-    });
+    let created = Event::Created {
+        id: "resp_0123456789abcdef01234567".to_string(),
+        model: ECHO.to_string(),
+        input_tokens: 12_000,
+        cached_tokens: 0,
+    };
+    let mut out = vec![arrives(Duration::ZERO, created)];
     let mut at = prefill;
-    for t in tokens(reasoning) {
-        let mut d = empty_delta();
-        d.reasoning_content = Some(t);
-        let c = chunk(d, None);
-        out.push(Scheduled {
+    for (index, (kind, count)) in [("reasoning", reasoning), ("message", content)]
+        .into_iter()
+        .enumerate()
+    {
+        let index = u32::try_from(index).unwrap();
+        out.push(arrives(
             at,
-            text: text_of(&c),
-            item: Outgoing::Chunk(c),
-        });
-        at += step;
+            started(index, serde_json::json!({"type": kind})),
+        ));
+        for t in tokens(count) {
+            out.push(arrives(at, delta(index, &t)));
+            at += step;
+        }
+        out.push(arrives(at, item_done(index)));
     }
-    for t in tokens(content) {
-        let mut d = empty_delta();
-        d.content = Some(t);
-        let c = chunk(d, None);
-        out.push(Scheduled {
-            at,
-            text: text_of(&c),
-            item: Outgoing::Chunk(c),
-        });
-        at += step;
-    }
-    for index in 0..calls {
+    for index in 2..2 + u32::try_from(calls).unwrap() {
         let arguments = serde_json::json!({
             "path": format!("src/module_{index}.rs"),
             "query": tokens(30).concat(),
@@ -161,61 +126,31 @@ fn answer(
         .to_string();
         // The call's tokens are decoded before it is given out.
         at += step * u32::try_from(arguments.len() / 4).unwrap();
-        let mut d = empty_delta();
-        d.tool_calls = Some(vec![serde_json::json!({
-            "index": index,
-            "id": format!("call_0123456789abcdef{index}"),
-            "type": "function",
-            "function": {"name": "search_files", "arguments": arguments},
-        })]);
-        let c = chunk(d, None);
-        out.push(Scheduled {
-            at,
-            text: text_of(&c),
-            item: Outgoing::Chunk(c),
+        let call = serde_json::json!({
+            "type": "function_call",
+            "call_id": format!("call_0123456789abcdef{index}"),
+            "name": "search_files",
         });
+        out.push(arrives(at, started(index, call)));
+        out.push(arrives(at, delta(index, &arguments)));
+        out.push(arrives(at, item_done(index)));
     }
-    let finish = if calls > 0 {
-        FinishReason::ToolCalls
-    } else {
-        FinishReason::Stop
-    };
-    out.push(Scheduled {
-        at,
-        item: Outgoing::Chunk(chunk(empty_delta(), Some(finish))),
-        text: 0,
-    });
-    let mut usage = chunk(empty_delta(), None);
-    usage.choices.clear();
-    usage.usage = Some(Usage {
-        prompt_tokens: 12_000,
-        completion_tokens: 1_000,
-        total_tokens: 13_000,
-        completion_tokens_details: None,
-    });
-    out.push(Scheduled {
-        at,
-        item: Outgoing::Chunk(usage),
-        text: 0,
-    });
-    let metadata = serde_json::json!({
-        "object": "eidola.chat.completion.metadata",
-        "id": "chatcmpl-0123456789abcdef01234567",
-        "privacy": {"auth_method": "anonymous_credential", "tee": true, "provider": "eidola"},
-        "verification": {},
+    out.push(arrives(at, done()));
+    out.extend(refund(at));
+    out
+}
+
+/// What the gateway ends a stream with.
+fn refund(at: Duration) -> [Scheduled; 2] {
+    let refund = serde_json::json!({
+        "type": "response.refund",
         "refunds": [{"refund": "r".repeat(600), "issuer_key_id": "00ff"}],
     });
-    out.push(Scheduled {
+    [StreamEvent::Json(refund.to_string()), StreamEvent::Done].map(|event| Scheduled {
         at,
-        item: Outgoing::Event(StreamEvent::Json(metadata.to_string())),
+        item: Outgoing::Event(event),
         text: 0,
-    });
-    out.push(Scheduled {
-        at,
-        item: Outgoing::Event(StreamEvent::Done),
-        text: 0,
-    });
-    out
+    })
 }
 
 /// How a stream reached its client.
@@ -234,7 +169,7 @@ struct Delivery {
     max_text_delay: Duration,
     /// When each text item completed, after it arrived.
     delays: Vec<Duration>,
-    /// The chunks the client dispatched, as JSON.
+    /// The answer's events the client dispatched, as JSON.
     chunks: Vec<serde_json::Value>,
     /// Every other event, in order.
     others: Vec<StreamEvent>,
@@ -260,7 +195,7 @@ impl Delivery {
 }
 
 /// Run `schedule` through a channel at `cadence` on a paused clock, its
-/// chunks merged when `merge`. Checks every frame's size and time.
+/// events merged when `merge`. Checks every frame's size and time.
 async fn deliver(schedule: Vec<Scheduled>, cadence: Cadence, merge: bool) -> Delivery {
     let frame_bytes = cadence.frames.frame_bytes();
     let tick = cadence.frames.tick();
@@ -279,9 +214,12 @@ async fn deliver(schedule: Vec<Scheduled>, cadence: Cadence, merge: bool) -> Del
         for s in schedule {
             tokio::time::sleep_until(start + s.at).await;
             match s.item {
-                Outgoing::Chunk(c) if merge => tx.send_chunk(c).await.unwrap(),
-                Outgoing::Chunk(c) => tx
-                    .send(StreamEvent::Json(serde_json::to_string(&c).unwrap()))
+                Outgoing::Chunk(event) if merge => {
+                    let chunk = Chunk { event, count: None };
+                    tx.send_chunk(chunk).await.unwrap();
+                }
+                Outgoing::Chunk(event) => tx
+                    .send(StreamEvent::Json(serde_json::to_string(&event).unwrap()))
                     .await
                     .unwrap(),
                 Outgoing::Event(e) => tx.send(e).await.unwrap(),
@@ -312,11 +250,10 @@ async fn deliver(schedule: Vec<Scheduled>, cadence: Cadence, merge: bool) -> Del
             match event {
                 StreamEvent::Json(data) => {
                     let value: serde_json::Value = serde_json::from_str(&data).unwrap();
-                    if value["object"] != "chat.completion.chunk" {
+                    if value["type"] == "response.refund" {
                         others.push(StreamEvent::Json(data.trim_end().to_string()));
                     } else {
-                        let c: ChatCompletionChunk = serde_json::from_value(value.clone()).unwrap();
-                        let text = text_of(&c);
+                        let text = value["delta"].as_str().map_or(0, str::len);
                         if text > 0 {
                             text_events += 1;
                             text_event_bytes += StreamEvent::Json(data.trim_end().to_string())
@@ -381,14 +318,14 @@ fn scenarios() -> Vec<(&'static str, Vec<Scheduled>)> {
     ]
 }
 
-/// The numbers behind the frame rate's cost to delivery, sent one event a
-/// chunk and merged (run with `--ignored --nocapture`).
+/// The numbers behind the frame rate's cost to delivery, sent one by one
+/// and merged (run with `--ignored --nocapture`).
 #[tokio::test(start_paused = true)]
 #[ignore = "a measurement, not a check"]
 async fn measure_delivery() {
     for (label, schedule) in scenarios() {
         let plain = deliver(schedule, Cadence::CLIENT_FACING, false).await;
-        println!("{}", plain.report(&format!("{label}, one event a chunk")));
+        println!("{}", plain.report(&format!("{label}, one by one")));
         let (_, schedule) = scenarios().into_iter().find(|(l, _)| *l == label).unwrap();
         let merged = deliver(schedule, Cadence::CLIENT_FACING, true).await;
         println!("{}", merged.report(&format!("{label}, merged")));
@@ -396,12 +333,11 @@ async fn measure_delivery() {
 }
 
 /// On every scenario, merging leaves each frame's size and time as they
-/// were, the client assembles the same message and the same other events,
+/// were, the client assembles the same answer and the same refund,
 /// and the stream runs no longer. A stream that never queues runs exactly as
 /// long; one that queues a megabyte drains several times sooner.
 #[tokio::test(start_paused = true)]
 async fn merging_keeps_the_frames_and_the_message_and_drains_a_backlog_sooner() {
-    use crate::coalesce::tests::assemble;
     let mut runs = Vec::new();
     for ((label, a), (_, b)) in scenarios().into_iter().zip(scenarios()) {
         let plain = deliver(a, Cadence::CLIENT_FACING, false).await;
@@ -424,35 +360,18 @@ async fn merging_keeps_the_frames_and_the_message_and_drains_a_backlog_sooner() 
     assert!(burst.mean_text_delay * 5 < burst_plain.mean_text_delay);
 }
 
-/// A chunk queued behind a backlog is held until a frame reaches it, taking
+/// An event queued behind a backlog is held until a frame reaches it, taking
 /// in the text that arrives meanwhile: answer text decoded at 150 tokens a
-/// second behind a 40 KiB tool call reaches the client in a few chunks, not
-/// one per frame.
+/// second behind a 40 KiB function call reaches the client in a few events,
+/// not one per frame.
 #[tokio::test(start_paused = true)]
 async fn a_chunk_behind_a_backlog_takes_in_what_arrives_until_a_frame_reaches_it() {
-    let mut call = empty_delta();
-    call.tool_calls = Some(vec![serde_json::json!({
-        "index": 0, "id": "call_0", "type": "function",
-        "function": {"name": "write_file", "arguments": "x".repeat(40 * 1024)},
-    })]);
-    let call = chunk(call, None);
-    let mut schedule = vec![Scheduled {
-        at: Duration::ZERO,
-        text: text_of(&call),
-        item: Outgoing::Chunk(call),
-    }];
+    let mut schedule = vec![arrives(Duration::ZERO, delta(0, &"x".repeat(40 * 1024)))];
     let step = Duration::from_secs_f64(1.0 / 150.0);
     let mut at = Duration::ZERO;
     for t in tokens(150) {
         at += step;
-        let mut d = empty_delta();
-        d.content = Some(t);
-        let c = chunk(d, None);
-        schedule.push(Scheduled {
-            at,
-            text: text_of(&c),
-            item: Outgoing::Chunk(c),
-        });
+        schedule.push(arrives(at, delta(1, &t)));
     }
     schedule.push(Scheduled {
         at,
@@ -465,31 +384,19 @@ async fn a_chunk_behind_a_backlog_takes_in_what_arrives_until_a_frame_reaches_it
     assert!(merged.text_events <= 3, "{}", merged.text_events);
 }
 
-/// What `pieces` arriving `gaps` apart (in milliseconds) send, then the
-/// metadata event and `[DONE]`.
-fn arriving(pieces: &[crate::coalesce::tests::Piece], gaps: &[u64]) -> Vec<Scheduled> {
+/// What `events` arriving `gaps` apart (in milliseconds) send, then the
+/// refund and `[DONE]`.
+fn arriving(events: &[Event], gaps: &[u64]) -> Vec<Scheduled> {
     let mut at = Duration::ZERO;
-    let mut out: Vec<Scheduled> = pieces
+    let mut out: Vec<Scheduled> = events
         .iter()
         .zip(gaps.iter().cycle())
-        .map(|(piece, gap)| {
+        .map(|(event, gap)| {
             at += Duration::from_millis(*gap);
-            let c = piece.chunk();
-            Scheduled {
-                at,
-                text: text_of(&c),
-                item: Outgoing::Chunk(c),
-            }
+            arrives(at, event.clone())
         })
         .collect();
-    for item in [
-        Outgoing::Event(StreamEvent::Json(
-            r#"{"object":"eidola.chat.completion.metadata"}"#.into(),
-        )),
-        Outgoing::Event(StreamEvent::Done),
-    ] {
-        out.push(Scheduled { at, item, text: 0 });
-    }
+    out.extend(refund(at));
     out
 }
 
@@ -498,16 +405,15 @@ proptest! {
 
     /// Any stream, arriving at any pace, framed at any size: merged, every
     /// frame has the size and time it has unmerged, there are no more of
-    /// them, the client assembles the same message, and every other event
-    /// arrives in the same order.
+    /// them, the client assembles the same answer, and the refund and `[DONE]`
+    /// follow it.
     #[test]
     fn a_merged_stream_frames_the_same_and_assembles_the_same(
-        pieces in proptest::collection::vec(crate::coalesce::tests::piece(), 0..60),
+        events in proptest::collection::vec(crate::coalesce::tests::event(), 0..60),
         gaps in proptest::collection::vec(prop_oneof![Just(0u64), 0u64..120], 1..8),
         frame_bytes in prop_oneof![Just(FRAME_BYTES), 64usize..1200],
         max_backlog_bytes in prop_oneof![Just(MAX_BACKLOG_BYTES), 256usize..4096],
     ) {
-        use crate::coalesce::tests::assemble;
         let cadence = Cadence {
             frames: eidola_common::stream_shape::Cadence::new(frame_bytes, TICK),
             max_backlog_bytes,
@@ -519,8 +425,8 @@ proptest! {
             .unwrap();
         let (plain, merged) = runtime.block_on(async {
             (
-                deliver(arriving(&pieces, &gaps), cadence, false).await,
-                deliver(arriving(&pieces, &gaps), cadence, true).await,
+                deliver(arriving(&events, &gaps), cadence, false).await,
+                deliver(arriving(&events, &gaps), cadence, true).await,
             )
         });
         prop_assert_eq!(assemble(&merged.chunks), assemble(&plain.chunks));
