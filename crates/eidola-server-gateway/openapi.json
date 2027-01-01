@@ -498,6 +498,138 @@
           }
         }
       }
+    },
+    "/v1/responses": {
+      "post": {
+        "tags": [
+          "Unlinked"
+        ],
+        "summary": "Answer a list of items, or continue the last of them.",
+        "description": "Paid, priced, refused and refunded as `POST /v1/chat/completions` is, with\nthe same credentials in the same member. A request says what a\nconversation is made of in the order it was made (messages, reasoning,\nfunction calls and their outputs), and the answer is more of the same:\neach output item is given out as it is generated, and can be sent back as\nit came.",
+        "operationId": "responses",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResponseRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The answer, as server-sent events written in fixed-size frames on a fixed tick: `response.created`, each output item (`item.started`, `item.delta`s, `item.done`), `response.done`, then a `response.refund` event carrying the privacy and verification metadata and the refunds, then `[DONE]`. A stream that ended early (its engine failed, its client stopped reading, it reached the gateway's deadline, or the gateway ended it to shut down) carries the `response.refund` event, charged for what was generated, and no `[DONE]`",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResponseEvent"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request; a member the request type does not name; a request outside what a node serves (an empty `input`, an `incomplete` item other than the last, `phase`, `status` or `tokens` on a system or user message, a tool with `strict: true`, stop sequences, sampling or a continuation past their bounds) or, for a model that resolves, a conversation its prompt format does not render; a malformed model reference (`invalid_model_reference`: not `tag`, `tag@sha256:<hex>` or `sha256:<hex>`), a `cached_prefix` without a `cache_key` or with no cached token, a malformed refund recovery key, more than two credentials, one credential presented twice, a share of zero, or a credential in a header (refused before any credential is spent); or, after the credentials are spent and charged only the request fee (each share's remainder refunded, in input order): a hold above the worst-case cost, a `max_output_tokens` past the model's, a `cached_prefix` to a model that sells no cached prompt rate or declaring a prompt longer than its context window",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "A hold below the worst-case cost (charged the request fee, or the whole hold where it is smaller)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The model reference names no model (`model_not_found`); charged the request fee",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "The request body did not arrive within the gateway's read deadline; nothing spent",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A credential already spent (`conflict`; none of the request's credentials is recorded, nothing charged); or the engine refused the request's declared cached prefix before computing anything: `cached_prefix_missing` (its cache does not hold that many of the prompt's leading tokens under the request's `cache_key`) or `prompt_budget_exceeded` (the prompt is longer than `cached_tokens + new_tokens`), charged the request fee; send it again without the declaration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "The model reference names a retired model (`model_retired`); charged the request fee",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Inference engine error; charged the request fee when the engine produced nothing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No engine is available for the model, charged the request fee; or, before anything is spent, the gateway is at capacity reading request bodies or verifying credentials (with `Retry-After`) or is shutting down; or the gateway, shutting down, ended the request before its engine answered: charged the request fee for a declared cached prefix, the whole hold otherwise",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "Seconds to wait before trying again, sent when the gateway refused for load"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1219,6 +1351,21 @@
           }
         }
       },
+      "Incomplete": {
+        "type": "string",
+        "description": "The one `status` an item carries: it was cut off, and is to be continued.",
+        "enum": [
+          "incomplete"
+        ]
+      },
+      "IncompleteReason": {
+        "type": "string",
+        "description": "What stopped an answer the model had not ended.",
+        "enum": [
+          "max_output_tokens",
+          "context"
+        ]
+      },
       "IssueCredentialsRequest": {
         "type": "object",
         "description": "Request body for `POST /v1/credentials/issue`.",
@@ -1299,6 +1446,270 @@
             "description": "Base64url-encoded CBOR public key (compressed SEC1 P-384 point)."
           }
         }
+      },
+      "Item": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Something said. `phase`, `status` and `tokens` are an assistant's only.",
+            "required": [
+              "role",
+              "content",
+              "type"
+            ],
+            "properties": {
+              "content": {
+                "$ref": "#/components/schemas/ItemContent"
+              },
+              "phase": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/Phase"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "role": {
+                "$ref": "#/components/schemas/ItemRole"
+              },
+              "status": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/Incomplete"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "tokens": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/TokenLengths"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "message"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The model's reasoning.",
+            "required": [
+              "content",
+              "type"
+            ],
+            "properties": {
+              "content": {
+                "type": "string"
+              },
+              "status": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/Incomplete"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "tokens": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/TokenLengths"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "reasoning"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A call of a tool.",
+            "required": [
+              "call_id",
+              "name",
+              "arguments",
+              "type"
+            ],
+            "properties": {
+              "arguments": {
+                "type": "string",
+                "description": "The arguments' JSON, as the model wrote it."
+              },
+              "call_id": {
+                "type": "string",
+                "description": "The name its output refers to it by."
+              },
+              "name": {
+                "type": "string"
+              },
+              "namespace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "tokens": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/TokenLengths"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "function_call"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "What a call gave.",
+            "required": [
+              "call_id",
+              "output",
+              "type"
+            ],
+            "properties": {
+              "call_id": {
+                "type": "string"
+              },
+              "output": {
+                "$ref": "#/components/schemas/ItemContent"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "function_call_output"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "One item of a conversation."
+      },
+      "ItemContent": {
+        "oneOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ItemContentPart"
+            }
+          }
+        ],
+        "description": "The text of a message or of a call's output: a string, or a list of parts,\nwhich some prompt formats do not simply join."
+      },
+      "ItemContentPart": {
+        "type": "object",
+        "description": "One part of a [`Content`].",
+        "required": [
+          "type",
+          "text"
+        ],
+        "properties": {
+          "text": {
+            "type": "string"
+          },
+          "type": {
+            "$ref": "#/components/schemas/ItemContentPartKind"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ItemContentPartKind": {
+        "type": "string",
+        "description": "What a [`Part`] holds.",
+        "enum": [
+          "text"
+        ]
+      },
+      "ItemRole": {
+        "type": "string",
+        "description": "Who wrote a message.",
+        "enum": [
+          "system",
+          "user",
+          "assistant"
+        ]
+      },
+      "ItemTool": {
+        "type": "object",
+        "description": "A tool definition's strict shape: what a [`Tool`] must be.",
+        "required": [
+          "type",
+          "name"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "namespace": {
+            "description": "A string, or an object with a `name` and a `description`."
+          },
+          "parameters": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The JSON Schema of the arguments, shown to the model as given."
+          },
+          "strict": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Structured outputs: only `false` (or none) is served."
+          },
+          "type": {
+            "$ref": "#/components/schemas/FunctionKind"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ItemToolChoice": {
+        "type": "string",
+        "description": "How a node treats a request's tools: offered and parsed (`auto`, also the\nmeaning of an absent `tool_choice`), or withheld from the prompt (`none`).",
+        "enum": [
+          "auto",
+          "none"
+        ]
+      },
+      "ItemToolDefinition": {
+        "$ref": "#/components/schemas/ItemTool",
+        "description": "A tool definition: a [`FunctionTool`], kept as the JSON it arrived as, which\nis what the model is shown and what is priced."
       },
       "LifecycleStatus": {
         "type": "string",
@@ -1656,6 +2067,14 @@
           "reasoning"
         ]
       },
+      "Phase": {
+        "type": "string",
+        "description": "A message's place in its turn.",
+        "enum": [
+          "commentary",
+          "final_answer"
+        ]
+      },
       "PinnedWeightsCapability": {
         "type": "object",
         "description": "The exact weights a model is served from, when this gateway pins them.\n\n`supported` means this gateway build accepts only deployments serving the\nweights hashed here, and tells each one so on every request. `sha256` is\nthe engine's weights hash (a SHA-256 over the manifest of every file the\nengine reads from its weights directory); `repo` and `revision` say where\nthose files were taken from. All three are absent when `supported` is\nfalse.",
@@ -1849,6 +2268,471 @@
           }
         }
       },
+      "Replay": {
+        "type": "object",
+        "description": "What makes an answer's items render to the tokens that were generated.",
+        "required": [
+          "tokens"
+        ],
+        "properties": {
+          "tokens": {
+            "type": "array",
+            "items": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "description": "For each output item, the `tokens` to send back with it, or `null`\nwhere its text alone encodes to them."
+          }
+        }
+      },
+      "ResponseEvent": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "The request was admitted.",
+            "required": [
+              "id",
+              "model",
+              "input_tokens",
+              "cached_tokens",
+              "type"
+            ],
+            "properties": {
+              "cached_tokens": {
+                "type": "integer",
+                "format": "int32",
+                "description": "How many of them the request declared cached, and were. What the prefix\ncache held beyond that is known only once the prompt is computed\n([`Usage::cached_tokens`]).",
+                "minimum": 0
+              },
+              "id": {
+                "type": "string"
+              },
+              "input_tokens": {
+                "type": "integer",
+                "format": "int32",
+                "description": "The prompt's length.",
+                "minimum": 0
+              },
+              "model": {
+                "type": "string",
+                "description": "The weights that answer, `sha256:<hex>`."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "response.created"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "index",
+              "item",
+              "type"
+            ],
+            "properties": {
+              "index": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "item": {
+                "$ref": "#/components/schemas/StartedItem"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "item.started"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "More of an item's text: a call's is its `arguments`.",
+            "required": [
+              "index",
+              "delta",
+              "type"
+            ],
+            "properties": {
+              "delta": {
+                "type": "string"
+              },
+              "index": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "output_tokens": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32",
+                "description": "The tokens generated so far. A node tells the gateway, which bills\nan answer that ends early by it and never passes it on.",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "item.delta"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "index",
+              "type"
+            ],
+            "properties": {
+              "index": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "phase": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/Phase",
+                    "description": "A message's place in its turn."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "item.done"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The tokens generated so far, where no text came of them. Only a node\nsends it, to the gateway.",
+            "required": [
+              "output_tokens",
+              "type"
+            ],
+            "properties": {
+              "output_tokens": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "usage"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "status",
+              "usage",
+              "type"
+            ],
+            "properties": {
+              "continuable": {
+                "type": [
+                  "boolean",
+                  "null"
+                ],
+                "description": "Whether the answer can be continued, where a length ended it: the\noutput items, sent back with the last one `incomplete`, resume it\nexactly, by its text and its format's added tokens, and there is room\nto. Absent on any other ending."
+              },
+              "reason": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/IncompleteReason",
+                    "description": "Why an `incomplete` answer stopped."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "replay": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/Replay",
+                    "description": "Present where the output items, sent back as they were given out,\nare known to render to exactly the tokens that were generated, so a\ndeclared cached prefix may reach past them. An answer without one is\nsent back as its text, and may still be `continuable`."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "$ref": "#/components/schemas/ResponseStatus"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "response.done"
+                ]
+              },
+              "usage": {
+                "$ref": "#/components/schemas/ResponseUsage"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The request's refunds, and what was done to keep it private.",
+            "required": [
+              "id",
+              "privacy",
+              "verification",
+              "type"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "privacy": {
+                "type": "object"
+              },
+              "refunds": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ResponseRefund"
+                },
+                "description": "One per spend, in the order the request presented them."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "response.refund"
+                ]
+              },
+              "verification": {
+                "type": "object"
+              }
+            }
+          }
+        ],
+        "description": "One event of an answer's stream."
+      },
+      "ResponseRefund": {
+        "type": "object",
+        "description": "The refund of one spend.",
+        "required": [
+          "refund",
+          "issuer_key_id"
+        ],
+        "properties": {
+          "issuer_key_id": {
+            "type": "string",
+            "description": "The issuer key that signed it."
+          },
+          "refund": {
+            "type": "string",
+            "description": "The base64url CBOR `Refund` message."
+          }
+        }
+      },
+      "ResponseRequest": {
+        "type": "object",
+        "description": "A request for an answer to, or a continuation of, a list of items. Every\nanswer is streamed ([`events`]).",
+        "required": [
+          "model",
+          "input"
+        ],
+        "properties": {
+          "cache_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The client's prefix-cache key: 32 bytes, base64url without padding. An\nengine reuses what it computed only between requests with the same key.\nSecret, and never serialized.",
+            "maxLength": 43,
+            "minLength": 43,
+            "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$"
+          },
+          "cached_prefix": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CachedPrefix",
+                "description": "The prompt's declared cached prefix: its first `cached_tokens` tokens\nare in the engine's prefix cache under this request's `cache_key`, and\nit has at most `new_tokens` after them."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "credentials": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SpendCredential"
+            },
+            "description": "The anonymous credits paying for this request, in the order the charge\nis taken from them. The gateway requires them, and they never reach a\nnode. Secret, and never serialized.",
+            "maxItems": 2,
+            "minItems": 1
+          },
+          "input": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Item"
+            },
+            "description": "The conversation. If its last item is `incomplete`, the answer\ncontinues it."
+          },
+          "max_output_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The most tokens to generate: at least 1.",
+            "minimum": 0
+          },
+          "min_p": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Keeps only tokens at least `min_p` times as likely as the most likely\none: from 0 to 1."
+          },
+          "model": {
+            "type": "string",
+            "description": "The model: `tag`, `tag@sha256:<hex>` or `sha256:<hex>`."
+          },
+          "reasoning_effort": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReasoningEffort",
+                "description": "How much the model reasons before it answers: `none` is not at all,\nand any other level the model's own nearest at or above it."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "seed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The sampler's seed: an integer from 0 to 2^63 − 1. Without one, each\nrequest draws a fresh random seed. Never serialized.",
+            "maximum": 9223372036854775807,
+            "minimum": 0
+          },
+          "stop": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/StopSequence",
+                "description": "Up to four sequences that end the answer."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "temperature": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Sampling temperature: finite and at least 0."
+          },
+          "tool_choice": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ItemToolChoice",
+                "description": "`\"auto\"` (also the meaning of none given), or `\"none\"`, which\nwithholds `tools` from the prompt."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tools": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ItemToolDefinition"
+            },
+            "description": "Function tools the model may call."
+          },
+          "top_k": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Samples among the `top_k` most likely tokens: an integer from -1 to\n2^32 − 1, where 0 and -1 consider every token. Without one, the\nmodel's default applies.",
+            "maximum": 4294967295,
+            "minimum": -1
+          },
+          "top_p": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Nucleus sampling: greater than 0 and at most 1."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ResponseStatus": {
+        "type": "string",
+        "description": "Whether the model ended its answer.",
+        "enum": [
+          "completed",
+          "incomplete"
+        ]
+      },
+      "ResponseUsage": {
+        "type": "object",
+        "description": "An answer's token counts.",
+        "required": [
+          "input_tokens",
+          "cached_tokens",
+          "output_tokens",
+          "reasoning_tokens"
+        ],
+        "properties": {
+          "cached_tokens": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Those of `input_tokens` the prefix cache held.",
+            "minimum": 0
+          },
+          "input_tokens": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "output_tokens": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "reasoning_tokens": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Those of `output_tokens` spent on reasoning.",
+            "minimum": 0
+          }
+        }
+      },
       "Role": {
         "type": "string",
         "description": "A message author's role. A role outside these four (`developer`\nincluded) is refused: the formats place a system message differently, so\nno renaming of one means the same thing on every model.",
@@ -1901,6 +2785,67 @@
           }
         }
       },
+      "StartedItem": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "message"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "reasoning"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "call_id",
+              "name",
+              "type"
+            ],
+            "properties": {
+              "call_id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "namespace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "function_call"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "An output item as it starts, before any of its text."
+      },
       "StopSequence": {
         "oneOf": [
           {
@@ -1925,6 +2870,12 @@
           }
         },
         "additionalProperties": false
+      },
+      "TokenLengths": {
+        "type": "string",
+        "description": "The byte lengths of one or more tokens, in order, held as they are written.",
+        "minLength": 1,
+        "pattern": "^(_+[A-Za-z0-9-]|[B-Za-z0-9-])+$"
       },
       "Tool": {
         "$ref": "#/components/schemas/FunctionTool",

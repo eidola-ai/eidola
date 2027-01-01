@@ -14,10 +14,9 @@ use serde::Deserialize;
 use crate::engine_trust::{self, PinnedModel};
 use crate::models::{self, CatalogRow, Lifecycle, MODEL_CATALOG, ModelRefError, RowPrice};
 use crate::types::{
-    Capability, ChatCompletionChunk, EngineDeploymentPin, LifecycleStatus, ListedModel, Model,
-    ModelAvailability, ModelCapabilities, ModelLifecycle, ModelPricing, ModelsResponse,
-    PinnedWeightsCapability, PromptCacheCapability, PromptPriceTier, ScaledPrice, WeightsFileEntry,
-    WeightsProvenance,
+    Capability, EngineDeploymentPin, LifecycleStatus, ListedModel, Model, ModelAvailability,
+    ModelCapabilities, ModelLifecycle, ModelPricing, ModelsResponse, PinnedWeightsCapability,
+    PromptCacheCapability, PromptPriceTier, ScaledPrice, WeightsFileEntry, WeightsProvenance,
 };
 
 // ---------------------------------------------------------------------------
@@ -45,9 +44,9 @@ pub struct BackendMeta {
 /// socket itself via TCP flow control — that residual coupling is
 /// inherent to bounded buffering and accepted.)
 pub enum BackendStreamEvent {
-    /// A content chunk (standard OpenAI format), stamped with its arrival
-    /// off the upstream socket.
-    Chunk(ChatCompletionChunk, std::time::Instant),
+    /// An event of the answer, stamped with its arrival off the upstream
+    /// socket.
+    Chunk(crate::answer::Chunk, std::time::Instant),
 
     /// The stream has completed. Carries final metadata, stamped with the
     /// moment the upstream stream ended.

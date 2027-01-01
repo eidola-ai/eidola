@@ -1,5 +1,5 @@
 //! Top-level HTTP handlers: health, models, the account service's location,
-//! chat completions.
+//! and the two routes that answer a paid request.
 
 use std::time::Duration;
 
@@ -7,6 +7,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
+use eidola_common::items::{Request as ItemsBody, events::Event};
 use eidola_common::pricing;
 use opentelemetry::KeyValue;
 use tokio::sync::mpsc;
@@ -14,10 +15,11 @@ use tokio::sync::mpsc;
 use crate::AppState;
 use crate::auth::ActSpend;
 use crate::backend::{BackendStreamEvent, ResolvedModel};
-use crate::body::{BodyPermit, ChatRequest};
+use crate::body::{BodyPermit, ChatRequest, ItemsRequest};
 use crate::charge::{RequestPrice, check_completion_ceiling, check_declared_prompt};
-use crate::engine_trust::protocol::ValidatedRequest;
+use crate::engine_trust::protocol::Validated;
 use crate::error::ServerError;
+use crate::request::PaidRequest;
 use crate::settlement::{
     PaidInputs, RefusalLabel, check_presented_spends, error_response_with_refunds, record_inputs,
     settle_inputs,
@@ -155,9 +157,9 @@ pub async fn list_models(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 /// Send a request to the engines that serve its model, as a stream.
-async fn dispatch_stream(
+async fn dispatch_stream<R: PaidRequest>(
     state: &AppState,
-    request: &ValidatedRequest,
+    request: &Validated<R>,
 ) -> Result<mpsc::Receiver<Result<BackendStreamEvent, ServerError>>, ServerError> {
     engines(state)?.send_stream(request).await
 }
@@ -182,7 +184,7 @@ fn engines(state: &AppState) -> Result<&crate::engine_router::EngineRouter, Serv
 /// gets here ([`refuse_malformed_model`]).
 fn validate_request(
     hold: u128,
-    request: &ChatCompletionRequest,
+    request: &impl PaidRequest,
     resolution: Result<&ResolvedModel, crate::models::ModelRefError>,
 ) -> Result<(ResolvedModel, RequestPrice), ServerError> {
     // The model, resolved to its weights hash, and its pricing.
@@ -276,7 +278,51 @@ pub(crate) fn check_hold_equals_worst_case(
 pub async fn chat_completions(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
-    ChatRequest(mut validated, reading): ChatRequest,
+    ChatRequest(validated, reading): ChatRequest,
+) -> Result<axum::response::Response, ServerError> {
+    answer(state, headers, validated, reading).await
+}
+
+/// Answer a list of items, or continue the last of them.
+///
+/// Paid, priced, refused and refunded as `POST /v1/chat/completions` is, with
+/// the same credentials in the same member. A request says what a
+/// conversation is made of in the order it was made (messages, reasoning,
+/// function calls and their outputs), and the answer is more of the same:
+/// each output item is given out as it is generated, and can be sent back as
+/// it came.
+#[utoipa::path(
+    post,
+    path = "/v1/responses",
+    tag = "Unlinked",
+    request_body = ItemsBody,
+    responses(
+        (status = 200, description = "The answer, as server-sent events written in fixed-size frames on a fixed tick: `response.created`, each output item (`item.started`, `item.delta`s, `item.done`), `response.done`, then a `response.refund` event carrying the privacy and verification metadata and the refunds, then `[DONE]`. A stream that ended early (its engine failed, its client stopped reading, it reached the gateway's deadline, or the gateway ended it to shut down) carries the `response.refund` event, charged for what was generated, and no `[DONE]`", content_type = "text/event-stream", body = Event),
+        (status = 400, description = "Invalid request; a member the request type does not name; a request outside what a node serves (an empty `input`, an `incomplete` item other than the last, `phase`, `status` or `tokens` on a system or user message, a tool with `strict: true`, stop sequences, sampling or a continuation past their bounds) or, for a model that resolves, a conversation its prompt format does not render; a malformed model reference (`invalid_model_reference`: not `tag`, `tag@sha256:<hex>` or `sha256:<hex>`), a `cached_prefix` without a `cache_key` or with no cached token, a malformed refund recovery key, more than two credentials, one credential presented twice, a share of zero, or a credential in a header (refused before any credential is spent); or, after the credentials are spent and charged only the request fee (each share's remainder refunded, in input order): a hold above the worst-case cost, a `max_output_tokens` past the model's, a `cached_prefix` to a model that sells no cached prompt rate or declaring a prompt longer than its context window", body = ErrorResponse),
+        (status = 401, description = "Authentication failed", body = ErrorResponse),
+        (status = 402, description = "A hold below the worst-case cost (charged the request fee, or the whole hold where it is smaller)", body = ErrorResponse),
+        (status = 404, description = "The model reference names no model (`model_not_found`); charged the request fee", body = ErrorResponse),
+        (status = 409, description = "A credential already spent (`conflict`; none of the request's credentials is recorded, nothing charged); or the engine refused the request's declared cached prefix before computing anything: `cached_prefix_missing` (its cache does not hold that many of the prompt's leading tokens under the request's `cache_key`) or `prompt_budget_exceeded` (the prompt is longer than `cached_tokens + new_tokens`), charged the request fee; send it again without the declaration", body = ErrorResponse),
+        (status = 410, description = "The model reference names a retired model (`model_retired`); charged the request fee", body = ErrorResponse),
+        (status = 502, description = "Inference engine error; charged the request fee when the engine produced nothing", body = ErrorResponse),
+        (status = 408, description = "The request body did not arrive within the gateway's read deadline; nothing spent", body = ErrorResponse),
+        (status = 503, description = "No engine is available for the model, charged the request fee; or, before anything is spent, the gateway is at capacity reading request bodies or verifying credentials (with `Retry-After`) or is shutting down; or the gateway, shutting down, ended the request before its engine answered: charged the request fee for a declared cached prefix, the whole hold otherwise", body = ErrorResponse, headers(("Retry-After" = u32, description = "Seconds to wait before trying again, sent when the gateway refused for load")))
+    )
+)]
+pub async fn responses(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    ItemsRequest(validated, reading): ItemsRequest,
+) -> Result<axum::response::Response, ServerError> {
+    answer(state, headers, validated, reading).await
+}
+
+/// Answer a paid request, whichever route it came by.
+async fn answer<R: PaidRequest>(
+    state: AppState,
+    headers: axum::http::HeaderMap,
+    mut validated: Validated<R>,
+    reading: BodyPermit,
 ) -> Result<axum::response::Response, ServerError> {
     // The model reference is resolved to a weights hash here, at the edge:
     // the request is rewritten to name the hash, so routing, the node,
@@ -285,7 +331,7 @@ pub async fn chat_completions(
     // spent; a well-formed one that names no served model is refused after
     // the credential is spent, charged the request fee, like every
     // validation refusal.
-    let resolution = state.catalog.resolve(&validated.request().model);
+    let resolution = state.catalog.resolve(validated.request().model());
     if let Ok(resolved) = &resolution {
         validated.resolve_model(&resolved.model.sha256);
         // A request that names no completion ceiling asks for the model's
@@ -301,7 +347,7 @@ pub async fn chat_completions(
         .as_ref()
         .map(|r| r.model.sha256.clone())
         .unwrap_or_else(|_| "other".to_string());
-    let stream = validated.request().stream;
+    let stream = validated.request().streams();
 
     // **Before any proof is verified**: a request a node would refuse is
     // refused while nothing is spent, which costs the gateway a parse and
@@ -313,7 +359,7 @@ pub async fn chat_completions(
         .and_then(|()| refuse_unserved(&mut validated, resolution.as_ref().ok()))
         .and_then(|()| crate::auth::presented_spends(validated.request().credentials()));
     let result = match presented {
-        Ok(acts) => chat_completions_phases(&state, acts, validated, resolution, reading).await,
+        Ok(acts) => paid_phases(&state, acts, validated, resolution, reading).await,
         Err(e) => Err(e),
     };
 
@@ -356,8 +402,8 @@ pub async fn chat_completions(
 /// `stream_options` is the gateway's to decide: every request reaches the
 /// engine asking for its usage, and the final usage chunk reaches the client
 /// whatever it asked.
-fn refuse_unstreamed(request: &ChatCompletionRequest) -> Result<(), ServerError> {
-    if request.stream {
+fn refuse_unstreamed(request: &impl PaidRequest) -> Result<(), ServerError> {
+    if request.streams() {
         return Ok(());
     }
     Err(ServerError::BadRequest {
@@ -384,21 +430,21 @@ fn refuse_malformed_model(
 /// resolved, a conversation its prompt format does not render (both by the
 /// node's own rules, `engine_router::subset`). A well-formed reference that
 /// did not resolve is refused after the spend, charged the request fee.
-fn refuse_unserved(
-    validated: &mut ValidatedRequest,
+fn refuse_unserved<R: PaidRequest>(
+    validated: &mut Validated<R>,
     resolved: Option<&ResolvedModel>,
 ) -> Result<(), ServerError> {
-    crate::engine_router::subset::check(validated)?;
+    R::check(validated)?;
     if let Some(resolved) = resolved {
-        crate::engine_router::subset::check_prompt(validated, resolved.architecture)?;
+        R::check_prompt(validated, resolved.architecture)?;
     }
     Ok(())
 }
 
-async fn chat_completions_phases(
+async fn paid_phases<R: PaidRequest>(
     state: &AppState,
     acts: Vec<ActSpend>,
-    validated: ValidatedRequest,
+    validated: Validated<R>,
     resolution: Result<ResolvedModel, crate::models::ModelRefError>,
     reading: BodyPermit,
 ) -> Result<axum::response::Response, ServerError> {
@@ -434,9 +480,9 @@ async fn chat_completions_phases(
 /// request fee ([`refuse_paid`]), and an opened stream finds its client gone at once, releases the
 /// engine and settles as that early ending ([`forward_stream`]). The deadline
 /// bounds it.
-pub(crate) async fn run_paid_request(
+pub(crate) async fn run_paid_request<R: PaidRequest>(
     state: AppState,
-    validated: ValidatedRequest,
+    validated: Validated<R>,
     resolution: Result<ResolvedModel, crate::models::ModelRefError>,
     recording: impl Future<Output = Result<PaidInputs, ServerError>> + Send + 'static,
 ) -> Result<axum::response::Response, ServerError> {
@@ -453,9 +499,9 @@ pub(crate) async fn run_paid_request(
 /// [`run_paid_request`] with the request's deadline `duration` from its
 /// start rather than [`MAX_REQUEST_DURATION`]: what tests of the deadline
 /// run.
-pub(crate) async fn run_paid_request_within(
+pub(crate) async fn run_paid_request_within<R: PaidRequest>(
     state: AppState,
-    validated: ValidatedRequest,
+    validated: Validated<R>,
     resolution: Result<ResolvedModel, crate::models::ModelRefError>,
     recording: impl Future<Output = Result<PaidInputs, ServerError>> + Send + 'static,
     duration: Duration,
@@ -513,9 +559,9 @@ async fn refuse_paid(
 /// answer, its refunds in it. A request the gateway's shutdown ends
 /// ([`RequestLimit`]) is settled the same way, and one ended before it was
 /// sent to any engine is refused for the request fee.
-pub(crate) async fn open_upstream(
+pub(crate) async fn open_upstream<R: PaidRequest>(
     state: &AppState,
-    validated: &ValidatedRequest,
+    validated: &Validated<R>,
     inputs: &PaidInputs,
     limit: &RequestLimit,
 ) -> Opened {
@@ -535,7 +581,7 @@ pub(crate) async fn open_upstream(
         ended = limit.reached() => ended,
     };
     let error = error(ended);
-    if validated.request().cached_prefix.is_some() {
+    if validated.request().cached_prefix().is_some() {
         return Opened::Answered(refuse_paid(state, inputs, &error).await);
     }
     let refunds = settle_inputs(state, inputs, inputs.hold()).await;
@@ -553,6 +599,7 @@ pub(crate) enum Opened {
 pub(crate) mod tests {
     use super::*;
     use crate::charge::tests::{FEE, cached_model, declared, request, test_model, worst_case_cost};
+    use crate::engine_trust::protocol::ValidatedRequest;
     use crate::padding;
     use crate::settlement::tests::paid_inputs;
     use crate::types::Model;
@@ -594,6 +641,68 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(bytes.len(), padding::MIN_BODY_BUCKET);
             assert_eq!(std::str::from_utf8(&bytes).unwrap().trim_end(), body);
+        }
+    }
+
+    /// A request for items is refused before any spend as a chat request is,
+    /// in the same order, through the router the server runs.
+    #[tokio::test]
+    async fn the_items_route_refuses_before_any_spend() {
+        use tower::ServiceExt;
+
+        let state = crate::credentials::tests::unreachable_state(Default::default());
+        let (router, _) = crate::build_router().with_state(state).split_for_parts();
+        let app = padding::shape(router);
+        let asks = r#"[{"type":"message","role":"user","content":"hi"}]"#;
+        let model = &crate::models::MODEL_CATALOG[0].sha256;
+        let credentials = r#""credentials":[{"token":"AAAA","refund_key":"AAAA"}]"#;
+        for (case, body, status, says) in [
+            (
+                "a malformed model",
+                format!(r#"{{"model":"a b@","input":{asks}}}"#),
+                400,
+                "model",
+            ),
+            (
+                "no credentials",
+                format!(r#"{{"model":"sha256:{model}","input":{asks}}}"#),
+                401,
+                "credential",
+            ),
+            (
+                "a member no request has",
+                format!(r#"{{"model":"sha256:{model}","input":{asks},"stream":true}}"#),
+                422,
+                "",
+            ),
+            (
+                "nothing asked",
+                format!(r#"{{"model":"sha256:{model}","input":[],{credentials}}}"#),
+                400,
+                "input",
+            ),
+            (
+                "nothing asked of no model",
+                format!(r#"{{"model":"no-such-model","input":[],{credentials}}}"#),
+                400,
+                "input",
+            ),
+        ] {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let got = response.status().as_u16();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert_eq!(got, status, "{case}: {text}");
+            assert!(text.contains(says), "{case}: {text}");
+            assert_eq!(bytes.len(), padding::MIN_BODY_BUCKET, "{case}");
         }
     }
 
@@ -1214,17 +1323,18 @@ pub(crate) mod tests {
         let source = include_str!("handlers.rs");
         let body_of = |name: &str| {
             let start = source
-                .find(&format!("fn {name}("))
+                .find(&format!("fn {name}<"))
+                .or_else(|| source.find(&format!("fn {name}(")))
                 .unwrap_or_else(|| panic!("{name} exists"));
             let end = start + source[start..].find("\n}\n").expect("a closing brace");
             &source[start..end]
         };
-        let handler = body_of("chat_completions");
+        let handler = body_of("answer");
         let default = handler
             .find("default_completion_ceiling(")
-            .expect("chat_completions gives an absent ceiling the declared one");
+            .expect("the handler gives an absent ceiling the declared one");
         let first_read = handler
-            .find("chat_completions_phases(")
+            .find("paid_phases(")
             .expect("and then runs the phases");
         assert!(
             default < first_read,

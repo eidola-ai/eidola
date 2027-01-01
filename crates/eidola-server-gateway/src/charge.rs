@@ -1,9 +1,10 @@
-//! What a chat request is charged: its hold, and its cost once it ends.
+//! What a request is charged: its hold, and its cost once it ends.
 
 use eidola_common::pricing::{self, Prompt, TokenPricing};
 
 use crate::error::ServerError;
-use crate::types::{CachedPrefixMember, ChatCompletionRequest, Model, Usage};
+use crate::request::PaidRequest;
+use crate::types::{ChatCompletionRequest, Model, Usage};
 
 /// Extract the shared pricing contract's inputs from a request and compute
 /// its chargeable prompt tokens.
@@ -38,19 +39,20 @@ pub(crate) fn chargeable_prompt_tokens_for(request: &ChatCompletionRequest) -> u
     eidola_common::prompt_charge(messages, tools).chargeable_prompt_tokens()
 }
 
-/// The effective completion-token ceiling for a request: its
-/// `max_completion_tokens`, falling back to the model's declared
+/// The effective completion-token ceiling for a request: what it asks for
+/// ([`PaidRequest::ceiling`]), falling back to the model's declared
 /// `max_output_tokens`, and to its context length only for a row that
 /// declares none.
 ///
 /// A request that reaches pricing never has the field absent when its model
-/// declares a ceiling: `chat_completions` writes the declared ceiling into a
-/// request that named none ([`ValidatedRequest::default_completion_ceiling`]),
+/// declares a ceiling: the handler writes the declared ceiling into a
+/// request that named none
+/// (`engine_trust::protocol::Validated::default_completion_ceiling`),
 /// so the node is asked for exactly what was priced. The fallbacks keep this
 /// total for any caller.
-pub(crate) fn effective_max_completion(request: &ChatCompletionRequest, model: &Model) -> u64 {
+pub(crate) fn effective_max_completion(request: &impl PaidRequest, model: &Model) -> u64 {
     request
-        .max_completion_tokens
+        .ceiling()
         .map(|t| t as u64)
         .or(model.max_output_tokens)
         .unwrap_or(model.context_length)
@@ -68,14 +70,14 @@ pub(crate) fn effective_max_completion(request: &ChatCompletionRequest, model: &
 /// refusal is, and is padded like every other response. With the ceiling
 /// written into a request that named none, every accepted request's
 /// completion side is the declared ceiling at most, whoever the client is.
-pub(crate) fn check_completion_ceiling(
-    request: &ChatCompletionRequest,
+pub(crate) fn check_completion_ceiling<R: PaidRequest>(
+    request: &R,
     model: &Model,
 ) -> Result<(), ServerError> {
-    match (request.max_completion_tokens, model.max_output_tokens) {
+    match (request.ceiling(), model.max_output_tokens) {
         (Some(asked), Some(declared)) if u64::from(asked) > declared => {
             Err(ServerError::BadRequest {
-                message: "max_completion_tokens exceeds this model's max_output_tokens".to_string(),
+                message: format!("{} exceeds this model's max_output_tokens", R::CEILING),
             })
         }
         _ => Ok(()),
@@ -87,13 +89,13 @@ pub(crate) fn check_completion_ceiling(
 /// model's window, [`check_declared_prompt`]), otherwise by the byte
 /// contract's chargeable tokens capped at the model's window
 /// (`eidola_common::pricing::Prompt::counted`, the client's function too).
-pub(crate) fn priced_prompt(request: &ChatCompletionRequest, model: &Model) -> Prompt {
-    match request.cached_prefix {
-        Some(CachedPrefixMember(prefix)) => Prompt::Declared {
+pub(crate) fn priced_prompt(request: &impl PaidRequest, model: &Model) -> Prompt {
+    match request.cached_prefix() {
+        Some(prefix) => Prompt::Declared {
             cached_tokens: u64::from(prefix.cached_tokens),
             new_tokens: u64::from(prefix.new_tokens),
         },
-        None => Prompt::counted(chargeable_prompt_tokens_for(request), model.context_length),
+        None => Prompt::counted(request.prompt_tokens(), model.context_length),
     }
 }
 
@@ -111,7 +113,7 @@ pub(crate) struct RequestPrice {
 
 impl RequestPrice {
     /// The price of `request` to `model`.
-    pub(crate) fn of(request: &ChatCompletionRequest, model: &Model) -> Self {
+    pub(crate) fn of(request: &impl PaidRequest, model: &Model) -> Self {
         let prompt = priced_prompt(request, model);
         Self {
             per_request: model
@@ -217,10 +219,10 @@ pub(crate) fn settled_cost(usage: Option<&Usage>, price: &RequestPrice, hold: u1
 /// context window (no prompt it covers could be served whole). Fixed messages:
 /// the declared numbers are request-derived and never logged.
 pub(crate) fn check_declared_prompt(
-    request: &ChatCompletionRequest,
+    request: &impl PaidRequest,
     model: &Model,
 ) -> Result<(), ServerError> {
-    let Some(CachedPrefixMember(prefix)) = request.cached_prefix else {
+    let Some(prefix) = request.cached_prefix() else {
         return Ok(());
     };
     if model.pricing.per_request.is_some() || model.pricing.per_cached_prompt_token.is_none() {
@@ -245,8 +247,8 @@ pub(crate) mod tests {
     use crate::backend::PRICING_SCALE_FACTOR;
     use crate::handlers::check_hold_equals_worst_case;
     use crate::types::{
-        Capability, Modality, ModelCapabilities, ModelPricing, OutputBudgetClass,
-        PinnedWeightsCapability, PromptCacheCapability, ScaledPrice,
+        CachedPrefixMember, Capability, Modality, ModelCapabilities, ModelPricing,
+        OutputBudgetClass, PinnedWeightsCapability, PromptCacheCapability, ScaledPrice,
     };
 
     /// Compute the worst-case cost in credits for a request — the hold it must

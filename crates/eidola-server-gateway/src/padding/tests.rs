@@ -291,7 +291,7 @@ proptest! {
         prop_assert_eq!(read_back.len(), 1);
         let model = crate::charge::tests::test_model();
         let price = crate::charge::RequestPrice::of(
-            &serde_json::from_value(serde_json::json!({
+            &serde_json::from_value::<crate::types::ChatCompletionRequest>(serde_json::json!({
                 "model": "test-model",
                 "messages": [{"role": "user", "content": "hello world!"}],
             }))
@@ -766,6 +766,9 @@ async fn every_refusal_on_the_router_is_padded_and_echoes_nothing() {
     async fn body_only(crate::body::ChatRequest(_, _): crate::body::ChatRequest) -> &'static str {
         "ok"
     }
+    async fn items(_: crate::body::ItemsRequest) -> &'static str {
+        "ok"
+    }
     async fn panics() -> &'static str {
         panic!("a handler defect")
     }
@@ -773,6 +776,7 @@ async fn every_refusal_on_the_router_is_padded_and_echoes_nothing() {
         axum::Router::new()
             .route("/v1/chat/completions", axum::routing::post(chat))
             .route("/body", axum::routing::post(body_only))
+            .route("/items", axum::routing::post(items))
             .route("/panics", axum::routing::get(panics)),
     );
 
@@ -809,6 +813,34 @@ async fn every_refusal_on_the_router_is_padded_and_echoes_nothing() {
         (
             Method::POST,
             "/body",
+            Some("application/json"),
+            format!(r#"{{"model":"{}"}}"#, "x".repeat(3 << 20)),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        (
+            Method::POST,
+            "/items",
+            Some("application/json"),
+            format!(r#"{{"model":"m","input":[],"max_output_tokens":"{secret}"}}"#),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            Method::POST,
+            "/items",
+            Some("application/json"),
+            format!(r#"{{"model":"m","input":[{{"type":"{secret}"}}]}}"#),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            Method::POST,
+            "/items",
+            Some("application/json"),
+            format!(r#"{{"model":"m","input":[],"cache_key":"{secret}"}}"#),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            Method::POST,
+            "/items",
             Some("application/json"),
             format!(r#"{{"model":"{}"}}"#, "x".repeat(3 << 20)),
             StatusCode::PAYLOAD_TOO_LARGE,

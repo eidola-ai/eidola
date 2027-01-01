@@ -348,7 +348,8 @@ pub mod metrics {
     /// `misconfigured` (the engine refused the gateway's token, weights or
     /// model; its breaker opens), `overloaded` (at capacity; the next engine
     /// is tried), `draining` (shutting down; withdrawn from placement, and
-    /// the next engine is tried), `refused` (any other answer, returned to
+    /// the next engine is tried), `not_served` (the engine has no such route;
+    /// the next is tried), `refused` (any other answer, returned to
     /// the client), and
     /// `none_available` (no engine was left to try, counted once per
     /// request).
@@ -362,7 +363,9 @@ pub mod metrics {
     /// Engine streams that failed after they opened, by `model` and
     /// `reason`: `silent` (nothing for the idle limit), `read` (the
     /// connection broke), `not_utf8`, `unknown_event`, `unparsed_chunk` (a
-    /// chunk this gateway cannot read), `oversized_event` (an event past
+    /// chunk this gateway cannot read), `out_of_order` (an event where a
+    /// node writes none, a count that went down, or an end without the
+    /// answer's), `oversized_event` (an event past
     /// `engine_router::MAX_STREAM_EVENT_BYTES`), `error_event` (the node's
     /// own error frame), or `incomplete` (the body ended without `[DONE]`).
     /// Each is also counted against the engine's health.
@@ -542,7 +545,7 @@ pub(crate) mod capture {
     pub(crate) type Finished = (String, &'static str);
 
     #[derive(Debug, Default, Clone)]
-    struct Spans(Arc<Mutex<Vec<Finished>>>);
+    struct Spans(Arc<Mutex<(Vec<Finished>, String)>>);
 
     impl SpanProcessor for Spans {
         fn on_start(
@@ -553,9 +556,10 @@ pub(crate) mod capture {
         }
 
         fn on_end(&self, span: opentelemetry_sdk::trace::SpanData) {
-            self.0
-                .lock()
-                .unwrap()
+            let mut finished = self.0.lock().unwrap();
+            finished.1.push_str(&format!("{span:?}\n"));
+            finished
+                .0
                 .push((span.name.to_string(), super::span_outcome(&span.status)));
         }
 
@@ -574,6 +578,8 @@ pub(crate) mod capture {
         pub spans: Vec<Finished>,
         /// How many log records were emitted past the filter.
         pub logs: usize,
+        /// Every span and log record whole, as text.
+        pub written: String,
     }
 
     /// Run `run` under the stack, on this thread.
@@ -583,6 +589,12 @@ pub(crate) mod capture {
 
     /// [`capture`] with `RUST_LOG` set to `rust_log`.
     pub(crate) fn capture_filtered(rust_log: &str, run: impl FnOnce()) -> Captured {
+        // While one dispatcher is all there is, `tracing` asks the thread that
+        // first reaches a callsite whether anyone wants it, and keeps the
+        // answer: another test's thread, which has none, would turn the
+        // callsite off here too. With two it asks every dispatcher.
+        static SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        SECOND.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
         let spans = Spans::default();
         let logs = InMemoryLogExporter::default();
         let logger_provider = opentelemetry_sdk::logs::SdkLoggerProvider::builder()
@@ -599,9 +611,14 @@ pub(crate) mod capture {
             ))
             .with(eidola_telemetry::server::log_layer(&logger_provider));
         tracing::subscriber::with_default(subscriber, run);
-        let logs = logs.get_emitted_logs().expect("reading emitted logs").len();
-        let spans = spans.0.lock().unwrap().clone();
-        Captured { spans, logs }
+        let logs = logs.get_emitted_logs().expect("reading emitted logs");
+        let (spans, mut written) = spans.0.lock().unwrap().clone();
+        written.push_str(&format!("{logs:?}"));
+        Captured {
+            spans,
+            logs: logs.len(),
+            written,
+        }
     }
 }
 

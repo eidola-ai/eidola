@@ -427,10 +427,9 @@ mod tests {
             spec.paths.paths.contains_key("/v1/models"),
             "missing /v1/models path"
         );
-        assert!(
-            spec.paths.paths.contains_key("/v1/chat/completions"),
-            "missing /v1/chat/completions path"
-        );
+        for path in ["/v1/chat/completions", "/v1/responses"] {
+            assert!(spec.paths.paths.contains_key(path), "missing {path}");
+        }
         for path in ["/v1/keys", "/v1/accounts", "/v1/credentials/issue"] {
             assert!(spec.paths.paths.contains_key(path), "missing {path}");
         }
@@ -448,6 +447,12 @@ mod tests {
             schemas.schemas.contains_key("ChatCompletionRequest"),
             "missing ChatCompletionRequest schema"
         );
+
+        // Both routes' tools are published, neither in the other's place.
+        let schema = |name: &str| serde_json::to_string(&schemas.schemas[name]).unwrap();
+        assert!(schema("Tool").contains("schemas/FunctionTool"));
+        assert!(schema("ItemToolDefinition").contains("schemas/ItemTool"));
+        assert!(schema("ResponseRequest").contains("schemas/ItemToolDefinition"));
 
         // Verify JSON serialization works
         let json = spec.to_json().expect("failed to serialize to JSON");

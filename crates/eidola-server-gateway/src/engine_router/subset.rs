@@ -19,11 +19,12 @@ use eidola_common::architecture::Architecture;
 use eidola_common::chat_request::{
     ContentPart, ImageUrl, Message, MessageContent, Tool, ToolCall, check_subset,
 };
-use eidola_common::engine_protocol::check_request_json;
+use eidola_common::engine_protocol::{ToolChoice, check_request_json};
+use eidola_common::items;
 use eidola_common::prompt_rules::{self, Conversation, Thinking};
 use serde_json::Value;
 
-use crate::engine_trust::protocol::ValidatedRequest;
+use crate::engine_trust::protocol::{ValidatedItems, ValidatedRequest};
 use crate::error::ServerError;
 
 /// Refuse `request` unless an inference node accepts it.
@@ -121,6 +122,49 @@ pub fn check_prompt(
         .map_err(|refusal| ServerError::BadRequest {
             message: refusal.to_string(),
         })
+}
+
+/// [`check`] for a request of items: refuse it unless an inference node
+/// accepts it.
+pub fn check_items(request: &ValidatedItems) -> Result<items::Subset, ServerError> {
+    let values = check_request_json(request.raw())
+        .map_err(|e| ServerError::BadRequest {
+            message: e.to_string(),
+        })?
+        .values;
+    items::check(request.request(), values).map_err(|refusal| ServerError::BadRequest {
+        message: refusal.error.to_string(),
+    })
+}
+
+/// [`check_prompt`] for a request of items. Their type keeps every
+/// distinction the rules read, so nothing is read from the bytes again.
+pub fn check_items_prompt(
+    request: &ValidatedItems,
+    architecture: Architecture,
+) -> Result<(), ServerError> {
+    let refused = |message: String| ServerError::BadRequest { message };
+    let subset = check_items(request)?;
+    let sent = request.request();
+    let shown = subset.tool_choice == ToolChoice::Auto;
+    let format = architecture.prompt_format();
+    items::check_prompt(
+        format,
+        &sent.input,
+        sent.tools.as_deref().filter(|_| shown),
+        subset.continuation,
+    )
+    .map_err(|refusal| refused(refusal.to_string()))?;
+    prompt_rules::thinking(
+        format,
+        Thinking {
+            enable_thinking: None,
+            reasoning_effort: sent.reasoning_effort,
+            continuation: subset.continuation,
+        },
+    )
+    .map(|_| ())
+    .map_err(|refusal| refused(refusal.to_string()))
 }
 
 /// A message's members as the bytes send them: each name, and whether its

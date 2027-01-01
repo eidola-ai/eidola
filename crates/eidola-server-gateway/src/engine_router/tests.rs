@@ -5,6 +5,8 @@
 //! production verifies TDX quotes to Intel's root, which no test can sign
 //! for, so these models are pinned to the shims' SEV-SNP measurements.
 
+mod items;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -18,7 +20,8 @@ use tinfoil_shim_mock::{RunningShim, ShimConfig};
 use tinfoil_verifier::AllowedMeasurement;
 
 use super::*;
-use crate::engine_trust::protocol::engine_request_body;
+use crate::answer::Chunk;
+use crate::engine_trust::protocol::{ValidatedRequest, engine_request_body};
 use crate::engine_trust::{PinnedWeights, PromptCachePolicy};
 use crate::stream::MAX_REQUEST_DURATION;
 use crate::types::{
@@ -180,6 +183,22 @@ struct Received {
     body: Vec<u8>,
 }
 
+impl Received {
+    fn of(headers: &HeaderMap, body: &[u8]) -> Self {
+        let header = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+        Self {
+            authorization: header("authorization"),
+            weights: header(WEIGHTS_HEADER_NAME),
+            body: body.to_vec(),
+        }
+    }
+}
+
 struct EngineState {
     model: String,
     weights: String,
@@ -188,6 +207,13 @@ struct EngineState {
     mode: Mutex<Mode>,
     healthy: AtomicBool,
     chats: Mutex<Vec<Received>>,
+    /// The requests for items, and the stream that answers them, in
+    /// [`Mode::Serve`]; [`Mode::Hold`] and [`Mode::Wedge`] stop after its
+    /// first event.
+    asked: Mutex<Vec<Received>>,
+    answer: Mutex<Vec<Written>>,
+    /// The refusal of an engine that has no route for them.
+    unrouted: Mutex<Option<StatusCode>>,
     health_checks: AtomicUsize,
     release: tokio::sync::Notify,
     /// Held streams whose connection went away before they were released,
@@ -267,6 +293,9 @@ async fn engine(identity: Identity) -> Engine {
         mode: Mutex::new(Mode::Serve),
         healthy: AtomicBool::new(true),
         chats: Mutex::new(Vec::new()),
+        asked: Mutex::new(Vec::new()),
+        answer: Mutex::new(Vec::new()),
+        unrouted: Mutex::new(None),
         health_checks: AtomicUsize::new(0),
         release: tokio::sync::Notify::new(),
         abandoned: AtomicUsize::new(0),
@@ -276,6 +305,7 @@ async fn engine(identity: Identity) -> Engine {
         .route("/healthz", get(healthz))
         .route("/v1/engine/info", get(info))
         .route("/v1/chat/completions", post(chat))
+        .route("/v1/responses", post(items::responses))
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -413,17 +443,11 @@ async fn chat(
     if !authorized(&state, &headers) {
         return error(StatusCode::UNAUTHORIZED, "authentication_error");
     }
-    let header = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string)
-    };
-    state.chats.lock().unwrap().push(Received {
-        authorization: header("authorization"),
-        weights: header(WEIGHTS_HEADER_NAME),
-        body: body.to_vec(),
-    });
+    state
+        .chats
+        .lock()
+        .unwrap()
+        .push(Received::of(&headers, &body));
     let mode = *state.mode.lock().unwrap();
     if mode == Mode::Stall {
         state.release.notified().await;
@@ -535,6 +559,7 @@ async fn chat(
 const WEIGHTS_HEADER_NAME: &str = eidola_common::engine_protocol::WEIGHTS_HEADER;
 
 /// What a fake engine writes into its stream.
+#[derive(Clone)]
 enum Written {
     /// An event, framed as the node frames it.
     Event(StreamEvent),
@@ -772,11 +797,12 @@ impl SendWhole for EngineRouter {
         let mut content = String::new();
         while let Some(event) = rx.recv().await {
             match event? {
-                BackendStreamEvent::Chunk(chunk, _) => {
+                BackendStreamEvent::Chunk(Chunk::Chat(chunk), _) => {
                     for choice in &chunk.choices {
                         content.push_str(choice.delta.content.as_deref().unwrap_or(""));
                     }
                 }
+                BackendStreamEvent::Chunk(Chunk::Item { .. }, _) => unreachable!("a chat answer"),
                 BackendStreamEvent::Done(meta, _) => return Ok(Answered { content, meta }),
             }
         }
@@ -1574,11 +1600,12 @@ async fn the_engines_usage_settles_the_charge() {
     let mut done = None;
     while let Some(event) = rx.recv().await {
         match event.unwrap() {
-            BackendStreamEvent::Chunk(chunk, _) => {
+            BackendStreamEvent::Chunk(Chunk::Chat(chunk), _) => {
                 for choice in &chunk.choices {
                     text.push_str(choice.delta.content.as_deref().unwrap_or(""));
                 }
             }
+            BackendStreamEvent::Chunk(Chunk::Item { .. }, _) => unreachable!("a chat answer"),
             BackendStreamEvent::Done(meta, _) => done = Some(meta),
         }
     }
@@ -1958,7 +1985,7 @@ async fn an_unreadable_stream_event_ends_the_stream_as_an_error() {
             let text: String = events
                 .iter()
                 .filter_map(|e| match e {
-                    Ok(BackendStreamEvent::Chunk(c, _)) => {
+                    Ok(BackendStreamEvent::Chunk(Chunk::Chat(c), _)) => {
                         c.choices.first().and_then(|c| c.delta.content.clone())
                     }
                     _ => None,
@@ -2301,9 +2328,9 @@ async fn paid_handler(
 }
 
 /// [`paid_handler`] for `validated`, with its deadline `within` of its start.
-async fn paid_handler_for(
+async fn paid_handler_for<R: PaidRequest>(
     router: &EngineRouter,
-    validated: ValidatedRequest,
+    validated: Validated<R>,
     hold: u128,
     within: Duration,
 ) -> (Handler, Completion, crate::AppState, String, Vec<u8>) {
@@ -2353,10 +2380,10 @@ fn paying_state(
 /// hold of `hold`, its deadline `within` of its start, and the spend's
 /// nullifier. The spend passes the handler's own preflight first; recording
 /// it is the one step taken without the database.
-async fn paid_handler_on(
+async fn paid_handler_on<R: PaidRequest>(
     state: &crate::AppState,
     act: crate::auth::ActSpend,
-    validated: ValidatedRequest,
+    validated: Validated<R>,
     hold: u128,
     within: Duration,
 ) -> (Handler, Vec<u8>) {
@@ -2397,9 +2424,9 @@ async fn paid_request(router: &EngineRouter, hold: u128) -> (u16, bool, u128) {
 
 /// [`paid_request`] for `validated`, its deadline `within` of its start, with
 /// the answer's body: a refusal's error body, or a stream's metadata event.
-async fn paid_request_for(
+async fn paid_request_for<R: PaidRequest>(
     router: &EngineRouter,
-    validated: ValidatedRequest,
+    validated: Validated<R>,
     hold: u128,
     within: Duration,
 ) -> (u16, bool, u128, serde_json::Value) {
@@ -2568,7 +2595,9 @@ async fn answered(
                 StreamEvent::Done => finished = true,
                 StreamEvent::Json(json) => {
                     let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-                    if value["object"] == "eidola.chat.completion.metadata" {
+                    if value["object"] == "eidola.chat.completion.metadata"
+                        || value["type"] == "response.refund"
+                    {
                         metadata = value;
                     }
                 }

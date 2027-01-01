@@ -1,4 +1,4 @@
-//! The chat answer's stream: relayed to the client while the request may run,
+//! An answer's stream: relayed to the client while the request may run,
 //! and ended with its refunds.
 
 use std::time::{Duration, Instant};
@@ -7,16 +7,19 @@ use opentelemetry::KeyValue;
 use tokio::sync::mpsc;
 
 use crate::AppState;
+#[cfg(doc)]
+use crate::answer::Chunk;
 use crate::backend::{BackendStreamEvent, ResolvedModel};
 use crate::charge::{RequestPrice, early_cost, settled_cost};
 use crate::credentials;
-use crate::engine_trust::protocol::ValidatedRequest;
+use crate::engine_trust::protocol::Validated;
 use crate::error::ServerError;
 use crate::handlers::{Opened, open_upstream};
 use crate::padding::{self, Cadence, StreamEvent};
-use crate::response::{EidolaStreamMetadata, RefundInfo};
+use crate::request::PaidRequest;
+use crate::response::RefundInfo;
 use crate::settlement::{PaidInputs, settle_inputs};
-use crate::types::{ChatCompletionChunk, Usage};
+use crate::types::Usage;
 
 /// The longest this gateway lets a paid request run: a request still running
 /// then is ended, and settled as a request that ended early. A resource bound
@@ -252,50 +255,10 @@ impl StreamTiming {
     }
 }
 
-/// Whether a streamed chunk carries generated output — content, reasoning,
-/// or tool-call fragments. The role preamble, the bare finish-reason chunk,
-/// and the usage-only final chunk (which we force via `include_usage`) carry
-/// none, and must not feed [`StreamTiming`]: they would start the
-/// time-to-first-token clock before the first generated token and stretch
-/// the generation window the output rate and max-gap instruments measure.
-fn carries_output(chunk: &ChatCompletionChunk) -> bool {
-    chunk.choices.iter().any(|choice| {
-        let delta = &choice.delta;
-        delta.content.as_deref().is_some_and(|s| !s.is_empty())
-            || delta
-                .reasoning_content
-                .as_deref()
-                .is_some_and(|s| !s.is_empty())
-            || delta.reasoning.as_deref().is_some_and(|s| !s.is_empty())
-            || delta.tool_calls.as_ref().is_some_and(|t| !t.is_empty())
-    })
-}
-
-/// Whether a streamed chunk is the engine's running count and nothing else:
-/// `usage`, on choices that say nothing (no role, output, finish reason or
-/// `continuable`). The node sends one for a step that generated tokens and
-/// gave out no text (a tool call still being read, held-back text); it is
-/// kept for billing and never offered to the client. The final usage chunk
-/// has no choices and is not one of these.
-fn carries_only_a_count(chunk: &ChatCompletionChunk) -> bool {
-    chunk.usage.is_some()
-        && !chunk.choices.is_empty()
-        && chunk.choices.iter().all(|choice| {
-            let delta = &choice.delta;
-            choice.finish_reason.is_none()
-                && choice.continuable.is_none()
-                && delta.role.is_none()
-                && delta.content.is_none()
-                && delta.reasoning_content.is_none()
-                && delta.reasoning.is_none()
-                && delta.tool_calls.is_none()
-        })
-}
-
-/// Handle a streaming chat completion request.
-pub(crate) async fn handle_streaming_request(
+/// Answer a paid request with its stream.
+pub(crate) async fn handle_streaming_request<R: PaidRequest>(
     state: AppState,
-    validated: &ValidatedRequest,
+    validated: &Validated<R>,
     inputs: PaidInputs,
     resolved: &ResolvedModel,
     price: RequestPrice,
@@ -370,7 +333,7 @@ pub(crate) async fn handle_streaming_request(
                 // are handed over, which may take as long as the client.
                 drop(spent);
 
-                send_metadata_event(
+                send_metadata_event::<R>(
                     &tx,
                     refunds,
                     meta.chat_id.unwrap_or_default(),
@@ -401,7 +364,7 @@ pub(crate) async fn handle_streaming_request(
                     };
                     // No `[DONE]`: the answer did not finish, and the
                     // client must not take what arrived for a whole one.
-                    send_metadata_event(&tx, refunds, String::new(), false, until).await;
+                    send_metadata_event::<R>(&tx, refunds, String::new(), false, until).await;
                 }
             }
         }
@@ -420,17 +383,16 @@ pub(crate) async fn handle_streaming_request(
 /// connection open without reading holds the task no longer than it could
 /// while the engine was still answering, and the refund is stored before
 /// this runs.
-async fn send_metadata_event(
+async fn send_metadata_event<R: PaidRequest>(
     tx: &padding::EventSender,
     refunds: Vec<RefundInfo>,
     chat_id: String,
     finished: bool,
     until: tokio::time::Instant,
 ) {
-    let stream_meta = EidolaStreamMetadata::new(chat_id, refunds);
-    let json_str = serde_json::to_string(&stream_meta).unwrap();
+    let event = R::refund_event(chat_id, refunds);
     let delivered = async {
-        let _ = tx.send(StreamEvent::Json(json_str)).await;
+        let _ = tx.send(StreamEvent::Json(event)).await;
         if finished {
             let _ = tx.send(StreamEvent::Done).await;
         }
@@ -492,12 +454,12 @@ enum StreamEnding {
 /// early ending, the upstream receiver is dropped before this returns, which
 /// ends the engine's work at once (the relay closes its connection, and the
 /// node cancels the request in its scheduler). The engine's running count
-/// rides on every delta chunk, and alone on a chunk with an empty delta for a
-/// step that gave out no text ([`carries_only_a_count`], kept and not
-/// forwarded); it is kept before the client is offered the chunk, so what was
-/// generated is counted whether or not it was delivered; only the final usage
-/// chunk (no choices) reaches the client, as the stream always carried it. Every chunk names the model as `echo`, the client's
-/// reference resolved. Chunks that wait together for the client's frames are
+/// rides on every event that gives out text, and alone on one of its own for
+/// a step that gave out none ([`Chunk::counts_only`], kept and not
+/// forwarded); it is kept before the client is offered the event, so what was
+/// generated is counted whether or not it was delivered; only the answer's
+/// final usage reaches the client ([`Chunk::for_client`]). The model is named
+/// as `echo`, the client's reference resolved. Chunks that wait together for the client's frames are
 /// merged (`padding::EventSender::send_chunk`).
 async fn forward_stream(
     mut upstream_rx: mpsc::Receiver<Result<BackendStreamEvent, ServerError>>,
@@ -524,20 +486,17 @@ async fn forward_stream(
             }
         };
         match event {
-            Ok(BackendStreamEvent::Chunk(mut chunk, at)) => {
-                echo.clone_into(&mut chunk.model);
-                if carries_output(&chunk) {
+            Ok(BackendStreamEvent::Chunk(chunk, at)) => {
+                if chunk.carries_output() {
                     timing.on_chunk(at);
                 }
-                if chunk.usage.is_some() {
-                    final_usage.clone_from(&chunk.usage);
-                    if carries_only_a_count(&chunk) {
-                        continue;
-                    }
-                    if !chunk.choices.is_empty() {
-                        chunk.usage = None;
-                    }
+                if let Some(count) = chunk.count() {
+                    final_usage = Some(count.clone());
                 }
+                if chunk.counts_only() {
+                    continue;
+                }
+                let chunk = chunk.for_client(echo);
                 let sent = tokio::select! {
                     biased;
                     sent = tx.send_chunk(chunk) => sent.map_err(|_| EarlyEnding::ClientGone),
@@ -582,9 +541,9 @@ fn read_queued_counts(
     upstream_rx.close();
     while let Ok(event) = upstream_rx.try_recv() {
         if let Ok(BackendStreamEvent::Chunk(chunk, _)) = event
-            && chunk.usage.is_some()
+            && let Some(count) = chunk.count()
         {
-            final_usage.clone_from(&chunk.usage);
+            *final_usage = Some(count.clone());
         }
     }
 }
@@ -600,49 +559,6 @@ pub(crate) mod tests {
                 deadline,
                 live: Default::default(),
             }
-        }
-    }
-
-    /// Parse a chunk from the exact JSON shape the upstream sends.
-    fn chunk(json: serde_json::Value) -> ChatCompletionChunk {
-        serde_json::from_value(json).expect("valid chunk")
-    }
-
-    #[test]
-    fn carries_output_ignores_non_token_chunks() {
-        // Role preamble with an empty content string.
-        assert!(!carries_output(&chunk(serde_json::json!({
-            "id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "m",
-            "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]
-        }))));
-        // Bare finish-reason chunk.
-        assert!(!carries_output(&chunk(serde_json::json!({
-            "id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "m",
-            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
-        }))));
-        // Forced usage-only final chunk (empty choices).
-        assert!(!carries_output(&chunk(serde_json::json!({
-            "id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "m",
-            "choices": [],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}
-        }))));
-    }
-
-    #[test]
-    fn carries_output_accepts_content_reasoning_and_tool_calls() {
-        for delta in [
-            serde_json::json!({"content": "Hi"}),
-            serde_json::json!({"reasoning_content": "hmm"}),
-            serde_json::json!({"reasoning": "hmm"}),
-            serde_json::json!({"tool_calls": [{"index": 0, "function": {"arguments": "{"}}]}),
-        ] {
-            assert!(
-                carries_output(&chunk(serde_json::json!({
-                    "id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "m",
-                    "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
-                }))),
-                "delta should count as output: {delta}"
-            );
         }
     }
 
@@ -735,7 +651,12 @@ pub(crate) mod tests {
                     "prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c,
                 });
             }
-            BackendStreamEvent::Chunk(serde_json::from_value(chunk).unwrap(), Instant::now())
+            chat_event(chunk)
+        }
+
+        fn chat_event(chunk: serde_json::Value) -> BackendStreamEvent {
+            let chunk: crate::types::ChatCompletionChunk = serde_json::from_value(chunk).unwrap();
+            BackendStreamEvent::Chunk(chunk.into(), Instant::now())
         }
 
         fn timing() -> StreamTiming {
@@ -917,6 +838,85 @@ pub(crate) mod tests {
             }
         }
 
+        /// **A client that leaves while a long `replay` is on its way is
+        /// billed as one that stays**: wherever it leaves, whether the node's
+        /// last event has reached the gateway or not, the charge is the whole
+        /// answer's, because the node counted its last tokens before it.
+        #[tokio::test(start_paused = true)]
+        async fn leaving_during_a_long_replay_is_billed_like_staying() {
+            use futures_util::StreamExt;
+            let replay = "B".repeat(65_536);
+            let events = [
+                r#"{"type":"response.created","id":"r","model":"m","input_tokens":30,"cached_tokens":0}"#.to_string(),
+                r#"{"type":"item.started","index":0,"item":{"type":"message"}}"#.to_string(),
+                r#"{"type":"item.delta","index":0,"delta":"a","output_tokens":9}"#.to_string(),
+                r#"{"type":"item.done","index":0}"#.to_string(),
+                r#"{"type":"usage","output_tokens":10}"#.to_string(),
+                format!(
+                    r#"{{"type":"response.done","status":"completed","usage":{{"input_tokens":30,"cached_tokens":0,"output_tokens":10,"reasoning_tokens":0}},"replay":{{"tokens":["{replay}"]}}}}"#
+                ),
+            ];
+            let request: eidola_common::items::Request = serde_json::from_str(
+                r#"{"model":"m","input":[{"type":"message","role":"user","content":"hi"}],"max_output_tokens":64}"#,
+            )
+            .unwrap();
+            let price = RequestPrice::of(&request, &crate::charge::tests::test_model());
+            let hold = price.hold().unwrap();
+            let mut costs = Vec::new();
+            // The frames read before it leaves; `None` stays. Then whether the
+            // node's last event came.
+            let whole = 65_536 / padding::FRAME_BYTES;
+            for (reads, ended) in [
+                (None, true),
+                (Some(0), true),
+                (Some(1), true),
+                (Some(whole / 2), true),
+                (Some(whole), true),
+                (Some(1), false),
+                (Some(whole), false),
+            ] {
+                let (up_tx, up_rx) = mpsc::channel(8);
+                let (tx, padded) = padding::channel(Cadence::CLIENT_FACING);
+                let mut reading = crate::answer::Reading::items();
+                let sent = if ended { &events[..] } else { &events[..5] };
+                for event in sent {
+                    let chunk = reading.read(event).unwrap();
+                    let event = BackendStreamEvent::Chunk(chunk, Instant::now());
+                    up_tx.send(Ok(event)).await.unwrap();
+                }
+                if ended {
+                    let meta = BackendMeta {
+                        chat_id: Some("r".to_string()),
+                        usage: None,
+                    };
+                    let done = BackendStreamEvent::Done(meta, Instant::now());
+                    up_tx.send(Ok(done)).await.unwrap();
+                }
+                let client = tokio::spawn(async move {
+                    let mut padded = Box::pin(padded);
+                    for _ in 0..reads.unwrap_or(usize::MAX) {
+                        if padded.next().await.is_none() {
+                            break;
+                        }
+                    }
+                });
+                let limit = RequestLimit::at(tokio::time::Instant::now() + Duration::from_secs(60));
+                let (ending, usage) = forward_stream(up_rx, &tx, &limit, "m", &mut timing()).await;
+                drop(tx);
+                client.await.unwrap();
+                let cost = match ending {
+                    StreamEnding::Done(..) => settled_cost(usage.as_ref(), &price, hold),
+                    StreamEnding::Early(why) => {
+                        assert_eq!(why, EarlyEnding::ClientGone);
+                        early_cost(usage.as_ref(), &price, hold)
+                    }
+                };
+                costs.push(cost);
+            }
+            assert_eq!(Some(costs[0]), price.charge(30, 10));
+            assert!(costs.iter().all(|cost| *cost == costs[0]), "{costs:?}");
+        }
+
         /// The deadline ends the loop the same way, engine quiet or not.
         #[tokio::test]
         async fn the_deadline_releases_the_engine_and_keeps_the_count() {
@@ -949,7 +949,7 @@ pub(crate) mod tests {
                     refund: "r".to_string(),
                     issuer_key_id: "k".to_string(),
                 };
-                send_metadata_event(
+                send_metadata_event::<crate::types::ChatCompletionRequest>(
                     &tx,
                     vec![refund],
                     String::new(),
@@ -984,7 +984,7 @@ pub(crate) mod tests {
                 issuer_key_id: "k".to_string(),
             };
             let started = tokio::time::Instant::now();
-            send_metadata_event(
+            send_metadata_event::<crate::types::ChatCompletionRequest>(
                 &tx,
                 vec![refund],
                 String::new(),
@@ -1013,7 +1013,7 @@ pub(crate) mod tests {
                     "choices": [{"index": 0, "delta": {}, "finish_reason": null}],
                     "usage": {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c},
                 });
-                BackendStreamEvent::Chunk(serde_json::from_value(chunk).unwrap(), Instant::now())
+                chat_event(chunk)
             };
             let run = async |with_counts: bool| {
                 let (up_tx, up_rx) = mpsc::channel(8);
@@ -1066,13 +1066,7 @@ pub(crate) mod tests {
                 "choices": [],
                 "usage": {"prompt_tokens": 30, "completion_tokens": 5, "total_tokens": 35},
             });
-            up_tx
-                .send(Ok(BackendStreamEvent::Chunk(
-                    serde_json::from_value(final_usage).unwrap(),
-                    Instant::now(),
-                )))
-                .await
-                .unwrap();
+            up_tx.send(Ok(chat_event(final_usage))).await.unwrap();
             let meta = BackendMeta {
                 chat_id: Some("c".to_string()),
                 usage: None,
@@ -1108,13 +1102,7 @@ pub(crate) mod tests {
                 "usage": {"prompt_tokens": 30, "completion_tokens": 5, "total_tokens": 35,
                     "completion_tokens_details": {"reasoning_tokens": 4}},
             });
-            up_tx
-                .send(Ok(BackendStreamEvent::Chunk(
-                    serde_json::from_value(final_usage).unwrap(),
-                    Instant::now(),
-                )))
-                .await
-                .unwrap();
+            up_tx.send(Ok(chat_event(final_usage))).await.unwrap();
             drop(up_tx);
             let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
             let mut timing = timing();
