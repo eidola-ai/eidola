@@ -13,6 +13,7 @@ use crate::client_pool::{self, TurnClient};
 use crate::direct_engine::EngineRoute;
 use crate::error::AppError;
 use crate::transport::Purpose;
+use crate::turn_items::Wire;
 use crate::whole_answer::WholeAnswer;
 use crate::{
     ChargePricing, EidolaResolved, Inner, ModelListEntry, ModelsResponseInfo, Padding, backends,
@@ -94,6 +95,8 @@ pub(crate) struct Route {
     /// The weights that answer: a leased engine's, or an Eidola selection's
     /// where its catalog publishes them.
     pub(crate) sha256: Option<String>,
+    /// The API its requests are written for.
+    pub(crate) wire: Wire,
     pub(crate) upstream: Upstream,
 }
 
@@ -349,6 +352,12 @@ impl Inner {
             base_url,
             wire_model,
             sha256,
+            // Items are asked of Eidola's engines alone, and by the app's own
+            // requests: the proxy passes its callers' chat completions on.
+            wire: match (kind, opening.by) {
+                (backends::BackendKind::Eidola, Requester::App) => self.wire(),
+                _ => Wire::Chat,
+            },
             upstream,
         };
         match kind {

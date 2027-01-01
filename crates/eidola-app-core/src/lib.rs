@@ -15,6 +15,7 @@ pub mod error;
 pub mod file_acl;
 #[cfg(feature = "desktop")]
 pub mod ipc;
+mod items_answer;
 mod keyed;
 pub mod local_models;
 pub mod memory;
@@ -44,6 +45,7 @@ pub mod tor;
 pub mod transport;
 pub mod trust_root;
 pub mod trust_update;
+mod turn_items;
 pub mod updater;
 pub mod updates;
 pub mod utility;
@@ -52,6 +54,7 @@ mod whole_answer;
 
 use crate::test_seams::Window;
 use rt::{SystemTime, UNIX_EPOCH};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -66,6 +69,7 @@ use eidola_common::engine_protocol::ContinueField;
 #[cfg(any(test, not(feature = "test-support")))]
 use eidola_common::issuer_calendar::ISSUER_CALENDAR;
 use eidola_common::issuer_calendar::{IssuerCalendar, rfc3339_utc};
+use eidola_common::items::{self, Item, Role};
 use eidola_common::spend_credentials::ACT_L;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -110,6 +114,7 @@ pub use subspaces::{
 };
 pub use tor::{TorBlockReason, TorFailure, TorState};
 pub use trust_update::{Override, TrustUpdate, TrustUpdated};
+use turn_items::Wire;
 use utility::clip_middle;
 
 // ============================================================================
@@ -6593,7 +6598,7 @@ impl Inner {
         // with that model, its request in the Record whole. Only candidates are
         // asked, so a tree with no cut-off answer reads nothing more.
         for node in tree.iter_mut().filter(|n| n.continuable) {
-            node.continuable = continuation_basis(&db_conn, space_id, &node.action_id)
+            node.continuable = continuation_basis(&db_conn, space_id, &node.action_id, self.wire())
                 .await?
                 .is_some();
         }
@@ -9467,7 +9472,7 @@ impl Inner {
         // reads, so a refusal here is never a verb a surface offered.
         let continuation_basis = match mode {
             ResponseMode::Continue => {
-                let basis = continuation_basis(&db_conn, space_id, target_action_id)
+                let basis = continuation_basis(&db_conn, space_id, target_action_id, self.wire())
                     .await?
                     .filter(|b| target.kind == BackendKind::Eidola && b.model == target.canonical)
                     .ok_or_else(|| AppError::WrongPostKind {
@@ -9995,8 +10000,8 @@ impl Inner {
         // the wire — between the post it answered and the answer it produced —
         // rather than being appended after the conversation. (This turn's own
         // rounds are appended by the loop, which is where they were sent.)
-        let (mut messages, action_ids) =
-            assemble_context_messages(system_content, &posts, &mut own_traces);
+        let (mut items, action_ids) =
+            assemble_context_items(system_content, &posts, &mut own_traces);
 
         // The trailing volatile block: appended *after* the post being
         // answered, and the only message that is volatile — so a re-request of
@@ -10033,7 +10038,7 @@ impl Inner {
                 sections.push(format!("Respond to #{h}."));
             }
             let trailing = sections.join("\n\n");
-            messages.push(serde_json::json!({"role": "user", "content": trailing}));
+            items.push(turn_items::message(Role::User, trailing));
         }
 
         let offer = TurnToolOffer {
@@ -10049,7 +10054,8 @@ impl Inner {
         // exactly the tool bytes that go on the wire.
         let tool_schemas = tools.schemas();
         Ok(TurnContext {
-            messages,
+            items,
+            extensions: BTreeMap::new(),
             action_ids,
             continuation: None,
             attached,
@@ -10115,28 +10121,17 @@ impl Inner {
         // reasoning block. Reasoning is otherwise never sent upstream — this is
         // the one message whose reasoning the model reads, because it is the
         // model's own unfinished thought.
-        let field = if basis.text.is_empty() {
-            ContinueField::ReasoningContent
-        } else {
-            ContinueField::Content
-        };
-        let mut messages = basis.messages;
-        messages.push(prefix_cache::continuation_message(
-            &basis.thinking,
-            &basis.text,
-        ));
+        let mut items = basis.prompt;
+        let continuation = Continuation::push(&mut items, basis.answer);
         let mut action_ids = basis.context_action_ids;
         if !action_ids.iter().any(|id| id == target_action_id) {
             action_ids.push(target_action_id.to_string());
         }
         Ok(TurnContext {
-            messages,
+            items,
+            extensions: BTreeMap::new(),
             action_ids,
-            continuation: Some(Continuation {
-                field,
-                reasoning: basis.thinking,
-                content: basis.text,
-            }),
+            continuation: Some(continuation),
             attached: attached_references(frame).await?,
             tools,
             tool_schemas: basis.tools,
@@ -10627,7 +10622,7 @@ impl Inner {
                 cached_tokens: u64::from(prefix.cached_tokens),
                 new_tokens: u64::from(prefix.new_tokens),
             },
-            None => pricing.counted_prompt(&prep.context.messages, &prep.context.tool_schemas),
+            None => prep.counted_prompt(pricing)?,
         };
         // The declaration fixes the bound; the rung covers every rate
         // schedule reachable within it. A turn whose answers cannot be
@@ -10641,8 +10636,11 @@ impl Inner {
         // flags and continuation) before asking for a local spend hold when
         // the Eidola route's catalog row names a known prompt format.
         if let Some(format) = prep.route.prompt_format() {
-            let projected = prep.projected_request_body(false, max_completion_tokens, declared);
-            preflight_eidola_prompt(format, &projected)?;
+            let projected = prep.projected_request_body(false, max_completion_tokens, declared)?;
+            match prep.route.wire {
+                Wire::Chat => preflight_eidola_prompt(format, &projected)?,
+                Wire::Items => preflight_eidola_items(format, &projected)?,
+            }
         }
         let credits = pricing.hold(prompt, max_completion_tokens);
         if credits == 0 {
@@ -10702,7 +10700,7 @@ impl Inner {
     async fn settle_continuable(&self, mut result: ChatResult) -> Result<ChatResult, AppError> {
         if let (true, Some(id)) = (result.truncated, result.response_action_id.as_deref()) {
             let db_conn = self.db_conn().await?;
-            result.continuable = continuation_basis(&db_conn, &result.space_id, id)
+            result.continuable = continuation_basis(&db_conn, &result.space_id, id, self.wire())
                 .await?
                 .is_some();
         }
@@ -10844,13 +10842,14 @@ impl Inner {
         // drawing it in place, a terminal printing it — ends holding exactly
         // that generation without having to find the target's text itself.
         if let Some(continuation) = &prep.context.continuation {
-            if !continuation.reasoning.is_empty() {
-                let _ = sender.send(ChatStreamEvent::ReasoningDelta(
-                    continuation.reasoning.clone(),
-                ));
-            }
-            if !continuation.content.is_empty() {
-                let _ = sender.send(ChatStreamEvent::ContentDelta(continuation.content.clone()));
+            for item in &prep.context.items[continuation.from..] {
+                let Some(text) = turn_items::said(item).filter(|text| !text.is_empty()) else {
+                    continue;
+                };
+                let _ = sender.send(match item {
+                    Item::Reasoning { .. } => ChatStreamEvent::ReasoningDelta(text.to_string()),
+                    _ => ChatStreamEvent::ContentDelta(text.to_string()),
+                });
             }
         }
 
@@ -10963,26 +10962,13 @@ impl Inner {
             "warning: an answer's continuation did not complete; the answer is written as it \
              stood: {cause}"
         );
-        let continuation = prep
-            .context
-            .continuation
-            .take()
-            .expect("a carried answer has its continuation");
-        prep.context.messages.pop();
+        let answer = prep.context.take_answer();
         let tokens = prep.answer.tokens;
-        let response_action_id = prep
-            .persist_turn(
-                true,
-                true,
-                tokens,
-                &continuation.reasoning,
-                &continuation.content,
-                None,
-            )
-            .await?;
+        let response_action_id = prep.persist_turn(true, true, tokens, &answer, None).await?;
         let written = response_action_id.is_some();
         self.announce_answer(prep, written);
-        let result = prep.result(continuation.content, tokens, response_action_id, true);
+        let content = turn_items::message_text(&answer);
+        let result = prep.result(content, tokens, response_action_id, true);
         if !written {
             return Ok(result);
         }
@@ -11054,10 +11040,13 @@ impl Inner {
         prep: &mut TurnPrep,
         sender: &tokio::sync::mpsc::UnboundedSender<ChatStreamEvent>,
     ) -> Result<RoundRead, AppError> {
-        let request_body = prep.request_body();
+        // What this backend cannot be asked is refused here, before anything
+        // is sent.
+        let request_body = prep.request_body()?;
+        let wire = prep.route.wire;
         let mut request = prep.with_body(
             prep.client()
-                .post(format!("{}/v1/chat/completions", prep.route.base_url))
+                .post(format!("{}{}", prep.route.base_url, wire.path()))
                 .header("Accept", "text/event-stream"),
             &request_body,
         );
@@ -11160,6 +11149,14 @@ impl Inner {
         // — is held to `MAX_RESPONSE_BYTES` (`whole_answer::AnswerHold`): past
         // it nothing more is kept or forwarded, and the stream is read to its
         // end, where its refunds are.
+        let begun = prep.context.begun().to_vec();
+        let mut items_reader = (wire == Wire::Items).then(|| {
+            items_answer::Reader::new(
+                &begun,
+                &prep.route.wire_model,
+                peer_read::MAX_RESPONSE_BYTES,
+            )
+        });
         let mut answer_hold = whole_answer::AnswerHold::under(peer_read::MAX_RESPONSE_BYTES);
         let mut full_content = String::new();
         // Strip-on-receipt for the *live* stream: what the caller watches
@@ -11200,6 +11197,19 @@ impl Inner {
             peer_read::MAX_ASSEMBLED_STREAM_BYTES,
             prep.route.upstream.whole_answer().strictness(),
             |json| {
+                if let Some(reader) = &mut items_reader {
+                    if let Some(shown) = reader.read(json) {
+                        let _ = sender.send(match shown {
+                            items_answer::Shown::Content(text) => {
+                                ChatStreamEvent::ContentDelta(text)
+                            }
+                            items_answer::Shown::Reasoning(text) => {
+                                ChatStreamEvent::ReasoningDelta(text)
+                            }
+                        });
+                    }
+                    return;
+                }
                 if answer_hold.past_ceiling() {
                     return;
                 }
@@ -11305,8 +11315,10 @@ impl Inner {
         // connection that died (or that this app refused to read further), the
         // hold has settled above, and the Record keeps the raw exchange with
         // the failure as its error. No `inference` — the upstream never claimed
-        // a completion.
-        if let Some(e) = read_error {
+        // a completion. An answer that could not be read failed there, whatever
+        // its stream came to after.
+        let unread = items_reader.as_mut().and_then(items_answer::Reader::failed);
+        if let Some(e) = unread.or(read_error) {
             return Err(self.fail_round(prep, record_id.as_deref(), e).await);
         }
 
@@ -11315,9 +11327,31 @@ impl Inner {
         // that end, the Record keeps what its cap allows of the whole stream
         // with the refusal as its error, and no answer is written from what
         // was taken in.
-        if answer_hold.past_ceiling() {
+        if answer_hold.past_ceiling()
+            || items_reader
+                .as_ref()
+                .is_some_and(items_answer::Reader::past_ceiling)
+        {
             let e = peer_read::answer_past_ceiling(&prep.route.backend_id);
             return Err(self.fail_round(prep, record_id.as_deref(), e).await);
+        }
+
+        if let Some(reader) = items_reader {
+            // No answer unless the stream said it was over, as below.
+            let read = if finished {
+                reader.finish()
+            } else {
+                Err(whole_answer::stream_ended_unfinished())
+            };
+            return match read {
+                Ok(answer) => Ok(RoundRead::Answered(Box::new(RoundAnswer::of_items(
+                    request_body,
+                    record_id,
+                    answer,
+                    &begun,
+                )))),
+                Err(e) => Err(self.fail_round(prep, record_id.as_deref(), e).await),
+            };
         }
 
         // Release whatever the live filter still held (a stream that ended
@@ -11386,16 +11420,24 @@ impl Inner {
             Err(e) => return Err(self.fail_round(prep, record_id.as_deref(), e).await),
         };
 
+        // The generation a continuation writes is the continued text followed
+        // by this round's; one that turned into a tool call wrote its
+        // narration after the text it continued, so that is its narration.
+        let truncated = stopped_at_ceiling(finish_reason.as_deref());
         Ok(RoundRead::Answered(Box::new(RoundAnswer {
             request_body,
             record_id,
-            content,
-            text_is_generated,
-            reasoning,
+            items: turn_items::chat_answer(
+                &begun,
+                &reasoning,
+                &content,
+                tool_calls.iter().map(ParsedToolCall::item),
+            ),
             tool_calls,
             tokens,
-            finish_reason,
-            continuable,
+            truncated,
+            resumable: truncated && continuable == Some(true) && text_is_generated,
+            returned: None,
         })))
     }
 
@@ -11412,30 +11454,23 @@ impl Inner {
         let RoundAnswer {
             request_body,
             record_id,
-            content,
-            text_is_generated,
-            reasoning,
+            items,
             tool_calls,
             tokens,
-            finish_reason,
-            continuable,
+            truncated,
+            resumable,
+            returned,
         } = answer;
-        // The generation a continuation writes is the continued text followed
-        // by the round's; one that turned into a tool call wrote its narration
-        // after the text it continued, so that is the round's narration.
-        let (reasoning, content) = prep.round_text(&reasoning, &content);
-        prep.note_answered(&request_body, tokens.input).await;
+        prep.note_answered(&request_body, tokens, returned.as_deref())
+            .await;
+        // The answer holds the one it continued, which leaves the context with
+        // it: a tool round that follows is replayed as any is, and the round
+        // after that is an ordinary request.
+        prep.context.take_answer();
 
         if !tool_calls.is_empty() {
-            prep.persist_tool_call_action(
-                &tool_calls,
-                &reasoning,
-                &content,
-                tokens.input,
-                tokens.output,
-                record_id,
-            )
-            .await?;
+            prep.persist_tool_call_action(&items, tokens.input, tokens.output, record_id)
+                .await?;
 
             // The agent-side decline checkpoint, *before* the round cap: a
             // decline is terminal, so it never needs another round.
@@ -11458,7 +11493,7 @@ impl Inner {
             let mut outcomes = execute_tool_calls(&prep.context.tools, &tool_calls).await;
             note_last_tool_round(&mut outcomes, round);
             prep.persist_tool_result_action(&outcomes).await?;
-            prep.append_tool_round_messages(&tool_calls, &content, &outcomes);
+            prep.append_tool_round(&items, &tool_calls, &outcomes);
 
             // Next round: re-estimate over the grown array, re-check the
             // budget, acquire a fresh hold. A failure here leaves every
@@ -11481,21 +11516,19 @@ impl Inner {
         // still going — and each is a generation a reader can continue,
         // regenerate, or switch away from (the generation it superseded stays
         // one step back in the switcher).
-        let truncated = stopped_at_ceiling(finish_reason.as_deref());
+        //
         // **Continuable only when the text written is exactly what the model
         // generated**: the engine says so of its own output (`continuable` on
         // the ending — a parser that dropped an unfinished construct or a lossy
         // final character makes it false, and a server that does not say so is
         // never trusted), and this side's header strip must have taken nothing.
-        let resumable = truncated && continuable == Some(true) && text_is_generated;
         let exchange = Exchange { record_id };
         // **An answer that stopped at its ceiling is continued at once**,
         // where the engine says it can be continued exactly and the answer is
         // still under the model's limit. The caller has every delta so far, and
         // the next request's deltas follow them.
         if resumable && prep.continues_answer(tokens.output) {
-            prep.carry_answer(exchange, tokens, reasoning, content)
-                .await?;
+            prep.carry_answer(exchange, tokens, items);
             self.bus.emit(Change::Record);
             return Ok(RoundOutcome::Continued);
         }
@@ -11507,18 +11540,11 @@ impl Inner {
             self.pause(Window::ReportPersist).await;
         }
         let response_action_id = prep
-            .persist_turn(
-                truncated,
-                resumable,
-                tokens,
-                &reasoning,
-                &content,
-                Some(exchange),
-            )
+            .persist_turn(truncated, resumable, tokens, &items, Some(exchange))
             .await?;
         self.announce_answer(prep, response_action_id.is_some());
         Ok(RoundOutcome::Final(prep.result(
-            content,
+            turn_items::message_text(&items),
             tokens,
             response_action_id,
             truncated,
@@ -11648,7 +11674,7 @@ impl Inner {
         // the space is refused as what it is — an answer this door cannot
         // continue — rather than as a participant resolution failing later.
         let db_conn = self.db_conn().await?;
-        let author = continuation_basis(&db_conn, &space_id, &tip)
+        let author = continuation_basis(&db_conn, &space_id, &tip, self.wire())
             .await?
             .ok_or_else(|| AppError::WrongPostKind {
                 message: "this answer cannot be continued".into(),
@@ -17499,24 +17525,36 @@ fn keyed_body(prep: &TurnPrep, body: &serde_json::Value) -> (crate::transport::B
     })
 }
 
-/// The answer a continuation extends, and how the request asks for it.
+/// The answer a continuation extends: the last items of its context, the last
+/// of them `incomplete`.
 #[derive(Debug)]
 struct Continuation {
-    /// Which field of the partial message the prompt ends inside.
+    /// Which text of the answer the prompt ends inside.
     field: ContinueField,
-    /// The target's reasoning and answer, exactly as persisted.
-    reasoning: String,
-    content: String,
+    /// Where the answer begins in the context's items.
+    from: usize,
 }
 
 impl Continuation {
-    /// The continued generation: what the target wrote, followed by what the
-    /// round that continued it returned.
-    fn extend(&self, reasoning: &str, content: &str) -> (String, String) {
-        (
-            format!("{}{reasoning}", self.reasoning),
-            format!("{}{content}", self.content),
-        )
+    /// Put `answer` after `items` as what the request continues, exactly as it
+    /// stands. One that stopped before any text goes on from an empty
+    /// reasoning.
+    fn push(items: &mut Vec<Item>, mut answer: Vec<Item>) -> Self {
+        if answer.is_empty() {
+            answer.push(Item::Reasoning {
+                content: String::new(),
+                status: None,
+                tokens: None,
+            });
+        }
+        turn_items::set_incomplete(&mut answer, true);
+        let field = match answer.last() {
+            Some(Item::Reasoning { .. }) => ContinueField::ReasoningContent,
+            _ => ContinueField::Content,
+        };
+        let from = items.len();
+        items.append(&mut answer);
+        Self { field, from }
     }
 }
 
@@ -17571,17 +17609,53 @@ struct RoundAnswer {
     /// The request it answers, as sent.
     request_body: serde_json::Value,
     record_id: Option<String>,
-    content: String,
-    /// Whether `content` is exactly what the model generated: the header strip
-    /// took nothing.
-    text_is_generated: bool,
-    reasoning: String,
+    /// The whole answer, in the order it was generated: what the request
+    /// continued, then what came. A header line the model wrote is taken out.
+    items: Vec<Item>,
+    /// Its calls, as they are run.
     tool_calls: Vec<ParsedToolCall>,
     tokens: RoundTokens,
-    finish_reason: Option<String>,
-    /// The engine's verdict on a `length` ending: whether the text can be
-    /// continued exactly.
-    continuable: Option<bool>,
+    /// It stopped at its ceiling.
+    truncated: bool,
+    /// The engine says it can be continued exactly, and `items` is what it
+    /// generated.
+    resumable: bool,
+    /// The whole answer as the engine gave it, where the engine says that
+    /// these items render to the tokens it generated.
+    returned: Option<Vec<Item>>,
+}
+
+impl RoundAnswer {
+    /// The answer to a request for items that went on from `begun`.
+    fn of_items(
+        request_body: serde_json::Value,
+        record_id: Option<String>,
+        answer: items_answer::ItemsAnswer,
+        begun: &[Item],
+    ) -> Self {
+        let items_answer::ItemsAnswer { mut items, ending } = answer;
+        let returned = ending.replays.then(|| items.clone());
+        // A continued message's first line is mid-answer, and is not judged.
+        let judged = !begun.iter().any(|i| matches!(i, Item::Message { .. }));
+        let stripped = judged && items_answer::strip_header(&mut items, 0);
+        turn_items::set_incomplete(&mut items, false);
+        let items: Vec<Item> = items.into_iter().map(turn_items::canonical_call).collect();
+        let usage = ending.usage;
+        Self {
+            request_body,
+            record_id,
+            tool_calls: items.iter().filter_map(ParsedToolCall::of_item).collect(),
+            items,
+            tokens: RoundTokens {
+                input: Some(i64::from(usage.input_tokens)),
+                output: Some(i64::from(usage.output_tokens)),
+                reasoning: Some(i64::from(usage.reasoning_tokens)),
+            },
+            truncated: ending.truncated,
+            resumable: ending.resumable && !stripped,
+            returned,
+        }
+    }
 }
 
 /// `usage.completion_tokens_details.reasoning_tokens`, where reported.
@@ -17712,12 +17786,16 @@ impl TurnToolOffer {
 /// continuation, taken from the request it extends
 /// ([`Inner::continued_context`]).
 struct TurnContext {
-    /// The OpenAI messages array. Built at preparation and
-    /// **grown in place** by the tool loop: each round appends the assistant
-    /// message carrying its `tool_calls` (verbatim) plus one `tool` message per
-    /// result. Every round's charge estimate and wire request read this one
-    /// array, so the hold always covers the bytes actually sent.
-    messages: Vec<serde_json::Value>,
+    /// The conversation, as items ([`turn_items`]). Built at preparation and
+    /// **grown in place** by the tool loop: each round appends what the model
+    /// wrote but its reasoning, then one output per call. Every round's charge
+    /// estimate and wire request read this one list, so the hold always covers
+    /// the bytes actually sent.
+    items: Vec<Item>,
+    /// The calls of this turn's own rounds as a backend that is not Eidola's
+    /// wrote them, its own members among them, by their item's index
+    /// ([`turn_items::chat_messages`]).
+    extensions: BTreeMap<usize, serde_json::Value>,
     /// The tool registry snapshot for this turn (see [`tools`]). Empty ⇒ the
     /// request body carries no `tools` field at all.
     tools: Arc<tools::ToolRegistry>,
@@ -17742,10 +17820,10 @@ struct TurnContext {
     action_ids: Vec<String>,
     /// The partial answer the turn's next request continues — a
     /// [`ResponseMode::Continue`] turn's target, or an answer this turn is
-    /// continuing by itself ([`TurnPrep::carry_answer`]) — which is the last
-    /// entry of `messages` while it is set. Taken by the round that answers it
-    /// ([`Continuation::extend`]): whatever that round writes is the continued
-    /// text, and a later round of the same turn is an ordinary one.
+    /// continuing by itself ([`TurnPrep::carry_answer`]) — which is the end of
+    /// `items` while it is set. Taken by the round that answers it
+    /// ([`Self::take_answer`]): what that round wrote holds the whole answer,
+    /// and a later round of the same turn is an ordinary one.
     continuation: Option<Continuation>,
     /// The references the turn machinery attached to this turn (see
     /// [`AttachedReference`]): validated and rendered into the context at
@@ -17757,6 +17835,27 @@ struct TurnContext {
     /// attached itself ([`TurnPrep::withdraw_turn_tools`]). `None` when it
     /// attached none, once they are withdrawn, and for a continuation.
     without_turn_tools: Option<WithoutTurnTools>,
+}
+
+impl TurnContext {
+    /// The answer the next request continues, as it is sent; empty where it
+    /// continues none.
+    fn begun(&self) -> &[Item] {
+        match &self.continuation {
+            Some(continuation) => &self.items[continuation.from..],
+            None => &[],
+        }
+    }
+
+    /// Take the answer the last request continued back out of the context.
+    fn take_answer(&mut self) -> Vec<Item> {
+        let Some(continuation) = self.continuation.take() else {
+            return Vec::new();
+        };
+        let mut answer = self.items.split_off(continuation.from);
+        turn_items::set_incomplete(&mut answer, false);
+        answer
+    }
 }
 
 /// A turn's request without the tools the turn attached itself. A consumer's
@@ -18727,10 +18826,13 @@ impl TurnPrep {
         // the "toolless" retry would still advertise (and hold for) the tools
         // the backend just refused.
         self.context.tool_schemas = self.context.tools.schemas();
-        if let Some(first) = self.context.messages.first_mut()
-            && first.get("role").and_then(|r| r.as_str()) == Some("system")
+        if let Some(
+            first @ Item::Message {
+                role: Role::System, ..
+            },
+        ) = self.context.items.first_mut()
         {
-            first["content"] = serde_json::Value::String(without.system);
+            *first = turn_items::message(Role::System, without.system);
         }
     }
 
@@ -18770,7 +18872,7 @@ impl TurnPrep {
     /// written ([`keyed_body`]), so this value — which is what the Record keeps
     /// — never holds one. Every other turn's body is exactly what it was before
     /// keys existed.
-    fn request_body(&self) -> serde_json::Value {
+    fn request_body(&self) -> Result<serde_json::Value, AppError> {
         // The Eidola server forces `include_usage` upstream regardless
         // (accurate refunds depend on it), so the remote request stays
         // minimal — but a local llama-server only reports usage when the
@@ -18791,17 +18893,27 @@ impl TurnPrep {
         include_usage: bool,
         max_completion_tokens: u32,
         declared: Option<eidola_common::engine_protocol::CachedPrefix>,
-    ) -> serde_json::Value {
-        let mut body = eidola_common::chat_completion_request_body(
-            &self.route.wire_model,
-            &self.context.messages,
-            max_completion_tokens,
-            &self.context.tool_schemas,
-            true,
-            include_usage,
-            self.cache_scope.as_ref().map(|_| CACHE_KEY_PLACEHOLDER),
-            self.context.continuation.as_ref().map(|c| c.field),
-        );
+    ) -> Result<serde_json::Value, AppError> {
+        let cache_key = self.cache_scope.as_ref().map(|_| CACHE_KEY_PLACEHOLDER);
+        let mut body = match self.route.wire {
+            Wire::Chat => eidola_common::chat_completion_request_body(
+                &self.route.wire_model,
+                &self.chat_messages()?,
+                max_completion_tokens,
+                &self.context.tool_schemas,
+                true,
+                include_usage,
+                cache_key,
+                self.context.continuation.as_ref().map(|c| c.field),
+            ),
+            Wire::Items => turn_items::request_body(
+                &self.route.wire_model,
+                &self.context.items,
+                max_completion_tokens,
+                &turn_items::flat_tools(&self.context.tool_schemas)?,
+                cache_key,
+            ),
+        };
         if let Some(prefix) = declared {
             prefix.insert_into(&mut body);
         }
@@ -18811,7 +18923,64 @@ impl TurnPrep {
         if let Some(seed) = self.responder.seed {
             body["seed"] = seed.into();
         }
-        body
+        Ok(body)
+    }
+
+    /// The context as the chat messages it groups into, or the refusal of what
+    /// a backend that is not Eidola's cannot be asked in them.
+    fn chat_messages(&self) -> Result<Vec<serde_json::Value>, AppError> {
+        if self.route.upstream.listed().is_none() {
+            turn_items::check_chat(&self.context.items)?;
+        }
+        Ok(turn_items::chat_messages(
+            &self.context.items,
+            &self.context.extensions,
+        ))
+    }
+
+    /// This round's prompt as the API it is asked through prices one that
+    /// declares nothing.
+    fn counted_prompt(
+        &self,
+        pricing: ChargePricing,
+    ) -> Result<eidola_common::pricing::Prompt, AppError> {
+        Ok(match self.route.wire {
+            Wire::Chat => {
+                pricing.counted_prompt(&self.chat_messages()?, &self.context.tool_schemas)
+            }
+            Wire::Items => pricing.prompt_of(items::prompt_tokens(
+                &self.context.items,
+                Some(&turn_items::flat_tools(&self.context.tool_schemas)?),
+            )),
+        })
+    }
+
+    /// Whether the model's format, as this request sets it, renders an answer
+    /// followed by `follows` as it was generated.
+    fn keeps_answer(&self, follows: eidola_common::prompt_rules::Follows) -> bool {
+        use eidola_common::prompt_rules::{self, Thinking, Thinks};
+        let Some(format) = self.route.prompt_format() else {
+            return false;
+        };
+        let effort = self
+            .sent_reasoning_effort()
+            .and_then(|e| e.as_str().and_then(ReasoningEffort::parse));
+        let thinking = Thinking {
+            enable_thinking: None,
+            reasoning_effort: effort,
+            continuation: self.context.continuation.as_ref().map(|c| c.field),
+        };
+        // What it thinks by is only asked where it would change the answer.
+        let Ok(thinks) = prompt_rules::thinking(format, thinking) else {
+            return false;
+        };
+        let thinks = thinks.unwrap_or_else(|| prompt_rules::default_thinking(format));
+        prompt_rules::keeps_answer(
+            format,
+            thinks != Thinks::Off,
+            !self.context.tool_schemas.is_empty(),
+            follows,
+        )
     }
 
     /// The `reasoning_effort` this round's request carries: the turn's
@@ -18889,16 +19058,27 @@ impl TurnPrep {
         // Bounded by the model's window, so the gateway's own check of the
         // declared limit against the window never refuses it.
         let effort = self.sent_reasoning_effort();
-        let prefix = prefix_cache::declaration(
-            &point,
-            prefix_cache::PromptSettings {
-                enable_thinking: None,
-                reasoning_effort: effort.as_ref(),
-            },
-            &self.context.tool_schemas,
-            &self.context.messages,
-            self.route.context_length(),
-        )?;
+        let settings = prefix_cache::PromptSettings {
+            enable_thinking: None,
+            reasoning_effort: effort.as_ref(),
+        };
+        let prefix = match self.route.wire {
+            Wire::Chat => prefix_cache::declaration(
+                &point,
+                settings,
+                &self.context.tool_schemas,
+                &self.chat_messages().ok()?,
+                self.route.context_length(),
+            ),
+            Wire::Items => prefix_cache::items_declaration(
+                &point,
+                settings,
+                &turn_items::tool_values(&self.context.tool_schemas).ok()?,
+                &self.context.items,
+                self.route.context_length(),
+                |follows| self.keeps_answer(follows),
+            ),
+        }?;
         let declared = pricing.hold(
             Prompt::Declared {
                 cached_tokens: u64::from(prefix.cached_tokens),
@@ -18907,7 +19087,7 @@ impl TurnPrep {
             self.hold.max_completion_tokens,
         );
         let counted = pricing.hold(
-            pricing.counted_prompt(&self.context.messages, &self.context.tool_schemas),
+            self.counted_prompt(pricing).ok()?,
             self.hold.max_completion_tokens,
         );
         (declared != 0 && declared < counted).then_some(prefix)
@@ -18917,37 +19097,98 @@ impl TurnPrep {
     /// engine under the key that carried it, **when it is an anchor**: a
     /// request that asked for a new assistant turn becomes the lineage's
     /// resume point ([`prefix_cache::ResumePoint`]), cleared instead when the
-    /// engine reported no prompt tokens. A request that continued an answer
-    /// (`continue_final_message`) is not an anchor and leaves the resume point
-    /// as it is, so every continuation of an answer, and the requests that
-    /// follow it, declare the request that began the answer. A no-op for a
+    /// engine reported no prompt tokens. A request that continued an answer is
+    /// not an anchor and leaves the anchor's prompt as it is, so every
+    /// continuation of an answer, and the requests that follow it, declare the
+    /// request that began the answer. A no-op for a
     /// request that carried no lineage key. Best-effort: a failed write costs
     /// the next request its declaration, never the turn.
-    async fn note_answered(&self, request_body: &serde_json::Value, prompt_tokens: Option<i64>) {
-        if self.cache_scope.is_none() || request_body.get("continue_final_message").is_some() {
+    ///
+    /// **Its answer is anchored with it** where the engine gave `returned`,
+    /// the whole answer as items that render to what it generated; a request
+    /// that continued the anchor's own answer extends it so, for what it
+    /// continued is then the front of `returned`.
+    async fn note_answered(
+        &self,
+        request_body: &serde_json::Value,
+        tokens: RoundTokens,
+        returned: Option<&[Item]>,
+    ) {
+        if self.cache_scope.is_none() {
             return;
         }
         let Some(identity) = *self.claimed_key.lock().expect("claimed key lock poisoned") else {
             return;
         };
-        let empty = Vec::new();
-        let messages = request_body
-            .get("messages")
-            .and_then(|m| m.as_array())
-            .unwrap_or(&empty);
-        let tools = request_body
-            .get("tools")
-            .and_then(|t| t.as_array())
-            .unwrap_or(&empty);
-        let point = prompt_tokens.map(|prompt_tokens| prefix_cache::ResumePoint {
-            prompt_digest: prefix_cache::prompt_digest(
-                prefix_cache::PromptSettings::of(request_body),
-                tools,
-                messages,
-            ),
-            message_count: messages.len() as i64,
-            prompt_tokens,
-        });
+        let wire = self.route.wire;
+        let list = |member: &str| {
+            request_body
+                .get(member)
+                .and_then(|m| m.as_array())
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+        };
+        let sent = match wire {
+            Wire::Chat => list("messages"),
+            Wire::Items => list("input"),
+        };
+        let prompt_digest = |prompt| {
+            let settings = prefix_cache::PromptSettings::of(request_body);
+            prefix_cache::prompt_digest(wire, settings, list("tools"), prompt)
+        };
+        let answer = |tokens: i64| {
+            let items = returned.filter(|items| !items.is_empty() && tokens >= 0)?;
+            Some(prefix_cache::ResumeAnswer {
+                digest: prefix_cache::answer_digest(items),
+                items: items.len() as i64,
+                tokens,
+            })
+        };
+        let point = match &self.context.continuation {
+            None => tokens.input.map(|prompt_tokens| prefix_cache::ResumePoint {
+                prompt_digest: prompt_digest(sent),
+                message_count: sent.len() as i64,
+                prompt_tokens,
+                answer: tokens.output.and_then(answer),
+            }),
+            Some(continuation) => {
+                if returned.is_none() {
+                    return;
+                }
+                let stored = match db::prefix_cache_resume(
+                    &self.db_conn,
+                    &self.space_id,
+                    &self.responder.participant_id,
+                )
+                .await
+                {
+                    Ok(stored) => stored,
+                    Err(e) => {
+                        eprintln!("warning: a lineage's cache resume point could not be read: {e}");
+                        return;
+                    }
+                };
+                // Only the anchor this answer began from: the same key's, and
+                // the prompt this request repeats before the answer.
+                let Some((_, of, Some(mut point))) = stored else {
+                    return;
+                };
+                let Some(prompt) = sent.get(..continuation.from) else {
+                    return;
+                };
+                if of != identity
+                    || point.message_count != prompt.len() as i64
+                    || point.prompt_digest != prompt_digest(prompt)
+                {
+                    return;
+                }
+                let (Some(input), Some(output)) = (tokens.input, tokens.output) else {
+                    return;
+                };
+                point.answer = answer(input.saturating_add(output) - point.prompt_tokens);
+                Some(point)
+            }
+        };
         if let Err(e) = db::record_prefix_resume(
             &self.db_conn,
             &self.space_id,
@@ -18991,22 +19232,6 @@ impl TurnPrep {
             .continuation
             .as_ref()
             .is_some_and(|c| c.field == ContinueField::Content)
-    }
-
-    /// The text a round writes: its reasoning and answer, or — for the round
-    /// that answers a continuation — the continued answer, the target's text
-    /// followed by the round's. Taking the continuation is what makes it this
-    /// round's alone: its partial message leaves `messages` with it, so a tool
-    /// round that follows replays its call with this text as its narration, as
-    /// any tool round does, and the round after that is an ordinary request.
-    fn round_text(&mut self, reasoning: &str, content: &str) -> (String, String) {
-        match self.context.continuation.take() {
-            None => (reasoning.to_string(), content.to_string()),
-            Some(continuation) => {
-                self.context.messages.pop();
-                continuation.extend(reasoning, content)
-            }
-        }
     }
 
     /// How this turn's chat bodies are padded ([`Padding`]).
@@ -19063,36 +19288,16 @@ impl TurnPrep {
     /// Carry the answer so far into the request that continues it: this
     /// request's exchange is recorded (attached to the answer once it is
     /// written), its tokens, hold and output join the answer's, and the
-    /// whole answer so far becomes the final partial message of the next
-    /// request — the request that began the answer, which `messages` holds
-    /// again once [`Self::round_text`] has taken any earlier partial message,
-    /// continued in the field it stopped in.
-    async fn carry_answer(
-        &mut self,
-        exchange: Exchange,
-        tokens: RoundTokens,
-        reasoning: String,
-        content: String,
-    ) -> Result<(), AppError> {
+    /// whole answer so far becomes the last items of the next request: the
+    /// request that began the answer, which the context holds again once
+    /// [`TurnContext::take_answer`] has taken any earlier part of it.
+    fn carry_answer(&mut self, exchange: Exchange, tokens: RoundTokens, answer: Vec<Item>) {
         let generated = self.request_generated(tokens.output);
         self.answer.request_ids.extend(exchange.record_id);
         self.answer.tokens = self.answer.tokens.plus(tokens);
         self.answer.credits += self.hold.credits;
         self.answer.generated = self.answer.generated.saturating_add(generated);
-        let field = if content.is_empty() {
-            ContinueField::ReasoningContent
-        } else {
-            ContinueField::Content
-        };
-        self.context
-            .messages
-            .push(prefix_cache::continuation_message(&reasoning, &content));
-        self.context.continuation = Some(Continuation {
-            field,
-            reasoning,
-            content,
-        });
-        Ok(())
+        self.context.continuation = Some(Continuation::push(&mut self.context.items, answer));
     }
 
     /// Whether an answer is being carried into a continuation that has not
@@ -19383,19 +19588,14 @@ impl TurnPrep {
     /// chain collapses out of the rendered thread for free while staying fully
     /// resolvable in the Record.
     ///
-    /// Content blocks, in reading order: the round's `thinking` and `text`
-    /// output when the model produced any alongside its calls, then one
-    /// `tool_use` block per call (`tool_name` + `tool_call_id` + the call's
-    /// arguments text in `data`, [`canonical_arguments`]).
+    /// Content blocks: one per item of the round, in the order the model wrote
+    /// them ([`turn_items::to_block`]), its calls' arguments as they are run.
     /// One transaction, like every other multi-statement action writer (the
     /// `persist_turn` rationale): the intermediate states are then not
     /// something any reader — or a crash — can keep.
-    #[allow(clippy::too_many_arguments)]
     async fn persist_tool_call_action(
         &mut self,
-        calls: &[ParsedToolCall],
-        reasoning: &str,
-        content: &str,
+        items: &[Item],
         input_tokens: Option<i64>,
         output_tokens: Option<i64>,
         record_id: Option<String>,
@@ -19403,26 +19603,16 @@ impl TurnPrep {
         let conn = self.db_conn.clone();
         let id = db::write_tx(
             &conn,
-            self.persist_tool_call_action_body(
-                calls,
-                reasoning,
-                content,
-                input_tokens,
-                output_tokens,
-                record_id,
-            ),
+            self.persist_tool_call_action_body(items, input_tokens, output_tokens, record_id),
         )
         .await?;
         self.announce_moved_weights();
         Ok(id)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn persist_tool_call_action_body(
         &mut self,
-        calls: &[ParsedToolCall],
-        reasoning: &str,
-        content: &str,
+        items: &[Item],
         input_tokens: Option<i64>,
         output_tokens: Option<i64>,
         record_id: Option<String>,
@@ -19464,44 +19654,12 @@ impl TurnPrep {
             db::insert_action_antecedent(&self.db_conn, &action_id, ante, 0, "reply").await?;
         }
 
-        let mut ordinal: i64 = 0;
-        if !reasoning.is_empty() {
-            db::insert_text_content_block(
-                &self.db_conn,
-                &Uuid::now_v7().to_string(),
-                &action_id,
-                ordinal,
-                "thinking",
-                reasoning,
-            )
-            .await?;
-            ordinal += 1;
-        }
-        if !content.is_empty() {
-            db::insert_text_content_block(
-                &self.db_conn,
-                &Uuid::now_v7().to_string(),
-                &action_id,
-                ordinal,
-                "text",
-                content,
-            )
-            .await?;
-            ordinal += 1;
-        }
-        for call in calls {
-            db::insert_tool_use_content_block(
-                &self.db_conn,
-                &Uuid::now_v7().to_string(),
-                &action_id,
-                ordinal,
-                &call.name,
-                &call.id,
-                &call.arguments,
-            )
-            .await?;
-            ordinal += 1;
-        }
+        db::insert_item_blocks(
+            &self.db_conn,
+            &action_id,
+            &turn_items::written(items, false),
+        )
+        .await?;
 
         let mut request_ids = answer.request_ids;
         request_ids.extend(record_id);
@@ -19573,40 +19731,38 @@ impl TurnPrep {
         Ok(action_id)
     }
 
-    /// Replay the persisted public narration alongside the calls. Never
-    /// include the round's reasoning in the follow-up message.
+    /// Grow the context by one completed tool round: what the model wrote, in
+    /// its order and without its reasoning ([`turn_items::sent_back`]), then
+    /// one output per call.
     ///
-    /// Grow the in-flight messages array by one completed tool round: the
-    /// assistant message carrying the model's calls with canonical arguments,
-    /// followed by one `tool` message per result.
-    ///
-    /// The tool messages are deliberately **raw** — no `#<handle> · <label>`
+    /// The outputs are deliberately **raw** — no `#<handle> · <label>`
     /// header. Headers identify *posts* by their author; a tool result is
     /// neither a post nor authored by a participant, and a fake header would
-    /// invite the model to address it as one. The assistant message preserves
-    /// the provider's extra fields on plain routes. On an Eidola route,
-    /// the gateway accepts the call's fields only insofar
-    /// as its request type names them: the gateway refuses a member it does
-    /// not, so any other is dropped before the request is priced.
-    fn append_tool_round_messages(
+    /// invite the model to address it as one. A backend that is not Eidola's
+    /// is given its calls back with the members it put on them; Eidola's
+    /// refuse a member their request types do not name, and get none.
+    fn append_tool_round(
         &mut self,
+        round: &[Item],
         calls: &[ParsedToolCall],
-        narration: &str,
         outcomes: &[ToolOutcome],
     ) {
-        let mut assistant =
-            narrated_tool_call_message(calls.iter().map(|c| c.raw.clone()).collect(), narration);
-        if self.route.upstream.listed().is_some() {
-            let _ = eidola_common::chat_request::prune_message(
-                &mut assistant,
-                eidola_common::chat_request::UnknownMember::Drop,
-            );
+        let context = &mut self.context;
+        let own_members = self.route.upstream.listed().is_none();
+        let mut raw = calls.iter().map(|call| &call.raw);
+        for item in turn_items::sent_back(&turn_items::written(round, false)) {
+            if matches!(item, Item::FunctionCall { .. })
+                && let Some(raw) = raw.next()
+                && own_members
+            {
+                context.extensions.insert(context.items.len(), raw.clone());
+            }
+            context.items.push(item);
         }
-        self.context.messages.push(assistant);
         for outcome in outcomes {
-            self.context
-                .messages
-                .push(tool_result_message(&outcome.call_id, &outcome.content));
+            context
+                .items
+                .push(turn_items::call_output(&outcome.call_id, &outcome.content));
         }
     }
 
@@ -19722,20 +19878,18 @@ impl TurnPrep {
     /// Ordinary human quotes are not checked this way — those name a
     /// concrete generation. `None` means the generation was suppressed (the
     /// request is still in the Record); every other turn returns `Some`.
-    #[allow(clippy::too_many_arguments)]
     async fn persist_turn(
         &mut self,
         truncated: bool,
         resumable: bool,
         tokens: RoundTokens,
-        reasoning: &str,
-        content: &str,
+        items: &[Item],
         exchange: Option<Exchange>,
     ) -> Result<Option<String>, AppError> {
         let conn = self.db_conn.clone();
         let id = db::write_tx(
             &conn,
-            self.persist_turn_body(truncated, resumable, tokens, reasoning, content, exchange),
+            self.persist_turn_body(truncated, resumable, tokens, items, exchange),
         )
         .await?;
         self.announce_moved_weights();
@@ -19775,14 +19929,12 @@ impl TurnPrep {
         Ok(MechanicalReportGate::Proceed)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn persist_turn_body(
         &mut self,
         truncated: bool,
         resumable: bool,
         tokens: RoundTokens,
-        reasoning: &str,
-        content: &str,
+        items: &[Item],
         exchange: Option<Exchange>,
     ) -> Result<Option<String>, AppError> {
         match self.revalidate_mechanical_report().await? {
@@ -19916,33 +20068,13 @@ impl TurnPrep {
             .await?;
         }
 
-        // Content blocks, in reading order: the reasoning disclosure first
-        // (ordinal 0 when present), then the answer. Ordinals stay dense, so a
-        // turn with no reasoning writes exactly what it always did.
-        let mut ordinal: i64 = 0;
-        if !reasoning.is_empty() {
-            db::insert_text_content_block(
-                &self.db_conn,
-                &Uuid::now_v7().to_string(),
-                &inference_action_id,
-                ordinal,
-                "thinking",
-                reasoning,
-            )
-            .await?;
-            ordinal += 1;
-        }
-        if !content.is_empty() {
-            db::insert_text_content_block(
-                &self.db_conn,
-                &Uuid::now_v7().to_string(),
-                &inference_action_id,
-                ordinal,
-                "text",
-                content,
-            )
-            .await?;
-        }
+        // Content blocks: one per item, in the order they were generated.
+        db::insert_item_blocks(
+            &self.db_conn,
+            &inference_action_id,
+            &turn_items::written(items, truncated && resumable),
+        )
+        .await?;
 
         let mut request_ids = answer.request_ids;
         request_ids.extend(exchange.and_then(|exchange| exchange.record_id));
@@ -20127,8 +20259,47 @@ struct ParsedToolCall {
     /// the model's own object, its provider fields intact, with
     /// `function.arguments` set to [`Self::arguments`], `type` defaulted to
     /// `function` and no `index` framing key. A reopened history rebuilds the
-    /// same canonical members from the `tool_use` block ([`trace_messages`]).
+    /// same canonical members from the `tool_use` block ([`trace_items`]).
+    /// `null` for a call that came as an item, which has no others.
     raw: serde_json::Value,
+}
+
+impl ParsedToolCall {
+    /// The call as an item of the round it is in.
+    fn item(&self) -> Item {
+        Item::FunctionCall {
+            call_id: self.id.clone(),
+            name: self.name.clone(),
+            arguments: self.arguments.clone(),
+            namespace: None,
+            tokens: None,
+        }
+    }
+
+    /// The call an item is, if it is one. A tool named within a namespace is
+    /// none of this app's, which offers none, and is looked up, and not found,
+    /// by both names.
+    fn of_item(item: &Item) -> Option<Self> {
+        let Item::FunctionCall {
+            call_id,
+            name,
+            arguments,
+            namespace,
+            ..
+        } = item
+        else {
+            return None;
+        };
+        Some(Self {
+            id: call_id.clone(),
+            name: match namespace {
+                Some(namespace) => format!("{namespace}.{name}"),
+                None => name.clone(),
+            },
+            arguments: arguments.clone(),
+            raw: serde_json::Value::Null,
+        })
+    }
 }
 
 /// The outcome of executing one [`ParsedToolCall`].
@@ -20808,10 +20979,15 @@ impl ChargePricing {
         messages: &[serde_json::Value],
         tool_schemas: &[serde_json::Value],
     ) -> eidola_common::pricing::Prompt {
-        eidola_common::pricing::Prompt::counted(
+        self.prompt_of(
             eidola_common::prompt_charge(messages, Some(tool_schemas)).chargeable_prompt_tokens(),
-            self.context_length,
         )
+    }
+
+    /// A prompt of `chargeable` tokens by the byte contract, within the model's
+    /// window.
+    fn prompt_of(&self, chargeable: u64) -> eidola_common::pricing::Prompt {
+        eidola_common::pricing::Prompt::counted(chargeable, self.context_length)
     }
 
     /// The complete per-token schedule, absent for flat or invalid prices.
@@ -20855,6 +21031,7 @@ impl ChargePricing {
 /// The hold in credits of one request over `messages` and `tool_schemas`
 /// that declares no cached prefix ([`ChargePricing::hold`] of its
 /// [`ChargePricing::counted_prompt`]). `0` when the model cannot be priced.
+#[cfg(test)]
 fn estimate_charge_credits(
     messages: &[serde_json::Value],
     tool_schemas: &[serde_json::Value],
@@ -22366,13 +22543,13 @@ struct ContinuationBasis {
     participant_id: String,
     /// The canonical model that wrote the generation.
     model: String,
-    /// The generation's own reasoning and answer.
-    thinking: String,
-    text: String,
-    /// The `messages` and `tools` of the request that produced the generation,
-    /// as sent — its partial message removed when that request was itself a
-    /// continuation.
-    messages: Vec<serde_json::Value>,
+    /// What the generation wrote, in order.
+    answer: Vec<Item>,
+    /// The `input` or `messages` of the request that produced the generation,
+    /// as sent — the answer it continued removed when that request was itself
+    /// a continuation.
+    prompt: Vec<Item>,
+    /// That request's `tools`, in the shape a registry gives them.
     tools: Vec<serde_json::Value>,
     /// The `reasoning_effort` that request carried, `None` where it carried
     /// none. A format may render the setting even on a continuation
@@ -22411,6 +22588,7 @@ async fn continuation_basis(
     conn: &turso::Connection,
     space_id: &str,
     action_id: &str,
+    wire: Wire,
 ) -> Result<Option<ContinuationBasis>, AppError> {
     let Some(source) = db::continuation_source(conn, action_id).await? else {
         return Ok(None);
@@ -22450,17 +22628,13 @@ async fn continuation_basis(
     let Ok(sent) = serde_json::from_slice::<serde_json::Value>(&body) else {
         return Ok(None);
     };
-    let Some(mut messages) = sent.get("messages").and_then(|m| m.as_array()).cloned() else {
+    let Some((prompt, tools)) = recorded_prompt(&sent, &source.items) else {
         return Ok(None);
     };
-    if sent.get("continue_final_message").is_some() {
-        messages.pop();
+    // An answer of items goes on from its last one, and there is one.
+    if wire == Wire::Items && source.items.is_empty() {
+        return Ok(None);
     }
-    let tools = sent
-        .get("tools")
-        .and_then(|t| t.as_array())
-        .cloned()
-        .unwrap_or_default();
     let Some(reasoning_effort) = recorded_reasoning_effort(&sent) else {
         return Ok(None);
     };
@@ -22468,13 +22642,46 @@ async fn continuation_basis(
     Ok(Some(ContinuationBasis {
         participant_id: source.participant_id,
         model,
-        thinking: source.thinking,
-        text: source.text,
-        messages,
+        answer: source.items,
+        prompt,
         tools,
         reasoning_effort,
         context_action_ids,
     }))
+}
+
+/// The prompt a recorded request was written to, without the answer it
+/// continued if it continued one, and its tools; `None` where a member is not
+/// as this client writes it.
+fn recorded_prompt(
+    sent: &serde_json::Value,
+    answer: &[Item],
+) -> Option<(Vec<Item>, Vec<serde_json::Value>)> {
+    let tools = sent
+        .get("tools")
+        .and_then(|t| t.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    match Wire::of_body(sent) {
+        Wire::Chat => {
+            let mut messages = sent.get("messages")?.as_array()?.as_slice();
+            if sent.get("continue_final_message").is_some() {
+                messages = messages.split_last()?.1;
+            }
+            Some((turn_items::from_chat(messages)?, tools.to_vec()))
+        }
+        Wire::Items => {
+            let mut items = Vec::<Item>::deserialize(sent.get("input")?).ok()?;
+            if items.last().is_some_and(turn_items::is_incomplete) {
+                items = turn_items::before_answer(items, answer)?;
+            }
+            let tools = tools
+                .iter()
+                .map(|tool| Some(items::Tool::new(tool.clone()).ok()?.to_chat()))
+                .collect::<Option<_>>()?;
+            Some((items, tools))
+        }
+    }
 }
 
 /// The `reasoning_effort` a recorded request body carried, `Some(None)` where
@@ -22942,7 +23149,7 @@ fn actions_to_messages(action_rows: &[db::SpaceActionRow]) -> Vec<SpaceMessage> 
 ///
 /// Each message is paired with the action id it renders: the turn path needs
 /// the key so a post's own trace rounds can be spliced in at the position they
-/// occurred (see [`trace_messages`]).
+/// occurred (see [`trace_items`]).
 fn actions_to_upstream_messages(
     action_rows: &[db::SpaceActionRow],
     responder_participant_id: &str,
@@ -23020,35 +23227,7 @@ fn render_messages(
     messages
 }
 
-/// The base message for a tool round. Some templates require explicit
-/// null content when the model only called tools.
-fn assistant_tool_call_message(calls: Vec<serde_json::Value>) -> serde_json::Value {
-    let mut assistant = serde_json::json!({"role": "assistant", "tool_calls": calls});
-    assistant["content"] = serde_json::Value::Null;
-    assistant
-}
-
-/// Both live and replayed rounds add the persisted public text in the same
-/// position. Private reasoning never enters this message.
-fn narrated_tool_call_message(calls: Vec<serde_json::Value>, narration: &str) -> serde_json::Value {
-    let mut assistant = assistant_tool_call_message(calls);
-    if !narration.is_empty() {
-        assistant["content"] = serde_json::Value::String(narration.to_owned());
-    }
-    assistant
-}
-
-/// One tool result's `tool` message — raw, with no `#<handle> · <label>`
-/// header: a tool result is neither a post nor authored by a participant.
-fn tool_result_message(call_id: &str, content: &str) -> serde_json::Value {
-    serde_json::json!({
-        "role": "tool",
-        "tool_call_id": call_id,
-        "content": content,
-    })
-}
-
-type TraceMessages = (Vec<serde_json::Value>, Vec<String>);
+type TraceItems = (Vec<Item>, Vec<String>);
 
 /// Load and render the responding participant's own prior tool-round traces
 /// across `own_inferences` (in spine order), keyed by the inference action id
@@ -23062,8 +23241,8 @@ async fn load_own_traces(
     conn: &turso::Connection,
     space_id: &str,
     own_inferences: &[String],
-) -> Result<std::collections::HashMap<String, TraceMessages>, AppError> {
-    let mut own_traces: std::collections::HashMap<String, TraceMessages> =
+) -> Result<std::collections::HashMap<String, TraceItems>, AppError> {
+    let mut own_traces: std::collections::HashMap<String, TraceItems> =
         std::collections::HashMap::new();
     if own_inferences.is_empty() || !db::space_has_trace_actions(conn, space_id).await? {
         return Ok(own_traces);
@@ -23073,7 +23252,7 @@ async fn load_own_traces(
     let mut seen_traces: std::collections::HashSet<String> = std::collections::HashSet::new();
     for inference_id in own_inferences {
         if let Some(blocks) = trace_blocks_by_inf.remove(inference_id) {
-            let (msgs, ids) = trace_messages(&blocks, &mut seen_traces);
+            let (msgs, ids) = trace_items(&blocks, &mut seen_traces);
             if !msgs.is_empty() {
                 own_traces.insert(inference_id.clone(), (msgs, ids));
             }
@@ -23083,31 +23262,34 @@ async fn load_own_traces(
 }
 
 /// Splice each post's own first-person trace rounds immediately ahead of the
-/// post they produced, returning the OpenAI `messages` array (starting with
-/// the system message) and the deduplicated ordered `context_action_ids`
+/// post they produced, returning the conversation's items (starting with the
+/// system message) and the deduplicated ordered `context_action_ids`
 /// recorded in `context_assembly_action`.
-fn assemble_context_messages(
+fn assemble_context_items(
     system_content: String,
     posts: &[(String, SpaceMessage)],
-    own_traces: &mut std::collections::HashMap<String, TraceMessages>,
-) -> (Vec<serde_json::Value>, Vec<String>) {
+    own_traces: &mut std::collections::HashMap<String, TraceItems>,
+) -> (Vec<Item>, Vec<String>) {
     let trace_msg_count: usize = own_traces.values().map(|(msgs, _)| msgs.len()).sum();
     let trace_id_count: usize = own_traces.values().map(|(_, ids)| ids.len()).sum();
-    let mut messages: Vec<serde_json::Value> =
-        Vec::with_capacity(posts.len() + trace_msg_count + 2);
+    let mut items: Vec<Item> = Vec::with_capacity(posts.len() + trace_msg_count + 2);
     let mut context_action_ids: Vec<String> = Vec::with_capacity(posts.len() + trace_id_count);
     let mut seen_context_ids: std::collections::HashSet<String> =
         std::collections::HashSet::with_capacity(posts.len() + trace_id_count);
-    messages.push(serde_json::json!({"role": "system", "content": system_content}));
+    items.push(turn_items::message(Role::System, system_content));
     for (action_id, m) in posts {
         if let Some((trace, trace_ids)) = own_traces.remove(action_id) {
-            messages.extend(trace);
+            items.extend(trace);
             for trace_id in trace_ids {
                 seen_context_ids.insert(trace_id.clone());
                 context_action_ids.push(trace_id);
             }
         }
-        messages.push(serde_json::json!({"role": m.role.as_str(), "content": m.content}));
+        items.push(match m.role {
+            PostRole::Assistant => turn_items::own_post(m.content.clone()),
+            // No post is rendered as an error for a model to read.
+            PostRole::User | PostRole::Error => turn_items::message(Role::User, m.content.clone()),
+        });
         // The assembly is keyed by action, so an id is recorded once even
         // if it somehow rendered twice (the position sequence is the
         // record's own ordering, not a message count).
@@ -23116,14 +23298,12 @@ fn assemble_context_messages(
             context_action_ids.push(action_id.clone());
         }
     }
-    (messages, context_action_ids)
+    (items, context_action_ids)
 }
 
-/// Render one turn's persisted tool rounds back into the wire shape the model
-/// produced them in: an `assistant` message carrying that round's `tool_calls`
-/// and its narration (`content: null` when it had none), then one `tool`
-/// message per result — byte-for-byte the arrangement
-/// [`TurnPrep::append_tool_round_messages`] built live.
+/// Read one turn's persisted tool rounds back as the items the model wrote,
+/// in its order and without its reasoning, then one output per call — item for
+/// item what [`TurnPrep::append_tool_round`] sent live.
 ///
 /// **First-person traces.** A trace is the private record of how a
 /// conclusion was reached, so only the responding participant's own rounds are
@@ -23146,67 +23326,35 @@ fn assemble_context_messages(
 /// records the traces it replayed as well as the ones it ran, so the first
 /// (chronologically earliest) inference that names a trace — the turn that
 /// produced it — is where the trace renders.
-fn trace_messages(
+fn trace_items(
     blocks: &[db::TraceBlockRow],
     seen: &mut std::collections::HashSet<String>,
-) -> (Vec<serde_json::Value>, Vec<String>) {
-    let mut messages = Vec::new();
+) -> TraceItems {
+    let mut items = Vec::new();
     let mut action_ids: Vec<String> = Vec::new();
-    let mut idx = 0;
-    while idx < blocks.len() {
-        let action_id = blocks[idx].action_id.as_str();
-        let end = blocks[idx..]
-            .iter()
-            .position(|b| b.action_id != action_id)
-            .map(|p| idx + p)
-            .unwrap_or(blocks.len());
-        let group = &blocks[idx..end];
-        idx = end;
-
-        if !seen.insert(action_id.to_string()) {
+    for group in blocks.chunk_by(|a, b| a.action_id == b.action_id) {
+        let first = &group[0];
+        if !seen.insert(first.action_id.clone()) {
             continue;
         }
-        match group[0].action_type {
-            ActionType::ToolCall => {
-                let calls: Vec<serde_json::Value> = group
-                    .iter()
-                    .filter(|b| b.block_type == "tool_use")
-                    .map(|b| {
-                        serde_json::json!({
-                            "id": b.tool_call_id.clone().unwrap_or_default(),
-                            "type": "function",
-                            "function": {
-                                "name": b.tool_name.clone().unwrap_or_default(),
-                                "arguments": canonical_argument_text(
-                                    b.data.as_deref().unwrap_or_default(),
-                                ),
-                            },
-                        })
-                    })
-                    .collect();
-                if calls.is_empty() {
-                    continue;
-                }
-                let narration: String = group
-                    .iter()
-                    .filter(|b| b.block_type == "text")
-                    .filter_map(|b| b.text_content.as_deref())
-                    .collect();
-                messages.push(narrated_tool_call_message(calls, &narration));
+        let round: Vec<db::ItemBlock> = group.iter().map(|b| b.block.clone()).collect();
+        let round = turn_items::from_blocks(&round);
+        match first.action_type {
+            ActionType::ToolCall
+                if round.iter().any(|i| matches!(i, Item::FunctionCall { .. })) =>
+            {
+                items.extend(turn_items::sent_back(&round));
             }
-            ActionType::ToolResult => {
-                for b in group.iter().filter(|b| b.block_type == "tool_result") {
-                    messages.push(tool_result_message(
-                        b.tool_call_id.as_deref().unwrap_or_default(),
-                        b.text_content.as_deref().unwrap_or_default(),
-                    ));
-                }
-            }
+            ActionType::ToolResult => items.extend(
+                round
+                    .into_iter()
+                    .filter(|i| matches!(i, Item::FunctionCallOutput { .. })),
+            ),
             _ => continue,
         }
-        action_ids.push(action_id.to_string());
+        action_ids.push(first.action_id.clone());
     }
-    (messages, action_ids)
+    (items, action_ids)
 }
 
 /// Assemble the flattened threaded-post render list from the raw space-tree
@@ -24964,25 +25112,10 @@ pub(crate) fn preflight_eidola_prompt(
     body: &serde_json::Value,
 ) -> Result<(), AppError> {
     use eidola_common::chat_request::{ChatCompletionRequest, check_subset};
-    use eidola_common::engine_protocol as protocol;
     use eidola_common::prompt_rules::{self, Conversation, Thinking};
 
     let refuse = |message: String| AppError::Config { message };
-
-    let bytes = serde_json::to_vec(body).expect("a JSON value serializes");
-    let (spend_bytes, spend_values) = eidola_spend_allowance();
-    if bytes.len().saturating_add(spend_bytes) > protocol::GATEWAY_MAX_REQUEST_BODY_BYTES {
-        return Err(refuse(format!(
-            "messages: the request is larger than this model's route accepts ({} MiB with its \
-             payment)",
-            protocol::GATEWAY_MAX_REQUEST_BODY_BYTES / (1024 * 1024)
-        )));
-    }
-    let shape = protocol::check_request_json(&bytes).map_err(|e| refuse(e.to_string()))?;
-    let values = shape.values.saturating_add(spend_values);
-    if values > protocol::MAX_REQUEST_JSON_VALUES {
-        return Err(refuse(protocol::JsonShapeError::TooManyValues.to_string()));
-    }
+    let (bytes, values) = preflight_size(body, "messages")?;
 
     // Never forward serde_json's error string, which can quote values from
     // the request.
@@ -25012,6 +25145,64 @@ pub(crate) fn preflight_eidola_prompt(
         format,
         Thinking {
             enable_thinking: request.enable_thinking,
+            reasoning_effort: request.reasoning_effort,
+            continuation: subset.continuation,
+        },
+    )
+    .map(|_| ())
+    .map_err(|r| refuse(r.to_string()))
+}
+
+/// The bounds every Eidola request body is read under, with the payment that
+/// goes onto it: the body's bytes and its JSON value count.
+fn preflight_size(body: &serde_json::Value, list: &str) -> Result<(Vec<u8>, usize), AppError> {
+    use eidola_common::engine_protocol as protocol;
+    let refuse = |message: String| AppError::Config { message };
+
+    let bytes = serde_json::to_vec(body).expect("a JSON value serializes");
+    let (spend_bytes, spend_values) = eidola_spend_allowance();
+    if bytes.len().saturating_add(spend_bytes) > protocol::GATEWAY_MAX_REQUEST_BODY_BYTES {
+        return Err(refuse(format!(
+            "{list}: the request is larger than this model's route accepts ({} MiB with its \
+             payment)",
+            protocol::GATEWAY_MAX_REQUEST_BODY_BYTES / (1024 * 1024)
+        )));
+    }
+    let shape = protocol::check_request_json(&bytes).map_err(|e| refuse(e.to_string()))?;
+    let values = shape.values.saturating_add(spend_values);
+    if values > protocol::MAX_REQUEST_JSON_VALUES {
+        return Err(refuse(protocol::JsonShapeError::TooManyValues.to_string()));
+    }
+    Ok((bytes, values))
+}
+
+/// [`preflight_eidola_prompt`] for a request for items: what the gateway
+/// refuses before it takes a spend
+/// (`eidola_common::items::{check, check_prompt}`).
+pub(crate) fn preflight_eidola_items(
+    format: eidola_common::prompt_rules::PromptFormat,
+    body: &serde_json::Value,
+) -> Result<(), AppError> {
+    use eidola_common::prompt_rules::{self, Thinking};
+
+    let refuse = |message: String| AppError::Config { message };
+    let (bytes, values) = preflight_size(body, "input")?;
+    let request: items::Request = serde_json::from_slice(&bytes).map_err(|_| {
+        refuse("the projected request does not match Eidola's request shape".into())
+    })?;
+    let subset =
+        items::check(&request, values).map_err(|r| refuse(format!("{}: {}", r.param, r.error)))?;
+    items::check_prompt(
+        format,
+        &request.input,
+        request.tools.as_deref(),
+        subset.continuation,
+    )
+    .map_err(|r| refuse(r.to_string()))?;
+    prompt_rules::thinking(
+        format,
+        Thinking {
+            enable_thinking: None,
             reasoning_effort: request.reasoning_effort,
             continuation: subset.continuation,
         },
@@ -28828,7 +29019,7 @@ mod tests {
         let verdict = |call: &serde_json::Value| {
             let messages = [
                 serde_json::json!({"role": "user", "content": "hi"}),
-                assistant_tool_call_message(vec![call.clone()]),
+                serde_json::json!({"role": "assistant", "content": null, "tool_calls": [call]}),
             ];
             check(
                 PromptFormat::Qwen35,
@@ -29068,13 +29259,15 @@ mod tests {
         let block = |id: &str, data: Option<&str>| db::TraceBlockRow {
             action_id: "a1".into(),
             action_type: ActionType::ToolCall,
-            block_type: "tool_use".into(),
-            tool_name: Some("echo".into()),
-            tool_call_id: Some(id.into()),
-            text_content: None,
-            data: data.map(str::to_string),
+            block: db::ItemBlock {
+                block_type: "tool_use".into(),
+                tool_name: Some("echo".into()),
+                tool_call_id: Some(id.into()),
+                data: data.map(str::to_string),
+                ..db::ItemBlock::default()
+            },
         };
-        let (messages, _) = trace_messages(
+        let (items, _) = trace_items(
             &[
                 block("c1", Some(r#"{"limit": 5}"#)),
                 block("c2", Some("")),
@@ -29083,6 +29276,7 @@ mod tests {
             ],
             &mut std::collections::HashSet::new(),
         );
+        let messages = turn_items::chat_messages(&items, &BTreeMap::new());
         let arguments: Vec<&str> = messages[0]["tool_calls"]
             .as_array()
             .unwrap()
@@ -29135,6 +29329,7 @@ mod tests {
                 tool_name: None,
                 tool_call_id: None,
                 data: None,
+                ..db::RawBlockRow::default()
             }],
         );
         row.turn_root = Some(turn_root.into());
@@ -29148,6 +29343,7 @@ mod tests {
             tool_name: Some(name.into()),
             tool_call_id: Some(call.into()),
             data: Some(args.into()),
+            ..db::RawBlockRow::default()
         }
     }
 
@@ -29158,6 +29354,7 @@ mod tests {
             tool_name: None,
             tool_call_id: Some(call.into()),
             data: None,
+            ..db::RawBlockRow::default()
         }
     }
 
@@ -29272,6 +29469,7 @@ mod tests {
             tool_name: None,
             tool_call_id: None,
             data: None,
+            ..db::RawBlockRow::default()
         }];
         let traces = assemble_post_traces(vec![row]);
         assert_eq!(traces[0].anchor_action_id, "post1-v2");
@@ -29892,13 +30090,13 @@ mod tests {
         assert!(ctx260_text.contains(REFERENCE_UNRESOLVED));
     }
 
-    /// Set-backed `assemble_context_messages` matches the naive `Vec::contains`
+    /// Set-backed `assemble_context_items` matches the naive `Vec::contains`
     /// ordering/dedup semantics on duplicate post ids, trace/post overlaps, and
     /// large 2,000-post threads.
     #[test]
-    fn assemble_context_messages_matches_naive_vec_contains_and_scales() {
+    fn assemble_context_items_matches_naive_vec_contains_and_scales() {
         let mut posts: Vec<(String, SpaceMessage)> = Vec::new();
-        let mut traces_a: std::collections::HashMap<String, TraceMessages> =
+        let mut traces_a: std::collections::HashMap<String, TraceItems> =
             std::collections::HashMap::new();
 
         for i in 0..2000usize {
@@ -29925,12 +30123,14 @@ mod tests {
                     aid,
                     (
                         vec![
-                            assistant_tool_call_message(vec![serde_json::json!({
-                                "id": format!("c-{i}"),
-                                "type": "function",
-                                "function": {"name": "echo", "arguments": "{}"}
-                            })]),
-                            tool_result_message(&format!("c-{i}"), "ok"),
+                            Item::FunctionCall {
+                                call_id: format!("c-{i}"),
+                                name: "echo".into(),
+                                arguments: "{}".into(),
+                                namespace: None,
+                                tokens: None,
+                            },
+                            turn_items::call_output(&format!("c-{i}"), "ok"),
                         ],
                         vec![tc, tr],
                     ),
@@ -29955,15 +30155,15 @@ mod tests {
         ));
 
         let mut traces_oracle = traces_a.clone();
-        let (actual_msgs, actual_ids) =
-            assemble_context_messages("sys".into(), &posts, &mut traces_a);
+        let (actual_msgs, actual_ids) = assemble_context_items("sys".into(), &posts, &mut traces_a);
 
         // Naive oracle using Vec::contains.
+        let chat = |items: &[Item]| turn_items::chat_messages(items, &BTreeMap::new());
         let mut expected_msgs = vec![serde_json::json!({"role": "system", "content": "sys"})];
         let mut expected_ids: Vec<String> = Vec::new();
         for (action_id, m) in &posts {
             if let Some((trace, trace_ids)) = traces_oracle.remove(action_id) {
-                expected_msgs.extend(trace);
+                expected_msgs.extend(chat(&trace));
                 expected_ids.extend(trace_ids);
             }
             expected_msgs.push(serde_json::json!({"role": m.role.as_str(), "content": m.content}));
@@ -29972,7 +30172,7 @@ mod tests {
             }
         }
 
-        assert_eq!(actual_msgs, expected_msgs);
+        assert_eq!(chat(&actual_msgs), expected_msgs);
         assert_eq!(actual_ids, expected_ids);
         // Verify neither duplicate id was appended a second time.
         assert_eq!(
@@ -30140,7 +30340,7 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for inf_id in &spine {
             let blocks = db::assembly_trace_blocks(&conn, inf_id).await.unwrap();
-            let (msgs, ids) = trace_messages(&blocks, &mut seen);
+            let (msgs, ids) = trace_items(&blocks, &mut seen);
             if !msgs.is_empty() {
                 expected.insert(inf_id.clone(), (msgs, ids));
             }

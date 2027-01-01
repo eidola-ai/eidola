@@ -92,6 +92,7 @@ Shared Rust core for GUI, CLI, and wasm32 mobile (no FFI).
 ```bash
 cargo test -p eidola-app-core --test chat_path
 EIDOLA_TEST_TRANSPORT=pipe cargo test -p eidola-app-core --test chat_path
+EIDOLA_TEST_WIRE=items cargo test -p eidola-app-core --test chat_path
 cargo test -p eidola-app-core --no-default-features
 cargo test -p eidola-app-core --test engine_direct
 cargo clippy -p eidola-app-core --target wasm32-unknown-unknown --no-default-features

@@ -1100,6 +1100,21 @@ CREATE TABLE content_block (
     tool_name       TEXT,
     tool_call_id    TEXT,
 
+    -- A turn's output item is one block. A message's place in its turn, as
+    -- its model gave it; NULL on everything else, and where none was given.
+    phase           TEXT CHECK (
+                        phase IS NULL OR (block_type = 'text'
+                            AND phase IN ('commentary', 'final_answer'))),
+    -- The namespace a call names its tool in.
+    tool_namespace  TEXT CHECK (
+                        tool_namespace IS NULL OR block_type = 'tool_use'),
+    -- How the model split this block's text into tokens
+    -- (eidola_common::items::TokenLengths), where its text alone does not
+    -- say. Of this text only: changing the text forgets them.
+    token_lengths   TEXT CHECK (
+                        token_lengths IS NULL
+                        OR block_type IN ('text', 'thinking', 'tool_use')),
+
     UNIQUE (action_id, ordinal),
 
     -- Per-type invariants
@@ -1134,6 +1149,13 @@ CREATE INDEX idx_content_block_tool
 
 CREATE INDEX idx_content_block_type
     ON content_block (block_type);
+
+CREATE TRIGGER content_block_forget_token_lengths
+AFTER UPDATE OF text_content, data ON content_block
+WHEN OLD.text_content IS NOT NEW.text_content OR OLD.data IS NOT NEW.data
+BEGIN
+    UPDATE content_block SET token_lengths = NULL WHERE id = NEW.id;
+END;
 
 -- ============================================================
 -- Draft: a reply the person is writing and has not posted.
@@ -1494,6 +1516,10 @@ CREATE TABLE prefix_cache_key (
                              OR length(resume_prompt_digest) = 32),
     resume_message_count     INTEGER,
     resume_prompt_tokens     INTEGER,
+    resume_answer_digest     BLOB CHECK (resume_answer_digest IS NULL
+                             OR length(resume_answer_digest) = 32),
+    resume_answer_items      INTEGER,
+    resume_answer_tokens     INTEGER,
 
     PRIMARY KEY (space_id, participant_id),
     CHECK ((resume_prompt_digest IS NULL) = (resume_message_count IS NULL)

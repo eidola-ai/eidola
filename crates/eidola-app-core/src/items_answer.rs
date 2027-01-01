@@ -1,0 +1,690 @@
+//! An answer read from the events of `/v1/responses`
+//! ([`eidola_common::items::events`]), held to the order they are written in.
+
+use eidola_common::items::events::{Event, IncompleteReason, StartedItem, Status, Usage};
+use eidola_common::items::{Content, Item, Role};
+use serde_json::Value;
+
+use crate::error::AppError;
+use crate::turn_items::{set_incomplete, set_tokens};
+use crate::whole_answer::AnswerHold;
+use crate::{LeadingHeaderFilter, strip_leading_header, tools};
+
+/// Text the caller is shown as it arrives.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Shown {
+    Content(String),
+    Reasoning(String),
+}
+
+/// How an answer ended.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Ending {
+    /// A length stopped it.
+    pub(crate) truncated: bool,
+    /// Its items can be sent back to go on from, and there are some.
+    pub(crate) resumable: bool,
+    /// Its items, sent back as they are, render to the tokens generated.
+    pub(crate) replays: bool,
+    pub(crate) usage: Usage,
+}
+
+/// An answer read to its end.
+#[derive(Debug)]
+pub(crate) struct ItemsAnswer {
+    /// The whole answer: what the request continued, and what came. As the
+    /// engine gave it, so it can be sent back; the last item is `incomplete`
+    /// where the answer is `resumable`.
+    pub(crate) items: Vec<Item>,
+    pub(crate) ending: Ending,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Stage {
+    Opening,
+    Between,
+    /// Item `next - 1` has started.
+    Within,
+    Done,
+}
+
+/// The reader of one answer.
+pub(crate) struct Reader {
+    /// The model asked for, as the request named it.
+    asked: String,
+    items: Vec<Item>,
+    /// Where output item 0 is, or goes, in `items`.
+    base: usize,
+    /// Whether output item 0 goes on with an item the request sent.
+    resumes: bool,
+    next: u32,
+    stage: Stage,
+    header: LeadingHeaderFilter,
+    hold: AnswerHold,
+    ending: Option<Ending>,
+    failure: Option<AppError>,
+}
+
+fn unusable(what: &str) -> AppError {
+    AppError::Network {
+        message: format!("the model's answer could not be read: {what}"),
+    }
+}
+
+/// The weights a model reference names: `tag@sha256:<hex>`, `sha256:<hex>`, or
+/// the bare hash a node goes by.
+fn weights(model: &str) -> Option<&str> {
+    let last = model.rsplit('@').next()?;
+    let hash = last
+        .strip_prefix(eidola_common::model_reference::DIGEST_PREFIX)
+        .unwrap_or(last);
+    eidola_common::model_reference::is_digest_hex(hash).then_some(hash)
+}
+
+/// Whether an answer from `model` is one to a request for `asked`: the same
+/// weights, or the same name where the request named none.
+fn answers_for(asked: &str, model: &str) -> bool {
+    match weights(asked) {
+        Some(asked) => weights(model) == Some(asked),
+        None => model.split('@').next() == Some(asked),
+    }
+}
+
+impl Reader {
+    /// A reader of the answer to a request whose last items were `begun`, an
+    /// answer it continues; empty for a new one. `asked` is the `model` the
+    /// request named.
+    pub(crate) fn new(begun: &[Item], asked: &str, ceiling: usize) -> Self {
+        let mut items = begun.to_vec();
+        set_incomplete(&mut items, false);
+        // The first line is judged where the answer's first message starts.
+        let spoke = items.iter().any(|i| matches!(i, Item::Message { .. }));
+        Self {
+            asked: asked.to_string(),
+            base: items.len().saturating_sub(1),
+            resumes: !items.is_empty(),
+            items,
+            next: 0,
+            stage: Stage::Opening,
+            header: if spoke {
+                LeadingHeaderFilter::passing()
+            } else {
+                LeadingHeaderFilter::default()
+            },
+            hold: AnswerHold::under(ceiling),
+            ending: None,
+            failure: None,
+        }
+    }
+
+    /// Why the answer could not be read, where it could not. It comes before
+    /// whatever then stopped its stream.
+    pub(crate) fn failed(&mut self) -> Option<AppError> {
+        self.failure.take()
+    }
+
+    /// Whether the answer's text passed the ceiling.
+    pub(crate) fn past_ceiling(&self) -> bool {
+        self.hold.past_ceiling()
+    }
+
+    /// Read one event; what of it the caller is shown. Nothing is read past
+    /// the ceiling or a failure, and the stream goes on to its refunds.
+    pub(crate) fn read(&mut self, json: &Value) -> Option<Shown> {
+        if self.failure.is_some() || self.hold.past_ceiling() {
+            return None;
+        }
+        // The API's error object, which ends the answer unfinished.
+        json.get("type")?;
+        let read = match serde_json::from_value::<Event>(json.clone()) {
+            Ok(event) => self.take(event, json),
+            Err(_) => Err(unusable("it holds an event this app does not know")),
+        };
+        read.unwrap_or_else(|e| {
+            self.failure = Some(e);
+            None
+        })
+    }
+
+    fn take(&mut self, event: Event, json: &Value) -> Result<Option<Shown>, AppError> {
+        let order = || unusable("its events are out of order");
+        match event {
+            Event::Created { model, .. } => {
+                if self.stage != Stage::Opening {
+                    return Err(order());
+                }
+                if !answers_for(&self.asked, &model) {
+                    return Err(unusable("it came from another model than was asked"));
+                }
+                self.stage = Stage::Between;
+                Ok(None)
+            }
+            Event::ItemStarted { index, item } => {
+                if self.stage != Stage::Between || index != self.next {
+                    return Err(order());
+                }
+                if let Some(started) = json.get("item")
+                    && !self.hold.take(started)
+                {
+                    return Ok(None);
+                }
+                let next = self.next.checked_add(1).ok_or_else(order)?;
+                self.start(item, index)?;
+                self.next = next;
+                self.stage = Stage::Within;
+                Ok(None)
+            }
+            Event::ItemDelta { index, delta, .. } => {
+                if self.stage != Stage::Within || !self.is_last(index) {
+                    return Err(order());
+                }
+                if let Some(text) = json.get("delta")
+                    && !self.hold.take(text)
+                {
+                    return Ok(None);
+                }
+                Ok(match self.items.last_mut() {
+                    Some(Item::Message {
+                        content: Content::Text(text),
+                        ..
+                    }) => {
+                        text.push_str(&delta);
+                        Some(Shown::Content(self.header.feed(&delta)))
+                    }
+                    Some(Item::Reasoning { content, .. }) => {
+                        content.push_str(&delta);
+                        Some(Shown::Reasoning(delta))
+                    }
+                    Some(Item::FunctionCall { arguments, .. }) => {
+                        arguments.push_str(&delta);
+                        None
+                    }
+                    _ => return Err(order()),
+                }
+                .filter(|(Shown::Content(text) | Shown::Reasoning(text))| !text.is_empty()))
+            }
+            Event::ItemDone { index, phase: gave } => {
+                if self.stage != Stage::Within || !self.is_last(index) {
+                    return Err(order());
+                }
+                self.stage = Stage::Between;
+                let Some(Item::Message { phase, .. }) = self.items.last_mut() else {
+                    return Ok(None);
+                };
+                if gave.is_some() {
+                    *phase = gave;
+                }
+                // Only the first message's first line is judged.
+                let held = self.header.finish();
+                Ok((!held.is_empty()).then_some(Shown::Content(held)))
+            }
+            // Only a node says it, to a gateway; a direct engine's reader
+            // has no use for it.
+            Event::Usage { .. } => Ok(None),
+            Event::Done {
+                status,
+                reason,
+                usage,
+                continuable,
+                replay,
+            } => {
+                if self.stage != Stage::Between {
+                    return Err(order());
+                }
+                let truncated = match (status, reason) {
+                    (Status::Completed, None) => false,
+                    (
+                        Status::Incomplete,
+                        Some(IncompleteReason::MaxOutputTokens | IncompleteReason::Context),
+                    ) => true,
+                    _ => return Err(unusable("it does not say how it ended")),
+                };
+                self.stage = Stage::Done;
+                let given = self.next as usize;
+                if replay.as_ref().is_some_and(|r| r.tokens.len() != given) {
+                    return Err(unusable("its token lengths are not its items'"));
+                }
+                // Lengths of nothing say nothing of what a request went on from.
+                let replays = replay.is_some() && given > 0;
+                if given > 0 {
+                    let output = &mut self.items[self.base..];
+                    match replay {
+                        Some(replay) => {
+                            for (item, tokens) in output.iter_mut().zip(replay.tokens) {
+                                set_tokens(item, tokens);
+                            }
+                        }
+                        // What the lengths sent with it covered has grown.
+                        None if self.resumes => set_tokens(&mut output[0], None),
+                        None => {}
+                    }
+                }
+                let last = self.items.last();
+                let resumable = truncated
+                    && continuable == Some(true)
+                    && matches!(last, Some(Item::Message { .. } | Item::Reasoning { .. }));
+                set_incomplete(&mut self.items, resumable);
+                self.ending = Some(Ending {
+                    truncated,
+                    resumable,
+                    replays,
+                    usage,
+                });
+                Ok(None)
+            }
+            Event::Refund { .. } => Ok(None),
+        }
+    }
+
+    /// Whether `index` is the last item that started.
+    fn is_last(&self, index: u32) -> bool {
+        index.checked_add(1) == Some(self.next)
+    }
+
+    fn start(&mut self, started: StartedItem, index: u32) -> Result<(), AppError> {
+        if index == 0 && self.resumes {
+            return match (self.items.last(), started) {
+                (Some(Item::Message { .. }), StartedItem::Message)
+                | (Some(Item::Reasoning { .. }), StartedItem::Reasoning) => Ok(()),
+                _ => Err(unusable(
+                    "it does not go on from where the last one stopped",
+                )),
+            };
+        }
+        self.items.push(match started {
+            StartedItem::Message => Item::Message {
+                role: Role::Assistant,
+                content: Content::Text(String::new()),
+                phase: None,
+                status: None,
+                tokens: None,
+            },
+            StartedItem::Reasoning => Item::Reasoning {
+                content: String::new(),
+                status: None,
+                tokens: None,
+            },
+            StartedItem::FunctionCall {
+                call_id,
+                name,
+                namespace,
+            } => {
+                if call_id.is_empty() {
+                    return Err(AppError::ToolLoop {
+                        message: "the model returned a tool call with no `id`".into(),
+                    });
+                }
+                if name.is_empty() {
+                    return Err(AppError::ToolLoop {
+                        message: format!(
+                            "the model returned a tool call (`{call_id}`) with no function name"
+                        ),
+                    });
+                }
+                let calls = self
+                    .items
+                    .iter()
+                    .filter(|i| matches!(i, Item::FunctionCall { .. }))
+                    .count();
+                if calls == tools::MAX_CALLS_PER_ROUND {
+                    return Err(crate::too_many_tool_calls());
+                }
+                Item::FunctionCall {
+                    call_id,
+                    name,
+                    arguments: String::new(),
+                    namespace,
+                    tokens: None,
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// The answer, where the stream gave a whole one.
+    pub(crate) fn finish(self) -> Result<ItemsAnswer, AppError> {
+        if let Some(e) = self.failure {
+            return Err(e);
+        }
+        let ending = self
+            .ending
+            .ok_or_else(crate::whole_answer::stream_ended_unfinished)?;
+        Ok(ItemsAnswer {
+            items: self.items,
+            ending,
+        })
+    }
+}
+
+/// Take the header line a model wrote above its answer out of `items`'
+/// message at `first`, as it was taken out of what the caller was shown;
+/// whether there was one. The message's token lengths go with it.
+pub(crate) fn strip_header(items: &mut [Item], first: usize) -> bool {
+    let Some(item) = items
+        .iter_mut()
+        .skip(first)
+        .find(|i| matches!(i, Item::Message { .. }))
+    else {
+        return false;
+    };
+    let Item::Message {
+        content: Content::Text(text),
+        tokens,
+        ..
+    } = item
+    else {
+        return false;
+    };
+    let stripped = strip_leading_header(text);
+    if stripped.len() == text.len() {
+        return false;
+    }
+    *text = stripped.to_string();
+    *tokens = None;
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::turn_items;
+
+    const W: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+
+    fn created(model: &str) -> Value {
+        json!({"type": "response.created", "id": "r", "model": model,
+            "input_tokens": 9, "cached_tokens": 0})
+    }
+
+    fn started(index: u32, item: Value) -> Value {
+        json!({"type": "item.started", "index": index, "item": item})
+    }
+
+    fn delta(index: u32, text: &str) -> Value {
+        json!({"type": "item.delta", "index": index, "delta": text})
+    }
+
+    fn closed(index: u32) -> Value {
+        json!({"type": "item.done", "index": index})
+    }
+
+    fn done(more: Value) -> Value {
+        let mut done = json!({"type": "response.done", "status": "completed", "usage": {
+            "input_tokens": 9, "cached_tokens": 0, "output_tokens": 4, "reasoning_tokens": 0}});
+        for (name, value) in more.as_object().unwrap() {
+            done[name] = value.clone();
+        }
+        done
+    }
+
+    fn cut(continuable: bool) -> Value {
+        done(
+            json!({"status": "incomplete", "reason": "max_output_tokens",
+            "continuable": continuable}),
+        )
+    }
+
+    /// The items `events` come to after `begun`, and how they end.
+    fn read(begun: &[Item], events: &[Value]) -> Result<ItemsAnswer, String> {
+        let mut reader = Reader::new(begun, "m", 100_000);
+        for event in events {
+            reader.read(event);
+        }
+        reader.finish().map_err(|e| e.to_string())
+    }
+
+    fn message() -> Value {
+        json!({"type": "message"})
+    }
+
+    fn incomplete(mut item: Item) -> Item {
+        set_incomplete(std::slice::from_mut(&mut item), true);
+        item
+    }
+
+    #[test]
+    fn an_answer_is_held_to_the_model_asked() {
+        let other = W.replace('a', "b");
+        let tagged = format!("m@sha256:{W}");
+        for (asked, model, is) in [
+            (tagged.as_str(), tagged.as_str(), true),
+            (&tagged, &format!("sha256:{W}"), true),
+            (&tagged, &format!("m@sha256:{other}"), false),
+            (&tagged, "m", false),
+            (W, W, true),
+            (W, &other, false),
+            ("m", "m", true),
+            ("m", &tagged, true),
+            ("m", "n", false),
+            ("m", W, false),
+        ] {
+            assert_eq!(answers_for(asked, model), is, "{asked} by {model}");
+        }
+        let events = [created("n"), done(json!({}))];
+        assert!(read(&[], &events).unwrap_err().contains("another model"));
+    }
+
+    #[test]
+    fn events_are_read_in_the_order_they_are_written() {
+        let m = || created("m");
+        let whole = [
+            m(),
+            started(0, message()),
+            delta(0, "a"),
+            closed(0),
+            done(json!({})),
+        ];
+        assert_eq!(read(&[], &whole).unwrap().items.len(), 1);
+        for (what, events) in [
+            ("nothing opened it", whole[1..].to_vec()),
+            ("opened twice", vec![m(), m(), done(json!({}))]),
+            ("an item left open", [&whole[..3], &whole[4..]].concat()),
+            ("another index", vec![m(), started(1, message())]),
+            (
+                "two open at once",
+                vec![m(), started(0, message()), started(1, message())],
+            ),
+            (
+                "text of an item that is not open",
+                vec![m(), started(0, message()), delta(1, "a")],
+            ),
+            (
+                "text after its item",
+                [&whole[..4], &[delta(0, "b")]].concat(),
+            ),
+            ("more after the end", [&whole[..], &whole[1..4]].concat()),
+            ("no end", whole[..4].to_vec()),
+            (
+                "no reason",
+                vec![m(), done(json!({"status": "incomplete"}))],
+            ),
+            (
+                "an event of another kind",
+                vec![m(), json!({"type": "image.done"}), done(json!({}))],
+            ),
+            (
+                "lengths of other items",
+                [
+                    &whole[..4],
+                    &[done(json!({"replay": {"tokens": [null, null]}}))],
+                ]
+                .concat(),
+            ),
+        ] {
+            let refused = read(&[], &events).expect_err(what);
+            assert!(
+                refused.contains("could not be read") || what == "no end",
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_continuation_grows_the_item_it_was_sent() {
+        let mut begun = turn_items::message(Role::Assistant, "The moon ");
+        set_tokens(
+            &mut begun,
+            eidola_common::items::TokenLengths::parse("BH".into()),
+        );
+        let begun = [incomplete(begun)];
+        let go_on = |last: Value| {
+            let events = [
+                created("m"),
+                started(0, message()),
+                delta(0, "pulls."),
+                closed(0),
+                last,
+            ];
+            read(&begun, &events).unwrap()
+        };
+        // Lengths are of the whole item, or none.
+        let whole = go_on(done(json!({"replay": {"tokens": ["BHG"]}})));
+        assert!(whole.ending.replays);
+        assert_eq!(said(&whole.items[0]), "The moon pulls.");
+        assert_eq!(whole.items[0].tokens().unwrap().as_str(), "BHG");
+        assert!(!turn_items::is_incomplete(&whole.items[0]));
+        let unsaid = go_on(done(json!({})));
+        assert!(unsaid.items[0].tokens().is_none() && !unsaid.ending.replays);
+        let again = go_on(cut(true));
+        assert!(again.ending.resumable && turn_items::is_incomplete(&again.items[0]));
+        // An answer that gives nothing more is what it was sent.
+        let nothing = read(&begun, &[created("m"), done(json!({}))]).unwrap();
+        assert_eq!(nothing.items[0].tokens(), begun[0].tokens());
+
+        let other = [created("m"), started(0, json!({"type": "reasoning"}))];
+        assert!(read(&begun, &other).unwrap_err().contains("go on"));
+    }
+
+    /// A `replay` gives a length for each item of the answer, so one of
+    /// another number is refused, where the answer has none too; and one of
+    /// nothing says nothing of the item a continuation was sent with.
+    #[test]
+    fn a_replay_is_of_the_items_that_came() {
+        let begun = [incomplete(turn_items::message(
+            Role::Assistant,
+            "The moon ",
+        ))];
+        let replay = |tokens: Value| done(json!({"replay": {"tokens": tokens}}));
+        for begun in [&[][..], &begun] {
+            let none = read(begun, &[created("m"), replay(json!([]))]).unwrap();
+            assert!(!none.ending.replays);
+            assert_eq!(none.items.len(), begun.len());
+            let of_one = read(begun, &[created("m"), replay(json!(["B"]))]);
+            assert!(of_one.unwrap_err().contains("token lengths"));
+        }
+    }
+
+    /// An index is the sender's number, and may be any.
+    #[test]
+    fn an_index_past_counting_is_out_of_order() {
+        for event in [delta(u32::MAX, "a"), closed(u32::MAX)] {
+            let events = [created("m"), started(0, message()), event];
+            assert!(read(&[], &events).unwrap_err().contains("out of order"));
+        }
+        let mut reader = Reader::new(&[], "m", 1_000);
+        reader.read(&created("m"));
+        reader.next = u32::MAX;
+        reader.read(&started(u32::MAX, message()));
+        assert!(
+            reader
+                .failed()
+                .unwrap()
+                .to_string()
+                .contains("out of order")
+        );
+    }
+
+    fn said(item: &Item) -> &str {
+        turn_items::said(item).unwrap()
+    }
+
+    #[test]
+    fn only_text_the_engine_can_go_on_from_is_resumable() {
+        let call = json!({"type": "function_call", "call_id": "c", "name": "n"});
+        for (item, continuable, resumable) in [
+            (message(), true, true),
+            (json!({"type": "reasoning"}), true, true),
+            (message(), false, false),
+            (call, true, false),
+        ] {
+            let events = [
+                created("m"),
+                started(0, item),
+                delta(0, "a"),
+                closed(0),
+                cut(continuable),
+            ];
+            let answer = read(&[], &events).unwrap();
+            assert!(answer.ending.truncated);
+            assert_eq!(answer.ending.resumable, resumable);
+            assert_eq!(turn_items::is_incomplete(&answer.items[0]), resumable);
+        }
+    }
+
+    #[test]
+    fn a_round_of_more_calls_than_run_is_refused() {
+        let calls = |n: usize| {
+            let mut events = vec![created("m")];
+            for i in 0..n {
+                let item =
+                    json!({"type": "function_call", "call_id": format!("c{i}"), "name": "n"});
+                events.extend([started(i as u32, item), closed(i as u32)]);
+            }
+            events.push(done(json!({})));
+            read(&[], &events)
+        };
+        assert!(calls(tools::MAX_CALLS_PER_ROUND).is_ok());
+        assert!(calls(tools::MAX_CALLS_PER_ROUND + 1).is_err());
+        for (id, name) in [("", "n"), ("c", "")] {
+            let item = json!({"type": "function_call", "call_id": id, "name": name});
+            assert!(read(&[], &[created("m"), started(0, item)]).is_err());
+        }
+    }
+
+    /// The header line a model copies is taken from its first message only,
+    /// from what is shown and what is kept alike, and that message's lengths
+    /// with it.
+    #[test]
+    fn a_copied_header_goes_from_the_first_message() {
+        let header = "#abcdefg · Gemma · 2026-01-02T03:04:05Z\n\n";
+        let events = [
+            created("m"),
+            started(0, message()),
+            delta(0, header),
+            delta(0, "Hi."),
+            closed(0),
+            started(1, message()),
+            delta(1, header),
+            closed(1),
+            done(json!({"replay": {"tokens": ["BC", "BD"]}})),
+        ];
+        let mut reader = Reader::new(&[], "m", 1_000);
+        let mut shown = String::new();
+        for event in &events {
+            if let Some(Shown::Content(text)) = reader.read(event) {
+                shown.push_str(&text);
+            }
+        }
+        let mut items = reader.finish().unwrap().items;
+        assert!(strip_header(&mut items, 0));
+        assert_eq!(said(&items[0]), "Hi.");
+        assert!(items[0].tokens().is_none() && items[1].tokens().is_some());
+        assert_eq!(shown, format!("Hi.{header}"));
+        assert!(!strip_header(&mut items, 0));
+    }
+
+    #[test]
+    fn nothing_is_kept_past_the_ceiling() {
+        let mut reader = Reader::new(&[], "m", 10);
+        for event in [
+            created("m"),
+            started(0, message()),
+            delta(0, &"a".repeat(64)),
+        ] {
+            assert_eq!(reader.read(&event), None);
+        }
+        assert!(reader.past_ceiling());
+    }
+}

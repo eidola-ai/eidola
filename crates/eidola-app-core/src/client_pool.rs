@@ -676,7 +676,8 @@ mod tests {
             "CREATE TABLE prefix_cache_key (space_id TEXT, participant_id TEXT, model TEXT, \
              trust_domain TEXT, generation INTEGER, key_bytes BLOB, created_at INTEGER, \
              last_used_at INTEGER, resume_prompt_digest BLOB, resume_message_count INTEGER, \
-             resume_prompt_tokens INTEGER)",
+             resume_prompt_tokens INTEGER, resume_answer_digest BLOB, \
+             resume_answer_items INTEGER, resume_answer_tokens INTEGER)",
             (),
         )
         .await
@@ -684,7 +685,7 @@ mod tests {
         let now = crate::now_ms();
         conn.execute(
             "INSERT INTO prefix_cache_key VALUES ('s', 'p', 'm', 'domain', 1, zeroblob(32), ?1, ?1, \
-             NULL, NULL, NULL)",
+             NULL, NULL, NULL, NULL, NULL, NULL)",
             [now],
         )
         .await

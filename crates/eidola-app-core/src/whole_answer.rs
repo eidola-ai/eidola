@@ -107,11 +107,24 @@ impl WholeAnswer {
     ///
     /// A non-2xx is an error document on either transport and is read whole,
     /// as a blocking body: its refunds, when it carries them, are in it.
+    #[cfg(any(test, feature = "desktop"))]
     pub(crate) async fn read(
         self,
         response: crate::transport::Response,
         ceiling: usize,
         backend_id: &str,
+    ) -> Result<Answer, Box<AnswerFailure>> {
+        self.read_by(response, ceiling, backend_id, None).await
+    }
+
+    /// [`Self::read`] for an answer `items` reads, where the request asked for
+    /// items: its body says what it said as a chat completion would.
+    pub(crate) async fn read_by(
+        self,
+        response: crate::transport::Response,
+        ceiling: usize,
+        backend_id: &str,
+        mut items: Option<crate::items_answer::Reader>,
     ) -> Result<Answer, Box<AnswerFailure>> {
         let status = response.status();
         // A padded backend writes a whole body at once, so its silence is
@@ -140,22 +153,58 @@ impl WholeAnswer {
         }
         let mut assembler = Assembler::under(ceiling);
         let envelope = peer_read::MAX_ASSEMBLED_STREAM_BYTES.max(ceiling);
-        let read = read_events(response, backend_id, envelope, self.strictness(), |event| {
-            assembler.push(event)
-        })
-        .await;
-        if let Some(error) = read.read_error {
+        let read =
+            read_events(
+                response,
+                backend_id,
+                envelope,
+                self.strictness(),
+                |event| match &mut items {
+                    Some(items) => {
+                        items.read(event);
+                    }
+                    None => assembler.push(event),
+                },
+            )
+            .await;
+        // An answer that could not be read failed there, whatever its stream
+        // came to after.
+        let unread = items.as_mut().and_then(crate::items_answer::Reader::failed);
+        if let Some(error) = unread.or(read.read_error) {
             return Err(Box::new(AnswerFailure {
                 error,
                 refund: read.refund,
             }));
         }
         // Read to its end all the same: the stream's refunds are at its end.
-        if assembler.hold.past_ceiling() {
+        if assembler.hold.past_ceiling()
+            || items
+                .as_ref()
+                .is_some_and(crate::items_answer::Reader::past_ceiling)
+        {
             return Err(Box::new(AnswerFailure {
                 error: peer_read::answer_past_ceiling(backend_id),
                 refund: read.refund,
             }));
+        }
+        if let Some(items) = items {
+            let answer = if read.finished {
+                items.finish()
+            } else {
+                Err(stream_ended_unfinished())
+            };
+            return match answer {
+                Ok(answer) => Ok(Answer {
+                    body: BoundedBody {
+                        bytes: items_body(&answer, read.refund).to_string().into_bytes(),
+                        over_ceiling: false,
+                    },
+                }),
+                Err(error) => Err(Box::new(AnswerFailure {
+                    error,
+                    refund: read.refund,
+                })),
+            };
         }
         if !read.finished && !assembler.finished() {
             return Err(Box::new(AnswerFailure {
@@ -179,6 +228,32 @@ impl WholeAnswer {
             },
         })
     }
+}
+
+/// What an answer of items said, as the chat completion a blocking caller
+/// reads, carrying `refunds`.
+fn items_body(answer: &crate::items_answer::ItemsAnswer, refunds: Option<Value>) -> Value {
+    let reason = if answer.ending.truncated {
+        "length"
+    } else {
+        "stop"
+    };
+    let mut body = serde_json::json!({
+        "object": "chat.completion",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": crate::turn_items::message_text(&answer.items),
+                "reasoning_content": crate::turn_items::reasoning_text(&answer.items),
+            },
+            "finish_reason": reason,
+        }],
+    });
+    if let Some(refunds) = refunds {
+        body[eidola_common::spend_credentials::REFUNDS_MEMBER] = refunds;
+    }
+    body
 }
 
 /// The failure a padded stream that stopped sending becomes.

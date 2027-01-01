@@ -1,0 +1,403 @@
+//! Turns on `/v1/responses`: what only items say. Everything the chat route
+//! does as well is held there by `chat_path.rs`, run with
+//! `EIDOLA_TEST_WIRE=items`.
+
+mod chat_harness;
+
+use std::sync::{Arc, Mutex};
+
+use chat_harness::items::Script;
+use chat_harness::{ChatBehavior, MODEL, MockConfig, MockServer, StreamEnd, with_account};
+use eidola_app_core::error::AppError;
+use eidola_app_core::{ActionType, AppCore, ChatResult, ChatStreamEvent};
+use serde_json::{Value, json};
+
+/// A tool that says what it was given, after doing something else.
+struct Lookup(Box<dyn Fn() + Send + Sync>);
+
+impl eidola_app_core::tools::Tool for Lookup {
+    fn name(&self) -> &str {
+        "lookup"
+    }
+    fn description(&self) -> &str {
+        "Look something up."
+    }
+    fn parameters(&self) -> Value {
+        json!({"type": "object", "properties": {"q": {"type": "string"}}})
+    }
+    fn call<'a>(&'a self, arguments: Value) -> eidola_app_core::tools::ToolFuture<'a> {
+        (self.0)();
+        Box::pin(async move { Ok(format!("found {}", arguments["q"])) })
+    }
+}
+
+fn answers(scripts: &[Script]) -> Arc<Mutex<std::collections::VecDeque<Script>>> {
+    Arc::new(Mutex::new(scripts.iter().cloned().collect()))
+}
+
+/// A core that asks for items, its account funded and [`Lookup`] registered.
+fn setup(config: MockConfig) -> (MockServer, AppCore, tempfile::TempDir) {
+    let (mock, core, dir) = chat_harness::core_for(config);
+    core.test_ask_for_items();
+    with_account(&core);
+    core.register_tool(Arc::new(Lookup(Box::new(|| ()))))
+        .unwrap();
+    (mock, core, dir)
+}
+
+/// On a thread with the stack a whole turn's future takes in a debug build.
+fn run(f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap_or_else(|e| std::panic::resume_unwind(e));
+}
+
+/// A turn, and what its caller was shown of the answer.
+fn turn(core: &AppCore, prompt: &str, space: Option<&str>) -> Result<ChatResult, AppError> {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+    let space = space.map(str::to_string);
+    core.runtime()
+        .block_on(core.chat_stream(prompt.into(), MODEL.into(), space, tx))
+}
+
+fn text(content: &str) -> Value {
+    json!({"type": "message", "content": content})
+}
+
+fn reasoning(content: &str) -> Value {
+    json!({"type": "reasoning", "content": content})
+}
+
+fn call(id: &str, arguments: &str) -> Value {
+    json!({"type": "function_call", "call_id": id, "name": "lookup", "arguments": arguments})
+}
+
+fn with(mut item: Value, member: &str, value: &str) -> Value {
+    item[member] = json!(value);
+    item
+}
+
+fn output(id: &str, output: &str) -> Value {
+    json!({"type": "function_call_output", "call_id": id, "output": output})
+}
+
+/// An answer's item as a request lists it.
+fn sent(item: &Value) -> Value {
+    let mut item = item.clone();
+    if item["type"] == "message" {
+        item["role"] = json!("assistant");
+    }
+    item
+}
+
+/// What a space's actions of `kind` hold.
+fn stored(core: &AppCore, space: &str, kind: ActionType) -> Vec<eidola_app_core::db::RawBlockRow> {
+    let actions = core
+        .runtime()
+        .block_on(core.test_space_actions(space.into()));
+    let actions = actions.unwrap().into_iter();
+    actions
+        .filter(|a| a.action_type == kind)
+        .flat_map(|a| a.blocks)
+        .collect()
+}
+
+/// **An interleaved turn is stored, read back and sent again item for item**:
+/// what follows it in the same turn, in a later one, and after a restart is
+/// the same items in the same order, each message its own, with its phase.
+#[test]
+fn an_interleaved_turn_is_sent_back_item_for_item() {
+    run(|| {
+        let round = [
+            reasoning("Two sources."),
+            with(text("First the almanac."), "phase", "commentary"),
+            call("c1", "{\"q\": \"almanac\" }"),
+            reasoning("Now the other."),
+            with(text("Then the buoys."), "phase", "commentary"),
+            with(call("c2", "{\"q\":\"buoys\"}"), "namespace", "sea"),
+            text("Both asked."),
+        ];
+        let config = MockConfig {
+            chat: ChatBehavior::StreamingWithMetadataRefund,
+            items_script: answers(&[
+                Script {
+                    items: round.to_vec(),
+                    output_tokens: 90,
+                    cut: false,
+                },
+                Script {
+                    items: vec![
+                        reasoning("They agree."),
+                        with(text("High at noon."), "phase", "final_answer"),
+                    ],
+                    output_tokens: 20,
+                    cut: false,
+                },
+            ]),
+            ..MockConfig::default()
+        };
+        // An upstream that outlives the core.
+        let upstream = tokio::runtime::Runtime::new().unwrap();
+        let mock = upstream.block_on(chat_harness::start(config.clone()));
+        let (_, core, dir) = setup(config);
+        let moved = core.set_base_url("eidola", mock.base_url.clone());
+        core.runtime().block_on(moved).unwrap();
+        let first = turn(&core, "When is high tide?", None).unwrap();
+        assert_eq!(first.content, "High at noon.");
+        let space = first.space_id;
+
+        let kept: Vec<Value> = round
+            .iter()
+            .filter(|i| i["type"] != "reasoning")
+            .map(sent)
+            .chain([
+                output("c1", "found \"almanac\""),
+                // No tool is registered in a namespace.
+                output(
+                    "c2",
+                    "error: unknown tool `sea.lookup` — available tools: lookup",
+                ),
+            ])
+            .collect();
+        let bodies = mock.items_bodies();
+        assert_eq!(bodies.len(), 2);
+        let live = bodies[1]["input"].as_array().unwrap();
+        let prompt = bodies[0]["input"].as_array().unwrap();
+        assert_eq!(live[..prompt.len()], prompt[..]);
+        assert_eq!(live[prompt.len()..], kept[..]);
+
+        // Everything it said is kept, in order.
+        let member = |item: &Value, name: &str| item.get(name)?.as_str().map(str::to_string);
+        let blocks = stored(&core, &space, ActionType::ToolCall);
+        assert_eq!(blocks.len(), round.len());
+        for (block, item) in blocks.iter().zip(&round) {
+            assert_eq!(block.text_content, member(item, "content"));
+            assert_eq!(block.phase, member(item, "phase"));
+            assert_eq!(block.data, member(item, "arguments"));
+            assert_eq!(block.tool_namespace, member(item, "namespace"));
+        }
+        let answer = stored(&core, &space, ActionType::Inference);
+        assert_eq!(answer.len(), 2);
+        assert_eq!(answer[0].text_content.as_deref(), Some("They agree."));
+        assert_eq!(answer[1].phase.as_deref(), Some("final_answer"));
+
+        turn(&core, "And low?", Some(&space)).unwrap();
+        drop(core);
+        let core = chat_harness::reopen_core(&dir, &mock.base_url);
+        core.test_ask_for_items();
+        core.register_tool(Arc::new(Lookup(Box::new(|| ()))))
+            .unwrap();
+        turn(&core, "And tomorrow?", Some(&space)).unwrap();
+        let bodies = mock.items_bodies();
+        assert_eq!(bodies.len(), 4);
+        for body in &bodies[2..] {
+            let input = body["input"].as_array().unwrap();
+            assert_eq!(input[..live.len()], live[..]);
+        }
+        assert_eq!(mock.contract_refusals(), Vec::<String>::new());
+        assert_eq!(mock.hold_mismatches(), 0);
+    });
+}
+
+/// A tool round of `items` with its `tokens`, then its answer.
+fn round_then_answer(items: &[Value]) -> Vec<Script> {
+    vec![
+        Script {
+            items: items.to_vec(),
+            output_tokens: 1_300,
+            cut: false,
+        },
+        Script {
+            items: vec![text("Done.")],
+            output_tokens: 3,
+            cut: false,
+        },
+    ]
+}
+
+fn declaring(format: Option<&'static str>, replays: bool, scripts: &[Script]) -> MockConfig {
+    MockConfig {
+        chat: ChatBehavior::StreamingWithMetadataRefund,
+        declared_prompt_cache: Some(chat_harness::supported_prompt_cache()),
+        cached_prompt_price: Some((1, 4)),
+        engine_prompt_tokens: Some(0),
+        declared_architecture: format,
+        items_script: answers(scripts),
+        replays,
+        ..MockConfig::default()
+    }
+}
+
+/// How many tokens each request declared, and the requests.
+fn declared(mock: &MockServer) -> Vec<Option<u64>> {
+    mock.items_bodies()
+        .iter()
+        .map(|b| b.get("cached_prefix")?["cached_tokens"].as_u64())
+        .collect()
+}
+
+const MIMO: Option<&str> = Some("MimoV26Flash");
+
+/// Long enough to pass a few quanta, so that its own prefix can be declared.
+fn question() -> String {
+    "the tide rises and falls twice a day. ".repeat(120)
+}
+
+fn narrated() -> [Value; 2] {
+    [
+        with(text("Looking it up."), "tokens", "BBH"),
+        with(call("c1", "{\"q\":\"tide\"}"), "tokens", "CD"),
+    ]
+}
+
+/// **A declared prefix passes an answer only where its tokens are known to
+/// be the prompt's**: the engine said so (`replay`), its items are sent as
+/// they were given, and the model's format renders them as they were
+/// generated. Without any one of them the request declares the prompt before
+/// the answer, as a chat request does, and is answered.
+#[test]
+fn a_declared_prefix_passes_an_answer_on_three_conditions() {
+    let declares = |format, replays, items: &[Value]| {
+        let config = declaring(format, replays, &round_then_answer(items));
+        let (tx, rx) = std::sync::mpsc::channel();
+        run(move || {
+            let (mock, core, _dir) = setup(config);
+            let answer = turn(&core, &question(), None).unwrap();
+            assert_eq!(answer.content, "Done.");
+            assert_eq!(mock.declared_refusals(), 0);
+            assert_eq!(mock.declaration_mismatches(), 0);
+            assert_eq!(mock.hold_mismatches(), 0);
+            let bodies = mock.items_bodies();
+            assert_eq!(bodies.len(), 2);
+            tx.send((declared(&mock)[1].unwrap(), bodies.clone()))
+                .unwrap();
+            // Read from storage, the round is what it was live.
+            turn(&core, "And low?", Some(&answer.space_id)).unwrap();
+            let sent = |body: &Value| body["input"].as_array().unwrap().clone();
+            let (live, stored) = (sent(&bodies[1]), sent(&mock.items_bodies()[2]));
+            assert_eq!(stored[..live.len()], live[..]);
+        });
+        rx.recv().unwrap()
+    };
+    let (past, bodies) = declares(MIMO, true, &narrated());
+    // The lengths go back with the items they are of.
+    let input = bodies[1]["input"].as_array().unwrap();
+    let round = &input[input.len() - 3..input.len() - 1];
+    assert_eq!(round, narrated().iter().map(sent).collect::<Vec<_>>());
+
+    let (before, bodies) = declares(MIMO, false, &narrated());
+    assert!(
+        past >= before + 1_300 - 256,
+        "the round's 1,300 tokens are declared: {past} against {before}"
+    );
+    assert!(!bodies[1]["input"].to_string().contains("tokens"));
+
+    // Blank arguments are sent back as the empty object they ran as.
+    let edited = [narrated()[0].clone(), with(call("c1", ""), "tokens", "B")];
+    assert_eq!(declares(MIMO, true, &edited).0, before);
+    // A round that reasoned is sent back without its reasoning.
+    let reasoned = [&[reasoning("Hm.")][..], &narrated()].concat();
+    let (declared, bodies) = declares(MIMO, true, &reasoned);
+    assert_eq!(declared, before);
+    assert!(!bodies[1]["input"].to_string().contains("tokens"));
+    // A format the client does not know might drop something.
+    assert_eq!(declares(None, true, &narrated()).0, before);
+}
+
+/// **A refused declaration costs no more than it does today**: the turn
+/// goes on by one undeclared request, held at the whole prompt's price, and
+/// the refusal cost the request fee.
+#[test]
+fn a_refused_declaration_past_an_answer_falls_back() {
+    run(|| {
+        let scripts = round_then_answer(&narrated());
+        let (mock, core, _dir) = setup(declaring(MIMO, true, &scripts[..1]));
+        core.register_tool(Arc::new(Lookup(Box::new(mock.evictor()))))
+            .unwrap();
+        turn(&core, &question(), None).unwrap();
+        let declared = declared(&mock);
+        assert_eq!(declared.len(), 3);
+        assert!(declared[1].is_some());
+        assert_eq!(declared[2], None);
+        assert_eq!(mock.declared_refusals(), 1);
+
+        let bodies = mock.items_bodies();
+        assert_eq!(bodies[1]["input"], bodies[2]["input"]);
+        let charges = mock.chat_charges();
+        let whole = chat_harness::REQUEST_FEE
+            + u128::from(
+                chat_harness::items::prompt_tokens_of(&mock.chat_bodies()[2]).unwrap()
+                    + bodies[2]["max_output_tokens"].as_u64().unwrap(),
+            );
+        assert_eq!(charges[2], Some(whole));
+        assert!(charges[1].unwrap() < whole);
+        assert_eq!(mock.hold_mismatches(), 0);
+        let wallet = core.runtime().block_on(core.wallet_lifecycle("eidola"));
+        assert!(wallet.unwrap().iter().all(|c| c.state != "spending"));
+    });
+}
+
+/// **A continuation declares the answer it goes on from**, and the lengths
+/// kept are the whole answer's.
+#[test]
+fn a_continuation_declares_the_answer_it_goes_on_from() {
+    run(|| {
+        let begun = with(text("The moon "), "tokens", "BH");
+        let scripts = [
+            Script {
+                items: vec![begun.clone()],
+                output_tokens: 1_300,
+                cut: true,
+            },
+            Script {
+                items: vec![with(text("pulls."), "tokens", "BHG")],
+                output_tokens: 1,
+                cut: false,
+            },
+        ];
+        let mut config = declaring(MIMO, true, &scripts);
+        config.declared_max_output = Some(131_072);
+        config.context_length = Some(262_144);
+        let (mock, core, _dir) = setup(config);
+        let answer = turn(&core, &question(), None).unwrap();
+        assert_eq!(answer.content, "The moon pulls.");
+        let bodies = mock.items_bodies();
+        assert_eq!(bodies.len(), 2);
+        let last = bodies[1]["input"].as_array().unwrap().last().unwrap();
+        assert_eq!(*last, with(sent(&begun), "status", "incomplete"));
+        assert!(declared(&mock)[1].unwrap() > 1_300, "past the answer");
+        assert_eq!(mock.declaration_mismatches(), 0);
+        assert_eq!(mock.declared_refusals(), 0);
+        let blocks = stored(&core, &answer.space_id, ActionType::Inference);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].token_lengths.as_deref(), Some("BHG"));
+    });
+}
+
+/// **An answer from other weights than were asked is refused**, its text
+/// kept from the conversation and its charge settled, and that is the reason
+/// given however its stream then ends.
+#[test]
+fn an_answer_from_other_weights_is_refused() {
+    for end in [StreamEnd::Done, StreamEnd::Eof, StreamEnd::Abort] {
+        run(move || {
+            let (mock, core, _dir) = setup(MockConfig {
+                chat: ChatBehavior::StreamingMetadataThen(end),
+                answers_as: Some(
+                    "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                ),
+                ..MockConfig::default()
+            });
+            let err = turn(&core, "Hello", None).unwrap_err();
+            assert!(err.to_string().contains("another model"), "{end:?}: {err}");
+            assert_eq!(mock.items_bodies().len(), 1, "and is not asked again");
+            let spaces = core.runtime().block_on(core.list_spaces(false)).unwrap();
+            assert!(stored(&core, &spaces[0].id, ActionType::Inference).is_empty());
+            let wallet = core.runtime().block_on(core.wallet_lifecycle("eidola"));
+            assert!(wallet.unwrap().iter().all(|c| c.state != "spending"));
+        });
+    }
+}

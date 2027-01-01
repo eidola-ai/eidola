@@ -387,13 +387,12 @@ jobs:
           python3 -I .github/scripts/run-workspace-tests.py \
             --artifacts "$RUNNER_TEMP/cargo-units/test.json" "${args[@]}"
 
-      - name: Run the chat path over the host-socket transport
-        # The chat harness's cases again, with every request on the
+      - name: Run the chat path over the host-socket transport, and in items
+        # The chat harness's cases twice more: with every request on the
         # transport the mobile app uses (a host-dialed stream, HTTP/1.1 run
-        # in process) instead of reqwest: the `chat_path` executable the
-        # workspace test build made, from the listing above.
-        env:
-          EIDOLA_TEST_TRANSPORT: pipe
+        # in process) instead of reqwest, and with Eidola's routes asked for
+        # items instead of chat completions. Both run the `chat_path`
+        # executable the workspace test build made, from the listing above.
         run: |
           set -euo pipefail
           tests="$RUNNER_TEMP/chat-path-tests.tsv"
@@ -406,7 +405,8 @@ jobs:
           fi
           # Each executable runs from its package's directory, as cargo runs it.
           while IFS=$'\t' read -r dir executable; do
-            (cd "$dir" && "$executable" < /dev/null)
+            (cd "$dir" && EIDOLA_TEST_TRANSPORT=pipe "$executable" < /dev/null)
+            (cd "$dir" && EIDOLA_TEST_WIRE=items "$executable" < /dev/null)
           done < "$tests"
 
       - name: Test schema migrations, billing transactions, recovery and the load harness with PostgreSQL

@@ -217,7 +217,7 @@ fn a_turns_duration_covers_its_generation() {
             .expect("requests");
         let chats: Vec<_> = requests
             .iter()
-            .filter(|r| r.path == "/v1/chat/completions")
+            .filter(|r| r.path == chat_harness::items::path())
             .collect();
         assert_eq!(chats.len(), 1);
         let duration = chats[0].duration_ms.expect("a duration");
@@ -301,7 +301,7 @@ fn chat_persists_and_emits() {
                 ("GET", "/v1/keys", Some(200)),
                 ("POST", "/v1/account/credentials", Some(200)),
                 ("POST", "/v1/credentials/issue", Some(200)),
-                ("POST", "/v1/chat/completions", Some(200)),
+                ("POST", chat_harness::items::path(), Some(200)),
             ]
         );
         // The account's credential is kept as it was sent.
@@ -586,7 +586,7 @@ fn a_spend_travels_in_the_body_and_the_record_keeps_it() {
             .expect("requests");
         let row = requests
             .iter()
-            .find(|r| r.path == "/v1/chat/completions")
+            .find(|r| r.path == chat_harness::items::path())
             .expect("the chat request's row");
         let detail = request_detail(&core, &row.id);
         let recorded = String::from_utf8(detail.request_body.expect("a recorded body")).unwrap();
@@ -2802,7 +2802,7 @@ fn regenerate_replaces_answer_with_a_new_generation() {
         assert_eq!(
             requests
                 .iter()
-                .filter(|r| r.path == "/v1/chat/completions")
+                .filter(|r| r.path == chat_harness::items::path())
                 .count(),
             2,
             "two inference requests recorded"
@@ -5763,7 +5763,7 @@ fn non_2xx_emits_record_and_space_and_persists_request_row() {
             .expect("requests");
         let chats: Vec<_> = requests
             .iter()
-            .filter(|r| r.path == "/v1/chat/completions")
+            .filter(|r| r.path == chat_harness::items::path())
             .collect();
         assert_eq!(chats.len(), 1);
         assert_eq!(chats[0].response_status, Some(500));
@@ -5806,7 +5806,7 @@ fn streaming_non_2xx_emits_record_and_space() {
             .expect("requests");
         let chats: Vec<_> = requests
             .iter()
-            .filter(|r| r.path == "/v1/chat/completions")
+            .filter(|r| r.path == chat_harness::items::path())
             .collect();
         assert_eq!(chats.len(), 1);
         assert_eq!(chats[0].response_status, Some(503));
@@ -7516,7 +7516,7 @@ fn each_tool_round_acquires_its_own_hold() {
             .expect("requests");
         let chat_rows: Vec<_> = requests
             .iter()
-            .filter(|r| r.path == "/v1/chat/completions")
+            .filter(|r| r.path == chat_harness::items::path())
             .collect();
         assert_eq!(chat_rows.len(), 2, "one request row per round");
         let nonces: std::collections::HashSet<_> = chat_rows
@@ -7546,6 +7546,9 @@ fn each_tool_round_acquires_its_own_hold() {
 /// version; now it is the request-shaped adapter only, so the test measures
 /// what the server will actually charge rather than what a copy believes.
 fn contract_prompt_tokens(body: &serde_json::Value) -> u64 {
+    if let Some(tokens) = chat_harness::items::prompt_tokens_of(body) {
+        return tokens;
+    }
     let messages = body["messages"].as_array().expect("messages array");
     let tools = body
         .get("tools")
@@ -8082,6 +8085,9 @@ fn budget_exceeded_mid_loop_fails_with_the_first_round_persisted() {
 /// does not panic.
 #[test]
 fn structurally_malformed_tool_call_fails_the_turn_honestly() {
+    if chat_harness::items::by_default() {
+        return; // A chat chunk's own shape: items have no such thing to say.
+    }
     run(|| {
         let (mock, core, _dir) = setup(MockConfig {
             chat: ChatBehavior::ToolCallMalformed,
@@ -8118,7 +8124,7 @@ fn structurally_malformed_tool_call_fails_the_turn_honestly() {
         assert_eq!(
             requests
                 .iter()
-                .filter(|r| r.path == "/v1/chat/completions")
+                .filter(|r| r.path == chat_harness::items::path())
                 .count(),
             1,
             "the unusable round's raw exchange is recorded (attached to no action, \
@@ -8216,7 +8222,7 @@ fn a_round_past_the_tool_call_cap_runs_and_persists_nothing() {
                 assert_eq!(
                     requests
                         .iter()
-                        .filter(|r| r.path == "/v1/chat/completions")
+                        .filter(|r| r.path == chat_harness::items::path())
                         .count(),
                     1,
                     "the refused round's exchange is recorded"
@@ -8732,6 +8738,9 @@ fn a_post_after_a_trace_ending_turn_threads_under_the_last_post() {
 /// persisted as a successful (empty) answer.
 #[test]
 fn non_array_tool_calls_fails_the_turn_rather_than_answering_empty() {
+    if chat_harness::items::by_default() {
+        return; // A chat chunk's own shape: items have no such thing to say.
+    }
     run(|| {
         let (mock, core, _dir) = setup(MockConfig {
             chat: ChatBehavior::ToolCallsNotAnArray,
@@ -8774,6 +8783,9 @@ fn non_array_tool_calls_fails_the_turn_rather_than_answering_empty() {
 /// not an array takes the same exit as one whose entries are unusable.
 #[test]
 fn non_array_streamed_tool_calls_fails_the_turn() {
+    if chat_harness::items::by_default() {
+        return; // A chat chunk's own shape: items have no such thing to say.
+    }
     run(|| {
         let (mock, core, _dir) = setup(MockConfig {
             chat: ChatBehavior::ToolCallsNotAnArrayStreaming,
@@ -9005,6 +9017,9 @@ fn tool_blocks(core: &AppCore, space_id: &str) -> (Vec<(String, String)>, Vec<St
 /// as the live round did — in a request Qwen3.5's prompt format renders.
 #[test]
 fn object_arguments_run_with_their_members_live_and_from_history() {
+    if chat_harness::items::by_default() {
+        return; // A chat chunk's own shape: items have no such thing to say.
+    }
     run(move || {
         let (mock, core, _dir) = setup(MockConfig {
             chat: ChatBehavior::ToolCallStreamed(chat_harness::StreamScript::ObjectArguments),
@@ -9057,6 +9072,9 @@ fn object_arguments_run_with_their_members_live_and_from_history() {
 /// is told why, and the call is still persisted and replayed as what it sent.
 #[test]
 fn argument_less_and_non_object_arguments_are_read_intentionally() {
+    if chat_harness::items::by_default() {
+        return; // A chat chunk's own shape: items have no such thing to say.
+    }
     use chat_harness::ArgumentsForm;
     for (form, text, ran) in [
         (ArgumentsForm::Missing, "{}", true),
@@ -9137,6 +9155,9 @@ impl eidola_app_core::tools::Tool for RenamedCounter {
 /// arguments joined — not `call_1call_1` running `echoecho`.
 #[test]
 fn a_streamed_call_whose_metadata_is_restated_runs_once_as_sent() {
+    if chat_harness::items::by_default() {
+        return; // A chat chunk's own shape: items have no such thing to say.
+    }
     run(|| {
         let (mock, core, _dir) = setup(MockConfig {
             chat: ChatBehavior::ToolCallStreamed(chat_harness::StreamScript::RestatedMetadata),
@@ -9198,6 +9219,9 @@ fn calls_streamed_without_an_index_run_as_the_calls_they_are() {
 /// written but the post, the exchange in the Record, `Space` + `Record`.
 #[test]
 fn streamed_entries_that_cannot_be_told_apart_fail_before_any_call_runs() {
+    if chat_harness::items::by_default() {
+        return; // A chat chunk's own shape: items have no such thing to say.
+    }
     run(|| {
         let (mock, core, _dir) = setup(MockConfig {
             chat: ChatBehavior::ToolCallStreamed(chat_harness::StreamScript::AmbiguousIndices),
@@ -9229,7 +9253,7 @@ fn streamed_entries_that_cannot_be_told_apart_fail_before_any_call_runs() {
         assert_eq!(
             requests
                 .iter()
-                .filter(|r| r.path == "/v1/chat/completions")
+                .filter(|r| r.path == chat_harness::items::path())
                 .count(),
             1
         );
@@ -9745,7 +9769,7 @@ fn a_ceiling_exit_before_any_answer_is_written_and_marked() {
             .expect("requests");
         let chat_rows: Vec<_> = requests
             .iter()
-            .filter(|r| r.path == "/v1/chat/completions")
+            .filter(|r| r.path == chat_harness::items::path())
             .collect();
         assert_eq!(chat_rows.len(), 1, "the exchange is recorded");
         let detail = core
@@ -9757,7 +9781,10 @@ fn a_ceiling_exit_before_any_answer_is_written_and_marked() {
         let body = String::from_utf8(detail.response_body.expect("a recorded response body"))
             .expect("utf-8");
         assert!(
-            body.contains("\"finish_reason\":\"length\""),
+            body.contains(on_wire(
+                "\"finish_reason\":\"length\"",
+                "\"reason\":\"max_output_tokens\""
+            )),
             "the reason the turn ended is in the trail: {body}"
         );
 
@@ -10674,8 +10701,7 @@ fn a_continuation_is_held_over_what_it_sends() {
         // The harness's rates are 1 credit a prompt token and 1 a completion
         // token, so a hold is the contract's prompt tokens plus the ceiling.
         for (body, charge) in bodies.iter().zip(&charges) {
-            let messages = body["messages"].as_array().unwrap();
-            let prompt = eidola_common::prompt_charge(messages, None).chargeable_prompt_tokens();
+            let prompt = contract_prompt_tokens(body);
             let ceiling = body["max_completion_tokens"].as_u64().unwrap();
             assert_eq!(
                 *charge,
@@ -10938,7 +10964,9 @@ fn a_turn_reports_the_reasoning_its_upstream_counted() {
         let (result, _, _) = ladder_turn(&core, "No breakdown.");
         let result = result.expect("the turn");
         assert!(result.output_tokens.is_some());
-        assert_eq!(result.reasoning_tokens, None);
+        // Items always count it.
+        let none = chat_harness::items::by_default().then_some(0);
+        assert_eq!(result.reasoning_tokens, none);
     });
 }
 
@@ -12986,7 +13014,9 @@ fn completion_rows(core: &AppCore) -> Vec<eidola_app_core::RequestInfo> {
         .block_on(core.list_requests(50, 0))
         .expect("record")
         .into_iter()
-        .filter(|r| r.path == "/v1/chat/completions")
+        .filter(|r| {
+            ["/v1/chat/completions", chat_harness::items::path()].contains(&r.path.as_str())
+        })
         .collect()
 }
 
@@ -13127,7 +13157,7 @@ fn a_padded_stream_reads_exactly_as_an_unpadded_one() {
         "from the ",
         "stream.",
         "[DONE]",
-        "eidola.chat.completion.metadata",
+        on_wire("eidola.chat.completion.metadata", "response.refund"),
     ] {
         assert!(text.contains(piece), "{piece} is kept: {text}");
     }
@@ -14210,6 +14240,9 @@ fn a_model_without_a_declared_prefix_cache_is_sent_the_body_it_always_was() {
             for (sent, stream) in raw.iter().zip([true, true, true]) {
                 let parsed: serde_json::Value = serde_json::from_slice(sent).unwrap();
                 assert!(parsed.get("cache_key").is_none(), "{leaf:?}: {parsed}");
+                if chat_harness::items::by_default() {
+                    continue;
+                }
                 let include_usage = parsed
                     .get("stream_options")
                     .and_then(|o| o.get("include_usage"))
@@ -14627,7 +14660,7 @@ fn the_record_keeps_the_key() {
             .expect("requests");
         let completions: Vec<_> = rows
             .iter()
-            .filter(|r| r.path.ends_with("/chat/completions"))
+            .filter(|r| r.path == chat_harness::items::path())
             .collect();
         assert_eq!(completions.len(), 2);
         for row in completions {
@@ -19643,7 +19676,7 @@ fn chat_request_attestations(core: &AppCore) -> Vec<Option<String>> {
         .runtime()
         .block_on(core.list_requests(1000, 0))
         .expect("requests");
-    rows.retain(|r| r.path == "/v1/chat/completions");
+    rows.retain(|r| r.path == chat_harness::items::path());
     rows.reverse();
     rows.into_iter().map(|r| r.attestation_hash).collect()
 }
@@ -21340,6 +21373,15 @@ impl eidola_app_core::tools::Tool for StaticTool {
     }
 }
 
+/// What the wire the cores ask on calls something.
+fn on_wire(chat: &'static str, items: &'static str) -> &'static str {
+    if chat_harness::items::by_default() {
+        items
+    } else {
+        chat
+    }
+}
+
 /// On a known Eidola prompt format, invalid projected prompts (content,
 /// effective tools, assistant-ending turns) are refused before any local spend
 /// hold, issuance, or chat request —
@@ -21363,7 +21405,11 @@ fn a_known_prompt_format_refuses_invalid_prompts_before_any_spend_hold() {
                 .expect_err("image placeholder must be refused pre-spend")
         };
         assert!(matches!(err, AppError::Config { .. }), "{err:?}");
-        assert!(err.to_string().contains("messages[1].content"), "{err}");
+        assert!(
+            err.to_string()
+                .contains(on_wire("messages[1].content", "input[1].content")),
+            "{err}"
+        );
         assert!(
             !err.to_string().contains(secret),
             "refusal must not quote prompt text: {err}"
@@ -21444,7 +21490,10 @@ fn a_known_prompt_format_refuses_invalid_prompts_before_any_spend_hold() {
             .block_on(core.respond_stream_as(first.space_id.clone(), agent, own_post, tx))
             .expect_err("DeepSeek refuses assistant-ending conversation");
         assert!(matches!(err, AppError::Config { .. }), "{err:?}");
-        assert!(err.to_string().contains("messages"), "{err}");
+        assert!(
+            err.to_string().contains(on_wire("messages", "input")),
+            "{err}"
+        );
         assert_eq!(mock.chat_hits(), hits_before, "no completion sent");
         assert_eq!(mock.issuance_requests(), issuances_before);
         assert!(spending_credentials(&core).is_empty());
@@ -21608,7 +21657,10 @@ fn a_tool_round_refused_by_a_known_prompt_format_takes_no_second_hold_and_cleans
         };
         assert!(matches!(err, AppError::Config { .. }), "{err:?}");
         assert!(
-            err.to_string().contains("tool_calls[0].function.arguments"),
+            err.to_string().contains(on_wire(
+                "tool_calls[0].function.arguments",
+                "input[2].arguments"
+            )),
             "{err}"
         );
         assert!(
@@ -21710,7 +21762,11 @@ fn manual_continuation_is_refused_before_spending_when_the_catalog_now_identifie
             .block_on(core.continue_answer(cut_id.clone()))
             .expect_err("Qwen3.8 cannot continue a message");
         assert!(matches!(err, AppError::Config { .. }), "{err:?}");
-        assert!(err.to_string().contains("continue_final_message"), "{err}");
+        assert!(
+            err.to_string()
+                .contains(on_wire("continue_final_message", "input[3].status")),
+            "{err}"
+        );
         assert_eq!(mock.chat_hits(), hits_before);
         assert_eq!(mock.issuance_requests(), issuances_before);
         assert!(spending_credentials(&core).is_empty());
@@ -21725,7 +21781,11 @@ fn manual_continuation_is_refused_before_spending_when_the_catalog_now_identifie
             .block_on(core.continue_stream(cut_id, tx))
             .expect_err("streaming continuation refused before spend");
         assert!(matches!(err, AppError::Config { .. }), "{err:?}");
-        assert!(err.to_string().contains("continue_final_message"), "{err}");
+        assert!(
+            err.to_string()
+                .contains(on_wire("continue_final_message", "input[3].status")),
+            "{err}"
+        );
         assert!(delta_rx.try_recv().is_err(), "no deltas before preflight");
         assert_eq!(mock.chat_hits(), hits_before);
         assert!(spending_credentials(&core).is_empty());

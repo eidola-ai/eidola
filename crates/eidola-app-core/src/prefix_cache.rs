@@ -34,6 +34,10 @@
 use zeroize::Zeroizing;
 
 use eidola_common::engine_protocol::{CACHE_KEY_BYTES, CACHE_KEY_TEXT_LEN, encode_cache_key};
+use eidola_common::items::{self, Item};
+use eidola_common::prompt_rules::Follows;
+
+use crate::turn_items::{self, Wire};
 
 /// What a model's catalog row says about its engine's prefix cache, in the
 /// units the rotation rule compares: milliseconds of this client's clock.
@@ -231,11 +235,10 @@ pub(crate) struct KeyIdentity {
 /// (`eidola_common::engine_protocol::CachedPrefix`) instead of paying for
 /// their whole prompt again.
 ///
-/// Only an anchor's prompt is ever declared. A request that continued an
-/// answer is not an anchor and leaves the resume point as it is: it sent the
-/// answer back as text, and text does not always encode to the tokens the
-/// model sampled, so nothing past the anchor is known to be in the cache
-/// (`engine_protocol::declarable_cached_tokens`).
+/// An anchor's prompt is declared, and its answer only where the engine said
+/// the answer's items render to the tokens it sampled ([`ResumeAnswer`]):
+/// text does not always encode to them. A request that continued an answer is
+/// no anchor, and leaves the prompt as it is.
 ///
 /// Kept beside the key on its row and cleared whenever the key is replaced
 /// or forgotten, so a rotated, forgotten or re-minted key has nothing to
@@ -249,6 +252,34 @@ pub(crate) struct ResumePoint {
     pub message_count: i64,
     /// The prompt tokens the engine reported for it.
     pub prompt_tokens: i64,
+    /// What it was answered, where that can be declared too.
+    pub answer: Option<ResumeAnswer>,
+}
+
+/// An anchor's answer whose items the engine gave a `replay` for: sent back
+/// as they are, they render to the tokens generated after the anchor's prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResumeAnswer {
+    /// [`answer_digest`] of the items, with their token lengths and, where it
+    /// was cut off, its last one `incomplete`.
+    pub digest: [u8; 32],
+    /// How many there are.
+    pub items: i64,
+    /// The tokens after the anchor's prompt, to the answer's end.
+    pub tokens: i64,
+}
+
+/// The digest a [`ResumeAnswer`] compares items by.
+pub(crate) fn answer_digest(items: &[Item]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"eidola/prefix-cache/answer/v1");
+    for item in turn_items::values(items) {
+        let bytes = serde_json::to_vec(&item).expect("a JSON value serializes");
+        h.update((bytes.len() as u64).to_be_bytes());
+        h.update(&bytes);
+    }
+    h.finalize().into()
 }
 
 /// What a prompt renders from besides its `tools` and `messages`: the
@@ -277,14 +308,20 @@ impl<'a> PromptSettings<'a> {
 /// separated and length prefixed so no two prompts share one by moving a
 /// boundary, then each thinking setting it sets, tagged by a length no part
 /// can have. A request that sets none digests as its tools and messages alone.
+/// A request for items is digested under a name of its own, by its `tools` and
+/// `input`: no anchor of one API is another's.
 pub(crate) fn prompt_digest(
+    wire: Wire,
     settings: PromptSettings<'_>,
     tools: &[serde_json::Value],
     messages: &[serde_json::Value],
 ) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
-    h.update(b"eidola/prefix-cache/resume/v1");
+    h.update(match wire {
+        Wire::Chat => b"eidola/prefix-cache/resume/v1".as_slice(),
+        Wire::Items => b"eidola/prefix-cache/resume/items/v1",
+    });
     h.update((tools.len() as u64).to_be_bytes());
     for part in tools.iter().chain(messages) {
         let bytes = serde_json::to_vec(part).expect("a JSON value serializes");
@@ -303,17 +340,6 @@ pub(crate) fn prompt_digest(
         }
     }
     h.finalize().into()
-}
-
-/// The final message of a request that continues an answer: the answer's
-/// reasoning and text so far, as the partial assistant message the engine
-/// continues (`continue_final_message`).
-pub(crate) fn continuation_message(reasoning: &str, content: &str) -> serde_json::Value {
-    serde_json::json!({
-        "role": "assistant",
-        "reasoning_content": reasoning,
-        "content": content,
-    })
 }
 
 /// The cached prefix a request may declare, given its lineage's anchor
@@ -343,7 +369,7 @@ pub(crate) fn declaration(
     let prompt_tokens = u64::try_from(point.prompt_tokens).ok()?;
     let shared = usize::try_from(point.message_count).ok()?;
     if messages.len() < shared
-        || prompt_digest(settings, tools, &messages[..shared]) != point.prompt_digest
+        || prompt_digest(Wire::Chat, settings, tools, &messages[..shared]) != point.prompt_digest
     {
         return None;
     }
@@ -352,6 +378,41 @@ pub(crate) fn declaration(
         prompt_tokens,
         added.total_content_bytes(),
         added.message_count(),
+        context_length,
+    )
+}
+
+/// [`declaration`] for a request for items, which may reach past the anchor's
+/// answer: where the request repeats the answer's items exactly after the
+/// anchor's prompt, and `keeps_answer` says the format renders the answer as it
+/// was generated, given what follows it
+/// (`eidola_common::prompt_rules::keeps_answer`). Where either fails, the
+/// anchor's prompt is declared, as [`declaration`] declares it.
+pub(crate) fn items_declaration(
+    point: &ResumePoint,
+    settings: PromptSettings<'_>,
+    tools: &[serde_json::Value],
+    input: &[Item],
+    context_length: u64,
+    keeps_answer: impl Fn(Follows) -> bool,
+) -> Option<eidola_common::engine_protocol::CachedPrefix> {
+    let prompt_tokens = u64::try_from(point.prompt_tokens).ok()?;
+    let (prompt, rest) = input.split_at_checked(usize::try_from(point.message_count).ok()?)?;
+    if prompt_digest(Wire::Items, settings, tools, &turn_items::values(prompt))
+        != point.prompt_digest
+    {
+        return None;
+    }
+    let past_answer = point.answer.as_ref().and_then(|answer| {
+        let (items, added) = rest.split_at_checked(usize::try_from(answer.items).ok()?)?;
+        let follows = items::follows(added)?;
+        (answer_digest(items) == answer.digest && keeps_answer(follows))
+            .then_some((u64::try_from(answer.tokens).ok()?, added))
+    });
+    let (answer_tokens, added) = past_answer.unwrap_or((0, rest));
+    items::declared_prompt(
+        prompt_tokens.checked_add(answer_tokens)?,
+        added,
         context_length,
     )
 }
@@ -414,6 +475,14 @@ impl std::fmt::Debug for CacheKey {
 mod tests {
     use super::*;
 
+    fn continuation_message(reasoning: &str, content: &str) -> serde_json::Value {
+        serde_json::json!({
+            "role": "assistant",
+            "reasoning_content": reasoning,
+            "content": content,
+        })
+    }
+
     const POLICY: PromptCachePolicy = PromptCachePolicy {
         idle_ttl_ms: 900_000,
         max_age_ms: 7_200_000,
@@ -438,9 +507,10 @@ mod tests {
         prompt_tokens: i64,
     ) -> ResumePoint {
         ResumePoint {
-            prompt_digest: prompt_digest(PromptSettings::default(), tools, messages),
+            prompt_digest: prompt_digest(Wire::Chat, PromptSettings::default(), tools, messages),
             message_count: messages.len() as i64,
             prompt_tokens,
+            answer: None,
         }
     }
 
@@ -561,9 +631,10 @@ mod tests {
             reasoning_effort: Some(value),
         };
         let point = ResumePoint {
-            prompt_digest: prompt_digest(effort(&low), &[], &first),
+            prompt_digest: prompt_digest(Wire::Chat, effort(&low), &[], &first),
             message_count: 2,
             prompt_tokens: 1_000,
+            answer: None,
         };
         assert!(declaration(&point, effort(&low), &[], &next, 0).is_some());
         assert_eq!(declaration(&point, effort(&high), &[], &next, 0), None);
@@ -577,7 +648,10 @@ mod tests {
             enable_thinking: Some(&low),
             reasoning_effort: None,
         };
-        assert_ne!(prompt_digest(switched, &[], &first), point.prompt_digest);
+        assert_ne!(
+            prompt_digest(Wire::Chat, switched, &[], &first),
+            point.prompt_digest
+        );
         let body = serde_json::json!({"enable_thinking": on, "reasoning_effort": null});
         assert_eq!(
             PromptSettings::of(&body),
@@ -591,8 +665,18 @@ mod tests {
     #[test]
     fn a_prompt_digest_moves_with_any_boundary() {
         let none = PromptSettings::default();
-        let a = prompt_digest(none, &[serde_json::json!("x")], &[serde_json::json!("y")]);
-        let b = prompt_digest(none, &[], &[serde_json::json!("x"), serde_json::json!("y")]);
+        let a = prompt_digest(
+            Wire::Chat,
+            none,
+            &[serde_json::json!("x")],
+            &[serde_json::json!("y")],
+        );
+        let b = prompt_digest(
+            Wire::Chat,
+            none,
+            &[],
+            &[serde_json::json!("x"), serde_json::json!("y")],
+        );
         assert_ne!(a, b, "a tool moved into the messages is another prompt");
     }
 

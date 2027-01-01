@@ -605,9 +605,15 @@ mod tests {
                 &l,
                 id,
                 ResumePoint {
-                    prompt_digest: prompt_digest(PromptSettings::default(), &[], messages),
+                    prompt_digest: prompt_digest(
+                        crate::turn_items::Wire::Chat,
+                        PromptSettings::default(),
+                        &[],
+                        messages,
+                    ),
                     message_count: messages.len() as i64,
                     prompt_tokens: tokens,
+                    answer: None,
                 },
             );
         }
@@ -698,9 +704,15 @@ mod tests {
         let (_, new) = claimed(store.claim(&l, "w", &scope(), store.epoch(), None, late));
         let messages = vec![msg("system", "s"), msg("user", "u")];
         let point = ResumePoint {
-            prompt_digest: prompt_digest(PromptSettings::default(), &[], &messages),
+            prompt_digest: prompt_digest(
+                crate::turn_items::Wire::Chat,
+                PromptSettings::default(),
+                &[],
+                &messages,
+            ),
             message_count: 2,
             prompt_tokens: 1_000,
+            answer: None,
         };
         store.note_answered(&l, old, point.clone());
         let mut next = messages.clone();
@@ -750,9 +762,15 @@ mod tests {
                 &l,
                 id,
                 ResumePoint {
-                    prompt_digest: prompt_digest(PromptSettings::default(), &[], messages),
+                    prompt_digest: prompt_digest(
+                        crate::turn_items::Wire::Chat,
+                        PromptSettings::default(),
+                        &[],
+                        messages,
+                    ),
                     message_count: 2,
                     prompt_tokens: 1_000,
+                    answer: None,
                 },
             );
         }
