@@ -15,8 +15,8 @@
 //!   next-token accuracy of at least 0.99.
 //! - **Recalled text** (the licence's first appearance, before the copy and
 //!   after it, where the window has left the passage's start): at least 0.94.
-//!   This forward measured 0.957 and 0.966; the bound guards against a
-//!   regression and is not a measurement of the model by anything else.
+//!   This forward measured 0.957 and 0.966; vLLM, serving the same checkpoint
+//!   on a GPU, measured 0.961 over the first of the two.
 //! - The greedy reply to "What is the capital of France? Answer with one word."
 //!   has a visible message beginning "Paris".
 //! - The drafter is useful: at least half a block kept on average over copied

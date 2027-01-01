@@ -36,7 +36,7 @@ As for the other architectures, each level is held to the one before it:
 
 Verified (`golden/muse/README.md`): on synthetic fixtures in both formats, with head ties, soft-capped logits, zero and saturated activation blocks and sequences past the window planted, the forward equals the pinned Transformers reference bit for bit (logits, every layer's stream and cache) as one call, one token per call, in chunks, and resumed from saved state; the drafter equals the rebuilt vLLM one (context, candidates, selector scores, drafts).
 
-On the released NVFP4 checkpoint, over a 2,600-token passage past the window, all 52 layers equal the pinned reference: the most likely token at every position, the last 32 positions' logits and every layer's stream there, as one call and in calls of assorted lengths, and a whole drafted block. Healthy: the model answers "Paris" to a one-word question after its own reasoning; next-token accuracy is 0.999 over text the passage already holds and 0.957 and 0.966 over the checkpoint's licence recalled from memory, where every miss is a plausible other word; the drafter keeps all 15 drafts over copied text, 2.9 over recalled text and 5.6 over the model's own short reply. No GPU serving stack has measured the same passage yet.
+On the released NVFP4 checkpoint, over a 2,600-token passage past the window, all 52 layers equal the pinned reference: the most likely token at every position, the last 32 positions' logits and every layer's stream there, as one call and in calls of assorted lengths, and a whole drafted block. Healthy: the model answers "Paris" to a one-word question after its own reasoning; next-token accuracy is 0.999 over text the passage already holds and 0.957 and 0.966 over the checkpoint's licence recalled from memory, where every miss is a plausible other word; the drafter keeps all 15 drafts over copied text, 2.9 over recalled text and 5.6 over the model's own short reply. vLLM, serving the same checkpoint on a B200, scores 0.961 over the first 1,024 tokens of the passage, where this forward scores 0.957 (40 and 44 misses in 1,023).
 
 ## Where the code will live
 
@@ -55,4 +55,4 @@ On the released NVFP4 checkpoint, over a 2,600-token passage past the window, al
 
 - The variant, with the chat layer's prompt format.
 - The CPU executor. The seam's drafting assumes at most `caps::DRAFT_TOKENS` (8) tokens on the CPU and `CUDA_DRAFT_TOKENS` (3) on CUDA; this drafter was trained to draft 15 in one pass, and reads five residual streams of every position.
-- The CUDA executor, and a comparison with a GPU serving stack on the released checkpoint, the health passage included.
+- The CUDA executor, and a comparison with a GPU serving stack on the released checkpoint.
