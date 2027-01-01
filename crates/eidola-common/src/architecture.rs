@@ -30,6 +30,11 @@
 //!    is how its executors lay memory out), and return `true` from [`is_implemented`]
 //!    (Architecture::is_implemented).
 
+use crate::engine_deployment::Executor;
+
+/// The widest draft a deployment on the `cpu` executor may configure.
+const CPU_DRAFT_TOKENS: u32 = 8;
+
 /// A model architecture, as the catalog and deployments name it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Architecture {
@@ -136,6 +141,16 @@ impl Architecture {
             .map(|d| d.mtp_layers)
             .max()
             .unwrap_or(0)
+    }
+
+    /// The widest draft a deployment of this architecture may configure on
+    /// `executor`: on `cuda` what its [`Shape::mtp_layers`] draft, on `cpu` 8
+    /// for every one (the node refuses more than the loaded model can draft).
+    pub fn max_draft_tokens(self, executor: Executor) -> u32 {
+        match executor {
+            Executor::Cpu => CPU_DRAFT_TOKENS,
+            Executor::Cuda => self.mtp_layers(),
+        }
     }
 }
 
@@ -957,6 +972,15 @@ mod tests {
     fn every_implemented_architecture_drafts_within_the_nodes_cap() {
         for arch in Architecture::ALL.into_iter().filter(|a| a.is_implemented()) {
             assert!(arch.mtp_layers() <= crate::engine_deployment::caps::CUDA_DRAFT_TOKENS);
+        }
+    }
+
+    /// What a deployment may ask for, by architecture.
+    #[test]
+    fn every_implemented_architecture_drafts_8_on_the_cpu_and_3_on_cuda() {
+        for arch in Architecture::ALL.into_iter().filter(|a| a.is_implemented()) {
+            let widest = [Executor::Cpu, Executor::Cuda].map(|e| arch.max_draft_tokens(e));
+            assert_eq!(widest, [8, 3], "{arch}");
         }
     }
 

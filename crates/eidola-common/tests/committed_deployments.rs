@@ -95,3 +95,29 @@ fn every_committed_deployment_fits_its_machine() {
         .collect();
     assert!(misfits.is_empty(), "{}", misfits.join("\n"));
 }
+
+/// Every catalog model's architecture may draft 8 tokens on the cpu executor and 3 on
+/// cuda, the boot grammar's caps: holding a deployment to its architecture's width
+/// refuses none of them anything.
+#[cfg(feature = "catalog")]
+#[test]
+fn every_catalog_model_drafts_8_on_the_cpu_and_3_on_cuda() {
+    use eidola_common::engine_deployment::Executor;
+    use eidola_common::model_catalog;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+    let mut models = 0;
+    for family in directories(&root) {
+        for entry in fs::read_dir(&family).unwrap() {
+            let path = entry.unwrap().path();
+            let (family, name) = (family.file_name().unwrap(), path.file_name().unwrap());
+            let at = format!("models/{}/{}", family.display(), name.display());
+            let row = model_catalog::parse(&at, &fs::read(&path).unwrap()).unwrap();
+            let widest =
+                [Executor::Cpu, Executor::Cuda].map(|e| row.architecture.max_draft_tokens(e));
+            assert_eq!(widest, [8, 3], "{at}");
+            models += 1;
+        }
+    }
+    assert!(models > 0, "no model under {}", root.display());
+}

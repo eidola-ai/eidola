@@ -1570,9 +1570,6 @@ fn allocations_are_capped_and_sizing_is_not_pinned() {
         tree.check()
             .unwrap_or_else(|e| panic!("{to} is sizing, not pinned: {e}"));
     }
-    // The node's own refusals that need its weights are its own, too: a draft
-    // wider than the architecture's MTP layers boots nowhere and is not the
-    // pin's to refuse.
     let mut tree = Tree::fixture();
     tree.edit_config("DRAFT_TOKENS: \"3\"", "DRAFT_TOKENS: \"0\"");
     tree.check().expect("a cuda deployment may draft nothing");
