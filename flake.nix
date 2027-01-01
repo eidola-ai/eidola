@@ -374,10 +374,34 @@
         # Base RUSTFLAGS for deterministic builds (extended per-target in mkTargetConfig)
         baseRustFlags = "-C debuginfo=0 -C target-cpu=generic";
 
+        # Every locked package, each in a `<name>-<version>` directory.
+        # `gpui_platform_apple` generates its shader header from gpui's
+        # sources, which its build script looks for at `../gpui`, their place
+        # in the repository. Without that name it asks `cargo metadata`, which
+        # cannot resolve a vendored package outside the workspace, so the
+        # checkout that holds the two gets the name as a link.
+        cargoVendorDir = craneLib.vendorCargoDeps {
+          cargoLock = ./Cargo.lock;
+          overrideVendorGitCheckout =
+            packages: checkout:
+            let
+              gpui = pkgs.lib.findFirst (p: p.name == "gpui") null packages;
+            in
+            if gpui != null && pkgs.lib.any (p: p.name == "gpui_platform_apple") packages then
+              checkout.overrideAttrs (old: {
+                postInstall = (old.postInstall or "") + ''
+                  ln -s gpui-${gpui.version} "$out/gpui"
+                '';
+              })
+            else
+              checkout;
+        };
+
         # Common arguments for all Rust builds - ensures determinism
         # Note: src is NOT included here; add it per-derivation
         commonArgs = {
           strictDeps = true;
+          inherit cargoVendorDir;
 
           # Build tools required by native dependencies (e.g., mlx-sys-burn)
           nativeBuildInputs = [ pkgs.cmake ];
