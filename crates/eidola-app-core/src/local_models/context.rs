@@ -23,7 +23,9 @@
 //! single conversation can fill the window. Besides the weights it holds, for
 //! each token of the window, a key and a value of every attention layer
 //! (16-bit floats), and for each slot the state of every recurrent layer
-//! (32-bit). A layer with a sliding window keeps only the cells of that.
+//! (32-bit). A layer with a sliding window keeps only the cells of that. One
+//! that picks which tokens it attends to keeps another, smaller key of each
+//! token to pick by (its indexer's).
 //!
 //! What a cache cannot be rolled back to, it keeps copies of: a recurrent
 //! state and a sliding window are copied at points along a conversation
@@ -191,6 +193,7 @@ impl Shape {
             } else {
                 shape.per_token = kept_heads(layer)
                     .saturating_mul(key.saturating_add(value))
+                    .saturating_add(indexer_width(info, layer, value))
                     .saturating_mul(2)
                     .saturating_add(shape.per_token);
             }
@@ -280,6 +283,38 @@ fn slides(info: &GgufInfo, layer: u64) -> bool {
     every == 0 || layer % every < every - 1
 }
 
+/// How many elements the indexer of an attention layer keeps for each token of
+/// the window, where the layer's values are `value` wide: one head's key, and
+/// for an indexer that picks tokens in pools what it makes the pool's key of.
+/// None where the model has no indexer, or the header says that the layer
+/// reads an earlier one's.
+fn indexer_width(info: &GgufInfo, layer: u64, value: u64) -> u64 {
+    let Some(key) = info.number("attention.indexer.key_length") else {
+        return 0;
+    };
+    let owns = match info.numbers("attention.indexer.types") {
+        None => true,
+        Some([all]) => *all != 0,
+        Some(each) => each.get(layer as usize).is_none_or(|flag| *flag != 0),
+    };
+    if !owns {
+        return 0;
+    }
+    let pools = info.number("attention.indexer.kpool").unwrap_or(0) > 0;
+    match info.architecture.as_deref() {
+        // The key and the pool's, whose size is the compression ratio.
+        Some("qwen4exp") => key.saturating_mul(2),
+        // The key for every second token, but for each of the slots apart.
+        Some("deepseek41") => key.saturating_mul(SLOTS / 2),
+        // A value of one head is set aside with the key, and not used.
+        Some("minimax-m3") => key.saturating_add(value),
+        Some("hy_v4_flash") if pools => key.saturating_mul(2),
+        // The key, its weight in the pool, and the pool's.
+        _ if pools => key.saturating_mul(3),
+        _ => key,
+    }
+}
+
 /// The state one recurrent layer keeps for a conversation: its last inputs and
 /// what it has made of all before them, in 32-bit floats.
 fn state_bytes(info: &GgufInfo) -> u64 {
@@ -362,6 +397,36 @@ mod tests {
         hybrid(41, 1, 2048, (16, 2), 4096, 1_048_576)
     }
 
+    /// Qwen4 35B-A3B: its attention layers have an indexer.
+    fn indexed() -> GgufInfo {
+        const RECURRENT: [bool; 40] = {
+            let mut recurrent = [true; 40];
+            let mut layer = 3;
+            while layer < 40 {
+                recurrent[layer] = false;
+                layer += 4;
+            }
+            recurrent
+        };
+        info(&[
+            ("general.architecture", Str("qwen4exp")),
+            ("qwen4exp.block_count", U32(40)),
+            ("qwen4exp.context_length", U32(1_048_576)),
+            ("qwen4exp.embedding_length", U32(2048)),
+            ("qwen4exp.attention.head_count", U32(16)),
+            ("qwen4exp.attention.head_count_kv", U32(2)),
+            ("qwen4exp.attention.key_length", U32(256)),
+            ("qwen4exp.attention.value_length", U32(256)),
+            ("qwen4exp.ssm.conv_kernel", U32(4)),
+            ("qwen4exp.ssm.state_size", U32(128)),
+            ("qwen4exp.ssm.group_count", U32(16)),
+            ("qwen4exp.ssm.inner_size", U32(4096)),
+            ("qwen4exp.attention.recurrent_layers", Flags(&RECURRENT)),
+            ("qwen4exp.attention.indexer.head_count", U32(4)),
+            ("qwen4exp.attention.indexer.key_length", U32(128)),
+        ])
+    }
+
     /// Gemma 4 E2B: most layers slide, and the last twenty read earlier ones'.
     fn sliding() -> GgufInfo {
         const PATTERN: [bool; 35] = {
@@ -390,7 +455,7 @@ mod tests {
         ])
     }
 
-    /// The buffers `llama-server` b9960 reports for these models' files.
+    /// The buffers `llama-server` reports for these models' files.
     #[test]
     fn a_models_caches_are_the_size_the_engine_reports() {
         let of = |info: &GgufInfo| Shape::of(info).unwrap();
@@ -402,6 +467,11 @@ mod tests {
         let twenty_seven = of(&hybrid_27b());
         assert_eq!(twenty_seven.per_token * 65_536, 4_096 * MIB);
         assert_eq!(twenty_seven.recurrent * SLOTS, 598 * MIB + MIB / 2);
+        // Keys and values, and the indexer's own cache.
+        let indexed = of(&indexed());
+        assert_eq!(indexed.per_token * 372_736, (7_280 + 1_820) * MIB);
+        assert_eq!(indexed.per_token * 8_192, (160 + 40) * MIB);
+        assert_eq!(indexed.recurrent * SLOTS, 251 * MIB + MIB / 4);
         let gemma = of(&sliding());
         assert_eq!(gemma.per_token * 131_072, 768 * MIB);
         assert_eq!(gemma.per_sliding_token * 2_560, 30 * MIB);
@@ -456,6 +526,40 @@ mod tests {
         assert_eq!(compressed.per_token, 2 * 576 * 2);
     }
 
+    /// What an indexer keeps beside a layer's keys and values, by the
+    /// architectures that have one.
+    #[test]
+    fn an_indexer_is_counted_as_its_architecture_keeps_it() {
+        // Two layers, each with one head of a 64-wide key and a 32-wide value.
+        let extra = |arch: &'static str, pool: u32, owners: Option<&'static [bool]>| {
+            let key = |name: &str| -> &'static str {
+                Box::leak(format!("{arch}.{name}").into_boxed_str())
+            };
+            let mut entries = vec![
+                ("general.architecture", Str(arch)),
+                (key("block_count"), U32(2)),
+                (key("embedding_length"), U32(64)),
+                (key("attention.head_count"), U32(1)),
+                (key("attention.key_length"), U32(64)),
+                (key("attention.value_length"), U32(32)),
+                (key("attention.indexer.key_length"), U32(16)),
+                (key("attention.indexer.kpool"), U32(pool)),
+            ];
+            if let Some(owners) = owners {
+                entries.push((key("attention.indexer.types"), Flags(owners)));
+            }
+            Shape::of(&info(&entries)).unwrap().per_token / 2 - 2 * (64 + 32)
+        };
+        assert_eq!(extra("deepseek32", 0, None), 2 * 16);
+        assert_eq!(extra("glm-dsa", 0, Some(&[true, false])), 16);
+        assert_eq!(extra("glm-dsa", 0, Some(&[false])), 0);
+        assert_eq!(extra("qwen4exp", 0, None), 2 * 2 * 16);
+        assert_eq!(extra("hy_v4_flash", 4, None), 2 * 2 * 16);
+        assert_eq!(extra("glm5-next", 4, None), 2 * 3 * 16);
+        assert_eq!(extra("minimax-m3", 0, None), 2 * (16 + 32));
+        assert_eq!(extra("deepseek41", 0, None), 2 * 2 * 16);
+    }
+
     fn plan(info: &GgufInfo, weights_mib: u64, machine_gib: u64) -> EngineRoom {
         EngineRoom::plan(Some(info), weights_mib * MIB, Some(machine_gib * GIB))
     }
@@ -484,6 +588,7 @@ mod tests {
             windows(&hybrid_35b_a3b(), 20_480),
             [8_192, 8_192, 8_192, 372_736]
         );
+        assert_eq!(windows(&indexed(), 31_374), [8_192, 8_192, 8_192, 299_008]);
     }
 
     /// Whatever the machine, a window past the smallest leaves the engine
@@ -495,6 +600,7 @@ mod tests {
             hybrid_9b(),
             hybrid_27b(),
             hybrid_35b_a3b(),
+            indexed(),
             sliding(),
         ] {
             let shape = Shape::of(&info).unwrap();
