@@ -4025,18 +4025,19 @@ pub async fn generation_request_body(
     }
 }
 
-/// `(id, text)` of an action's first quotable ([`QUOTABLE_BLOCK_TYPE`]) content
-/// block — what a driver quotes when it attaches a post to a turn it is about
-/// to run. `None` for an action with no text block (a decline, a trace).
-pub async fn first_quotable_block(
+/// `(id, text)` of each of an action's quotable ([`QUOTABLE_BLOCK_TYPE`])
+/// content blocks that says something, in order — what a driver quotes when it
+/// attaches a post to a turn it is about to run. An answer has one for each
+/// message it is of. Empty for an action with no text (a decline, a trace).
+pub async fn quotable_blocks(
     conn: &Connection,
     action_id: &str,
-) -> Result<Option<(String, String)>, AppError> {
+) -> Result<Vec<(String, String)>, AppError> {
     let mut rows = conn
         .query(
             "SELECT id, text_content FROM content_block \
              WHERE action_id = ?1 AND block_type = ?2 AND text_content != '' \
-             ORDER BY ordinal ASC LIMIT 1",
+             ORDER BY ordinal ASC",
             (
                 Value::Text(action_id.to_string()),
                 Value::Text(QUOTABLE_BLOCK_TYPE.to_string()),
@@ -4044,13 +4045,14 @@ pub async fn first_quotable_block(
         )
         .await
         .map_err(AppError::db)?;
-    match rows.next().await.map_err(AppError::db)? {
-        None => Ok(None),
-        Some(row) => Ok(Some((
+    let mut blocks = Vec::new();
+    while let Some(row) = rows.next().await.map_err(AppError::db)? {
+        blocks.push((
             row.get::<String>(0).map_err(AppError::db)?,
             row.get::<String>(1).map_err(AppError::db)?,
-        ))),
+        ));
     }
+    Ok(blocks)
 }
 
 /// Whether `participant_id` has already quoted `antecedent_action_id` in

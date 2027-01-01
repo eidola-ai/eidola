@@ -77,13 +77,17 @@ fn space(core: &AppCore) -> String {
 }
 
 fn shared_agent(core: &AppCore, space_id: &str, label: &str) -> String {
+    shared_agent_on(core, space_id, label, MODEL)
+}
+
+fn shared_agent_on(core: &AppCore, space_id: &str, label: &str, model: &str) -> String {
     let added = core
         .runtime()
         .block_on(core.add_space_participant(
             space_id.to_string(),
             NewParticipant {
                 label: label.to_string(),
-                model_ref: Some(MODEL.to_string()),
+                model_ref: Some(model.to_string()),
                 system_prompt: None,
                 notify_policy: "human".into(),
                 reasoning_effort: None,
@@ -767,6 +771,67 @@ fn a_finished_delegation_reports_back_with_the_rooms_last_word_attached() {
             attached.contains("ran to a stop"),
             "and says how the room ended: {attached}"
         );
+    });
+}
+
+/// **A finding of several messages is reported whole**: each is a passage of
+/// its own, in order, without the reasoning between them, and the room is
+/// reported once.
+#[test]
+fn a_finding_of_several_messages_is_attached_whole() {
+    run(|| {
+        let said = ["High water is at noon.", "Low water is at six."];
+        let message = |text: &str| serde_json::json!({"type": "message", "content": text});
+        let thought = serde_json::json!({"type": "reasoning", "content": "And the low?"});
+        let config = MockConfig {
+            chat: ChatBehavior::StreamingWithMetadataRefund,
+            ..MockConfig::default()
+        };
+        let script = config.items_script.clone();
+        let (mock, core, _dir) = chat_harness::core_for(config);
+        chat_harness::with_account(&core);
+        let parent = parent_with_a_post(&core);
+        let agent = |label| shared_agent_on(&core, &parent, label, chat_harness::MODEL);
+        let (owner, helper) = (agent("Navigator"), agent("Surveyor"));
+        let out = spawn(&core, &parent, &owner, vec![helper]);
+        script
+            .lock()
+            .unwrap()
+            .push_back(chat_harness::items::Script {
+                items: vec![message(said[0]), thought, message(said[1])],
+                output_tokens: 30,
+                cut: false,
+            });
+
+        drive(&core, &out.space.id).expect("the room is driven");
+
+        let report = report(&core, &parent).expect("the delegation is reported");
+        let room = tree(&core, &out.space.id);
+        let finding = &room.last().unwrap().action_id;
+        let passages: Vec<_> = report
+            .references
+            .iter()
+            .map(|r| (r.ordinal, r.snippet.as_deref().unwrap_or_default()))
+            .collect();
+        assert_eq!(passages, [(1, said[0]), (2, said[1])]);
+        assert!(
+            report
+                .references
+                .iter()
+                .all(|r| r.antecedent_action_id == *finding)
+        );
+        // The model that wrote it was shown both.
+        let asked = mock.chat_bodies();
+        let shown = asked.last().unwrap()["messages"].to_string();
+        for text in said {
+            assert!(shown.contains(&format!("> {text}")), "{shown}");
+        }
+        assert!(!shown.contains("And the low?"), "{shown}");
+
+        // Reported is reported: another walk asks nothing.
+        drive(&core, &out.space.id).expect("nothing to do");
+        assert_eq!(mock.chat_bodies().len(), asked.len());
+        assert_eq!(reports(&core, &parent).len(), 1);
     });
 }
 
