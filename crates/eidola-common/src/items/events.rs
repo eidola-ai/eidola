@@ -28,7 +28,9 @@ pub enum Event {
         model: String,
         /// The prompt's length.
         input_tokens: u32,
-        /// How many of them the prefix cache held.
+        /// How many of them the request declared cached, and were. What the prefix
+        /// cache held beyond that is known only once the prompt is computed
+        /// ([`Usage::cached_tokens`]).
         cached_tokens: u32,
     },
     #[serde(rename = "item.started")]
