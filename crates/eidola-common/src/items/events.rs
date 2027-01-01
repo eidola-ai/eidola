@@ -64,8 +64,16 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<IncompleteReason>,
         usage: Usage,
+        /// Whether the answer can be continued, where a length ended it: the
+        /// output items, sent back with the last one `incomplete`, resume it
+        /// exactly, by its text and its format's added tokens, and there is room
+        /// to. Absent on any other ending.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continuable: Option<bool>,
         /// Present where the output items, sent back as they were given out,
-        /// render to exactly the tokens that were generated.
+        /// are known to render to exactly the tokens that were generated, so a
+        /// declared cached prefix may reach past them. An answer without one is
+        /// sent back as its text, and may still be `continuable`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replay: Option<Replay>,
     },

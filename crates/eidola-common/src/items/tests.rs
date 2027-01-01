@@ -1134,6 +1134,7 @@ fn events_are_exactly_this() {
                 status: Status::Completed,
                 reason: None,
                 usage,
+                continuable: None,
                 replay: Some(Replay {
                     tokens: vec![None, TokenLengths::from_lengths([2, 3])],
                 }),
@@ -1147,10 +1148,12 @@ fn events_are_exactly_this() {
                 status: Status::Incomplete,
                 reason: Some(IncompleteReason::MaxOutputTokens),
                 usage,
+                continuable: Some(true),
                 replay: None,
             },
             json!({"type": "response.done", "status": "incomplete", "reason": "max_output_tokens",
-                "usage": {"input_tokens": 3, "cached_tokens": 2, "output_tokens": 4, "reasoning_tokens": 1}}),
+                "usage": {"input_tokens": 3, "cached_tokens": 2, "output_tokens": 4, "reasoning_tokens": 1},
+                "continuable": true}),
         ),
         (
             Event::Refund {

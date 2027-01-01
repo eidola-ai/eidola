@@ -78,13 +78,26 @@ async fn scripted(dev: &DevModel, step: Duration, checks: usize) -> Node {
 
 /// [`scripted`], with a window of `window` positions.
 async fn scripted_within(dev: &DevModel, step: Duration, checks: usize, window: u32) -> Node {
+    let blocks = 2 * window / BLOCK;
+    scripted_with(dev, step, checks, window, blocks, DrainConfig::DEFAULT).await
+}
+
+/// [`scripted_within`], with KV memory of `blocks` blocks and a drain of its own timing.
+async fn scripted_with(
+    dev: &DevModel,
+    step: Duration,
+    checks: usize,
+    window: u32,
+    blocks: u32,
+    draining: DrainConfig,
+) -> Node {
     let model = dev.loaded();
     let (vocab, eos) = match model.codec() {
         Codec::Text { tokenizer, .. } => (tokenizer.vocab_size(), tokenizer.eos_token_ids()),
         Codec::Qwen4(tokenizer) => (tokenizer.vocab_size(), tokenizer.eos_token_ids()),
     };
-    let blocks = Geometry::default().vocab(vocab as u32).block_size(BLOCK);
-    let mut spec = mimo_like_spec(blocks.num_blocks(2 * window / BLOCK), 128, 128);
+    let geometry = Geometry::default().vocab(vocab as u32).block_size(BLOCK);
+    let mut spec = mimo_like_spec(geometry.num_blocks(blocks), 128, 128);
     spec.max_model_len = window;
     let script: Script = Arc::new(Mutex::new(vec![eos[0]]));
     let said = script.clone();
@@ -110,7 +123,7 @@ async fn scripted_within(dev: &DevModel, step: Duration, checks: usize, window: 
     let admission = Admission::new(8);
     let preparing = Arc::new(tokio::sync::Semaphore::new(4));
     let checks = Arc::new(tokio::sync::Semaphore::new(checks));
-    let drain = Drain::new(admission.clone(), DrainConfig::DEFAULT);
+    let drain = Drain::new(admission.clone(), draining);
     let state = Arc::new(AppState {
         model_id: dev.id.into(),
         executor: "cpu",
@@ -170,6 +183,7 @@ struct Answer {
     status: Status,
     reason: Option<IncompleteReason>,
     usage: Usage,
+    continuable: Option<bool>,
     replay: Option<Vec<Option<String>>>,
 }
 
@@ -231,8 +245,10 @@ impl Answer {
                     status,
                     reason,
                     usage,
+                    continuable,
                     replay,
                 } => {
+                    assert_eq!(continuable.is_some(), status == Status::Incomplete);
                     assert!(!open, "every item is done: {items:?}");
                     assert!(events.next().is_none(), "nothing follows the end");
                     assert!(counts.is_sorted(), "{counts:?}");
@@ -249,6 +265,7 @@ impl Answer {
                         status,
                         reason,
                         usage,
+                        continuable,
                         replay,
                     };
                 }
@@ -650,6 +667,295 @@ async fn a_continued_item_is_the_first_output_item() {
             );
         }
     }
+}
+
+/// `asked`, whose input is one user's message and an answer to continue if there is one,
+/// as the chat route is asked it.
+fn as_chat(asked: &Value) -> Value {
+    let mut chat = json!({
+        "model": asked["model"],
+        "messages": [{"role": "user", "content": asked["input"][0]["content"]}],
+        "temperature": 0.0,
+        "reasoning_effort": asked["reasoning_effort"],
+    });
+    let mut function = asked["tools"][0].clone();
+    function.as_object_mut().unwrap().remove("type");
+    chat["tools"] = json!([{"type": "function", "function": function}]);
+    for (name, chat_name) in [
+        ("max_output_tokens", "max_completion_tokens"),
+        ("stop", "stop"),
+    ] {
+        if let Some(value) = asked.get(name) {
+            chat[chat_name] = value.clone();
+        }
+    }
+    let answered = &asked["input"].as_array().unwrap()[1..];
+    if let Some(last) = answered.last() {
+        let field = |item: &Value| match item["type"].as_str() {
+            Some("reasoning") => "reasoning_content",
+            _ => "content",
+        };
+        let mut message = json!({"role": "assistant"});
+        for item in answered {
+            message[field(item)] = item["content"].clone();
+        }
+        chat["messages"].as_array_mut().unwrap().push(message);
+        chat["continue_final_message"] = field(last).into();
+        chat["add_generation_prompt"] = false.into();
+    }
+    chat
+}
+
+/// The request that continues `answer`, sent back as its text alone.
+fn continuing(asked: &Value, answer: &Answer) -> Value {
+    let mut next = asked.clone();
+    let mut items = answer.items.clone();
+    let input = next["input"].as_array_mut().unwrap();
+    // A continued item is the answer's first, of which the answer gave only what is new.
+    if let Some(begun) = input.pop_if(|item| item.get("status").is_some()) {
+        let text = |item: &Value| item["content"].as_str().unwrap().to_string();
+        items[0]["content"] = (text(&begun) + &text(&items[0])).into();
+    }
+    items.last_mut().expect("something to continue")["status"] = "incomplete".into();
+    input.extend(items);
+    next
+}
+
+/// What a model reads `ids` as: its text, and each added token in its place.
+fn read_as(model: &LoadedModel, ids: &[u32]) -> Vec<(Vec<u8>, bool)> {
+    let mut out: Vec<(Vec<u8>, bool)> = Vec::new();
+    for id in ids {
+        let (bytes, added) = token_of(model, *id);
+        match out.last_mut() {
+            Some((text, false)) if !added => text.extend(bytes),
+            _ => out.push((bytes, added)),
+        }
+    }
+    out
+}
+
+impl Node {
+    /// What the chat route says of whether `ids`, its answer to `asked`, continue.
+    async fn chat_continuable(&self, ids: &[u32], asked: &Value) -> Option<bool> {
+        *self.script.lock().unwrap() = ids.to_vec();
+        let (status, chat) = self.node.chat_json(&as_chat(asked)).await;
+        assert_eq!(status, 200, "{chat}");
+        let verdict = chat["choices"][0].get("continuable");
+        verdict.map(|v| v.as_bool().unwrap())
+    }
+
+    /// The answer `ids` are to `asked`, held to the chat route's verdict on the same ids;
+    /// and where it is said to continue, sent back it is the text and the added tokens
+    /// the model generated.
+    async fn agrees(&self, model: &LoadedModel, ids: &[u32], asked: &Value) -> Answer {
+        let answer = self.says(ids, asked).await;
+        let chat = self.chat_continuable(ids, asked).await;
+        assert_eq!(answer.continuable, chat, "{asked}: {answer:?}");
+        if answer.continuable == Some(true) {
+            let generated = &ids[..answer.usage.output_tokens as usize];
+            let held = [prompt(model, asked), generated.to_vec()].concat();
+            let next = prompt(model, &continuing(asked, &answer));
+            assert_eq!(read_as(model, &next), read_as(model, &held), "{answer:?}");
+        }
+        answer
+    }
+}
+
+/// `text`, a token to each of its bytes: a tag so written is text that looks like one.
+fn spelled(model: &LoadedModel, text: &str) -> Vec<u32> {
+    text.bytes().map(|b| ordinary(model, &[b])).collect()
+}
+
+/// **Whether an answer continues is what the chat route says of the same tokens**, in
+/// every format and at every ending: cut after each token of a whole turn, sampled as
+/// its text encodes and not; inside a tag or a stop sequence, held back until the cut;
+/// ended by the model or by a stop sequence; and out of the window or of KV memory.
+#[tokio::test(flavor = "multi_thread")]
+async fn whether_an_answer_continues_is_the_chat_routes() {
+    futures_util::future::join_all(MODELS.map(|dev| async move {
+        let model = dev.loaded();
+        let node = scripted(dev, Duration::from_micros(300), 1).await;
+        let asked = request(dev, vec![message("user", "What of the weather?")]);
+        let mut plain = asked.clone();
+        plain["reasoning_effort"] = "none".into();
+        let canonical = said(&model, &asked, &answer_items(true));
+        let split = in_bytes(&model, &canonical, |at| at % 3 == 0 && at < 20);
+        let mut text = plainly(&model);
+        text.pop();
+        let tagged = |tag: &str| [text.clone(), spelled(&model, tag)].concat();
+        let scripts = [
+            (&asked, canonical.clone()),
+            (&asked, split),
+            (&asked, tagged("</think>")),
+            (&plain, tagged("<tool_call>\n")),
+            (&plain, tagged("<｜DSML｜ ")),
+            (&plain, tagged("")),
+        ];
+        let mut verdicts = BTreeMap::new();
+        for (asked, ids) in scripts {
+            for cut in 1..=ids.len() {
+                let mut asked = asked.clone();
+                asked["max_output_tokens"] = cut.into();
+                let answer = node.agrees(&model, &ids, &asked).await;
+                *verdicts.entry(answer.continuable).or_insert(0) += 1;
+                // And cut again, soon after it goes on.
+                if answer.continuable == Some(true) && cut % 3 == 0 {
+                    let mut next = continuing(&asked, &answer);
+                    let rest = &ids[cut..];
+                    for more in [1, 4].into_iter().filter(|more| *more <= rest.len()) {
+                        next["max_output_tokens"] = more.into();
+                        let answer = node.agrees(&model, rest, &next).await;
+                        *verdicts.entry(answer.continuable).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
+        // Cut where a stop sequence has begun, and ended by one.
+        let mut stopping = plain.clone();
+        stopping["stop"] = json!(["über quicksand"]);
+        for cut in 1..=text.len() {
+            stopping["max_output_tokens"] = cut.into();
+            let answer = node.agrees(&model, &text, &stopping).await;
+            *verdicts.entry(answer.continuable).or_insert(0) += 1;
+        }
+        stopping["stop"] = json!(["über"]);
+        let answer = node.agrees(&model, &text, &stopping).await;
+        assert_eq!(answer.continuable, None, "{}", dev.id);
+
+        // Out of room, by the window or by memory, the same text has nowhere to go on.
+        let a = ordinary(&model, b"a");
+        let mut long = plain.clone();
+        long.as_object_mut().unwrap().remove("max_output_tokens");
+        let prompt_blocks = prompt(&model, &plain).len() as u32 / BLOCK;
+        let small = scripted_with(
+            dev,
+            Duration::from_micros(300),
+            1,
+            1024,
+            prompt_blocks + 8,
+            DrainConfig::DEFAULT,
+        )
+        .await;
+        for (node, room) in [(&node, "the window"), (&small, "memory")] {
+            let answer = node.agrees(&model, &vec![a; 1024], &long).await;
+            assert_eq!(answer.reason, Some(IncompleteReason::Context), "{room}");
+            assert_eq!(answer.continuable, Some(false), "{} {room}", dev.id);
+            let mut limited = long.clone();
+            limited["max_output_tokens"] = (answer.usage.output_tokens - 1).into();
+            let answer = node.agrees(&model, &vec![a; 1024], &limited).await;
+            assert_eq!(answer.reason, Some(IncompleteReason::MaxOutputTokens));
+            let continues = model.codec().format().continues_messages();
+            assert_eq!(answer.continuable, Some(continues), "{} {room}", dev.id);
+        }
+
+        let continues = model.codec().format().continues_messages();
+        assert_eq!(
+            verdicts.contains_key(&Some(true)),
+            continues,
+            "{} {verdicts:?}",
+            dev.id
+        );
+        assert!(verdicts.contains_key(&Some(false)) && verdicts.contains_key(&None));
+    }))
+    .await;
+}
+
+/// **An answer a stopping node cuts off can be continued, on another**: it is never
+/// checked, so it has no `replay`, and says it continues wherever the chat route would of
+/// the same tokens. Its request named no limit, so what the drain leaves is room.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_the_drain_cuts_continues_elsewhere() {
+    futures_util::future::join_all(MODELS.map(|dev| async move {
+        let model = dev.loaded();
+        let draining = DrainConfig {
+            withdrawal: Duration::ZERO,
+            deadline: Duration::from_millis(300),
+            flush: Duration::from_millis(700),
+        };
+        let step = Duration::from_millis(5);
+        let node = scripted_with(dev, step, 1, 1024, 128, draining).await;
+        let mut asked = request(dev, vec![message("user", "Hello?")]);
+        asked["reasoning_effort"] = "none".into();
+        asked.as_object_mut().unwrap().remove("max_output_tokens");
+        let mut ids = spelled(&model, "So");
+        ids.extend(spelled(&model, &" on and on".repeat(60)));
+        ids.extend(plainly(&model).last());
+        *node.script.lock().unwrap() = ids.clone();
+        let open = node.node.respond(&asked).send().await.unwrap();
+        let drain = node.drain.clone();
+        let stopping = tokio::spawn(async move { drain.run().await });
+        let wire = open.bytes().await.unwrap();
+        stopping.abort();
+        let mut events = common::events_of(&wire);
+        assert_eq!(events.pop().as_deref(), Some("[DONE]"));
+        let events = events.iter().map(|e| serde_json::from_str(e).unwrap());
+        let cut = Answer::read(events.collect());
+        let generated = cut.usage.output_tokens as usize;
+        assert!((1..ids.len() - 1).contains(&generated), "{cut:?}");
+        assert_eq!(cut.status, Status::Incomplete);
+        assert_eq!(cut.replay, None, "{}", dev.id);
+
+        let other = scripted(dev, step / 10, 1).await;
+        let mut limited = asked.clone();
+        limited["max_output_tokens"] = generated.into();
+        let chat = other.chat_continuable(&ids, &limited).await;
+        assert_eq!(cut.continuable, chat, "{}", dev.id);
+        let continues = model.codec().format().continues_messages();
+        assert_eq!(cut.continuable, Some(continues), "{}", dev.id);
+        if !continues {
+            return;
+        }
+        let next = continuing(&asked, &cut);
+        let held = [prompt(&model, &asked), ids[..generated].to_vec()].concat();
+        assert_eq!(
+            read_as(&model, &prompt(&model, &next)),
+            read_as(&model, &held)
+        );
+        let rest = other.says(&ids[generated..], &next).await;
+        assert_eq!(rest.status, Status::Completed);
+        let text = |answer: &Answer| answer.items[0]["content"].as_str().unwrap().to_string();
+        assert_eq!(text(&cut) + &text(&rest), read_text(&model, &ids));
+    }))
+    .await;
+}
+
+/// The text of `ids`, less the end-of-sequence they end with.
+fn read_text(model: &LoadedModel, ids: &[u32]) -> String {
+    let (_, text) = ids.split_last().unwrap();
+    let bytes = text.iter().flat_map(|id| token_of(model, *id).0).collect();
+    String::from_utf8(bytes).unwrap()
+}
+
+/// An answer that is not checked, for want of a turn or for tools too long to keep, has
+/// no `replay` and continues as it would with one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_is_not_checked_still_continues() {
+    futures_util::future::join_all(MODELS.map(|dev| async move {
+        let model = dev.loaded();
+        let continues = Some(model.codec().format().continues_messages());
+        let node = scripted_within(dev, Duration::from_micros(300), 1, 1 << 16).await;
+        let mut asked = request(dev, vec![message("user", "Hello?")]);
+        asked["reasoning_effort"] = "none".into();
+        asked["max_output_tokens"] = 9.into();
+        let ids = spelled(&model, "So on and on and on.");
+        let checked = node.agrees(&model, &ids, &asked).await;
+        assert!(checked.replay.is_some(), "{} {checked:?}", dev.id);
+        assert_eq!(checked.continuable, continues, "{}", dev.id);
+
+        let busy = node.node.checks.clone().acquire_owned().await.unwrap();
+        let waited = node.agrees(&model, &ids, &asked).await;
+        assert_eq!(waited.replay, None, "{}", dev.id);
+        assert_eq!(waited.continuable, continues, "{}", dev.id);
+        drop(busy);
+
+        let mut tooled = asked.clone();
+        tooled["tools"][0]["description"] = " ".repeat(items::CHECKED_TOOLS_BYTES).into();
+        let unkept = node.agrees(&model, &ids, &tooled).await;
+        assert_eq!(unkept.replay, None, "{}", dev.id);
+        assert_eq!(unkept.continuable, continues, "{}", dev.id);
+    }))
+    .await;
 }
 
 /// Of an answer a stop sequence ended, what was generated was not all given out: it has

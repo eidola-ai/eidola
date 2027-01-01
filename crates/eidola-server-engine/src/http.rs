@@ -1080,6 +1080,7 @@ struct Ending {
     status: Status,
     reason: Option<IncompleteReason>,
     usage: Usage,
+    continuable: Option<bool>,
     check: Option<Check>,
 }
 
@@ -1131,9 +1132,9 @@ impl ItemEvents {
             output_tokens: decoder.completion_tokens(),
             reasoning_tokens: decoder.reasoning_tokens(),
         };
-        // A matched stop sequence was generated and not given out. Where the format
+        // A matched stop sequence was generated and not given out; and where the format
         // continues an answer cut off, one that would not resume as it was being read
-        // (half a tag, half a stop sequence) must not be offered as one that does.
+        // (half a tag, half a stop sequence) is not checked either.
         let continues = self.run.state.model.codec().format().continues_messages();
         let whole = !step.stopped_by_sequence
             && (status == Status::Completed || step.resumes || !continues);
@@ -1153,6 +1154,7 @@ impl ItemEvents {
             status,
             reason,
             usage,
+            continuable: step.continuable,
             check,
         });
     }
@@ -1251,6 +1253,7 @@ impl Source for ItemEvents {
             status: ending.status,
             reason: ending.reason,
             usage: ending.usage,
+            continuable: ending.continuable,
             replay,
         };
         self.ending = None;
