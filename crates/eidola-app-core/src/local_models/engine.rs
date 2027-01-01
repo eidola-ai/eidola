@@ -19,7 +19,7 @@ use crate::changes::{BroadcastSource, Change};
 use crate::config::Config;
 use crate::error::AppError;
 
-use super::context::{CHECKPOINTS, EngineRoom, SLOTS};
+use super::context::{CHECKPOINTS, EngineRoom};
 use super::*;
 
 /// How long a spawned engine gets to reach `/health` = 200 before the load
@@ -1783,7 +1783,7 @@ impl Inner {
             .env_remove("LLAMA_ARG_API_KEY_FILE")
             .args(["--alias", &model_id])
             .args(["-c", &room.tokens.to_string()])
-            .args(["--parallel", &SLOTS.to_string()])
+            .args(["--parallel", &room.slots.to_string()])
             .arg("--kv-unified")
             .args(["--ctx-checkpoints", &CHECKPOINTS.to_string()])
             .args(["--cache-ram", &(room.saved_bytes >> 20).to_string()])
@@ -2566,6 +2566,7 @@ mod tests {
     fn room(footprint: u64) -> EngineRoom {
         EngineRoom {
             tokens: SMALLEST_CONTEXT,
+            slots: 4,
             footprint,
             saved_bytes: 0,
         }

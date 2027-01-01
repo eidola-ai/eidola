@@ -17,10 +17,15 @@
 //! - the whole engine is at most five eighths of the machine's memory, a
 //!   little less than the two thirds macOS lets the GPU of a small Mac hold.
 //!
+//! It answers up to [`MOST_SLOTS`] requests at once. What each slot keeps for
+//! itself, whatever the window, can be gigabytes, so a model that keeps much
+//! gets fewer, never below [`FEWEST_SLOTS`]: as many as an eighth of that same
+//! memory has room for.
+//!
 //! ## What `llama-server` holds
 //!
-//! An engine is started with [`SLOTS`] slots over one shared cache, so a
-//! single conversation can fill the window. Besides the weights it holds, for
+//! An engine's slots share one cache, so a single conversation can fill the
+//! window. Besides the weights it holds, for
 //! each token of the window, a key and a value of every attention layer
 //! (16-bit floats), and for each slot the state of every recurrent layer
 //! (32-bit). A layer with a sliding window keeps only the cells of that. One
@@ -30,7 +35,8 @@
 //! What a cache cannot be rolled back to, it keeps copies of: a recurrent
 //! state and a sliding window are copied at points along a conversation
 //! ([`CHECKPOINTS`]), so that the next turn, which leaves out the last one's
-//! reasoning, starts from one. A conversation that gives way to another is set
+//! reasoning, starts from one. Each slot has its own, and may keep them when
+//! its conversation has gone. A conversation that gives way to another is set
 //! aside whole in memory, where there is room for it
 //! ([`EngineRoom::saved_bytes`]).
 
@@ -39,11 +45,14 @@ use super::gguf::GgufInfo;
 
 const GIB: u64 = 1 << 30;
 
-/// How many requests an engine answers at once (`--parallel`), sharing one
-/// window.
-pub(super) const SLOTS: u64 = 4;
+/// The most requests an engine answers at once.
+const MOST_SLOTS: u64 = 4;
 
-/// The most copies of its state kept for one conversation
+/// The fewest: a second one, so that a short request of the app's own beside a
+/// conversation does not take the conversation's place.
+const FEWEST_SLOTS: u64 = 2;
+
+/// The most copies of its state each slot keeps of its conversation
 /// (`--ctx-checkpoints`): all that one turn makes, since the engine makes two
 /// at the end of each request's prompt. The next turn leaves out this one's
 /// reasoning, so it starts from one that the turn's first request made; with
@@ -75,6 +84,9 @@ const UNKNOWN_BYTES: u64 = GIB;
 pub(super) struct EngineRoom {
     /// The window (`-c`).
     pub(super) tokens: u32,
+    /// How many requests it answers at once (`--parallel`), sharing the
+    /// window.
+    pub(super) slots: u64,
     /// The estimate of all it holds, weights and set-aside conversations
     /// included: what the eviction planner counts.
     pub(super) footprint: u64,
@@ -97,6 +109,7 @@ impl EngineRoom {
         let Some((shape, trained)) = info.and_then(Shape::of).zip(trained) else {
             return Self {
                 tokens: smallest,
+                slots: FEWEST_SLOTS,
                 footprint: weights.saturating_add(UNKNOWN_BYTES),
                 saved_bytes: 0,
             };
@@ -105,8 +118,13 @@ impl EngineRoom {
         let machine = machine.unwrap_or(0);
         let most = machine / 8 * 5;
         let share = machine.saturating_sub(8 * GIB) / 8;
+        let slots = (FEWEST_SLOTS + 1..=MOST_SLOTS)
+            .rev()
+            .find(|slots| shape.slot(trained).saturating_mul(*slots) <= share)
+            .unwrap_or(FEWEST_SLOTS);
         let fits = |tokens: u32| {
-            shape.window_share(tokens) <= share && base.saturating_add(shape.held(tokens)) <= most
+            shape.window_share(tokens) <= share
+                && base.saturating_add(shape.held(tokens, slots)) <= most
         };
         let mut tokens = smallest;
         while tokens < trained {
@@ -116,7 +134,7 @@ impl EngineRoom {
             }
             tokens = next;
         }
-        let footprint = base.saturating_add(shape.held(tokens));
+        let footprint = base.saturating_add(shape.held(tokens, slots));
         let saved = shape.saved(tokens);
         let saved_bytes = if footprint.saturating_add(saved) <= most {
             saved
@@ -125,6 +143,7 @@ impl EngineRoom {
         };
         Self {
             tokens,
+            slots,
             footprint: footprint.saturating_add(saved_bytes),
             saved_bytes,
         }
@@ -203,7 +222,9 @@ impl Shape {
         }
         // A model may have both in every layer, which then reads as attention.
         let with_state = if recurrent == 0 { layers } else { recurrent };
-        shape.recurrent = state_bytes(info).saturating_mul(with_state);
+        shape.recurrent = state_bytes(info)
+            .saturating_mul(with_state)
+            .saturating_add(phrase_bytes(info));
         Some(shape)
     }
 
@@ -224,14 +245,21 @@ impl Shape {
             .saturating_add(self.recurrent)
     }
 
-    /// What the engine holds for a window of `tokens`, with one conversation
-    /// that fills it.
-    fn held(&self, tokens: u32) -> u64 {
+    /// What a slot keeps for itself: its state, and the copies of it and of
+    /// what the sliding layers see.
+    fn slot(&self, tokens: u32) -> u64 {
+        self.checkpoint(tokens)
+            .saturating_mul(CHECKPOINTS)
+            .saturating_add(self.recurrent)
+    }
+
+    /// The most an engine with `slots` slots holds for a window of `tokens`.
+    fn held(&self, tokens: u32, slots: u64) -> u64 {
         let window = u64::from(tokens);
         // Every slot's sliding window, in whole blocks of 256 cells.
         let sliding = self
             .sliding_window
-            .saturating_mul(SLOTS)
+            .saturating_mul(slots)
             .saturating_add(BATCH)
             .min(window)
             .next_multiple_of(256);
@@ -239,8 +267,7 @@ impl Shape {
             .saturating_add(COMPUTE_BYTES_PER_TOKEN)
             .saturating_mul(window)
             .saturating_add(self.per_sliding_token.saturating_mul(sliding))
-            .saturating_add(self.recurrent.saturating_mul(SLOTS))
-            .saturating_add(self.checkpoint(tokens).saturating_mul(CHECKPOINTS))
+            .saturating_add(self.slot(tokens).saturating_mul(slots))
     }
 
     /// What one conversation that fills the window takes set aside, its
@@ -308,7 +335,7 @@ fn indexer_width(info: &GgufInfo, layer: u64, value: u64) -> u64 {
         // The key and the pool's, whose size is the compression ratio.
         Some("qwen4exp") => key.saturating_mul(2),
         // The key for every second token, but for each of the slots apart.
-        Some("deepseek41") => key.saturating_mul(SLOTS / 2),
+        Some("deepseek41") => key.saturating_mul(MOST_SLOTS / 2),
         // A value of one head is set aside with the key, and not used.
         Some("minimax-m3") => key.saturating_add(value),
         Some("hy_v4_flash") if pools => key.saturating_mul(2),
@@ -331,6 +358,20 @@ fn state_bytes(info: &GgufInfo) -> u64 {
     state
         .saturating_mul(inner)
         .saturating_add(inputs)
+        .saturating_mul(4)
+}
+
+/// What the layers that look up phrases keep for a conversation: their last
+/// inputs, in 32-bit floats.
+fn phrase_bytes(info: &GgufInfo) -> u64 {
+    let of = |name: &str| info.number(name).unwrap_or(0);
+    let layers = info.numbers("ple.layers").map_or(0, <[u64]>::len) as u64;
+    of("ple.conv_kernel")
+        .saturating_sub(1)
+        .saturating_mul(of("ple.ngram_size"))
+        .saturating_mul(of("hyper_connection.count"))
+        .saturating_mul(of("embedding_length"))
+        .saturating_mul(layers)
         .saturating_mul(4)
 }
 
@@ -427,6 +468,10 @@ mod tests {
             ("qwen4exp.attention.recurrent_layers", Flags(&RECURRENT)),
             ("qwen4exp.attention.indexer.head_count", U32(4)),
             ("qwen4exp.attention.indexer.key_length", U32(128)),
+            ("qwen4exp.hyper_connection.count", U32(4)),
+            ("qwen4exp.ple.layers", U32(1)),
+            ("qwen4exp.ple.ngram_size", U32(3)),
+            ("qwen4exp.ple.conv_kernel", U32(4)),
         ])
     }
 
@@ -466,15 +511,15 @@ mod tests {
         assert_eq!(of(&dense()).recurrent, 0);
         let nine = of(&hybrid_9b());
         assert_eq!(nine.per_token * 262_144, 8_192 * MIB);
-        assert_eq!(nine.recurrent * SLOTS, 201 * MIB);
+        assert_eq!(nine.recurrent * 4, 201 * MIB);
         let twenty_seven = of(&hybrid_27b());
         assert_eq!(twenty_seven.per_token * 65_536, 4_096 * MIB);
-        assert_eq!(twenty_seven.recurrent * SLOTS, 598 * MIB + MIB / 2);
+        assert_eq!(twenty_seven.recurrent * 4, 598 * MIB + MIB / 2);
         // Keys and values, and the indexer's own cache.
         let indexed = of(&indexed());
         assert_eq!(indexed.per_token * 372_736, (7_280 + 1_820) * MIB);
         assert_eq!(indexed.per_token * 8_192, (160 + 40) * MIB);
-        assert_eq!(indexed.recurrent * SLOTS, 251 * MIB + MIB / 4);
+        assert_eq!(indexed.recurrent * 4, 252 * MIB + MIB / 8 * 3);
         let gemma = of(&sliding());
         assert_eq!(gemma.per_token * 131_072, 768 * MIB);
         assert_eq!(gemma.per_sliding_token * 2_560, 30 * MIB);
@@ -594,6 +639,36 @@ mod tests {
         assert_eq!(windows(&indexed(), 31_374), [8_192, 8_192, 8_192, 299_008]);
     }
 
+    /// A model answers fewer requests at once where each of them keeps much.
+    #[test]
+    fn the_slots_fit_what_each_keeps() {
+        let slots = |info: &GgufInfo, weights_mib: u64| {
+            [8, 16, 32, 64, 128].map(|machine| plan(info, weights_mib, machine).slots)
+        };
+        assert_eq!(slots(&dense(), 2_860), [4, 4, 4, 4, 4]);
+        assert_eq!(slots(&sliding(), 3_194), [2, 4, 4, 4, 4]);
+        assert_eq!(slots(&hybrid_9b(), 5_700), [2, 2, 3, 4, 4]);
+        assert_eq!(slots(&hybrid_27b(), 16_841), [2, 2, 2, 2, 4]);
+        assert_eq!(slots(&indexed(), 31_374), [2, 2, 2, 4, 4]);
+    }
+
+    /// Every slot's copies are counted, and apart from them those of a
+    /// conversation set aside.
+    #[test]
+    fn every_slots_checkpoints_are_counted() {
+        let shape = Shape::of(&hybrid_27b()).unwrap();
+        let copy = shape.recurrent;
+        let window = 8_192 * (shape.per_token + COMPUTE_BYTES_PER_TOKEN);
+        for slots in 2..=4 {
+            // Each slot's state, and two copies for each of a turn's requests.
+            assert_eq!(shape.held(8_192, slots), window + slots * 17 * copy);
+        }
+        assert_eq!(shape.saved(8_192), 8_192 * shape.per_token + 17 * copy);
+        // A sliding window is copied as far as a layer sees, a batch included.
+        let shape = Shape::of(&sliding()).unwrap();
+        assert_eq!(shape.slot(131_072), 16 * 1_024 * shape.per_sliding_token);
+    }
+
     /// Whatever the machine, a window past the smallest leaves the engine
     /// within its share, and the estimate counts all it may hold.
     #[test]
@@ -612,7 +687,10 @@ mod tests {
                     let room = plan(&info, weights, machine);
                     assert_eq!(
                         room.footprint,
-                        weights * MIB + BASE_BYTES + shape.held(room.tokens) + room.saved_bytes
+                        weights * MIB
+                            + BASE_BYTES
+                            + shape.held(room.tokens, room.slots)
+                            + room.saved_bytes
                     );
                     if room.tokens > SMALLEST_CONTEXT || room.saved_bytes > 0 {
                         assert!(room.footprint <= machine * GIB / 8 * 5, "{room:?}");
@@ -642,6 +720,7 @@ mod tests {
     fn a_header_or_a_machine_that_says_nothing_gets_the_smallest_window() {
         let unknown = EngineRoom {
             tokens: SMALLEST_CONTEXT,
+            slots: 2,
             footprint: 5 * GIB,
             saved_bytes: 0,
         };
