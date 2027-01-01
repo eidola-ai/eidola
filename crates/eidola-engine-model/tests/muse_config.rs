@@ -113,6 +113,8 @@ fn unknown_keys_and_unsupported_values_are_refused() {
         ("num_key_value_heads", json!(3)),
         ("num_hidden_layers", json!(51)),
         ("sliding_window", json!(0)),
+        ("max_position_embeddings", json!(0)),
+        ("bos_token_id", json!(202_048)),
         ("final_logit_softcapping", json!(0.0)),
         ("model_type", json!("muse")),
     ];
@@ -157,6 +159,8 @@ fn unsupported_drafters_are_refused() {
     parse_drafter(&released).unwrap();
     for (at, value) in [
         ("/is_causal", json!(true)),
+        ("/hidden_size", json!(0)),
+        ("/intermediate_size", json!(0)),
         ("/layer_types/0", json!("full_attention")),
         ("/attention_bias", json!(true)),
         ("/dflash_config/block_size", json!(1)),
@@ -170,6 +174,10 @@ fn unsupported_drafters_are_refused() {
         *v.pointer_mut(at).unwrap() = value;
         assert!(parse_drafter(&v).is_err(), "{at} accepted");
     }
+    let mut v = released.clone();
+    v["num_hidden_layers"] = json!(0);
+    v["layer_types"] = json!([]);
+    assert!(parse_drafter(&v).is_err(), "no layers accepted");
     let mut v = released;
     v["dflash_config"]["surprise"] = json!(1);
     assert!(parse_drafter(&v).is_err());

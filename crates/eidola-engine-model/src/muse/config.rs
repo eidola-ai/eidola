@@ -349,7 +349,13 @@ impl MuseConfig {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        for id in [c.image_token_id, c.video_token_id, t.eos_token_id] {
+        require(t.max_position_embeddings > 0, || invalid("no positions"))?;
+        for id in [
+            c.image_token_id,
+            c.video_token_id,
+            t.bos_token_id,
+            t.eos_token_id,
+        ] {
             require((id as usize) < t.vocab_size, || {
                 invalid(format!("token {id} is outside the vocabulary"))
             })?;
@@ -494,6 +500,10 @@ impl DrafterConfig {
                 && c.layer_types.len() == c.num_hidden_layers
                 && c.layer_types.iter().all(|t| t == "sliding_attention"),
             || unsupported("a drafter layer that is causal or not windowed"),
+        )?;
+        require(
+            c.num_hidden_layers > 0 && c.hidden_size > 0 && c.intermediate_size > 0,
+            || invalid("a drafter dimension of zero"),
         )?;
         require(
             d.conv_kernel_size > 0
