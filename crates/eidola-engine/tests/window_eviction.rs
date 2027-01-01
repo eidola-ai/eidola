@@ -445,6 +445,44 @@ fn an_older_message_is_computed_again_only_under_pressure() {
     }
 }
 
+/// An answer cut at its length limit is continued later: a request whose prompt is the last
+/// one and the answer so far, all of it declared as cached. Wherever in a block it was cut,
+/// and however long the other conversations pushed on the window pool meanwhile, the
+/// continuation is not refused: the end of the answer is its conversation's newest point,
+/// and the others' older ones go before it.
+#[test]
+fn a_cut_answer_is_continued_from_its_end_under_pressure() {
+    for shape in SHAPES {
+        for cut in 0..BS {
+            let mut h = Harness::new(
+                layout(shape, 1024, floor(shape, 4, 1, 150)),
+                schedule(),
+                MockConfig::default(),
+            );
+            let mut held = talk(&mut h, 0, 1, 2).pop().unwrap();
+            held.extend(&h.outputs[&1]);
+            held.extend(TestRng(7).tokens(60, VOCAB));
+            h.submit(request(50, held.clone(), greedy(), 40 + cut, keyed(1)));
+            h.run();
+            assert_eq!(h.finished[&50], FinishReason::Length);
+            held.extend(&h.outputs[&50]);
+
+            for key in 2..5 {
+                talk(&mut h, 100 * key as u64, key, 5);
+            }
+            assert!(h.eng.kv().stripped_windows() > 0, "{shape}: pressure");
+            let mut next = request(60, held.clone(), greedy(), OUT, keyed(1));
+            next.required_cached_tokens = declarable_cached_tokens(held.len() as u64);
+            h.submit(next);
+            h.run();
+            h.flush();
+            assert_eq!(h.finished[&60], FinishReason::Length, "{shape}, cut {cut}");
+            assert_eq!(h.cached[&60], resumable(&held), "{shape}, cut {cut}");
+            assert_eq!(h.outputs[&60], h.expected(&held, &greedy(), OUT, &[]));
+        }
+    }
+}
+
 /// Conversations under one key that begin with the same long prompt and part after it: the
 /// window where they part is kept for the next of them, however far each has gone on and
 /// whatever the pressure of their own older points.
