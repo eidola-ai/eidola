@@ -85,6 +85,10 @@ pub enum StreamEnd {
     /// The connection dropped inside the chunked body: a transport failure
     /// after the refund arrived.
     Abort,
+    /// `[DONE]`, then the connection dropped inside the padding after it.
+    DoneThenAbort,
+    /// `[DONE]`, then an event past what any is read to.
+    DoneThenFlood,
 }
 
 /// A chat body read as the gateway reads it: by its strict request type, then
@@ -3825,6 +3829,12 @@ async fn handle_chat(
                 StreamEnd::Eof => sse.end(),
                 // Half of a chunk, and the connection closes under it.
                 StreamEnd::Abort => sse.raw(b"40\r\ndata: {\"cho"),
+                StreamEnd::DoneThenFlood => (0..24)
+                    .fold(sse.event("[DONE]").chunk(":"), |sse, _| {
+                        sse.chunk(vec![b' '; 64 * 1024])
+                    })
+                    .end(),
+                StreamEnd::DoneThenAbort => sse.event("[DONE]").raw(b"40\r\n:    "),
             }
             .play(stream)
             .await

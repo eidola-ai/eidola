@@ -387,6 +387,38 @@ fn a_namespace_s_tools_are_named_by_it_both_ways() {
     );
 }
 
+/// A namespace and a name that say nothing are refused before they are joined,
+/// and a choice is held to its members as a tool is.
+#[test]
+fn a_name_says_something() {
+    let tool = |name: &str| json!({"type": "function", "name": name});
+    let space =
+        |name: &str, tool: Value| json!([{"type": "namespace", "name": name, "tools": [tool]}]);
+    for (tools, param) in [
+        (json!([tool("")]), "tools[0].name"),
+        (space("n", tool("")), "tools[0].tools[0].name"),
+        (space("", tool("f")), "tools[0]"),
+    ] {
+        assert_eq!(read(&with("tools", tools)).unwrap_err().param, param);
+    }
+    for namespace in [json!(""), json!(1)] {
+        let choice = json!({"type": "function", "name": "f", "namespace": namespace});
+        let refused = read(&with("tool_choice", choice)).unwrap_err();
+        assert_eq!(refused.param, "tool_choice.namespace");
+        let call = json!([{"type": "function_call", "call_id": "c", "name": "f",
+            "arguments": "{}", "namespace": namespace}]);
+        assert_eq!(read(&input(call)).unwrap_err().param, "input[0].namespace");
+    }
+    let choice = json!({"type": "function", "name": "f", "namespace": null, "extra": true});
+    let mut request = with("tool_choice", choice);
+    request["tools"] = json!([tool("f")]);
+    assert_eq!(left_out(&read_ok(&request)), Some("tool_choice.extra"));
+    assert_eq!(
+        read_ok(&request).tool_choice,
+        Some(json!({"type": "function", "name": "f"}))
+    );
+}
+
 /// Requests recorded from the tools themselves, shortened: what each says is
 /// read whole, and what is left out is what it can do without.
 #[test]

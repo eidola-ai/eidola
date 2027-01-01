@@ -2005,9 +2005,23 @@ struct BilledEnding {
 /// refund arrived — those three under `NotStored`, where the in-band token is
 /// the only copy — and a transport failure before it, which only recovery
 /// settles.
-const BILLED_ENDINGS: [BilledEnding; 4] = [
+const BILLED_ENDINGS: [BilledEnding; 6] = [
     BilledEnding {
         chat: ChatBehavior::StreamingMetadataThen(StreamEnd::Done),
+        refund: RefundMode::NotStored,
+        whole: true,
+        in_band: true,
+        failure: None,
+    },
+    BilledEnding {
+        chat: ChatBehavior::StreamingMetadataThen(StreamEnd::DoneThenFlood),
+        refund: RefundMode::NotStored,
+        whole: true,
+        in_band: true,
+        failure: None,
+    },
+    BilledEnding {
+        chat: ChatBehavior::StreamingMetadataThen(StreamEnd::DoneThenAbort),
         refund: RefundMode::NotStored,
         whole: true,
         in_band: true,
@@ -2104,6 +2118,7 @@ fn billed_stream_ending(ending: BilledEnding, keyed: bool) {
     match ending.failure {
         None => {
             assert!(is_whole(&body), "{case}: {body}");
+            assert!(!body.contains("response.failed"), "{case}: {body}");
         }
         Some(failure) => {
             assert!(
@@ -2155,7 +2170,15 @@ fn billed_stream_ending(ending: BilledEnding, keyed: bool) {
 
     let rows = completion_rows(&core);
     assert_eq!(rows.len(), 1, "{case}: {rows:#?}");
-    match ending.failure {
+    // The exchange's row says how its connection ended, whole answer or not.
+    let broke = matches!(
+        ending.chat,
+        ChatBehavior::StreamingMetadataThen(StreamEnd::DoneThenAbort)
+    );
+    match ending
+        .failure
+        .or(broke.then_some("reading the response failed"))
+    {
         None => assert_eq!(rows[0].error, None, "{case}"),
         Some(failure) => assert!(
             rows[0]
@@ -7527,10 +7550,16 @@ fn respond(core: &Arc<AppCore>, key: &str, body: &str, stream: bool) -> serde_js
 
 /// **An answer a tool sends back is declared cached with the prompt before it**,
 /// its items as they were generated: a tool keeps what it was given and adds its
-/// result, and need not keep the reasoning's text.
+/// result, and need not keep the reasoning's text. Nor does a later system
+/// message, which the model is given as the user's, keep it from being known.
 #[test]
 fn an_answer_a_tool_sends_back_is_declared_cached() {
-    for (replays, stream) in [(true, false), (true, true), (false, false)] {
+    for (replays, stream, later) in [
+        (true, false, false),
+        (true, true, false),
+        (false, false, false),
+        (true, false, true),
+    ] {
         run(move || {
             let script = chat_harness::items::Script {
                 items: vec![
@@ -7543,7 +7572,11 @@ fn an_answer_a_tool_sends_back_is_declared_cached() {
                 output_tokens: 1_300,
                 cut: false,
             };
-            let (mock, core, _dir) = core_for(scripted(vec![script], replays));
+            let mut config = scripted(vec![script], replays);
+            if later {
+                config.declared_architecture = Some("Qwen38Dense27B");
+            }
+            let (mock, core, _dir) = core_for(config);
             core.test_ask_for_items();
             with_account(&core);
             let key = armed(&core);
@@ -7556,6 +7589,10 @@ fn an_answer_a_tool_sends_back_is_declared_cached() {
             });
             let mut input =
                 vec![serde_json::json!({"role": "user", "content": long_prompt("one")})];
+            if later {
+                input.push(serde_json::json!({"role": "developer", "content": "Be brief."}));
+            }
+            let prompt = input.len();
             let ask = |input: &[serde_json::Value]| {
                 let body = completion_body(&input.to_vec().into(), extra.clone());
                 respond(&core, &key, &body, stream)
@@ -7578,6 +7615,8 @@ fn an_answer_a_tool_sends_back_is_declared_cached() {
             let bodies = mock.items_bodies();
             assert_eq!(bodies.len(), 2);
             let sent = bodies[1]["input"].as_array().unwrap();
+            let sent = &sent[prompt - 1..];
+            assert_eq!(sent[0]["role"], "user");
             let tokens: Vec<_> = sent[1..4].iter().map(|i| i["tokens"].as_str()).collect();
             let given = [Some("BB"), Some("BBH"), Some("CD")];
             assert_eq!(tokens, if replays { given } else { [None; 3] });

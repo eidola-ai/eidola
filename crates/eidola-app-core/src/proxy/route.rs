@@ -1103,6 +1103,9 @@ impl Inner {
         };
         // The client may have been waited for; the clock is read once it is here.
         let mut request = request.clone();
+        // Before an answer is looked for among those kept, which are known by
+        // the conversation as it was sent.
+        soften_for(&mut request, &route.to);
         if let Some(cache) = &route.cache {
             let at = cache.clock.now_ms();
             let (lineage, model) = (&cache.lineage, &cache.key_model);
@@ -1116,7 +1119,7 @@ impl Inner {
         let whole = route.to.upstream.whole_answer();
         let stream = request.stream || whole.streams();
         let mut body =
-            hold_to_route(&mut request, &route.to, max_output_tokens, stream).map_err(refused)?;
+            hold_to_route(&request, &route.to, max_output_tokens, stream).map_err(refused)?;
         // A keyed request carries the placeholder until its key is claimed
         // as the body is written ([`proxy_keyed_body`]); the body the Record
         // keeps never holds a key.
@@ -1737,10 +1740,9 @@ impl Inner {
                 ending = Some(out.end(reader, false, &mut writer, keep).await);
             }
             // An answer that failed says why, whatever then stopped its stream.
-            let ending = match (read_error, ending) {
-                (_, Some(Err(error))) | (Some(error), _) => Some(Err(error)),
-                (None, ending) => ending,
-            };
+            // One given whole stays whole: its end has been sent, and nothing
+            // after it is the answer's.
+            let ending = ending.or(read_error.map(Err));
             // **A stream that failed after the head went out ends with the
             // failure said**, classified as the same failure before the head
             // would be (`error_answer`), so a tool never takes an answer cut
@@ -2096,11 +2098,20 @@ fn declared_prefix_refusal(status: u16, body: Option<&Value>) -> Option<String> 
     ))
 }
 
+/// Say a later system message as the user's, where `to`'s model renders none
+/// there and the caller's key lets a request be changed.
+fn soften_for(request: &mut ProxyRequest, to: &Route) {
+    let ours = to.upstream.listed().is_some() || matches!(to.upstream, Upstream::Local { .. });
+    if ours && !request.is_strict() {
+        request.soften_later_system(to.prompt_format());
+    }
+}
+
 /// What a request asks its route, held to what the route takes before anything
 /// is spent: the body to send it. A refusal names the member as the caller
 /// wrote it.
 fn hold_to_route(
-    request: &mut ProxyRequest,
+    request: &ProxyRequest,
     to: &Route,
     max_output_tokens: u32,
     stream: bool,
@@ -2108,9 +2119,6 @@ fn hold_to_route(
     let refuse =
         |param: &str, message: &str| Err(RequestRefusal::unsupported(param, message.to_string()));
     let eidola = to.upstream.listed().is_some();
-    if !request.is_strict() && (eidola || matches!(to.upstream, Upstream::Local { .. })) {
-        request.soften_later_system(to.prompt_format());
-    }
     // **A setting goes only where it applies.** `reasoning_effort` is an
     // external backend's own member, for its reader to judge; an Eidola model
     // whose format is not known, and a local engine's template, say nothing of
@@ -3300,7 +3308,11 @@ mod tests {
                 strict_fields: strict,
                 ..caller()
             });
-            hold_to_route(&mut request, route, 64, true).map_err(|refusal| refusal.param)
+            {
+                soften_for(&mut request, route);
+                hold_to_route(&request, route, 64, true)
+            }
+            .map_err(|refusal| refusal.param)
         };
         let effort = serde_json::json!({
             "model": "m", "input": "hi", "reasoning": {"effort": "low"},
