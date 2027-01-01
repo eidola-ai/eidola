@@ -9,7 +9,7 @@
 // (csrc/cutlass_fp8_blockwise_gemm.cu, csrc/cutlass_bf16_gemm.cu,
 // csrc/cutlass_fp8_blockwise_swap.cu, csrc/cutlass_fp8_blockwise_split.cu,
 // csrc/cutlass_bf16_gemm_bf16out.cu, csrc/cutlass_fp8_blockwise_grouped.cu,
-// csrc/cutlass_bf16_gemm_swap.cu), so its types
+// csrc/cutlass_bf16_gemm_swap.cu, csrc/cutlass_nvfp4_gemm.cu), so its types
 // are exactly the AOT kernels' types, and for a list of problem shapes and
 // fixed fake device addresses runs CUTLASS's own host path
 // (`GemmKernel::to_underlying_arguments`, `get_grid_shape`, `can_implement`,
@@ -30,6 +30,11 @@
 //     -Icutlass/include -Icutlass/tools/util/include -Icrates/eidola-engine-kernels/csrc \
 //     crates/eidola-engine-cuda/oracle/cutlass_params.cu -lcuda -ldl -o cutlass-params
 //   ./cutlass-params > crates/eidola-engine-cuda/tests/data/cutlass_params.jsonl
+//   ./cutlass-params nvfp4 > crates/eidola-engine-cuda/tests/data/cutlass_nvfp4.jsonl
+//
+// The second run is the NVFP4 GEMM's alone: its Params, whose descriptors
+// include the scales', and two operands stored by CuTe's own element writes,
+// which `cutlass::nvfp4` must reproduce (`tests/muse_cutlass.rs`).
 //
 // Built with `-DEIDOLA_ORACLE_NO_DRIVER` (and without `-lcuda`) it runs on a
 // host with no GPU and no driver, inside the kernel build's own toolchain
@@ -37,7 +42,9 @@
 // logged with its arguments, but the descriptor it returns is zeros, and each
 // record says `"driver":false`. The Params bytes CUTLASS defines outside the
 // descriptors are what a GPU host prints; the Rust test compares those, and
-// on a GPU it encodes the logged descriptors itself.
+// on a GPU it encodes the logged descriptors itself. (The NVFP4 records'
+// stand-in descriptors are all ones, which shows the bit CuTe clears after
+// encoding one.)
 
 #include <cuda.h>
 #include <dlfcn.h>
@@ -51,6 +58,8 @@
 // Route CUTLASS's descriptor encoding through a logger that forwards to the
 // driver.
 static std::vector<std::string> g_encodes;
+// What a descriptor encoded without a driver holds.
+static int g_blank = 0;
 CUresult oracle_encode(CUtensorMap* map, CUtensorMapDataType dtype, cuuint32_t rank, void* addr,
                        const cuuint64_t* dims, const cuuint64_t* strides, const cuuint32_t* box,
                        const cuuint32_t* elem_strides, CUtensorMapInterleave interleave,
@@ -66,6 +75,7 @@ CUresult oracle_encode(CUtensorMap* map, CUtensorMapDataType dtype, cuuint32_t r
 #include "cutlass_bf16_gemm_bf16out.cu"
 #include "cutlass_fp8_blockwise_grouped.cu"
 #include "cutlass_bf16_gemm_swap.cu"
+#include "cutlass_nvfp4_gemm.cu"
 
 #undef cuTensorMapEncodeTiled
 
@@ -94,7 +104,7 @@ CUresult oracle_encode(CUtensorMap* map, CUtensorMapDataType dtype, cuuint32_t r
            (int)interleave, (int)swizzle, (int)l2, (int)oob);
   g_encodes.push_back(buf);
 #if defined(EIDOLA_ORACLE_NO_DRIVER)
-  memset(map, 0, sizeof *map);
+  memset(map, g_blank, sizeof *map);
   return CUDA_SUCCESS;
 #else
   return cuTensorMapEncodeTiled(map, dtype, rank, addr, dims, strides, box, elem_strides, interleave,
@@ -496,7 +506,103 @@ static void fp8_grouped(int groups, int n, int k, int rows, int sm_count) {
   g_sm_count = 148;
 }
 
-int main() {
+// The NVFP4 GEMM (`cutlass_nvfp4_gemm`), recorded in the executor's terms: `m`
+// activation rows at kA (scales at kSFA), the weight `[n, k]` at kB (scales at
+// kSFB). A swapped instance's A is the weight and its D column-major. The record
+// leads with each descriptor's offset in Params: A, B, SFA, SFB, the four
+// fallbacks, D.
+using Nvfp4Scales = cutlass::detail::Sm1xxBlockScaledConfig<16>;
+
+template <class Params>
+static std::string nvfp4_descriptors(Params const& p) {
+  const char* base = reinterpret_cast<const char*>(&p);
+  auto off = [&](const void* d) { return reinterpret_cast<const char*>(d) - base; };
+  auto const& l = p.mainloop;
+  char buf[512];
+  snprintf(buf, sizeof buf, "\"descriptors\":[%td,%td,%td,%td,%td,%td,%td,%td,%td],",
+           off(l.tma_load_a.get_tma_descriptor()), off(l.tma_load_b.get_tma_descriptor()),
+           off(l.tma_load_sfa.get_tma_descriptor()), off(l.tma_load_sfb.get_tma_descriptor()),
+           off(l.tma_load_a_fallback.get_tma_descriptor()),
+           off(l.tma_load_b_fallback.get_tma_descriptor()),
+           off(l.tma_load_sfa_fallback.get_tma_descriptor()),
+           off(l.tma_load_sfb_fallback.get_tma_descriptor()),
+           off(p.epilogue.tma_store_d.get_tma_descriptor()));
+  return buf;
+}
+
+template <class K, bool Swapped>
+static void nvfp4(const char* name, int m, int n, int k, float alpha) {
+  using StrideA = typename K::StrideA;
+  using StrideB = typename K::StrideB;
+  using StrideD = typename K::StrideD;
+  using StrideC = typename K::StrideC;
+  using Code = cutlass::float_e2m1_t;
+  using Scale = cutlass::float_ue4m3_t;
+  const int cm = Swapped ? n : m, cn = Swapped ? m : n;
+  auto sa = cutlass::make_cute_packed_stride(StrideA{}, cute::make_shape(cm, k, 1));
+  auto sb = cutlass::make_cute_packed_stride(StrideB{}, cute::make_shape(cn, k, 1));
+  auto sd = cutlass::make_cute_packed_stride(StrideD{}, cute::make_shape(cm, cn, 1));
+  auto sc = cutlass::make_cute_packed_stride(StrideC{}, cute::make_shape(cm, cn, 1));
+  auto lsfa = Nvfp4Scales::tile_atom_to_shape_SFA(cute::make_shape(cm, cn, k, 1));
+  auto lsfb = Nvfp4Scales::tile_atom_to_shape_SFB(cute::make_shape(cm, cn, k, 1));
+  typename K::Arguments args{
+      cutlass::gemm::GemmUniversalMode::kGemm,
+      {cm, cn, k, 1},
+      {reinterpret_cast<Code*>(Swapped ? kB : kA), sa, reinterpret_cast<Code*>(Swapped ? kA : kB),
+       sb, reinterpret_cast<Scale*>(Swapped ? kSFB : kSFA), lsfa,
+       reinterpret_cast<Scale*>(Swapped ? kSFA : kSFB), lsfb},
+      {{alpha, 0.0f}, nullptr, sc, reinterpret_cast<cutlass::bfloat16_t*>(kD), sd},
+      hw()};
+  g_descriptors<typename K::Params> = nvfp4_descriptors<typename K::Params>;
+  emit<K>(name, m, n, k, alpha, args);
+}
+
+// One operand `[rows, k]` as CuTe's own element writes store it: code
+// `(7 r + 3 j) % 16` at row r, column j, and the scale of block b of row r
+// numbered `(r * (k / 16) + b) % 127`; bytes no element owns are 0xff.
+static void nvfp4_storage(int rows, int k) {
+  using Code = cutlass::float_e2m1_t;
+  std::vector<unsigned char> codes(rows * k / 2, 0xff);
+  auto codes_t = cute::make_tensor(
+      cute::recast_ptr<Code>(reinterpret_cast<Code*>(codes.data())),
+      cute::make_layout(cute::make_shape(rows, k), cute::make_stride(int64_t(k), cute::_1{})));
+  auto layout = Nvfp4Scales::tile_atom_to_shape_SFA(cute::make_shape(rows, 1, k, 1));
+  std::vector<unsigned char> scales(cute::size(cute::filter_zeros(layout)), 0xff);
+  for (int r = 0; r < rows; ++r)
+    for (int j = 0; j < k; ++j) {
+      codes_t(r, j) = cutlass::float_e2m1_t::bitcast((7 * r + 3 * j) % 16);
+      scales[layout(r, j, 0)] = (r * (k / 16) + j / 16) % 127;
+    }
+  auto dump = [](std::vector<unsigned char> const& v) {
+    std::string s;
+    for (unsigned char b : v) s += hex(b);
+    return s;
+  };
+  printf("{\"storage\":{\"rows\":%d,\"k\":%d},\"codes\":\"%s\",\"scales\":\"%s\"}\n", rows, k,
+         dump(codes).c_str(), dump(scales).c_str());
+}
+
+static void nvfp4_records() {
+  g_blank = 0xff;
+  for (auto [m, n, k, a] : std::vector<std::tuple<int, int, int, float>>{
+           {1, 39936, 6656, 1.0f}, {64, 6656, 19968, 0.37f}, {65, 256, 512, 1.0f},
+           {3, 136, 256, 1.0f}, {1, 128, 320, 1.0f}, {1, 128, 72, 1.0f},
+           {200, 16, 64, 1.0f}}) {
+    nvfp4<EidolaNvfp4Swap64, true>("nvfp4_swap64", m, n, k, a);
+    nvfp4<EidolaNvfp4Swap128, true>("nvfp4_swap128", m, n, k, a);
+  }
+  for (auto [m, n, k, a] : std::vector<std::tuple<int, int, int, float>>{
+           {1, 39936, 6656, 1.0f}, {2048, 6656, 19968, 0.37f}, {300, 39936, 6656, 1.0f},
+           {129, 264, 256, 1.0f}, {8192, 39936, 6656, 1.0f}, {4096, 256, 512, 1.0f},
+           {5, 16, 64, 1.0f}}) {
+    nvfp4<EidolaNvfp4Wide, false>("nvfp4_wide", m, n, k, a);
+    nvfp4<EidolaNvfp4Pair, false>("nvfp4_pair", m, n, k, a);
+  }
+  nvfp4_storage(130, 192);
+  nvfp4_storage(33, 64);
+}
+
+int main(int argc, char**) {
 #if !defined(EIDOLA_ORACLE_NO_DRIVER)
   if (cuInit(0) != CUDA_SUCCESS) {
     fprintf(stderr, "cuInit failed\n");
@@ -511,6 +617,10 @@ int main() {
     return 1;
   }
 #endif
+  if (argc > 1) {
+    nvfp4_records();
+    return 0;
+  }
   for (auto [m, n, k] : std::vector<std::tuple<int, int, int>>{
            {1, 13824, 4096}, {37, 14848, 4096}, {300, 32768, 4096}, {5, 4096, 16384},
            {128, 128, 128}, {1000, 4096, 2048}, {4, 256, 512}, {2048, 13824, 4096}})

@@ -1,6 +1,6 @@
 //! The CUDA executors of the engine, one module per architecture: [`mimo`]
 //! (MiMo-V2.6 on one GPU), [`deepseek`] (DeepSeek-V4.1 on two) and [`qwen`]
-//! (Qwen3.8 on one).
+//! (Qwen3.8 on one); and [`muse`], Muse Glimmer 1.5's kernels.
 //!
 //! The root modules are what they share: opening a device ([`device`]),
 //! loading kernel images ([`module`]), launch arguments ([`launch`]), BF16 on
@@ -36,6 +36,7 @@ pub mod live_state;
 pub mod memory;
 pub mod mimo;
 pub mod module;
+pub mod muse;
 pub mod ops;
 pub mod permute;
 pub(crate) mod pools;

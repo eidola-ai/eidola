@@ -26,9 +26,10 @@ fn setup() -> Option<(Gpu, KernelDir)> {
 /// device-side requirements `check_device` holds: the largest launch's shared
 /// memory is exactly `REQUIRED_SMEM_PER_BLOCK`, and of the serving images only
 /// the expert path launches clusters (DeepGEMM's instances, the router, and
-/// Qwen4's few-row MoE output, a cluster of four blocks a row). The
-/// tensor-core probe (`qwen4_mma_probe`), which serves nothing, runs its CTA
-/// pairs as clusters of two.
+/// Qwen4's few-row MoE output, a cluster of four blocks a row) and the NVFP4
+/// GEMM's paired tile, a cluster of two. The tensor-core probe
+/// (`qwen4_mma_probe`), which serves nothing, runs its CTA pairs as clusters
+/// of two.
 #[test]
 fn every_entry_and_contract_resolves() {
     use eidola_engine_cuda::mimo::support::REQUIRED_SMEM_PER_BLOCK;
@@ -54,6 +55,9 @@ fn every_entry_and_contract_resolves() {
                     let probe_pair = fatbin.name == "qwen4_mma_probe"
                         && entry.symbol.contains("_pair_")
                         && meta.cluster == [2, 1, 1];
+                    let nvfp4_pair = fatbin.name == "cutlass_nvfp4_gemm"
+                        && entry.symbol == "eidola_cutlass_nvfp4_pair_bf16"
+                        && meta.cluster == [2, 1, 1];
                     let qwen4_finalize = fatbin.name == "qwen4_moe"
                         && entry.symbol == "eidola_qwen4_moe_finalize"
                         && meta.cluster == [4, 1, 1];
@@ -62,6 +66,7 @@ fn every_entry_and_contract_resolves() {
                             || (fatbin.name == "engine_ops"
                                 && entry.symbol == "eidola_router_topk")
                             || qwen4_finalize
+                            || nvfp4_pair
                             || probe_pair,
                         "{}",
                         entry.symbol

@@ -1151,3 +1151,94 @@ fn dependent_launches_wait_on_their_grids() {
         }
     }
 }
+
+/// Muse's own kernels, as Qwen's ([`qwen_kernels_fuse_nothing`]).
+#[test]
+fn muse_kernels_fuse_nothing() {
+    let manifest = Manifest::embedded();
+    let images: [(&str, bool, &[&str]); 2] = [
+        (
+            "muse_ops",
+            false,
+            &[
+                "eidola_muse_conv",
+                "eidola_muse_lin16",
+                "eidola_muse_lin4",
+                "eidola_muse_scores",
+                "eidola_muse_top",
+            ],
+        ),
+        (
+            "muse_ops_div",
+            true,
+            &[
+                "eidola_muse_attn",
+                "eidola_muse_cap",
+                "eidola_muse_gate",
+                "eidola_muse_heads",
+                "eidola_muse_norms",
+                "eidola_muse_path",
+                "eidola_muse_quant",
+            ],
+        ),
+    ];
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        for (name, divides, entries) in images {
+            let cubin = manifest.cubin(name, arch).expect(name);
+            assert_eq!(cubin.profile, "exact", "{name}");
+            let ops = cubin.float_ops.as_ref().expect("float_ops");
+            assert!(ops.ptx_rounded > 0, "{name} {arch}");
+            assert_eq!(ops.sass_fma > 0, divides, "{name} {arch}: {}", ops.sass_fma);
+            assert!(cubin.mma_sass.is_empty(), "{name} {arch}");
+            let mut symbols: Vec<&str> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+            symbols.sort_unstable();
+            assert_eq!(symbols, entries, "{name} {arch}");
+        }
+    }
+}
+
+/// Muse's MLP products run on the tensor cores' FP4 path (`UTCOMMA`) and no other, and
+/// its attention, at head dimension 128, on the warp-level one, each with its entries.
+#[test]
+fn muse_tensor_core_images_take_their_paths() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        let name = "cutlass_nvfp4_gemm";
+        assert!(mma(manifest, name, arch, "UTCOMMA") > 0, "{arch}");
+        for other in ["UTCQMMA", "UTCHMMA", "HMMA"] {
+            assert_eq!(mma(manifest, name, arch, other), 0, "{arch} {other}");
+        }
+        let entries = |name: &str| {
+            let cubin = manifest.cubin(name, arch).expect(name);
+            let mut v: Vec<String> = cubin.entries.iter().map(|e| e.symbol.clone()).collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(
+            entries(name),
+            [
+                "eidola_cutlass_nvfp4_pair_bf16",
+                "eidola_cutlass_nvfp4_swap128_bf16",
+                "eidola_cutlass_nvfp4_swap64_bf16",
+                "eidola_cutlass_nvfp4_wide_bf16",
+            ],
+            "{arch}"
+        );
+        let name = "flashinfer_fa2_sink_paged_d128";
+        assert!(mma(manifest, name, arch, "HMMA") > 0, "{arch}");
+        assert_eq!(mma(manifest, name, arch, "UTC"), 0, "{arch}");
+        let attention = entries(name);
+        // The merge of a split's partial rows keeps FlashInfer's own name.
+        assert_eq!(attention.len(), 11, "{arch}: {attention:?}");
+        assert!(
+            attention.contains(&"eidola_fa2_d128_paged_block_bf16_q16".to_string()),
+            "{arch}: {attention:?}"
+        );
+        for form in ["", "anchored_", "window_"] {
+            for tile in [16, 64, 128] {
+                let entry = format!("eidola_fa2_d128_paged_{form}bf16_q{tile}");
+                assert!(attention.contains(&entry), "{arch}: {entry}");
+            }
+        }
+    }
+}
