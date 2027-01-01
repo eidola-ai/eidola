@@ -22,16 +22,16 @@ async fn the_cpu_executor_computes_the_same_under_the_zeroing_allocator() {
     let node = TestNode::start(&[]).await;
     let mut body = request("The quick brown fox jumps over the lazy dog.", 24);
     body["temperature"] = 0.0.into();
-    let answer = |c: serde_json::Value| (c["choices"].clone(), c["usage"].clone());
-    let first = answer(completion(&node.chat_stream(&body).await));
+    let said = |c: serde_json::Value| (c["output"].clone(), c["usage"].clone());
+    let first = said(answer_of(&node.events(&body).await));
     for _ in 0..3 {
-        assert_eq!(answer(completion(&node.chat_stream(&body).await)), first);
+        assert_eq!(said(answer_of(&node.events(&body).await)), first);
     }
-    assert_eq!(first.1["completion_tokens"], 24, "{first:?}");
+    assert_eq!(first.1["output_tokens"], 24, "{first:?}");
     if std::env::var_os("ZEROING_BENCH").is_some() {
         let start = Instant::now();
         for _ in 0..20 {
-            completion(&node.chat_stream(&body).await);
+            answer_of(&node.events(&body).await);
         }
         eprintln!("20 requests under ZeroOnFree: {:?}", start.elapsed());
     }

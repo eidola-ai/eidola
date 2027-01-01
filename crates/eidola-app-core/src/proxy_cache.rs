@@ -453,7 +453,7 @@ impl ProxyCacheStore {
     /// lineage's key must still hold at `now` (the caller's clock, advanced by
     /// its client's send margin), and `declare` say what the request can claim
     /// of one of its anchors ([`crate::prefix_cache::declaration`],
-    /// [`crate::prefix_cache::items_declaration`]). Of several, the one that
+    /// [`crate::prefix_cache::declaration`]). Of several, the one that
     /// declares the most.
     pub(crate) fn declaration(
         &self,
@@ -630,9 +630,43 @@ mod tests {
         }
     }
 
-    /// What `messages` may declare of a prompt they extend.
-    fn extends(messages: &[Value]) -> impl Fn(&ResumePoint) -> Option<CachedPrefix> {
-        |point| crate::prefix_cache::declaration(point, PromptSettings::default(), &[], messages, 0)
+    fn says(role: eidola_common::items::Role, text: &str) -> Item {
+        crate::turn_items::message(role, text)
+    }
+
+    /// A conversation opened by `text`.
+    fn session(text: &str) -> Vec<Item> {
+        use eidola_common::items::Role;
+        vec![says(Role::System, "s"), says(Role::User, text)]
+    }
+
+    /// `input`, and what is asked after it.
+    fn extended(input: &[Item]) -> Vec<Item> {
+        use eidola_common::items::Role;
+        let more = [says(Role::Assistant, "a"), says(Role::User, "more")];
+        [input, &more].concat()
+    }
+
+    /// The anchor of a request for `input` that read `prompt_tokens`.
+    fn point(input: &[Item], prompt_tokens: i64) -> Anchor {
+        anchor(ResumePoint {
+            prompt_digest: prompt_digest(
+                PromptSettings::default(),
+                &[],
+                &crate::turn_items::values(input),
+            ),
+            message_count: input.len() as i64,
+            prompt_tokens,
+            answer: None,
+        })
+    }
+
+    /// What `input` may declare of a prompt it extends.
+    fn extends(input: &[Item]) -> impl Fn(&ResumePoint) -> Option<CachedPrefix> {
+        |point| {
+            let settings = PromptSettings::default();
+            crate::prefix_cache::declaration(point, settings, &[], input, 0, |_| false)
+        }
     }
 
     /// A model's message of `lengths`, and the same as a caller sends it back.
@@ -904,41 +938,21 @@ mod tests {
         let store = ProxyCacheStore::default();
         let l = lineage(None, "s");
         let (_, id) = claimed(store.claim(&l, "w", &scope(), store.epoch(), None, 1_000));
-        let one = vec![msg("system", "s"), msg("user", "first session")];
-        let two = vec![msg("system", "s"), msg("user", "second session")];
+        let one = session("first session");
+        let two = session("second session");
         for (messages, tokens) in [(&one, 1_000), (&two, 2_000)] {
-            store.note_answered(
-                &l,
-                id,
-                anchor(ResumePoint {
-                    prompt_digest: prompt_digest(
-                        crate::turn_items::Wire::Chat,
-                        PromptSettings::default(),
-                        &[],
-                        messages,
-                    ),
-                    message_count: messages.len() as i64,
-                    prompt_tokens: tokens,
-                    answer: None,
-                }),
-            );
+            store.note_answered(&l, id, point(messages, tokens));
         }
-        let extend = |base: &Vec<Value>| {
-            let mut next = base.clone();
-            next.push(msg("assistant", "a"));
-            next.push(msg("user", "more"));
-            next
-        };
         let first = store
-            .declaration(&l, "w", &scope(), 1_001, extends(&extend(&one)))
+            .declaration(&l, "w", &scope(), 1_001, extends(&extended(&one)))
             .expect("the first session's anchor");
         let second = store
-            .declaration(&l, "w", &scope(), 1_001, extends(&extend(&two)))
+            .declaration(&l, "w", &scope(), 1_001, extends(&extended(&two)))
             .expect("the second session's anchor");
         assert!(second.cached_tokens > first.cached_tokens);
         assert!(
             store
-                .declaration(&l, "w", &scope(), 1_001, extends(&[msg("system", "s")]))
+                .declaration(&l, "w", &scope(), 1_001, extends(&session("")[..1]))
                 .is_none(),
             "a prompt extending no anchor declares nothing"
         );
@@ -950,14 +964,14 @@ mod tests {
                     "w",
                     &scope(),
                     1_000 + POLICY.idle_ttl_ms,
-                    extends(&extend(&one))
+                    extends(&extended(&one))
                 )
                 .is_none()
         );
         store.forget_anchors(&l);
         assert!(
             store
-                .declaration(&l, "w", &scope(), 1_001, extends(&extend(&one)))
+                .declaration(&l, "w", &scope(), 1_001, extends(&extended(&one)))
                 .is_none()
         );
     }
@@ -969,30 +983,16 @@ mod tests {
         let (_, old) = claimed(store.claim(&l, "w", &scope(), store.epoch(), None, 1_000));
         let late = 1_000 + POLICY.idle_ttl_ms;
         let (_, new) = claimed(store.claim(&l, "w", &scope(), store.epoch(), None, late));
-        let messages = vec![msg("system", "s"), msg("user", "u")];
-        let point = || {
-            anchor(ResumePoint {
-                prompt_digest: prompt_digest(
-                    crate::turn_items::Wire::Chat,
-                    PromptSettings::default(),
-                    &[],
-                    &messages,
-                ),
-                message_count: 2,
-                prompt_tokens: 1_000,
-                answer: None,
-            })
-        };
-        store.note_answered(&l, old, point());
-        let mut next = messages.clone();
-        next.push(msg("user", "more"));
+        let asked = session("u");
+        store.note_answered(&l, old, point(&asked, 1_000));
+        let next = extended(&asked);
         assert!(
             store
                 .declaration(&l, "w", &scope(), late + 1, extends(&next))
                 .is_none(),
             "an answer under the retired key is no anchor for its successor"
         );
-        store.note_answered(&l, new, point());
+        store.note_answered(&l, new, point(&asked, 1_000));
         assert!(
             store
                 .declaration(&l, "w", &scope(), late + 1, extends(&next))
@@ -1005,31 +1005,15 @@ mod tests {
         let store = ProxyCacheStore::default();
         let l = lineage(None, "s");
         let (_, id) = claimed(store.claim(&l, "w", &scope(), store.epoch(), None, 1_000));
-        let sessions: Vec<Vec<Value>> = (0..MAX_ANCHORS + 2)
-            .map(|i| vec![msg("system", "s"), msg("user", &format!("session {i}"))])
+        let sessions: Vec<Vec<Item>> = (0..MAX_ANCHORS + 2)
+            .map(|i| session(&format!("session {i}")))
             .collect();
         for messages in &sessions {
-            store.note_answered(
-                &l,
-                id,
-                anchor(ResumePoint {
-                    prompt_digest: prompt_digest(
-                        crate::turn_items::Wire::Chat,
-                        PromptSettings::default(),
-                        &[],
-                        messages,
-                    ),
-                    message_count: 2,
-                    prompt_tokens: 1_000,
-                    answer: None,
-                }),
-            );
+            store.note_answered(&l, id, point(messages, 1_000));
         }
-        let declares = |messages: &Vec<Value>| {
-            let mut next = messages.clone();
-            next.push(msg("user", "more"));
+        let declares = |messages: &[Item]| {
             store
-                .declaration(&l, "w", &scope(), 1_001, extends(&next))
+                .declaration(&l, "w", &scope(), 1_001, extends(&extended(messages)))
                 .is_some()
         };
         assert!(!declares(&sessions[0]), "the oldest was dropped");

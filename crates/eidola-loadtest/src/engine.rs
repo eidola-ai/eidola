@@ -1,5 +1,5 @@
 //! A mock inference node: the node's HTTP surface (`/healthz`,
-//! `/v1/engine/info`, streamed `/v1/chat/completions`) with synthetic output
+//! `/v1/engine/info`, `/v1/responses`) with synthetic output
 //! at a fixed token rate, behind an in-process attestation shim whose
 //! measurement and deployment are the development gateway's
 //! (`engine_router::local`). It lets the gateway's paid path run at load
@@ -17,6 +17,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use eidola_common::engine_protocol::{STREAM_CADENCE, WEIGHTS_HEADER, error_type as kind};
+use eidola_common::items::events::{Event, IncompleteReason, StartedItem, Status, Usage};
+use eidola_common::items::{self, Phase, Request};
 use eidola_common::stream_shape::{Framer, StreamEvent, pad_body};
 use tinfoil_shim_mock::{RunningShim, ShimConfig};
 use tokio::sync::Semaphore;
@@ -108,7 +110,7 @@ pub async fn start(
     let app = Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/engine/info", get(info))
-        .route("/v1/chat/completions", post(chat))
+        .route(items::ROUTE, post(respond))
         .layer(axum::extract::DefaultBodyLimit::max(
             eidola_common::engine_protocol::MAX_REQUEST_BODY_BYTES,
         ))
@@ -188,40 +190,11 @@ async fn info(State(state): State<Arc<EngineState>>, headers: HeaderMap) -> Resp
     )
 }
 
-fn chunk(
-    model: &str,
-    delta: serde_json::Value,
-    finish: Option<&str>,
-    usage: serde_json::Value,
-) -> StreamEvent {
-    let choices = if delta.is_null() {
-        serde_json::json!([])
-    } else {
-        serde_json::json!([{"index": 0, "delta": delta, "finish_reason": finish}])
-    };
-    StreamEvent::Json(
-        serde_json::json!({
-            "id": "chatcmpl-mock",
-            "object": "chat.completion.chunk",
-            "created": 0,
-            "model": model,
-            "choices": choices,
-            "usage": usage,
-        })
-        .to_string(),
-    )
+fn event(event: &Event) -> StreamEvent {
+    StreamEvent::Json(serde_json::to_string(event).expect("an event serializes"))
 }
 
-fn usage(prompt: u64, completion: u64) -> serde_json::Value {
-    serde_json::json!({
-        "prompt_tokens": prompt,
-        "completion_tokens": completion,
-        "total_tokens": prompt + completion,
-        "prompt_tokens_details": {"cached_tokens": 0},
-    })
-}
-
-async fn chat(
+async fn respond(
     State(state): State<Arc<EngineState>>,
     headers: HeaderMap,
     body: bytes::Bytes,
@@ -240,71 +213,75 @@ async fn chat(
         state.refused.fetch_add(1, Ordering::Relaxed);
         return error(StatusCode::SERVICE_UNAVAILABLE, kind::OVERLOADED);
     };
-    let Ok(request) = serde_json::from_slice::<serde_json::Value>(&body) else {
+    let Ok(request) = serde_json::from_slice::<Request>(&body) else {
         return error(StatusCode::BAD_REQUEST, kind::INVALID_REQUEST);
     };
-    if request["stream"] != true || request["stream_options"]["include_usage"] != true {
-        return error(StatusCode::BAD_REQUEST, kind::INVALID_REQUEST);
-    }
     state.served.fetch_add(1, Ordering::Relaxed);
-    // About four bytes of message text a token, at most the model's
+    // About four bytes of the input's text a token, at most the model's
     // context: enough for a running count the gateway prices and clamps to
     // the request's own bounds. A real node refuses a prompt past its
     // context; this one prefills a context's worth.
-    let prompt = (body.len() as u64 / 4).clamp(1, state.context_length);
-    let output = request["max_completion_tokens"]
-        .as_u64()
-        .unwrap_or(16)
-        .max(1);
-    let model = request["model"].as_str().unwrap_or_default().to_string();
+    let prompt = (body.len() as u64 / 4).clamp(1, state.context_length) as u32;
+    let output = request.max_output_tokens.unwrap_or(16).max(1);
+    let model = request.model;
     let config = state.config;
 
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamEvent>(64);
     tokio::spawn(async move {
         let _permit = permit;
         let first = tx
-            .send(chunk(
-                &model,
-                serde_json::json!({"role": "assistant", "content": ""}),
-                None,
-                usage(prompt, 0),
-            ))
+            .send(event(&Event::Created {
+                id: "resp_mock".to_string(),
+                model,
+                input_tokens: prompt,
+                cached_tokens: 0,
+            }))
             .await;
         if first.is_err() {
             return;
         }
         let prefill = Duration::from_secs_f64(
-            prompt as f64 / f64::from(config.prefill_tokens_per_second.max(1)),
+            f64::from(prompt) / f64::from(config.prefill_tokens_per_second.max(1)),
         );
         tokio::time::sleep(prefill).await;
         let step = Duration::from_secs_f64(1.0 / f64::from(config.tokens_per_second.max(1)));
         let mut tick = tokio::time::interval(step);
+        let _ = tx
+            .send(event(&Event::ItemStarted {
+                index: 0,
+                item: StartedItem::Message,
+            }))
+            .await;
         for generated in 1..=output {
             tick.tick().await;
-            let delta = serde_json::json!({"content": " lorem"});
-            if tx
-                .send(chunk(&model, delta, None, usage(prompt, generated)))
-                .await
-                .is_err()
-            {
+            let delta = event(&Event::ItemDelta {
+                index: 0,
+                delta: " lorem".to_string(),
+                output_tokens: Some(generated),
+            });
+            if tx.send(delta).await.is_err() {
                 return;
             }
         }
         let _ = tx
-            .send(chunk(
-                &model,
-                serde_json::json!({}),
-                Some("length"),
-                usage(prompt, output),
-            ))
+            .send(event(&Event::ItemDone {
+                index: 0,
+                phase: Some(Phase::FinalAnswer),
+            }))
             .await;
         let _ = tx
-            .send(chunk(
-                &model,
-                serde_json::Value::Null,
-                None,
-                usage(prompt, output),
-            ))
+            .send(event(&Event::Done {
+                status: Status::Incomplete,
+                reason: Some(IncompleteReason::MaxOutputTokens),
+                usage: Usage {
+                    input_tokens: prompt,
+                    cached_tokens: 0,
+                    output_tokens: output,
+                    reasoning_tokens: 0,
+                },
+                continuable: Some(false),
+                replay: None,
+            }))
             .await;
         let _ = tx.send(StreamEvent::Done).await;
     });

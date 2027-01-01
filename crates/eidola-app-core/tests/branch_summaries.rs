@@ -1096,7 +1096,7 @@ fn a_remote_utility_model_summarizes_and_spends() {
         // The Eidola gateway serves only streams: the chore asked for one and
         // read the summary assembled from it.
         assert_eq!(calls[0]["stream"], true);
-        assert_eq!(mock.blocking_asks(), 0);
+        assert_eq!(mock.contract_refusals(), Vec::<String>::new());
         assert_eq!(summary_actions(&core, &fx.space).len(), 1);
 
         let spends = mock.chat_spends();

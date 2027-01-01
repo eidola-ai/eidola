@@ -7,69 +7,61 @@
 //! The requests are generated where the formats differ: tool definitions and replayed
 //! tool calls with nested, odd or doubly encoded arguments, role orders and system
 //! placement, whitespace-only, `null` and split content, reasoning, stop sequences and
-//! continuations. Each runs through the node's own parse (`api::parse_request`), then
+//! continuations. Each runs through the node's own parse (`items::parse_request`), then
 //! [`pipeline::check_format`] and the renderer and tokenizer behind it
 //! ([`pipeline::prepare_checked`]). `PROPTEST_CASES` sets the cases per format (256 by
 //! default).
 //!
-//! The generated requests carry thinking settings too (`enable_thinking`,
-//! `reasoning_effort`). What each renders is enumerated against the formats' references
+//! The generated requests carry a `reasoning_effort` too. What each renders is enumerated against the formats' references
 //! ([`thinking_settings_render_as_their_references_do`]).
 
-#[path = "support/chat_requests.rs"]
-mod chat_requests;
 mod common;
 
-use chat_requests::{encoded_edges, request};
+use common::as_items::items_request;
+use common::conversations::{encoded_edges, put_right, request};
 
 use common::ChatParts as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use eidola_common::chat_request::ReasoningEffort;
-use eidola_common::prompt_rules::{self, PromptFormat, Thinking};
+use eidola_common::prompt_rules::{self, PromptFormat, ReasoningEffort, Thinking};
 use eidola_engine::secret::SaltDeriver;
 use eidola_engine_chat::json as chat_json;
 use eidola_engine_chat::{ChatInput, deepseek, mimo, qwen, qwen4};
-use eidola_server_engine::api::parse_request;
 use eidola_server_engine::error::ApiError;
+use eidola_server_engine::items::{ValidRequest, parse_request as parse};
 use eidola_server_engine::model::{Codec, LoadedModel, Served, TextPrompt};
 use eidola_server_engine::pipeline;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 use serde_json::{Value, json};
 
-/// Every [`encoded_edges`] text as a replayed call's `arguments`, in each shape a
-/// format reads a call in (`function`, `custom`, the call itself), and as a string
-/// encoding it once more.
+/// Every [`encoded_edges`] text as a past call's `arguments`, and as a string encoding it
+/// once more.
 fn edges() -> Vec<String> {
     let mut bodies = Vec::new();
     for text in encoded_edges() {
         let twice = serde_json::to_string(&text).unwrap();
         for arguments in [text, twice] {
-            let arguments = serde_json::Value::String(arguments);
-            for call in [
-                json!({"id": "c", "type": "function", "function": {"name": "f", "arguments": arguments}}),
-                json!({"id": "c", "custom": {"name": "f", "arguments": arguments}}),
-                json!({"id": "c", "name": "f", "arguments": arguments}),
-            ] {
-                bodies.push(
-                    json!({
-                        "model": "m",
-                        "stream": true,
-                        "stream_options": {"include_usage": true},
-                        "messages": [
-                            {"role": "user", "content": "hi"},
-                            {"role": "assistant", "tool_calls": [call]},
-                            {"role": "tool", "tool_call_id": "c", "content": "r"},
-                        ],
-                    })
-                    .to_string(),
-                );
-            }
+            bodies.push(
+                json!({
+                    "model": "m",
+                    "input": [
+                        {"type": "message", "role": "user", "content": "hi"},
+                        {"type": "function_call", "call_id": "c", "name": "f", "arguments": arguments},
+                        {"type": "function_call_output", "call_id": "c", "output": "r"},
+                    ],
+                })
+                .to_string(),
+            );
         }
     }
     bodies
+}
+
+/// The node's own parse; what the answer is checked with is not the rules'.
+fn parse_request(body: &[u8], model: &str) -> Result<ValidRequest, ApiError> {
+    parse(body, model).map(|(request, _)| request)
 }
 
 /// The rules' verdict on `body` and the renderer's, or `None` for a body outside the
@@ -126,20 +118,12 @@ fn holds(model: Arc<LoadedModel>, format: PromptFormat) {
         failure_persistence: None,
         ..Config::default()
     });
-    // A call in a shape the request type does not name (`custom`, or the call
-    // itself) never reaches a format, nor does a text the wire subset refuses
-    // (nested past its bound); of the `function`-shaped calls, most are judged.
-    let (mut judged, mut typed) = (0, 0);
-    for body in edges() {
-        let function_shaped = body.contains(r#""function":"#);
-        typed += usize::from(function_shaped);
-        let Some((rules, rendered)) = verdicts(&model, &salts, &body) else {
+    // A text the wire subset refuses (nested past its bound) never reaches a format.
+    let (mut judged, edges) = (0, edges());
+    for body in &edges {
+        let Some((rules, rendered)) = verdicts(&model, &salts, body) else {
             continue;
         };
-        assert!(
-            function_shaped,
-            "{format:?}: read outside the type's shape\n{body}"
-        );
         judged += 1;
         assert_eq!(
             rules.is_ok(),
@@ -149,9 +133,14 @@ fn holds(model: Arc<LoadedModel>, format: PromptFormat) {
             rendered.err(),
         );
     }
-    assert!(judged > typed / 2, "{judged} of {typed} edge bodies judged");
+    let all = edges.len();
+    assert!(judged > all / 2, "{judged} of {all} edge bodies judged");
     let (subset, accepted) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let outcome = runner.run(&request(), |body| {
+        // What items cannot say is put right, and where that is not enough is not asked.
+        let Ok(body) = items_request(&body).or_else(|_| items_request(&put_right(&body))) else {
+            return Ok(());
+        };
         let Some((rules, rendered)) = verdicts(&model, &salts, &body) else {
             return Ok(());
         };
@@ -260,10 +249,10 @@ fn reference_tokens(model: &LoadedModel, input: &ChatInput, kwargs: Kwargs) -> O
     Some(tokenizer.encode_prompt(&prompt).unwrap())
 }
 
-/// What a reference is asked for each thinking member alone: the table of
+/// What a reference is asked for each `reasoning_effort`: the table of
 /// `eidola_common::prompt_rules::thinking`, written as each reference's own arguments
 /// (DeepSeek-V4.1's reference reads OpenAI's levels itself).
-fn kwargs_of(format: PromptFormat, member: (&str, &Value)) -> Kwargs {
+fn kwargs_of(format: PromptFormat, level: &str) -> Kwargs {
     let enable = |on: bool| Kwargs {
         enable_thinking: Some(on),
         reasoning_effort: None,
@@ -272,27 +261,23 @@ fn kwargs_of(format: PromptFormat, member: (&str, &Value)) -> Kwargs {
         enable_thinking: None,
         reasoning_effort: Some(name),
     };
-    match member {
-        ("enable_thinking", Value::Bool(on)) => enable(*on),
-        ("reasoning_effort", Value::String(level)) => match (format, level.as_str()) {
-            (PromptFormat::DeepSeekV41, level) => effort(
-                ["none", "minimal", "low", "medium", "high", "xhigh"]
-                    .into_iter()
-                    .find(|l| *l == level)
-                    .unwrap(),
-            ),
-            (PromptFormat::Qwen4, "none") => effort("off"),
-            (_, "none") => enable(false),
-            (PromptFormat::Qwen38, "minimal" | "low") => effort("low"),
-            (PromptFormat::Qwen38, "medium") => effort("medium"),
-            (PromptFormat::Qwen38, "high" | "xhigh") => effort("xhigh"),
-            (PromptFormat::Qwen4, "minimal" | "low") => effort("low"),
-            (PromptFormat::Qwen4, "medium" | "high") => effort("high"),
-            (PromptFormat::Qwen4, "xhigh") => effort("xhigh"),
-            (PromptFormat::Qwen35 | PromptFormat::MimoV26, _) => enable(true),
-            other => panic!("no reference reading of {other:?}"),
-        },
-        other => panic!("not a thinking member: {other:?}"),
+    match (format, level) {
+        (PromptFormat::DeepSeekV41, level) => effort(
+            ["none", "minimal", "low", "medium", "high", "xhigh"]
+                .into_iter()
+                .find(|l| *l == level)
+                .unwrap(),
+        ),
+        (PromptFormat::Qwen4, "none") => effort("off"),
+        (_, "none") => enable(false),
+        (PromptFormat::Qwen38, "minimal" | "low") => effort("low"),
+        (PromptFormat::Qwen38, "medium") => effort("medium"),
+        (PromptFormat::Qwen38, "high" | "xhigh") => effort("xhigh"),
+        (PromptFormat::Qwen4, "minimal" | "low") => effort("low"),
+        (PromptFormat::Qwen4, "medium" | "high") => effort("high"),
+        (PromptFormat::Qwen4, "xhigh") => effort("xhigh"),
+        (PromptFormat::Qwen35 | PromptFormat::MimoV26, _) => enable(true),
+        other => panic!("no reference reading of {other:?}"),
     }
 }
 
@@ -302,7 +287,8 @@ fn node_tokens(model: &LoadedModel, salts: &SaltDeriver, body: &Value) -> Result
         ApiError::InvalidRequest(message) => message,
         other => other.to_string(),
     };
-    let req = parse_request(body.to_string().as_bytes(), "m").map_err(message)?;
+    let body = common::asked(body).to_string();
+    let req = parse_request(body.as_bytes(), "m").map_err(message)?;
     // Refused at admission, before the node queues it, or rendered.
     pipeline::check_format(model, &req).map_err(message)?;
     let prepared = pipeline::prepare_checked(model, salts, 1 << 24, 1, req)
@@ -310,11 +296,9 @@ fn node_tokens(model: &LoadedModel, salts: &SaltDeriver, body: &Value) -> Result
     Ok(prepared.request.prompt)
 }
 
-/// Every thinking setting renders as its format's reference does: each member alone
-/// renders as the reference's own arguments for it (`kwargs_of`), and a non-default one
-/// changes the prompt; two members are accepted exactly when each alone agrees on whether
-/// the model reasons (renders `enable_thinking: false`'s prompt or not), and then render
-/// the effort's prompt. A value outside OpenAI's levels is no request's.
+/// Every thinking setting renders as its format's reference does, given the reference's
+/// own arguments for it (`kwargs_of`), and a non-default one changes the prompt. A value
+/// outside OpenAI's levels is no request's, and neither is a template's own switch.
 #[test]
 fn thinking_settings_render_as_their_references_do() {
     let messages = json!([
@@ -327,24 +311,13 @@ fn thinking_settings_render_as_their_references_do() {
         messages: chat_json::parse(&messages.to_string()).unwrap(),
         tools: None,
     };
-    let body = |members: &[(&str, &Value)]| {
-        let mut body = json!({
-            "model": "m",
-            "stream": true,
-            "stream_options": {"include_usage": true},
-            "messages": messages,
-        });
-        for (key, value) in members {
-            body[*key] = (*value).clone();
+    let body = |member: Option<(&str, Value)>| {
+        let mut body = json!({"model": "m", "messages": messages});
+        if let Some((key, value)) = member {
+            body[key] = value;
         }
         body
     };
-    let enables = [json!(null), json!(true), json!(false)];
-    let efforts: Vec<Value> = ["none", "minimal", "low", "medium", "high", "xhigh"]
-        .into_iter()
-        .map(|e| json!(e))
-        .chain([json!(null)])
-        .collect();
     let salts = SaltDeriver::new();
     for (model, format) in [
         (common::loaded(), PromptFormat::MimoV26),
@@ -353,82 +326,39 @@ fn thinking_settings_render_as_their_references_do() {
         (common::qwen35_loaded(), PromptFormat::Qwen35),
         (common::qwen4_loaded(), PromptFormat::Qwen4),
     ] {
-        let default = node_tokens(&model, &salts, &body(&[])).unwrap();
+        let default = node_tokens(&model, &salts, &body(None)).unwrap();
         assert_eq!(
             Some(&default),
             reference_tokens(&model, &input, Kwargs::default()).as_ref(),
             "{format:?}"
         );
-        // Each member alone.
-        let mut alone = Vec::new();
-        for (key, values) in [
-            ("enable_thinking", &enables[..]),
-            ("reasoning_effort", &efforts),
-        ] {
-            for value in values {
-                let node = node_tokens(&model, &salts, &body(&[(key, value)]))
-                    .unwrap_or_else(|e| panic!("{format:?} {key} {value}: {e}"));
-                if value.is_null() {
-                    assert_eq!(node, default, "{format:?} {key} null");
-                    continue;
-                }
-                let reference = reference_tokens(&model, &input, kwargs_of(format, (key, value)))
-                    .unwrap_or_else(|| panic!("{format:?}: the reference refuses {key} {value}"));
-                assert_eq!(node, reference, "{format:?} {key} {value}");
-                let thinks = prompt_rules::thinking(
-                    format,
-                    Thinking {
-                        enable_thinking: value.as_bool(),
-                        reasoning_effort: value.as_str().and_then(ReasoningEffort::parse),
-                        continuation: None,
-                    },
-                )
-                .unwrap()
-                .unwrap();
-                assert_eq!(
-                    node == default,
-                    thinks == prompt_rules::default_thinking(format),
-                    "{format:?} {key} {value}: a setting changes the prompt exactly when it is not the default"
-                );
-                alone.push(((key, value), node));
-            }
-        }
-        // Both members.
-        for enable in &enables {
-            for effort in &efforts {
-                let node = node_tokens(
-                    &model,
-                    &salts,
-                    &body(&[("enable_thinking", enable), ("reasoning_effort", effort)]),
-                );
-                // A member sent as `null` is one left out; one that is sent says
-                // whether the model reasons, and the two must say the same.
-                let of = |key: &str, value: &Value| {
-                    alone
-                        .iter()
-                        .find(|((k, v), _)| *k == key && *v == value)
-                        .map(|(_, tokens)| tokens)
-                };
-                let off = of("enable_thinking", &enables[2]).unwrap();
-                let agree = match (
-                    of("enable_thinking", enable),
-                    of("reasoning_effort", effort),
-                ) {
-                    (Some(a), Some(b)) => (a == off) == (b == off),
-                    _ => true,
-                };
-                assert_eq!(
-                    node.is_ok(),
-                    agree,
-                    "{format:?} enable_thinking {enable} reasoning_effort {effort}: {node:?}"
-                );
-                if let Ok(tokens) = node {
-                    let expected = of("reasoning_effort", effort)
-                        .or(of("enable_thinking", enable))
-                        .unwrap_or(&default);
-                    assert_eq!(&tokens, expected, "{format:?} {enable} {effort}");
-                }
-            }
+        let null = node_tokens(
+            &model,
+            &salts,
+            &body(Some(("reasoning_effort", Value::Null))),
+        );
+        assert_eq!(null.as_ref(), Ok(&default), "{format:?}");
+        for effort in ReasoningEffort::ALL {
+            let level = effort.as_str();
+            let node = node_tokens(
+                &model,
+                &salts,
+                &body(Some(("reasoning_effort", level.into()))),
+            )
+            .unwrap_or_else(|e| panic!("{format:?} {level}: {e}"));
+            let reference = reference_tokens(&model, &input, kwargs_of(format, level))
+                .unwrap_or_else(|| panic!("{format:?}: the reference refuses {level}"));
+            assert_eq!(node, reference, "{format:?} {level}");
+            let setting = Thinking {
+                reasoning_effort: Some(effort),
+                continuation: None,
+            };
+            let thinks = prompt_rules::thinking(format, setting).unwrap().unwrap();
+            assert_eq!(
+                node == default,
+                thinks == prompt_rules::default_thinking(format),
+                "{format:?} {level}: a setting changes the prompt exactly when it is not the default"
+            );
         }
         // Outside the type: refused before any rule reads it.
         for (key, value) in [
@@ -436,10 +366,11 @@ fn thinking_settings_render_as_their_references_do() {
             ("reasoning_effort", json!("off")),
             ("reasoning_effort", json!("HIGH")),
             ("reasoning_effort", json!(75)),
-            ("enable_thinking", json!("on")),
+            ("enable_thinking", json!(true)),
         ] {
+            let asked = common::asked(&body(Some((key, value.clone())))).to_string();
             assert!(
-                parse_request(body(&[(key, &value)]).to_string().as_bytes(), "m").is_err(),
+                parse_request(asked.as_bytes(), "m").is_err(),
                 "{format:?} {key} {value}"
             );
         }
@@ -464,11 +395,8 @@ fn a_continuation_renders_the_same_prompt_whatever_its_setting() {
         let body = |effort: Option<&str>| {
             let mut body = json!({
                 "model": "m",
-                "stream": true,
-                "stream_options": {"include_usage": true},
                 "messages": [{"role": "user", "content": "hi"}, last],
                 "continue_final_message": field,
-                "add_generation_prompt": false,
             });
             if let Some(effort) = effort {
                 body["reasoning_effort"] = json!(effort);
@@ -505,13 +433,10 @@ fn a_deepseek_continuation_extends_the_new_turn_under_its_own_setting() {
         messages.extend(last.cloned());
         let mut body = json!({
             "model": "m",
-            "stream": true,
-            "stream_options": {"include_usage": true},
             "messages": messages,
         });
         if let Some(field) = field {
             body["continue_final_message"] = field;
-            body["add_generation_prompt"] = false.into();
         }
         if let Some(effort) = effort {
             body["reasoning_effort"] = json!(effort);

@@ -1340,57 +1340,34 @@ async fn real_flash_serves_what_the_executor_computes() {
 
     let text = "What is the capital of France? Answer in one word.";
     let max_tokens = 48;
-    let chat = |body: Value| {
+    let ask = |body: Value| {
         client
-            .post(format!("{base}/v1/chat/completions"))
+            .post(format!("{base}/v1/responses"))
             .bearer_auth(TOKEN)
             .header("x-eidola-weights-sha256", &hash)
-            .json(&body)
+            .json(&asked(&body))
     };
     let body = json!({
         "model": MODEL_ID,
         "messages": [{"role": "user", "content": text}],
-        "max_completion_tokens": max_tokens,
+        "max_output_tokens": max_tokens,
         "temperature": 0.0,
-        "stream": true,
-        "stream_options": {"include_usage": true},
     });
-    let r = chat(body.clone()).send().await.unwrap();
+    let r = ask(body).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 200);
-    let v = completion(&events_of(&r.bytes().await.unwrap()));
+    let v = answer_of(&events_of(&r.bytes().await.unwrap()));
     eprintln!("node: {v}");
-    let message = &v["choices"][0]["message"];
+    let message = &v;
     let node_reasoning = message["reasoning_content"]
         .as_str()
         .unwrap_or("")
         .to_string();
     let node_content = message["content"].as_str().unwrap_or("").to_string();
-    let node_finish = v["choices"][0]["finish_reason"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let node_completion = v["usage"]["completion_tokens"].as_u64().unwrap();
+    let node_finish = v["finish"].as_str().unwrap().to_string();
+    let node_completion = v["usage"]["output_tokens"].as_u64().unwrap();
     assert!(
         !(node_reasoning.is_empty() && node_content.is_empty()),
         "{v}"
-    );
-
-    // The same request read as plain server-sent events: the same text.
-    let sse = chat(body).send().await.unwrap().text().await.unwrap();
-    let (mut reasoning, mut content) = (String::new(), String::new());
-    for line in sse.lines().filter_map(|l| l.strip_prefix("data: ")) {
-        if line == "[DONE]" {
-            break;
-        }
-        let chunk: Value = serde_json::from_str(line).unwrap();
-        if let Some(delta) = chunk["choices"].get(0).map(|c| &c["delta"]) {
-            reasoning.push_str(delta["reasoning_content"].as_str().unwrap_or(""));
-            content.push_str(delta["content"].as_str().unwrap_or(""));
-        }
-    }
-    assert_eq!(
-        (reasoning, content),
-        (node_reasoning.clone(), node_content.clone())
     );
 
     // Stop the node and wait for its engine thread to release the device: the server and
@@ -1628,33 +1605,28 @@ async fn real_qwen4_serves_what_the_executor_computes() {
     let mut served = Vec::new();
     for text in QWEN4_HEALTH_PROMPTS {
         let r = client
-            .post(format!("{base}/v1/chat/completions"))
+            .post(format!("{base}/v1/responses"))
             .bearer_auth(TOKEN)
             .header("x-eidola-weights-sha256", &hash)
             .json(&json!({
                 "model": MODEL_ID,
                 "messages": [{"role": "user", "content": text}],
-                "max_completion_tokens": max_tokens,
+                "max_output_tokens": max_tokens,
                 "temperature": 0.0,
-                "stream": true,
-                "stream_options": {"include_usage": true},
             }))
             .send()
             .await
             .unwrap();
         assert_eq!(r.status().as_u16(), 200);
-        let v = completion(&events_of(&r.bytes().await.unwrap()));
+        let v = answer_of(&events_of(&r.bytes().await.unwrap()));
         eprintln!("node: {v}");
-        let message = &v["choices"][0]["message"];
+        let message = &v;
         let text_of = |k: &str| message[k].as_str().unwrap_or("").to_string();
         served.push((
             text_of("reasoning_content"),
             text_of("content"),
-            v["choices"][0]["finish_reason"]
-                .as_str()
-                .unwrap()
-                .to_string(),
-            v["usage"]["completion_tokens"].as_u64().unwrap(),
+            v["finish"].as_str().unwrap().to_string(),
+            v["usage"]["output_tokens"].as_u64().unwrap(),
         ));
     }
 
@@ -1819,27 +1791,20 @@ async fn real_flash_continues_a_cut_off_generation_exactly() {
     let question = "Why is the sky blue? Explain in two short sentences.";
     let n: u64 = 1024;
     let send = |mut body: Value| {
-        body["stream"] = true.into();
-        body["stream_options"] = json!({"include_usage": true});
         let request = client
-            .post(format!("{base}/v1/chat/completions"))
+            .post(format!("{base}/v1/responses"))
             .bearer_auth(TOKEN)
             .header("x-eidola-weights-sha256", &hash)
-            .json(&body);
+            .json(&asked(&body));
         async move {
             let r = request.send().await.unwrap();
             let status = r.status().as_u16();
             let bytes = r.bytes().await.unwrap();
             assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
-            completion(&events_of(&bytes))
+            answer_of(&events_of(&bytes))
         }
     };
-    let text_of = |v: &Value, key: &str| {
-        v["choices"][0]["message"][key]
-            .as_str()
-            .unwrap_or("")
-            .to_string()
-    };
+    let text_of = |v: &Value, key: &str| v[key].as_str().unwrap_or("").to_string();
     let key = |byte: u8| {
         use base64::Engine as _;
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([byte; 32])
@@ -1849,17 +1814,14 @@ async fn real_flash_continues_a_cut_off_generation_exactly() {
     let a = send(json!({
         "model": MODEL_ID,
         "messages": [{"role": "user", "content": question}],
-        "max_completion_tokens": n,
+        "max_output_tokens": n,
         "temperature": 0.0,
     }))
     .await;
     eprintln!("A: {a}");
-    assert_eq!(
-        a["choices"][0]["finish_reason"], "stop",
-        "A must finish: {a}"
-    );
+    assert_eq!(a["finish"], "stop", "A must finish: {a}");
     let (a_reasoning, a_content) = (text_of(&a, "reasoning_content"), text_of(&a, "content"));
-    let a_prompt = a["usage"]["prompt_tokens"].as_u64().unwrap();
+    let a_prompt = a["usage"]["input_tokens"].as_u64().unwrap();
     let reasoning_tokens = model.tokenizer().encode(&a_reasoning).unwrap().len() as u64;
     let content_tokens = model.tokenizer().encode(&a_content).unwrap().len() as u64;
     assert!(
@@ -1878,15 +1840,15 @@ async fn real_flash_continues_a_cut_off_generation_exactly() {
         let b = send(json!({
             "model": MODEL_ID,
             "messages": [{"role": "user", "content": question}],
-            "max_completion_tokens": k,
+            "max_output_tokens": k,
             "temperature": 0.0,
             "cache_key": cache_key,
         }))
         .await;
         eprintln!("B ({place}, k={k}): {b}");
-        assert_eq!(b["choices"][0]["finish_reason"], "length", "{place}: {b}");
+        assert_eq!(b["finish"], "length", "{place}: {b}");
         assert_eq!(
-            b["choices"][0]["continuable"], true,
+            b["continuable"], true,
             "{place}: a clean cut says it can be continued exactly: {b}"
         );
         let (b_reasoning, b_content) = (text_of(&b, "reasoning_content"), text_of(&b, "content"));
@@ -1907,15 +1869,14 @@ async fn real_flash_continues_a_cut_off_generation_exactly() {
                 {"role": "user", "content": question},
                 {"role": "assistant", "reasoning_content": b_reasoning, "content": b_content},
             ],
-            "max_completion_tokens": n - k,
+            "max_output_tokens": n - k,
             "temperature": 0.0,
-            "add_generation_prompt": false,
             "continue_final_message": field,
             "cache_key": cache_key,
         }))
         .await;
         eprintln!("C ({place}): {c}");
-        assert_eq!(c["choices"][0]["finish_reason"], "stop", "{place}: {c}");
+        assert_eq!(c["finish"], "stop", "{place}: {c}");
         assert_eq!(
             format!("{b_reasoning}{}", text_of(&c, "reasoning_content")),
             a_reasoning,
@@ -1929,10 +1890,8 @@ async fn real_flash_continues_a_cut_off_generation_exactly() {
 
         // B fed the engine its prompt and all but its last sampled token; the
         // continuation is served from B's last sealed block at least.
-        let cached = c["usage"]["prompt_tokens_details"]["cached_tokens"]
-            .as_u64()
-            .unwrap();
-        let c_prompt = c["usage"]["prompt_tokens"].as_u64().unwrap();
+        let cached = c["usage"]["cached_tokens"].as_u64().unwrap();
+        let c_prompt = c["usage"]["input_tokens"].as_u64().unwrap();
         let sealed = (a_prompt + k - 1) / block * block;
         eprintln!("{place}: cached {cached} of {c_prompt}; B sealed {sealed}");
         assert!(c_prompt >= a_prompt + k - 1, "{place}: {c_prompt}");
@@ -1991,7 +1950,7 @@ async fn deepseek_dev_model_on_two_gpus_answers_as_the_cpu_executor() {
         json!({
             "model": DEEPSEEK_MODEL_ID,
             "messages": [{"role": "user", "content": "Name three primary colours."}],
-            "max_completion_tokens": 32,
+            "max_output_tokens": 32,
             "temperature": 0.0,
         }),
         json!({
@@ -2001,7 +1960,7 @@ async fn deepseek_dev_model_on_two_gpus_answers_as_the_cpu_executor() {
                 {"role": "user", "content": "The quick brown fox jumps over the lazy dog. \
                     What does the fox jump over, and why might it?"},
             ],
-            "max_completion_tokens": 48,
+            "max_output_tokens": 48,
             "temperature": 0.0,
         }),
     ];
@@ -2038,22 +1997,16 @@ async fn deepseek_dev_model_on_two_gpus_answers_as_the_cpu_executor() {
         assert!(!info["device"]["name"].as_str().unwrap().is_empty());
 
         for body in &requests {
-            let (status, want) = cpu.chat_json(body).await;
+            let (status, want) = cpu.answered(body).await;
             assert_eq!(status, 200, "{want}");
-            let (status, got) = gpu.chat_json(body).await;
+            let (status, got) = gpu.answered(body).await;
             assert_eq!(status, 200, "{got}");
             eprintln!("k={k} cuda: {got}");
             for key in ["reasoning_content", "content"] {
-                assert_eq!(
-                    got["choices"][0]["message"][key], want["choices"][0]["message"][key],
-                    "k={k} {key}"
-                );
+                assert_eq!(got[key], want[key], "k={k} {key}");
             }
-            assert_eq!(
-                got["choices"][0]["finish_reason"], want["choices"][0]["finish_reason"],
-                "k={k}"
-            );
-            for count in ["prompt_tokens", "completion_tokens"] {
+            assert_eq!(got["finish"], want["finish"], "k={k}");
+            for count in ["input_tokens", "output_tokens"] {
                 assert_eq!(got["usage"][count], want["usage"][count], "k={k} {count}");
             }
         }

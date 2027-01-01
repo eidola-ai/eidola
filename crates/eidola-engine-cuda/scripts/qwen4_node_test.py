@@ -17,23 +17,29 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import qwen4_node as node  # noqa: E402
 
 
-def chunk(delta, finish=None, tokens=1):
-    return {
-        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
-        "usage": {"prompt_tokens": 12, "completion_tokens": tokens},
-    }
+def started(index, kind):
+    return {"type": "item.started", "index": index, "item": {"type": kind}}
+
+
+def delta(index, text, tokens):
+    return {"type": "item.delta", "index": index, "delta": text, "output_tokens": tokens}
 
 
 def events():
     return [
-        chunk({"role": "assistant", "content": ""}, tokens=0),
-        chunk({"reasoning_content": "Think "}),
-        chunk({"reasoning_content": "carefully."}),
-        chunk({"content": "café\u2028"}),
-        chunk({}, tokens=4),
-        chunk({"content": "ok"}, tokens=5),
-        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
-        {"choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 7}},
+        {"type": "response.created", "id": "r", "model": "sha256:" + "a" * 64,
+         "input_tokens": 12, "cached_tokens": 0},
+        started(0, "reasoning"),
+        delta(0, "Think ", 1),
+        delta(0, "carefully.", 2),
+        {"type": "item.done", "index": 0},
+        started(1, "message"),
+        delta(1, "café\u2028", 4),
+        {"type": "usage", "output_tokens": 5},
+        delta(1, "ok", 6),
+        {"type": "item.done", "index": 1, "phase": "final_answer"},
+        {"type": "response.done", "status": "completed", "usage": {
+            "input_tokens": 12, "cached_tokens": 0, "output_tokens": 7, "reasoning_tokens": 3}},
         "[DONE]",
     ]
 
@@ -50,16 +56,15 @@ class Chat(unittest.TestCase):
     def setUp(self):
         self.client = node.Node("http://localhost", "token", "a" * 64, "model")
 
-    def test_chat_requests_a_stream_with_usage_and_identity(self):
+    def test_chat_asks_for_items_with_identity(self):
         def request(method, url, token, body, headers):
             self.assertEqual(method, "POST")
-            self.assertEqual(url, "http://localhost/v1/chat/completions")
+            self.assertEqual(url, "http://localhost/v1/responses")
             self.assertEqual(token, "token")
             self.assertEqual(headers, {"X-Eidola-Weights-Sha256": "a" * 64})
             self.assertEqual(body, {
-                "model": "model", "messages": [{"role": "user", "content": "hi"}],
-                "max_completion_tokens": 32, "temperature": 0.0,
-                "stream": True, "stream_options": {"include_usage": True},
+                "model": "model", "input": [{"type": "message", "role": "user", "content": "hi"}],
+                "max_output_tokens": 32, "temperature": 0.0,
             })
             return 200, sse(events())
 
@@ -71,7 +76,7 @@ class Chat(unittest.TestCase):
             result = self.client.chat("hi", 32)
         self.assertEqual(result["reasoning"], "Think carefully.")
         self.assertEqual(result["content"], "café\u2028ok")
-        self.assertEqual(result["finish"], "stop")
+        self.assertEqual(result["finish"], "completed")
         self.assertEqual(result["prompt_tokens"], 12)
         self.assertEqual(result["completion_tokens"], 7)
 
@@ -81,8 +86,7 @@ class Chat(unittest.TestCase):
         full = events()
         streams = [
             (sse(full[:-1]), "without [DONE]"),
-            (sse(full[:-2] + full[-1:]), "without its final usage"),
-            (sse(full[:6] + full[7:]), "without a finish reason"),
+            (sse(full[:-2] + full[-1:]), "without its response.done"),
             (sse(full[:6]) + b'event: error\ndata: {"error":{"message":"unavailable"}}\n\n', "unavailable"),
         ]
         for raw, why in streams:

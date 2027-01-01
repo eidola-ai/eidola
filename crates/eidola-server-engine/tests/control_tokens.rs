@@ -562,7 +562,7 @@ fn a_deepseek_cut_spelling_the_image_placeholder_is_never_continuable() {
 
 /// **A DeepSeek continuation whose output completes `<｜deepseek_image｜>` from
 /// the continued field's tail is never continuable**: tested end to end through
-/// `api::parse_request` → `pipeline::prepare` → `Decoder`, for both reasoning
+/// `items::parse_request` → `pipeline::prepare` → `Decoder`, for both reasoning
 /// and content continuations in thinking and chat mode, whole and one token per
 /// engine event; one character off, or separated by `</think>` into different
 /// fields, remains continuable.
@@ -583,19 +583,12 @@ fn a_deepseek_continuation_completing_the_image_placeholder_is_never_continuable
                     {"role": "user", "content": "q"},
                     {"role": "assistant", "reasoning_content": reasoning, "content": content},
                 ],
-                "stream": true,
-                "stream_options": {"include_usage": true},
-                "add_generation_prompt": false,
                 "continue_final_message": field,
             });
             if !thinking {
                 body["reasoning_effort"] = "none".into();
             }
-            let valid = eidola_server_engine::api::parse_request(
-                body.to_string().as_bytes(),
-                DEEPSEEK_MODEL_ID,
-            )
-            .unwrap();
+            let valid = common::read_request(&body);
             eidola_server_engine::pipeline::prepare(&model, &salts, 1024, 1, valid)
                 .unwrap()
                 .output
@@ -716,7 +709,7 @@ async fn the_node_encodes_a_spelled_turn_boundary_as_text() {
     ]);
     let mut body = request("", 1);
     body["messages"] = messages.clone();
-    let (status, v) = node.chat_json(&body).await;
+    let (status, v) = node.answered(&body).await;
     assert_eq!(status, 200, "{v}");
 
     let mut input = ChatInput::from_json(&messages.to_string(), None).unwrap();
@@ -728,7 +721,7 @@ async fn the_node_encodes_a_spelled_turn_boundary_as_text() {
     let prompt = model.template().render_prompt(&input, options).unwrap();
     let tokenizer = model.tokenizer();
     let ids = tokenizer.encode_prompt(&prompt).unwrap();
-    assert_eq!(v["usage"]["prompt_tokens"], ids.len());
+    assert_eq!(v["usage"]["input_tokens"], ids.len());
     let turns = |ids: &[u32]| {
         let im_start = tokenizer.token_to_id("<|im_start|>").unwrap();
         ids.iter().filter(|&&id| id == im_start).count()

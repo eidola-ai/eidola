@@ -1,11 +1,16 @@
-//! Chat requests generated where the prompt formats differ: tool definitions and
-//! replayed tool calls with nested, odd or doubly encoded arguments, role orders and
-//! system placement, whitespace-only, `null` and split content, reasoning, stop
-//! sequences, continuations and thinking settings.
+//! Conversations in the shape the chat templates take them in (`messages`, `tools`,
+//! `continue_final_message`), generated where the prompt formats differ.
+//!
+//! They have tool definitions and replayed tool calls with nested, odd or
+//! doubly encoded arguments, role orders and system placement, whitespace-only, `null`
+//! and split content, reasoning, stop sequences, continuations and efforts.
 
 #![allow(dead_code)]
 
+use eidola_engine_chat::json::{self as chat_json, Json};
 use proptest::prelude::*;
+
+use super::as_items::{given, string};
 
 /// A JSON tree that can repeat a key, written as text.
 #[derive(Clone, Debug)]
@@ -364,7 +369,6 @@ pub fn tool() -> impl Strategy<Value = T> {
     ]
 }
 
-/// A request body, as a client writes it.
 /// A final assistant message a continuation extends: its content, or its reasoning
 /// alone.
 pub fn continued() -> impl Strategy<Value = (&'static str, T)> {
@@ -386,6 +390,7 @@ pub fn continued() -> impl Strategy<Value = (&'static str, T)> {
     ]
 }
 
+/// A conversation and what it is asked with.
 pub fn request() -> impl Strategy<Value = String> {
     (
         (
@@ -396,8 +401,7 @@ pub fn request() -> impl Strategy<Value = String> {
         prop::option::weighted(0.4, prop::collection::vec(tool(), 0..3)),
         prop::sample::select(vec![None, Some("auto"), Some("none")]),
         prop::option::weighted(0.15, Just(())),
-        prop::option::weighted(0.15, (continued(), any::<bool>())),
-        prop::option::weighted(0.3, prop::sample::select(vec!["true", "false", "null"])),
+        prop::option::weighted(0.15, continued()),
         prop::option::weighted(
             0.3,
             prop::sample::select(vec![
@@ -411,38 +415,109 @@ pub fn request() -> impl Strategy<Value = String> {
             ]),
         ),
     )
-        .prop_map(|(mut messages, tools, choice, stop, continuation, enable, effort)| {
-            let continuation = continuation.map(|((field, last), explicit)| {
-                messages.push(last);
-                (field, explicit.then_some(false))
+        .prop_map(
+            |(mut messages, tools, choice, stop, continuation, effort)| {
+                let continuation = continuation.map(|(field, last)| {
+                    messages.push(last);
+                    field
+                });
+                let mut body = String::from(r#"{"model":"m","messages":"#);
+                T::Arr(messages).write(&mut body);
+                if let Some(tools) = tools {
+                    body.push_str(",\"tools\":");
+                    T::Arr(tools).write(&mut body);
+                }
+                if let Some(choice) = choice {
+                    body.push_str(&format!(",\"tool_choice\":\"{choice}\""));
+                }
+                if stop.is_some() {
+                    body.push_str(",\"stop\":[\"x\"]");
+                }
+                if let Some(field) = continuation {
+                    body.push_str(&format!(",\"continue_final_message\":{field}"));
+                }
+                if let Some(effort) = effort {
+                    body.push_str(&format!(",\"reasoning_effort\":{effort}"));
+                }
+                body.push('}');
+                body
+            },
+        )
+}
+
+/// `body` with what most often keeps a generated one from being items put right: calls
+/// answered by id, a tool's `function` last, reasoning and calls on the assistant's messages alone, and content
+/// where there is none. What is left unsayable or refused is left.
+pub fn put_right(body: &str) -> String {
+    let mut request = chat_json::parse(body).unwrap();
+    let Json::Object(members) = &mut request else {
+        unreachable!("a request is an object");
+    };
+    for (name, value) in members.iter_mut() {
+        if let ("messages", Json::Array(messages)) = (name.as_str(), &mut *value) {
+            messages.iter_mut().for_each(put_message_right);
+        }
+        if let ("tools", Json::Array(tools)) = (name.as_str(), value) {
+            tools.retain(|tool| {
+                tool.get("type").is_some() && matches!(tool.get("function"), Some(Json::Object(_)))
             });
-            let mut body = String::from(
-                r#"{"model":"m","stream":true,"stream_options":{"include_usage":true},"messages":"#,
-            );
-            T::Arr(messages).write(&mut body);
-            if let Some(tools) = tools {
-                body.push_str(",\"tools\":");
-                T::Arr(tools).write(&mut body);
-            }
-            if let Some(choice) = choice {
-                body.push_str(&format!(",\"tool_choice\":\"{choice}\""));
-            }
-            if stop.is_some() {
-                body.push_str(",\"stop\":[\"x\"]");
-            }
-            if let Some((field, generation)) = continuation {
-                body.push_str(&format!(",\"continue_final_message\":{field}"));
-                if let Some(generation) = generation {
-                    body.push_str(&format!(",\"add_generation_prompt\":{generation}"));
+            for tool in tools {
+                if let Json::Object(members) = tool {
+                    members.sort_by_key(|(name, _)| {
+                        ["type", "namespace", "function"]
+                            .iter()
+                            .position(|held| held == name)
+                    });
                 }
             }
-            if let Some(enable) = enable {
-                body.push_str(&format!(",\"enable_thinking\":{enable}"));
+        }
+    }
+    chat_json::dumps_default(&request)
+}
+
+fn put_message_right(message: &mut Json) {
+    let role = message
+        .get("role")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_string();
+    let content = given(message, "content").is_some();
+    let answers = given(message, "tool_call_id").is_some();
+    let Json::Object(members) = message else {
+        unreachable!("a message is an object");
+    };
+    members.retain(|(name, _)| name != "name");
+    if role != "assistant" {
+        members.retain(|(name, _)| !matches!(name.as_str(), "reasoning_content" | "tool_calls"));
+        if !content {
+            members.retain(|(name, _)| name != "content");
+            members.push(("content".to_string(), string("q")));
+        }
+        if role == "tool" && !answers {
+            members.push(("tool_call_id".to_string(), string("c1")));
+        }
+    }
+    for (name, calls) in members {
+        let ("tool_calls", Json::Array(calls)) = (name.as_str(), calls) else {
+            continue;
+        };
+        calls.retain(|call| matches!(call.get("function"), Some(Json::Object(_))));
+        for call in calls {
+            let Json::Object(call) = call else {
+                continue;
+            };
+            call.retain(|(name, _)| matches!(name.as_str(), "function" | "type" | "namespace"));
+            call.push(("id".to_string(), string("c1")));
+            for (name, function) in call {
+                if let ("function", Json::Object(function)) = (name.as_str(), function) {
+                    function.retain(|(name, value)| {
+                        name == "name" || (name == "arguments" && matches!(value, Json::Str(_)))
+                    });
+                    if !function.iter().any(|(name, _)| name == "arguments") {
+                        function.push(("arguments".to_string(), string("{}")));
+                    }
+                }
             }
-            if let Some(effort) = effort {
-                body.push_str(&format!(",\"reasoning_effort\":{effort}"));
-            }
-            body.push('}');
-            body
-        })
+        }
+    }
 }

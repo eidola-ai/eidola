@@ -1,4 +1,4 @@
-//! From a validated request to engine tokens, and from engine tokens to OpenAI output.
+//! From a validated request to engine tokens, and from engine tokens to what an answer says.
 //!
 //! In: the chat crate renders the prompt in the served model's format (MiMo-V2.6 and
 //! Qwen3.8 and Qwen3.5: the model's own template; DeepSeek-V4.1 and Qwen4: the compiled-in
@@ -26,8 +26,8 @@
 //! the response there: what came before it is parsed as if the output ended there, a
 //! tag cut by the match read as text and a call left open given out as content (the
 //! parsers' rule for an unclosed block), and the sequence and anything after it are
-//! dropped. The finish reason is `stop`, or `tool_calls` when a call completed before
-//! it, never `length`, so never continuable; `usage` counts the completion tokens
+//! dropped. The response ends complete, never cut at its length, so it is
+//! never continuable; `usage` counts the completion tokens
 //! through the one that completed the match.
 
 use std::ops::Range;
@@ -51,8 +51,8 @@ use eidola_engine_chat::{
     Prompt, StopCause, Tokenizer, ToolSchemas,
 };
 
-use crate::api::ValidRequest;
 use crate::error::ApiError;
+use crate::items::ValidRequest;
 use crate::model::{Codec, LoadedModel, TextPrompt};
 
 /// How a response's tokens are read, by the tokenizer that encoded its prompt.
@@ -109,7 +109,7 @@ pub struct Prepared {
     /// The request's stop sequences, for every decoding.
     pub stop: Vec<String>,
     /// The completion limit is the room left in the context window rather than the
-    /// request's own `max_completion_tokens` or the node's `MAX_COMPLETION_TOKENS`: an
+    /// request's own `max_output_tokens` or the node's `MAX_COMPLETION_TOKENS`: an
     /// ending there leaves no room for a continuation's prompt, so it is never reported
     /// continuable.
     pub window_bound: bool,
@@ -152,7 +152,6 @@ pub fn check_format(model: &LoadedModel, req: &ValidRequest) -> Result<(), ApiEr
 
 fn thinking_of(req: &ValidRequest) -> Thinking {
     Thinking {
-        enable_thinking: req.enable_thinking,
         reasoning_effort: req.reasoning_effort,
         continuation: req.continuation,
     }
@@ -175,7 +174,7 @@ pub fn prepare_checked(
         messages,
         tools,
         parse_tools,
-        max_completion_tokens,
+        max_output_tokens,
         temperature,
         top_p,
         top_k,
@@ -261,7 +260,7 @@ pub fn prepare_checked(
     }
     let room = max_model_len - prompt_tokens;
     // A request asking for more than a node generates, or for no limit, is given that.
-    let limit = max_completion_tokens
+    let limit = max_output_tokens
         .unwrap_or(MAX_COMPLETION_TOKENS)
         .min(MAX_COMPLETION_TOKENS);
     let max_tokens = limit.min(room);
@@ -569,7 +568,6 @@ pub fn render_answer(
 ) -> Result<RenderedAnswer, ApiError> {
     let invalid = |e: eidola_engine_chat::ChatError| ApiError::invalid(e.to_string());
     let thinking = Thinking {
-        enable_thinking: None,
         reasoning_effort,
         continuation: None,
     };
@@ -636,7 +634,7 @@ pub struct Step {
     pub out_of_room: bool,
 }
 
-/// Turns one request's engine tokens into OpenAI deltas.
+/// Turns one request's engine tokens into reasoning, text and calls.
 pub struct Decoder {
     completion_tokens: u32,
     done: bool,
@@ -971,7 +969,7 @@ fn append(into: &mut ChatDelta, d: ChatDelta) {
 /// released at once, so text that cannot begin a stop sequence is never delayed, and the
 /// work is linear in the text (times the at most four sequences) however long a sequence
 /// is. The first occurrence to complete wins: the text before it is released, and the
-/// sequence and everything after it are dropped (OpenAI semantics: the stop sequence is
+/// sequence and everything after it are dropped (as OpenAI's APIs do: the stop sequence is
 /// not part of the output).
 #[derive(Debug, Default)]
 pub struct StopMatcher {

@@ -1,20 +1,19 @@
-//! A batch client of the node's chat API (development only; nothing in it is part of the
-//! node or its image): it sends chat requests from a JSONL file to a running node as the
+//! A batch client of a node (development only; nothing in it is part of the
+//! node or its image): it sends requests from a JSONL file to a running node as the
 //! gateway does, reads each framed stream back with the shared reader, and writes one JSONL
 //! line per request.
 //!
 //! ```sh
-//! GATEWAY_TOKEN=<token> cargo run --release -p eidola-server-engine --example chat_batch -- \
+//! GATEWAY_TOKEN=<token> cargo run --release -p eidola-server-engine --example batch -- \
 //!     <node URL> <weights sha256> <requests.jsonl> <out.jsonl> [--concurrency N]
 //! ```
 //!
 //! **Input.** Each line is a JSON object: a request body in the node's subset without
-//! `model`, `stream` and `stream_options`, which this sets (the model `/v1/engine/info`
-//! reports, and the stream with usage every request asks for), plus an optional string `id`,
-//! echoed in the output (the line's 0-based number otherwise). Every other member is sent in
+//! `model`, which this sets (to the one `/v1/engine/info` reports), plus an optional string
+//! `id`, echoed in the output (the line's 0-based number otherwise). Every other member is sent in
 //! the order and spelling the line has it (the chat crate's order-preserving JSON), since the
-//! template renders tools and arguments from the bytes sent. Each body is first checked by the
-//! node's own parser (`api::parse_request`): a line the node would refuse is reported, not
+//! template renders tools from the bytes sent. Each body is first checked by the
+//! node's own parser (`items::parse_request`): a line the node would refuse is reported, not
 //! sent.
 //!
 //! **The node.** The bearer token is `GATEWAY_TOKEN` from the environment; every request names
@@ -24,8 +23,8 @@
 //!
 //! **Output.** One line per request, written as it finishes (not in input order):
 //! `{"id", "status", "seconds", "response", "error"}`. `response` is the stream joined into
-//! one `chat.completion` (`content`, `reasoning_content`, `tool_calls`, `finish_reason`,
-//! `continuable`, `usage`); `error` is the node's error body (a refusal, or an `event: error`
+//! one answer (`output`, its items as they are sent back, with its `status`, `reason`,
+//! `continuable` and `usage`); `error` is the node's error body (a refusal, or an `event: error`
 //! ending a stream) or this client's own failure; `status` is the HTTP status, null when
 //! nothing was sent. A rerun onto the same output file skips every id it already holds a
 //! response for and appends the rest, so an interrupted batch resumes: a last line the
@@ -38,19 +37,19 @@ use std::io::{BufRead, Write};
 use std::time::{Duration, Instant};
 
 use eidola_common::engine_protocol::{WEIGHTS_HEADER, error_type};
+use eidola_common::items::ROUTE;
+use eidola_common::items::events::{Event, StartedItem};
 use eidola_common::stream_shape::{StreamEvent, StreamReader};
 use eidola_engine_chat::json::{self as chat_json, DumpOptions, Json};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 
-/// Members this client sets on every body; an input line naming one is refused.
-const SET_HERE: [&str; 3] = ["model", "stream", "stream_options"];
 /// How often a request refused `overloaded` is sent again, and the pause before each.
 const OVERLOADED_RETRIES: u32 = 20;
 const OVERLOADED_PAUSE: Duration = Duration::from_secs(2);
 
 fn fail(message: impl std::fmt::Display) -> ! {
-    eprintln!("chat_batch: {message}");
+    eprintln!("batch: {message}");
     std::process::exit(1)
 }
 
@@ -78,7 +77,7 @@ impl Outcome {
 }
 
 /// The body sent for an input line: `model` first, then the line's members in its order
-/// without `id`, then the stream settings, as compact JSON.
+/// without `id`, as compact JSON.
 fn job(index: usize, line: &str, model: &str) -> Job {
     let at = |m: &str| -> Job { fail(format!("line {}: {m}", index + 1)) };
     let parsed = match chat_json::parse_strict(line) {
@@ -96,17 +95,12 @@ fn job(index: usize, line: &str, model: &str) -> Job {
                 return at("`id` is not a string");
             };
             id = text;
-        } else if SET_HERE.contains(&key.as_str()) {
+        } else if key == "model" {
             return at(&format!("`{key}` is set by this client"));
         } else {
             body.push((key, value));
         }
     }
-    body.push(("stream".into(), Json::Bool(true)));
-    body.push((
-        "stream_options".into(),
-        Json::Object(vec![("include_usage".into(), Json::Bool(true))]),
-    ));
     let body = Json::Object(body);
     if !body.is_finite() {
         return at("a number is not finite");
@@ -122,56 +116,62 @@ fn job(index: usize, line: &str, model: &str) -> Job {
     }
 }
 
-/// A finished stream's chunks joined into one `chat.completion`: the deltas' text joined,
-/// each tool call without its `index`, the finishing choice's `finish_reason` and
-/// `continuable`, and the final usage.
-fn completion(chunks: &[Value]) -> Value {
-    let (mut content, mut reasoning, mut calls) = (String::new(), String::new(), Vec::new());
-    let mut choice = json!({"index": 0, "finish_reason": null});
-    let mut usage = Value::Null;
-    for chunk in chunks {
-        if let Some(u) = chunk.get("usage").filter(|u| !u.is_null()) {
-            usage = u.clone();
-        }
-        for c in chunk["choices"].as_array().into_iter().flatten() {
-            let delta = &c["delta"];
-            content.push_str(delta["content"].as_str().unwrap_or(""));
-            reasoning.push_str(delta["reasoning_content"].as_str().unwrap_or(""));
-            for call in delta["tool_calls"].as_array().into_iter().flatten() {
-                let mut call = call.clone();
-                if let Some(o) = call.as_object_mut() {
-                    o.remove("index");
-                }
-                calls.push(call);
+/// A finished stream's events joined into one answer.
+fn answer(events: Vec<Event>) -> Value {
+    let (mut answer, mut output) = (json!({}), Vec::new());
+    for event in events {
+        match event {
+            Event::Created { id, model, .. } => {
+                answer["id"] = id.into();
+                answer["model"] = model.into();
             }
-            if !c["finish_reason"].is_null() {
-                choice["finish_reason"] = c["finish_reason"].clone();
-                if let Some(v) = c.get("continuable") {
-                    choice["continuable"] = v.clone();
+            Event::ItemStarted { item, .. } => {
+                let text = text_member(&item);
+                let mut item = json!(item);
+                if item["type"] == "message" {
+                    item["role"] = "assistant".into();
+                }
+                output.push((item, text, String::new()));
+            }
+            Event::ItemDelta { index, delta, .. } => {
+                if let Some((_, _, text)) = output.get_mut(index as usize) {
+                    text.push_str(&delta);
                 }
             }
+            Event::ItemDone { index, phase } => {
+                if let (Some((item, ..)), Some(phase)) = (output.get_mut(index as usize), phase) {
+                    item["phase"] = json!(phase);
+                }
+            }
+            Event::Done {
+                status,
+                reason,
+                usage,
+                continuable,
+                ..
+            } => {
+                answer["status"] = json!(status);
+                answer["reason"] = json!(reason);
+                answer["continuable"] = json!(continuable);
+                answer["usage"] = json!(usage);
+            }
+            Event::Usage { .. } | Event::Refund { .. } => {}
         }
     }
-    let mut message = json!({"role": "assistant", "content": null});
-    if !content.is_empty() {
-        message["content"] = content.into();
+    let items = output.into_iter().map(|(mut item, member, text)| {
+        item[member] = text.into();
+        item
+    });
+    answer["output"] = items.collect();
+    answer
+}
+
+/// The member an item's text is.
+fn text_member(item: &StartedItem) -> &'static str {
+    match item {
+        StartedItem::Message | StartedItem::Reasoning => "content",
+        StartedItem::FunctionCall { .. } => "arguments",
     }
-    if !reasoning.is_empty() {
-        message["reasoning_content"] = reasoning.into();
-    }
-    if !calls.is_empty() {
-        message["tool_calls"] = calls.into();
-    }
-    choice["message"] = message;
-    let first = chunks.first().cloned().unwrap_or(Value::Null);
-    json!({
-        "id": first["id"],
-        "object": "chat.completion",
-        "created": first["created"],
-        "model": first["model"],
-        "choices": [choice],
-        "usage": usage,
-    })
 }
 
 /// A padded JSON body (every response but a stream is padded with trailing spaces).
@@ -190,7 +190,7 @@ async fn attempt(
     body: &str,
 ) -> Outcome {
     let sent = client
-        .post(format!("{url}/v1/chat/completions"))
+        .post(format!("{url}{ROUTE}"))
         .bearer_auth(token)
         .header(WEIGHTS_HEADER, weights)
         .header("content-type", "application/json")
@@ -211,7 +211,7 @@ async fn attempt(
         };
     }
     let mut reader = StreamReader::new();
-    let mut chunks = Vec::new();
+    let mut events = Vec::new();
     let mut wire = response.bytes_stream();
     while let Some(bytes) = wire.next().await {
         let bytes = match bytes {
@@ -223,8 +223,8 @@ async fn attempt(
             match reader.next_event() {
                 Ok(None) => break,
                 Ok(Some(StreamEvent::Json(data))) => match serde_json::from_str(&data) {
-                    Ok(chunk) => chunks.push(chunk),
-                    Err(e) => return Outcome::client_error(Some(status), format!("chunk: {e}")),
+                    Ok(event) => events.push(event),
+                    Err(e) => return Outcome::client_error(Some(status), format!("event: {e}")),
                 },
                 Ok(Some(StreamEvent::Error(data))) => {
                     return Outcome {
@@ -236,7 +236,7 @@ async fn attempt(
                 Ok(Some(StreamEvent::Done)) => {
                     return Outcome {
                         status: Some(status),
-                        response: Some(completion(&chunks)),
+                        response: Some(answer(events)),
                         error: None,
                     };
                 }
@@ -313,7 +313,7 @@ fn answered(out: &std::path::Path) -> HashSet<String> {
 
 #[tokio::main]
 async fn main() {
-    let usage = "usage: GATEWAY_TOKEN=<token> chat_batch <node URL> <weights sha256> \
+    let usage = "usage: GATEWAY_TOKEN=<token> batch <node URL> <weights sha256> \
                  <requests.jsonl> <out.jsonl> [--concurrency N]";
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut concurrency = 1usize;
@@ -381,7 +381,7 @@ async fn main() {
             continue;
         }
         // The node's own parser, so a line it would refuse is never sent.
-        match eidola_server_engine::api::parse_request(job.body.as_bytes(), &model) {
+        match eidola_server_engine::items::parse_request(job.body.as_bytes(), &model) {
             Ok(_) => jobs.push(job),
             Err(e) => refused.push((job.id, e.to_body())),
         }
@@ -427,7 +427,7 @@ async fn main() {
         }));
         if finished.is_multiple_of(50) || finished == total {
             eprintln!(
-                "chat_batch: {finished}/{total} in {:.0} s",
+                "batch: {finished}/{total} in {:.0} s",
                 start.elapsed().as_secs_f64()
             );
         }

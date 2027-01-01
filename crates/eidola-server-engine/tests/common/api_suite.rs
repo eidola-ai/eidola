@@ -5,8 +5,10 @@
 
 #![allow(unused_macros, unused_imports)]
 
+use super::declared_prompt;
 use base64::Engine as _;
-use eidola_common::engine_protocol::{CachedPrefix, declared_prompt};
+use eidola_common::engine_protocol::CachedPrefix;
+use eidola_common::items::events::Event;
 use eidola_engine::engine::{CacheScope, Engine, FinishReason, Request, SchedulerConfig};
 use eidola_engine::executor::Executor;
 use eidola_engine::kv::CachePolicy;
@@ -81,9 +83,7 @@ pub fn usage(v: &Value, member: &str) -> u64 {
 }
 
 pub fn cached(v: &Value) -> u64 {
-    v["usage"]["prompt_tokens_details"]["cached_tokens"]
-        .as_u64()
-        .unwrap()
+    v["usage"]["cached_tokens"].as_u64().unwrap()
 }
 
 pub fn assert_invalid(status: u16, v: &Value, needle: &str) {
@@ -199,31 +199,26 @@ pub fn start_refused(model: &DevModel, overrides: &[(&'static str, &str)]) -> St
 // Cases for any model.
 // ---------------------------------------------------------------------------------------
 
-/// A role chunk, deltas carrying the running usage, a finish chunk, the usage chunk with
-/// no choices, `[DONE]`, in frames. A length ending says whether it is continuable, and
-/// never is where the format cannot continue.
+/// The running usage never falls and ends as the final one, and a length ending says
+/// whether it is continuable, and never is where the format cannot continue.
 pub async fn the_stream_is_the_nodes(model: &DevModel, continues: bool) {
     let node = model.start(&[]).await;
-    let events = node.chat_stream(&model.user(LONG_TEXT, 6)).await;
-    assert_eq!(events.last().unwrap(), "[DONE]");
-    let chunks: Vec<Value> = events[..events.len() - 1]
+    let events = node.events(&model.user(LONG_TEXT, 6)).await;
+    let answer = super::answer_of(&events);
+    assert_eq!(usage(&answer, "output_tokens"), 6);
+    assert_eq!(answer["finish"], "length");
+    let continuable = answer["continuable"].as_bool().expect("a verdict");
+    assert!(continues || !continuable, "{answer}");
+    let counts: Vec<u32> = super::parsed_events(&events)
         .iter()
-        .map(|e| serde_json::from_str(e).unwrap())
+        .filter_map(|event| match event {
+            Event::Usage { output_tokens } => Some(*output_tokens),
+            Event::ItemDelta { output_tokens, .. } => *output_tokens,
+            _ => None,
+        })
         .collect();
-    assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
-    let usage_chunk = chunks.last().unwrap();
-    assert_eq!(usage_chunk["choices"], json!([]));
-    assert_eq!(usage_chunk["usage"]["completion_tokens"], 6);
-    let finish = &chunks[chunks.len() - 2]["choices"][0];
-    assert_eq!(finish["finish_reason"], "length");
-    let continuable = finish["continuable"].as_bool().expect("a verdict");
-    assert!(continues || !continuable, "{finish}");
-    let mut last = 0;
-    for chunk in &chunks[..chunks.len() - 2] {
-        let n = chunk["usage"]["completion_tokens"].as_u64().unwrap();
-        assert!(n >= last && n <= 6, "{chunk}");
-        last = n;
-    }
+    assert!(counts.is_sorted(), "{counts:?}");
+    assert_eq!(counts.last(), Some(&6));
 }
 
 /// A regeneration declaring its own prompt is served from the cache with the same
@@ -232,15 +227,15 @@ pub async fn a_regeneration_is_served_under_its_key_only(model: &DevModel) {
     let node = model.start(&[]).await;
     let mut first = model.user(&LONG_TEXT.repeat(6), 6);
     first["cache_key"] = key(1).into();
-    let (status, answer) = node.chat_json(&first).await;
+    let (status, answer) = node.answered(&first).await;
     assert_eq!(status, 200, "{answer}");
-    let prompt = usage(&answer, "prompt_tokens");
+    let prompt = usage(&answer, "input_tokens");
     assert!(prompt > 256, "{answer}");
     let prefix = declared_prompt(prompt, 0, 0, WINDOW).unwrap();
-    let (status, again) = node.chat_json(&declaring(first.clone(), prefix)).await;
+    let (status, again) = node.answered(&declaring(first.clone(), prefix)).await;
     assert_eq!(status, 200, "{again}");
     assert!(cached(&again) >= u64::from(prefix.cached_tokens), "{again}");
-    assert_eq!(again["choices"], answer["choices"]);
+    assert_eq!(again["output"], answer["output"]);
 
     let mut other = declaring(first, prefix);
     other["cache_key"] = key(2).into();
@@ -248,7 +243,7 @@ pub async fn a_regeneration_is_served_under_its_key_only(model: &DevModel) {
     let before = node
         .wait_for(wait, |s| s.in_engine == 0 && s.kv_keys_held == 0)
         .await;
-    let (status, v) = node.chat_json(&other).await;
+    let (status, v) = node.answered(&other).await;
     assert_eq!(status, 409, "{v}");
     assert_eq!(v["error"]["type"], "cached_prefix_missing", "{v}");
     let after = node.wait_for(wait, |s| s.in_engine == 0).await;
@@ -262,12 +257,13 @@ pub async fn images_are_refused(model: &DevModel) {
     for content in [
         json!([
             {"type": "text", "text": "what is this?"},
-            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
         ]),
         json!([{"type": "image", "image": "x"}]),
     ] {
-        let image = model.body(json!([{"role": "user", "content": content}]), 2);
-        let (status, v) = node.chat_json(&image).await;
+        let mut image = super::asked(&model.user("hi", 2));
+        image["input"][0]["content"] = content;
+        let (status, v) = node.answered(&image).await;
         assert_eq!(status, 400, "{v}");
     }
 }
@@ -278,7 +274,7 @@ pub async fn the_weights_hash_is_checked(model: &DevModel) {
     let node = model.start(&[]).await;
     let request = || {
         node.client
-            .post(format!("{}/v1/chat/completions", node.base))
+            .post(format!("{}/v1/responses", node.base))
             .bearer_auth(TOKEN)
             .body("not json")
     };
@@ -289,7 +285,7 @@ pub async fn the_weights_hash_is_checked(model: &DevModel) {
     assert_eq!(r.status().as_u16(), 428);
     let mut b = model.user("hi", 2);
     b["model"] = "another-model".into();
-    let (status, v) = node.chat_json(&b).await;
+    let (status, v) = node.answered(&b).await;
     assert_eq!(status, 404, "{v}");
 }
 
@@ -304,7 +300,7 @@ pub async fn what_the_subset_does_not_have_is_refused(model: &DevModel, continue
     ] {
         let mut b = model.user("hi", 2);
         b[field] = value;
-        let (status, v) = node.chat_json(&b).await;
+        let (status, v) = node.answered(&b).await;
         assert_eq!(status, 400, "{field}: {v}");
     }
     if continues {
@@ -318,8 +314,7 @@ pub async fn what_the_subset_does_not_have_is_refused(model: &DevModel, continue
         2,
     );
     cont["continue_final_message"] = true.into();
-    cont["add_generation_prompt"] = false.into();
-    let (status, v) = node.chat_json(&cont).await;
+    let (status, v) = node.answered(&cont).await;
     assert_invalid(status, &v, "cannot continue");
 }
 
@@ -358,18 +353,18 @@ pub async fn a_plain_chat_is_what_the_engine_computes(
     expected: (ChatDelta, &str),
 ) {
     let node = model.start(&[]).await;
-    let (status, v) = node.chat_json(&model.body(messages, 12)).await;
+    let (status, v) = node.answered(&model.body(messages, 12)).await;
     assert_eq!(status, 200, "{v}");
     let (delta, reason) = expected;
-    let message = &v["choices"][0]["message"];
+    let message = &v;
     assert_eq!(
         text_of(message, "reasoning_content"),
         delta.reasoning_content
     );
     assert_eq!(text_of(message, "content"), delta.content);
-    assert_eq!(v["choices"][0]["finish_reason"], reason);
-    assert_eq!(usage(&v, "prompt_tokens"), prompt.len() as u64);
-    assert_eq!(usage(&v, "completion_tokens"), tokens.len() as u64);
+    assert_eq!(v["finish"], reason);
+    assert_eq!(usage(&v, "input_tokens"), prompt.len() as u64);
+    assert_eq!(usage(&v, "output_tokens"), tokens.len() as u64);
     assert_eq!(v["model"], model.id);
     assert!(node.stats().drafted > 0, "the node drafts");
 }
@@ -391,13 +386,13 @@ pub async fn tools_are_offered_unless_none_is_chosen(
 
     let mut b = model.body(messages, 2);
     b["tools"] = tools();
-    let (status, v) = node.chat_json(&b).await;
+    let (status, v) = node.answered(&b).await;
     assert_eq!(status, 200, "{v}");
-    assert_eq!(usage(&v, "prompt_tokens"), with.len() as u64);
+    assert_eq!(usage(&v, "input_tokens"), with.len() as u64);
     b["tool_choice"] = "none".into();
-    let (status, v) = node.chat_json(&b).await;
+    let (status, v) = node.answered(&b).await;
     assert_eq!(status, 200, "{v}");
-    assert_eq!(usage(&v, "prompt_tokens"), without.len() as u64);
+    assert_eq!(usage(&v, "input_tokens"), without.len() as u64);
 }
 
 /// A new turn (the answer and a new user message) declaring the last turn's prompt, by
@@ -408,9 +403,9 @@ pub async fn a_new_turn_declaring_the_last_ones_prompt_is_served(model: &DevMode
     let node = model.start(&[]).await;
     let mut first = model.user(&LONG_TEXT.repeat(6), 6);
     first["cache_key"] = key(3).into();
-    let (status, answer) = node.chat_json(&first).await;
+    let (status, answer) = node.answered(&first).await;
     assert_eq!(status, 200, "{answer}");
-    let message = &answer["choices"][0]["message"];
+    let message = &answer;
     let (reasoning, content) = (
         text_of(message, "reasoning_content"),
         text_of(message, "content"),
@@ -422,13 +417,13 @@ pub async fn a_new_turn_declaring_the_last_ones_prompt_is_served(model: &DevMode
     let mut next = model.body(Value::Array(messages), 6);
     next["cache_key"] = key(3).into();
     let added = (reasoning.len() + content.len() + question.len()) as u64;
-    let prefix = declared_prompt(usage(&answer, "prompt_tokens"), added, 2, WINDOW).unwrap();
-    let (status, served) = node.chat_json(&declaring(next.clone(), prefix)).await;
+    let prefix = declared_prompt(usage(&answer, "input_tokens"), added, 2, WINDOW).unwrap();
+    let (status, served) = node.answered(&declaring(next.clone(), prefix)).await;
     assert_eq!(status, 200, "{served}");
     assert!(
         cached(&served) >= u64::from(prefix.cached_tokens),
         "{served} {prefix:?}"
     );
-    let (_, undeclared) = node.chat_json(&next).await;
-    assert_eq!(served["choices"], undeclared["choices"]);
+    let (_, undeclared) = node.answered(&next).await;
+    assert_eq!(served["output"], undeclared["output"]);
 }

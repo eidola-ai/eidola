@@ -155,7 +155,7 @@ impl ApiError {
         match self {
             ApiError::Unauthorized => "missing or invalid gateway token".into(),
             ApiError::WeightsHashRequired => {
-                "X-Eidola-Weights-Sha256 is required on every chat request".into()
+                "X-Eidola-Weights-Sha256 is required on every request".into()
             }
             ApiError::WeightsHashMismatch => {
                 "X-Eidola-Weights-Sha256 does not match the weights this node serves".into()
@@ -238,10 +238,9 @@ mod tests {
         }
         assert_eq!(bounded_display(&exact), exact);
         let field = "z".repeat(1 << 20);
-        let e = serde_json::from_str::<crate::api::ChatCompletionRequest>(&format!(
-            r#"{{"{field}":1}}"#
-        ))
-        .unwrap_err();
+        let e =
+            serde_json::from_str::<eidola_common::items::Request>(&format!(r#"{{"{field}":1}}"#))
+                .unwrap_err();
         let m = ApiError::from_serde(e).message();
         assert!(
             m.len() <= MAX_MESSAGE_BYTES && m.starts_with("invalid request body: unknown field"),

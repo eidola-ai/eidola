@@ -553,8 +553,10 @@ impl Reading {
                 let name = text("name")?;
                 let name = match object.get("namespace") {
                     None | Some(Value::Null) => name,
-                    Some(Value::String(namespace)) => within(namespace, &name),
-                    Some(_) => return Err(invalid(".namespace", "a string")),
+                    namespace => within(
+                        said(namespace).ok_or_else(|| invalid(".namespace", "a name"))?,
+                        &name,
+                    ),
                 };
                 let item = Item::FunctionCall {
                     call_id: text("call_id")?,
@@ -700,7 +702,7 @@ impl Reading {
             Some("namespace") => {
                 self.unknown(at, object, &["type", "name", "description", "tools"]);
                 let (Some(namespace), Some(tools)) = (
-                    object.get("name").and_then(Value::as_str),
+                    said(object.get("name")),
                     object.get("tools").and_then(Value::as_array),
                 ) else {
                     return Err(RequestRefusal::invalid(
@@ -747,7 +749,7 @@ impl Reading {
         tool.retain(|name, value| {
             KNOWN.contains(&name.as_str()) && !(name == "strict" && null_or_false(value))
         });
-        let name = object.get("name").and_then(Value::as_str).ok_or_else(|| {
+        let name = said(object.get("name")).ok_or_else(|| {
             RequestRefusal::invalid(format!("{at}.name"), "a function tool must have a `name`")
         })?;
         if let Some(namespace) = namespace {
@@ -792,12 +794,22 @@ impl Reading {
         if choice.is_string() {
             return Ok(choice.clone());
         }
-        let name = choice.get("name").and_then(Value::as_str);
-        match (choice["type"].as_str(), name) {
+        match (choice["type"].as_str(), said(choice.get("name"))) {
             (Some("function"), Some(name)) => {
-                let name = match choice.get("namespace").and_then(Value::as_str) {
-                    Some(namespace) => within(namespace, name),
-                    None => name.to_string(),
+                if let Some(choice) = choice.as_object() {
+                    self.unknown("tool_choice", choice, &["type", "name", "namespace"]);
+                }
+                let name = match choice.get("namespace") {
+                    None | Some(Value::Null) => name.to_string(),
+                    namespace => within(
+                        said(namespace).ok_or_else(|| {
+                            RequestRefusal::invalid(
+                                "tool_choice.namespace",
+                                "a namespace must be a name",
+                            )
+                        })?,
+                        name,
+                    ),
                 };
                 Ok(json!({"type": "function", "name": name}))
             }
@@ -872,6 +884,11 @@ impl Reading {
 
 const NOT_A_FUNCTION: &str =
     "this proxy runs no tools of its own, and offers a model only `function` tools: leave it out";
+
+/// A name that says something.
+fn said(name: Option<&Value>) -> Option<&str> {
+    name?.as_str().filter(|name| !name.is_empty())
+}
 
 /// The name a model knows a namespace's tool by.
 fn within(namespace: &str, name: &str) -> String {

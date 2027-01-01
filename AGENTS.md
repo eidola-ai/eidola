@@ -2,7 +2,7 @@
 
 Guidance for AI coding agents working in this repository.
 
-Eidola is a privacy-preserving AI chat system: an OpenAI-compatible gateway and Eidola's own inference engines in confidential enclaves, plus native desktop GUI, mobile (`wasm32`), and CLI clients sharing one Rust core. Read the scoped `AGENTS.md` before non-trivial work in that subtree:
+Eidola is a privacy-preserving AI chat system: a gateway and Eidola's own inference engines in confidential enclaves, plus native desktop GUI, mobile (`wasm32`), and CLI clients sharing one Rust core. Read the scoped `AGENTS.md` before non-trivial work in that subtree:
 
 | Area | Doc |
 |---|---|
@@ -42,7 +42,7 @@ Prerequisites: `rustup`, `direnv`, `docker`. Run `just` (`just --list`) for all 
 - **Shared core & single-writer DB:** Desktop GUI, CLI, and mobile link `eidola-app-core` directly (no FFI). `AppCore::new` holds an exclusive `flock` on the local DB; the GUI or foreground headless host serves IPC + local proxy. A CLI command asks that owner, or with none running holds the profile itself for as long as it takes.
 - **Local DB migrations:** `crates/eidola-app-core/schema/schema.sql` is the baseline a new database starts from. Since v0.1.0, every change to it also adds a numbered migration in `schema/migrations/` (never edit the anchor `0000_v0.1.0.sql`), applied on open. Turso defaults `foreign_keys` OFF — `db::connect()` enables it per connection.
 - **Live server schema (`crates/eidola-schema`):** Old and new binaries share the database during rollouts. Change `schema.sql` only together with a migration beside it, and defer contract steps until no running binary needs the old shape (README). Procedures go into binaries; invariants stay in the schema.
-- **Shared contracts (`eidola-common`):** Pricing, outer chat request schema, issuer calendar, engine protocol, traffic shaping, `models/` catalog parsing, spend credentials, and `EIDOLA_ENV_PREFIX` env reading live in `eidola-common` for bit-identical cross-boundary behavior. Only add deps already in every consumer's graph.
+- **Shared contracts (`eidola-common`):** Pricing, the item request and event types (`items`), issuer calendar, engine protocol, traffic shaping, `models/` catalog parsing, spend credentials, and `EIDOLA_ENV_PREFIX` env reading live in `eidola-common` for bit-identical cross-boundary behavior. Only add deps already in every consumer's graph.
 - **Anonymous-credit doctrine:** Every change to credentials, billing, wallet, or charging code MUST satisfy the review checklist in `crates/eidola-server-gateway/AGENTS.md` and keep `docs/anonymous-credits.md` accurate.
 - **Chat-path harness:** Any change to `eidola-app-core`'s chat path MUST extend `tests/chat_path.rs` and the exit-point table in `tests/bus.rs`.
 - **One Rust version everywhere:** `rust-toolchain.toml` tracks `oci/pallet-rust` (enforced by `scripts/check-rust-toolchain.sh`); move it only with a StageX release.

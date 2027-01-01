@@ -4,6 +4,10 @@
 #![allow(dead_code)]
 
 pub mod api_suite;
+#[path = "../support/as_items.rs"]
+pub mod as_items;
+#[path = "../support/conversations.rs"]
+pub mod conversations;
 pub mod fixture;
 
 use std::collections::HashMap;
@@ -11,10 +15,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use eidola_common::items::events::Event;
+use eidola_common::items::events::{Event, Status};
+use eidola_engine_chat::json::{self as chat_json, Json};
 use eidola_engine_chat::qwen4::Qwen4Tokenizer;
 use eidola_engine_chat::{Tokenizer, mimo, qwen};
 use eidola_server_engine::config::{Config, ExecutorKind, WeightsStorage, env};
+use eidola_server_engine::items::{ValidRequest, parse_request};
 use eidola_server_engine::model::{Codec, LoadedModel, TextPrompt};
 use eidola_server_engine::worker::{EngineHandle, Stats};
 use serde_json::{Value, json};
@@ -209,7 +215,7 @@ impl DevModel {
         json!({
             "model": self.id,
             "messages": messages,
-            "max_completion_tokens": max_tokens,
+            "max_output_tokens": max_tokens,
             "temperature": 0.0,
         })
     }
@@ -402,31 +408,18 @@ impl TestNode {
         self.engine.stats()
     }
 
-    /// A chat request with valid gateway headers, asking for a stream with its usage as
-    /// the gateway always does: `stream` and `stream_options` are added where `body`
-    /// does not name them itself.
-    pub fn chat(&self, body: &Value) -> reqwest::RequestBuilder {
-        let mut body = body.clone();
-        if let Some(fields) = body.as_object_mut() {
-            fields.entry("stream").or_insert(true.into());
-            fields
-                .entry("stream_options")
-                .or_insert(json!({"include_usage": true}));
-        }
-        self.client
-            .post(format!("{}/v1/chat/completions", self.base))
-            .bearer_auth(TOKEN)
-            .header("x-eidola-weights-sha256", &self.weights)
-            .json(&body)
-    }
-
-    /// An items request with valid gateway headers.
+    /// A request with valid gateway headers, its body as it is.
     pub fn respond(&self, body: &Value) -> reqwest::RequestBuilder {
         self.client
             .post(format!("{}/v1/responses", self.base))
             .bearer_auth(TOKEN)
             .header("x-eidola-weights-sha256", &self.weights)
             .json(body)
+    }
+
+    /// A request for what `body` asks ([`asked`]), with valid gateway headers.
+    pub fn ask(&self, body: &Value) -> reqwest::RequestBuilder {
+        self.respond(&asked(body))
     }
 
     /// The events an items request is answered by, all but its `[DONE]`, which is
@@ -436,44 +429,29 @@ impl TestNode {
         let status = r.status().as_u16();
         let wire = r.bytes().await.unwrap();
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&wire));
-        let mut events = events_of(&wire);
-        assert_eq!(events.pop().as_deref(), Some("[DONE]"), "{events:?}");
-        events
-            .iter()
-            .map(|e| serde_json::from_str(e).unwrap_or_else(|_| panic!("{e}")))
-            .collect()
+        parsed_events(&events_of(&wire))
     }
 
-    /// The status and the answer as one completion: a refusal's body as it is, and a
-    /// streamed answer joined the way a client's accumulator joins it ([`completion`]).
-    pub async fn chat_json(&self, body: &Value) -> (u16, Value) {
-        let r = self.chat(body).send().await.unwrap();
+    /// The status, and a refusal's body as it is or a whole answer ([`answer_of`]).
+    pub async fn answered(&self, body: &Value) -> (u16, Value) {
+        let r = self.ask(body).send().await.unwrap();
         let status = r.status().as_u16();
         if status != 200 {
             return (status, r.json().await.unwrap());
         }
         let wire = r.bytes().await.unwrap();
-        (status, completion(&events_of(&wire)))
+        (status, answer_of(&events_of(&wire)))
     }
 
-    /// Streams a request and returns every SSE `data:` payload, read out of its frames
-    /// as the gateway reads them (`eidola_common::stream_shape::StreamReader`), with
-    /// the trailing whitespace a frame may pad a JSON payload with removed. Every
-    /// frame is checked to be the cadence's size.
-    pub async fn chat_stream(&self, body: &Value) -> Vec<String> {
-        use futures_util::StreamExt;
-        let r = self.chat(body).send().await.unwrap();
+    /// Streams a request and returns every SSE `data:` payload ([`events_of`]).
+    pub async fn events(&self, body: &Value) -> Vec<String> {
+        let r = self.ask(body).send().await.unwrap();
         assert_eq!(r.status().as_u16(), 200);
         assert_eq!(
             r.headers()["content-type"].to_str().unwrap(),
             "text/event-stream"
         );
-        let mut wire = Vec::new();
-        let mut body = r.bytes_stream();
-        while let Some(bytes) = body.next().await {
-            wire.extend_from_slice(&bytes.unwrap());
-        }
-        events_of(&wire)
+        events_of(&r.bytes().await.unwrap())
     }
 
     /// Serves one short request to its end and returns the stats read after it. The
@@ -482,7 +460,7 @@ impl TestNode {
     /// counted in what this returns: a refusal the engine made is in `rejected`, and a
     /// request that reached it is in `submitted`.
     pub async fn stats_after_one_more(&self) -> Stats {
-        let (status, v) = self.chat_json(&request("hi", 1)).await;
+        let (status, v) = self.answered(&request("hi", 1)).await;
         assert_eq!(status, 200, "{v}");
         self.stats()
     }
@@ -527,61 +505,151 @@ pub fn events_of(wire: &[u8]) -> Vec<String> {
     out
 }
 
-/// A finished stream as one `chat.completion`: its deltas joined (`content` null when
-/// empty, `reasoning_content` only when there was some, each tool call without its
-/// `index`), its finish choice's `finish_reason` and `continuable`, and the final usage.
+/// A finished stream's payloads as the events they are, all but its `[DONE]`, which is
+/// checked to end them.
+pub fn parsed_events(payloads: &[String]) -> Vec<Event> {
+    let (done, events) = payloads.split_last().expect("a stream has events");
+    assert_eq!(done, "[DONE]", "{payloads:?}");
+    events
+        .iter()
+        .map(|e| serde_json::from_str(e).unwrap_or_else(|_| panic!("{e}")))
+        .collect()
+}
+
+/// A finished stream as one answer:
+///
+/// * `id`, `model` and the final `usage`;
+/// * `output`, its items with the text each was given;
+/// * `reasoning_content` and `content`, the text of each kind joined;
+/// * `finish`, how it ended, in the chat crate's words: `length`, `tool_calls` or `stop`;
+/// * `continuable` and the `reason` it is incomplete, where it says.
+///
 /// A stream that ended in an error is that error's body.
-pub fn completion(events: &[String]) -> Value {
-    if let Some(error) = events.iter().find_map(|e| e.strip_prefix("error: ")) {
+pub fn answer_of(payloads: &[String]) -> Value {
+    if let Some(error) = payloads.iter().find_map(|e| e.strip_prefix("error: ")) {
         return serde_json::from_str(error).unwrap();
     }
-    assert_eq!(
-        events.last().map(String::as_str),
-        Some("[DONE]"),
-        "{events:?}"
-    );
-    let chunks: Vec<Value> = events[..events.len() - 1]
-        .iter()
-        .map(|e| serde_json::from_str(e).unwrap())
-        .collect();
-    let (mut content, mut reasoning, mut calls) = (String::new(), String::new(), Vec::new());
-    let mut choice = json!({"index": 0});
-    for chunk in &chunks {
-        for c in chunk["choices"].as_array().unwrap() {
-            let delta = &c["delta"];
-            content.push_str(delta["content"].as_str().unwrap_or(""));
-            reasoning.push_str(delta["reasoning_content"].as_str().unwrap_or(""));
-            for call in delta["tool_calls"].as_array().into_iter().flatten() {
-                let mut call = call.clone();
-                call.as_object_mut().unwrap().remove("index");
-                calls.push(call);
+    let mut answer = json!({"reasoning_content": "", "content": ""});
+    let mut output: Vec<Value> = Vec::new();
+    let mut ended = false;
+    for event in parsed_events(payloads) {
+        assert!(!ended, "the answer's end is its last event");
+        match event {
+            Event::Created { id, model, .. } => {
+                answer["id"] = id.into();
+                answer["model"] = model.into();
             }
-            if !c["finish_reason"].is_null() {
-                choice["finish_reason"] = c["finish_reason"].clone();
-                if let Some(v) = c.get("continuable") {
-                    choice["continuable"] = v.clone();
+            Event::ItemStarted { index, item } => {
+                assert_eq!(index as usize, output.len());
+                let mut item = serde_json::to_value(item).unwrap();
+                item["text"] = "".into();
+                output.push(item);
+            }
+            Event::ItemDelta { index, delta, .. } => {
+                let item = &mut output[index as usize];
+                append(&mut item["text"], &delta);
+                let joined = match item["type"].as_str().unwrap() {
+                    "reasoning" => "reasoning_content",
+                    "message" => "content",
+                    _ => continue,
+                };
+                append(&mut answer[joined], &delta);
+            }
+            Event::Done {
+                status,
+                reason,
+                usage,
+                continuable,
+                ..
+            } => {
+                let called = output.iter().any(|item| item["type"] == "function_call");
+                answer["finish"] = match status {
+                    Status::Incomplete => "length",
+                    _ if called => "tool_calls",
+                    _ => "stop",
                 }
+                .into();
+                if let Some(reason) = reason {
+                    answer["reason"] = serde_json::to_value(reason).unwrap();
+                }
+                if let Some(continuable) = continuable {
+                    answer["continuable"] = continuable.into();
+                }
+                answer["usage"] = serde_json::to_value(usage).unwrap();
+                ended = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(ended, "{payloads:?}");
+    answer["output"] = output.into();
+    answer
+}
+
+fn append(text: &mut Value, more: &str) {
+    *text = (text.as_str().unwrap().to_string() + more).into();
+}
+
+/// The items request that asks what `body` asks. A test writes a conversation as the
+/// chat templates take it (`messages`, `tools`, `continue_final_message`), which is also
+/// what it renders the prompt to expect from; a body without `messages`, or with an
+/// `input` beside them, is as it is.
+pub fn asked(body: &Value) -> Value {
+    if body.get("messages").is_none() || body.get("input").is_some() {
+        return body.clone();
+    }
+    let mut conversation = chat_json::parse(&body.to_string()).unwrap();
+    if let Json::Object(members) = &mut conversation {
+        for (name, value) in members {
+            match name.as_str() {
+                "messages" => as_items::strings_for_arguments(value),
+                "tools" => *value = shown_tools(&body["tools"]),
+                _ => {}
             }
         }
     }
-    let mut message = json!({"role": "assistant", "content": null});
-    if !content.is_empty() {
-        message["content"] = content.into();
+    let request = as_items::items_request(&chat_json::dumps_default(&conversation))
+        .unwrap_or_else(|why| panic!("not an items request: {why}"));
+    serde_json::from_str(&request).unwrap()
+}
+
+/// `tools` as the node shows them to a template: each one's `type`, then its `function`,
+/// whose members stay in `tools`' own order.
+pub fn shown_tools(tools: &Value) -> Json {
+    let mut shown = chat_json::parse(&tools.to_string()).unwrap();
+    if let Json::Array(tools) = &mut shown {
+        for tool in tools {
+            if let Json::Object(members) = tool {
+                members.sort_by_key(|(name, _)| name == "function");
+            }
+        }
     }
-    if !reasoning.is_empty() {
-        message["reasoning_content"] = reasoning.into();
-    }
-    if !calls.is_empty() {
-        message["tool_calls"] = calls.into();
-    }
-    choice["message"] = message;
-    let last = chunks.last().unwrap();
-    json!({
-        "id": chunks[0]["id"],
-        "object": "chat.completion",
-        "created": chunks[0]["created"],
-        "model": chunks[0]["model"],
-        "choices": [choice],
-        "usage": last["usage"],
-    })
+    shown
+}
+
+/// [`shown_tools`], as JSON.
+pub fn shown_tools_text(tools: &Value) -> String {
+    chat_json::dumps_default(&shown_tools(tools))
+}
+
+/// What the node reads `body` as ([`asked`]).
+pub fn read_request(body: &Value) -> ValidRequest {
+    let body = asked(body);
+    let model = body["model"].as_str().unwrap();
+    parse_request(body.to_string().as_bytes(), model)
+        .expect("a valid request")
+        .0
+}
+
+/// What a client declares whose prompt begins with an answered one of `anchor`
+/// tokens, `messages` messages of `bytes` of text added to it.
+pub fn declared_prompt(
+    anchor: u64,
+    bytes: u64,
+    messages: u64,
+    window: u64,
+) -> Option<eidola_common::engine_protocol::CachedPrefix> {
+    use eidola_common::{PER_MESSAGE_TOKENS, PER_REQUEST_TOKENS};
+    let added = (bytes * 2).div_ceil(3) + PER_MESSAGE_TOKENS * messages + PER_REQUEST_TOKENS;
+    eidola_common::engine_protocol::declared_after(anchor, added, window)
 }

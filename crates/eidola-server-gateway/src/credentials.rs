@@ -1938,8 +1938,8 @@ async fn hold_issuing_key(
 #[serde(deny_unknown_fields)]
 pub struct RefundRecoveryRequest {
     /// Exactly one spend: its Token and its refund recovery key.
-    #[schema(value_type = Vec<eidola_common::chat_request::SpendCredential>, min_items = 1, max_items = 1)]
-    pub credentials: crate::types::Credentials,
+    #[schema(value_type = Vec<eidola_common::items::SpendCredential>, min_items = 1, max_items = 1)]
+    pub credentials: eidola_common::items::Credentials,
 }
 
 /// Response from the refund recovery endpoint.
@@ -3790,7 +3790,7 @@ pub(crate) mod tests {
 
         let validated =
             crate::engine_trust::protocol::ValidatedRequest::from_bytes(bytes::Bytes::from_static(
-                br#"{"model":"unknown","messages":[{"role":"user","content":"hi"}],"stream":true}"#,
+                br#"{"model":"unknown","input":[{"type":"message","role":"user","content":"hi"}]}"#,
             ))
             .unwrap();
         let inputs = crate::settlement::tests::paid_inputs(&state, vec![act], vec![10]);

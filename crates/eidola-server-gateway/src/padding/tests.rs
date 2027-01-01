@@ -9,7 +9,8 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use super::*;
-use crate::types::{ChatCompletionChunk, CompletionTokensDetails, Usage};
+use crate::body::PaidRequest;
+use eidola_common::items::events::{Event, Usage};
 
 // ---------------------------------------------------------------------------
 // Parsers a client might use
@@ -139,96 +140,46 @@ fn concat<F: AsRef<[u8]>>(frames: &[F]) -> Vec<u8> {
 // A stream's events, as the handler produces them
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-enum Delta {
-    Content(String),
-    Reasoning(String),
-    ToolArguments(String),
-}
-
-fn chunk_json(delta: &Delta) -> String {
-    let delta = match delta {
-        Delta::Content(s) => serde_json::json!({ "content": s }),
-        Delta::Reasoning(s) => serde_json::json!({ "reasoning_content": s }),
-        Delta::ToolArguments(s) => serde_json::json!({
-            "tool_calls": [{ "index": 0, "function": { "arguments": s } }]
-        }),
-    };
-    serde_json::json!({
-        "id": "chatcmpl-0123456789abcdef0123456789abcdef",
-        "object": "chat.completion.chunk",
-        "created": 1_728_400_000u64,
-        "model": "test-model",
-        "choices": [{ "index": 0, "delta": delta, "finish_reason": null }]
-    })
-    .to_string()
-}
-
-fn usage_json(usage: &Usage) -> String {
-    serde_json::json!({
-        "id": "chatcmpl-0123456789abcdef0123456789abcdef",
-        "object": "chat.completion.chunk",
-        "created": 1_728_400_000u64,
-        "model": "test-model",
-        "choices": [],
-        "usage": usage,
-    })
-    .to_string()
-}
-
-fn metadata_json(refund_bytes: usize) -> String {
-    serde_json::json!({
-        "object": "eidola.chat.completion.metadata",
-        "id": "chatcmpl-0123456789abcdef0123456789abcdef",
-        "refund": { "refund": "r".repeat(refund_bytes), "issuer_key_id": "00ff" },
-    })
-    .to_string()
-}
-
-/// A whole stream: the deltas, a finish chunk, usage, metadata, `[DONE]`.
-fn stream_events(deltas: &[Delta], usage: &Usage) -> Vec<StreamEvent> {
+/// A whole stream: the text, its end, its refund and `[DONE]`.
+fn stream_events(deltas: &[(u32, String)], usage: &Usage) -> Vec<StreamEvent> {
+    let json = |value: serde_json::Value| StreamEvent::Json(value.to_string());
     let mut events: Vec<StreamEvent> = deltas
         .iter()
-        .map(|d| StreamEvent::Json(chunk_json(d)))
-        .collect();
-    events.push(StreamEvent::Json(
-        serde_json::json!({
-            "id": "chatcmpl-0123456789abcdef0123456789abcdef",
-            "object": "chat.completion.chunk",
-            "created": 1_728_400_000u64,
-            "model": "test-model",
-            "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
+        .map(|(index, text)| {
+            json(serde_json::json!({"type": "item.delta", "index": index, "delta": text}))
         })
-        .to_string(),
-    ));
-    events.push(StreamEvent::Json(usage_json(usage)));
-    events.push(StreamEvent::Json(metadata_json(3000)));
+        .collect();
+    events.push(json(serde_json::json!({
+        "type": "response.done", "status": "completed", "usage": usage,
+    })));
+    events.push(json(serde_json::json!({
+        "type": "response.refund", "id": "resp_0123456789abcdef",
+        "privacy": {}, "verification": {},
+        "refunds": [{"refund": "r".repeat(3000), "issuer_key_id": "00ff"}],
+    })));
     events.push(StreamEvent::Done);
     events
 }
 
-fn delta_strategy() -> impl Strategy<Value = Delta> {
+fn delta_strategy() -> impl Strategy<Value = (u32, String)> {
     // Any text, including the line breaks, quotes and multi-byte characters
     // that change an event's encoded length.
     let text = proptest::collection::vec(any::<char>(), 0..40)
         .prop_map(|chars| chars.into_iter().collect::<String>());
-    prop_oneof![
-        text.clone().prop_map(Delta::Content),
-        text.clone().prop_map(Delta::Reasoning),
-        text.prop_map(Delta::ToolArguments),
-    ]
+    (0u32..3, text)
 }
 
 fn usage_strategy() -> impl Strategy<Value = Usage> {
     (0u32..100_000, 0u32..100_000)
-        .prop_flat_map(|(p, c)| (Just(p), Just(c), proptest::option::of(0..=c)))
-        .prop_map(|(p, c, reasoning)| Usage {
-            prompt_tokens: p,
-            completion_tokens: c,
-            total_tokens: p + c,
-            completion_tokens_details: reasoning
-                .map(|reasoning_tokens| CompletionTokensDetails { reasoning_tokens }),
-        })
+        .prop_flat_map(|(p, c)| (Just(p), 0..=p, Just(c), 0..=c))
+        .prop_map(
+            |(input_tokens, cached_tokens, output_tokens, reasoning_tokens)| Usage {
+                input_tokens,
+                cached_tokens,
+                output_tokens,
+                reasoning_tokens,
+            },
+        )
 }
 
 proptest! {
@@ -285,24 +236,24 @@ proptest! {
         let read_back: Vec<Usage> = spec_events(&wire)
             .iter()
             .filter(|d| *d != "[DONE]")
-            .filter_map(|d| serde_json::from_str::<ChatCompletionChunk>(d).ok())
-            .filter_map(|c| c.usage)
+            .filter_map(|d| match serde_json::from_str(d) {
+                Ok(Event::Done { usage, .. }) => Some(usage),
+                _ => None,
+            })
             .collect();
         prop_assert_eq!(read_back.len(), 1);
         let model = crate::charge::tests::test_model();
-        let price = crate::charge::RequestPrice::of(
-            &serde_json::from_value::<crate::types::ChatCompletionRequest>(serde_json::json!({
-                "model": "test-model",
-                "messages": [{"role": "user", "content": "hello world!"}],
-            }))
-            .unwrap(),
-            &model,
-        );
-        let cost = |u: &Usage| crate::charge::settled_cost(Some(u), &price, u128::MAX);
+        let request = crate::charge::tests::request(&["hello world!"], 4_096);
+        let price = crate::charge::RequestPrice::of(&request, &model);
+        let cost = |u: &Usage| {
+            let counted = crate::answer::Usage {
+                input_tokens: u.input_tokens,
+                output_tokens: u.output_tokens,
+            };
+            crate::charge::settled_cost(Some(&counted), &price, u128::MAX)
+        };
         prop_assert_eq!(cost(&read_back[0]), cost(&usage));
-        prop_assert_eq!(read_back[0].prompt_tokens, usage.prompt_tokens);
-        prop_assert_eq!(read_back[0].completion_tokens, usage.completion_tokens);
-        prop_assert_eq!(read_back[0].completion_tokens_details, usage.completion_tokens_details);
+        prop_assert_eq!(read_back[0], usage);
     }
 }
 
@@ -392,7 +343,7 @@ fn an_empty_tick_is_a_comment_and_a_large_event_spans_frames() {
     assert!(empty.starts_with(b":") && empty.ends_with(b"\n\n"));
     assert!(spec_events(&empty).is_empty());
 
-    let big = StreamEvent::Json(metadata_json(500));
+    let big = StreamEvent::Json(format!("{{\"refund\":\"{}\"}}", "r".repeat(600)));
     framer.push(&big);
     framer.push(&StreamEvent::Done);
     let mut frames = vec![empty];
@@ -593,15 +544,15 @@ async fn each_tick_is_one_http_chunk_of_the_frame_size() {
 
     let events = stream_events(
         &[
-            Delta::Content("Hello".into()),
-            Delta::Reasoning("thinking about it".into()),
-            Delta::ToolArguments("{\"x\":1}".into()),
+            (0, "thinking about it".into()),
+            (1, "Hello".into()),
+            (2, "{\"x\":1}".into()),
         ],
         &Usage {
-            prompt_tokens: 3,
-            completion_tokens: 4,
-            total_tokens: 7,
-            completion_tokens_details: None,
+            input_tokens: 3,
+            cached_tokens: 0,
+            output_tokens: 4,
+            reasoning_tokens: 0,
         },
     );
     let release = Arc::new(Notify::new());
@@ -757,16 +708,14 @@ async fn every_refusal_on_the_router_is_padded_and_echoes_nothing() {
     use axum::http::{Method, Request as HttpRequest, StatusCode};
     use tower::ServiceExt;
 
-    async fn chat(
-        crate::body::ChatRequest(validated, _): crate::body::ChatRequest,
+    async fn paid(
+        PaidRequest(validated, _): PaidRequest,
     ) -> Result<&'static str, crate::error::ServerError> {
-        crate::auth::presented_spend(validated.request().credentials())?;
+        let presented = validated.request().credentials.as_ref();
+        crate::auth::presented_spend(presented.map_or(&[], |given| &given.0))?;
         Ok("ok")
     }
-    async fn body_only(crate::body::ChatRequest(_, _): crate::body::ChatRequest) -> &'static str {
-        "ok"
-    }
-    async fn items(_: crate::body::ItemsRequest) -> &'static str {
+    async fn body_only(_: PaidRequest) -> &'static str {
         "ok"
     }
     async fn panics() -> &'static str {
@@ -774,9 +723,8 @@ async fn every_refusal_on_the_router_is_padded_and_echoes_nothing() {
     }
     let app = shape(
         axum::Router::new()
-            .route("/v1/chat/completions", axum::routing::post(chat))
+            .route("/paid", axum::routing::post(paid))
             .route("/body", axum::routing::post(body_only))
-            .route("/items", axum::routing::post(items))
             .route("/panics", axum::routing::get(panics)),
     );
 
@@ -784,23 +732,16 @@ async fn every_refusal_on_the_router_is_padded_and_echoes_nothing() {
     let cases: Vec<(Method, &str, Option<&str>, String, StatusCode)> = vec![
         (
             Method::POST,
-            "/v1/chat/completions",
+            "/paid",
             Some("application/json"),
-            r#"{"model":"m","messages":[]}"#.into(),
+            r#"{"model":"m","input":[]}"#.into(),
             StatusCode::UNAUTHORIZED,
         ),
         (
             Method::POST,
             "/body",
             Some("application/json"),
-            format!(r#"{{"model":"m","messages":[],"max_completion_tokens":"{secret}"}}"#),
-            StatusCode::UNPROCESSABLE_ENTITY,
-        ),
-        (
-            Method::POST,
-            "/body",
-            Some("application/json"),
-            format!(r#"{{"model":"m","messages":[],"{secret}":1}}"#),
+            format!(r#"{{"model":"m","input":[],"{secret}":1}}"#),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
         (
@@ -819,35 +760,35 @@ async fn every_refusal_on_the_router_is_padded_and_echoes_nothing() {
         ),
         (
             Method::POST,
-            "/items",
+            "/body",
             Some("application/json"),
             format!(r#"{{"model":"m","input":[],"max_output_tokens":"{secret}"}}"#),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
         (
             Method::POST,
-            "/items",
+            "/body",
             Some("application/json"),
             format!(r#"{{"model":"m","input":[{{"type":"{secret}"}}]}}"#),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
         (
             Method::POST,
-            "/items",
+            "/body",
             Some("application/json"),
             format!(r#"{{"model":"m","input":[],"cache_key":"{secret}"}}"#),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
         (
             Method::POST,
-            "/items",
+            "/body",
             Some("application/json"),
             format!(r#"{{"model":"{}"}}"#, "x".repeat(3 << 20)),
             StatusCode::PAYLOAD_TOO_LARGE,
         ),
         (
             Method::GET,
-            "/v1/chat/completions",
+            "/paid",
             None,
             String::new(),
             StatusCode::METHOD_NOT_ALLOWED,
@@ -892,14 +833,14 @@ async fn every_refusal_on_the_router_is_padded_and_echoes_nothing() {
     }
 }
 
-/// The chat handler writes a stream only through the framer, and every route
+/// The handler writes a stream only through the framer, and every route
 /// sits behind `shape`: no axum `Sse` (whose events are relayed as they
 /// come), no keep-alive (a comment of its own size, on its own schedule), no
 /// event written past the framer, and no compression layer anywhere. A
 /// source scan, because the handler needs a database to run and what is
 /// asserted is the absence of the other paths.
 #[test]
-fn the_chat_handler_answers_only_through_the_padding() {
+fn the_handler_answers_only_through_the_padding() {
     let shipped = |source: &'static str| &source[..source.find("#[cfg(test)]").unwrap()];
     let handlers = shipped(include_str!("../handlers.rs"));
     let source = shipped(include_str!("../stream.rs"));

@@ -1,14 +1,14 @@
 //! A fake Eidola inference node, for a direct engine's turns.
 //!
 //! Faithful where the client depends on it, and built on the node's own
-//! pieces rather than a reimplementation of them: every chat body is parsed
-//! by the node's strict request parser (`eidola_server_engine::api::
+//! pieces rather than a reimplementation of them: every request is parsed
+//! by the node's strict request parser (`eidola_server_engine::items::
 //! parse_request`), refusals use the node's status and `error.type` pairs
 //! (`eidola_common::engine_protocol::error_type`), the bearer token and the
 //! weights header are checked as the node checks them, and the answer is the
-//! node's stream shape (a role chunk, delta chunks carrying running usage, a
-//! count-only chunk, a finish chunk with `continuable`, a usage chunk with no
-//! choices, `[DONE]`) cut into frames by the shared framer
+//! node's events (`eidola_common::items::events`: deltas carrying the running
+//! count, a count alone, `response.done`, `[DONE]`) cut into frames by the
+//! shared framer
 //! (`eidola_common::stream_shape::Framer` at the node's
 //! `engine_protocol::STREAM_CADENCE`), and every other body padded to its
 //! bucket. What it does not do is run a model: each answer is the next of a
@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use eidola_common::engine_protocol::{STREAM_CADENCE, WEIGHTS_HEADER, error_type};
+use eidola_common::items::events::{Event, IncompleteReason, StartedItem, Status, Usage};
+use eidola_common::items::{Item, Phase};
 use eidola_common::stream_shape::{Framer, StreamEvent, pad_body};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -32,42 +34,33 @@ pub const FAKE_TAG: &str = "fake-engine-model";
 /// The token the fake node accepts.
 pub const FAKE_TOKEN: &str = "fake-node-token-0123456789abcdef";
 
-/// One answer the node gives a chat request.
+/// One answer the node gives a request.
 #[derive(Clone, Debug)]
 pub enum NodeReply {
-    /// A whole answer, ended by `finish` (`stop` or `length`), with
-    /// `continuable` on the finish chunk when given.
-    Answer {
-        reasoning: Option<String>,
-        content: String,
-        finish: &'static str,
-        continuable: Option<bool>,
-    },
-    /// A tool call, then `tool_calls` as the finish.
+    /// An answer that says `content`.
+    Text(String),
+    /// An answer that says `content` and stops at its limit, continuable.
+    AtItsLimit(String),
+    /// A tool call.
     ToolCall { name: String, arguments: String },
-    /// Some content, then the connection closes before any finish or
+    /// Some content, then the connection closes before `response.done` or
     /// `[DONE]`.
     CutShort,
-    /// Some content and a finish chunk, then the body ends cleanly without
+    /// Some content and `response.done`, then the body ends cleanly without
     /// `[DONE]`: a stream a lenient reader would take as whole.
-    EndsAfterFinish,
+    EndsAfterDone,
     /// Some content, then `event: error` with this `error.type`.
     ErrorEvent(&'static str),
     /// Refused with this status and `error.type`, before any stream.
     Refuse(u16, &'static str),
-    /// The role chunk, then padding frames on every tick for ever and no
+    /// `response.created`, then padding frames on every tick for ever and no
     /// progress: a node whose engine stopped while its runtime lives.
     PadForever,
 }
 
 impl NodeReply {
     pub fn text(content: &str) -> Self {
-        NodeReply::Answer {
-            reasoning: None,
-            content: content.to_string(),
-            finish: "stop",
-            continuable: None,
-        }
+        NodeReply::Text(content.to_string())
     }
 }
 
@@ -137,11 +130,11 @@ impl FakeNode {
         self.received.lock().unwrap().clone()
     }
 
-    /// The chat requests received.
-    pub fn chats(&self) -> Vec<Received> {
+    /// The requests for an answer received.
+    pub fn asked(&self) -> Vec<Received> {
         self.received()
             .into_iter()
-            .filter(|r| r.path == "/v1/chat/completions")
+            .filter(|r| r.path == super::items::PATH)
             .collect()
     }
 
@@ -221,7 +214,7 @@ async fn serve(
         )
         .await;
     }
-    if request.path != "/v1/chat/completions" {
+    if request.path != super::items::PATH {
         return refuse(&mut stream, 404, "not_found").await;
     }
     if !authorized {
@@ -234,10 +227,14 @@ async fn serve(
         }
         Some(_) => {}
     }
-    if let Err(e) = eidola_server_engine::api::parse_request(&request.body, &config.model_id) {
-        refused.lock().unwrap().push(e.to_string());
-        return refuse(&mut stream, 400, e.error_type()).await;
-    }
+    let answer_of =
+        match eidola_server_engine::items::parse_request(&request.body, &config.model_id) {
+            Ok((_, answer_of)) => answer_of,
+            Err(e) => {
+                refused.lock().unwrap().push(e.to_string());
+                return refuse(&mut stream, 400, e.error_type()).await;
+            }
+        };
     let reply = {
         let mut at = next.lock().unwrap();
         let reply = config
@@ -255,7 +252,7 @@ async fn serve(
     if let NodeReply::PadForever = reply {
         return pad_forever(&mut stream, &config.weights).await;
     }
-    stream_reply(&mut stream, &config.weights, reply).await
+    stream_reply(&mut stream, &config.weights, reply, answer_of.continued).await
 }
 
 async fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Received>> {
@@ -337,158 +334,121 @@ async fn refuse(stream: &mut TcpStream, status: u16, kind: &str) -> std::io::Res
     .await
 }
 
-fn chunk(
-    weights: &str,
-    choices: serde_json::Value,
-    usage: Option<serde_json::Value>,
-) -> StreamEvent {
-    let mut chunk = serde_json::json!({
-        "id": "chatcmpl-fake",
-        "object": "chat.completion.chunk",
-        "created": 1,
-        "model": weights,
-        "choices": choices,
-    });
-    if let Some(usage) = usage {
-        chunk["usage"] = usage;
-    }
-    StreamEvent::Json(chunk.to_string())
+/// What a node's prompt always is here.
+const INPUT_TOKENS: u32 = 12;
+
+const HEAD: &str = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                    transfer-encoding: chunked\r\nconnection: close\r\n\r\n";
+
+fn push(framer: &mut Framer, event: &Event) {
+    framer.push(&StreamEvent::Json(serde_json::to_string(event).unwrap()));
 }
 
-fn usage(completion: u64) -> serde_json::Value {
-    serde_json::json!({
-        "prompt_tokens": 12,
-        "completion_tokens": completion,
-        "total_tokens": 12 + completion,
-    })
+fn created(weights: &str) -> Event {
+    Event::Created {
+        id: "resp_fake".into(),
+        model: format!("sha256:{weights}"),
+        input_tokens: INPUT_TOKENS,
+        cached_tokens: 0,
+    }
+}
+
+async fn write_frame(stream: &mut TcpStream, framer: &mut Framer) -> std::io::Result<()> {
+    let frame = framer.frame();
+    stream
+        .write_all(format!("{:x}\r\n", frame.len()).as_bytes())
+        .await?;
+    stream.write_all(&frame).await?;
+    stream.write_all(b"\r\n").await
 }
 
 async fn stream_reply(
     stream: &mut TcpStream,
     weights: &str,
     reply: NodeReply,
+    continued: Option<Item>,
 ) -> std::io::Result<()> {
-    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
-                transfer-encoding: chunked\r\nconnection: close\r\n\r\n";
-    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(HEAD.as_bytes()).await?;
     let mut framer = Framer::new(STREAM_CADENCE);
-    let delta = |d: serde_json::Value| serde_json::json!([{ "index": 0, "delta": d }]);
-    framer.push(&chunk(
-        weights,
-        delta(serde_json::json!({ "role": "assistant" })),
-        None,
-    ));
-    let mut end_after_content: Option<StreamEvent> = None;
-    let mut close_early = false;
-    let mut cut = false;
-    let (finish, continuable) = match &reply {
-        NodeReply::Answer {
-            reasoning,
-            content,
-            finish,
-            continuable,
-        } => {
-            if let Some(reasoning) = reasoning {
-                framer.push(&chunk(
-                    weights,
-                    delta(serde_json::json!({ "reasoning_content": reasoning })),
-                    Some(usage(1)),
-                ));
-            }
-            let mut sent = 1;
-            for piece in content.split_inclusive(' ') {
-                sent += 1;
-                framer.push(&chunk(
-                    weights,
-                    delta(serde_json::json!({ "content": piece })),
-                    Some(usage(sent)),
-                ));
-            }
-            (Some(*finish), *continuable)
+    push(&mut framer, &created(weights));
+    let (item, text, phase) = match &reply {
+        NodeReply::ToolCall { name, arguments } => (
+            StartedItem::FunctionCall {
+                call_id: "call_fake".into(),
+                name: name.clone(),
+                namespace: None,
+            },
+            arguments.as_str(),
+            None,
+        ),
+        NodeReply::Text(text) | NodeReply::AtItsLimit(text) => (
+            StartedItem::Message,
+            text.as_str(),
+            Some(Phase::FinalAnswer),
+        ),
+        NodeReply::CutShort | NodeReply::ErrorEvent(_) => {
+            (StartedItem::Message, "a partial answer", None)
         }
-        NodeReply::ToolCall { name, arguments } => {
-            framer.push(&chunk(
-                weights,
-                delta(serde_json::json!({ "tool_calls": [{
-                    "index": 0,
-                    "id": "call_fake",
-                    "type": "function",
-                    "function": { "name": name, "arguments": arguments },
-                }]})),
-                Some(usage(3)),
-            ));
-            (Some("tool_calls"), None)
-        }
-        NodeReply::CutShort => {
-            framer.push(&chunk(
-                weights,
-                delta(serde_json::json!({ "content": "a partial answer" })),
-                Some(usage(2)),
-            ));
-            close_early = true;
-            cut = true;
-            (None, None)
-        }
-        NodeReply::EndsAfterFinish => {
-            framer.push(&chunk(
-                weights,
-                delta(serde_json::json!({ "content": "an answer" })),
-                Some(usage(2)),
-            ));
-            close_early = true;
-            (Some("stop"), None)
-        }
-        NodeReply::ErrorEvent(kind) => {
-            framer.push(&chunk(
-                weights,
-                delta(serde_json::json!({ "content": "a partial answer" })),
-                Some(usage(2)),
-            ));
-            end_after_content = Some(StreamEvent::Error(
-                serde_json::json!({ "error": { "message": "failed", "type": kind, "code": null } })
-                    .to_string(),
-            ));
-            (None, None)
-        }
+        NodeReply::EndsAfterDone => (StartedItem::Message, "an answer", Some(Phase::FinalAnswer)),
         NodeReply::Refuse(..) | NodeReply::PadForever => {
             unreachable!("answered before any stream")
         }
     };
-    if let Some(error) = end_after_content {
-        framer.push(&error);
-    } else {
-        // A chunk that only counts tokens, as a node sends between deltas.
-        framer.push(&chunk(
-            weights,
-            delta(serde_json::json!({})),
-            Some(usage(9)),
+    assert!(
+        continued.is_none() || matches!(continued, Some(Item::Message { .. })),
+        "only a message is continued here"
+    );
+    push(&mut framer, &Event::ItemStarted { index: 0, item });
+    for (sent, piece) in text.split_inclusive(' ').enumerate() {
+        let delta = Event::ItemDelta {
+            index: 0,
+            delta: piece.into(),
+            output_tokens: Some(sent as u32 + 1),
+        };
+        push(&mut framer, &delta);
+    }
+    if let NodeReply::ErrorEvent(kind) = reply {
+        framer.push(&StreamEvent::Error(
+            serde_json::json!({ "error": { "message": "failed", "type": kind, "code": null } })
+                .to_string(),
         ));
-        if let Some(finish) = finish {
-            let mut choice =
-                serde_json::json!({ "index": 0, "delta": {}, "finish_reason": finish });
-            if let Some(c) = continuable {
-                choice["continuable"] = c.into();
+    } else {
+        // The count alone, as a node sends it between deltas.
+        push(&mut framer, &Event::Usage { output_tokens: 9 });
+        if !matches!(reply, NodeReply::CutShort) {
+            let cut = matches!(reply, NodeReply::AtItsLimit(_));
+            push(&mut framer, &Event::ItemDone { index: 0, phase });
+            push(
+                &mut framer,
+                &Event::Done {
+                    status: if cut {
+                        Status::Incomplete
+                    } else {
+                        Status::Completed
+                    },
+                    reason: cut.then_some(IncompleteReason::MaxOutputTokens),
+                    usage: Usage {
+                        input_tokens: INPUT_TOKENS,
+                        cached_tokens: 0,
+                        output_tokens: 9,
+                        reasoning_tokens: 0,
+                    },
+                    continuable: cut.then_some(true),
+                    replay: None,
+                },
+            );
+            if !matches!(reply, NodeReply::EndsAfterDone) {
+                framer.push(&StreamEvent::Done);
             }
-            framer.push(&chunk(weights, serde_json::json!([choice]), Some(usage(9))));
-        }
-        if !close_early {
-            framer.push(&chunk(weights, serde_json::json!([]), Some(usage(9))));
-            framer.push(&StreamEvent::Done);
         }
     }
     loop {
-        let frame = framer.frame();
-        let done = framer.backlog() == 0;
-        stream
-            .write_all(format!("{:x}\r\n", frame.len()).as_bytes())
-            .await?;
-        stream.write_all(&frame).await?;
-        stream.write_all(b"\r\n").await?;
-        if done {
+        write_frame(stream, &mut framer).await?;
+        if framer.backlog() == 0 {
             break;
         }
     }
-    if cut {
+    if matches!(reply, NodeReply::CutShort) {
         // Not the chunked terminator: the stream is cut.
         return stream.shutdown().await;
     }
@@ -496,25 +456,14 @@ async fn stream_reply(
     stream.shutdown().await
 }
 
-/// The role chunk, then a padding frame every few milliseconds until the
+/// `response.created`, then a padding frame every few milliseconds until the
 /// connection goes.
 async fn pad_forever(stream: &mut TcpStream, weights: &str) -> std::io::Result<()> {
-    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
-                transfer-encoding: chunked\r\nconnection: close\r\n\r\n";
-    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(HEAD.as_bytes()).await?;
     let mut framer = Framer::new(STREAM_CADENCE);
-    framer.push(&chunk(
-        weights,
-        serde_json::json!([{ "index": 0, "delta": { "role": "assistant" } }]),
-        None,
-    ));
+    push(&mut framer, &created(weights));
     loop {
-        let frame = framer.frame();
-        stream
-            .write_all(format!("{:x}\r\n", frame.len()).as_bytes())
-            .await?;
-        stream.write_all(&frame).await?;
-        stream.write_all(b"\r\n").await?;
+        write_frame(stream, &mut framer).await?;
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }

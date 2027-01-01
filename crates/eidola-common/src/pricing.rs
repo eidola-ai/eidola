@@ -17,7 +17,7 @@
 //!   charged the fee and nothing else ([`refused_charge`]).
 //! - **The prompt**, priced one of two ways ([`Prompt`]):
 //!   - *counted*: the shared byte contract's chargeable tokens
-//!     ([`crate::chargeable_prompt_tokens`]), capped at the model's context
+//!     (`items::prompt_tokens`), capped at the model's context
 //!     length ([`Prompt::counted`]), at the prompt rate, charged at the
 //!     engine's reported count clamped to that number;
 //!   - *declared*: the client states how many of the prompt's leading tokens
@@ -169,7 +169,7 @@ impl TokenPricing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Prompt {
     /// By the byte contract: at most `chargeable_tokens` at the prompt rate,
-    /// the request's [`crate::chargeable_prompt_tokens`] capped at the model's
+    /// the request's `items::prompt_tokens` capped at the model's
     /// context window. Built by [`Prompt::counted`].
     Counted { chargeable_tokens: u64 },
     /// By the client's declaration: `cached_tokens` at the cached rate and at
@@ -180,7 +180,7 @@ pub enum Prompt {
 impl Prompt {
     /// A prompt priced by the byte contract, to a model whose context window
     /// is `context_length` tokens: its `chargeable_tokens`
-    /// ([`crate::chargeable_prompt_tokens`]) capped at that window.
+    /// (`items::prompt_tokens`) capped at that window.
     ///
     /// The byte contract over-counts tokens, often several times over for a
     /// long prompt, while an engine refuses a prompt longer than its model's
@@ -394,8 +394,9 @@ mod tests {
 
     #[test]
     fn a_hundred_thousand_real_tokens_hold_a_reachable_tier_but_settle_at_base() {
-        let messages = [serde_json::json!({"role": "user", "content": "word ".repeat(80_000)})];
-        let bound = crate::prompt_charge(&messages, None).chargeable_prompt_tokens();
+        // One message of 80,000 five-byte words.
+        let bound =
+            crate::byte_tokens(5 * 80_000) + crate::PER_MESSAGE_TOKENS + crate::PER_REQUEST_TOKENS;
         let tier = PromptTier {
             prompt_tokens_gte: 262_145,
             rates: TokenRates {
@@ -669,8 +670,9 @@ mod tests {
             ],
         )
         .unwrap();
-        let messages = [serde_json::json!({"role": "user", "content": "hello ".repeat(900_000)})];
-        let bound = crate::prompt_charge(&messages, None).chargeable_prompt_tokens();
+        // One message of 900,000 six-byte words.
+        let bound =
+            crate::byte_tokens(6 * 900_000) + crate::PER_MESSAGE_TOKENS + crate::PER_REQUEST_TOKENS;
         assert!(bound > 3 * CONTEXT, "{bound}");
         let prompt = Prompt::counted(bound, CONTEXT);
         let at_window = Prompt::Counted {

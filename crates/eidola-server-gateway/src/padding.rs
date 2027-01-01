@@ -1,4 +1,4 @@
-//! The traffic shape of the client-facing chat response.
+//! The traffic shape of the client-facing answer.
 //!
 //! A network observer between the client and this server sees ciphertext, but
 //! ciphertext has a length and an arrival time. Relayed chunk by chunk, a
@@ -42,7 +42,7 @@
 //!
 //! **Everything else** ([`shape`], a layer around every route): a response
 //! body is padded with trailing whitespace to the next power of two, at least
-//! [`MIN_BODY_BUCKET`] — a blocking completion, an error, an extractor's
+//! [`MIN_BODY_BUCKET`] — the model list, an error, an extractor's
 //! refusal, a 404.
 //!
 //! Doctrine, and what an observer still learns:
@@ -69,18 +69,18 @@ use tokio::time::{Interval, MissedTickBehavior};
 use crate::answer::Chunk;
 use crate::error::ServerError;
 
-/// The size of every write of a streamed chat response, in bytes.
+/// The size of every write of a streamed answer, in bytes.
 ///
-/// With [`TICK`], this caps delivery at 40 KiB/s: about 150 chunks a second
-/// at the roughly 280 bytes a one-token chunk takes on the wire, nearly all
-/// of it the envelope and the pinned model reference. Chunks that wait for
+/// With [`TICK`], this caps delivery at 40 KiB/s: about 600 events a second
+/// at the roughly 65 bytes a one-token `item.delta` takes on the wire, nearly
+/// all of it its type and index. Chunks that wait for
 /// the same frame are merged ([`EventSender::send_chunk`]), so a stream that
 /// outruns that rate still delivers most of the 40 KiB/s as text; past that,
 /// output queues ([`MAX_BACKLOG_BYTES`]). It is also the stream's cost:
 /// 40 KiB/s for as long as the response runs.
 pub const FRAME_BYTES: usize = 2048;
 
-/// The interval between writes of a streamed chat response.
+/// The interval between writes of a streamed answer.
 ///
 /// Twenty updates a second reads as continuous text, and it is the most a
 /// token waits for its frame: a response's first output reaches the client up
@@ -225,8 +225,7 @@ impl EventSender {
     /// only appends the same kind of text (`crate::coalesce`), so long as the
     /// merged chunk still ends in the frame the first would have ended in.
     /// The backlog bound counts a merged chunk at its merged length.
-    pub async fn send_chunk(&self, chunk: impl Into<Chunk>) -> Result<(), StreamClosed> {
-        let chunk = chunk.into();
+    pub async fn send_chunk(&self, chunk: Chunk) -> Result<(), StreamClosed> {
         let encoded = encode_chunk(&chunk);
         let len = encoded.len();
         let mut chunk = Some((chunk, encoded));
@@ -340,7 +339,7 @@ pub fn channel(cadence: Cadence) -> (EventSender, PaddedStream) {
     (EventSender { shared }, stream)
 }
 
-/// The body of a streamed chat response: [`Framer`]'s frames, one per tick.
+/// The body of a streamed answer: [`Framer`]'s frames, one per tick.
 ///
 /// Writes nothing between ticks. Ends after the frame that carries `[DONE]`,
 /// or once the sender has gone and everything it sent is written. Dropping it
@@ -436,9 +435,9 @@ pub async fn shape_response(request: Request, next: Next) -> Response {
 
 /// `router` with [`shape_response`] around every route and the fallback.
 ///
-/// **Every route, not only chat completions.** One rule leaves nothing to
+/// **Every route, not only the one that answers.** One rule leaves nothing to
 /// classify, so nothing can be misclassified (the reasoning the telemetry
-/// sampler follows). Inference content reaches only the chat route, but a
+/// sampler follows). Inference content reaches only that one, but a
 /// response anywhere whose length depends on what the client sent (a refusal
 /// that names the field it refused, say) is the same leak, and padding a
 /// small account answer to 4 KiB costs nothing that matters.

@@ -1,5 +1,5 @@
-//! An items answer through the padded stream: framed as any stream is,
-//! whatever its events hold, and a long `replay` at its end no faster or
+//! An answer's events through the padded stream: framed alike whatever they
+//! hold, and a long `replay` at its end no faster or
 //! slower than the rest.
 
 use std::time::Duration;
@@ -12,10 +12,9 @@ use proptest::prelude::*;
 use tokio::time::Instant;
 
 use super::*;
-use crate::answer::Chunk;
 
 fn chunk(event: Event) -> Chunk {
-    Chunk::Item { event, count: None }
+    Chunk { event, count: None }
 }
 
 fn delta(text: &str) -> Event {
@@ -96,7 +95,7 @@ proptest! {
     /// size and at the time it always is, and the client reads the same text
     /// and the same other events in the same order.
     #[test]
-    fn an_items_answer_is_framed_like_any_other(
+    fn an_answer_is_framed_alike_whatever_it_holds(
         events in proptest::collection::vec((0u64..120, event()), 0..40),
         frame_bytes in prop_oneof![Just(FRAME_BYTES), 64usize..1200],
     ) {

@@ -1,74 +1,39 @@
-//! Requests for items through the same engines, router and settlement as the
-//! chat route's.
+//! What an engine's events may be, and what of them, and of the request, goes
+//! where.
 
 use super::*;
-use crate::engine_trust::protocol::ValidatedItems;
-use eidola_common::items::events::Event;
 use serde_json::{Value, json};
 
 /// A cache key, a seed and a credential, each of which a request may carry
 /// and none of which may be written anywhere but where it is meant to go.
 const SEED: &str = "7310984455120937";
 
-pub(super) async fn responses(
-    State(state): State<Arc<EngineState>>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
-    if let Some((status, refusal)) = *state.unrouted.lock().unwrap() {
-        *state.refused.lock().unwrap() += 1;
-        return refusal.answer(status);
-    }
-    if !authorized(&state, &headers) {
-        return error(StatusCode::UNAUTHORIZED, "authentication_error");
-    }
-    state
-        .asked
-        .lock()
-        .unwrap()
-        .push(Received::of(&headers, &body));
-    // The node's own type, which has no `credentials` it accepts.
-    let request: eidola_common::items::Request = serde_json::from_slice(&body).unwrap();
-    assert!(request.credentials.is_none(), "a credential reached a node");
-    let mode = *state.mode.lock().unwrap();
-    match mode {
-        Mode::Overloaded => return error(StatusCode::SERVICE_UNAVAILABLE, kind::OVERLOADED),
-        Mode::Fail500 => return error(StatusCode::INTERNAL_SERVER_ERROR, kind::INTERNAL_ERROR),
-        Mode::PrefixMissing => return error(StatusCode::CONFLICT, kind::CACHED_PREFIX_MISSING),
-        _ => {}
-    }
-    let mut answer = state.answer.lock().unwrap().clone();
-    let rest = answer.split_off(1);
-    let first = answer.pop().unwrap();
-    shaped_stream(first, mode == Mode::Hold, mode == Mode::Wedge, state, rest)
-}
-
-fn event(value: Value) -> Written {
+pub(super) fn event(value: Value) -> Written {
     Written::Event(StreamEvent::Json(value.to_string()))
 }
 
-fn created() -> Value {
+pub(super) fn created() -> Value {
     json!({"type": "response.created", "id": "resp_1", "model": WEIGHTS_A,
            "input_tokens": PROMPT_TOKENS, "cached_tokens": 0})
 }
 
-fn started(index: u32) -> Value {
+pub(super) fn started(index: u32) -> Value {
     json!({"type": "item.started", "index": index, "item": {"type": "message"}})
 }
 
-fn said(index: u32, text: &str, output_tokens: u32) -> Value {
+pub(super) fn said(index: u32, text: &str, output_tokens: u32) -> Value {
     json!({"type": "item.delta", "index": index, "delta": text, "output_tokens": output_tokens})
 }
 
-fn item_done(index: u32) -> Value {
+pub(super) fn item_done(index: u32) -> Value {
     json!({"type": "item.done", "index": index, "phase": "final_answer"})
 }
 
-fn counted(output_tokens: u32) -> Value {
+pub(super) fn counted(output_tokens: u32) -> Value {
     json!({"type": "usage", "output_tokens": output_tokens})
 }
 
-fn done(output_tokens: u32) -> Value {
+pub(super) fn done(output_tokens: u32) -> Value {
     json!({"type": "response.done", "status": "completed",
            "usage": {"input_tokens": PROMPT_TOKENS, "cached_tokens": 0,
                      "output_tokens": output_tokens, "reasoning_tokens": 0}})
@@ -81,7 +46,7 @@ fn done_with_replay(tokens: Value) -> Value {
     end
 }
 
-/// How an engine without the route for items refuses a request for them.
+/// How what stands in front of a node refuses a request.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Refusal {
     Whole,
@@ -92,7 +57,7 @@ pub(super) enum Refusal {
 }
 
 impl Refusal {
-    fn answer(self, status: StatusCode) -> Response {
+    pub(super) fn answer(self, status: StatusCode) -> Response {
         let begun = futures_util::stream::once(async {
             Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"no such"))
         });
@@ -135,10 +100,6 @@ impl Engine {
         }
         *self.state.answer.lock().unwrap() = answer;
     }
-
-    fn asked(&self) -> Vec<Received> {
-        self.state.asked.lock().unwrap().clone()
-    }
 }
 
 fn items_text(extra: &str) -> String {
@@ -147,11 +108,11 @@ fn items_text(extra: &str) -> String {
     )
 }
 
-fn items_request(extra: &str) -> ValidatedItems {
-    ValidatedItems::from_bytes(bytes::Bytes::from(items_text(extra))).unwrap()
+fn items_request(extra: &str) -> ValidatedRequest {
+    ValidatedRequest::from_bytes(bytes::Bytes::from(items_text(extra))).unwrap()
 }
 
-fn hold_of(request: &ValidatedItems) -> u128 {
+fn hold_of(request: &ValidatedRequest) -> u128 {
     crate::charge::RequestPrice::of(request.request(), &catalog_model())
         .hold()
         .unwrap()
@@ -318,7 +279,6 @@ async fn a_node_is_sent_the_request_without_its_credentials() {
     while let Some(event) = events.recv().await {
         event.unwrap();
     }
-    assert!(a.chats().is_empty());
     let [received] = a.asked().try_into().ok().unwrap();
     assert_eq!(
         received.authorization.as_deref(),
@@ -430,7 +390,7 @@ fn a_node_that_breaks_the_order_ends_the_request() {
         vec![created(), started(0), said(0, "hi", u32::MAX), started(1)],
         (fee() + PROMPT_TOKENS as u128 + 2 * 16).try_into().unwrap(),
     ));
-    // Nothing read: the fee and the prompt's bound, as on the chat route.
+    // Nothing read: the fee and the prompt's bound.
     let unreported = crate::charge::early_cost(
         None,
         &crate::charge::RequestPrice::of(items_request("").request(), &catalog_model()),
@@ -518,7 +478,7 @@ fn an_answer_ended_early_is_charged_what_was_generated() {
 /// the allowances, its ceiling and the fee.
 #[test]
 fn a_hold_prices_all_a_request_holds() {
-    let request = ValidatedItems::from_bytes(bytes::Bytes::from(format!(
+    let request = ValidatedRequest::from_bytes(bytes::Bytes::from(format!(
         r#"{{"model":"{MODEL_A}","input":[
             {{"type":"message","role":"user","content":"hi"}},
             {{"type":"reasoning","content":"abc","tokens":"BBB"}}],
@@ -533,7 +493,7 @@ fn a_hold_prices_all_a_request_holds() {
 }
 
 /// **A request refused before an engine generated anything is charged the
-/// fee**, as the chat route's is: what no node renders, a hold that is not
+/// fee**: what no node renders, a hold that is not
 /// the worst case, and an engine's own refusals.
 #[test]
 fn a_refused_request_for_items_is_charged_the_fee() {
@@ -592,135 +552,16 @@ fn a_refused_request_for_items_is_charged_the_fee() {
     });
 }
 
-/// **An engine with no route for items is passed over, and stays healthy.**
-/// The refusal comes from in front of the node's handlers, in no shape of the
-/// node's: the next engine is tried, chat is still routed to the one that
-/// refused however often it did, and with no engine that serves items the
-/// request is refused and charged the fee.
-#[test]
-fn an_engine_without_the_route_is_passed_over() {
-    on_a_big_stack(|| async {
-        for status in [
-            StatusCode::NOT_FOUND,
-            StatusCode::FORBIDDEN,
-            StatusCode::METHOD_NOT_ALLOWED,
-        ] {
-            let engines = [
-                engine(Identity::of(MODEL_A)).await,
-                engine(Identity::of(MODEL_A)).await,
-            ];
-            let refs: Vec<&Engine> = engines.iter().collect();
-            let router = router_for(&refs, models());
-            let rows: Vec<EnginePlacementRow> = engines
-                .iter()
-                .map(|e| e.row(MODEL_A, DEPLOYMENT_A))
-                .collect();
-            router.apply_placement(&rows).await;
-            router.probe_due().await;
-            let (old, new) = (&engines[0], &engines[1]);
-            *old.state.unrouted.lock().unwrap() = Some((status, Refusal::Whole));
-            new.says(&whole(), true);
-            let key = key_text(key_ranking_first(
-                &router,
-                MODEL_A,
-                &old.base_url,
-                &[&new.base_url],
-            ));
-            let keyed = format!(r#","cache_key":"{key}""#);
-            let hold = hold_of(&items_request(&keyed));
-            // More refusals than the breaker's threshold.
-            for _ in 0..3 {
-                let (answered, finished, credits, _) =
-                    paid_request_for(&router, items_request(&keyed), hold, MAX_REQUEST_DURATION)
-                        .await;
-                assert_eq!((answered, finished), (200, true), "{status}");
-                assert_eq!(credits, CREDITS - cost(3), "{status}");
-            }
-            assert_eq!(new.asked().len(), 3);
-            assert!(upstream(&router, MODEL_A, &old.base_url).routable());
-            router
-                .send(&request(MODEL_A, Some(&key), true))
-                .await
-                .unwrap();
-            assert_eq!(old.chats().len(), 1, "chat left the engine it ranks first");
-
-            *new.state.unrouted.lock().unwrap() = Some((status, Refusal::Whole));
-            let (answered, _, credits, _) =
-                paid_request_for(&router, items_request(&keyed), hold, MAX_REQUEST_DURATION).await;
-            assert_eq!(answered, 503, "{status}");
-            assert_eq!(credits, CREDITS - fee(), "{status}");
-        }
-    });
-}
-
-/// **Engines without the route use up none of a request's attempts**: one that
-/// has it, ranked behind more of them than a request is tried on, answers.
-/// An engine that fails is an attempt still.
+/// **A refusal in no shape of a node's is a broken answer**, whole or not and
+/// whatever its status: it is returned, and counted against the engine.
 #[tokio::test]
-async fn engines_without_the_route_are_no_attempts() {
-    let engines = [
-        engine(Identity::of(MODEL_A)).await,
-        engine(Identity::of(MODEL_A)).await,
-        engine(Identity::of(MODEL_A)).await,
-        engine(Identity::of(MODEL_A)).await,
-    ];
-    let refs: Vec<&Engine> = engines.iter().collect();
-    let config = RouterConfig {
-        request_attempts: 2,
-        ..fast_config()
-    };
-    let router = router_with(&refs, models(), config);
-    let rows: Vec<EnginePlacementRow> = engines
-        .iter()
-        .map(|e| e.row(MODEL_A, DEPLOYMENT_A))
-        .collect();
-    router.apply_placement(&rows).await;
-    router.probe_due().await;
-    let order: Vec<&str> = engines.iter().map(|e| e.base_url.as_str()).collect();
-    let key = key_text(key_ranking(&router, MODEL_A, &order));
-    let keyed = items_request(&format!(r#","cache_key":"{key}""#));
-    let [olds @ .., new] = &engines;
-    for old in olds {
-        *old.state.unrouted.lock().unwrap() = Some((StatusCode::NOT_FOUND, Refusal::Whole));
-    }
-    new.says(&whole(), true);
-    let mut events = router
-        .send_stream(&keyed)
-        .await
-        .expect("the newest serves it");
-    while let Some(event) = events.recv().await {
-        event.unwrap();
-    }
-    assert_eq!(new.asked().len(), 1);
-    for old in olds {
-        assert_eq!(
-            *old.state.refused.lock().unwrap(),
-            1,
-            "asked once, in order"
-        );
-        assert!(upstream(&router, MODEL_A, &old.base_url).routable());
-    }
-
-    // Two that are at capacity are the two it is tried on.
-    *olds[2].state.unrouted.lock().unwrap() = None;
-    *olds[1].state.unrouted.lock().unwrap() = None;
-    olds[1].set_mode(Mode::Overloaded);
-    olds[2].set_mode(Mode::Overloaded);
-    assert!(router.send_stream(&keyed).await.is_err());
-    assert_eq!(new.asked().len(), 1, "past the attempts a request has");
-}
-
-/// **A refusal that does not come whole says nothing of the route**: one whose
-/// body stalls or breaks off is a broken answer, returned and counted against
-/// the engine, whatever its status.
-#[tokio::test]
-async fn a_refusal_that_does_not_come_whole_is_a_failure() {
+async fn a_refusal_that_is_not_a_nodes_is_a_failure() {
     for status in [
         StatusCode::FORBIDDEN,
         StatusCode::NOT_FOUND,
         StatusCode::METHOD_NOT_ALLOWED,
     ] {
-        for refusal in [Refusal::Stalled, Refusal::Dropped] {
+        for refusal in [Refusal::Whole, Refusal::Stalled, Refusal::Dropped] {
             let case = format!("{status} {refusal:?}");
             let engines = [
                 engine(Identity::of(MODEL_A)).await,
@@ -850,7 +691,7 @@ fn nothing_of_a_request_for_items_is_logged() {
                             } else {
                                 a.says(&answer, true);
                             }
-                            let request = ValidatedItems::from_bytes(bytes::Bytes::from(
+                            let request = ValidatedRequest::from_bytes(bytes::Bytes::from(
                                 items_text(&extra).replace(r#""hi""#, &format!("{PROMPT:?}")),
                             ))
                             .unwrap();
@@ -874,7 +715,7 @@ fn nothing_of_a_request_for_items_is_logged() {
         .unwrap();
 }
 
-/// An items answer's refund event is the shared type's, which the client
+/// The refund event is the shared type's, which the client
 /// reads.
 #[test]
 fn the_refund_event_is_the_shared_one() {
@@ -882,8 +723,7 @@ fn the_refund_event_is_the_shared_one() {
         refund: "r".into(),
         issuer_key_id: "k".into(),
     };
-    let text =
-        <eidola_common::items::Request as PaidRequest>::refund_event("resp_1".into(), vec![refund]);
+    let text = crate::response::refund_event("resp_1".into(), vec![refund]);
     let Event::Refund { id, refunds, .. } = serde_json::from_str(&text).unwrap() else {
         panic!("{text}");
     };

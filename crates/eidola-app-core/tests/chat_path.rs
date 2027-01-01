@@ -25,6 +25,8 @@
 
 mod chat_harness;
 
+use eidola_common::items::Item;
+
 use chat_harness::{
     ChatBehavior, DEFAULT_AGENT_LABEL, FLAT_MODEL, FLAT_PRICE, HUMAN_LABEL, KeyWindow, MODEL,
     MockConfig, MockServer, RefundMode, Stamps, THREAD_MAP_NOTE, THREAD_MAP_TOOLS_NOTE,
@@ -141,9 +143,11 @@ async fn until_engine_started(core: &AppCore, count: u64) {
     }
 }
 
-/// The shared constructor is the only outer request shape app-core may send.
-/// Read every input from the harness-captured body, so a field added at either
-/// dispatch call site makes this exact-body comparison fail.
+/// The captured request holds what the shared constructor puts in one, and
+/// nothing else: the harness shows a request for items in that shape
+/// (`chat_harness::items::as_chat`), having read what was sent by the
+/// gateway's strict type. Every input is read from the capture, so a field
+/// added at either dispatch call site makes this comparison fail.
 fn assert_shared_request_body(body: &serde_json::Value) {
     let model = body["model"].as_str().expect("wire model");
     let messages = body["messages"].as_array().expect("messages array");
@@ -179,7 +183,6 @@ fn assert_shared_request_body(body: &serde_json::Value) {
             true,
             include_usage,
             None,
-            None,
         ),
         "dispatch must send exactly the shared chat request body"
     );
@@ -187,8 +190,6 @@ fn assert_shared_request_body(body: &serde_json::Value) {
         body.get("cache_key").is_none(),
         "the client sends no prefix-cache key"
     );
-    eidola_server_gateway::types::test_chat_completion_request_is_accepted(body.clone())
-        .expect("captured body must satisfy the server's strict request type");
 }
 
 // ===========================================================================
@@ -217,7 +218,7 @@ fn a_turns_duration_covers_its_generation() {
             .expect("requests");
         let chats: Vec<_> = requests
             .iter()
-            .filter(|r| r.path == chat_harness::items::path())
+            .filter(|r| r.path == chat_harness::items::PATH)
             .collect();
         assert_eq!(chats.len(), 1);
         let duration = chats[0].duration_ms.expect("a duration");
@@ -301,7 +302,7 @@ fn chat_persists_and_emits() {
                 ("GET", "/v1/keys", Some(200)),
                 ("POST", "/v1/account/credentials", Some(200)),
                 ("POST", "/v1/credentials/issue", Some(200)),
-                ("POST", chat_harness::items::path(), Some(200)),
+                ("POST", chat_harness::items::PATH, Some(200)),
             ]
         );
         // The account's credential is kept as it was sent.
@@ -586,7 +587,7 @@ fn a_spend_travels_in_the_body_and_the_record_keeps_it() {
             .expect("requests");
         let row = requests
             .iter()
-            .find(|r| r.path == chat_harness::items::path())
+            .find(|r| r.path == chat_harness::items::PATH)
             .expect("the chat request's row");
         let detail = request_detail(&core, &row.id);
         let recorded = String::from_utf8(detail.request_body.expect("a recorded body")).unwrap();
@@ -2802,7 +2803,7 @@ fn regenerate_replaces_answer_with_a_new_generation() {
         assert_eq!(
             requests
                 .iter()
-                .filter(|r| r.path == chat_harness::items::path())
+                .filter(|r| r.path == chat_harness::items::PATH)
                 .count(),
             2,
             "two inference requests recorded"
@@ -3943,6 +3944,9 @@ fn external_backend(core: &AppCore, base_url: &str) {
         }))
         .expect("add backend");
 }
+
+/// A model of [`external_backend`].
+const EXTERNAL_MODEL: &str = "qwen3-8b@ext";
 
 /// The three navigation tools are advertised on a branched space's turn, and a
 /// round of real calls — including a deliberately stale handle — round-trips
@@ -5763,7 +5767,7 @@ fn non_2xx_emits_record_and_space_and_persists_request_row() {
             .expect("requests");
         let chats: Vec<_> = requests
             .iter()
-            .filter(|r| r.path == chat_harness::items::path())
+            .filter(|r| r.path == chat_harness::items::PATH)
             .collect();
         assert_eq!(chats.len(), 1);
         assert_eq!(chats[0].response_status, Some(500));
@@ -5806,7 +5810,7 @@ fn streaming_non_2xx_emits_record_and_space() {
             .expect("requests");
         let chats: Vec<_> = requests
             .iter()
-            .filter(|r| r.path == chat_harness::items::path())
+            .filter(|r| r.path == chat_harness::items::PATH)
             .collect();
         assert_eq!(chats.len(), 1);
         assert_eq!(chats[0].response_status, Some(503));
@@ -7516,7 +7520,7 @@ fn each_tool_round_acquires_its_own_hold() {
             .expect("requests");
         let chat_rows: Vec<_> = requests
             .iter()
-            .filter(|r| r.path == chat_harness::items::path())
+            .filter(|r| r.path == chat_harness::items::PATH)
             .collect();
         assert_eq!(chat_rows.len(), 2, "one request row per round");
         let nonces: std::collections::HashSet<_> = chat_rows
@@ -7538,23 +7542,23 @@ fn each_tool_round_acquires_its_own_hold() {
     });
 }
 
-/// The contract's chargeable prompt tokens for a recorded wire body.
-///
-/// Calls `eidola_common::prompt_charge` — **the** walk, the same one the
-/// server runs over the request it receives. Before the walk was
-/// consolidated this function was a hand-maintained replica of the server's
-/// version; now it is the request-shaped adapter only, so the test measures
-/// what the server will actually charge rather than what a copy believes.
+/// What `messages` would count were their content all that is priced.
+fn content_only_tokens(messages: &serde_json::Value) -> u64 {
+    let counted = |message: &serde_json::Value| {
+        let bytes = message["content"].as_str().map_or(0, str::len) as u64;
+        (bytes * 2).div_ceil(3) + 8
+    };
+    32 + messages
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(counted)
+        .sum::<u64>()
+}
+
+/// The contract's chargeable prompt tokens for a recorded request.
 fn contract_prompt_tokens(body: &serde_json::Value) -> u64 {
-    if let Some(tokens) = chat_harness::items::prompt_tokens_of(body) {
-        return tokens;
-    }
-    let messages = body["messages"].as_array().expect("messages array");
-    let tools = body
-        .get("tools")
-        .and_then(|t| t.as_array())
-        .map(Vec::as_slice);
-    eidola_common::prompt_charge(messages, tools).chargeable_prompt_tokens()
+    chat_harness::items::prompt_tokens_of(body)
 }
 
 /// **The pricing regression for the primary (eidola) backend.** Every round's
@@ -7566,7 +7570,7 @@ fn contract_prompt_tokens(body: &serde_json::Value) -> u64 {
 /// turn rather than merely likely.
 ///
 /// The harness prices the model at 1 credit per token, scale factor 1, so
-/// `hold = chargeable_prompt_tokens + max_completion_tokens` — the credits on
+/// `hold = prompt tokens + max_completion_tokens` — the credits on
 /// the rows are directly comparable to the contract's token counts.
 #[test]
 fn a_tool_rounds_hold_covers_the_tool_bytes_it_sends() {
@@ -7614,18 +7618,8 @@ fn a_tool_rounds_hold_covers_the_tool_bytes_it_sends() {
 
         // And the extension is load-bearing: the old content-only walk of
         // round 2 would have under-counted the very bytes that were sent.
-        let mut content_only = eidola_common::PromptCharge::new();
-        for message in bodies[1]["messages"].as_array().unwrap() {
-            content_only.add_message(
-                message
-                    .get("content")
-                    .and_then(|c| c.as_str())
-                    .map(|s| s.len() as u64)
-                    .unwrap_or(0),
-            );
-        }
         assert!(
-            content_only.chargeable_prompt_tokens() < contract_prompt_tokens(&bodies[1]),
+            content_only_tokens(&bodies[1]["messages"]) < contract_prompt_tokens(&bodies[1]),
             "the tools schema and replayed tool call must contribute chargeable bytes"
         );
     });
@@ -7810,17 +7804,7 @@ fn a_later_turns_hold_covers_the_traces_it_replays() {
 
         // The replayed call and its result really are chargeable bytes — a
         // content-only walk of the same array under-counts.
-        let mut content_only = eidola_common::PromptCharge::new();
-        for message in last["messages"].as_array().unwrap() {
-            content_only.add_message(
-                message
-                    .get("content")
-                    .and_then(|c| c.as_str())
-                    .map(|s| s.len() as u64)
-                    .unwrap_or(0),
-            );
-        }
-        assert!(content_only.chargeable_prompt_tokens() < contract_prompt_tokens(last));
+        assert!(content_only_tokens(&last["messages"]) < contract_prompt_tokens(last));
     });
 }
 
@@ -8085,21 +8069,18 @@ fn budget_exceeded_mid_loop_fails_with_the_first_round_persisted() {
 /// does not panic.
 #[test]
 fn structurally_malformed_tool_call_fails_the_turn_honestly() {
-    if chat_harness::items::by_default() {
-        return; // A chat chunk's own shape: items have no such thing to say.
-    }
     run(|| {
         let (mock, core, _dir) = setup(MockConfig {
             chat: ChatBehavior::ToolCallMalformed,
             ..MockConfig::default()
         });
-        with_account(&core);
+        external_backend(&core, &mock.base_url);
         with_echo_tool(&core);
         let mut rx = core.subscribe_changes();
 
         let err = core
             .runtime()
-            .block_on(core.chat("break it".into(), MODEL.into(), None))
+            .block_on(core.chat("break it".into(), EXTERNAL_MODEL.into(), None))
             .expect_err("a malformed tool call must fail the turn");
         let space_id = only_space(&core);
         assert!(
@@ -8124,7 +8105,7 @@ fn structurally_malformed_tool_call_fails_the_turn_honestly() {
         assert_eq!(
             requests
                 .iter()
-                .filter(|r| r.path == chat_harness::items::path())
+                .filter(|r| r.path == "/v1/chat/completions")
                 .count(),
             1,
             "the unusable round's raw exchange is recorded (attached to no action, \
@@ -8222,7 +8203,7 @@ fn a_round_past_the_tool_call_cap_runs_and_persists_nothing() {
                 assert_eq!(
                     requests
                         .iter()
-                        .filter(|r| r.path == chat_harness::items::path())
+                        .filter(|r| r.path == chat_harness::items::PATH)
                         .count(),
                     1,
                     "the refused round's exchange is recorded"
@@ -8738,21 +8719,18 @@ fn a_post_after_a_trace_ending_turn_threads_under_the_last_post() {
 /// persisted as a successful (empty) answer.
 #[test]
 fn non_array_tool_calls_fails_the_turn_rather_than_answering_empty() {
-    if chat_harness::items::by_default() {
-        return; // A chat chunk's own shape: items have no such thing to say.
-    }
     run(|| {
         let (mock, core, _dir) = setup(MockConfig {
             chat: ChatBehavior::ToolCallsNotAnArray,
             ..MockConfig::default()
         });
-        with_account(&core);
+        external_backend(&core, &mock.base_url);
         with_echo_tool(&core);
         let mut rx = core.subscribe_changes();
 
         let err = core
             .runtime()
-            .block_on(core.chat("break it".into(), MODEL.into(), None))
+            .block_on(core.chat("break it".into(), EXTERNAL_MODEL.into(), None))
             .expect_err("a non-array tool_calls must fail the turn");
         let space_id = only_space(&core);
         assert!(
@@ -8783,22 +8761,19 @@ fn non_array_tool_calls_fails_the_turn_rather_than_answering_empty() {
 /// not an array takes the same exit as one whose entries are unusable.
 #[test]
 fn non_array_streamed_tool_calls_fails_the_turn() {
-    if chat_harness::items::by_default() {
-        return; // A chat chunk's own shape: items have no such thing to say.
-    }
     run(|| {
         let (mock, core, _dir) = setup(MockConfig {
             chat: ChatBehavior::ToolCallsNotAnArrayStreaming,
             ..MockConfig::default()
         });
-        with_account(&core);
+        external_backend(&core, &mock.base_url);
         with_echo_tool(&core);
         let mut rx = core.subscribe_changes();
 
         let (tx, _rx_events) = tokio::sync::mpsc::unbounded_channel();
         let err = core
             .runtime()
-            .block_on(core.chat_stream("break it".into(), MODEL.into(), None, tx))
+            .block_on(core.chat_stream("break it".into(), EXTERNAL_MODEL.into(), None, tx))
             .expect_err("a non-array delta.tool_calls must fail the turn");
         let space_id = only_space(&core);
         assert!(
@@ -9017,18 +8992,16 @@ fn tool_blocks(core: &AppCore, space_id: &str) -> (Vec<(String, String)>, Vec<St
 /// as the live round did — in a request Qwen3.5's prompt format renders.
 #[test]
 fn object_arguments_run_with_their_members_live_and_from_history() {
-    if chat_harness::items::by_default() {
-        return; // A chat chunk's own shape: items have no such thing to say.
-    }
     run(move || {
         let (mock, core, _dir) = setup(MockConfig {
             chat: ChatBehavior::ToolCallStreamed(chat_harness::StreamScript::ObjectArguments),
             ..MockConfig::default()
         });
-        with_account(&core);
+        external_backend(&core, &mock.base_url);
         with_echo_tool(&core);
 
-        let first = ask(&core, "use the tool", MODEL, None).expect("the tool turn succeeds");
+        let first =
+            ask(&core, "use the tool", EXTERNAL_MODEL, None).expect("the tool turn succeeds");
         assert_eq!(first.content, TOOL_FINAL_CONTENT);
         let (uses, results) = tool_blocks(&core, &first.space_id);
         assert_eq!(
@@ -9041,8 +9014,13 @@ fn object_arguments_run_with_their_members_live_and_from_history() {
             "the tool ran with the object's members"
         );
 
-        ask(&core, "and now?", MODEL, Some(first.space_id.clone()))
-            .expect("the second turn succeeds");
+        ask(
+            &core,
+            "and now?",
+            EXTERNAL_MODEL,
+            Some(first.space_id.clone()),
+        )
+        .expect("the second turn succeeds");
         let bodies = mock.chat_bodies();
         assert_eq!(bodies.len(), 3);
         let live = replayed_calls(&bodies[1]);
@@ -9072,9 +9050,6 @@ fn object_arguments_run_with_their_members_live_and_from_history() {
 /// is told why, and the call is still persisted and replayed as what it sent.
 #[test]
 fn argument_less_and_non_object_arguments_are_read_intentionally() {
-    if chat_harness::items::by_default() {
-        return; // A chat chunk's own shape: items have no such thing to say.
-    }
     use chat_harness::ArgumentsForm;
     for (form, text, ran) in [
         (ArgumentsForm::Missing, "{}", true),
@@ -9087,13 +9062,13 @@ fn argument_less_and_non_object_arguments_are_read_intentionally() {
                 chat: ChatBehavior::ToolCallArguments(form),
                 ..MockConfig::default()
             });
-            with_account(&core);
+            external_backend(&core, &mock.base_url);
             let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             core.register_tool(std::sync::Arc::new(RenamedCounter(runs.clone())))
                 .expect("registers");
 
-            let first =
-                ask(&core, "use the tool", MODEL, None).expect("the turn survives the call");
+            let first = ask(&core, "use the tool", EXTERNAL_MODEL, None)
+                .expect("the turn survives the call");
             assert_eq!(first.content, TOOL_FINAL_CONTENT);
             assert_eq!(
                 runs.load(std::sync::atomic::Ordering::SeqCst),
@@ -9112,8 +9087,13 @@ fn argument_less_and_non_object_arguments_are_read_intentionally() {
                 );
             }
 
-            ask(&core, "and now?", MODEL, Some(first.space_id.clone()))
-                .expect("the second turn succeeds");
+            ask(
+                &core,
+                "and now?",
+                EXTERNAL_MODEL,
+                Some(first.space_id.clone()),
+            )
+            .expect("the second turn succeeds");
             let bodies = mock.chat_bodies();
             let live = replayed_calls(&bodies[1]);
             assert_eq!(live.len(), 1);
@@ -9155,18 +9135,16 @@ impl eidola_app_core::tools::Tool for RenamedCounter {
 /// arguments joined — not `call_1call_1` running `echoecho`.
 #[test]
 fn a_streamed_call_whose_metadata_is_restated_runs_once_as_sent() {
-    if chat_harness::items::by_default() {
-        return; // A chat chunk's own shape: items have no such thing to say.
-    }
     run(|| {
         let (mock, core, _dir) = setup(MockConfig {
             chat: ChatBehavior::ToolCallStreamed(chat_harness::StreamScript::RestatedMetadata),
             ..MockConfig::default()
         });
-        with_account(&core);
+        external_backend(&core, &mock.base_url);
         with_echo_tool(&core);
 
-        let result = ask(&core, "use the tool", MODEL, None).expect("the tool turn succeeds");
+        let result =
+            ask(&core, "use the tool", EXTERNAL_MODEL, None).expect("the tool turn succeeds");
         assert_eq!(result.content, TOOL_FINAL_CONTENT);
         let (uses, results) = tool_blocks(&core, &result.space_id);
         assert_eq!(
@@ -9219,21 +9197,18 @@ fn calls_streamed_without_an_index_run_as_the_calls_they_are() {
 /// written but the post, the exchange in the Record, `Space` + `Record`.
 #[test]
 fn streamed_entries_that_cannot_be_told_apart_fail_before_any_call_runs() {
-    if chat_harness::items::by_default() {
-        return; // A chat chunk's own shape: items have no such thing to say.
-    }
     run(|| {
         let (mock, core, _dir) = setup(MockConfig {
             chat: ChatBehavior::ToolCallStreamed(chat_harness::StreamScript::AmbiguousIndices),
             ..MockConfig::default()
         });
-        with_account(&core);
+        external_backend(&core, &mock.base_url);
         let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         core.register_tool(std::sync::Arc::new(RenamedCounter(runs.clone())))
             .expect("registers");
         let mut rx = core.subscribe_changes();
 
-        let err = ask(&core, "use the tool", MODEL, None)
+        let err = ask(&core, "use the tool", EXTERNAL_MODEL, None)
             .expect_err("an ambiguous round must fail the turn");
         assert!(matches!(err, AppError::ToolLoop { .. }), "{err:?}");
         assert_eq!(mock.chat_hits(), 1);
@@ -9253,7 +9228,7 @@ fn streamed_entries_that_cannot_be_told_apart_fail_before_any_call_runs() {
         assert_eq!(
             requests
                 .iter()
-                .filter(|r| r.path == chat_harness::items::path())
+                .filter(|r| r.path == "/v1/chat/completions")
                 .count(),
             1
         );
@@ -9769,7 +9744,7 @@ fn a_ceiling_exit_before_any_answer_is_written_and_marked() {
             .expect("requests");
         let chat_rows: Vec<_> = requests
             .iter()
-            .filter(|r| r.path == chat_harness::items::path())
+            .filter(|r| r.path == chat_harness::items::PATH)
             .collect();
         assert_eq!(chat_rows.len(), 1, "the exchange is recorded");
         let detail = core
@@ -9781,10 +9756,7 @@ fn a_ceiling_exit_before_any_answer_is_written_and_marked() {
         let body = String::from_utf8(detail.response_body.expect("a recorded response body"))
             .expect("utf-8");
         assert!(
-            body.contains(on_wire(
-                "\"finish_reason\":\"length\"",
-                "\"reason\":\"max_output_tokens\""
-            )),
+            body.contains("\"reason\":\"max_output_tokens\""),
             "the reason the turn ended is in the trail: {body}"
         );
 
@@ -10100,13 +10072,10 @@ fn assert_continues(original: &serde_json::Value, continued: &serde_json::Value,
                 .get("stream_options")
                 .and_then(|o| o.get("include_usage"))
                 == Some(&serde_json::json!(true)),
-            None,
             Some(continuation),
         ),
         "the shared construction, and nothing else"
     );
-    eidola_server_gateway::types::test_chat_completion_request_is_accepted(continued.clone())
-        .expect("the server's strict request type accepts a continuation");
 }
 
 /// **The reasoning-only answer, continued**, on the streaming door: the
@@ -10709,21 +10678,14 @@ fn a_continuation_is_held_over_what_it_sends() {
                 "{body}"
             );
         }
-        let partial = bodies[1]["messages"]
-            .as_array()
-            .unwrap()
-            .last()
-            .unwrap()
-            .clone();
-        let without_reasoning = {
-            let mut m = partial.clone();
-            m.as_object_mut().unwrap().remove("reasoning_content");
-            m
-        };
+        let sent: Vec<Item> =
+            serde_json::from_value(mock.items_bodies()[1]["input"].clone()).unwrap();
+        let reasoning = sent
+            .iter()
+            .find(|item| matches!(item, Item::Reasoning { .. }))
+            .expect("the reasoning so far is sent");
         assert!(
-            eidola_common::prompt_charge(std::slice::from_ref(&partial), None)
-                .total_content_bytes()
-                > eidola_common::prompt_charge(&[without_reasoning], None).total_content_bytes(),
+            reasoning.priced_bytes() > 0,
             "the reasoning it sends is charged"
         );
     });
@@ -10964,9 +10926,8 @@ fn a_turn_reports_the_reasoning_its_upstream_counted() {
         let (result, _, _) = ladder_turn(&core, "No breakdown.");
         let result = result.expect("the turn");
         assert!(result.output_tokens.is_some());
-        // Items always count it.
-        let none = chat_harness::items::by_default().then_some(0);
-        assert_eq!(result.reasoning_tokens, none);
+        // An answer of items always counts it.
+        assert_eq!(result.reasoning_tokens, Some(0));
     });
 }
 
@@ -11863,8 +11824,6 @@ fn a_participants_reasoning_is_sent_to_a_model_whose_prompt_format_is_known() {
         assert!(bodies[0].get("reasoning_effort").is_none(), "none set");
         assert_eq!(bodies[1]["reasoning_effort"], "low");
         assert!(bodies[2].get("reasoning_effort").is_none(), "the default");
-        eidola_server_gateway::types::test_chat_completion_request_is_accepted(bodies[1].clone())
-            .expect("the gateway's strict request type accepts it");
     });
 }
 
@@ -13014,9 +12973,7 @@ fn completion_rows(core: &AppCore) -> Vec<eidola_app_core::RequestInfo> {
         .block_on(core.list_requests(50, 0))
         .expect("record")
         .into_iter()
-        .filter(|r| {
-            ["/v1/chat/completions", chat_harness::items::path()].contains(&r.path.as_str())
-        })
+        .filter(|r| ["/v1/chat/completions", chat_harness::items::PATH].contains(&r.path.as_str()))
         .collect()
 }
 
@@ -13030,7 +12987,7 @@ fn request_detail(core: &AppCore, id: &str) -> eidola_app_core::RequestDetail {
 /// REGRESSION: **a streamed turn settles from the refund its metadata event
 /// carried.**
 ///
-/// The server closes a stream with an `eidola.chat.completion.metadata` event
+/// The server closes a stream with a `response.refund` event
 /// carrying the refund, and sends it even when its own best-effort persistence
 /// of that token failed — the arm where recovery can never answer. The turn
 /// used to discard the event and ask recovery anyway, under a comment saying
@@ -13157,7 +13114,7 @@ fn a_padded_stream_reads_exactly_as_an_unpadded_one() {
         "from the ",
         "stream.",
         "[DONE]",
-        on_wire("eidola.chat.completion.metadata", "response.refund"),
+        "response.refund",
     ] {
         assert!(text.contains(piece), "{piece} is kept: {text}");
     }
@@ -14159,22 +14116,20 @@ fn assert_shared_keyed_body(body: &serde_json::Value, stream: bool, key: &str) {
         .and_then(|o| o.get("include_usage"))
         .and_then(|v| v.as_bool())
         == Some(true);
+    let mut shared = eidola_common::chat_completion_request_body(
+        body["model"].as_str().unwrap(),
+        body["messages"].as_array().unwrap(),
+        u32::try_from(body["max_completion_tokens"].as_u64().unwrap()).unwrap(),
+        tools,
+        stream,
+        include_usage,
+        None,
+    );
+    shared["cache_key"] = key.into();
     assert_eq!(
-        body,
-        &eidola_common::chat_completion_request_body(
-            body["model"].as_str().unwrap(),
-            body["messages"].as_array().unwrap(),
-            u32::try_from(body["max_completion_tokens"].as_u64().unwrap()).unwrap(),
-            tools,
-            stream,
-            include_usage,
-            Some(key),
-            None,
-        ),
+        body, &shared,
         "the shared body, plus the key and nothing else"
     );
-    eidola_server_gateway::types::test_chat_completion_request_is_accepted(body.clone())
-        .expect("the server's strict request type accepts the keyed body");
 }
 
 #[test]
@@ -14203,9 +14158,8 @@ fn a_model_whose_engine_caches_prefixes_is_sent_a_key_every_turn() {
 }
 
 /// Requests to a model that declares no prefix cache — no leaf, a leaf saying
-/// no, or a leaf this client cannot bound — are **byte for byte** the shared
-/// body without a key, padded to its size bucket: exactly what the client sent
-/// before keys existed.
+/// no, or a leaf this client cannot bound — carry the model, the items and the
+/// ceiling and nothing more, padded to their size bucket.
 #[test]
 fn a_model_without_a_declared_prefix_cache_is_sent_the_body_it_always_was() {
     let leaves = [
@@ -14237,31 +14191,21 @@ fn a_model_without_a_declared_prefix_cache_is_sent_the_body_it_always_was() {
             for sent in mock.chat_sent_bodies() {
                 assert_padded_to_its_bucket(&sent);
             }
-            for (sent, stream) in raw.iter().zip([true, true, true]) {
+            for sent in &raw {
                 let parsed: serde_json::Value = serde_json::from_slice(sent).unwrap();
                 assert!(parsed.get("cache_key").is_none(), "{leaf:?}: {parsed}");
-                if chat_harness::items::by_default() {
-                    continue;
-                }
-                let include_usage = parsed
-                    .get("stream_options")
-                    .and_then(|o| o.get("include_usage"))
-                    .and_then(|v| v.as_bool())
-                    == Some(true);
-                let expected = eidola_common::chat_completion_request_body(
-                    parsed["model"].as_str().unwrap(),
-                    parsed["messages"].as_array().unwrap(),
-                    u32::try_from(parsed["max_completion_tokens"].as_u64().unwrap()).unwrap(),
-                    &[],
-                    stream,
-                    include_usage,
-                    None,
-                    None,
-                );
+                let input: Vec<Item> = serde_json::from_value(parsed["input"].clone()).unwrap();
+                let expected = serde_json::json!({
+                    "model": parsed["model"],
+                    "input": input,
+                    "max_output_tokens": parsed["max_output_tokens"],
+                });
+                let mut unpadded: serde_json::Value =
+                    serde_json::from_slice(stream_shape::unpadded(sent)).unwrap();
+                unpadded.as_object_mut().unwrap().remove("credentials");
                 assert_eq!(
-                    stream_shape::unpadded(sent),
-                    serde_json::to_vec(&expected).unwrap().as_slice(),
-                    "{leaf:?}: the bytes on the wire are the keyless shared body"
+                    unpadded, expected,
+                    "{leaf:?}: the keyless body, and no more"
                 );
             }
         });
@@ -14660,7 +14604,7 @@ fn the_record_keeps_the_key() {
             .expect("requests");
         let completions: Vec<_> = rows
             .iter()
-            .filter(|r| r.path == chat_harness::items::path())
+            .filter(|r| r.path == chat_harness::items::PATH)
             .collect();
         assert_eq!(completions.len(), 2);
         for row in completions {
@@ -18619,8 +18563,7 @@ fn a_continuation_declares_its_anchor() {
         // What follows the anchor — the partial message — is the budget's.
         let partial = bodies[1]["messages"].as_array().unwrap().last().unwrap();
         assert!(
-            new >= eidola_common::prompt_charge(std::slice::from_ref(partial), None)
-                .chargeable_prompt_tokens(),
+            new >= content_only_tokens(&serde_json::json!([partial])),
             "the answer so far is priced as added: {new}"
         );
         assert_declarations_exact(&mock);
@@ -19676,7 +19619,7 @@ fn chat_request_attestations(core: &AppCore) -> Vec<Option<String>> {
         .runtime()
         .block_on(core.list_requests(1000, 0))
         .expect("requests");
-    rows.retain(|r| r.path == chat_harness::items::path());
+    rows.retain(|r| r.path == chat_harness::items::PATH);
     rows.reverse();
     rows.into_iter().map(|r| r.attestation_hash).collect()
 }
@@ -20013,7 +19956,7 @@ fn inference_hashes(core: &AppCore, space_id: &str) -> Vec<Option<String>> {
 
 /// **What a direct engine is sent is what the gateway would send its node**:
 /// the token as a bearer, the weights header, the bare weights hash as the
-/// model, always a stream with its usage, no credentials and no declared
+/// model, no credentials and no declared
 /// prefix, padded to the node's bucket — and the node's own parser accepts
 /// it. Nothing is billed, and the answer records the weights it came from.
 #[test]
@@ -20034,10 +19977,10 @@ fn a_direct_engines_turn_is_sent_what_its_node_accepts() {
         let received = node.received();
         assert_eq!(
             received.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
-            ["/v1/engine/info", "/v1/chat/completions"],
+            ["/v1/engine/info", chat_harness::items::PATH],
             "the weights are discovered, then asked of"
         );
-        let chat = &node.chats()[0];
+        let chat = &node.asked()[0];
         assert_eq!(
             chat.authorization.as_deref(),
             Some(format!("Bearer {FAKE_TOKEN}").as_str())
@@ -20045,8 +19988,6 @@ fn a_direct_engines_turn_is_sent_what_its_node_accepts() {
         assert_eq!(chat.weights.as_deref(), Some(FAKE_WEIGHTS));
         let body = chat.json();
         assert_eq!(body["model"], FAKE_WEIGHTS);
-        assert_eq!(body["stream"], true);
-        assert_eq!(body["stream_options"]["include_usage"], true);
         assert!(body.get("credentials").is_none());
         assert!(body.get("cached_prefix").is_none());
         assert!(body.get("cache_key").is_none(), "no prefix cache declared");
@@ -20098,7 +20039,7 @@ fn a_direct_engines_stream_is_read_through_its_counting_chunks() {
 #[test]
 fn a_direct_engines_stream_cut_before_done_is_never_an_answer() {
     run(|| {
-        for reply in [NodeReply::CutShort, NodeReply::EndsAfterFinish] {
+        for reply in [NodeReply::CutShort, NodeReply::EndsAfterDone] {
             let (_node, core, _dir) = engine_setup(vec![reply.clone()]);
             let result = {
                 let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
@@ -20184,7 +20125,7 @@ fn a_direct_engines_refusals_before_admission_are_classified() {
             other => panic!("{other:?}"),
         }
         assert!(
-            node.chats().is_empty(),
+            node.asked().is_empty(),
             "no chat request without the right token"
         );
         // The token never reaches an error or the Record.
@@ -20221,7 +20162,7 @@ fn a_direct_engine_serving_weights_outside_the_catalog_is_refused() {
             other => panic!("{other:?}"),
         }
         assert!(
-            node.chats().is_empty(),
+            node.asked().is_empty(),
             "nothing of the conversation is sent"
         );
 
@@ -20246,7 +20187,7 @@ fn a_direct_engine_serving_weights_outside_the_catalog_is_refused() {
             ),
             "{err:?}"
         );
-        assert!(node.chats().is_empty());
+        assert!(node.asked().is_empty());
 
         let (node, core, _dir) = engine_setup(Vec::new());
         let err = core
@@ -20258,7 +20199,7 @@ fn a_direct_engine_serving_weights_outside_the_catalog_is_refused() {
             ))
             .expect_err("refused");
         assert!(matches!(err, AppError::ModelUnavailable { .. }), "{err:?}");
-        assert!(node.chats().is_empty());
+        assert!(node.asked().is_empty());
     });
 }
 
@@ -20459,18 +20400,13 @@ fn a_direct_engine_holds_no_account_or_credential() {
 
 /// **An answer that reaches the model's limit is written continuable, and the
 /// reader's continuation goes to the node as a node continuation**: the
-/// partial assistant message and `continue_final_message`, which the node's
+/// partial message, `incomplete`, which the node's
 /// parser accepts, pinned to the weights that wrote it.
 #[test]
 fn a_direct_engines_answer_at_its_limit_is_continued_by_the_reader() {
     run(|| {
         let (node, core, _dir) = engine_setup(vec![
-            NodeReply::Answer {
-                reasoning: None,
-                content: "the first half ".into(),
-                finish: "length",
-                continuable: Some(true),
-            },
+            NodeReply::AtItsLimit("the first half ".into()),
             NodeReply::text("and the rest."),
         ]);
         let first = core
@@ -20483,7 +20419,7 @@ fn a_direct_engines_answer_at_its_limit_is_continued_by_the_reader() {
             "the node said it can be continued exactly"
         );
         assert_eq!(
-            node.chats()[0].json()["max_completion_tokens"],
+            node.asked()[0].json()["max_output_tokens"],
             4_096,
             "the model's whole declared limit at once"
         );
@@ -20494,12 +20430,12 @@ fn a_direct_engines_answer_at_its_limit_is_continued_by_the_reader() {
         });
         let result = result.expect("continued");
         assert_eq!(result.content, "the first half and the rest.");
-        let chats = node.chats();
+        let chats = node.asked();
         assert_eq!(chats.len(), 2);
         let body = chats[1].json();
-        assert_eq!(body["continue_final_message"], true);
         assert_eq!(body["model"], FAKE_WEIGHTS);
-        let last = body["messages"].as_array().unwrap().last().unwrap().clone();
+        let last = body["input"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(last["status"], "incomplete");
         assert_eq!(last["role"], "assistant");
         assert_eq!(last["content"], "the first half ");
         assert!(
@@ -20529,11 +20465,11 @@ fn a_direct_engines_tool_round_runs_through_the_loop() {
             .block_on(core.chat("hi".into(), fake_engine::engine_model(), None))
             .expect("the turn completes");
         assert_eq!(result.content, "pong, it said");
-        let chats = node.chats();
+        let chats = node.asked();
         assert_eq!(chats.len(), 2);
-        let messages = chats[1].json()["messages"].as_array().unwrap().clone();
+        let input = chats[1].json()["input"].as_array().unwrap().clone();
         assert!(
-            messages.iter().any(|m| m["role"] == "tool"),
+            input.iter().any(|i| i["type"] == "function_call_output"),
             "the result went back"
         );
         assert!(
@@ -20572,14 +20508,14 @@ fn a_direct_engine_with_a_prefix_cache_is_sent_its_lineages_key() {
             ))
             .expect("the turn completes");
         let keys: Vec<String> = node
-            .chats()
+            .asked()
             .iter()
             .map(|c| c.json()["cache_key"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(keys.len(), 2);
         assert_eq!(keys[0], keys[1], "one lineage, one key");
         assert!(eidola_common::engine_protocol::is_cache_key_text(&keys[0]));
-        for chat in node.chats() {
+        for chat in node.asked() {
             assert!(chat.json().get("cached_prefix").is_none());
         }
         assert!(
@@ -20625,7 +20561,7 @@ fn a_direct_engines_pins_are_its_one_model() {
 
 /// **A chore on a direct engine** (the branch summarizer, through the chore
 /// runner the may-decline router shares): sent as a node request — token,
-/// weights header, the bare hash, a stream with its usage, a body the node
+/// weights header, the bare hash, a body the node
 /// accepts — and its answer written, with nothing billed.
 #[test]
 fn a_chore_on_a_direct_engine_is_sent_what_its_node_accepts() {
@@ -20658,18 +20594,18 @@ fn a_chore_on_a_direct_engine_is_sent_what_its_node_accepts() {
                 tx,
             ))
             .expect("branch turn");
-        let before = node.chats().len();
+        let before = node.asked().len();
         core.runtime()
             .block_on(core.set_space_router_model(space.clone(), Some(model.clone())))
             .expect("set the utility model");
         core.runtime()
             .block_on(core.test_refresh_branch_summaries(space.clone()))
             .expect("summary pass");
-        let chats = node.chats();
+        let chats = node.asked();
         assert_eq!(chats.len(), before + 1, "one summary call");
         let chore = &chats[before];
         assert!(
-            chore.json()["messages"][0]["content"]
+            chore.json()["input"][0]["content"]
                 .as_str()
                 .is_some_and(|c| c.starts_with(chat_harness::SUMMARY_PROMPT_HEAD)),
             "the summarizer's prompt"
@@ -20680,7 +20616,6 @@ fn a_chore_on_a_direct_engine_is_sent_what_its_node_accepts() {
         );
         assert_eq!(chore.weights.as_deref(), Some(FAKE_WEIGHTS));
         assert_eq!(chore.json()["model"], FAKE_WEIGHTS);
-        assert_eq!(chore.json()["stream_options"]["include_usage"], true);
         assert!(chore.json().get("credentials").is_none());
         assert!(
             node.refused_bodies().is_empty(),
@@ -21373,15 +21308,6 @@ impl eidola_app_core::tools::Tool for StaticTool {
     }
 }
 
-/// What the wire the cores ask on calls something.
-fn on_wire(chat: &'static str, items: &'static str) -> &'static str {
-    if chat_harness::items::by_default() {
-        items
-    } else {
-        chat
-    }
-}
-
 /// On a known Eidola prompt format, invalid projected prompts (content,
 /// effective tools, assistant-ending turns) are refused before any local spend
 /// hold, issuance, or chat request —
@@ -21405,11 +21331,7 @@ fn a_known_prompt_format_refuses_invalid_prompts_before_any_spend_hold() {
                 .expect_err("image placeholder must be refused pre-spend")
         };
         assert!(matches!(err, AppError::Config { .. }), "{err:?}");
-        assert!(
-            err.to_string()
-                .contains(on_wire("messages[1].content", "input[1].content")),
-            "{err}"
-        );
+        assert!(err.to_string().contains("input[1].content"), "{err}");
         assert!(
             !err.to_string().contains(secret),
             "refusal must not quote prompt text: {err}"
@@ -21490,10 +21412,7 @@ fn a_known_prompt_format_refuses_invalid_prompts_before_any_spend_hold() {
             .block_on(core.respond_stream_as(first.space_id.clone(), agent, own_post, tx))
             .expect_err("DeepSeek refuses assistant-ending conversation");
         assert!(matches!(err, AppError::Config { .. }), "{err:?}");
-        assert!(
-            err.to_string().contains(on_wire("messages", "input")),
-            "{err}"
-        );
+        assert!(err.to_string().contains("input"), "{err}");
         assert_eq!(mock.chat_hits(), hits_before, "no completion sent");
         assert_eq!(mock.issuance_requests(), issuances_before);
         assert!(spending_credentials(&core).is_empty());
@@ -21656,13 +21575,7 @@ fn a_tool_round_refused_by_a_known_prompt_format_takes_no_second_hold_and_cleans
                 .expect_err("Qwen3.5 must refuse non-JSON tool call replay before round 2")
         };
         assert!(matches!(err, AppError::Config { .. }), "{err:?}");
-        assert!(
-            err.to_string().contains(on_wire(
-                "tool_calls[0].function.arguments",
-                "input[2].arguments"
-            )),
-            "{err}"
-        );
+        assert!(err.to_string().contains("input[2].arguments"), "{err}");
         assert!(
             !err.to_string().contains("{not json"),
             "refusal must not quote bad arguments: {err}"
@@ -21762,11 +21675,7 @@ fn manual_continuation_is_refused_before_spending_when_the_catalog_now_identifie
             .block_on(core.continue_answer(cut_id.clone()))
             .expect_err("Qwen3.8 cannot continue a message");
         assert!(matches!(err, AppError::Config { .. }), "{err:?}");
-        assert!(
-            err.to_string()
-                .contains(on_wire("continue_final_message", "input[3].status")),
-            "{err}"
-        );
+        assert!(err.to_string().contains("input[3].status"), "{err}");
         assert_eq!(mock.chat_hits(), hits_before);
         assert_eq!(mock.issuance_requests(), issuances_before);
         assert!(spending_credentials(&core).is_empty());
@@ -21781,11 +21690,7 @@ fn manual_continuation_is_refused_before_spending_when_the_catalog_now_identifie
             .block_on(core.continue_stream(cut_id, tx))
             .expect_err("streaming continuation refused before spend");
         assert!(matches!(err, AppError::Config { .. }), "{err:?}");
-        assert!(
-            err.to_string()
-                .contains(on_wire("continue_final_message", "input[3].status")),
-            "{err}"
-        );
+        assert!(err.to_string().contains("input[3].status"), "{err}");
         assert!(delta_rx.try_recv().is_err(), "no deltas before preflight");
         assert_eq!(mock.chat_hits(), hits_before);
         assert!(spending_credentials(&core).is_empty());

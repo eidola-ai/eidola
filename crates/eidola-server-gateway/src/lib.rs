@@ -23,7 +23,6 @@ pub mod handlers;
 pub mod helpers;
 pub mod models;
 pub mod padding;
-pub mod request;
 pub mod response;
 pub mod settlement;
 pub mod shutdown;
@@ -175,7 +174,6 @@ pub fn build_router() -> OpenApiRouter<AppState> {
         .routes(routes!(handlers::live))
         .routes(routes!(handlers::ready))
         .routes(routes!(handlers::list_models))
-        .routes(routes!(handlers::chat_completions))
         .routes(routes!(handlers::responses))
         .routes(routes!(handlers::accounts))
         .routes(routes!(credentials::list_keys))

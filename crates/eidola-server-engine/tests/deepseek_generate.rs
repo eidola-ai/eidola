@@ -328,9 +328,10 @@ fn a_tool_prompt_is_the_one_the_node_renders_from_the_files_text() {
     assert_eq!(tool.tools.as_ref(), Some(&parse(tools)));
 
     let body = format!(
-        r#"{{"model": "m", "messages": {messages}, "tools": {tools}, "max_completion_tokens": 1, "temperature": 0.0, "stream": true, "stream_options": {{"include_usage": true}}}}"#
+        r#"{{"model": "m", "messages": {messages}, "tools": {tools}, "max_output_tokens": 1, "temperature": 0.0}}"#
     );
-    let valid = eidola_server_engine::api::parse_request(body.as_bytes(), "m").unwrap();
+    let body = common::as_items::items_request(&body).unwrap();
+    let (valid, _) = eidola_server_engine::items::parse_request(body.as_bytes(), "m").unwrap();
     let node = eidola_server_engine::pipeline::prepare(
         &deepseek_loaded(),
         &eidola_engine::secret::SaltDeriver::new(),

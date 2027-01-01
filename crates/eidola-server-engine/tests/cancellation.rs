@@ -22,7 +22,7 @@ use eidola_engine::spec::ModelSpec;
 use eidola_server_engine::auth::CallerTokens;
 use eidola_server_engine::http::{self, AppState};
 use eidola_server_engine::worker::{self, Admission};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -119,15 +119,12 @@ async fn node(max_seqs: u32, slots: usize, write_stall: Duration) -> common::Tes
     .await
 }
 
-/// A streamed chat request's bytes, as the gateway sends it.
-fn chat_request(node: &common::TestNode, body: &Value) -> Vec<u8> {
-    let mut body = body.clone();
-    body["stream"] = true.into();
-    body["stream_options"] = json!({"include_usage": true});
-    let body = serde_json::to_vec(&body).unwrap();
+/// A request's bytes, as the gateway sends it.
+fn wire_request(node: &common::TestNode, body: &Value) -> Vec<u8> {
+    let body = serde_json::to_vec(&common::asked(body)).unwrap();
     let addr = node.base.strip_prefix("http://").unwrap();
     let mut wire = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {}\r\n\
+        "POST /v1/responses HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {}\r\n\
          x-eidola-weights-sha256: {}\r\ncontent-type: application/json\r\n\
          content-length: {}\r\n\r\n",
         common::TOKEN,
@@ -144,7 +141,7 @@ fn chat_request(node: &common::TestNode, body: &Value) -> Vec<u8> {
 async fn open_stream(node: &common::TestNode, body: &Value) -> TcpStream {
     let addr = node.base.strip_prefix("http://").unwrap();
     let mut socket = TcpStream::connect(addr).await.unwrap();
-    socket.write_all(&chat_request(node, body)).await.unwrap();
+    socket.write_all(&wire_request(node, body)).await.unwrap();
     read_head(&mut socket).await;
     socket
 }
@@ -297,7 +294,7 @@ async fn a_stalled_reader_is_dropped_at_the_write_deadline() {
     socket.set_recv_buffer_size(4096).unwrap();
     let mut socket = socket.connect(addr).await.unwrap();
     socket
-        .write_all(&chat_request(&node, &long_request(4, 900)))
+        .write_all(&wire_request(&node, &long_request(4, 900)))
         .await
         .unwrap();
     read_head(&mut socket).await;
@@ -334,7 +331,7 @@ async fn leaving_while_waiting_for_a_slot_never_reaches_the_engine() {
     let stall = || {
         let mut s = std::net::TcpStream::connect(&addr).unwrap();
         let head = format!(
-            "POST /v1/chat/completions HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {}\r\n\
+            "POST /v1/responses HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {}\r\n\
              x-eidola-weights-sha256: {}\r\ncontent-type: application/json\r\n\
              content-length: 1000000\r\n\r\n{{\"model\":",
             common::TOKEN,
@@ -359,7 +356,7 @@ async fn leaving_while_waiting_for_a_slot_never_reaches_the_engine() {
     slot_taken().await;
     let mut waiter = TcpStream::connect(&addr).await.unwrap();
     waiter
-        .write_all(&chat_request(&node, &long_request(4, 900)))
+        .write_all(&wire_request(&node, &long_request(4, 900)))
         .await
         .unwrap();
     released(&node, 2, 0, Instant::now(), Duration::from_secs(10)).await;
@@ -376,7 +373,7 @@ async fn leaving_while_waiting_for_a_slot_never_reaches_the_engine() {
     // A long body: noticed once the slot frees.
     let mut waiter = TcpStream::connect(&addr).await.unwrap();
     waiter
-        .write_all(&chat_request(&node, &long_request(150_000, 900)))
+        .write_all(&wire_request(&node, &long_request(150_000, 900)))
         .await
         .unwrap();
     released(&node, 2, 0, Instant::now(), Duration::from_secs(10)).await;

@@ -1,14 +1,21 @@
-//! A request as a list of items, and its answer as the items it grows by: the wire
-//! contract of `POST /v1/responses` (`eidola_common::items`, the one type the gateway and
+//! The wire contract of `POST /v1/responses`: a request as a list of items, and its
+//! answer as the items it grows by (`eidola_common::items`, the one type the gateway and
 //! its clients use).
 //!
+//! Unknown members are refused at every depth, and the rules over a parsed request
+//! (`items::check`) are the ones the gateway refuses by before it verifies a spend. A node
+//! adds its own: no `credentials` (the gateway's, never forwarded). Anything else is
+//! refused, so the engine's own parameter surface is not reachable from outside. A
+//! continuation (a last item whose `status` is `incomplete`) is part of the subset: its
+//! prompt ends inside that item.
+//!
 //! The items are grouped into the chat messages the prompt formats are written for
-//! (`items::chat_messages`, the only grouping) and rendered by the same renderers as a
-//! chat request, so a conversation is the same prompt by either route. The strict type
-//! only validates `tools`: what is rendered is their text in the same body, parsed by the
-//! chat crate's order-preserving parser.
+//! (`items::chat_messages`, the only grouping). The strict type only validates `tools`:
+//! what is rendered is their text in the same body, parsed by the chat crate's
+//! order-preserving parser, because `serde_json::Value` sorts object keys and rounds large
+//! integers, and the templates print both (`eidola-engine-chat/AGENTS.md`).
 
-use eidola_common::engine_protocol::{CachedPrefix, ToolChoice};
+use eidola_common::engine_protocol::{CachedPrefix, ContinueField, ToolChoice};
 use eidola_common::items::events::{Event, StartedItem};
 use eidola_common::items::{
     self, ChatMessage, Content, FunctionCall, Item, Phase, Request, Role, TokenLengths,
@@ -21,8 +28,64 @@ use eidola_engine_chat::{ChatDelta, ToolCall};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use crate::api::ValidRequest;
 use crate::error::ApiError;
+
+/// Most stop sequences a request may carry, and the longest one in UTF-8 bytes. Stop
+/// sequences are delimiters (`"\n\n"`, `"Observation:"`, an end marker); Eidola's own
+/// chat path sends none, and its local proxy relays only what a local caller sets. The
+/// byte cap is far above any delimiter while bounding the matcher
+/// (`pipeline::StopMatcher`, a pattern copy plus a `usize` table per byte, plus the
+/// held-back text) to a few kilobytes per request, so a body cannot turn its 32 MiB into
+/// hundreds of MiB of matcher state. Both live in `eidola_common::engine_protocol` with
+/// the rest of the subset's rules, which the gateway applies before routing.
+pub use eidola_common::engine_protocol::{MAX_STOP_BYTES, MAX_STOP_SEQUENCES};
+
+// The shared rule refuses string arguments nested deeper than the chat formats decode
+// (`check_tool_call_arguments`), so it must know their decoder's bound.
+const _: () = assert!(
+    chat_json::MAX_DEPTH == eidola_common::engine_protocol::MAX_ENCODED_JSON_DEPTH,
+    "the shared depth bound of decoded arguments is the chat parser's"
+);
+
+/// A request that passed every check that needs no model: what the pipeline runs.
+pub struct ValidRequest {
+    /// The conversation as the chat messages the prompt formats are written for, and the
+    /// tools, their key order and number spelling as sent.
+    pub messages: Json,
+    pub tools: Option<Json>,
+    /// Whether tool calls are parsed out of the output (`tools` given and `tool_choice`
+    /// not `"none"`).
+    pub parse_tools: bool,
+    pub max_output_tokens: Option<u32>,
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    /// The client's `top_k` (0 for every token), or `None` for the model's default.
+    pub top_k: Option<u32>,
+    /// The client's `min_p`, or `None` for none.
+    pub min_p: Option<f32>,
+    /// The client's seed (`eidola_common::items::Seed`), or `None` for a fresh random one. The
+    /// struct's `Debug` prints none of its fields.
+    pub seed: Option<u64>,
+    pub stop: Vec<String>,
+    pub cache_key: Option<CacheKey>,
+    /// The final message's field the prompt continues, or `None` for a new assistant
+    /// turn.
+    pub continuation: Option<ContinueField>,
+    /// The declared cached prefix, checked against the tokenized prompt and then by the
+    /// engine at admission.
+    pub cached_prefix: Option<CachedPrefix>,
+    /// Which the model's prompt format renders (`prompt_rules::thinking`).
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// The token lengths of each of `messages`' assistant messages, in order, where the
+    /// request has any (`eidola_engine_chat::replay`).
+    pub turns: Vec<TurnLengths>,
+}
+
+impl std::fmt::Debug for ValidRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ValidRequest(<content>)")
+    }
+}
 
 /// The most text a request's tools may have for its answer to be checked against them
 /// (`crate::replay`), as it was sent: it is kept until the answer ends, beside what every live
@@ -44,9 +107,12 @@ pub struct AnswerOf {
 #[derive(Clone, Copy, Debug)]
 pub struct TooLarge;
 
-/// Parses and validates a request body for the model `model_id`, as
-/// [`crate::api::parse_request`] does a chat request.
+/// Parses and validates a request body for the model `model_id`. Refusals happen here,
+/// before anything is rendered, tokenized or scheduled.
 pub fn parse_request(body: &[u8], model_id: &str) -> Result<(ValidRequest, AnswerOf), ApiError> {
+    // The value count and depth first, with nothing allocated: the parses below allocate
+    // per value, and the host-memory budget per request counts at most
+    // `MAX_REQUEST_JSON_VALUES` of them.
     let shape = eidola_common::engine_protocol::check_request_json(body)
         .map_err(|e| ApiError::invalid(e.to_string()))?;
     let mut req: Request = serde_json::from_slice(body).map_err(ApiError::from_serde)?;
@@ -60,13 +126,17 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<(ValidRequest, Answe
     // The rules the gateway refuses by before any spend.
     let subset = items::check(&req, shape.values)
         .map_err(|refusal| ApiError::invalid(refusal.error.to_string()))?;
+    // The shared key type scrubs itself whenever it is dropped, an early return
+    // included; its bytes become the engine's own scrubbed key here.
     let cache_key = req.cache_key.take().map(|key| {
         let mut bytes = *key.as_bytes();
         CacheKey::from_buffer(&mut bytes)
     });
     let cached_prefix: Option<CachedPrefix> = req.cached_prefix.map(|p| p.0);
     let stop = req.stop.take().map(|s| s.into_vec()).unwrap_or_default();
-    // `"none"` withholds the tools from the prompt, so there is nothing to parse either.
+    // `"none"` withholds the tools from the prompt, so the model is never offered one it
+    // may not call, and there is nothing to parse either (this changes the prompt, and
+    // with it the reusable cache prefix, relative to the same request under "auto").
     let shown = subset.tool_choice == ToolChoice::Auto && req.tools.is_some();
 
     let (messages, turns) = {
@@ -88,7 +158,7 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<(ValidRequest, Answe
         messages,
         tools: None,
         parse_tools: false,
-        max_completion_tokens: req.max_output_tokens,
+        max_output_tokens: req.max_output_tokens,
         temperature: req.temperature,
         top_p: req.top_p,
         top_k: req.top_k.map(|k| k.get()),
@@ -98,12 +168,11 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<(ValidRequest, Answe
         cache_key,
         continuation: subset.continuation,
         cached_prefix,
-        enable_thinking: None,
         reasoning_effort: req.reasoning_effort,
         turns,
     };
-    // The strict tree is dropped before the second parse, as in `api`, and that parse is
-    // of the tools alone.
+    // The strict tree has said all it can: it is dropped before the second parse, which
+    // is of the tools alone, so the two are never held at once.
     drop(req);
     let sent = if shown { tools_text(body)? } else { None };
     let tools = sent.map(chat_tools).transpose()?;
@@ -139,7 +208,7 @@ fn text(text: &str) -> Json {
     Json::Str(text.to_string())
 }
 
-/// A message as a chat request's JSON has it (`ChatMessage::to_value`, in the type the
+/// A message as the chat templates are given one (`ChatMessage::to_value`, in the type the
 /// renderers read).
 fn message(message: &ChatMessage<'_>) -> Json {
     let content = match message.content {
@@ -192,7 +261,7 @@ fn call(call: &FunctionCall<'_>) -> Json {
     Json::Object(members)
 }
 
-/// The conversation `input` is, as a chat request's `messages`.
+/// The conversation `input` is, as the messages the chat templates are given.
 pub(crate) fn chat_messages(input: &[Item]) -> Vec<Json> {
     items::chat_messages(input).iter().map(message).collect()
 }
@@ -447,4 +516,168 @@ pub(crate) fn item_lengths(
         )?);
     }
     Some(tokens)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    fn body(extra: &str) -> String {
+        let asks = r#"{"type":"message","role":"user","content":"hi"}"#;
+        format!(r#"{{"model":"m","input":[{asks}]{extra}}}"#)
+    }
+
+    fn parse(body: &str) -> Result<ValidRequest, ApiError> {
+        parse_request(body.as_bytes(), "m").map(|(request, _)| request)
+    }
+
+    /// A field after `cache_key` failing to parse refuses the request as invalid (the
+    /// shared key type scrubs its text and bytes whenever it is dropped).
+    #[test]
+    fn a_failure_after_the_cache_key_is_invalid() {
+        for body in [
+            format!(r#"{{"cache_key":"{KEY}","model":5}}"#),
+            format!(r#"{{"cache_key":"{KEY}","unknown":1}}"#),
+            format!(
+                r#"{{"cache_key":"{KEY}","input":[{{"type":"message","role":"nobody","content":""}}]}}"#
+            ),
+            format!(r#"{{"cache_key":"{KEY}","cache_key":"{KEY}"}}"#),
+        ] {
+            let e = parse(&body).unwrap_err();
+            assert!(matches!(e, ApiError::InvalidRequest(_)), "{body}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_decoded_cache_key_reaches_the_request() {
+        let req = parse(&body(&format!(r#","cache_key":"{KEY}""#))).unwrap();
+        assert!(req.cache_key.is_some());
+        for bad in ["AAAA", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB"] {
+            let e = parse(&body(&format!(r#","cache_key":"{bad}""#)));
+            assert!(matches!(e, Err(ApiError::InvalidRequest(_))), "{bad}");
+        }
+    }
+
+    /// The gateway never forwards the spends that paid it, so a node refuses a request
+    /// that carries any, and every member at any depth the shared type does not name.
+    #[test]
+    fn credentials_and_unknown_members_are_refused() {
+        let refund_key = "ab".repeat(32);
+        for extra in [
+            format!(r#","credentials":[{{"token":"AAAA","refund_key":"{refund_key}"}}]"#),
+            r#","credentials":[]"#.to_string(),
+            r#","seed":-1"#.to_string(),
+            r#","n":1"#.to_string(),
+            r#","stream":true"#.to_string(),
+            r#","tools":[{"type":"function","name":"f","x":1}]"#.to_string(),
+            r#","tools":[{"type":"function","name":"f","strict":true}]"#.to_string(),
+        ] {
+            let e = parse(&body(&extra));
+            assert!(matches!(e, Err(ApiError::InvalidRequest(_))), "{extra}");
+        }
+        let call =
+            r#"{"type":"function_call","call_id":"c","name":"f","arguments":"{}","index":0}"#;
+        let text = format!(r#"{{"model":"m","input":[{call}]}}"#);
+        assert!(parse(&text).is_err());
+        assert!(parse(&text.replace(r#","index":0"#, "")).is_ok());
+    }
+
+    /// A seed reaches the pipeline as the integer sent; none asks for a random one.
+    #[test]
+    fn a_seed_reaches_the_request() {
+        let req = parse(&body(r#","seed":9223372036854775807"#)).unwrap();
+        assert_eq!(req.seed, Some(i64::MAX as u64));
+        assert_eq!(parse(&body("")).unwrap().seed, None);
+        let null = parse(&body(r#","seed":null"#)).unwrap();
+        assert_eq!(null.seed, None);
+    }
+
+    /// `top_k` and `min_p` reach the pipeline as sent, `top_k` -1 as 0 (every token);
+    /// none leaves each to the model's default.
+    #[test]
+    fn top_k_and_min_p_reach_the_request() {
+        let req = parse(&body(r#","top_k":7,"min_p":0.25"#)).unwrap();
+        assert_eq!((req.top_k, req.min_p), (Some(7), Some(0.25)));
+        let req = parse(&body(r#","top_k":-1,"min_p":0"#)).unwrap();
+        assert_eq!((req.top_k, req.min_p), (Some(0), Some(0.0)));
+        let req = parse(&body(r#","top_k":null,"min_p":null"#)).unwrap();
+        assert_eq!((req.top_k, req.min_p), (None, None));
+        let req = parse(&body("")).unwrap();
+        assert_eq!((req.top_k, req.min_p), (None, None));
+        for refused in [r#","top_k":-2"#, r#","top_k":4.5"#, r#","min_p":1.5"#] {
+            assert!(parse(&body(refused)).is_err(), "{refused}");
+        }
+    }
+
+    /// The shared sampling rule, which the gateway refuses by before any
+    /// spend, refuses exactly what the engine's own sampler would.
+    #[test]
+    fn the_shared_sampling_rule_is_the_samplers() {
+        let values = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -1.0,
+            -0.0,
+            0.0,
+            f32::MIN_POSITIVE,
+            0.5,
+            1.0,
+            1.0 + f32::EPSILON,
+            2.0,
+        ];
+        for temperature in values {
+            for top_p in values {
+                for min_p in values {
+                    let shared = eidola_common::engine_protocol::check_sampling(
+                        Some(temperature),
+                        Some(top_p),
+                        Some(min_p),
+                    )
+                    .is_ok();
+                    let sampler = eidola_engine::sampling::SamplingParams::new(
+                        temperature,
+                        0,
+                        top_p,
+                        min_p,
+                        0,
+                    )
+                    .is_ok();
+                    assert_eq!(
+                        shared, sampler,
+                        "temperature {temperature}, top_p {top_p}, min_p {min_p}"
+                    );
+                }
+            }
+        }
+        // Every `top_k` the request type reads, the sampler takes.
+        for top_k in [0, 1, u32::MAX] {
+            assert!(eidola_engine::sampling::SamplingParams::new(1.0, top_k, 1.0, 0.0, 0).is_ok());
+        }
+    }
+
+    /// A body the gateway padded to its size bucket (`engine_wire_body`; trailing
+    /// spaces to `stream_shape::request_bucket`) reads as the body it pads.
+    #[test]
+    fn a_padded_body_reads_as_the_body_it_pads() {
+        let body = format!(
+            r#"{{"model":"m","input":[{{"type":"message","role":"user","content":"hi"}}],"tools":[{{"type":"function","name":"f","parameters":{{"b":1,"a":2}}}}],"max_output_tokens":16,"cache_key":"{KEY}"}}"#
+        );
+        let size = eidola_common::stream_shape::request_bucket(
+            body.len(),
+            eidola_common::engine_protocol::MAX_REQUEST_BODY_BYTES,
+        );
+        let mut padded = body.clone().into_bytes();
+        padded.resize(size, b' ');
+        assert!(padded.len() > body.len());
+
+        let plain = parse(&body).unwrap();
+        let read = parse_request(&padded, "m").unwrap().0;
+        assert_eq!(read.messages, plain.messages);
+        assert_eq!(read.tools, plain.tools);
+        assert_eq!(read.max_output_tokens, plain.max_output_tokens);
+        assert_eq!(read.cache_key.is_some(), plain.cache_key.is_some());
+    }
 }

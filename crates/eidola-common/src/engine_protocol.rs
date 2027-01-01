@@ -11,7 +11,7 @@
 //!   [`encode_cache_key`] is the one encoder, used by the client that mints
 //!   keys, so every key it sends has the spelling the rule accepts.
 //! - **The weights header** ([`WEIGHTS_HEADER`]) the gateway sends on every
-//!   chat request to a node, carrying the lowercase-hex weights hash it
+//!   paid request to a node, carrying the lowercase-hex weights hash it
 //!   expects that node to serve. The node refuses a request without it, or
 //!   with a different hash, before reading the body.
 //! - **The request body's JSON shape**: at most [`MAX_REQUEST_JSON_VALUES`]
@@ -19,11 +19,10 @@
 //!   [`check_request_json`] before anything is parsed into memory. The node's
 //!   parse trees cost memory per value, not only per byte, so the value count
 //!   is what bounds them; the gateway refuses the same bodies first.
-//!   [`check_tool_call_arguments`] adds the values a node decodes out of the
-//!   body's strings (a history tool call's `arguments`) to that count.
+//!   [`check_arguments_texts`] adds the values a node decodes out of the
+//!   body's strings (a call's `arguments`) to that count.
 //! - **The rules of the node's accepted subset** that are not a matter of the
-//!   request type ([`check_tool_choice`], [`check_stop`],
-//!   [`check_max_completion_tokens`], [`check_continuation`] with its
+//!   request type ([`check_stop`], [`check_sampling`], [`ToolChoice`],
 //!   [`ContinueField`], [`SubsetError`]): the gateway refuses a
 //!   request bound for a node by the same functions the node applies, so a
 //!   request the gateway routes is never one the node refuses for its shape.
@@ -36,7 +35,7 @@
 //!   under the request's key, and how many more the prompt may run to. It is
 //!   what the request is priced by (`crate::pricing`), so a node refuses a
 //!   request whose declaration does not hold before computing anything
-//!   ([`declared_prefix_refusal`]). [`declared_prompt`] is the rule a client
+//!   ([`declared_prefix_refusal`]). [`declared_after`] is the rule a client
 //!   derives a declaration from, and the node's tests hold its engine to
 //!   accepting what that rule produces.
 //! - **The shape of a node's response** ([`STREAM_CADENCE`]): a streamed one
@@ -58,7 +57,7 @@ pub const CACHE_KEY_BYTES: usize = 32;
 /// base64url without padding.
 pub const CACHE_KEY_TEXT_LEN: usize = (CACHE_KEY_BYTES * 8).div_ceil(6);
 
-/// Largest chat request body a node reads, in bytes. A node holds at most one
+/// Largest request body a node reads, in bytes. A node holds at most one
 /// such body per admission slot (`MAX_REQUESTS`), so a
 /// deployment's host-memory check counts it.
 pub const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -89,17 +88,17 @@ const _: () = assert!(
 pub const GATEWAY_MAX_REQUEST_BODY_BYTES: usize =
     MAX_REQUEST_BODY_BYTES - FORWARDED_BODY_GROWTH_BYTES;
 
-/// The cadence a node writes a streamed chat response at: one frame of
+/// The cadence a node writes a response at: one frame of
 /// 4 KiB every 20 ms, from the moment the response opens until the frame
 /// that carries its last event (`stream_shape`).
 ///
-/// **What it must carry.** A node sends one chunk per engine step, not per
+/// **What it must carry.** A node sends one delta per engine step, not per
 /// token: a step's accepted tokens (one, plus up to three accepted drafts at
-/// the deployments' draft width) are one delta. A chunk on the wire is about
-/// 400 bytes (the response id, the model's 64-digit hash, the choice
-/// envelope and the running usage, around a few bytes of text), so the rate,
-/// 200 KiB/s, carries about 500 chunks a second: a step every 2 ms, and up to
-/// 2,000 tokens a second for one stream at four tokens a step. The fastest
+/// the deployments' draft width) are one delta. A delta on the wire is about
+/// 100 bytes (its type, its item's index and the running count, around a few
+/// bytes of text), so the rate, 200 KiB/s, carries about 2,000 deltas a
+/// second: a step every half millisecond, and up to 8,000 tokens a second for
+/// one stream at four tokens a step. The fastest
 /// single-request decode step measured for the served model on its GPU is
 /// 7.3 ms (in another serving engine), so the cap does not bind; past it, output waits in
 /// the node's backlog and is delivered at the cap. The engine's aggregate
@@ -117,7 +116,7 @@ pub const STREAM_CADENCE: crate::stream_shape::Cadence =
 /// case-insensitive; this is the lowercase spelling both sides use.
 pub const WEIGHTS_HEADER: &str = "x-eidola-weights-sha256";
 
-/// Most JSON values a chat request body may hold, counting every scalar,
+/// Most JSON values a request body may hold, counting every scalar,
 /// array and object, and every object key (each is its own allocation in a
 /// parse tree). A node's host-memory budget per request is linear in this
 /// count (`engine_deployment::host_memory_bytes`), so it is what bounds the
@@ -131,14 +130,14 @@ pub const WEIGHTS_HEADER: &str = "x-eidola-weights-sha256";
 /// thousand values.
 pub const MAX_REQUEST_JSON_VALUES: usize = 1 << 18;
 
-/// Deepest nesting a chat request body may have (a scalar at the top level
+/// Deepest nesting a request body may have (a scalar at the top level
 /// is depth 0; every array or object adds one). A request's own structure is
 /// about five deep, and real tool schemas rarely reach twenty; 64 keeps every
 /// parser's recursion short, below `serde_json`'s own limit of 128.
 pub const MAX_REQUEST_JSON_DEPTH: usize = 64;
 
-/// Deepest nesting a node's chat formats decode a string's JSON to (a history
-/// tool call's `arguments`; [`check_tool_call_arguments`]): their parsers
+/// Deepest nesting a node's prompt formats decode a string's JSON to (a history
+/// call's `arguments`; [`check_arguments_texts`]): their parsers
 /// refuse deeper text, so a deeper one is refused here. It is the bound of the
 /// node's own decoder ([`crate::py_json::MAX_DEPTH`]), which refuses any value
 /// at this depth (the text's own value at 0, each enclosing array or object one
@@ -354,20 +353,18 @@ fn scan_json(
 }
 
 /// The body's value count, `body_values` ([`check_request_json`]'s), with the
-/// values counted that a node's chat format decodes out of the body's strings:
-/// the request's total, refused past [`MAX_REQUEST_JSON_VALUES`].
+/// values counted that a node's prompt format decodes out of the `arguments`
+/// of the request's calls, `texts`: the request's total, refused past
+/// [`MAX_REQUEST_JSON_VALUES`].
 ///
-/// A history tool call's `arguments` is usually a string holding JSON (the
-/// OpenAI shape), which [`check_request_json`] counts as one value; every chat
-/// format a node serves decodes it into the tree its prompt is rendered from,
-/// so the values it holds cost the node the memory they would have sent
-/// inline. `tool_calls` are the tool calls of every message, as parsed; each
-/// string member a format reads as a call's arguments (the call's own
-/// `arguments`, its `function`'s and its `custom`'s) is read as the most
-/// lenient format reads it: stripped of Python's whitespace (`str.strip`, as
-/// Qwen4's format strips it before decoding), then scanned as a JSON text,
-/// Python's `NaN`, `Infinity` and `-Infinity` counting as values as
-/// `json.loads` reads them, and a text that is one JSON string is read once
+/// A call's `arguments` is a string holding JSON, which
+/// [`check_request_json`] counts as one value; every prompt format a node
+/// serves decodes it into the tree its prompt is rendered from, so the values
+/// it holds cost the node the memory they would have sent inline. Each is read
+/// as the most lenient format reads it: stripped of Python's whitespace
+/// (`str.strip`, as Qwen4's format strips it before decoding), then scanned as
+/// a JSON text, Python's `NaN`, `Infinity` and `-Infinity` counting as values
+/// as `json.loads` reads them, and a text that is one JSON string is read once
 /// more, as a format that decodes twice reads it. A text is held to the node's
 /// decoder's depth ([`MAX_ENCODED_JSON_DEPTH`]), the most the formats decode;
 /// a text that is not JSON adds nothing (no format keeps a tree of it), though
@@ -377,30 +374,6 @@ fn scan_json(
 ///
 /// The node applies this rule to the body it reads and the gateway to the body
 /// it forwards from, so a request the gateway routes is never refused for it.
-pub fn check_tool_call_arguments<'a>(
-    body_values: usize,
-    tool_calls: impl IntoIterator<Item = &'a serde_json::Value>,
-) -> Result<usize, SubsetError> {
-    let mut values = body_values;
-    for call in tool_calls {
-        let texts = [
-            call.get("arguments"),
-            call.get("function").and_then(|f| f.get("arguments")),
-            call.get("custom").and_then(|c| c.get("arguments")),
-        ];
-        for text in texts
-            .into_iter()
-            .flatten()
-            .filter_map(serde_json::Value::as_str)
-        {
-            values = count_encoded_json(text, values, 2)?;
-        }
-    }
-    Ok(values)
-}
-
-/// [`check_tool_call_arguments`] over the calls' `arguments` texts themselves,
-/// where a request carries them only as strings.
 pub fn check_arguments_texts<'a>(
     body_values: usize,
     texts: impl IntoIterator<Item = &'a str>,
@@ -796,50 +769,33 @@ pub const fn declarable_cached_tokens(anchor_prompt_tokens: u64) -> u32 {
 }
 
 /// The declaration for a request whose prompt is an anchor's
-/// ([`declarable_cached_tokens`]) followed by `added_content_bytes` of priced
-/// content in `added_messages` messages: the new turn's messages, a tool
-/// round's call and results, or, for a continuation, the partial assistant
-/// message holding the answer so far. Both are zero for a regeneration.
+/// ([`declarable_cached_tokens`]) followed by what the pricing contract counts
+/// as `added_tokens`: the new turn's messages, a tool round's call and
+/// results, or, for a continuation, the answer so far.
 ///
 /// The cached part is the rule's. The budget for the rest is the anchor's
 /// tokens past the declared boundary, which the client knows exactly, and the
-/// byte contract's count for what was added ([`crate::chargeable_prompt_tokens`],
-/// whose constants cover the added messages' template tokens), **and never
-/// more than the model's window leaves after the cached part**.
-/// `context_length` is that window in tokens, as the model's catalog row
-/// publishes it; zero where it is not known, which bounds nothing.
+/// contract's count for what was added, **and never more than the model's
+/// window leaves after the cached part**. `context_length` is that window in
+/// tokens, as the model's catalog row publishes it; zero where it is not
+/// known, which bounds nothing.
 ///
-/// The byte contract counts well over the tokens ordinary text has, so its
-/// count for what a request adds can pass the window while the prompt itself
-/// fits. No prompt longer than the window is served, whatever was declared,
-/// so the rest of the window covers every prompt the request can be served
-/// with: the hold stays the request's worst case, and a request near the top
-/// of a window is not priced as if nothing of it were cached.
+/// The contract counts well over the tokens ordinary text has, so its count
+/// for what a request adds can pass the window while the prompt itself fits.
+/// No prompt longer than the window is served, whatever was declared, so the
+/// rest of the window covers every prompt the request can be served with: the
+/// hold stays the request's worst case, and a request near the top of a window
+/// is not priced as if nothing of it were cached.
 ///
 /// `None` when there is nothing to declare, the anchor's prompt is longer than
 /// the window (no node served it whole), or the budget does not fit the
 /// member.
 ///
-/// A prompt whose added part is denser than the byte contract assumes can
-/// exceed the budget; the node then refuses it
-/// ([`DeclaredPrefixRefusal::OverBudget`]) and the request is sent again
-/// without a declaration. A prompt longer than the window is refused for its
-/// length instead, since sending it again could only be refused again.
-pub fn declared_prompt(
-    anchor_prompt_tokens: u64,
-    added_content_bytes: u64,
-    added_messages: u64,
-    context_length: u64,
-) -> Option<CachedPrefix> {
-    declared_after(
-        anchor_prompt_tokens,
-        crate::chargeable_prompt_tokens(added_content_bytes, added_messages),
-        context_length,
-    )
-}
-
-/// [`declared_prompt`] with the added part already counted: `added_tokens` is
-/// what the pricing contract counts for it.
+/// A prompt whose added part is denser than the contract assumes can exceed
+/// the budget; the node then refuses it ([`DeclaredPrefixRefusal::OverBudget`])
+/// and the request is sent again without a declaration. A prompt longer than
+/// the window is refused for its length instead, since sending it again could
+/// only be refused again.
 pub fn declared_after(
     anchor_prompt_tokens: u64,
     added_tokens: u64,
@@ -884,7 +840,7 @@ pub const MAX_STOP_BYTES: usize = 256;
 /// meaning of an absent `tool_choice`), or withheld from the prompt (`none`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
-    feature = "chat-request",
+    feature = "items",
     derive(serde::Serialize, serde::Deserialize),
     serde(rename_all = "lowercase")
 )]
@@ -895,45 +851,27 @@ pub enum ToolChoice {
     None,
 }
 
-/// A request a node refuses although the gateway's public request type
-/// accepts it: the part of the node's accepted subset that is a rule over a
-/// parsed request rather than over the type. The gateway checks these before
-/// routing a request to a node, the node checks them again on arrival, and
-/// both call the functions below, so the two cannot disagree. `Display` is the
+/// A request a node refuses although the request type reads it, for a reason
+/// that is not about its items (`items::ItemsError` has those). The gateway
+/// checks these before routing a request to a node, the node checks them again
+/// on arrival, and both call the functions below, so the two cannot disagree. `Display` is the
 /// node's refusal text; it is fixed, never quoting the request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubsetError {
-    /// `messages` is empty.
-    EmptyMessages,
-    /// A content part is an image (a node serves a text-only model).
-    ImageContent,
-    /// `max_completion_tokens` is 0.
-    ZeroMaxCompletionTokens,
     /// More than [`MAX_STOP_SEQUENCES`] stop sequences.
     TooManyStops,
     /// An empty stop sequence.
     EmptyStop,
     /// A stop sequence longer than [`MAX_STOP_BYTES`].
     StopTooLong,
-    /// `tool_choice` other than `"auto"` or `"none"` (a node has no
-    /// constrained decoding, so `"required"` and named functions are refused).
-    UnsupportedToolChoice,
-    /// `continue_final_message` other than a boolean, `"content"` or
-    /// `"reasoning_content"`.
-    UnsupportedContinuation,
-    /// `add_generation_prompt` contradicting `continue_final_message`.
-    GenerationPromptMismatch,
-    /// A continuation whose final message cannot be continued
-    /// ([`check_continuation`]).
-    UncontinuableFinalMessage,
     /// A `cached_prefix` on a request with no `cache_key`.
     CachedPrefixWithoutKey,
     /// A `cached_prefix` declaring no cached token.
     EmptyCachedPrefix,
     /// More than [`MAX_REQUEST_JSON_VALUES`] values, counting those the
-    /// tool calls' string `arguments` encode ([`check_tool_call_arguments`]).
+    /// calls' `arguments` encode ([`check_arguments_texts`]).
     ArgumentsTooManyValues,
-    /// A tool call's string `arguments` nesting JSON deeper than the node's
+    /// A call's `arguments` nesting JSON deeper than the node's
     /// decoder reads ([`MAX_ENCODED_JSON_DEPTH`]).
     ArgumentsTooDeep,
     /// A temperature that is not finite and at least 0.
@@ -950,11 +888,6 @@ pub enum SubsetError {
 impl core::fmt::Display for SubsetError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            SubsetError::EmptyMessages => f.write_str("messages must not be empty"),
-            SubsetError::ImageContent => f.write_str("this model accepts text only"),
-            SubsetError::ZeroMaxCompletionTokens => {
-                f.write_str("max_completion_tokens must be at least 1")
-            }
             SubsetError::TooManyStops => {
                 write!(f, "stop accepts at most {MAX_STOP_SEQUENCES} sequences")
             }
@@ -962,21 +895,6 @@ impl core::fmt::Display for SubsetError {
             SubsetError::StopTooLong => write!(
                 f,
                 "each stop sequence may be at most {MAX_STOP_BYTES} bytes"
-            ),
-            SubsetError::UnsupportedToolChoice => {
-                f.write_str("tool_choice supports only \"auto\" and \"none\"")
-            }
-            SubsetError::UnsupportedContinuation => f.write_str(
-                "continue_final_message must be a boolean, \"content\" or \"reasoning_content\"",
-            ),
-            SubsetError::GenerationPromptMismatch => f.write_str(
-                "add_generation_prompt must be false with continue_final_message and true \
-                 without it",
-            ),
-            SubsetError::UncontinuableFinalMessage => f.write_str(
-                "continue_final_message needs a final assistant message without tool calls, \
-                 with string content to continue the content, or with string \
-                 reasoning_content and no content to continue the reasoning",
             ),
             SubsetError::CachedPrefixWithoutKey => {
                 f.write_str("cached_prefix needs the cache_key its entries are under")
@@ -987,11 +905,11 @@ impl core::fmt::Display for SubsetError {
             SubsetError::ArgumentsTooManyValues => write!(
                 f,
                 "the body holds more than {MAX_REQUEST_JSON_VALUES} JSON values, counting those \
-                 its tool calls' string arguments encode"
+                 its calls' arguments encode"
             ),
             SubsetError::ArgumentsTooDeep => write!(
                 f,
-                "a tool call's string arguments nest JSON deeper than a node decodes \
+                "a call's arguments nest JSON deeper than a node decodes \
                  ({MAX_ENCODED_JSON_DEPTH} levels, the innermost empty)"
             ),
             SubsetError::Temperature => f.write_str("temperature must be finite and at least 0"),
@@ -1001,18 +919,6 @@ impl core::fmt::Display for SubsetError {
                 "this model has no structured outputs: a tool's strict may only be false",
             ),
         }
-    }
-}
-
-/// The node's reading of `tool_choice`: absent or `"auto"` is
-/// [`ToolChoice::Auto`], `"none"` is [`ToolChoice::None`], anything else is
-/// refused.
-pub fn check_tool_choice(choice: Option<&serde_json::Value>) -> Result<ToolChoice, SubsetError> {
-    match choice {
-        None => Ok(ToolChoice::Auto),
-        Some(serde_json::Value::String(s)) if s == "auto" => Ok(ToolChoice::Auto),
-        Some(serde_json::Value::String(s)) if s == "none" => Ok(ToolChoice::None),
-        Some(_) => Err(SubsetError::UnsupportedToolChoice),
     }
 }
 
@@ -1065,22 +971,13 @@ pub fn check_sampling(
 /// output can make a node hold (`engine_deployment::live_request_bytes`).
 pub const MAX_COMPLETION_TOKENS: u32 = 65_536;
 
-/// The node's completion-limit rule: absent, or at least 1.
-pub fn check_max_completion_tokens(limit: Option<u32>) -> Result<(), SubsetError> {
-    if limit == Some(0) {
-        return Err(SubsetError::ZeroMaxCompletionTokens);
-    }
-    Ok(())
-}
-
-/// Which field of the final assistant message a continuation extends.
+/// Which part of an answer that was cut off a continuation extends.
 ///
-/// The request members are vLLM's and SGLang's (`continue_final_message`, with
-/// `add_generation_prompt: false`), and their meaning is the one
-/// `transformers.apply_chat_template` gives its own `continue_final_message`
-/// argument: `true` continues the message's `content`, and a string names the
-/// field to continue. [`ContinueField::wire_value`] is that argument's value,
-/// so a node renders exactly what the reference renders for the same request.
+/// In a chat completion it is the `continue_final_message` member, which vLLM
+/// and SGLang read with `add_generation_prompt: false` and the meaning
+/// `transformers.apply_chat_template` gives its own argument of that name:
+/// `true` continues the last message's `content`, and a string names the field
+/// to continue. [`ContinueField::wire_value`] is that argument's value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContinueField {
     /// The answer: the prompt ends inside the message's `content`.
@@ -1111,91 +1008,23 @@ impl ContinueField {
     }
 }
 
-/// The shape of a request's final message, as [`check_continuation`] reads it.
-/// Both sides fill it from their own typed request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FinalMessage<'a> {
-    /// `role` is `assistant`.
-    pub is_assistant: bool,
-    pub content: FinalContent<'a>,
-    /// `tool_calls` is present and non-empty.
-    pub has_tool_calls: bool,
-    /// `reasoning_content`, when present and a string.
-    pub reasoning_content: Option<&'a str>,
-}
-
-/// A final message's `content`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FinalContent<'a> {
-    /// Absent or `null`.
-    Absent,
-    Text(&'a str),
-    /// An array of content parts.
-    Parts,
-}
-
-/// The node's continuation rule: what `continue_final_message` and
-/// `add_generation_prompt` may say, and of which final message.
-///
-/// - `continue_final_message` absent or `false` asks for a new assistant turn;
-///   `true` or `"content"` continues the content, and `"reasoning_content"` the
-///   reasoning. Any other value is refused.
-/// - `add_generation_prompt` may be omitted. When given it must agree:
-///   `false` with a continuation (vLLM refuses the pair `true`/`true`, and
-///   requires `false` because its default is `true`), `true` without one. A
-///   node has no use for a prompt that ends after a closed final message, so
-///   `false` alone is refused rather than rendered.
-/// - The message continued is the last one, and it must be an assistant's,
-///   without tool calls (their markup follows the content in the prompt, so
-///   continuing the content would silently drop them). Continuing the content
-///   needs a string content (`""` included); continuing the reasoning needs a
-///   string `reasoning_content` and no content (`""` included), since an
-///   answer after the reasoning would otherwise be dropped from the prompt.
-///
-/// Returns the field to continue, or `None` for an ordinary request.
-pub fn check_continuation(
-    continue_final_message: Option<&serde_json::Value>,
-    add_generation_prompt: Option<bool>,
-    final_message: Option<FinalMessage<'_>>,
-) -> Result<Option<ContinueField>, SubsetError> {
-    use serde_json::Value;
-    let field = match continue_final_message {
-        None | Some(Value::Bool(false)) => None,
-        Some(Value::Bool(true)) => Some(ContinueField::Content),
-        Some(Value::String(s)) if s == "content" => Some(ContinueField::Content),
-        Some(Value::String(s)) if s == "reasoning_content" => Some(ContinueField::ReasoningContent),
-        Some(_) => return Err(SubsetError::UnsupportedContinuation),
-    };
-    match (field, add_generation_prompt) {
-        (Some(_), Some(true)) | (None, Some(false)) => {
-            return Err(SubsetError::GenerationPromptMismatch);
-        }
-        _ => {}
-    }
-    let Some(field) = field else {
-        return Ok(None);
-    };
-    let Some(last) = final_message else {
-        return Err(SubsetError::UncontinuableFinalMessage);
-    };
-    let shaped = last.is_assistant
-        && !last.has_tool_calls
-        && match field {
-            ContinueField::Content => matches!(last.content, FinalContent::Text(_)),
-            ContinueField::ReasoningContent => {
-                last.reasoning_content.is_some()
-                    && matches!(last.content, FinalContent::Absent | FinalContent::Text(""))
-            }
-        };
-    if !shaped {
-        return Err(SubsetError::UncontinuableFinalMessage);
-    }
-    Ok(Some(field))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`declared_after`] with `messages` messages of `bytes` of text added.
+    fn declared_prompt(
+        anchor: u64,
+        bytes: u64,
+        messages: u64,
+        window: u64,
+    ) -> Option<CachedPrefix> {
+        declared_after(anchor, added(bytes, messages), window)
+    }
+
+    fn added(bytes: u64, messages: u64) -> u64 {
+        crate::byte_tokens(bytes) + crate::PER_MESSAGE_TOKENS * messages + crate::PER_REQUEST_TOKENS
+    }
 
     #[test]
     fn only_the_pre_admission_pairs_are_retryable() {
@@ -1233,30 +1062,7 @@ mod tests {
     }
 
     #[test]
-    fn the_subset_rules_accept_and_refuse_at_their_bounds() {
-        use serde_json::json;
-        assert_eq!(check_tool_choice(None), Ok(ToolChoice::Auto));
-        assert_eq!(
-            check_tool_choice(Some(&json!("auto"))),
-            Ok(ToolChoice::Auto)
-        );
-        assert_eq!(
-            check_tool_choice(Some(&json!("none"))),
-            Ok(ToolChoice::None)
-        );
-        for refused in [
-            json!("required"),
-            json!("AUTO"),
-            json!(null),
-            json!({"type": "function", "function": {"name": "f"}}),
-        ] {
-            assert_eq!(
-                check_tool_choice(Some(&refused)),
-                Err(SubsetError::UnsupportedToolChoice),
-                "{refused}"
-            );
-        }
-
+    fn the_stop_rule_accepts_and_refuses_at_its_bounds() {
         let at_cap = "é".repeat(MAX_STOP_BYTES / 2);
         assert_eq!(check_stop::<&str>(&[]), Ok(()));
         assert_eq!(check_stop(&[at_cap.as_str(); MAX_STOP_SEQUENCES]), Ok(()));
@@ -1268,125 +1074,18 @@ mod tests {
         let over = "x".repeat(MAX_STOP_BYTES + 1);
         assert_eq!(check_stop(&[over.as_str()]), Err(SubsetError::StopTooLong));
 
-        assert_eq!(check_max_completion_tokens(None), Ok(()));
-        assert_eq!(check_max_completion_tokens(Some(1)), Ok(()));
-        assert_eq!(
-            check_max_completion_tokens(Some(0)),
-            Err(SubsetError::ZeroMaxCompletionTokens)
-        );
         assert_eq!(
             SubsetError::StopTooLong.to_string(),
             "each stop sequence may be at most 256 bytes"
         );
-        assert_eq!(
-            SubsetError::UnsupportedToolChoice.to_string(),
-            "tool_choice supports only \"auto\" and \"none\""
-        );
     }
 
     #[test]
-    fn the_continuation_rule_accepts_and_refuses_at_its_bounds() {
-        use serde_json::json;
-        let answer = |content| FinalMessage {
-            is_assistant: true,
-            content,
-            has_tool_calls: false,
-            reasoning_content: Some("thinking"),
-        };
-        let partial = Some(answer(FinalContent::Text("so far")));
-        let reasoning_only = Some(answer(FinalContent::Absent));
-
-        // An ordinary request, however the two members spell it.
-        for (cont, agp) in [(None, None), (Some(json!(false)), None), (None, Some(true))] {
-            assert_eq!(check_continuation(cont.as_ref(), agp, partial), Ok(None));
-        }
-        // Continuing the content, in both spellings, with the generation prompt
-        // omitted or turned off.
-        for cont in [json!(true), json!("content")] {
-            for agp in [None, Some(false)] {
-                assert_eq!(
-                    check_continuation(Some(&cont), agp, partial),
-                    Ok(Some(ContinueField::Content))
-                );
-            }
-        }
-        // An empty content is still a content to continue.
-        assert_eq!(
-            check_continuation(
-                Some(&json!(true)),
-                None,
-                Some(answer(FinalContent::Text("")))
-            ),
-            Ok(Some(ContinueField::Content))
-        );
-        // Continuing the reasoning, with no answer after it.
-        for content in [FinalContent::Absent, FinalContent::Text("")] {
-            assert_eq!(
-                check_continuation(
-                    Some(&json!("reasoning_content")),
-                    None,
-                    Some(answer(content))
-                ),
-                Ok(Some(ContinueField::ReasoningContent))
-            );
-        }
-
-        for cont in [json!("tool_calls"), json!(1), json!(null), json!("CONTENT")] {
-            assert_eq!(
-                check_continuation(Some(&cont), None, partial),
-                Err(SubsetError::UnsupportedContinuation),
-                "{cont}"
-            );
-        }
-        assert_eq!(
-            check_continuation(Some(&json!(true)), Some(true), partial),
-            Err(SubsetError::GenerationPromptMismatch)
-        );
-        assert_eq!(
-            check_continuation(None, Some(false), partial),
-            Err(SubsetError::GenerationPromptMismatch)
-        );
-
-        let uncontinuable = [
-            (json!(true), None),
-            (json!(true), reasoning_only),
-            (
-                json!(true),
-                Some(FinalMessage {
-                    is_assistant: false,
-                    ..answer(FinalContent::Text("a user's words"))
-                }),
-            ),
-            (
-                json!(true),
-                Some(FinalMessage {
-                    has_tool_calls: true,
-                    ..answer(FinalContent::Text("calling"))
-                }),
-            ),
-            (json!(true), Some(answer(FinalContent::Parts))),
-            // The answer after it would be dropped from the prompt.
-            (json!("reasoning_content"), partial),
-            (
-                json!("reasoning_content"),
-                Some(FinalMessage {
-                    reasoning_content: None,
-                    ..answer(FinalContent::Absent)
-                }),
-            ),
-        ];
-        for (cont, last) in uncontinuable {
-            assert_eq!(
-                check_continuation(Some(&cont), None, last),
-                Err(SubsetError::UncontinuableFinalMessage),
-                "{cont} {last:?}"
-            );
-        }
-
-        assert_eq!(ContinueField::Content.wire_value(), json!(true));
+    fn a_continued_field_is_spelled_as_the_template_argument() {
+        assert_eq!(ContinueField::Content.wire_value(), serde_json::json!(true));
         assert_eq!(
             ContinueField::ReasoningContent.wire_value(),
-            json!("reasoning_content")
+            serde_json::json!("reasoning_content")
         );
     }
 
@@ -1518,114 +1217,76 @@ mod tests {
         );
     }
 
-    /// The values of the tool calls' string `arguments` count with the body's:
-    /// each member a format reads as arguments, Python's constants, a string
-    /// decoded twice, and nothing for a text that is not JSON.
+    /// The values of the calls' `arguments` count with the body's: each text's,
+    /// Python's constants, a string decoded twice, and nothing for a text that
+    /// is not JSON.
     #[test]
     fn string_arguments_count_toward_the_body() {
-        let count = |calls: serde_json::Value| {
-            check_tool_call_arguments(10, calls.as_array().unwrap().iter())
-        };
-        let json = |text: &str| serde_json::Value::String(text.to_string());
+        let count = |texts: &[&str]| check_arguments_texts(10, texts.iter().copied());
         // `{"a":[0,0,0]}`: the object, its key, the array and three numbers.
-        let args = json(r#"{"a":[0,0,0]}"#);
-        assert_eq!(
-            count(serde_json::json!([{"function": {"name": "f", "arguments": args}}])),
-            Ok(16)
-        );
-        assert_eq!(
-            count(serde_json::json!([{"custom": {"arguments": args}}])),
-            Ok(16)
-        );
-        assert_eq!(count(serde_json::json!([{"arguments": args}])), Ok(16));
-        assert_eq!(
-            count(serde_json::json!([
-                {"arguments": args, "function": {"arguments": args}},
-                {"function": {"arguments": args}}
-            ])),
-            Ok(28)
-        );
-        // An object is already in the body's count; a call that is not an
-        // object, or arguments that are not a string, add nothing.
-        assert_eq!(
-            count(serde_json::json!([{"function": {"arguments": {"a": [0, 0]}}}, 5, "x"])),
-            Ok(10)
-        );
-        assert_eq!(
-            count(serde_json::json!([{"arguments": json("[NaN, -Infinity, Infinity]")}])),
-            Ok(14)
-        );
+        let args = r#"{"a":[0,0,0]}"#;
+        assert_eq!(count(&[]), Ok(10));
+        assert_eq!(count(&[args]), Ok(16));
+        assert_eq!(count(&[args, args, args]), Ok(28));
+        assert_eq!(count(&["[NaN, -Infinity, Infinity]"]), Ok(14));
         // A lone string is decoded once more: `"{\"a\":1}"` is the string and the
         // object it holds, with its key and value.
-        assert_eq!(
-            count(serde_json::json!([{"arguments": json(r#""{\"a\":1}""#)}])),
-            Ok(14)
-        );
+        assert_eq!(count(&[r#""{\"a\":1}""#]), Ok(14));
         // ...but not twice more.
         let twice = serde_json::to_string(&serde_json::to_string(r#"{"a":1}"#).unwrap()).unwrap();
-        assert_eq!(
-            count(serde_json::json!([{"arguments": json(&twice)}])),
-            Ok(12)
-        );
-        assert_eq!(
-            count(serde_json::json!([{"arguments": json("{\"a\": [1, 2")}])),
-            Ok(10)
-        );
-        assert_eq!(
-            count(serde_json::json!([{"arguments": json("not json")}])),
-            Ok(10)
-        );
+        assert_eq!(count(&[&twice]), Ok(12));
+        assert_eq!(count(&["{\"a\": [1, 2"]), Ok(10));
+        assert_eq!(count(&["not json"]), Ok(10));
     }
 
     #[test]
     fn string_arguments_are_held_to_the_body_limits() {
-        let call = |text: String| serde_json::json!({"function": {"arguments": text}});
         // A text of `n` numbers in an array is n + 1 values.
         let numbers = |n: usize| format!("[{}0]", "0,".repeat(n - 1));
         let room = MAX_REQUEST_JSON_VALUES - 100;
-        let at_cap = call(numbers(room - 1));
+        let at_cap = numbers(room - 1);
         assert_eq!(
-            check_tool_call_arguments(100, [&at_cap]),
+            check_arguments_texts(100, [at_cap.as_str()]),
             Ok(MAX_REQUEST_JSON_VALUES)
         );
-        let over = call(numbers(room));
+        let over = numbers(room);
         assert_eq!(
-            check_tool_call_arguments(100, [&over]),
+            check_arguments_texts(100, [over.as_str()]),
             Err(SubsetError::ArgumentsTooManyValues)
         );
         // Spread over calls, and past the cap before a fault.
-        let half = call(numbers(room / 2));
+        let half = numbers(room / 2);
         assert_eq!(
-            check_tool_call_arguments(100, [&half, &half]),
+            check_arguments_texts(100, [half.as_str(), &half]),
             Err(SubsetError::ArgumentsTooManyValues)
         );
-        let broken = call(format!("{}x", numbers(room)));
+        let broken = format!("{}x", numbers(room));
         assert_eq!(
-            check_tool_call_arguments(100, [&broken]),
+            check_arguments_texts(100, [broken.as_str()]),
             Err(SubsetError::ArgumentsTooManyValues)
         );
         // Through a second decoding.
-        let wrapped = call(serde_json::to_string(&numbers(room)).unwrap());
+        let wrapped = serde_json::to_string(&numbers(room)).unwrap();
         assert_eq!(
-            check_tool_call_arguments(100, [&wrapped]),
+            check_arguments_texts(100, [wrapped.as_str()]),
             Err(SubsetError::ArgumentsTooManyValues)
         );
-        let deepest = call(format!(
+        let deepest = format!(
             "{}{}",
             "[".repeat(MAX_ENCODED_JSON_DEPTH),
             "]".repeat(MAX_ENCODED_JSON_DEPTH)
-        ));
+        );
         assert_eq!(
-            check_tool_call_arguments(0, [&deepest]),
+            check_arguments_texts(0, [deepest.as_str()]),
             Ok(MAX_ENCODED_JSON_DEPTH)
         );
-        let deeper = call(format!(
+        let deeper = format!(
             "{}{}",
             "[".repeat(MAX_ENCODED_JSON_DEPTH + 1),
             "]".repeat(MAX_ENCODED_JSON_DEPTH + 1)
-        ));
+        );
         assert_eq!(
-            check_tool_call_arguments(0, [&deeper]),
+            check_arguments_texts(0, [deeper.as_str()]),
             Err(SubsetError::ArgumentsTooDeep)
         );
     }
@@ -1637,7 +1298,6 @@ mod tests {
     #[test]
     fn string_arguments_are_counted_as_the_formats_strip_them() {
         use crate::prompt_rules::{Conversation, PromptFormat, check};
-        let call = |text: &str| serde_json::json!({"function": {"name": "f", "arguments": text}});
         // Leading and trailing Python whitespace RFC 8259 does not allow.
         for padded in [
             "\u{b}[0,0,0]",
@@ -1646,17 +1306,15 @@ mod tests {
             "\u{85}[0,0,0]",
             " \t[0,0,0]\r\n",
         ] {
-            assert_eq!(
-                check_tool_call_arguments(10, [&call(padded)]),
-                Ok(14),
-                "{padded:?}"
-            );
+            assert_eq!(check_arguments_texts(10, [padded]), Ok(14), "{padded:?}");
         }
         // The format decodes it: an object it renders, counted.
         let qwen4 = |text: &str| {
             let messages = [
                 serde_json::json!({"role": "user", "content": "hi"}),
-                serde_json::json!({"role": "assistant", "tool_calls": [call(text)]}),
+                serde_json::json!({"role": "assistant", "tool_calls": [
+                    {"function": {"name": "f", "arguments": text}}
+                ]}),
             ];
             check(
                 PromptFormat::Qwen4,
@@ -1668,29 +1326,26 @@ mod tests {
             )
         };
         assert!(qwen4("\u{b}{\"a\": [0, 0]}").is_ok());
-        assert_eq!(
-            check_tool_call_arguments(10, [&call("\u{b}{\"a\": [0, 0]}")]),
-            Ok(15)
-        );
+        assert_eq!(check_arguments_texts(10, ["\u{b}{\"a\": [0, 0]}"]), Ok(15));
         // At the cap and one past it, behind a leading vertical tab.
         let numbers = |n: usize| format!("\u{b}[{}0]", "0,".repeat(n - 1));
         let room = MAX_REQUEST_JSON_VALUES - 100;
         assert_eq!(
-            check_tool_call_arguments(100, [&call(&numbers(room - 1))]),
+            check_arguments_texts(100, [numbers(room - 1).as_str()]),
             Ok(MAX_REQUEST_JSON_VALUES)
         );
         assert_eq!(
-            check_tool_call_arguments(100, [&call(&numbers(room))]),
+            check_arguments_texts(100, [numbers(room).as_str()]),
             Err(SubsetError::ArgumentsTooManyValues)
         );
         // A string decoded once more is stripped as well.
         let wrapped = serde_json::to_string("\u{b}[0,0]").unwrap();
         assert_eq!(
-            check_tool_call_arguments(10, [&call(&format!("\u{b}{wrapped}"))]),
+            check_arguments_texts(10, [format!("\u{b}{wrapped}").as_str()]),
             Ok(14)
         );
         // Whitespace inside the text is not stripped: still not JSON.
-        assert_eq!(check_tool_call_arguments(10, [&call("[0,\u{b}0]")]), Ok(10));
+        assert_eq!(check_arguments_texts(10, ["[0,\u{b}0]"]), Ok(10));
     }
 
     /// A text is refused for its depth exactly where the node's decoder
@@ -1698,7 +1353,6 @@ mod tests {
     /// arrays or objects, not only another array or object.
     #[test]
     fn string_arguments_are_as_deep_as_the_decoder_reads() {
-        let call = |text: &str| serde_json::json!({"arguments": text});
         let arrays = |n: usize, inner: &str| format!("{}{inner}{}", "[".repeat(n), "]".repeat(n));
         let objects = |n: usize, inner: &str| {
             format!("{}{inner}{}", r#"{"k":"#.repeat(n - 1) + "{", "}".repeat(n))
@@ -1728,7 +1382,7 @@ mod tests {
                 decoded.as_ref().err().is_some_and(|e| e.is_too_deep()),
                 !accepted
             );
-            let counted = check_tool_call_arguments(0, [&call(text)]);
+            let counted = check_arguments_texts(0, [text.as_str()]);
             if *accepted {
                 assert!(counted.is_ok(), "{counted:?}");
             } else {
@@ -1960,10 +1614,7 @@ mod tests {
         // A new turn: 3,000 bytes in two messages added.
         let turn = declared_prompt(10_000, 3_000, 2, 0).unwrap();
         assert_eq!(turn.cached_tokens, 9_984);
-        assert_eq!(
-            turn.new_tokens as u64,
-            16 + crate::chargeable_prompt_tokens(3_000, 2)
-        );
+        assert_eq!(turn.new_tokens as u64, 16 + added(3_000, 2));
         // The budget always covers the anchor's own tokens.
         for anchor in [257, 1_000, 65_536, 1_048_576] {
             let p = declared_prompt(anchor, 0, 0, 0).unwrap();
@@ -2071,8 +1722,7 @@ mod tests {
 
     #[test]
     fn a_cached_prefix_is_written_into_a_built_body() {
-        let mut body =
-            crate::chat_completion_request_body("m", &[], 1, &[], false, false, None, None);
+        let mut body = crate::chat_completion_request_body("m", &[], 1, &[], false, false, None);
         let prefix = CachedPrefix {
             cached_tokens: 512,
             new_tokens: 40,

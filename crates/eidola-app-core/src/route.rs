@@ -354,7 +354,7 @@ impl Inner {
             sha256,
             // Items are asked of Eidola's engines alone.
             wire: match kind {
-                backends::BackendKind::Eidola => self.wire(),
+                backends::BackendKind::Eidola => Wire::Items,
                 _ => Wire::Chat,
             },
             upstream,

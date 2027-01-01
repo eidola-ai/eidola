@@ -119,7 +119,7 @@ fn a_handshake_satisfying_a_pin_of_other_weights_is_refused() {
         if bound {
             let result = result.expect("its own weights' pin: answered");
             assert!(!result.content.is_empty());
-            assert_eq!(node.chats().len(), 1);
+            assert_eq!(node.asked().len(), 1);
         } else {
             match result {
                 Err(AppError::EngineRefused {
@@ -129,7 +129,7 @@ fn a_handshake_satisfying_a_pin_of_other_weights_is_refused() {
                 other => panic!("{other:?}"),
             }
             assert!(
-                node.chats().is_empty(),
+                node.asked().is_empty(),
                 "nothing of the conversation is sent"
             );
         }
@@ -159,23 +159,31 @@ fn a_handshake_satisfying_no_pin_is_an_attestation_failure() {
     assert!(node.received().is_empty());
 }
 
-/// The dev model the real node serves: built once per test binary under the
-/// target directory, as the node's own tests build it.
-fn dev_model() -> (std::path::PathBuf, String) {
-    static MODEL: std::sync::OnceLock<(std::path::PathBuf, String)> = std::sync::OnceLock::new();
-    MODEL
-        .get_or_init(|| {
-            let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-                .join("engine-direct-dev-model-qwen35");
-            node_fixture::ensure_qwen35_dev_model(&dir).expect("build the dev model");
-            let hash = node_fixture::weights_hash_of(&dir);
-            (dir, hash)
-        })
-        .clone()
+/// A dev model the real node serves, built under the target directory as the
+/// node's own tests build it.
+struct DevModel {
+    tag: &'static str,
+    /// As the engine catalog spells it.
+    architecture: &'static str,
+    build: fn(&std::path::Path) -> std::io::Result<()>,
 }
 
-/// The real node, serving the dev model under its weights hash, in process.
+const QWEN35: DevModel = DevModel {
+    tag: "qwen35-dev",
+    architecture: "Qwen35Dense2B",
+    build: node_fixture::ensure_qwen35_dev_model,
+};
+
+/// One whose prompt format continues an answer.
+const DEEPSEEK: DevModel = DevModel {
+    tag: "deepseek-dev",
+    architecture: "DeepSeekV41Flash",
+    build: node_fixture::ensure_deepseek_dev_model,
+};
+
+/// The real node, serving a dev model under its weights hash, in process.
 struct RealNode {
+    hash: &'static str,
     base_url: String,
     _engine: eidola_server_engine::worker::EngineHandle,
     task: tokio::task::JoinHandle<()>,
@@ -189,13 +197,67 @@ impl Drop for RealNode {
 
 const NODE_TOKEN: &str = "direct-engine-test-token";
 
-fn real_node(core: &AppCore) -> RealNode {
+/// `model` on the real node behind an attesting shim, and a core that reaches it
+/// as its direct engine and trusts the shim's launch identity.
+fn served(
+    model: &DevModel,
+) -> (
+    AppCore,
+    RealNode,
+    tinfoil_shim_mock::RunningShim,
+    tempfile::TempDir,
+) {
+    let weights =
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("direct-{}", model.tag));
+    (model.build)(&weights).expect("build the dev model");
+    let hash: &'static str = Box::leak(node_fixture::weights_hash_of(&weights).into_boxed_str());
+    let rows: &'static [eidola_app_core::model_catalog::CatalogRow] =
+        Box::leak(Box::new([eidola_app_core::model_catalog::CatalogRow {
+            sha256: hash,
+            tags: Box::leak(Box::new([model.tag])),
+            name: "A dev model",
+            repo: "dev/dev",
+            revision: "0000000000000000000000000000000000000000",
+            files: &[],
+            lifecycle: eidola_app_core::model_catalog::Lifecycle::Current,
+        }]));
+    let catalog = eidola_app_core::direct_engine::EngineCatalog {
+        models: vec![eidola_app_core::direct_engine::EngineModel {
+            sha256: hash,
+            architecture: model.architecture,
+            context_length: 1_024,
+            max_output_tokens: Some(16),
+            output_budget_class: "standard",
+            tool_calling: false,
+            reasoning: false,
+            input_modalities: &["text"],
+            output_modalities: &["text"],
+            prompt_cache: Some(eidola_app_core::direct_engine::EnginePromptCache {
+                idle_ttl_secs: 900,
+                max_age_secs: 7_200,
+            }),
+        }],
+        pins: Vec::new(),
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = core_for_shim(&dir, catalog, rows);
+    let node = real_node(&core, &weights, hash);
+    let shim = shim(&core, &node.base_url, 0x31, 0x42);
+    point_at(&core, &shim, NODE_TOKEN);
+    let added = core
+        .runtime()
+        .block_on(core.trust_engine_pin(ENGINE_ID, shim_pin(0x31, 0x42)))
+        .expect("trust the deployment's own pin");
+    assert!(added);
+    (core, node, shim, dir)
+}
+
+fn real_node(core: &AppCore, dir: &std::path::Path, hash: &'static str) -> RealNode {
     use eidola_server_engine::config::{Config, ExecutorKind, WeightsStorage, env};
-    let (dir, hash) = dev_model();
     let map: std::collections::HashMap<&str, String> = std::collections::HashMap::from([
-        (env::MODEL_ID, hash.clone()),
+        (env::MODEL_ID, hash.to_string()),
         (env::WEIGHTS_DIR, dir.display().to_string()),
-        (env::WEIGHTS_SHA256, hash.clone()),
+        (env::WEIGHTS_SHA256, hash.to_string()),
         (env::WEIGHTS_STORAGE, "dev-writable".into()),
         (env::GATEWAY_TOKEN, NODE_TOKEN.to_string()),
         (env::EXECUTOR, "cpu".into()),
@@ -215,8 +277,8 @@ fn real_node(core: &AppCore) -> RealNode {
     ]);
     let config = Config::from_lookup(|k| map.get(k).cloned()).expect("a valid node config");
     let model = eidola_server_engine::model::LoadedModel::load(
-        &dir,
-        &hash,
+        dir,
+        hash,
         WeightsStorage::DevWritable,
         ExecutorKind::Cpu,
     )
@@ -236,6 +298,7 @@ fn real_node(core: &AppCore) -> RealNode {
                 .await;
     });
     RealNode {
+        hash,
         base_url,
         _engine: node.engine,
         task,
@@ -248,59 +311,8 @@ fn real_node(core: &AppCore) -> RealNode {
 /// weights recorded, and every connection it rode attested by the shim.
 #[test]
 fn a_turn_on_the_real_node_is_answered_directly() {
-    answered_by_the_real_node(false);
-}
-
-/// The same asked for as items: the node's own events, read as they come.
-#[test]
-fn a_turn_asked_for_as_items_is_answered_by_the_real_node() {
-    answered_by_the_real_node(true);
-}
-
-fn answered_by_the_real_node(by_items: bool) {
-    let (_, hash) = dev_model();
-    let hash: &'static str = Box::leak(hash.into_boxed_str());
-    let rows: &'static [eidola_app_core::model_catalog::CatalogRow] =
-        Box::leak(Box::new([eidola_app_core::model_catalog::CatalogRow {
-            sha256: hash,
-            tags: &["qwen35-dev"],
-            name: "Qwen3.5 dev model",
-            repo: "dev/dev",
-            revision: "0000000000000000000000000000000000000000",
-            files: &[],
-            lifecycle: eidola_app_core::model_catalog::Lifecycle::Current,
-        }]));
-    let catalog = eidola_app_core::direct_engine::EngineCatalog {
-        models: vec![eidola_app_core::direct_engine::EngineModel {
-            sha256: hash,
-            architecture: "Qwen35Dense2B",
-            context_length: 1_024,
-            max_output_tokens: Some(16),
-            output_budget_class: "standard",
-            tool_calling: false,
-            reasoning: false,
-            input_modalities: &["text"],
-            output_modalities: &["text"],
-            prompt_cache: Some(eidola_app_core::direct_engine::EnginePromptCache {
-                idle_ttl_secs: 900,
-                max_age_secs: 7_200,
-            }),
-        }],
-        pins: Vec::new(),
-    };
-    let dir = tempfile::tempdir().expect("tempdir");
-    let core = core_for_shim(&dir, catalog, rows);
-    if by_items {
-        core.test_ask_for_items();
-    }
-    let node = real_node(&core);
-    let shim = shim(&core, &node.base_url, 0x31, 0x42);
-    point_at(&core, &shim, NODE_TOKEN);
-    let added = core
-        .runtime()
-        .block_on(core.trust_engine_pin(ENGINE_ID, shim_pin(0x31, 0x42)))
-        .expect("trust the deployment's own pin");
-    assert!(added);
+    let (core, node, shim, _dir) = served(&QWEN35);
+    let hash = node.hash;
 
     let models = core
         .runtime()
@@ -354,11 +366,7 @@ fn answered_by_the_real_node(by_items: bool) {
         .runtime()
         .block_on(core.list_requests(10, 0))
         .expect("the Record");
-    let path = if by_items {
-        "/v1/responses"
-    } else {
-        "/v1/chat/completions"
-    };
+    let path = chat_harness::items::PATH;
     assert_eq!(requests.iter().filter(|r| r.path == path).count(), 2);
     assert!(
         requests
@@ -367,4 +375,55 @@ fn answered_by_the_real_node(by_items: bool) {
             .all(|r| r.attestation_hash.is_some() && r.response_status == Some(200)),
         "every chat request rode an attested connection: {requests:?}"
     );
+}
+
+/// **A cut-off answer is gone on with by the node that wrote it**: the second
+/// request sends its item back `incomplete`, and the node's answer is the rest
+/// of it, its text before kept as it was.
+#[test]
+fn the_real_node_continues_its_own_answer() {
+    let (core, node, _shim, _dir) = served(&DEEPSEEK);
+    let model = format!("{}@{ENGINE_ID}", DEEPSEEK.tag);
+    // What random weights say is arbitrary, and where it stopped is not always
+    // a place its text comes back to: ask until it is.
+    let cut = (0..40)
+        .map(|n| {
+            core.runtime()
+                .block_on(core.chat(format!("question {n}"), model.clone(), None))
+                .expect("the real node answers")
+        })
+        .find(|answer| answer.truncated && answer.continuable)
+        .expect("an answer that stopped where it can be continued");
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let id = cut.response_action_id.clone().unwrap();
+    let whole = core
+        .runtime()
+        .block_on(core.continue_stream(id, tx))
+        .expect("the same node goes on with it");
+    assert!(
+        whole.content.starts_with(&cut.content),
+        "{:?} then {:?}",
+        cut.content,
+        whole.content
+    );
+    let rows = core
+        .runtime()
+        .block_on(core.list_requests(1, 0))
+        .expect("the Record");
+    assert_eq!(rows[0].path, chat_harness::items::PATH);
+    assert_eq!(rows[0].response_status, Some(200));
+    let detail = core
+        .runtime()
+        .block_on(core.request_detail(rows[0].id.clone()))
+        .unwrap()
+        .expect("the row");
+    let body: serde_json::Value =
+        serde_json::from_slice(&detail.request_body.expect("a body")).unwrap();
+    assert_eq!(body["model"], node.hash);
+    // The prompt opened the reasoning, and random weights never close it.
+    let last = body["input"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["type"], "reasoning", "{body}");
+    assert_eq!(last["status"], "incomplete", "{body}");
+    assert!(!last["content"].as_str().unwrap().is_empty(), "{body}");
+    assert!(whole.output_tokens.is_some_and(|n| n > 0), "{whole:?}");
 }

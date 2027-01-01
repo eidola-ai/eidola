@@ -14,7 +14,11 @@
 //! response ends, as every response does. An
 //! answer that is not checked within [`CHECK_LIMIT`], or whose check is refused, fails
 //! or panics, ends as it would have without `replay`. Dropping a [`Check`] (its client
-//! has gone) ends the work at the next run of text.
+//! has gone) ends the wait for a turn at once, and the work at the next run of text.
+//!
+//! **Nor does it outlive what it is counted by**: a check holds the request's permit with
+//! the answer, and lets go of the answer first. So a check that its response no longer
+//! waits for still counts against `MAX_REQUESTS`, for as long as it holds anything.
 //!
 //! Its work follows the answer's length and its tools', never the prompt's: what it
 //! renders is a question of one letter, and the answer.
@@ -33,6 +37,7 @@ use tokio::time::Instant;
 use crate::items::{AnswerOf, chat_messages, chat_tools, item_lengths, slots};
 use crate::model::{Codec as ModelCodec, LoadedModel};
 use crate::pipeline::{self, RenderedAnswer};
+use crate::worker::Permit;
 
 /// How long an answer that has ended waits for its check.
 pub const CHECK_LIMIT: Duration = Duration::from_secs(1);
@@ -170,22 +175,34 @@ pub struct Check {
 
 impl Check {
     /// Runs `work`, which is told when nothing waits for it any more, on the blocking
-    /// pool once one of `slots` is free.
+    /// pool once one of `slots` is free. `permit` is the request's, held until `work` is
+    /// over or dropped.
     pub fn start(
         slots: Arc<Semaphore>,
+        permit: Arc<Permit>,
         work: impl FnOnce(&dyn Fn() -> bool) -> Option<Replay> + Send + 'static,
     ) -> Check {
-        let (found, receiver) = oneshot::channel();
+        let (mut found, receiver) = oneshot::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let until = Instant::now() + CHECK_LIMIT;
         let told = cancelled.clone();
         tokio::spawn(async move {
+            // Locals are dropped last first: the answer, then the permit.
+            let permit = permit;
+            let work = work;
             // What is waiting for a slot holds the answer and nothing else, until then.
-            let Ok(Ok(slot)) = tokio::time::timeout_at(until, slots.acquire_owned()).await else {
-                return;
+            let slot = tokio::select! {
+                biased;
+                () = found.closed() => return,
+                slot = tokio::time::timeout_at(until, slots.acquire_owned()) => match slot {
+                    Ok(Ok(slot)) => slot,
+                    _ => return,
+                },
             };
             tokio::task::spawn_blocking(move || {
+                let _permit = permit;
                 let _slot = slot;
+                let work = work;
                 let cancelled = || told.load(Ordering::Relaxed);
                 if !cancelled() {
                     let _ = found.send(work(&cancelled));
@@ -224,9 +241,15 @@ impl Drop for Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker::{Admission, Refused};
 
     fn slots(free: usize) -> Arc<Semaphore> {
         Arc::new(Semaphore::new(free))
+    }
+
+    /// A permit of a node that admits one request.
+    fn permit() -> Arc<Permit> {
+        Arc::new(Admission::new(1).try_acquire().unwrap())
     }
 
     async fn found(check: &mut Check) -> Option<Replay> {
@@ -243,10 +266,10 @@ mod tests {
         let replay = Replay { tokens: vec![None] };
         let given = replay.clone();
         let slots = slots(1);
-        let mut check = Check::start(slots.clone(), move |_| Some(given));
+        let mut check = Check::start(slots.clone(), permit(), move |_| Some(given));
         assert_eq!(found(&mut check).await, Some(replay));
         // The slot is the next check's.
-        let mut next = Check::start(slots, |_| None);
+        let mut next = Check::start(slots, permit(), |_| None);
         assert_eq!(found(&mut next).await, None);
     }
 
@@ -255,7 +278,7 @@ mod tests {
     async fn a_check_that_panics_finds_nothing() {
         let slots = slots(1);
         let start = Instant::now();
-        let mut check = Check::start(slots.clone(), |_| panic!("a check's own"));
+        let mut check = Check::start(slots.clone(), permit(), |_| panic!("a check's own"));
         assert_eq!(found(&mut check).await, None);
         assert!(start.elapsed() < CHECK_LIMIT);
         drop(slots.acquire().await.unwrap());
@@ -266,7 +289,7 @@ mod tests {
     async fn a_check_past_its_limit_is_over_and_told() {
         let (told, stopped) = std::sync::mpsc::channel();
         let (starts, started) = oneshot::channel();
-        let mut check = Check::start(slots(1), move |cancelled| {
+        let mut check = Check::start(slots(1), permit(), move |cancelled| {
             starts.send(()).unwrap();
             while !cancelled() {
                 std::thread::sleep(Duration::from_millis(1));
@@ -287,7 +310,7 @@ mod tests {
     async fn a_check_whose_client_leaves_is_told() {
         let (told, stopped) = std::sync::mpsc::channel();
         let (starts, started) = oneshot::channel();
-        let check = Check::start(slots(1), move |cancelled| {
+        let check = Check::start(slots(1), permit(), move |cancelled| {
             starts.send(()).unwrap();
             let until = std::time::Instant::now() + Duration::from_secs(5);
             while !cancelled() && std::time::Instant::now() < until {
@@ -306,12 +329,83 @@ mod tests {
     async fn a_check_without_a_slot_does_nothing() {
         let slots = slots(1);
         let held = slots.clone().acquire_owned().await.unwrap();
-        let mut waits = Check::start(slots.clone(), |_| unreachable!("it has no slot"));
-        let left = Check::start(slots.clone(), |_| unreachable!("its client left"));
+        let mut waits = Check::start(slots.clone(), permit(), |_| unreachable!("it has no slot"));
+        let left = Check::start(slots.clone(), permit(), |_| unreachable!("its client left"));
         drop(left);
         assert_eq!(found(&mut waits).await, None);
         drop(held);
         tokio::task::yield_now().await;
         drop(slots.acquire().await.unwrap());
+    }
+
+    /// An answer, and whether the node still counted its request when it was let go of.
+    struct Answer(Arc<Admission>, std::sync::mpsc::Sender<u32>);
+
+    impl Drop for Answer {
+        fn drop(&mut self) {
+            self.1.send(self.0.in_flight()).unwrap();
+        }
+    }
+
+    /// Resolves once `node` admits a request, within `limit`.
+    async fn admits(node: &Arc<Admission>, limit: Duration) {
+        tokio::time::timeout(limit, async {
+            while node.try_acquire().is_err() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the node admits another request");
+    }
+
+    /// **A node never holds more answers than it admits requests.** A check whose client
+    /// has left while it waits for a turn lets go of the answer and then of the permit,
+    /// at once and not at the limit.
+    #[tokio::test]
+    async fn a_waiting_check_whose_client_leaves_holds_the_permit_until_its_answer_is_gone() {
+        let node = Admission::new(1);
+        let permit = Arc::new(node.try_acquire().unwrap());
+        let slots = slots(1);
+        let _busy = slots.clone().acquire_owned().await.unwrap();
+        let (gone, went) = std::sync::mpsc::channel();
+        let answer = Answer(node.clone(), gone);
+        let start = Instant::now();
+        let check = Check::start(slots, permit, move |_| {
+            let _answer = &answer;
+            unreachable!("it has no slot")
+        });
+        tokio::task::yield_now().await;
+        // Its response has let go of the permit; the check has not.
+        assert_eq!(node.try_acquire().unwrap_err(), Refused::Full);
+        drop(check);
+        admits(&node, CHECK_LIMIT).await;
+        assert!(start.elapsed() < CHECK_LIMIT, "{:?}", start.elapsed());
+        assert_eq!(went.try_recv(), Ok(1), "the answer goes before the permit");
+    }
+
+    /// A check still running when its response has stopped waiting counts as the request
+    /// until it ends, and no longer.
+    #[tokio::test]
+    async fn a_check_that_outlives_its_response_holds_the_permit_until_it_ends() {
+        let node = Admission::new(1);
+        let permit = Arc::new(node.try_acquire().unwrap());
+        let (gone, went) = std::sync::mpsc::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let (starts, started) = oneshot::channel();
+        let answer = Answer(node.clone(), gone);
+        let mut check = Check::start(slots(1), permit, move |_| {
+            let _answer = &answer;
+            starts.send(()).unwrap();
+            finished.recv().unwrap();
+            None
+        });
+        started.await.unwrap();
+        assert_eq!(check.poll(check.until), Some(None));
+        drop(check);
+        assert_eq!(node.try_acquire().unwrap_err(), Refused::Full);
+        assert!(went.try_recv().is_err());
+        finish.send(()).unwrap();
+        admits(&node, Duration::from_secs(5)).await;
+        assert_eq!(went.try_recv(), Ok(1), "the answer goes before the permit");
     }
 }

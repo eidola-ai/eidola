@@ -1103,6 +1103,9 @@ impl Inner {
         };
         // The client may have been waited for; the clock is read once it is here.
         let mut request = request.clone();
+        // Before an answer is looked for among those kept, which are known by
+        // the conversation as it was sent.
+        soften_for(&mut request, &route.to);
         if let Some(cache) = &route.cache {
             let at = cache.clock.now_ms();
             let (lineage, model) = (&cache.lineage, &cache.key_model);
@@ -1116,7 +1119,7 @@ impl Inner {
         let whole = route.to.upstream.whole_answer();
         let stream = request.stream || whole.streams();
         let mut body =
-            hold_to_route(&mut request, &route.to, max_output_tokens, stream).map_err(refused)?;
+            hold_to_route(&request, &route.to, max_output_tokens, stream).map_err(refused)?;
         // A keyed request carries the placeholder until its key is claimed
         // as the body is written ([`proxy_keyed_body`]); the body the Record
         // keeps never holds a key.
@@ -1146,7 +1149,7 @@ impl Inner {
                     &db_conn,
                     &mut body,
                     pricing,
-                    request.counted_prompt(route.to.wire, pricing),
+                    request.counted_prompt(pricing),
                     declared,
                     crate::Funding::MayConvert,
                 )
@@ -1174,7 +1177,7 @@ impl Inner {
     /// ([`ProxyCacheStore::declaration`]) — never assumed, always compared. It
     /// reaches past that anchor's answer where the request repeats it as the
     /// engine gave it, token lengths included, and the format keeps it
-    /// ([`crate::prefix_cache::items_declaration`]).
+    /// ([`crate::prefix_cache::declaration`]).
     /// Its budget for what the request adds stops at the model's window, and
     /// it must lower the hold; otherwise the request declares nothing. The key
     /// is judged again at the claim, after the connection is open; one that
@@ -1191,8 +1194,7 @@ impl Inner {
         if !pricing.sells_cached_prompt() {
             return None;
         }
-        let wire = route.to.wire;
-        let prompt = PromptOf::new(wire, request, body);
+        let prompt = PromptOf::new(request, body);
         // Judged at the send margin of the client that will carry it, as the
         // pool judges the key before the send (the turn's rule).
         let margin = route.client.send_margin_ms();
@@ -1201,15 +1203,8 @@ impl Inner {
             &cache.key_model,
             &cache.scope,
             cache.clock.now_ms().saturating_add(margin),
-            |point| match wire {
-                Wire::Chat => crate::prefix_cache::declaration(
-                    point,
-                    prompt.settings,
-                    prompt.tools,
-                    prompt.sent,
-                    cache.context_length,
-                ),
-                Wire::Items => crate::prefix_cache::items_declaration(
+            |point| {
+                crate::prefix_cache::declaration(
                     point,
                     prompt.settings,
                     prompt.tools,
@@ -1224,12 +1219,12 @@ impl Inner {
                             follows,
                         )
                     },
-                ),
+                )
             },
         )?;
-        let ceiling = ceiling_of(wire, body);
+        let ceiling = ceiling_of(body);
         let declared = pricing.hold(declared_prompt(prefix), ceiling);
-        let counted = pricing.hold(request.counted_prompt(wire, pricing), ceiling);
+        let counted = pricing.hold(request.counted_prompt(pricing), ceiling);
         (declared != 0 && declared < counted).then_some(prefix)
     }
 
@@ -1255,8 +1250,7 @@ impl Inner {
             prefix.insert_into(body);
         }
         let prompt = declared.map_or(counted, declared_prompt);
-        // The two APIs name it apart; a body holds one.
-        let ceiling = ceiling_of(Wire::of_body(body), body);
+        let ceiling = ceiling_of(body);
         let charge = pricing.hold(prompt, ceiling);
         if charge == 0 {
             return Err(AppError::Credential {
@@ -1737,10 +1731,9 @@ impl Inner {
                 ending = Some(out.end(reader, false, &mut writer, keep).await);
             }
             // An answer that failed says why, whatever then stopped its stream.
-            let ending = match (read_error, ending) {
-                (_, Some(Err(error))) | (Some(error), _) => Some(Err(error)),
-                (None, ending) => ending,
-            };
+            // One given whole stays whole: its end has been sent, and nothing
+            // after it is the answer's.
+            let ending = ending.or(read_error.map(Err));
             // **A stream that failed after the head went out ends with the
             // failure said**, classified as the same failure before the head
             // would be (`error_answer`), so a tool never takes an answer cut
@@ -2034,7 +2027,7 @@ impl<'a, T> Exchange<'a, T> {
                 &self.db_conn,
                 &mut self.body,
                 pricing,
-                self.request.counted_prompt(self.route.to.wire, pricing),
+                self.request.counted_prompt(pricing),
                 None,
                 crate::Funding::HeldOnly,
             )
@@ -2096,11 +2089,20 @@ fn declared_prefix_refusal(status: u16, body: Option<&Value>) -> Option<String> 
     ))
 }
 
+/// Say a later system message as the user's, where `to`'s model renders none
+/// there and the caller's key lets a request be changed.
+fn soften_for(request: &mut ProxyRequest, to: &Route) {
+    let ours = to.upstream.listed().is_some() || matches!(to.upstream, Upstream::Local { .. });
+    if ours && !request.is_strict() {
+        request.soften_later_system(to.prompt_format());
+    }
+}
+
 /// What a request asks its route, held to what the route takes before anything
 /// is spent: the body to send it. A refusal names the member as the caller
 /// wrote it.
 fn hold_to_route(
-    request: &mut ProxyRequest,
+    request: &ProxyRequest,
     to: &Route,
     max_output_tokens: u32,
     stream: bool,
@@ -2108,9 +2110,6 @@ fn hold_to_route(
     let refuse =
         |param: &str, message: &str| Err(RequestRefusal::unsupported(param, message.to_string()));
     let eidola = to.upstream.listed().is_some();
-    if !request.is_strict() && (eidola || matches!(to.upstream, Upstream::Local { .. })) {
-        request.soften_later_system(to.prompt_format());
-    }
     // **A setting goes only where it applies.** `reasoning_effort` is an
     // external backend's own member, for its reader to judge; an Eidola model
     // whose format is not known, and a local engine's template, say nothing of
@@ -2166,7 +2165,7 @@ struct PromptOf<'a> {
 }
 
 impl<'a> PromptOf<'a> {
-    fn new(wire: Wire, request: &ProxyRequest, body: &'a Value) -> Self {
+    fn new(request: &ProxyRequest, body: &'a Value) -> Self {
         let list = |name: &str| {
             body.get(name)
                 .and_then(Value::as_array)
@@ -2180,21 +2179,14 @@ impl<'a> PromptOf<'a> {
             } else {
                 list("tools")
             },
-            sent: list(match wire {
-                Wire::Chat => "messages",
-                Wire::Items => "input",
-            }),
+            sent: list("input"),
         }
     }
 }
 
-/// A sent body's completion ceiling.
-fn ceiling_of(wire: Wire, body: &Value) -> u32 {
-    let ceiling = &body[match wire {
-        Wire::Chat => "max_completion_tokens",
-        Wire::Items => "max_output_tokens",
-    }];
-    ceiling
+/// The output ceiling of a body asked for items.
+fn ceiling_of(body: &Value) -> u32 {
+    body["max_output_tokens"]
         .as_u64()
         .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX))
 }
@@ -2241,13 +2233,11 @@ fn note_answer(route: &ProxyRoute, request: &ProxyRequest, body: &Value, answer:
     if request.begun().is_some() {
         return;
     }
-    let wire = route.to.wire;
-    let prompt = PromptOf::new(wire, request, body);
+    let prompt = PromptOf::new(request, body);
     let given = &answer.answer;
     let replayed = given.ending.replays && !given.items.is_empty();
     let point = ResumePoint {
         prompt_digest: crate::prefix_cache::prompt_digest(
-            wire,
             prompt.settings,
             prompt.tools,
             prompt.sent,
@@ -3188,14 +3178,12 @@ mod tests {
             let request = asked(serde_json::json!({
                 "model": "m", "input": "hi", "tools": [tool], "tool_choice": choice,
             }));
-            for (wire, name) in [(Wire::Chat, "messages"), (Wire::Items, "input")] {
-                let body = request.body(wire, "m", 64, true);
-                assert_eq!(body["tools"].as_array().unwrap().len(), 1, "{choice}");
-                let prompt = PromptOf::new(wire, &request, &body);
-                assert_eq!(prompt.tools.len(), shown, "{choice}");
-                assert_eq!(prompt.sent, body[name].as_array().unwrap().as_slice());
-                assert_eq!(ceiling_of(wire, &body), 64);
-            }
+            let body = request.body(Wire::Items, "m", 64, true);
+            assert_eq!(body["tools"].as_array().unwrap().len(), 1, "{choice}");
+            let prompt = PromptOf::new(&request, &body);
+            assert_eq!(prompt.tools.len(), shown, "{choice}");
+            assert_eq!(prompt.sent, body["input"].as_array().unwrap().as_slice());
+            assert_eq!(ceiling_of(&body), 64);
         }
     }
 
@@ -3261,15 +3249,16 @@ mod tests {
         let declares = |body: Value| {
             let request = asked(body);
             let body = send(&route, &request);
-            let prompt = PromptOf::new(Wire::Chat, &request, &body);
+            let prompt = PromptOf::new(&request, &body);
             store
                 .declaration(&lineage, "m", &scope, 1_000, |point| {
                     crate::prefix_cache::declaration(
                         point,
                         prompt.settings,
                         prompt.tools,
-                        prompt.sent,
+                        &request.input,
                         8192,
+                        |_| false,
                     )
                 })
                 .is_some()
@@ -3300,7 +3289,11 @@ mod tests {
                 strict_fields: strict,
                 ..caller()
             });
-            hold_to_route(&mut request, route, 64, true).map_err(|refusal| refusal.param)
+            {
+                soften_for(&mut request, route);
+                hold_to_route(&request, route, 64, true)
+            }
+            .map_err(|refusal| refusal.param)
         };
         let effort = serde_json::json!({
             "model": "m", "input": "hi", "reasoning": {"effort": "low"},

@@ -20,15 +20,15 @@ use tinfoil_shim_mock::{RunningShim, ShimConfig};
 use tinfoil_verifier::AllowedMeasurement;
 
 use super::*;
-use crate::answer::Chunk;
 use crate::engine_trust::protocol::{ValidatedRequest, engine_request_body};
 use crate::engine_trust::{PinnedWeights, PromptCachePolicy};
 use crate::stream::MAX_REQUEST_DURATION;
 use crate::types::{
-    CacheKey, Capability, Model, ModelCapabilities, ModelPricing, OutputBudgetClass,
-    PinnedWeightsCapability, PromptCacheCapability, ScaledPrice,
+    Capability, Model, ModelCapabilities, ModelPricing, OutputBudgetClass, PinnedWeightsCapability,
+    PromptCacheCapability, ScaledPrice,
 };
 use eidola_common::engine_protocol::error_type as kind;
+use eidola_common::items::{CacheKey, events::Event};
 use eidola_common::stream_shape::{Framer, StreamEvent, pad_body};
 
 const TOKEN: &str = "test-gateway-token-0123456789";
@@ -44,7 +44,7 @@ const DEPLOYMENT_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 const MEASUREMENT_B: [u8; 48] = [0xb0; 48];
 
 const PROMPT_TOKENS: u32 = 7;
-const COMPLETION_TOKENS: u32 = 5;
+const OUTPUT_TOKENS: u32 = 5;
 
 fn pinned(id: &'static str, sha256: &'static str) -> PinnedModel {
     PinnedModel::fixture(
@@ -120,46 +120,45 @@ fn cert_dir() -> std::path::PathBuf {
     .clone()
 }
 
-/// How a fake engine answers chat requests.
+/// How a fake engine answers requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Serve,
     Overloaded,
-    /// Shutting down, as the node says it: every chat request refused
+    /// Shutting down, as the node says it: every request refused
     /// `503 draining`, `/healthz` answering `503 draining`, and the info
     /// answer's `draining` true.
     Draining,
     Fail500,
-    /// Refuse every chat request as the node does a wrong weights header.
+    /// Refuse every request as the node does a wrong weights header.
     WeightsMismatch,
-    /// Stream a role chunk, then the node's `event: error` frame.
+    /// Stream its first event, then the node's `event: error` frame.
     StreamError,
-    /// Stream a role chunk, then end without `[DONE]`.
+    /// Stream its first event, then end without `[DONE]`.
     StreamTruncated,
     /// Answer `engine_unavailable` (503), as the node does when its engine
     /// stops after the request was submitted.
     UnavailableAfterSubmit,
-    /// Stream a chunk that does not parse among good ones, then `[DONE]`.
+    /// Stream an event that does not parse among good ones, then `[DONE]`.
     MalformedChunk,
     /// Stream an event type the node never sends, then the rest.
     UnknownEvent,
-    /// Stream a role chunk, then wait for `release`.
+    /// Stream its first event, then wait for `release`.
     Hold,
     /// Answer nothing, headers included, until `release`; then serve.
     Stall,
-    /// Stream the role chunk's frame, then write nothing at all, the
+    /// Stream its first event's frame, then write nothing at all, the
     /// connection left open: a node that has stopped.
     Wedge,
-    /// [`Mode::StreamError`], the role chunk carrying a running count of
-    /// [`GENERATED`] completion tokens.
+    /// [`Mode::StreamError`], after a count of [`GENERATED`] output tokens.
     CountThenError,
-    /// [`Mode::Wedge`], the role chunk carrying a running count of
-    /// [`GENERATED`] completion tokens.
+    /// [`Mode::Wedge`], after a count of [`GENERATED`] output tokens in the
+    /// same frame.
     CountThenWedge,
-    /// Refuse every chat request as the node does a declared cached prefix
+    /// Refuse every request as the node does a declared cached prefix
     /// its cache does not hold (409 `cached_prefix_missing`).
     PrefixMissing,
-    /// Refuse every chat request as the node does a prompt past its
+    /// Refuse every request as the node does a prompt past its
     /// declaration (409 `prompt_budget_exceeded`).
     OverBudget,
     /// Answer 400 and begin an error body that never ends, the connection
@@ -167,15 +166,15 @@ enum Mode {
     StallErrorBody,
     /// Answer 400 with a padded body that is not the node's error shape.
     GarbledError,
-    /// Stream the role chunk's frame, then one event that never ends, a
+    /// Stream its first event's frame, then one event that never ends, a
     /// frame of it every tick, the connection left open.
     EndlessEvent,
 }
 
-/// The completion tokens a counting mode's engine reports before it fails.
+/// The output tokens a counting mode's engine reports before it fails.
 const GENERATED: u32 = 3;
 
-/// One chat request as an engine received it.
+/// One request as an engine received it.
 #[derive(Clone)]
 struct Received {
     authorization: Option<String>,
@@ -206,16 +205,11 @@ struct EngineState {
     health: String,
     mode: Mutex<Mode>,
     healthy: AtomicBool,
-    chats: Mutex<Vec<Received>>,
-    /// The requests for items, and the stream that answers them, in
-    /// [`Mode::Serve`]; [`Mode::Hold`] and [`Mode::Wedge`] stop after its
-    /// first event.
     asked: Mutex<Vec<Received>>,
+    /// The stream that answers them.
     answer: Mutex<Vec<Written>>,
-    /// The refusal of an engine that has no route for them.
+    /// A refusal in no shape of a node's, given to every one.
     unrouted: Mutex<Option<(StatusCode, items::Refusal)>>,
-    /// How many requests it refused so.
-    refused: Mutex<usize>,
     health_checks: AtomicUsize,
     release: tokio::sync::Notify,
     /// Held streams whose connection went away before they were released,
@@ -234,8 +228,8 @@ struct Engine {
 }
 
 impl Engine {
-    fn chats(&self) -> Vec<Received> {
-        self.state.chats.lock().unwrap().clone()
+    fn asked(&self) -> Vec<Received> {
+        self.state.asked.lock().unwrap().clone()
     }
 
     fn set_mode(&self, mode: Mode) {
@@ -294,11 +288,9 @@ async fn engine(identity: Identity) -> Engine {
         health: identity.health,
         mode: Mutex::new(Mode::Serve),
         healthy: AtomicBool::new(true),
-        chats: Mutex::new(Vec::new()),
         asked: Mutex::new(Vec::new()),
-        answer: Mutex::new(Vec::new()),
+        answer: Mutex::new(hello()),
         unrouted: Mutex::new(None),
-        refused: Mutex::new(0),
         health_checks: AtomicUsize::new(0),
         release: tokio::sync::Notify::new(),
         abandoned: AtomicUsize::new(0),
@@ -307,8 +299,7 @@ async fn engine(identity: Identity) -> Engine {
     let app = Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/engine/info", get(info))
-        .route("/v1/chat/completions", post(chat))
-        .route("/v1/responses", post(items::responses))
+        .route(eidola_common::items::ROUTE, post(responses))
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -411,46 +402,42 @@ async fn info(State(state): State<Arc<EngineState>>, headers: HeaderMap) -> Resp
     padded_json(StatusCode::OK, info)
 }
 
-fn chunk(
-    state: &EngineState,
-    choices: serde_json::Value,
-    usage: Option<serde_json::Value>,
-) -> Written {
-    let mut body = serde_json::json!({
-        "id": "chatcmpl-fake",
-        "object": "chat.completion.chunk",
-        "created": 0,
-        "model": state.model,
-        "choices": choices,
-    });
-    if let Some(usage) = usage {
-        body["usage"] = usage;
-    }
-    Written::Event(StreamEvent::Json(body.to_string()))
+/// What an engine answers unless a test says ([`Engine::says`]): "hello", in
+/// [`OUTPUT_TOKENS`].
+fn hello() -> Vec<Written> {
+    let mut answer: Vec<Written> = [
+        items::created(),
+        items::started(0),
+        items::said(0, "hello", OUTPUT_TOKENS - 1),
+        items::item_done(0),
+        items::done(OUTPUT_TOKENS),
+    ]
+    .into_iter()
+    .map(items::event)
+    .collect();
+    answer.push(Written::Event(StreamEvent::Done));
+    answer
 }
 
-fn usage() -> serde_json::Value {
-    serde_json::json!({
-        "prompt_tokens": PROMPT_TOKENS,
-        "completion_tokens": COMPLETION_TOKENS,
-        "total_tokens": PROMPT_TOKENS + COMPLETION_TOKENS,
-        "prompt_tokens_details": {"cached_tokens": 0},
-    })
-}
-
-async fn chat(
+async fn responses(
     State(state): State<Arc<EngineState>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    if let Some((status, refusal)) = *state.unrouted.lock().unwrap() {
+        return refusal.answer(status);
+    }
     if !authorized(&state, &headers) {
         return error(StatusCode::UNAUTHORIZED, "authentication_error");
     }
     state
-        .chats
+        .asked
         .lock()
         .unwrap()
         .push(Received::of(&headers, &body));
+    // The node's own type, and no `credentials`, which it refuses.
+    let request: eidola_common::items::Request = serde_json::from_slice(&body).unwrap();
+    assert!(request.credentials.is_none(), "a credential reached a node");
     let mode = *state.mode.lock().unwrap();
     if mode == Mode::Stall {
         state.release.notified().await;
@@ -484,26 +471,13 @@ async fn chat(
         }
         _ => {}
     }
-    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    // The node answers only streams that report their usage.
-    if request["stream"] != true || request["stream_options"]["include_usage"] != true {
-        return error(StatusCode::BAD_REQUEST, kind::INVALID_REQUEST);
+    let mut opening = state.answer.lock().unwrap().clone();
+    let said = opening.split_off(1);
+    if matches!(mode, Mode::CountThenError | Mode::CountThenWedge) {
+        opening.push(items::event(items::counted(GENERATED)));
     }
-    let counted = matches!(mode, Mode::CountThenError | Mode::CountThenWedge);
-    let role = chunk(
-        &state,
-        serde_json::json!([{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]),
-        counted.then(|| {
-            serde_json::json!({
-                "prompt_tokens": PROMPT_TOKENS,
-                "completion_tokens": GENERATED,
-                "total_tokens": PROMPT_TOKENS + GENERATED,
-                "prompt_tokens_details": {"cached_tokens": 0},
-            })
-        }),
-    );
     if mode == Mode::EndlessEvent {
-        return endless_event(role, state);
+        return endless_event(opening, state);
     }
     let rest: Vec<Written> = match mode {
         Mode::StreamError | Mode::CountThenError => vec![Written::Event(StreamEvent::Error(
@@ -511,52 +485,23 @@ async fn chat(
                 .to_string(),
         ))],
         Mode::StreamTruncated | Mode::Wedge | Mode::CountThenWedge => vec![],
-        Mode::MalformedChunk | Mode::UnknownEvent => {
-            let odd = if mode == Mode::MalformedChunk {
-                Written::Event(StreamEvent::Json(
-                    r#"{"id":"chatcmpl-fake","choices":"#.to_string(),
-                ))
-            } else {
-                // A well-formed chunk, so only its event type is wrong. No
-                // node writes one, so it goes out between frames.
-                let Written::Event(StreamEvent::Json(data)) = chunk(
-                    &state,
-                    serde_json::json!([{"index": 0, "delta": {"content": "x"}, "finish_reason": null}]),
-                    None,
-                ) else {
-                    unreachable!()
-                };
-                Written::Raw(format!("event: progress\ndata: {data}\n\n").into_bytes())
-            };
-            vec![
-                odd,
-                chunk(
-                    &state,
-                    serde_json::json!([{"index": 0, "delta": {"content": "hello"}, "finish_reason": null}]),
-                    None,
-                ),
-                chunk(&state, serde_json::json!([]), Some(usage())),
-                Written::Event(StreamEvent::Done),
-            ]
+        Mode::MalformedChunk => {
+            let odd = StreamEvent::Json(r#"{"type":"item.started","index":"#.to_string());
+            std::iter::once(Written::Event(odd)).chain(said).collect()
         }
-        _ => vec![
-            chunk(
-                &state,
-                serde_json::json!([{"index": 0, "delta": {"content": "hello"}, "finish_reason": null}]),
-                None,
-            ),
-            chunk(
-                &state,
-                serde_json::json!([{"index": 0, "delta": {}, "finish_reason": "stop"}]),
-                None,
-            ),
-            chunk(&state, serde_json::json!([]), Some(usage())),
-            Written::Event(StreamEvent::Done),
-        ],
+        Mode::UnknownEvent => {
+            // A well-formed event, so only its event type is wrong. No node
+            // writes one, so it goes out between frames.
+            let odd = format!("event: progress\ndata: {}\n\n", items::started(0));
+            std::iter::once(Written::Raw(odd.into_bytes()))
+                .chain(said)
+                .collect()
+        }
+        _ => said,
     };
     let hold = mode == Mode::Hold;
     let wedge = matches!(mode, Mode::Wedge | Mode::CountThenWedge);
-    shaped_stream(role, hold, wedge, state, rest)
+    shaped_stream(opening, hold, wedge, state, rest)
 }
 
 const WEIGHTS_HEADER_NAME: &str = eidola_common::engine_protocol::WEIGHTS_HEADER;
@@ -571,11 +516,11 @@ enum Written {
 }
 
 /// The stream as the node writes it: frames at the node's cadence from the
-/// moment it opens, the role chunk in the first; for a held stream, padding
+/// moment it opens, `opening` in the first; for a held stream, padding
 /// until released; then the rest, ending after the frame that carries its
 /// last event (or, with no `[DONE]`, once everything is out).
 fn shaped_stream(
-    role: Written,
+    opening: Vec<Written>,
     hold: bool,
     wedge: bool,
     state: Arc<EngineState>,
@@ -593,7 +538,9 @@ fn shaped_stream(
         }
     }
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Written>();
-    let _ = tx.send(role);
+    for written in opening {
+        let _ = tx.send(written);
+    }
     tokio::spawn(async move {
         if hold {
             let mut abandon = Abandon(Some(state.clone()));
@@ -648,23 +595,24 @@ fn shaped_stream(
         .into_response()
 }
 
-/// The role chunk's frame, then `data: ` and a JSON string that never
+/// `opening`'s frame, then `data: ` and a JSON string that never
 /// closes, a frame of it every tick at the node's cadence: one event that
 /// never ends, on a stream that never goes quiet. Counted in `abandoned`
 /// once its connection goes.
-fn endless_event(role: Written, state: Arc<EngineState>) -> Response {
+fn endless_event(opening: Vec<Written>, state: Arc<EngineState>) -> Response {
     struct Abandon(Arc<EngineState>);
     impl Drop for Abandon {
         fn drop(&mut self) {
             self.0.abandoned.fetch_add(1, Ordering::SeqCst);
         }
     }
-    let Written::Event(role) = role else {
-        unreachable!()
-    };
     let cadence = eidola_common::engine_protocol::STREAM_CADENCE;
     let mut framer = Framer::new(cadence);
-    framer.push(&role);
+    for written in &opening {
+        if let Written::Event(event) = written {
+            framer.push(event);
+        }
+    }
     let mut first = framer.frame();
     first.extend_from_slice(b"data: \"");
     let interval = tokio::time::interval(cadence.tick());
@@ -714,17 +662,21 @@ fn router_with(
     )
 }
 
-fn request_text(model: &str, key: Option<&str>, stream: bool, extra: &str) -> String {
+fn request_text(model: &str, key: Option<&str>, extra: &str) -> String {
     let key = key
         .map(|k| format!(r#","cache_key":"{k}""#))
         .unwrap_or_default();
     format!(
-        r#"{{"model":"{model}","messages":[{{"role":"user","content":"hi"}}],"max_completion_tokens":16,"stream":{stream}{key}{extra}}}"#
+        r#"{{"model":"{model}","input":[{{"type":"message","role":"user","content":"hi"}}],"max_output_tokens":16{key}{extra}}}"#
     )
 }
 
-fn request(model: &str, key: Option<&str>, stream: bool) -> ValidatedRequest {
-    ValidatedRequest::from_bytes(bytes::Bytes::from(request_text(model, key, stream, ""))).unwrap()
+fn request(model: &str, key: Option<&str>) -> ValidatedRequest {
+    parsed(request_text(model, key, ""))
+}
+
+fn parsed(text: String) -> ValidatedRequest {
+    ValidatedRequest::from_bytes(bytes::Bytes::from(text)).unwrap()
 }
 
 /// A well-formed cache key's bytes for `i`.
@@ -759,12 +711,12 @@ fn key_ranking_first(router: &EngineRouter, model: &str, first: &str, others: &[
         .unwrap()
 }
 
-/// Which engine served the last request: the one whose chat count grew.
+/// Which engine served the last request: the one that was asked more.
 fn served_by(engines: &[&Engine], before: &[usize]) -> usize {
     let grew: Vec<usize> = engines
         .iter()
         .enumerate()
-        .filter(|(i, e)| e.chats().len() > before[*i])
+        .filter(|(i, e)| e.asked().len() > before[*i])
         .map(|(i, _)| i)
         .collect();
     assert_eq!(grew.len(), 1, "exactly one engine served the request");
@@ -772,7 +724,7 @@ fn served_by(engines: &[&Engine], before: &[usize]) -> usize {
 }
 
 fn counts(engines: &[&Engine]) -> Vec<usize> {
-    engines.iter().map(|e| e.chats().len()).collect()
+    engines.iter().map(|e| e.asked().len()).collect()
 }
 
 fn upstream(router: &EngineRouter, model: &str, base_url: &str) -> Arc<Upstream> {
@@ -783,8 +735,8 @@ fn upstream(router: &EngineRouter, model: &str, base_url: &str) -> Arc<Upstream>
         .clone()
 }
 
-/// A request's whole answer as the router streams it: the content of its
-/// chunks, and the `Done` that ends it.
+/// A request's whole answer as the router streams it: the text of its items,
+/// and the `Done` that ends it.
 struct Answered {
     content: String,
     meta: crate::backend::BackendMeta,
@@ -800,12 +752,11 @@ impl SendWhole for EngineRouter {
         let mut content = String::new();
         while let Some(event) = rx.recv().await {
             match event? {
-                BackendStreamEvent::Chunk(Chunk::Chat(chunk), _) => {
-                    for choice in &chunk.choices {
-                        content.push_str(choice.delta.content.as_deref().unwrap_or(""));
+                BackendStreamEvent::Chunk(chunk, _) => {
+                    if let Event::ItemDelta { delta, .. } = chunk.event {
+                        content.push_str(&delta);
                     }
                 }
-                BackendStreamEvent::Chunk(Chunk::Item { .. }, _) => unreachable!("a chat answer"),
                 BackendStreamEvent::Done(meta, _) => return Ok(Answered { content, meta }),
             }
         }
@@ -821,8 +772,7 @@ fn is_unavailable(result: &Result<Answered, ServerError>) -> bool {
 
 /// A new upstream takes nothing until a probe has verified it; then a
 /// request reaches it with the gateway's token, the compiled-in weights hash,
-/// and exactly the body `engine_wire_body` builds, asking for a stream
-/// with its usage whatever stream options the client sent.
+/// and exactly the body `engine_wire_body` builds.
 #[tokio::test]
 async fn traffic_waits_for_a_probe_and_carries_the_pinned_headers() {
     let a = engine(Identity::of(MODEL_A)).await;
@@ -830,31 +780,24 @@ async fn traffic_waits_for_a_probe_and_carries_the_pinned_headers() {
     router
         .apply_placement(&[a.row(MODEL_A, DEPLOYMENT_A)])
         .await;
-    assert!(is_unavailable(
-        &router.send(&request(MODEL_A, None, true)).await
-    ));
-    assert!(a.chats().is_empty());
+    assert!(is_unavailable(&router.send(&request(MODEL_A, None)).await));
+    assert!(a.asked().is_empty());
 
     router.probe_due().await;
     let key = key_text(1);
-    let sent = request(MODEL_A, Some(&key), true);
+    let sent = request(MODEL_A, Some(&key));
     let response = router.send(&sent).await.unwrap();
     assert_eq!(response.content, "hello");
 
-    let chats = a.chats();
-    assert_eq!(chats.len(), 1);
+    let asked = a.asked();
+    assert_eq!(asked.len(), 1);
     assert_eq!(
-        chats[0].authorization.as_deref(),
+        asked[0].authorization.as_deref(),
         Some(format!("Bearer {TOKEN}").as_str())
     );
-    assert_eq!(chats[0].weights.as_deref(), Some(WEIGHTS_A));
-    assert_eq!(chats[0].body, engine_wire_body(&sent).to_vec());
-    let body: serde_json::Value = serde_json::from_slice(&chats[0].body).unwrap();
-    assert_eq!(body["stream"], true);
-    assert_eq!(
-        body["stream_options"],
-        serde_json::json!({"include_usage": true})
-    );
+    assert_eq!(asked[0].weights.as_deref(), Some(WEIGHTS_A));
+    assert_eq!(asked[0].body, engine_wire_body(&sent).to_vec());
+    let body: serde_json::Value = serde_json::from_slice(&asked[0].body).unwrap();
     assert_eq!(body["cache_key"], key.as_str());
 }
 
@@ -877,7 +820,7 @@ async fn a_forwarded_request_travels_padded_to_its_bucket() {
     router.probe_due().await;
 
     let saying = |content: &str| {
-        let text = request_text(MODEL_A, None, true, "")
+        let text = request_text(MODEL_A, None, "")
             .replace(r#""content":"hi""#, &format!(r#""content":"{content}""#));
         ValidatedRequest::from_bytes(bytes::Bytes::from(text)).unwrap()
     };
@@ -890,24 +833,24 @@ async fn a_forwarded_request_travels_padded_to_its_bucket() {
         router.send(request).await.unwrap();
     }
 
-    let chats = a.chats();
-    assert_eq!(chats.len(), sent.len());
-    for (chat, request) in chats.iter().zip(&sent) {
+    let asked = a.asked();
+    assert_eq!(asked.len(), sent.len());
+    for (received, request) in asked.iter().zip(&sent) {
         let canonical = engine_request_body(request);
         assert_eq!(
-            chat.body.len(),
+            received.body.len(),
             request_bucket(canonical.len(), MAX_REQUEST_BODY_BYTES)
         );
-        assert_eq!(unpadded(&chat.body), canonical.as_slice());
-        assert!(chat.body[canonical.len()..].iter().all(|b| *b == b' '));
-        let read: serde_json::Value = serde_json::from_slice(&chat.body).unwrap();
+        assert_eq!(unpadded(&received.body), canonical.as_slice());
+        assert!(received.body[canonical.len()..].iter().all(|b| *b == b' '));
+        let read: serde_json::Value = serde_json::from_slice(&received.body).unwrap();
         let unpadded: serde_json::Value = serde_json::from_slice(&canonical).unwrap();
         assert_eq!(read, unpadded);
-        assert!(eidola_common::engine_protocol::check_request_json(&chat.body).is_ok());
+        assert!(eidola_common::engine_protocol::check_request_json(&received.body).is_ok());
     }
-    assert_eq!(chats[0].body.len(), 4096);
-    assert_eq!(chats[1].body.len(), 4096);
-    assert_eq!(chats[2].body.len(), 8192);
+    assert_eq!(asked[0].body.len(), 4096);
+    assert_eq!(asked[1].body.len(), 4096);
+    assert_eq!(asked[2].body.len(), 8192);
 }
 
 /// Every request carrying one cache key lands on one engine, and keys spread
@@ -936,15 +879,12 @@ async fn a_conversation_stays_on_its_engine() {
             let before = counts(&refs);
             if stream {
                 let mut rx = router
-                    .send_stream(&request(MODEL_A, Some(&key), true))
+                    .send_stream(&request(MODEL_A, Some(&key)))
                     .await
                     .unwrap();
                 while rx.recv().await.is_some() {}
             } else {
-                router
-                    .send(&request(MODEL_A, Some(&key), true))
-                    .await
-                    .unwrap();
+                router.send(&request(MODEL_A, Some(&key))).await.unwrap();
             }
             homes.insert(served_by(&refs, &before));
         }
@@ -974,10 +914,7 @@ async fn without_a_key_the_least_loaded_engine_is_chosen() {
         e.set_mode(Mode::Hold);
     }
     let before = counts(&refs);
-    let mut held = router
-        .send_stream(&request(MODEL_A, None, true))
-        .await
-        .unwrap();
+    let mut held = router.send_stream(&request(MODEL_A, None)).await.unwrap();
     held.recv().await.unwrap().unwrap();
     let busy = served_by(&refs, &before);
     let idle = 1 - busy;
@@ -987,7 +924,7 @@ async fn without_a_key_the_least_loaded_engine_is_chosen() {
     engines[idle].set_mode(Mode::Serve);
     for _ in 0..4 {
         let before = counts(&refs);
-        router.send(&request(MODEL_A, None, true)).await.unwrap();
+        router.send(&request(MODEL_A, None)).await.unwrap();
         assert_eq!(served_by(&refs, &before), idle);
     }
 
@@ -998,7 +935,7 @@ async fn without_a_key_the_least_loaded_engine_is_chosen() {
     let mut seen = std::collections::BTreeSet::new();
     for _ in 0..4 {
         let before = counts(&refs);
-        router.send(&request(MODEL_A, None, true)).await.unwrap();
+        router.send(&request(MODEL_A, None)).await.unwrap();
         seen.insert(served_by(&refs, &before));
     }
     assert_eq!(seen.len(), 2);
@@ -1017,10 +954,7 @@ async fn a_dropped_receiver_closes_the_engine_connection_without_waiting_for_out
         .await;
     router.probe_due().await;
     a.set_mode(Mode::Hold);
-    let mut held = router
-        .send_stream(&request(MODEL_A, None, true))
-        .await
-        .unwrap();
+    let mut held = router.send_stream(&request(MODEL_A, None)).await.unwrap();
     held.recv().await.unwrap().unwrap();
     drop(held);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -1066,7 +1000,7 @@ async fn a_stream_dropped_before_it_opens_is_settled() {
     router.probe_due().await;
     a.set_mode(Mode::Stall);
 
-    let validated = request(MODEL_A, None, true);
+    let validated = request(MODEL_A, None);
     let model = catalog_model();
     let hold = crate::charge::tests::worst_case_cost(validated.request(), &model).unwrap();
     let mut keys = Cache::new();
@@ -1106,7 +1040,7 @@ async fn a_stream_dropped_before_it_opens_is_settled() {
         recording,
     ));
     let until = std::time::Instant::now() + Duration::from_secs(10);
-    while a.chats().is_empty() {
+    while a.asked().is_empty() {
         assert!(
             std::time::Instant::now() < until,
             "the engine was never asked"
@@ -1150,18 +1084,16 @@ async fn only_pinned_enabled_placement_is_routed() {
     ];
     router.apply_placement(&rows).await;
     router.probe_due().await;
-    assert!(is_unavailable(
-        &router.send(&request(MODEL_A, None, true)).await
-    ));
+    assert!(is_unavailable(&router.send(&request(MODEL_A, None)).await));
     assert_eq!(a.state.health_checks.load(Ordering::Relaxed), 0);
-    assert!(a.chats().is_empty());
+    assert!(a.asked().is_empty());
 
     router
         .apply_placement(&[a.row(MODEL_A, DEPLOYMENT_A)])
         .await;
     router.probe_due().await;
-    router.send(&request(MODEL_A, None, true)).await.unwrap();
-    assert_eq!(a.chats().len(), 1);
+    router.send(&request(MODEL_A, None)).await.unwrap();
+    assert_eq!(a.asked().len(), 1);
 }
 
 /// Each model's upstreams attest against that model's pins: an engine whose
@@ -1177,18 +1109,16 @@ async fn an_engine_is_attested_against_its_models_pins() {
         .await;
     router.probe_due().await;
     assert!(!upstream(&router, MODEL_A, &b.base_url).routable());
-    assert!(is_unavailable(
-        &router.send(&request(MODEL_A, None, true)).await
-    ));
+    assert!(is_unavailable(&router.send(&request(MODEL_A, None)).await));
     assert_eq!(b.state.health_checks.load(Ordering::Relaxed), 0);
-    assert!(b.chats().is_empty());
+    assert!(b.asked().is_empty());
 
     router
         .apply_placement(&[b.row(MODEL_B, DEPLOYMENT_B)])
         .await;
     router.probe_due().await;
-    router.send(&request(MODEL_B, None, true)).await.unwrap();
-    assert_eq!(b.chats().len(), 1);
+    router.send(&request(MODEL_B, None)).await.unwrap();
+    assert_eq!(b.asked().len(), 1);
 }
 
 /// A pin's `expected_gpus` is enforced on every handshake: exactly that many
@@ -1219,14 +1149,14 @@ async fn gpu_evidence_must_match_the_pin() {
     assert!(!upstream(&router, MODEL_A, &one.base_url).routable());
     assert!(!upstream(&router, MODEL_A, &three.base_url).routable());
     for _ in 0..4 {
-        router.send(&request(MODEL_A, None, true)).await.unwrap();
+        router.send(&request(MODEL_A, None)).await.unwrap();
     }
-    assert_eq!(two.chats().len(), 4);
+    assert_eq!(two.asked().len(), 4);
 }
 
 /// An engine that reports other weights, another model, writable storage, or
 /// a development health answer fails its probe and never takes traffic; one
-/// whose chat endpoint refuses the pinned weights header is opened at once
+/// that refuses the pinned weights header is opened at once
 /// and its request goes to another engine.
 #[tokio::test]
 async fn a_misregistered_engine_never_takes_traffic() {
@@ -1273,16 +1203,16 @@ async fn a_misregistered_engine_never_takes_traffic() {
     let first = key_ranking_first(&router, MODEL_A, &refuses.base_url, &[&good.base_url]);
     for i in first..first + 8 {
         router
-            .send(&request(MODEL_A, Some(&key_text(i)), true))
+            .send(&request(MODEL_A, Some(&key_text(i))))
             .await
             .unwrap();
     }
     for e in bad {
-        assert!(e.chats().is_empty());
+        assert!(e.asked().is_empty());
     }
-    assert_eq!(refuses.chats().len(), 1, "opened on its first refusal");
+    assert_eq!(refuses.asked().len(), 1, "opened on its first refusal");
     assert!(!upstream(&router, MODEL_A, &refuses.base_url).routable());
-    assert_eq!(good.chats().len(), 8);
+    assert_eq!(good.asked().len(), 8);
 }
 
 /// Consecutive failures open an upstream: its keys go to their next engine.
@@ -1304,27 +1234,21 @@ async fn failures_open_an_engine_and_a_probe_restores_it() {
 
     let key = key_text(42);
     let before = counts(&refs);
-    router
-        .send(&request(MODEL_A, Some(&key), true))
-        .await
-        .unwrap();
+    router.send(&request(MODEL_A, Some(&key))).await.unwrap();
     let home = served_by(&refs, &before);
     let other = 1 - home;
 
     // A server error is the engine's answer: returned, not retried, counted.
     engines[home].set_mode(Mode::Fail500);
     for _ in 0..2 {
-        let result = router.send(&request(MODEL_A, Some(&key), true)).await;
+        let result = router.send(&request(MODEL_A, Some(&key))).await;
         assert!(matches!(
             result,
             Err(ServerError::Backend { status: 500, .. })
         ));
     }
     let before = counts(&refs);
-    router
-        .send(&request(MODEL_A, Some(&key), true))
-        .await
-        .unwrap();
+    router.send(&request(MODEL_A, Some(&key))).await.unwrap();
     assert_eq!(
         served_by(&refs, &before),
         other,
@@ -1337,10 +1261,7 @@ async fn failures_open_an_engine_and_a_probe_restores_it() {
     tokio::time::sleep(Duration::from_millis(150)).await;
     router.probe_due().await;
     let before = counts(&refs);
-    router
-        .send(&request(MODEL_A, Some(&key), true))
-        .await
-        .unwrap();
+    router.send(&request(MODEL_A, Some(&key))).await.unwrap();
     assert_eq!(served_by(&refs, &before), other);
 
     // Healthy again: after the doubled backoff, a probe restores it.
@@ -1348,10 +1269,7 @@ async fn failures_open_an_engine_and_a_probe_restores_it() {
     tokio::time::sleep(Duration::from_millis(250)).await;
     router.probe_due().await;
     let before = counts(&refs);
-    router
-        .send(&request(MODEL_A, Some(&key), true))
-        .await
-        .unwrap();
+    router.send(&request(MODEL_A, Some(&key))).await.unwrap();
     assert_eq!(served_by(&refs, &before), home);
 }
 
@@ -1379,7 +1297,7 @@ fn a_request_no_engine_takes_is_an_error_span_and_no_log_line() {
             .enable_all()
             .build()
             .unwrap();
-        let result = runtime.block_on(router.send_stream(&request(MODEL_A, None, true)));
+        let result = runtime.block_on(router.send_stream(&request(MODEL_A, None)));
         assert!(matches!(result, Err(ServerError::ServiceUnavailable(_))));
     });
     assert_eq!(
@@ -1408,21 +1326,15 @@ async fn an_overloaded_or_vanished_engine_passes_the_request_on() {
 
     let key = key_text(7);
     let before = counts(&refs);
-    router
-        .send(&request(MODEL_A, Some(&key), true))
-        .await
-        .unwrap();
+    router.send(&request(MODEL_A, Some(&key))).await.unwrap();
     let home = served_by(&refs, &before);
     let other = 1 - home;
 
     engines[home].set_mode(Mode::Overloaded);
     for _ in 0..3 {
         let before = counts(&refs);
-        router
-            .send(&request(MODEL_A, Some(&key), true))
-            .await
-            .unwrap();
-        assert_eq!(engines[other].chats().len(), before[other] + 1);
+        router.send(&request(MODEL_A, Some(&key))).await.unwrap();
+        assert_eq!(engines[other].asked().len(), before[other] + 1);
     }
     let home_url = engines[home].base_url.clone();
     assert!(upstream(&router, MODEL_A, &home_url).routable());
@@ -1430,12 +1342,9 @@ async fn an_overloaded_or_vanished_engine_passes_the_request_on() {
     // Its shim goes away: no attested connection, so the request moves on.
     engines[home].set_mode(Mode::Serve);
     engines[home].shim = None;
-    let before_other = engines[other].chats().len();
-    router
-        .send(&request(MODEL_A, Some(&key), true))
-        .await
-        .unwrap();
-    assert_eq!(engines[other].chats().len(), before_other + 1);
+    let before_other = engines[other].asked().len();
+    router.send(&request(MODEL_A, Some(&key))).await.unwrap();
+    assert_eq!(engines[other].asked().len(), before_other + 1);
 }
 
 /// A node that is shutting down is withdrawn from placement as soon as this
@@ -1461,10 +1370,7 @@ async fn a_draining_engine_is_withdrawn_from_placement() {
 
     let key = key_text(11);
     let before = counts(&refs);
-    router
-        .send(&request(MODEL_A, Some(&key), true))
-        .await
-        .unwrap();
+    router.send(&request(MODEL_A, Some(&key))).await.unwrap();
     let home = served_by(&refs, &before);
     let other = 1 - home;
     let home_up = upstream(&router, MODEL_A, &engines[home].base_url);
@@ -1473,10 +1379,7 @@ async fn a_draining_engine_is_withdrawn_from_placement() {
     // Told by a refusal: that request goes on to the other engine at once.
     engines[home].set_mode(Mode::Draining);
     let before = counts(&refs);
-    router
-        .send(&request(MODEL_A, Some(&key), true))
-        .await
-        .unwrap();
+    router.send(&request(MODEL_A, Some(&key))).await.unwrap();
     assert_eq!(counts(&refs)[home], before[home] + 1, "it was asked once");
     assert_eq!(counts(&refs)[other], before[other] + 1, "and passed on");
     assert!(!home_up.routable() && home_up.breaker().draining());
@@ -1484,10 +1387,7 @@ async fn a_draining_engine_is_withdrawn_from_placement() {
     // Nothing more reaches it, its key's requests included.
     for _ in 0..3 {
         let before = counts(&refs);
-        router
-            .send(&request(MODEL_A, Some(&key), true))
-            .await
-            .unwrap();
+        router.send(&request(MODEL_A, Some(&key))).await.unwrap();
         assert_eq!(served_by(&refs, &before), other);
     }
     // Its probes keep it withdrawn while it drains.
@@ -1499,10 +1399,7 @@ async fn a_draining_engine_is_withdrawn_from_placement() {
     router.probe_due().await;
     assert!(home_up.routable());
     let before = counts(&refs);
-    router
-        .send(&request(MODEL_A, Some(&key), true))
-        .await
-        .unwrap();
+    router.send(&request(MODEL_A, Some(&key))).await.unwrap();
     assert_eq!(served_by(&refs, &before), home);
 
     // Told by its probe alone, before any request: no request is sent to it.
@@ -1518,7 +1415,7 @@ async fn a_draining_engine_is_withdrawn_from_placement() {
     ));
     let before = counts(&refs);
     router
-        .send(&request(MODEL_A, Some(&other_key), true))
+        .send(&request(MODEL_A, Some(&other_key)))
         .await
         .unwrap();
     assert_eq!(served_by(&refs, &before), home, "its key's request too");
@@ -1531,21 +1428,14 @@ async fn a_request_outside_the_node_subset_never_reaches_an_engine() {
     let a = engine(Identity::of(MODEL_A)).await;
     let router = router_for(&[&a], models());
     // The extras each put a parsed request outside the node's subset: a
-    // tool choice it cannot honour, and continuations its rule refuses (a
-    // final message that is not an assistant's, a generation prompt turned
-    // off with nothing continued, a field it does not continue).
+    // tool it cannot hold to its schema, sampling past its bounds, and a
+    // declared cached prefix under no key.
     let refusals = [
-        r#","tool_choice":"required""#,
-        r#","continue_final_message":true"#,
-        r#","add_generation_prompt":false"#,
-        r#","continue_final_message":"tool_calls""#,
+        r#","tools":[{"type":"function","name":"f","strict":true}]"#,
+        r#","temperature":-1"#,
+        r#","cached_prefix":{"cached_tokens":256,"new_tokens":40}"#,
     ]
-    .map(|extra| {
-        ValidatedRequest::from_bytes(bytes::Bytes::from(request_text(
-            MODEL_A, None, false, extra,
-        )))
-        .unwrap()
-    });
+    .map(|extra| parsed(request_text(MODEL_A, None, extra)));
     for refused in &refusals {
         assert!(matches!(
             router.send(refused).await,
@@ -1566,11 +1456,11 @@ async fn a_request_outside_the_node_subset_never_reaches_an_engine() {
             Err(ServerError::BadRequest { .. })
         ));
     }
-    assert!(a.chats().is_empty());
+    assert!(a.asked().is_empty());
 }
 
-/// The usage an engine reports is what settles the charge, on both
-/// transports, through the handler's own settlement; a stream that fails or
+/// The usage an engine reports is what settles the charge, through the
+/// handler's own settlement; a stream that fails or
 /// ends early is an error, which the handler settles as one.
 #[tokio::test]
 async fn the_engines_usage_settles_the_charge() {
@@ -1582,49 +1472,39 @@ async fn the_engines_usage_settles_the_charge() {
     router.probe_due().await;
 
     let model = catalog_model();
-    let sent = request(MODEL_A, None, true);
+    let sent = request(MODEL_A, None);
     let charge = 1_000_000u128;
     let price = crate::charge::RequestPrice::of(sent.request(), &model);
     let settle =
-        |usage: Option<&crate::types::Usage>| crate::charge::settled_cost(usage, &price, charge);
-    // The fee, 1 credit per prompt token, 2 per completion token.
+        |usage: Option<&crate::answer::Usage>| crate::charge::settled_cost(usage, &price, charge);
+    // The fee, 1 credit per prompt token, 2 per output token.
     let expected = eidola_common::pricing::REQUEST_FEE_CREDITS as u128
         + PROMPT_TOKENS as u128
-        + 2 * COMPLETION_TOKENS as u128;
+        + 2 * OUTPUT_TOKENS as u128;
 
     let response = router.send(&sent).await.unwrap();
     assert_eq!(settle(response.meta.usage.as_ref()), expected);
 
-    let mut rx = router
-        .send_stream(&request(MODEL_A, None, true))
-        .await
-        .unwrap();
+    let mut rx = router.send_stream(&request(MODEL_A, None)).await.unwrap();
     let mut text = String::new();
     let mut done = None;
     while let Some(event) = rx.recv().await {
         match event.unwrap() {
-            BackendStreamEvent::Chunk(Chunk::Chat(chunk), _) => {
-                for choice in &chunk.choices {
-                    text.push_str(choice.delta.content.as_deref().unwrap_or(""));
+            BackendStreamEvent::Chunk(chunk, _) => {
+                if let Event::ItemDelta { delta, .. } = chunk.event {
+                    text.push_str(&delta);
                 }
             }
-            BackendStreamEvent::Chunk(Chunk::Item { .. }, _) => unreachable!("a chat answer"),
             BackendStreamEvent::Done(meta, _) => done = Some(meta),
         }
     }
     assert_eq!(text, "hello");
     let meta = done.expect("a completed stream ends with Done");
     assert_eq!(settle(meta.usage.as_ref()), expected);
-    // The forwarded stream request asked for usage.
-    let body: serde_json::Value = serde_json::from_slice(&a.chats()[1].body).unwrap();
-    assert_eq!(body["stream_options"]["include_usage"], true);
 
     for mode in [Mode::StreamError, Mode::StreamTruncated] {
         a.set_mode(mode);
-        let mut rx = router
-            .send_stream(&request(MODEL_A, None, true))
-            .await
-            .unwrap();
+        let mut rx = router.send_stream(&request(MODEL_A, None)).await.unwrap();
         let mut events = Vec::new();
         while let Some(event) = rx.recv().await {
             events.push(event);
@@ -1663,9 +1543,9 @@ async fn pooled_connections_are_attested_once() {
         .await;
     router.probe_due().await;
     for _ in 0..5 {
-        router.send(&request(MODEL_A, None, true)).await.unwrap();
+        router.send(&request(MODEL_A, None)).await.unwrap();
     }
-    assert_eq!(a.chats().len(), 5);
+    assert_eq!(a.asked().len(), 5);
     assert_eq!(a.shim.as_ref().unwrap().attestations(), 1);
 }
 
@@ -1791,7 +1671,7 @@ async fn placement_refresh_keeps_known_upstreams() {
 }
 
 /// A token-priced catalog row with easy arithmetic: 1 credit per prompt
-/// token, 2 per completion token.
+/// token, 2 per output token.
 fn catalog_model() -> Model {
     let price = |value| ScaledPrice {
         value,
@@ -1911,10 +1791,7 @@ async fn an_answer_after_admission_is_returned_not_retried() {
 
     let key = key_text(9);
     let before = counts(&refs);
-    router
-        .send(&request(MODEL_A, Some(&key), true))
-        .await
-        .unwrap();
+    router.send(&request(MODEL_A, Some(&key))).await.unwrap();
     let home = served_by(&refs, &before);
     let other = 1 - home;
 
@@ -1923,14 +1800,11 @@ async fn an_answer_after_admission_is_returned_not_retried() {
         let before = counts(&refs);
         let result = if stream {
             router
-                .send_stream(&request(MODEL_A, Some(&key), true))
+                .send_stream(&request(MODEL_A, Some(&key)))
                 .await
                 .map(|_| ())
         } else {
-            router
-                .send(&request(MODEL_A, Some(&key), true))
-                .await
-                .map(|_| ())
+            router.send(&request(MODEL_A, Some(&key))).await.map(|_| ())
         };
         match result {
             Err(ServerError::Backend {
@@ -1940,9 +1814,9 @@ async fn an_answer_after_admission_is_returned_not_retried() {
             }) => assert_eq!(error_type, kind::ENGINE_UNAVAILABLE),
             other => panic!("expected the engine's 503, got ok={}", other.is_ok()),
         }
-        assert_eq!(engines[home].chats().len(), before[home] + 1);
+        assert_eq!(engines[home].asked().len(), before[home] + 1);
         assert_eq!(
-            engines[other].chats().len(),
+            engines[other].asked().len(),
             before[other],
             "retried elsewhere"
         );
@@ -1967,10 +1841,7 @@ async fn an_unreadable_stream_event_ends_the_stream_as_an_error() {
         router.probe_due().await;
         a.set_mode(mode);
         for _ in 0..2 {
-            let mut rx = router
-                .send_stream(&request(MODEL_A, None, true))
-                .await
-                .unwrap();
+            let mut rx = router.send_stream(&request(MODEL_A, None)).await.unwrap();
             let mut events = Vec::new();
             while let Some(event) = rx.recv().await {
                 events.push(event);
@@ -1988,9 +1859,10 @@ async fn an_unreadable_stream_event_ends_the_stream_as_an_error() {
             let text: String = events
                 .iter()
                 .filter_map(|e| match e {
-                    Ok(BackendStreamEvent::Chunk(Chunk::Chat(c), _)) => {
-                        c.choices.first().and_then(|c| c.delta.content.clone())
-                    }
+                    Ok(BackendStreamEvent::Chunk(chunk, _)) => match &chunk.event {
+                        Event::ItemDelta { delta, .. } => Some(delta.as_str()),
+                        _ => None,
+                    },
                     _ => None,
                 })
                 .collect();
@@ -2040,7 +1912,7 @@ async fn a_silent_engine_is_given_up_on_within_its_bounds() {
     stalled.set_mode(Mode::Stall);
     let done = tokio::time::timeout(Duration::from_secs(5), async {
         let mut rx = router
-            .send_stream(&request(MODEL_A, Some(&key), true))
+            .send_stream(&request(MODEL_A, Some(&key)))
             .await
             .unwrap();
         let mut done = false;
@@ -2052,8 +1924,8 @@ async fn a_silent_engine_is_given_up_on_within_its_bounds() {
     .await
     .expect("the silent engine is given up on long before this");
     assert!(done, "served by the other engine");
-    assert_eq!(stalled.chats().len(), 1);
-    assert_eq!(other.chats().len(), 1);
+    assert_eq!(stalled.asked().len(), 1);
+    assert_eq!(other.asked().len(), 1);
     stalled.state.release.notify_waiters();
 
     // An open stream that goes silent: an error of its own, counted.
@@ -2066,7 +1938,7 @@ async fn a_silent_engine_is_given_up_on_within_its_bounds() {
     for _ in 0..2 {
         let events = tokio::time::timeout(Duration::from_secs(5), async {
             let mut rx = only_other
-                .send_stream(&request(MODEL_A, None, true))
+                .send_stream(&request(MODEL_A, None))
                 .await
                 .unwrap();
             let mut events = Vec::new();
@@ -2112,10 +1984,7 @@ async fn an_event_that_never_ends_is_given_up_on_at_its_bound() {
     a.set_mode(Mode::EndlessEvent);
     for run in 1..=2 {
         let events = tokio::time::timeout(Duration::from_secs(10), async {
-            let mut rx = router
-                .send_stream(&request(MODEL_A, None, true))
-                .await
-                .unwrap();
+            let mut rx = router.send_stream(&request(MODEL_A, None)).await.unwrap();
             let mut events = Vec::new();
             while let Some(event) = rx.recv().await {
                 events.push(event);
@@ -2210,7 +2079,7 @@ async fn an_error_answer_that_does_not_come_whole_is_a_failure() {
         for _ in 0..2 {
             let result = tokio::time::timeout(
                 Duration::from_secs(5),
-                router.send_stream(&request(MODEL_A, Some(&key), true)),
+                router.send_stream(&request(MODEL_A, Some(&key))),
             )
             .await
             .unwrap_or_else(|_| panic!("{mode:?}: the error body held the request"));
@@ -2226,8 +2095,8 @@ async fn an_error_answer_that_does_not_come_whole_is_a_failure() {
                 ),
             }
         }
-        assert_eq!(broken.chats().len(), 2, "{mode:?}");
-        assert!(other.chats().is_empty(), "{mode:?}: tried elsewhere");
+        assert_eq!(broken.asked().len(), 2, "{mode:?}");
+        assert!(other.asked().is_empty(), "{mode:?}: tried elsewhere");
         assert!(
             !upstream(&router, MODEL_A, &broken.base_url).routable(),
             "{mode:?}: counted as failures"
@@ -2236,9 +2105,9 @@ async fn an_error_answer_that_does_not_come_whole_is_a_failure() {
 }
 
 /// A paid request ended early is settled on what was generated, through the
-/// chat handler's own settlement: an engine that fails partway or falls
+/// handler's own settlement: an engine that fails partway or falls
 /// silent is charged the prompt and the output it reported by its last chunk,
-/// the rest of the hold refunded in the stream's metadata event, and the
+/// the rest of the hold refunded in the stream's last event, and the
 /// stream ends without `[DONE]`; an engine that sends no response headers is
 /// no engine, and with none other to try the request is refused and charged
 /// the request fee alone.
@@ -2262,9 +2131,8 @@ fn a_request_ended_early_is_settled_on_what_was_generated() {
 async fn a_request_ended_early_is_settled() {
     let model = catalog_model();
     let hold =
-        crate::charge::tests::worst_case_cost(request(MODEL_A, None, true).request(), &model)
-            .unwrap();
-    // The fee, 1 credit a prompt token, 2 a completion token.
+        crate::charge::tests::worst_case_cost(request(MODEL_A, None).request(), &model).unwrap();
+    // The fee, 1 credit a prompt token, 2 an output token.
     let fee = eidola_common::pricing::REQUEST_FEE_CREDITS as u128;
     let generated = fee + PROMPT_TOKENS as u128 + 2 * GENERATED as u128;
     for (mode, status, charged) in [
@@ -2291,7 +2159,7 @@ async fn a_request_ended_early_is_settled() {
         assert_eq!(answered, status, "{mode:?}");
         assert!(!finished, "{mode:?}: an early ending is no finished answer");
         assert_eq!(credits, CREDITS - charged, "{mode:?}");
-        assert_eq!(a.chats().len(), 1, "{mode:?}: the engine was asked");
+        assert_eq!(a.asked().len(), 1, "{mode:?}: the engine was asked");
         if mode != Mode::CountThenError {
             // Given up on at its bound, not sooner.
             assert!(started.elapsed() >= Duration::from_millis(500), "{mode:?}");
@@ -2314,26 +2182,20 @@ type Handler = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<axum::response::Response, ServerError>>>,
 >;
 
-/// A request through `router`, paid with a hold of `hold`, as the chat
+/// A request through `router`, paid with a hold of `hold`, as the
 /// handler runs it: the handler's future, what completes its refund, the
 /// state it runs on, and its spend's key id and nullifier.
 async fn paid_handler(
     router: &EngineRouter,
     hold: u128,
 ) -> (Handler, Completion, crate::AppState, String, Vec<u8>) {
-    paid_handler_for(
-        router,
-        request(MODEL_A, None, true),
-        hold,
-        MAX_REQUEST_DURATION,
-    )
-    .await
+    paid_handler_for(router, request(MODEL_A, None), hold, MAX_REQUEST_DURATION).await
 }
 
 /// [`paid_handler`] for `validated`, with its deadline `within` of its start.
-async fn paid_handler_for<R: PaidRequest>(
+async fn paid_handler_for(
     router: &EngineRouter,
-    validated: Validated<R>,
+    validated: ValidatedRequest,
     hold: u128,
     within: Duration,
 ) -> (Handler, Completion, crate::AppState, String, Vec<u8>) {
@@ -2379,14 +2241,14 @@ fn paying_state(
     )
 }
 
-/// The chat handler's future for `validated` on `state`, paid by `act` with a
+/// The handler's future for `validated` on `state`, paid by `act` with a
 /// hold of `hold`, its deadline `within` of its start, and the spend's
 /// nullifier. The spend passes the handler's own preflight first; recording
 /// it is the one step taken without the database.
-async fn paid_handler_on<R: PaidRequest>(
+async fn paid_handler_on(
     state: &crate::AppState,
     act: crate::auth::ActSpend,
-    validated: Validated<R>,
+    validated: ValidatedRequest,
     hold: u128,
     within: Duration,
 ) -> (Handler, Vec<u8>) {
@@ -2410,26 +2272,21 @@ async fn paid_handler_on<R: PaidRequest>(
     (handler, nullifier)
 }
 
-/// Pay for and answer one request through `router`, as the chat handler
+/// Pay for and answer one request through `router`, as the handler
 /// does, and return the answer's status, whether its stream ended with
 /// `[DONE]`, and the credits the client holds after completing its refund:
-/// the one the stream's metadata event carried, or a refusal's.
+/// the one the stream's last event carried, or a refusal's.
 async fn paid_request(router: &EngineRouter, hold: u128) -> (u16, bool, u128) {
-    let (status, finished, credits, _) = paid_request_for(
-        router,
-        request(MODEL_A, None, true),
-        hold,
-        MAX_REQUEST_DURATION,
-    )
-    .await;
+    let (status, finished, credits, _) =
+        paid_request_for(router, request(MODEL_A, None), hold, MAX_REQUEST_DURATION).await;
     (status, finished, credits)
 }
 
 /// [`paid_request`] for `validated`, its deadline `within` of its start, with
-/// the answer's body: a refusal's error body, or a stream's metadata event.
-async fn paid_request_for<R: PaidRequest>(
+/// the answer's body: a refusal's error body, or a stream's `response.refund`.
+async fn paid_request_for(
     router: &EngineRouter,
-    validated: Validated<R>,
+    validated: ValidatedRequest,
     hold: u128,
     within: Duration,
 ) -> (u16, bool, u128, serde_json::Value) {
@@ -2522,14 +2379,14 @@ async fn a_credential_is_issued_spent_refunded_and_spent_again_async() {
         CREDITS
     );
 
-    // The fee, 1 credit a prompt token, 2 a completion token.
+    // The fee, 1 credit a prompt token, 2 an output token.
     let charge = eidola_common::pricing::REQUEST_FEE_CREDITS as u128
         + PROMPT_TOKENS as u128
-        + 2 * COMPLETION_TOKENS as u128;
+        + 2 * OUTPUT_TOKENS as u128;
     let mut balance = CREDITS;
     let mut nullifiers = Vec::new();
     for _ in 0..2 {
-        let validated = request(MODEL_A, None, true);
+        let validated = request(MODEL_A, None);
         let hold =
             crate::charge::tests::worst_case_cost(validated.request(), &catalog_model()).unwrap();
         let (spend_proof, pre_refund) = token
@@ -2566,7 +2423,7 @@ async fn a_credential_is_issued_spent_refunded_and_spent_again_async() {
 /// Await `handler`'s answer and complete its refund as the client does: the
 /// answer's status, whether its stream ended with `[DONE]`, the successor
 /// credential, and the answer's body (a refusal's error body, or a stream's
-/// metadata event).
+/// `response.refund`).
 async fn answered(
     handler: Handler,
     c: &Completion,
@@ -2592,22 +2449,20 @@ async fn answered(
         }
         let mut reader = eidola_common::stream_shape::StreamReader::new();
         reader.push(&bytes);
-        let (mut finished, mut metadata) = (false, serde_json::Value::Null);
+        let (mut finished, mut refund) = (false, serde_json::Value::Null);
         while let Some(event) = reader.next_event().unwrap() {
             match event {
                 StreamEvent::Done => finished = true,
                 StreamEvent::Json(json) => {
                     let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-                    if value["object"] == "eidola.chat.completion.metadata"
-                        || value["type"] == "response.refund"
-                    {
-                        metadata = value;
+                    if value["type"] == "response.refund" {
+                        refund = value;
                     }
                 }
                 StreamEvent::Error(_) => {}
             }
         }
-        (status, finished, metadata)
+        (status, finished, refund)
     })
     .await
     .expect("answered within the bounds");
@@ -2658,13 +2513,11 @@ async fn a_declared_prefix_refusal_is_returned_not_retried() {
         &[&other.base_url],
     ));
     let declared = |key: &str| {
-        ValidatedRequest::from_bytes(bytes::Bytes::from(request_text(
+        parsed(request_text(
             MODEL_A,
             Some(key),
-            true,
             r#","cached_prefix":{"cached_tokens":256,"new_tokens":40}"#,
-        )))
-        .unwrap()
+        ))
     };
     for (mode, expected) in [
         (Mode::PrefixMissing, kind::CACHED_PREFIX_MISSING),
@@ -2673,7 +2526,7 @@ async fn a_declared_prefix_refusal_is_returned_not_retried() {
         home.set_mode(mode);
         // More refusals than the breaker's threshold: none is a failure.
         for _ in 0..3 {
-            let before = other.chats().len();
+            let before = other.asked().len();
             match router.send_stream(&declared(&key)).await {
                 Err(ServerError::Backend {
                     status: 409,
@@ -2688,7 +2541,7 @@ async fn a_declared_prefix_refusal_is_returned_not_retried() {
                     other.is_ok()
                 ),
             }
-            assert_eq!(other.chats().len(), before, "{mode:?}: tried elsewhere");
+            assert_eq!(other.asked().len(), before, "{mode:?}: tried elsewhere");
         }
         assert!(
             upstream(&router, MODEL_A, &home.base_url).routable(),
@@ -2696,7 +2549,7 @@ async fn a_declared_prefix_refusal_is_returned_not_retried() {
         );
     }
     // What the home engine received was the declaration, as priced.
-    let sent: serde_json::Value = serde_json::from_slice(&home.chats()[0].body).unwrap();
+    let sent: serde_json::Value = serde_json::from_slice(&home.asked()[0].body).unwrap();
     assert_eq!(
         sent["cached_prefix"],
         serde_json::json!({"cached_tokens": 256, "new_tokens": 40})
@@ -2705,13 +2558,11 @@ async fn a_declared_prefix_refusal_is_returned_not_retried() {
 
 /// A request for `MODEL_A` under `key` that declares a cached prefix.
 fn declared_request(key: &str) -> ValidatedRequest {
-    ValidatedRequest::from_bytes(bytes::Bytes::from(request_text(
+    parsed(request_text(
         MODEL_A,
         Some(key),
-        true,
         r#","cached_prefix":{"cached_tokens":256,"new_tokens":40}"#,
-    )))
-    .unwrap()
+    ))
 }
 
 /// **A request that declares a cached prefix waits for its engine's
@@ -2768,8 +2619,8 @@ async fn a_declared_request_waits_for_its_engines_admission() {
         .map(|_| send(&router))
         .collect();
     tokio::time::sleep(4 * config.stream_headers_limit).await;
-    assert_eq!(home.chats().len(), waiting.len(), "each reached its engine");
-    assert!(other.chats().is_empty(), "tried elsewhere while waiting");
+    assert_eq!(home.asked().len(), waiting.len(), "each reached its engine");
+    assert!(other.asked().is_empty(), "tried elsewhere while waiting");
     assert!(
         waiting.iter().all(|w| !w.is_finished()),
         "given up on while waiting"
@@ -2782,7 +2633,7 @@ async fn a_declared_request_waits_for_its_engines_admission() {
             .unwrap();
         assert!(matches!(served, Ok(true)), "served whole by its engine");
     }
-    assert!(other.chats().is_empty());
+    assert!(other.asked().is_empty());
     let home_upstream = upstream(&router, MODEL_A, &home.base_url);
     assert!(home_upstream.routable(), "the waits counted against it");
 
@@ -2790,7 +2641,7 @@ async fn a_declared_request_waits_for_its_engines_admission() {
     // (as a failed probe opens it), and the request goes on.
     let waiting = send(&router);
     let until = std::time::Instant::now() + Duration::from_secs(10);
-    while home.chats().len() < 3 {
+    while home.asked().len() < 3 {
         assert!(
             std::time::Instant::now() < until,
             "never reached its engine"
@@ -2805,12 +2656,12 @@ async fn a_declared_request_waits_for_its_engines_admission() {
         .expect("given up on once its engine opened")
         .unwrap();
     assert!(matches!(served, Ok(true)), "served by the next engine");
-    assert_eq!(other.chats().len(), 1);
+    assert_eq!(other.asked().len(), 1);
     home.state.release.notify_waiters();
 }
 
 /// **A request that declares a cached prefix and is never admitted by its
-/// deadline is charged the request fee**, through the chat handler's own
+/// deadline is charged the request fee**, through the handler's own
 /// settlement: its engine opened nothing, so nothing of it was computed, and
 /// no other engine is tried after it.
 #[test]
@@ -2865,13 +2716,13 @@ async fn a_declared_request_not_admitted() {
     assert!(!finished);
     assert_eq!(body["error"]["type"], "timeout");
     assert_eq!(credits, CREDITS - fee, "charged the fee alone");
-    assert_eq!(home.chats().len(), 1);
-    assert!(other.chats().is_empty(), "tried elsewhere");
+    assert_eq!(home.asked().len(), 1);
+    assert!(other.asked().is_empty(), "tried elsewhere");
     home.state.release.notify_waiters();
 }
 
 /// **A paid request refused before an engine produced anything is charged
-/// the request fee and nothing more**, through the chat handler's own
+/// the request fee and nothing more**, through the handler's own
 /// settlement: each of the node's two declared-prefix refusals, relayed with
 /// its status and type; a request outside the node's subset (a declaration
 /// without a `cache_key`), refused before routing; an engine's error before
@@ -2900,9 +2751,9 @@ async fn a_refused_paid_request() {
     let model = catalog_model();
     let key = key_text(3);
     let declaration = r#","cached_prefix":{"cached_tokens":256,"new_tokens":40}"#;
-    let declared = request_text(MODEL_A, Some(&key), true, declaration);
-    let keyless = request_text(MODEL_A, None, true, declaration);
-    let plain = request_text(MODEL_A, None, true, "");
+    let declared = request_text(MODEL_A, Some(&key), declaration);
+    let keyless = request_text(MODEL_A, None, declaration);
+    let plain = request_text(MODEL_A, None, "");
     let hold_of = |text: &str| {
         crate::charge::tests::worst_case_cost(
             ValidatedRequest::from_bytes(bytes::Bytes::from(text.to_string()))
@@ -2912,7 +2763,7 @@ async fn a_refused_paid_request() {
         )
         .unwrap()
     };
-    // 256 cached at 0.25, 40 new at 1, 16 completion at 2.
+    // 256 cached at 0.25, 40 new at 1, 16 of output at 2.
     assert_eq!(hold_of(&declared), fee + 64 + 40 + 32);
 
     for (case, mode, text, status, error_type) in [
@@ -2970,7 +2821,7 @@ async fn a_refused_paid_request() {
         assert_eq!(body["error"]["type"], error_type, "{case}");
         assert_eq!(credits, CREDITS - fee, "{case}: charged the fee alone");
         if case == "outside the subset" {
-            assert!(a.chats().is_empty(), "{case}: no engine saw it");
+            assert!(a.asked().is_empty(), "{case}: no engine saw it");
         }
     }
 }
@@ -3004,11 +2855,9 @@ async fn a_client_leaves() {
         .await;
     router.probe_due().await;
     a.set_mode(Mode::Hold);
-    let hold = crate::charge::tests::worst_case_cost(
-        request(MODEL_A, None, true).request(),
-        &catalog_model(),
-    )
-    .unwrap();
+    let hold =
+        crate::charge::tests::worst_case_cost(request(MODEL_A, None).request(), &catalog_model())
+            .unwrap();
     let (handler, _, state, key_id, nullifier) = paid_handler(&router, hold).await;
     let until = std::time::Instant::now() + Duration::from_secs(10);
     // The stream opens; the engine holds its answer open.
@@ -3017,7 +2866,7 @@ async fn a_client_leaves() {
         .expect("the stream opened")
         .unwrap();
     assert_eq!(stream.status(), StatusCode::OK);
-    while a.chats().is_empty() {
+    while a.asked().is_empty() {
         assert!(
             std::time::Instant::now() < until,
             "the engine was never asked"
@@ -3106,7 +2955,7 @@ async fn a_half_open_engine_takes_one_request_however_many_arrive() {
             let key = key.clone();
             tokio::spawn(async move {
                 router
-                    .send_stream(&request(MODEL_A, Some(&key), true))
+                    .send_stream(&request(MODEL_A, Some(&key)))
                     .await
                     .unwrap()
             })
@@ -3117,12 +2966,12 @@ async fn a_half_open_engine_takes_one_request_however_many_arrive() {
         streams.push(r.await.unwrap());
     }
     assert_eq!(
-        stalled.chats().len(),
+        stalled.asked().len(),
         4,
         "each tried the stalled engine first"
     );
-    assert_eq!(recovering.chats().len(), 1, "one request at a time");
-    assert_eq!(next.chats().len(), 3, "the rest went on");
+    assert_eq!(recovering.asked().len(), 1, "one request at a time");
+    assert_eq!(next.asked().len(), 3, "the rest went on");
     let up = upstream(&router, MODEL_A, &recovering.base_url);
     assert!(!up.routable(), "its slot is taken");
 
@@ -3150,7 +2999,7 @@ async fn a_fallback_that_opened_while_the_request_waited_is_skipped() {
         let key = key.clone();
         tokio::spawn(async move {
             router
-                .send_stream(&request(MODEL_A, Some(&key), true))
+                .send_stream(&request(MODEL_A, Some(&key)))
                 .await
                 .map(|_| ())
         })
@@ -3158,14 +3007,14 @@ async fn a_fallback_that_opened_while_the_request_waited_is_skipped() {
     // Trip the fallback as soon as the request is waiting on the first
     // engine, well inside the headers limit that moves it on.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while stalled.chats().is_empty() {
+    while stalled.asked().is_empty() {
         assert!(
             std::time::Instant::now() < deadline,
             "the request never reached the first engine"
         );
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    assert_eq!(stalled.chats().len(), 1, "waiting on the first engine");
+    assert_eq!(stalled.asked().len(), 1, "waiting on the first engine");
     upstream(&router, MODEL_A, &fallback.base_url)
         .breaker()
         .trip(Instant::now(), &fast_config().breaker);
@@ -3174,8 +3023,8 @@ async fn a_fallback_that_opened_while_the_request_waited_is_skipped() {
         matches!(outcome, Err(ServerError::ServiceUnavailable(_))),
         "no engine took it"
     );
-    assert_eq!(fallback.chats().len(), 0, "the opened engine was skipped");
-    assert_eq!(last.chats().len(), 1, "the one after it was still tried");
+    assert_eq!(fallback.asked().len(), 0, "the opened engine was skipped");
+    assert_eq!(last.asked().len(), 1, "the one after it was still tried");
     stalled.state.release.notify_waiters();
     last.state.release.notify_waiters();
 }
@@ -3192,15 +3041,10 @@ async fn an_upstream_that_admits_nothing_is_not_an_attempt() {
     let pending = {
         let router = router.clone();
         let key = key.clone();
-        tokio::spawn(async move {
-            router
-                .send(&request(MODEL_A, Some(&key), true))
-                .await
-                .map(|_| ())
-        })
+        tokio::spawn(async move { router.send(&request(MODEL_A, Some(&key))).await.map(|_| ()) })
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while stalled.chats().is_empty() {
+    while stalled.asked().is_empty() {
         assert!(
             std::time::Instant::now() < deadline,
             "the request never reached the first engine"
@@ -3214,24 +3058,24 @@ async fn an_upstream_that_admits_nothing_is_not_an_attempt() {
         pending.await.unwrap().is_ok(),
         "served by the engine after the opened one"
     );
-    assert_eq!(opened.chats().len(), 0, "the opened engine was passed over");
-    assert_eq!(healthy.chats().len(), 1, "the healthy engine served it");
+    assert_eq!(opened.asked().len(), 0, "the opened engine was passed over");
+    assert_eq!(healthy.asked().len(), 1, "the healthy engine served it");
     stalled.state.release.notify_waiters();
 
     // Two engines that never answer take both attempts.
     let ([first, second, third], router, key) = ranked_behind_a_stall(2).await;
     second.set_mode(Mode::Stall);
     let outcome = router
-        .send_stream(&request(MODEL_A, Some(&key), true))
+        .send_stream(&request(MODEL_A, Some(&key)))
         .await
         .map(|_| ());
     assert!(
         matches!(outcome, Err(ServerError::ServiceUnavailable(_))),
         "no engine took it"
     );
-    assert_eq!(first.chats().len(), 1);
-    assert_eq!(second.chats().len(), 1);
-    assert_eq!(third.chats().len(), 0, "past the attempts allowed");
+    assert_eq!(first.asked().len(), 1);
+    assert_eq!(second.asked().len(), 1);
+    assert_eq!(third.asked().len(), 0, "past the attempts allowed");
     first.state.release.notify_waiters();
     second.state.release.notify_waiters();
 }
@@ -3252,7 +3096,7 @@ async fn the_probe_reads_a_nodes_instance_and_decides_nothing_by_it() {
 
     // None: verified and taking traffic.
     router.probe_due().await;
-    assert!(router.send(&request(MODEL_A, None, true)).await.is_ok());
+    assert!(router.send(&request(MODEL_A, None)).await.is_ok());
     assert_eq!(instance(&router), None);
 
     for (answer, read) in [
@@ -3266,7 +3110,7 @@ async fn the_probe_reads_a_nodes_instance_and_decides_nothing_by_it() {
         a.set_instance(answer);
         router.probe_due().await;
         assert_eq!(instance(&router).as_deref(), read);
-        assert!(router.send(&request(MODEL_A, None, true)).await.is_ok());
+        assert!(router.send(&request(MODEL_A, None)).await.is_ok());
     }
 }
 
@@ -3368,16 +3212,13 @@ async fn local_cpu_wiring_attests_and_checks_the_catalog_weights() {
     for e in &all[1..] {
         assert!(!upstream(&router, pinned.id(), &e.base_url).routable());
     }
-    router
-        .send(&request(pinned.id(), None, true))
-        .await
-        .unwrap();
+    router.send(&request(pinned.id(), None)).await.unwrap();
     assert_eq!(
-        good.chats()[0].weights.as_deref(),
+        good.asked()[0].weights.as_deref(),
         Some(pinned.weights().sha256)
     );
     for e in &all[1..] {
-        assert!(e.chats().is_empty());
+        assert!(e.asked().is_empty());
     }
 
     let production = EngineModel::compiled().unwrap();
@@ -3387,12 +3228,7 @@ async fn local_cpu_wiring_attests_and_checks_the_catalog_weights() {
     }
     let router = router_for(&all, production);
     router.apply_placement(&rows).await;
-    assert!(
-        router
-            .send(&request(pinned.id(), None, true))
-            .await
-            .is_err()
-    );
+    assert!(router.send(&request(pinned.id(), None)).await.is_err());
 }
 
 /// **A shutdown ends the paid requests it still serves and settles each as
@@ -3462,7 +3298,7 @@ async fn a_shutdown_ends_and_settles() {
         e.set_mode(mode);
         (e, router)
     };
-    let plain = || request(MODEL_A, None, true);
+    let plain = || request(MODEL_A, None);
     let plain_hold =
         crate::charge::tests::worst_case_cost(plain().request(), &catalog_model()).unwrap();
 
@@ -3477,7 +3313,7 @@ async fn a_shutdown_ends_and_settles() {
         drained(&router, plain(), plain_hold, Duration::from_millis(500)).await;
     assert_eq!(status, 200);
     assert!(!finished, "an ended stream is no finished answer");
-    assert_eq!(body["object"], "eidola.chat.completion.metadata");
+    assert_eq!(body["type"], "response.refund");
     assert_eq!(credits, at_deadline, "charged as at its deadline");
     assert_eq!(unsettled, 0);
     a.state.release.notify_waiters();
@@ -3504,7 +3340,7 @@ async fn a_shutdown_ends_and_settles() {
     assert_eq!(body["error"]["type"], "service_unavailable");
     assert_eq!(credits, CREDITS - fee, "charged the fee alone");
     assert_eq!(unsettled, 0);
-    assert!(c.chats().is_empty(), "no engine was asked");
+    assert!(c.asked().is_empty(), "no engine was asked");
 }
 
 /// What `GET /v1/models` on `state` says of the model `sha256`, with the
@@ -3585,15 +3421,13 @@ async fn the_model_listing_follows_placement_and_engine_health() {
     router.probe_due().await;
     assert!(!upstream(&router, sha256, &engines[0].base_url).routable());
     assert_eq!(listed_availability(&state, sha256).await, "available");
-    router.send(&request(sha256, None, true)).await.unwrap();
+    router.send(&request(sha256, None)).await.unwrap();
 
     // Neither takes traffic: unavailable, and a request is refused.
     engines[1].state.healthy.store(false, Ordering::Relaxed);
     router.probe_due().await;
     assert_eq!(listed_availability(&state, sha256).await, "unavailable");
-    assert!(is_unavailable(
-        &router.send(&request(sha256, None, true)).await
-    ));
+    assert!(is_unavailable(&router.send(&request(sha256, None)).await));
 
     // Recovery: once its backoff has passed, a passing probe lets one back
     // in (half-open), and the model is available again.

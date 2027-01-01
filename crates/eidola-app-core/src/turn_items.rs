@@ -29,27 +29,7 @@ impl Wire {
     pub(crate) const fn path(self) -> &'static str {
         match self {
             Wire::Chat => "/v1/chat/completions",
-            Wire::Items => "/v1/responses",
-        }
-    }
-
-    /// The API Eidola's own engines are asked through: items once every engine
-    /// this build may be answered by has to serve them. The gateway refuses the
-    /// route by the same list until then.
-    pub(crate) fn of_eidola() -> Self {
-        if eidola_common::engine_deployment::NODE_ROUTES.contains(&Wire::Items.path()) {
-            Wire::Items
-        } else {
-            Wire::Chat
-        }
-    }
-
-    /// The API a recorded request body was written for.
-    pub(crate) fn of_body(body: &Value) -> Self {
-        if body.get("input").is_some() {
-            Wire::Items
-        } else {
-            Wire::Chat
+            Wire::Items => items::ROUTE,
         }
     }
 }
@@ -368,49 +348,6 @@ pub(crate) fn check_chat(items: &[Item]) -> Result<(), AppError> {
     Ok(())
 }
 
-/// A recorded chat request's `messages` as items, or `None` where they say
-/// something the items do not: writing the items as messages again must give
-/// exactly these.
-pub(crate) fn from_chat(messages: &[Value]) -> Option<Vec<Item>> {
-    let mut items = Vec::new();
-    for m in messages {
-        let text = |member: &str| m.get(member).and_then(Value::as_str);
-        match text("role")? {
-            "system" => items.push(message(Role::System, text("content")?)),
-            "user" => items.push(message(Role::User, text("content")?)),
-            "tool" => items.push(call_output(text("tool_call_id")?, text("content")?)),
-            "assistant" => {
-                let calls = m.get("tool_calls").and_then(Value::as_array);
-                if let Some(reasoning) = text("reasoning_content") {
-                    items.push(Item::Reasoning {
-                        content: reasoning.to_string(),
-                        status: None,
-                        tokens: None,
-                    });
-                }
-                if let Some(content) = text("content") {
-                    items.push(match calls {
-                        Some(_) => message(Role::Assistant, content),
-                        None => own_post(content),
-                    });
-                }
-                for call in calls.into_iter().flatten() {
-                    let function = call.get("function")?;
-                    items.push(Item::FunctionCall {
-                        call_id: call.get("id")?.as_str()?.to_string(),
-                        name: function.get("name")?.as_str()?.to_string(),
-                        arguments: function.get("arguments")?.as_str()?.to_string(),
-                        namespace: None,
-                        tokens: None,
-                    });
-                }
-            }
-            _ => return None,
-        }
-    }
-    (chat_messages(&items, &BTreeMap::new()) == messages).then_some(items)
-}
-
 /// The whole answer a chat completion's `reasoning`, `content` and `calls`
 /// come to, continuing `begun` where the request continued an answer.
 pub(crate) fn chat_answer(
@@ -618,32 +555,6 @@ mod tests {
         assert!(check_chat(&cut).is_ok());
         set_incomplete(&mut cut, true);
         assert!(refused(&cut).contains("input[1].status"));
-    }
-
-    #[test]
-    fn recorded_messages_are_items_only_where_they_convert_back() {
-        let messages = [
-            json!({"role": "system", "content": "s"}),
-            json!({"role": "user", "content": "u"}),
-            json!({"role": "assistant", "content": "a"}),
-            json!({"role": "assistant", "content": null, "tool_calls": [
-                {"id": "c", "type": "function", "function": {"name": "n", "arguments": "{}"}}]}),
-            json!({"role": "tool", "tool_call_id": "c", "content": "o"}),
-        ];
-        let items = from_chat(&messages).unwrap();
-        assert_eq!(chat_messages(&items, &BTreeMap::new()), messages);
-        for other in [
-            json!({"role": "user", "content": [{"type": "text", "text": "parts"}]}),
-            json!({"role": "user", "content": "u", "name": "someone"}),
-            json!({"role": "developer", "content": "d"}),
-            json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c", "index": 0,
-                "type": "function", "function": {"name": "n", "arguments": "{}"}}]}),
-        ] {
-            assert!(
-                from_chat(&[messages[1].clone(), other.clone()]).is_none(),
-                "{other}"
-            );
-        }
     }
 
     #[test]

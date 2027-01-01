@@ -34,7 +34,7 @@ fn served(model: &LoadedModel) -> (Arc<Qwen4Model>, Arc<Qwen4Tokenizer>) {
 fn prompt(messages: &Value, tools: Option<&Value>) -> qwen4::Qwen4Prompt {
     let input = ChatInput::from_json(
         &messages.to_string(),
-        tools.map(|t| t.to_string()).as_deref(),
+        tools.map(common::shown_tools_text).as_deref(),
     )
     .unwrap();
     qwen4::encode(&input, &qwen4_options(None).unwrap()).unwrap()
@@ -173,10 +173,10 @@ async fn every_prompt_thinks_at_the_encoders_defaults() {
     assert!(text.ends_with("<|im_start|>assistant\n<think>"), "{text:?}");
 
     let node = QWEN4.start(&[]).await;
-    let (status, v) = node.chat_json(&QWEN4.body(messages.clone(), 2)).await;
+    let (status, v) = node.answered(&QWEN4.body(messages.clone(), 2)).await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(
-        usage(&v, "prompt_tokens"),
+        usage(&v, "input_tokens"),
         prompt_tokens(&messages, None).len() as u64
     );
 }
@@ -209,11 +209,7 @@ fn a_new_turns_prompt_begins_with_the_last_ones() {
 fn past_answers_are_the_requests_generated_spans() {
     let model = QWEN4.loaded();
     let spans = |messages: &Value| {
-        let mut body = QWEN4.body(messages.clone(), 4);
-        body["stream"] = json!(true);
-        body["stream_options"] = json!({"include_usage": true});
-        let body = body.to_string();
-        let valid = eidola_server_engine::api::parse_request(body.as_bytes(), QWEN4.id).unwrap();
+        let valid = common::read_request(&QWEN4.body(messages.clone(), 4));
         eidola_server_engine::pipeline::prepare(
             &model,
             &eidola_engine::secret::SaltDeriver::new(),
@@ -273,9 +269,9 @@ async fn a_tool_round_renders_and_calls_come_back_as_tool_calls() {
     let expected = prompt_tokens(&messages, Some(&tools()));
     let mut b = QWEN4.body(messages, 4);
     b["tools"] = tools();
-    let (status, v) = node.chat_json(&b).await;
+    let (status, v) = node.answered(&b).await;
     assert_eq!(status, 200, "{v}");
-    assert_eq!(usage(&v, "prompt_tokens"), expected.len() as u64);
+    assert_eq!(usage(&v, "input_tokens"), expected.len() as u64);
 
     let text = "reason</think>summary<tool_call>\n<function=lookup>\n\
                 <parameter=query>\nvalue\n</parameter>\n<parameter=limit>\n2\n</parameter>\n\

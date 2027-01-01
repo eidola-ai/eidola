@@ -50,7 +50,7 @@ eidola-schema = { path = "../eidola-schema" }
 anonymous-credits = { path = "../anonymous-credits" }
 # A junk proof: a valid one with a response scalar changed.
 ciborium = "0.2"
-eidola-common = { path = "../eidola-common", features = ["spend-credentials", "catalog"] }
+eidola-common = { path = "../eidola-common", features = ["items", "catalog"] }
 
 # The mock engine node's attestation, as the gateway's own router tests serve it.
 tinfoil-shim-mock = { path = "../tinfoil-shim-mock" }

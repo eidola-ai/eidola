@@ -12,7 +12,7 @@ use common::{DEEPSEEK, DevModel, MIMO, QWEN, QWEN4, QWEN35, TestNode};
 use eidola_common::items::Phase;
 use eidola_common::items::events::{Event, IncompleteReason, StartedItem, Status, Usage};
 use eidola_common::prompt_rules::PromptFormat;
-use eidola_engine::engine::SchedulerConfig;
+use eidola_engine::engine::{FinishReason as Finish, SchedulerConfig};
 use eidola_engine::executor::{Executor, ExecutorError, StepInput, StepOutput};
 use eidola_engine::mock::{Geometry, MockConfig, MockExecutor, mimo_like_spec};
 use eidola_engine::secret::SaltDeriver;
@@ -22,6 +22,7 @@ use eidola_server_engine::auth::CallerTokens;
 use eidola_server_engine::drain::{Drain, DrainConfig};
 use eidola_server_engine::http::{self, AppState};
 use eidola_server_engine::model::{Codec, LoadedModel};
+use eidola_server_engine::pipeline::Decoder;
 use eidola_server_engine::worker::{self, Admission};
 use eidola_server_engine::{items, pipeline, telemetry};
 use serde_json::{Value, json};
@@ -68,6 +69,7 @@ struct Node {
     node: TestNode,
     script: Script,
     drain: Arc<Drain>,
+    window: u32,
 }
 
 /// A node over `dev`'s pipeline and a scripted model, `step` a step, with `checks` slots
@@ -158,6 +160,7 @@ async fn scripted_with(
         node,
         script,
         drain,
+        window,
     }
 }
 
@@ -345,6 +348,13 @@ fn ordinary(model: &LoadedModel, bytes: &[u8]) -> u32 {
     .unwrap()
 }
 
+fn eos_of(model: &LoadedModel) -> Vec<u32> {
+    match model.codec() {
+        Codec::Text { tokenizer, .. } => tokenizer.eos_token_ids().to_vec(),
+        Codec::Qwen4(tokenizer) => tokenizer.eos_token_ids().to_vec(),
+    }
+}
+
 const REASONING: &str = "The café wants a forecast, naïvely put.";
 const CONTENT: &str = "Let me look — über quickly.";
 
@@ -372,10 +382,7 @@ fn said(model: &LoadedModel, asked: &Value, answer: &[Value]) -> Vec<u32> {
     });
     let whole = prompt(model, &whole);
     let turn = whole.strip_prefix(&before[..]).expect("the turn is kept");
-    let eos = match model.codec() {
-        Codec::Text { tokenizer, .. } => tokenizer.eos_token_ids().to_vec(),
-        Codec::Qwen4(tokenizer) => tokenizer.eos_token_ids().to_vec(),
-    };
+    let eos = eos_of(model);
     let end = turn.iter().position(|id| eos.contains(id)).unwrap();
     turn[..=end].to_vec()
 }
@@ -670,58 +677,6 @@ async fn a_continued_item_is_the_first_output_item() {
     }
 }
 
-/// `asked`, whose input is one user's message and an answer to continue if there is one,
-/// as the chat route is asked it.
-fn as_chat(asked: &Value) -> Value {
-    let mut chat = json!({
-        "model": asked["model"],
-        "messages": [{"role": "user", "content": asked["input"][0]["content"]}],
-        "temperature": 0.0,
-        "reasoning_effort": asked["reasoning_effort"],
-    });
-    // In the order asked: another is another prompt, and may be longer.
-    let members = asked["tools"][0].as_object().unwrap().iter();
-    let function: serde_json::Map<String, Value> = members
-        .filter(|(name, _)| *name != "type")
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect();
-    chat["tools"] = json!([{"type": "function", "function": function}]);
-    for (name, chat_name) in [
-        ("max_output_tokens", "max_completion_tokens"),
-        ("stop", "stop"),
-    ] {
-        if let Some(value) = asked.get(name) {
-            chat[chat_name] = value.clone();
-        }
-    }
-    let answered = &asked["input"].as_array().unwrap()[1..];
-    if let Some(last) = answered.last() {
-        let field = |item: &Value| match item["type"].as_str() {
-            Some("reasoning") => "reasoning_content",
-            _ => "content",
-        };
-        let mut message = json!({"role": "assistant"});
-        for item in answered {
-            message[field(item)] = item["content"].clone();
-        }
-        chat["messages"].as_array_mut().unwrap().push(message);
-        chat["continue_final_message"] = field(last).into();
-        chat["add_generation_prompt"] = false.into();
-    }
-    chat
-}
-
-/// The length of the prompt the chat route is asked `chat` with.
-fn chat_prompt_len(model: &LoadedModel, chat: &Value) -> usize {
-    let mut chat = chat.clone();
-    chat["stream"] = true.into();
-    chat["stream_options"] = json!({"include_usage": true});
-    let request =
-        eidola_server_engine::api::parse_request(chat.to_string().as_bytes(), &body_model(&chat));
-    let prepared = pipeline::prepare(model, &SaltDeriver::new(), 1 << 20, 1, request.unwrap());
-    prepared.unwrap().request.prompt.len()
-}
-
 /// The request that continues `answer`, sent back as its text alone.
 fn continuing(asked: &Value, answer: &Answer) -> Value {
     let mut next = asked.clone();
@@ -751,25 +706,44 @@ fn read_as(model: &LoadedModel, ids: &[u32]) -> Vec<(Vec<u8>, bool)> {
 }
 
 impl Node {
-    /// What the chat route says of whether `ids`, its answer to `asked`, continue.
-    async fn chat_continuable(&self, ids: &[u32], asked: &Value) -> Option<bool> {
-        *self.script.lock().unwrap() = ids.to_vec();
-        let (status, chat) = self.node.chat_json(&as_chat(asked)).await;
-        assert_eq!(status, 200, "{chat}");
-        let verdict = chat["choices"][0].get("continuable");
-        verdict.map(|v| v.as_bool().unwrap())
+    /// What the node's decoder says of whether `ids`, of which an answer to `asked` is
+    /// the first `generated`, continue: run here, on the same prompt and window.
+    fn decoder_verdict(
+        &self,
+        model: &Arc<LoadedModel>,
+        ids: &[u32],
+        generated: u32,
+        asked: &Value,
+    ) -> Option<bool> {
+        let (request, _) =
+            items::parse_request(asked.to_string().as_bytes(), &body_model(asked)).unwrap();
+        let prepared =
+            pipeline::prepare(model, &SaltDeriver::new(), self.window, 1, request).unwrap();
+        let (bound, limit) = (prepared.window_bound, prepared.request.max_tokens);
+        let mut decoder = Decoder::new(model.clone(), prepared.output, prepared.stop, "c".into())
+            .window_bound(bound);
+        let (last, before) = ids[..generated as usize].split_last().unwrap();
+        for id in before {
+            let step = decoder.push(&[*id], None).unwrap();
+            assert!(step.finish.is_none(), "the answer went on");
+        }
+        let finish = match generated == limit {
+            _ if eos_of(model).contains(last) => Finish::Stop,
+            true => Finish::Length,
+            false => Finish::KvExhausted,
+        };
+        let step = decoder.push(&[*last], Some(finish)).unwrap();
+        assert!(step.finish.is_some());
+        step.continuable
     }
 
-    /// The answer `ids` are to `asked`, held to the chat route's verdict on the same ids;
+    /// The answer `ids` are to `asked`, held to the decoder's verdict on the same ids;
     /// and where it is said to continue, sent back it is the text and the added tokens
     /// the model generated.
-    async fn agrees(&self, model: &LoadedModel, ids: &[u32], asked: &Value) -> Answer {
-        // Prompts of one length leave one room: what either answer runs out of.
-        let room = prompt(model, asked).len();
-        assert_eq!(chat_prompt_len(model, &as_chat(asked)), room, "{asked}");
+    async fn agrees(&self, model: &Arc<LoadedModel>, ids: &[u32], asked: &Value) -> Answer {
         let answer = self.says(ids, asked).await;
-        let chat = self.chat_continuable(ids, asked).await;
-        assert_eq!(answer.continuable, chat, "{asked}: {answer:?}");
+        let verdict = self.decoder_verdict(model, ids, answer.usage.output_tokens, asked);
+        assert_eq!(answer.continuable, verdict, "{asked}: {answer:?}");
         if answer.continuable == Some(true) {
             let generated = &ids[..answer.usage.output_tokens as usize];
             let held = [prompt(model, asked), generated.to_vec()].concat();
@@ -785,12 +759,12 @@ fn spelled(model: &LoadedModel, text: &str) -> Vec<u32> {
     text.bytes().map(|b| ordinary(model, &[b])).collect()
 }
 
-/// **Whether an answer continues is what the chat route says of the same tokens**, in
+/// **Whether an answer continues is what the decoder says of the same tokens**, in
 /// every format and at every ending: cut after each token of a whole turn, sampled as
 /// its text encodes and not; inside a tag or a stop sequence, held back until the cut;
 /// ended by the model or by a stop sequence; and out of the window or of KV memory.
 #[tokio::test(flavor = "multi_thread")]
-async fn whether_an_answer_continues_is_the_chat_routes() {
+async fn whether_an_answer_continues_is_the_decoders_verdict() {
     futures_util::future::join_all(MODELS.map(|dev| async move {
         let model = dev.loaded();
         let node = scripted(dev, Duration::from_micros(300), 1).await;
@@ -881,7 +855,7 @@ async fn whether_an_answer_continues_is_the_chat_routes() {
 }
 
 /// **An answer a stopping node cuts off can be continued, on another**: it is never
-/// checked, so it has no `replay`, and says it continues wherever the chat route would of
+/// checked, so it has no `replay`, and says it continues wherever the decoder would of
 /// the same tokens. Its request named no limit, so what the drain leaves is room.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_the_drain_cuts_continues_elsewhere() {
@@ -918,8 +892,8 @@ async fn an_answer_the_drain_cuts_continues_elsewhere() {
         let other = scripted(dev, step / 10, 1).await;
         let mut limited = asked.clone();
         limited["max_output_tokens"] = generated.into();
-        let chat = other.chat_continuable(&ids, &limited).await;
-        assert_eq!(cut.continuable, chat, "{}", dev.id);
+        let verdict = other.decoder_verdict(&model, &ids, cut.usage.output_tokens, &limited);
+        assert_eq!(cut.continuable, verdict, "{}", dev.id);
         let continues = model.codec().format().continues_messages();
         assert_eq!(cut.continuable, Some(continues), "{}", dev.id);
         if !continues {
@@ -1033,8 +1007,8 @@ async fn a_check_that_gets_no_turn_holds_nothing_and_ends() {
     let open = node.node.respond(&asked).send().await.unwrap();
     let left = |s: &worker::Stats| s.finished == 1 && s.in_engine == 0;
     node.node.wait_for(Duration::from_millis(900), left).await;
-    let other = json!({"model": MIMO.id, "messages": [{"role": "user", "content": "Hi"}], "max_completion_tokens": 3});
-    let (status, _) = node.node.chat_json(&other).await;
+    let other = json!({"model": MIMO.id, "messages": [{"role": "user", "content": "Hi"}], "max_output_tokens": 3});
+    let (status, _) = node.node.answered(&other).await;
     assert_eq!(status, 200);
     let during = start.elapsed();
 
@@ -1140,37 +1114,8 @@ async fn a_draining_node_checks_nothing() {
     stopping.abort();
 }
 
-/// The dev model's own answer, a random one, is the chat route's: the same text, counts
-/// and ending.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_answer_is_the_chat_routes() {
-    for dev in MODELS {
-        let node = dev.start(&[]).await;
-        for (text, limit) in [("Hello there", 16), ("And what of the sea?", 5)] {
-            let chat = dev.user(text, limit);
-            let (status, chat) = node.chat_json(&chat).await;
-            assert_eq!(status, 200, "{chat}");
-            let body = json!({"model": dev.id, "input": [message("user", text)], "max_output_tokens": limit, "temperature": 0.0});
-            let answer = Answer::read(node.answer(&body).await);
-            let of = |kind: &str| -> String {
-                let items = answer.items.iter().filter(|i| i["type"] == kind);
-                items.map(|i| i["content"].as_str().unwrap()).collect()
-            };
-            let message = &chat["choices"][0]["message"];
-            let chat_text = |name: &str| message[name].as_str().unwrap_or("").to_string();
-            assert_eq!(of("message"), chat_text("content"));
-            assert_eq!(of("reasoning"), chat_text("reasoning_content"));
-            let usage = &chat["usage"];
-            assert_eq!(usage["prompt_tokens"], answer.usage.input_tokens);
-            assert_eq!(usage["completion_tokens"], answer.usage.output_tokens);
-            let ended = chat["choices"][0]["finish_reason"] != "length";
-            assert_eq!(answer.status == Status::Completed, ended);
-        }
-    }
-}
-
-/// A node is not paid: a request that still has its credentials is refused, as is one in
-/// the chat route's shape, and neither reaches the engine.
+/// A node is not paid: a request that still has its credentials is refused, as is one of
+/// messages, and neither reaches the engine.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_is_not_an_items_request_is_refused() {
     let node = MIMO.start(&[]).await;
@@ -1194,7 +1139,10 @@ async fn what_is_not_an_items_request_is_refused() {
             "max_completion_tokens",
         ),
         (with("max_output_tokens", json!(0)), "max_output_tokens"),
-        (MIMO.user("Hi", 3), "unknown field"),
+        (
+            json!({"model": MIMO.id, "messages": [{"role": "user", "content": "Hi"}]}),
+            "unknown field",
+        ),
     ] {
         let response = node.respond(&body).send().await.unwrap();
         let status = response.status().as_u16();

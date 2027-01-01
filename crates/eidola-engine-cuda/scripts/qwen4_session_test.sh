@@ -400,8 +400,7 @@ rc, s, _ = run_check(d12, ["--hybrid", "on", "--dn-overlap", "on", "--prompts", 
 assert rc != 0 and any("complete_requests=None" in f for f in s["failures"]), (rc, s)
 PY
 
-# The node check's client: it asks for the stream with its usage (the only answer the node
-# gives) and joins it back, padding and all; an error event or a cut stream is a failure.
+# The node check's client: it asks for items and joins the stream back, padding and all; an error event or a cut stream is a failure.
 cat > "$T/stream.py" <<'EOF'
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -415,18 +414,21 @@ def chat(reply):
     sent.clear()
     sent["reply"] = reply
     return q.Node("http://n", "t", "w", "m").chat("hi", 8)
-ok = (b'data: {"choices":[{"delta":{"reasoning_content":"thi"},"finish_reason":null}]}\n\n'
-      b':      \n\ndata: {"choices":[{"delta":{"reasoning_content":"nk"},"finish_reason":null}]}  \n\n'
-      b'data: {"choices":[{"delta":{"content":"Paris"},"finish_reason":"stop"}]}\n\n'
-      b'data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3}}\n\n'
+ok = (b'data: {"type":"item.started","index":0,"item":{"type":"reasoning"}}\n\n'
+      b'data: {"type":"item.delta","index":0,"delta":"thi"}\n\n'
+      b':      \n\ndata: {"type":"item.delta","index":0,"delta":"nk"}  \n\n'
+      b'data: {"type":"item.started","index":1,"item":{"type":"message"}}\n\n'
+      b'data: {"type":"item.delta","index":1,"delta":"Paris"}\n\n'
+      b'data: {"type":"response.done","status":"completed","usage":{"input_tokens":5,"output_tokens":3}}\n\n'
       b'data: [DONE]\n\n\n\n')
 r = chat(ok)
-assert sent["stream"] is True and sent["stream_options"] == {"include_usage": True}, sent
-assert (r["status"], r["reasoning"], r["content"], r["finish"]) == (200, "think", "Paris", "stop"), r
+assert sent["input"] == [{"type": "message", "role": "user", "content": "hi"}] and sent["max_output_tokens"] == 8, sent
+assert (r["status"], r["reasoning"], r["content"], r["finish"]) == (200, "think", "Paris", "completed"), r
 assert (r["prompt_tokens"], r["completion_tokens"]) == (5, 3), r
-r = chat(b'data: {"choices":[{"delta":{"content":"P"}}]}\n\nevent: error\ndata: {"error":{"type":"x"}}\n\n')
+begun = b'data: {"type":"item.started","index":0,"item":{"type":"message"}}\n\n'
+r = chat(begun + b'event: error\ndata: {"error":{"type":"x"}}\n\n')
 assert r["status"] is None and r["error"] == {"error": {"type": "x"}}, r
-r = chat(b'data: {"choices":[{"delta":{"content":"P"}}]}\n\n')
+r = chat(begun)
 assert r["status"] is None and "without [DONE]" in r["error"]["error"]["message"], r
 print("stream ok")
 EOF

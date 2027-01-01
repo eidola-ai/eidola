@@ -11,9 +11,6 @@ publish.workspace = true
 license = "AGPL-3.0-only"
 
 [features]
-# Test-only bridge for app-core's chat harness to exercise this crate's strict
-# request deserialization. It exposes no runtime behavior or test bypass.
-test-support = []
 # Only the local_gateway example invokes this wiring. The production binary
 # never reads development roots or changes its engine policy, even with it on.
 local-dev = []
@@ -82,7 +79,7 @@ sha2 = { version = "0.11", features = ["zeroize"] }
 # Shared client/server contract logic (pricing formula; `spend-credentials`: the
 # one spelling of a request's `credentials` member, and the ACT parameter `L`;
 # `issuance-authorization`: the account service's issuance authorization)
-eidola-common = { path = "../eidola-common", features = ["spend-credentials", "issuance-authorization", "chat-request", "openapi"] }
+eidola-common = { path = "../eidola-common", features = ["spend-credentials", "issuance-authorization", "items", "openapi"] }
 
 # Attestation verification of the engine deployments, on every handshake
 tinfoil-verifier = { path = "../tinfoil-verifier" }

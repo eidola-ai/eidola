@@ -13,9 +13,8 @@
 //!
 //! and a body in the node's strict request subset: the client's body as sent
 //! (kept with its strict parse in a [`ValidatedRequest`], because the node
-//! renders the prompt from the original bytes), with the gateway's
-//! `stream_options` and the client's `cache_key` written over it
-//! ([`engine_request_body`]). Only this module writes the key: the request
+//! renders the prompt from the original bytes), with what the gateway decides
+//! and the client's `cache_key` written over it ([`engine_request_body`]). Only this module writes the key: the request
 //! type does not serialize it.
 //!
 //! Which node serves a model, and the attested client that reaches it, are
@@ -26,10 +25,9 @@ use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use zeroize::{Zeroize, Zeroizing};
 
 pub use eidola_common::engine_protocol::WEIGHTS_HEADER;
+use eidola_common::items::Request;
 
 use super::PinnedModel;
-use crate::request::PaidRequest;
-use crate::types::ChatCompletionRequest;
 
 /// The bearer token the gateway presents to every node. Secret: held only in
 /// a scrubbed-on-drop buffer, printed redacted.
@@ -81,24 +79,18 @@ pub fn engine_request_headers(token: &EngineToken, model: &PinnedModel) -> Heade
 /// was parsed from.
 ///
 /// The node renders its prompt from the body as sent, through an
-/// order-preserving parser: object key order inside `messages` (or `input`) and `tools`
-/// reaches the chat template (a tool schema's property order is part of the
-/// prompt), and the gateway's parse (`serde_json`'s sorted maps) does not keep
-/// it. So a request bound for a node keeps its bytes, and the only
-/// constructor parses exactly those bytes, so the two cannot disagree.
+/// order-preserving parser: object key order inside `tools` reaches the
+/// prompt (a tool schema's property order is part of it), and the gateway's
+/// parse (`serde_json`'s sorted maps) does not keep it. So a request bound
+/// for a node keeps its bytes, and the only constructor parses exactly those
+/// bytes, so the two cannot disagree.
 #[derive(Clone)]
-pub struct Validated<R> {
+pub struct ValidatedRequest {
     raw: bytes::Bytes,
-    parsed: R,
+    parsed: Request,
 }
 
-/// A chat completion request.
-pub type ValidatedRequest = Validated<ChatCompletionRequest>;
-
-/// A request for an answer to a list of items.
-pub type ValidatedItems = Validated<eidola_common::items::Request>;
-
-impl<R: PaidRequest> Validated<R> {
+impl ValidatedRequest {
     /// Parse `raw` with the gateway's strict request type, keeping `raw`.
     pub fn from_bytes(raw: bytes::Bytes) -> Result<Self, serde_json::Error> {
         let parsed = serde_json::from_slice(&raw)?;
@@ -106,7 +98,7 @@ impl<R: PaidRequest> Validated<R> {
     }
 
     /// The strict parse.
-    pub fn request(&self) -> &R {
+    pub fn request(&self) -> &Request {
         &self.parsed
     }
 
@@ -115,17 +107,12 @@ impl<R: PaidRequest> Validated<R> {
         &self.raw
     }
 
-    /// The strict parse, to lend its members ([`crate::engine_router::subset::check_prompt`]).
-    pub(crate) fn request_mut(&mut self) -> &mut R {
-        &mut self.parsed
-    }
-
     /// Name the model by the weights hash its reference resolved to
     /// (`Catalog::resolve`): from here on the request, and the body the node
     /// receives ([`engine_request_body`]), carry the hash and never the
     /// client's tag.
     pub fn resolve_model(&mut self, sha256: &str) {
-        self.parsed.set_model(sha256.to_owned());
+        self.parsed.model = sha256.to_owned();
     }
 
     /// Ask for `ceiling` tokens of output when the request names no limit:
@@ -133,12 +120,11 @@ impl<R: PaidRequest> Validated<R> {
     /// the node is asked for are one number. A request that names a limit,
     /// and a `None` ceiling, leave the request as it is. The body the node
     /// receives carries the value ([`engine_request_body`]).
-    pub fn default_completion_ceiling(&mut self, ceiling: Option<u64>) {
-        if self.parsed.ceiling().is_none()
+    pub fn default_ceiling(&mut self, ceiling: Option<u64>) {
+        if self.parsed.max_output_tokens.is_none()
             && let Some(ceiling) = ceiling
         {
-            self.parsed
-                .set_ceiling(u32::try_from(ceiling).unwrap_or(u32::MAX));
+            self.parsed.max_output_tokens = Some(u32::try_from(ceiling).unwrap_or(u32::MAX));
         }
     }
 }
@@ -146,10 +132,9 @@ impl<R: PaidRequest> Validated<R> {
 /// The body of a request to a node.
 ///
 /// **What is forwarded is what was priced.** The pricing contract
-/// (`eidola_common::prompt_charge` and `eidola_common::items::prompt_tokens`,
-/// computed identically by the client and by the gateway over the parsed
-/// request) measures tool schemas and tool calls
-/// as their compact `serde_json` serialization. Forwarding the client's raw
+/// (`eidola_common::items::prompt_tokens`, computed identically by the client
+/// and by the gateway over the parsed request) measures a tool schema as its
+/// compact `serde_json` serialization. Forwarding the client's raw
 /// spellings would let `1.0000000000000000000001` or an escaped string reach
 /// the node at more bytes than were priced. So every scalar is re-spelled
 /// exactly as `serde_json` serializes the parsed value — the same text the
@@ -162,30 +147,23 @@ impl<R: PaidRequest> Validated<R> {
 /// `credentials`, the anonymous credits that paid for the request, is the
 /// gateway's alone and is never forwarded.
 ///
-/// Three top-level members are the gateway's to decide, and are written last:
-///
-/// - `stream` / `stream_options`, of a chat request, which alone has them:
-///   `"stream":true` and
-///   `"stream_options":{"include_usage":true}`, whatever the client sent: a
-///   node answers only streams, every chat request reaching the router is one
-///   (`handlers::chat_completions` refuses any other), and usage is what the
-///   refund is computed from;
-/// - `cache_key`: re-encoded from the validated key, when there is one.
+/// `cache_key` is written last, re-encoded from the validated key, when there
+/// is one.
 ///
 /// `model` is written from the typed request, in its place: the weights hash
 /// the gateway resolved the client's reference to
 /// ([`ValidatedRequest::resolve_model`]), which is the node's model id.
 ///
-/// And the limit on the answer's length ([`PaidRequest::CEILING`]) is written from the typed request — in its
-/// place when the client sent it, last when it did not — so a request the
-/// gateway gave the model's declared ceiling
-/// ([`ValidatedRequest::default_completion_ceiling`]) asks the node for it.
+/// `max_output_tokens` is written from the typed request too, in its place
+/// when the client sent it and after the others when it did not, so a request
+/// the gateway gave the model's declared ceiling
+/// ([`ValidatedRequest::default_ceiling`]) asks the node for it.
 ///
 /// `top_k` and `min_p` are written from the typed request in their places, as
 /// the engine samples with them (`top_k` -1 is vLLM's spelling of 0).
 ///
 /// `seed` is written from the typed request in its place
-/// (`eidola_common::chat_request::Seed`, which never serializes itself); a
+/// (`eidola_common::items::Seed`, which never serializes itself); a
 /// `null` one asks for nothing and is not forwarded.
 ///
 /// `cached_prefix` is written from the typed request in its place, the two
@@ -197,7 +175,7 @@ impl<R: PaidRequest> Validated<R> {
 /// key made here: the re-encoded text and the client's member as parsed out
 /// of `raw`. `raw` itself is an HTTP-stack buffer, out of reach like the
 /// node's own read buffers.
-pub fn engine_request_body<R: PaidRequest>(request: &Validated<R>) -> Zeroizing<Vec<u8>> {
+pub fn engine_request_body(request: &ValidatedRequest) -> Zeroizing<Vec<u8>> {
     let Canonical::Object(members) =
         serde_json::from_slice(&request.raw).expect("the bytes the request was parsed from")
     else {
@@ -216,21 +194,19 @@ pub fn engine_request_body<R: PaidRequest>(request: &Validated<R>) -> Zeroizing<
         write(body);
     };
     let parsed = &request.parsed;
-    let sampling = parsed.sampling();
     let mut wrote_ceiling = false;
     for (key, mut value) in members {
         match key.as_str() {
-            "stream" | "stream_options" if R::SAYS_STREAM => {}
-            name if name == R::CEILING => {
+            "max_output_tokens" => {
                 wrote_ceiling = true;
                 member(&mut body, &key, &|out| {
-                    serde_json::to_writer(&mut *out, &parsed.ceiling())
+                    serde_json::to_writer(&mut *out, &parsed.max_output_tokens)
                         .expect("a scalar serializes")
                 })
             }
             "cache_key" => value.scrub(),
             "cached_prefix" => {
-                if let Some(prefix) = parsed.cached_prefix() {
+                if let Some(prefix) = parsed.declared() {
                     member(&mut body, &key, &|out| {
                         serde_json::to_writer(&mut *out, &prefix.to_value())
                             .expect("a declaration serializes")
@@ -240,30 +216,29 @@ pub fn engine_request_body<R: PaidRequest>(request: &Validated<R>) -> Zeroizing<
             // The spends paid the gateway, not the node: never forwarded.
             "credentials" => value.scrub(),
             "model" => member(&mut body, &key, &|out| {
-                serde_json::to_writer(&mut *out, parsed.model()).expect("a string serializes")
+                serde_json::to_writer(&mut *out, &parsed.model).expect("a string serializes")
             }),
             // The fields the strict type narrows (`f32` sampling values) are
             // written from the typed request, exactly as `serde_json`
             // serializes them, so the engine receives the value the gateway
             // parsed: `0.123456789` reaches it as the `f32` it parses to.
             "temperature" => member(&mut body, &key, &|out| {
-                serde_json::to_writer(&mut *out, &sampling.temperature)
-                    .expect("a scalar serializes")
+                serde_json::to_writer(&mut *out, &parsed.temperature).expect("a scalar serializes")
             }),
             "top_p" => member(&mut body, &key, &|out| {
-                serde_json::to_writer(&mut *out, &sampling.top_p).expect("a scalar serializes")
+                serde_json::to_writer(&mut *out, &parsed.top_p).expect("a scalar serializes")
             }),
             "min_p" => member(&mut body, &key, &|out| {
-                serde_json::to_writer(&mut *out, &sampling.min_p).expect("a scalar serializes")
+                serde_json::to_writer(&mut *out, &parsed.min_p).expect("a scalar serializes")
             }),
             // As the engine samples with it: vLLM's `-1` is written as 0.
             "top_k" => member(&mut body, &key, &|out| {
-                serde_json::to_writer(&mut *out, &sampling.top_k).expect("a scalar serializes")
+                serde_json::to_writer(&mut *out, &parsed.top_k).expect("a scalar serializes")
             }),
             // The seed type never serializes itself; its value is written here,
             // in its place, and a `null` one is not forwarded.
             "seed" => {
-                if let Some(seed) = sampling.seed {
+                if let Some(seed) = parsed.seed {
                     member(&mut body, &key, &|out| {
                         serde_json::to_writer(&mut *out, &seed.get()).expect("a scalar serializes")
                     })
@@ -272,18 +247,12 @@ pub fn engine_request_body<R: PaidRequest>(request: &Validated<R>) -> Zeroizing<
             _ => member(&mut body, &key, &|out| value.write(out)),
         }
     }
-    if !wrote_ceiling && let Some(ceiling) = parsed.ceiling() {
-        member(&mut body, R::CEILING, &|out| {
+    if !wrote_ceiling && let Some(ceiling) = parsed.max_output_tokens {
+        member(&mut body, "max_output_tokens", &|out| {
             serde_json::to_writer(&mut *out, &ceiling).expect("a scalar serializes")
         });
     }
-    if R::SAYS_STREAM {
-        member(&mut body, "stream", &|out| out.extend_from_slice(b"true"));
-        member(&mut body, "stream_options", &|out| {
-            out.extend_from_slice(br#"{"include_usage":true}"#)
-        });
-    }
-    if let Some(key) = parsed.cache_key() {
+    if let Some(key) = &parsed.cache_key {
         let text =
             Zeroizing::new(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.as_bytes()));
         member(&mut body, "cache_key", &|out| {
@@ -312,7 +281,7 @@ pub fn engine_request_body<R: PaidRequest>(request: &Validated<R>) -> Zeroizing<
 /// The copy is an ordinary buffer the HTTP stack owns, allocated once at its
 /// padded size so no unscrubbed intermediate copy is left behind; the
 /// canonical body it is copied from is scrubbed.
-pub fn engine_wire_body<R: PaidRequest>(request: &Validated<R>) -> bytes::Bytes {
+pub fn engine_wire_body(request: &ValidatedRequest) -> bytes::Bytes {
     let canonical = engine_request_body(request);
     let size = eidola_common::stream_shape::request_bucket(
         canonical.len(),
@@ -459,6 +428,20 @@ mod tests {
     use super::*;
     use crate::engine_trust::{PinnedWeights, PromptCachePolicy};
 
+    /// `text` parsed.
+    fn parsed(text: impl Into<bytes::Bytes>) -> ValidatedRequest {
+        ValidatedRequest::from_bytes(text.into()).unwrap()
+    }
+
+    /// The body a node is sent for a request of `members` and a greeting.
+    fn forwarded(members: &str) -> String {
+        let request = parsed(format!(
+            r#"{{"model":"fixture-model",{members},"input":[{ASKS}]}}"#
+        ));
+        String::from_utf8(engine_request_body(&request).to_vec()).unwrap()
+    }
+
+    const ASKS: &str = r#"{"type":"message","role":"user","content":"hi"}"#;
     const WEIGHTS: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     fn model() -> PinnedModel {
@@ -513,89 +496,74 @@ mod tests {
     /// request that named one keeps its own, in its own place.
     #[test]
     fn a_request_naming_no_ceiling_reaches_the_node_with_the_declared_one() {
-        let mut absent = ValidatedRequest::from_bytes(bytes::Bytes::from_static(
-            br#"{"model":"fixture-model","messages":[{"role":"user","content":"hi"}]}"#,
-        ))
-        .unwrap();
-        absent.default_completion_ceiling(Some(4_096));
-        assert_eq!(absent.request().max_completion_tokens, Some(4_096));
-        let body: serde_json::Value =
-            serde_json::from_slice(&engine_request_body(&absent)).unwrap();
-        assert_eq!(body["max_completion_tokens"], 4_096);
-
-        let mut null = ValidatedRequest::from_bytes(bytes::Bytes::from_static(
-            br#"{"model":"fixture-model","max_completion_tokens":null,"messages":[]}"#,
-        ))
-        .unwrap();
-        null.default_completion_ceiling(Some(4_096));
-        let text = String::from_utf8(engine_request_body(&null).to_vec()).unwrap();
-        assert!(
-            text.starts_with(r#"{"model":"fixture-model","max_completion_tokens":4096,"#),
-            "{text}"
-        );
-        assert_eq!(text.matches("max_completion_tokens").count(), 1, "{text}");
-
-        let mut named = ValidatedRequest::from_bytes(bytes::Bytes::from_static(
-            br#"{"model":"fixture-model","messages":[],"max_completion_tokens":16}"#,
-        ))
-        .unwrap();
-        named.default_completion_ceiling(Some(4_096));
-        assert_eq!(named.request().max_completion_tokens, Some(16));
-        let body: serde_json::Value = serde_json::from_slice(&engine_request_body(&named)).unwrap();
-        assert_eq!(body["max_completion_tokens"], 16);
-
-        // No declared ceiling: nothing is invented.
-        let mut undeclared = ValidatedRequest::from_bytes(bytes::Bytes::from_static(
-            br#"{"model":"fixture-model","messages":[]}"#,
-        ))
-        .unwrap();
-        undeclared.default_completion_ceiling(None);
-        let body: serde_json::Value =
-            serde_json::from_slice(&engine_request_body(&undeclared)).unwrap();
-        assert!(body.get("max_completion_tokens").is_none(), "{body}");
+        let sent = |text: &'static str, ceiling| {
+            let mut request = parsed(text);
+            request.default_ceiling(ceiling);
+            let body = String::from_utf8(engine_request_body(&request).to_vec()).unwrap();
+            (request.request().max_output_tokens, body)
+        };
+        for (text, ceiling, asked, body) in [
+            (
+                r#"{"model":"m","input":[],"cache_key":null}"#,
+                Some(4_096),
+                Some(4_096),
+                r#"{"model":"m","input":[],"max_output_tokens":4096}"#,
+            ),
+            (
+                r#"{"model":"m","max_output_tokens":null,"input":[]}"#,
+                Some(4_096),
+                Some(4_096),
+                r#"{"model":"m","max_output_tokens":4096,"input":[]}"#,
+            ),
+            (
+                r#"{"model":"m","input":[],"max_output_tokens":16}"#,
+                Some(4_096),
+                Some(16),
+                r#"{"model":"m","input":[],"max_output_tokens":16}"#,
+            ),
+            // No declared ceiling: nothing is invented.
+            (
+                r#"{"model":"m","input":[]}"#,
+                None,
+                None,
+                r#"{"model":"m","input":[]}"#,
+            ),
+        ] {
+            assert_eq!(sent(text, ceiling), (asked, body.to_string()), "{text}");
+        }
     }
 
-    /// A request carrying a key reaches the node with it, in the shape the
-    /// node decodes; one without reaches it without.
     /// The node is asked for the hash the reference resolved to, never the
     /// client's tag.
     #[test]
     fn the_body_names_the_resolved_hash() {
         let hash = "3".repeat(64);
-        let mut request = ValidatedRequest::from_bytes(bytes::Bytes::from_static(
-            br#"{"model":"fixture-tag@sha256:9999","messages":[{"role":"user","content":"hi"}]}"#,
-        ))
-        .unwrap();
+        let mut request = parsed(format!(
+            r#"{{"model":"fixture-tag@sha256:9999","input":[{ASKS}]}}"#
+        ));
         request.resolve_model(&hash);
         assert_eq!(request.request().model, hash);
         let body = engine_request_body(&request);
-        let text = std::str::from_utf8(&body).unwrap();
-        assert!(
-            text.starts_with(&format!(r#"{{"model":"{hash}","messages":"#)),
-            "{text}"
+        assert_eq!(
+            std::str::from_utf8(&body).unwrap(),
+            format!(r#"{{"model":"{hash}","input":[{ASKS}]}}"#)
         );
-        assert!(!text.contains("fixture-tag"), "{text}");
     }
 
+    /// A request carrying a key reaches the node with it, last and in the
+    /// shape the node decodes; one without reaches it without.
     #[test]
     fn the_body_carries_the_cache_key_only_when_the_client_sent_one() {
         let key = "_-0123456789abcdefghijklmnopqrstuvwxyzABCDE";
-        let with = ValidatedRequest::from_bytes(bytes::Bytes::from(format!(
-            r#"{{"model":"fixture-model","messages":[{{"role":"user","content":"hi"}}],"cache_key":"{key}"}}"#
-        )))
-        .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&engine_request_body(&with)).unwrap();
-        assert_eq!(body["cache_key"], key);
-        assert_eq!(body["model"], "fixture-model");
-
-        let without = ValidatedRequest::from_bytes(bytes::Bytes::from_static(
-            br#"{"model":"fixture-model","messages":[{"role":"user","content":"hi"}],"stream":true}"#,
-        ))
-        .unwrap();
-        let body = engine_request_body(&without);
         assert_eq!(
-            body.as_slice(),
-            br#"{"model":"fixture-model","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}"#
+            forwarded(&format!(r#""cache_key":"{key}","min_p":null"#)),
+            format!(
+                r#"{{"model":"fixture-model","min_p":null,"input":[{ASKS}],"cache_key":"{key}"}}"#
+            )
+        );
+        assert_eq!(
+            forwarded(r#""cache_key":null"#),
+            format!(r#"{{"model":"fixture-model","input":[{ASKS}]}}"#)
         );
     }
 
@@ -604,29 +572,23 @@ mod tests {
     /// declares nothing and is not forwarded.
     #[test]
     fn the_body_carries_the_declared_prefix_it_was_priced_by() {
-        let body_of = |member: &str| {
-            let request = ValidatedRequest::from_bytes(bytes::Bytes::from(format!(
-                r#"{{"model":"fixture-model","cached_prefix":{member},"messages":[{{"role":"user","content":"hi"}}],"stream":true}}"#
-            )))
-            .unwrap();
-            String::from_utf8(engine_request_body(&request).to_vec()).unwrap()
-        };
+        let declared = forwarded(r#""cached_prefix":{ "new_tokens" : 7, "cached_tokens" : 512 }"#);
         assert_eq!(
-            body_of(r#"{ "new_tokens" : 7, "cached_tokens" : 512 }"#),
-            r#"{"model":"fixture-model","cached_prefix":{"cached_tokens":512,"new_tokens":7},"messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}"#
+            declared,
+            format!(
+                r#"{{"model":"fixture-model","cached_prefix":{{"cached_tokens":512,"new_tokens":7}},"input":[{ASKS}]}}"#
+            )
         );
         assert_eq!(
-            body_of("null"),
-            r#"{"model":"fixture-model","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}"#
-        );
-        let forwarded: serde_json::Value =
-            serde_json::from_str(&body_of(r#"{"cached_tokens":256,"new_tokens":0}"#)).unwrap();
-        assert_eq!(
-            eidola_common::engine_protocol::CachedPrefix::from_value(&forwarded["cached_prefix"]),
+            parsed(declared).request().declared(),
             Some(eidola_common::engine_protocol::CachedPrefix {
-                cached_tokens: 256,
-                new_tokens: 0,
+                cached_tokens: 512,
+                new_tokens: 7,
             })
+        );
+        assert_eq!(
+            forwarded(r#""cached_prefix":null"#),
+            format!(r#"{{"model":"fixture-model","input":[{ASKS}]}}"#)
         );
     }
 
@@ -635,28 +597,24 @@ mod tests {
     /// gateway parsed. A `null` one reaches it as `null`, the model's default.
     #[test]
     fn the_body_carries_top_k_and_min_p() {
-        let body_of = |members: &str| {
-            let request = ValidatedRequest::from_bytes(bytes::Bytes::from(format!(
-                r#"{{"model":"fixture-model",{members},"messages":[{{"role":"user","content":"hi"}}],"stream":true}}"#
-            )))
-            .unwrap();
-            String::from_utf8(engine_request_body(&request).to_vec()).unwrap()
-        };
-        let tail = r#""messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}"#;
-        assert_eq!(
-            body_of(r#""top_k":40,"min_p":0.05"#),
-            format!(r#"{{"model":"fixture-model","top_k":40,"min_p":0.05,{tail}"#)
-        );
-        assert_eq!(
-            body_of(r#""min_p":0.123456789,"top_k":-1"#),
-            format!(r#"{{"model":"fixture-model","min_p":0.12345679,"top_k":0,{tail}"#)
-        );
-        assert_eq!(
-            body_of(r#""top_k":null,"min_p":null"#),
-            format!(r#"{{"model":"fixture-model","top_k":null,"min_p":null,{tail}"#)
-        );
-        let node: eidola_common::chat_request::ChatCompletionRequest =
-            serde_json::from_str(&body_of(r#""top_k":-1,"min_p":1e-1"#)).unwrap();
+        for (sent, reads) in [
+            (r#""top_k":40,"min_p":0.05"#, r#""top_k":40,"min_p":0.05"#),
+            (
+                r#""min_p":0.123456789,"top_k":-1"#,
+                r#""min_p":0.12345679,"top_k":0"#,
+            ),
+            (
+                r#""top_k":null,"min_p":null"#,
+                r#""top_k":null,"min_p":null"#,
+            ),
+        ] {
+            assert_eq!(
+                forwarded(sent),
+                format!(r#"{{"model":"fixture-model",{reads},"input":[{ASKS}]}}"#)
+            );
+        }
+        let node = parsed(forwarded(r#""top_k":-1,"min_p":1e-1"#));
+        let node = node.request();
         assert_eq!(
             (node.top_k.map(|k| k.get()), node.min_p),
             (Some(0), Some(0.1))
@@ -668,50 +626,41 @@ mod tests {
     /// not forwarded. The typed request never serializes it.
     #[test]
     fn the_body_carries_the_seed_the_client_sent() {
-        let body_of = |member: &str| {
-            let request = ValidatedRequest::from_bytes(bytes::Bytes::from(format!(
-                r#"{{"model":"fixture-model","seed":{member},"messages":[{{"role":"user","content":"hi"}}],"stream":true}}"#
-            )))
-            .unwrap();
-            assert!(
-                !serde_json::to_string(request.request())
-                    .unwrap()
-                    .contains("seed")
+        for seed in ["9223372036854775807", "0"] {
+            let body = forwarded(&format!(r#""seed":{seed}"#));
+            assert_eq!(
+                body,
+                format!(r#"{{"model":"fixture-model","seed":{seed},"input":[{ASKS}]}}"#)
             );
-            String::from_utf8(engine_request_body(&request).to_vec()).unwrap()
-        };
+            let node = parsed(body);
+            assert_eq!(
+                node.request().seed.map(|s| s.get().to_string()),
+                Some(seed.to_string())
+            );
+            let typed = serde_json::to_string(node.request()).unwrap();
+            assert!(!typed.contains("seed"), "{typed}");
+        }
         assert_eq!(
-            body_of("9223372036854775807"),
-            r#"{"model":"fixture-model","seed":9223372036854775807,"messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}"#
+            forwarded(r#""seed":null"#),
+            format!(r#"{{"model":"fixture-model","input":[{ASKS}]}}"#)
         );
-        assert_eq!(
-            body_of("0"),
-            r#"{"model":"fixture-model","seed":0,"messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}"#
-        );
-        assert_eq!(
-            body_of("null"),
-            r#"{"model":"fixture-model","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}"#
-        );
-        let node: eidola_common::chat_request::ChatCompletionRequest =
-            serde_json::from_str(&body_of("42")).unwrap();
-        assert_eq!(node.seed.map(|s| s.get()), Some(42));
     }
 
-    /// A request for items reaches the node as it was priced: its members in
+    /// A request reaches the node as it was priced: its members in
     /// their places and its items as sent, token lengths among them, the
     /// scalars as the gateway read them, its ceiling the one the hold was
     /// priced at, and its credentials not at all.
     #[test]
-    fn a_request_for_items_reaches_the_node_as_priced() {
+    fn a_request_reaches_the_node_as_priced() {
         let raw = r#"{"temperature":0.123456789,"credentials":[{"token":"t","refund_key":"k"}],
             "input":[{"content":"q","role":"user","type":"message"},
                      {"type":"reasoning","content":"ab","tokens":"BB","status":"incomplete"}],
             "model":"tag","max_output_tokens":null,"tools":[{"type":"function","name":"f",
             "parameters":{"zeta":1.0,"alpha":1e2}}],"tool_choice":"none","stop":["x"]}"#;
         let mut request =
-            ValidatedItems::from_bytes(bytes::Bytes::from_static(raw.as_bytes())).unwrap();
+            ValidatedRequest::from_bytes(bytes::Bytes::from_static(raw.as_bytes())).unwrap();
         request.resolve_model("hash");
-        request.default_completion_ceiling(Some(4_096));
+        request.default_ceiling(Some(4_096));
         let body = engine_request_body(&request);
         assert_eq!(
             std::str::from_utf8(&body).unwrap(),
@@ -729,21 +678,18 @@ mod tests {
     /// compact form.
     #[test]
     fn the_body_keeps_key_order_and_canonical_scalars() {
-        let raw = r#"{ "stream_options":{"include_usage":false},
-            "tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object",
+        let raw = r#"{ "tools":[{"type":"function","name":"f","parameters":{"type":"object",
               "properties":{"zeta":{"type":"number","default":1.0000000000000000000001},
-                            "alpha":{"type":"integer","maximum":1e2,"description":"\u0041"}}}}}],
-            "model":"fixture-model","messages":[{"role":"user","content":"hi","name":"z"}],
-            "temperature":0.50,"stream":true,
+                            "alpha":{"type":"integer","maximum":1e2,"description":"\u0041"}}}}],
+            "model":"fixture-model","input":[{"role":"user","type":"message","content":"hi"}],
+            "temperature":0.50,
             "cache_key":"_-0123456789abcdefghijklmnopqrstuvwxyzABCDE"}"#;
-        let request =
-            ValidatedRequest::from_bytes(bytes::Bytes::from_static(raw.as_bytes())).unwrap();
-        let body = engine_request_body(&request);
+        let body = engine_request_body(&parsed(raw));
         assert_eq!(
             std::str::from_utf8(&body).unwrap(),
-            r#"{"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"zeta":{"type":"number","default":1.0},"alpha":{"type":"integer","maximum":100.0,"description":"A"}}}}}],"model":"fixture-model","messages":[{"role":"user","content":"hi","name":"z"}],"temperature":0.5,"stream":true,"stream_options":{"include_usage":true},"cache_key":"_-0123456789abcdefghijklmnopqrstuvwxyzABCDE"}"#
+            r#"{"tools":[{"type":"function","name":"f","parameters":{"type":"object","properties":{"zeta":{"type":"number","default":1.0},"alpha":{"type":"integer","maximum":100.0,"description":"A"}}}}],"model":"fixture-model","input":[{"role":"user","type":"message","content":"hi"}],"temperature":0.5,"cache_key":"_-0123456789abcdefghijklmnopqrstuvwxyzABCDE"}"#
         );
-        serde_json::from_slice::<ChatCompletionRequest>(&body).unwrap();
+        serde_json::from_slice::<Request>(&body).unwrap();
     }
 
     /// The forwarded body outgrows the client's by no more than the shared
@@ -771,24 +717,12 @@ mod tests {
         }
         let numbers = "1e15,".repeat(MAX_REQUEST_JSON_VALUES - 32);
         let raw = format!(
-            r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"stream":true,"tools":[{{"type":"function","function":{{"name":"f","parameters":{{"enum":[{numbers}0]}}}}}}]}}"#
+            r#"{{"model":"m","input":[{{"type":"message","role":"user","content":"hi"}}],"tools":[{{"type":"function","name":"f","parameters":{{"enum":[{numbers}0]}}}}]}}"#
         );
         eidola_common::engine_protocol::check_request_json(raw.as_bytes()).unwrap();
         let mut request = ValidatedRequest::from_bytes(bytes::Bytes::from(raw.clone())).unwrap();
         request.resolve_model(&"a".repeat(64));
-        request.default_completion_ceiling(Some(u64::from(u32::MAX)));
-        let body = engine_request_body(&request);
-        let growth = body.len() - raw.len();
-        assert!(growth > 3 * 1024 * 1024, "the numbers grew: {growth}");
-        assert!(growth <= FORWARDED_BODY_GROWTH_BYTES, "{growth}");
-
-        let raw = format!(
-            r#"{{"model":"m","input":[{{"type":"message","role":"user","content":"hi"}}],"tools":[{{"type":"function","name":"f","parameters":{{"enum":[{numbers}0]}}}}]}}"#
-        );
-        eidola_common::engine_protocol::check_request_json(raw.as_bytes()).unwrap();
-        let mut request = ValidatedItems::from_bytes(bytes::Bytes::from(raw.clone())).unwrap();
-        request.resolve_model(&"a".repeat(64));
-        request.default_completion_ceiling(Some(u64::from(u32::MAX)));
+        request.default_ceiling(Some(u64::from(u32::MAX)));
         let growth = engine_request_body(&request).len() - raw.len();
         assert!(growth > 3 * 1024 * 1024, "the numbers grew: {growth}");
         assert!(growth <= FORWARDED_BODY_GROWTH_BYTES, "{growth}");
@@ -898,111 +832,53 @@ mod tests {
     /// values the gateway parsed, never as the client's spelling.
     #[test]
     fn the_engine_receives_the_parsed_sampling_values() {
-        // Every field the strict type narrows: the two `f32` sampling values,
-        // spelled with more precision than an `f32` holds.
-        let raw = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],
-            "temperature":0.123456789,"top_p":0.987654321012}"#;
-        let request =
-            ValidatedRequest::from_bytes(bytes::Bytes::from_static(raw.as_bytes())).unwrap();
-        let engine: serde_json::Value =
-            serde_json::from_slice(&engine_request_body(&request)).unwrap();
-        // The typed request, serialized to bytes, read back.
-        let typed: serde_json::Value =
-            serde_json::from_slice(&serde_json::to_vec(request.request()).unwrap()).unwrap();
-        for field in ["temperature", "top_p"] {
-            assert_eq!(engine[field], typed[field], "{field}");
-        }
-        let text = String::from_utf8(engine_request_body(&request).to_vec()).unwrap();
-        assert!(text.contains(&format!(
-            "\"temperature\":{}",
-            serde_json::to_string(&"0.123456789".parse::<f32>().unwrap()).unwrap()
-        )));
-        assert!(!text.contains("0.123456789,"), "{text}");
-    }
-
-    /// The bytes forwarded are the bytes priced: each forwarded tool schema
-    /// and tool call is exactly as long as the pricing contract measured it,
-    /// and the forwarded body prices to the same prompt tokens as the request
-    /// the gateway charged for.
-    #[test]
-    fn a_continuation_reaches_the_engine_as_sent_and_priced() {
-        let raw = r#"{"model":"m","messages":[
-            {"role":"user","content":"hi"},
-            {"role":"assistant","reasoning_content":"weighing é","content":""}],
-          "add_generation_prompt":false,"continue_final_message":"reasoning_content"}"#;
-        let request =
-            ValidatedRequest::from_bytes(bytes::Bytes::from_static(raw.as_bytes())).unwrap();
-        let body = engine_request_body(&request);
-        let forwarded: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(forwarded["add_generation_prompt"], false);
-        assert_eq!(forwarded["continue_final_message"], "reasoning_content");
-        assert_eq!(forwarded["messages"][1]["reasoning_content"], "weighing é");
-
-        // The reasoning is priced on both sides of the hop, by the one walk.
-        let priced = crate::charge::chargeable_prompt_tokens_for(request.request());
-        let received =
-            eidola_common::prompt_charge(forwarded["messages"].as_array().unwrap(), None);
-        assert_eq!(received.chargeable_prompt_tokens(), priced);
+        // Every field the strict type narrows, spelled with more precision
+        // than an `f32` holds.
+        let sent = r#""temperature":0.123456789,"top_p":0.987654321012"#;
+        let float = |text: &str| serde_json::to_string(&text.parse::<f32>().unwrap()).unwrap();
         assert_eq!(
-            received.total_content_bytes(),
-            2 + "weighing é".len() as u64,
-            "the reasoning's bytes are charged"
+            forwarded(sent),
+            format!(
+                r#"{{"model":"fixture-model","temperature":{},"top_p":{},"input":[{ASKS}]}}"#,
+                float("0.123456789"),
+                float("0.987654321012")
+            )
         );
     }
 
+    /// The bytes forwarded are the bytes priced: each tool is exactly as long
+    /// as the pricing contract measured it, and the body the node receives
+    /// prices to the same prompt tokens as the request the gateway charged
+    /// for.
     #[test]
     fn the_engine_receives_exactly_what_was_priced() {
-        let raw = r#"{"model":"m","messages":[
-            {"role":"user","content":"\u0068i"},
-            {"role":"assistant","content":null,"tool_calls":[{"id":"c","type":"function",
-              "function":{"name":"f","arguments":{"x":1.0000000000000000000001,"x":2E+0}}}]},
-            {"role":"tool","tool_call_id":"c","content":"4"}],
-          "tools":[{"type":"function","function":{"name":"f","parameters":{
-            "properties":{"b":{"maximum":1.0000000000000000000001e0},"a":{"minimum":-0.0}}}}}]}"#;
-        let request =
-            ValidatedRequest::from_bytes(bytes::Bytes::from_static(raw.as_bytes())).unwrap();
+        let raw = r#"{"model":"m","input":[
+            {"type":"message","role":"user","content":"\u0068i"},
+            {"type":"function_call","call_id":"c","name":"f","arguments":"{\"x\":1}"},
+            {"type":"function_call_output","call_id":"c","output":"4"},
+            {"type":"reasoning","content":"weighing \u00e9","status":"incomplete"}],
+          "tools":[{"type":"function","name":"f","parameters":{
+            "properties":{"b":{"maximum":1.0000000000000000000001e0},"a":{"minimum":-0.0}}}}]}"#;
+        let request = parsed(raw);
         let body = engine_request_body(&request);
-
-        // What the gateway priced, through its own pricing function.
-        let priced = crate::charge::chargeable_prompt_tokens_for(request.request());
-        // What the node receives, priced by the same contract.
-        let forwarded: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let received = eidola_common::prompt_charge(
-            forwarded["messages"].as_array().unwrap(),
-            forwarded["tools"].as_array().map(Vec::as_slice),
+        let received = parsed(body.to_vec());
+        assert_eq!(
+            received.request().prompt_tokens(),
+            request.request().prompt_tokens()
         );
-        assert_eq!(received.chargeable_prompt_tokens(), priced);
+        assert_eq!(received.request().input, request.request().input);
 
-        // And byte for byte per measured entry: the text the node receives for
-        // each tool and tool call is as long as its measure.
+        // The tool's text as it travels is as long as its measure.
         #[derive(serde::Deserialize)]
         struct Raw<'a> {
             #[serde(borrow)]
             tools: Vec<&'a serde_json::value::RawValue>,
-            #[serde(borrow)]
-            messages: Vec<Message<'a>>,
-        }
-        #[derive(serde::Deserialize)]
-        struct Message<'a> {
-            #[serde(borrow, default)]
-            tool_calls: Option<Vec<&'a serde_json::value::RawValue>>,
         }
         let sent: Raw<'_> = serde_json::from_slice(&body).unwrap();
-        let measured = serde_json::to_value(request.request()).unwrap();
-        for (text, value) in sent.tools.iter().zip(measured["tools"].as_array().unwrap()) {
-            assert_eq!(
-                text.get().len() as u64,
-                eidola_common::json_text_bytes(value)
-            );
-        }
-        let calls = sent.messages[1].tool_calls.as_ref().unwrap();
-        let measured_calls = measured["messages"][1]["tool_calls"].as_array().unwrap();
-        assert_eq!(calls.len(), measured_calls.len());
-        for (text, value) in calls.iter().zip(measured_calls) {
-            assert_eq!(
-                text.get().len() as u64,
-                eidola_common::json_text_bytes(value)
-            );
+        let measured = request.request().tools.as_ref().unwrap();
+        assert_eq!(sent.tools.len(), measured.len());
+        for (text, tool) in sent.tools.iter().zip(measured) {
+            assert_eq!(text.get().len(), tool.as_value().to_string().len());
         }
     }
 }

@@ -1876,36 +1876,41 @@ impl Inner {
             let conn = self.db_conn().await?;
             let quoted = Self::visible_quoted_leaves(&conn, &sub.id, &leaves).await?;
             let mut attached: Vec<AttachedReference> = Vec::with_capacity(quoted.len());
-            for (i, leaf) in quoted.iter().enumerate() {
-                let (content_block_id, range_start, range_end) =
-                    match db::first_quotable_block(&conn, leaf).await? {
-                        Some((block_id, text)) if !text.is_empty() => {
-                            (Some(block_id), Some(0), Some(text.len() as i64))
-                        }
-                        // No text to quote still gets an edge — a pointer to the
-                        // post rather than a quote of it, which is what a
-                        // range-less reference means everywhere.
-                        _ => (None, None, None),
-                    };
+            for leaf in &quoted {
+                // A passage is a range of one block, so a finding of several
+                // messages is a passage for each.
+                let mut passages: Vec<_> = db::quotable_blocks(&conn, leaf)
+                    .await?
+                    .into_iter()
+                    .map(|(block_id, text)| (Some(block_id), Some(0), Some(text.len() as i64)))
+                    .collect();
+                // No text to quote still gets an edge — a pointer to the
+                // post rather than a quote of it, which is what a
+                // range-less reference means everywhere.
+                if passages.is_empty() {
+                    passages.push((None, None, None));
+                }
                 // Named the way every other reference read names an author: the
                 // label that post's **own space** gives them, with no liveness
                 // filter — so an agent retired between writing the finding and its
                 // being reported is still named, rather than degrading to an
                 // anonymous post from somewhere else.
                 let author_label = db::post_author_label(&conn, leaf).await?;
-                attached.push(AttachedReference {
-                    ordinal: (i + 1) as i64,
-                    origin: AttachmentOrigin::Authored,
-                    spec: ReferenceSpec {
-                        antecedent_action_id: leaf.clone(),
-                        content_block_id,
-                        range_start,
-                        range_end,
-                        annotation: None,
-                    },
-                    delegation_end: Some(end),
-                    author_label,
-                });
+                for (content_block_id, range_start, range_end) in passages {
+                    attached.push(AttachedReference {
+                        ordinal: attached.len() as i64 + 1,
+                        origin: AttachmentOrigin::Authored,
+                        spec: ReferenceSpec {
+                            antecedent_action_id: leaf.clone(),
+                            content_block_id,
+                            range_start,
+                            range_end,
+                            annotation: None,
+                        },
+                        delegation_end: Some(end),
+                        author_label: author_label.clone(),
+                    });
+                }
             }
             drop(conn);
 

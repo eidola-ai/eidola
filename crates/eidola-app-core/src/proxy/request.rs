@@ -103,12 +103,9 @@ impl ProxyRequest {
         }
     }
 
-    /// What an undeclared request's prompt is priced as, asked through `wire`.
-    pub(crate) fn counted_prompt(&self, wire: Wire, pricing: crate::ChargePricing) -> Prompt {
-        match wire {
-            Wire::Items => pricing.prompt_of(items::prompt_tokens(&self.input, Some(&self.tools))),
-            Wire::Chat => pricing.counted_prompt(&self.messages(), &self.chat_tools()),
-        }
+    /// What an undeclared request's prompt is priced as.
+    pub(crate) fn counted_prompt(&self, pricing: crate::ChargePricing) -> Prompt {
+        pricing.prompt_of(items::prompt_tokens(&self.input, Some(&self.tools)))
     }
 
     fn messages(&self) -> Vec<Value> {
@@ -141,7 +138,6 @@ impl ProxyRequest {
                 &self.chat_tools(),
                 stream,
                 stream,
-                None,
                 self.begun().map(continued_field),
             ),
         };

@@ -1,4 +1,4 @@
-//! The workloads: account registration and issuance, paid chat at an arrival
+//! The workloads: account registration and issuance, paid requests at an arrival
 //! rate and size mix, unauthenticated abuse of the pre-payment limits, refund
 //! recovery, and all of it again with the database degraded.
 //!
@@ -12,13 +12,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anonymous_credits::OsRng;
+use eidola_common::items::{Item, ROUTE, Role};
 use rand_core::Rng;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinSet;
 
 use crate::client::{
     Account, Answer, Credential, Endpoints, IssuerKey, ModelPrice, Outcome, PendingIssuance,
-    Reader, Spend, chat_body,
+    Reader, Spend, request_body,
 };
 use crate::dbproxy::Fault;
 use crate::stack::{Error, Stack};
@@ -35,7 +36,7 @@ pub struct Class {
     pub weight: u32,
     /// Bytes of message text.
     pub prompt_bytes: usize,
-    pub max_completion_tokens: u32,
+    pub max_output_tokens: u32,
     pub reader: Reader,
 }
 
@@ -168,10 +169,17 @@ fn text(bytes: usize) -> String {
     WORDS.repeat(bytes / WORDS.len() + 1)[..bytes].to_string()
 }
 
-fn messages(prompt_bytes: usize) -> Vec<serde_json::Value> {
+fn input(prompt_bytes: usize) -> Vec<Item> {
+    let message = |role, text: String| Item::Message {
+        role,
+        content: text.into(),
+        phase: None,
+        status: None,
+        tokens: None,
+    };
     vec![
-        serde_json::json!({"role": "system", "content": "You are a load test."}),
-        serde_json::json!({"role": "user", "content": text(prompt_bytes)}),
+        message(Role::System, "You are a load test.".to_string()),
+        message(Role::User, text(prompt_bytes)),
     ]
 }
 
@@ -195,7 +203,7 @@ impl Harness {
         let key = Arc::new(ep.issuer_key().await?);
         let credential_credits = classes
             .iter()
-            .filter_map(|c| price.hold(&messages(c.prompt_bytes), c.max_completion_tokens))
+            .filter_map(|c| price.hold(&input(c.prompt_bytes), c.max_output_tokens))
             .max()
             .ok_or("the mix has no priced class")?;
         let registered = register(&ep, accounts, concurrency, stats).await;
@@ -302,24 +310,21 @@ impl Harness {
         class: Class,
         limit: Duration,
     ) -> Result<(Answer, Option<SpendRecord>), ()> {
-        let messages = messages(class.prompt_bytes);
-        let hold = self
-            .price
-            .hold(&messages, class.max_completion_tokens)
-            .ok_or(())?;
+        let input = input(class.prompt_bytes);
+        let hold = self.price.hold(&input, class.max_output_tokens).ok_or(())?;
         let credential = self.take_credential().ok_or(())?;
         let key = self.key.clone();
         let spend = tokio::task::spawn_blocking(move || Spend::new(credential, &key, hold))
             .await
             .map_err(|_| ())?
             .map_err(|_| ())?;
-        let body = chat_body(
+        let body = request_body(
             MODEL_TAG,
-            &messages,
-            class.max_completion_tokens,
+            &input,
+            class.max_output_tokens,
             spend.member.clone(),
         );
-        let answer = self.ep.chat(body, class.reader, limit).await;
+        let answer = self.ep.ask(body, class.reader, limit).await;
         let record = SpendRecord {
             refunds: answer.refunds.clone(),
             completed: answer.completed,
@@ -454,7 +459,7 @@ impl Harness {
             name: "lookup",
             weight: 1,
             prompt_bytes: 256,
-            max_completion_tokens: 4,
+            max_output_tokens: 4,
             reader: Reader::Fast,
         };
         let mut records = Vec::new();
@@ -628,7 +633,7 @@ async fn slow_body(
     };
     let (mut read, mut write) = stream.into_split();
     let head = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\ncontent-length: {declared}\r\n\r\n"
+        "POST {ROUTE} HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\ncontent-length: {declared}\r\n\r\n"
     );
     if write.write_all(head.as_bytes()).await.is_err() {
         return (Outcome::Transport, false, started.elapsed());
@@ -664,7 +669,7 @@ async fn oversized(addr: SocketAddr) -> Outcome {
     let (mut read, mut write) = stream.into_split();
     let declared = eidola_common::engine_protocol::GATEWAY_MAX_REQUEST_BODY_BYTES + 1;
     let head = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\ncontent-length: {declared}\r\n\r\n"
+        "POST {ROUTE} HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\ncontent-length: {declared}\r\n\r\n"
     );
     if write.write_all(head.as_bytes()).await.is_err() {
         return Outcome::Transport;
@@ -683,13 +688,13 @@ impl Harness {
 
         // Junk proofs: a real key, the right hold, one proof byte changed.
         let class_bytes = 2048;
-        let messages = messages(class_bytes);
-        let junk = self.price.hold(&messages, 32).and_then(|hold| {
+        let input = input(class_bytes);
+        let junk = self.price.hold(&input, 32).and_then(|hold| {
             let credential = self.take_credential()?;
             Spend::new(credential, &self.key, hold).ok()
         });
         if let Some(junk) = junk {
-            let body = Arc::new(chat_body(MODEL_TAG, &messages, 32, junk.corrupted_member()));
+            let body = Arc::new(request_body(MODEL_TAG, &input, 32, junk.corrupted_member()));
             let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             for _ in 0..load.junk_concurrency.max(1) {
                 let (ep, body, next, stats, count) = (
@@ -702,7 +707,7 @@ impl Harness {
                 tasks.spawn(async move {
                     while next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < count {
                         let answer = ep
-                            .chat((*body).clone(), Reader::Fast, Duration::from_secs(30))
+                            .ask((*body).clone(), Reader::Fast, Duration::from_secs(30))
                             .await;
                         let mut s = stats.lock().unwrap();
                         s.junk.add(answer.outcome.unwrap_or(Outcome::Transport));

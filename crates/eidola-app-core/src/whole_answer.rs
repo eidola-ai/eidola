@@ -2,18 +2,17 @@
 //!
 //! The chores ([`crate::utility`]) and the proxy's non-streamed route each read
 //! one JSON completion. Every backend but
-//! Eidola's answers that as asked. The Eidola gateway serves chat only as a
+//! Eidola's answers that as asked. An Eidola route answers only as a
 //! stream — a stream is what hands the client what it paid for whatever ends
-//! it — so for that backend the request asks for one and the answer is
-//! assembled here from its chunks into the body a blocking backend writes:
-//! the completion, plus the terminal metadata event's `privacy`,
-//! `verification` and `refunds` members. The readers downstream parse and
+//! it — so there the answer is read from its events
+//! ([`crate::items_answer::Reader`]) and said as the body a blocking backend
+//! writes, with the stream's `refunds`. The readers downstream parse and
 //! settle that body exactly as they read a blocking one, so the in-band
 //! refunds settle the spend through the same code either way.
 //!
-//! [`WholeAnswer::for_backend`] is the one choice, keyed on the backend kind:
-//! it says whether the request streams ([`WholeAnswer::streams`]) and how the
-//! answer is read ([`WholeAnswer::read_by`]).
+//! [`crate::route::Upstream::whole_answer`] is the one choice, keyed on the
+//! backend: it says whether the request streams ([`WholeAnswer::streams`]) and
+//! how the answer is read ([`WholeAnswer::read_by`]).
 //!
 //! The stream is read by [`read_events`], the reader a turn's streaming round
 //! reads with, under the envelope's ceiling (padding uncounted), and what is
@@ -23,8 +22,6 @@
 //! answer: it is an [`AnswerFailure`] carrying the refunds the stream
 //! delivered, which is what a turn does with the same ending. The
 //! exchange itself is recorded by the transport ([`crate::transport::record`]).
-
-use std::collections::BTreeMap;
 
 use serde_json::Value;
 
@@ -36,7 +33,7 @@ use crate::peer_read::{self, BoundedBody};
 pub(crate) enum WholeAnswer {
     /// The backend answers a blocking request with the completion itself.
     Body,
-    /// The backend answers chat only as a stream, which is assembled here.
+    /// The backend answers only as a stream, which is read here.
     Assembled,
     /// An Eidola inference node reached directly: a stream, as the gateway's
     /// is, read **strictly** ([`Strictness::Node`]), silence bounded by its
@@ -105,30 +102,20 @@ impl WholeAnswer {
     }
 
     /// Read `response` into one answer of at most `ceiling` bytes: a body's
-    /// own length, or what is assembled out of a stream (its content,
-    /// reasoning and tool calls), whose envelope has a ceiling of its own
-    /// ([`peer_read::MAX_ASSEMBLED_STREAM_BYTES`]).
+    /// own length, or what `items` reads out of a stream, whose envelope has a
+    /// ceiling of its own ([`peer_read::MAX_ASSEMBLED_STREAM_BYTES`]).
+    /// `items` is the answer's reader, where the request asked for items
+    /// (every route that streams): its body says what it said as a chat
+    /// completion would.
     ///
     /// A non-2xx is an error document on either transport and is read whole,
     /// as a blocking body: its refunds, when it carries them, are in it.
-    #[cfg(test)]
-    pub(crate) async fn read(
-        self,
-        response: crate::transport::Response,
-        ceiling: usize,
-        backend_id: &str,
-    ) -> Result<Answer, Box<AnswerFailure>> {
-        self.read_by(response, ceiling, backend_id, None).await
-    }
-
-    /// [`Self::read`] for an answer `items` reads, where the request asked for
-    /// items: its body says what it said as a chat completion would.
     pub(crate) async fn read_by(
         self,
         response: crate::transport::Response,
         ceiling: usize,
         backend_id: &str,
-        mut items: Option<crate::items_answer::Reader>,
+        items: Option<crate::items_answer::Reader>,
     ) -> Result<Answer, Box<AnswerFailure>> {
         let status = response.status();
         // A padded backend writes a whole body at once, so its silence is
@@ -137,9 +124,9 @@ impl WholeAnswer {
             WholeAnswer::Padded(idle) => Some(idle),
             _ => None,
         };
-        if self == WholeAnswer::Body || !status.is_success() {
+        let Some(mut items) = items.filter(|_| status.is_success()) else {
             return read_body(response, ceiling, silence).await;
-        }
+        };
         if !crate::is_event_stream(response.headers()) {
             // Asked for a stream, answered something else: refused, after its
             // refunds are read, since the credential is spent either way.
@@ -155,84 +142,38 @@ impl WholeAnswer {
             };
             return Err(Box::new(AnswerFailure { error, refund }));
         }
-        let mut assembler = Assembler::under(ceiling);
         let envelope = peer_read::MAX_ASSEMBLED_STREAM_BYTES.max(ceiling);
-        let read =
-            read_events(
-                response,
-                backend_id,
-                envelope,
-                self.strictness(),
-                |event| match &mut items {
-                    Some(items) => {
-                        items.read(event);
-                    }
-                    None => assembler.push(event),
-                },
-            )
-            .await;
-        // An answer that could not be read failed there, whatever its stream
-        // came to after.
-        let unread = items.as_mut().and_then(crate::items_answer::Reader::failed);
-        if let Some(error) = unread.or(read.read_error) {
-            return Err(Box::new(AnswerFailure {
-                error,
-                refund: read.refund,
-            }));
-        }
-        // Read to its end all the same: the stream's refunds are at its end.
-        if assembler.hold.past_ceiling()
-            || items
-                .as_ref()
-                .is_some_and(crate::items_answer::Reader::past_ceiling)
-        {
-            return Err(Box::new(AnswerFailure {
-                error: peer_read::answer_past_ceiling(backend_id),
-                refund: read.refund,
-            }));
-        }
-        if let Some(items) = items {
-            let answer = if read.finished {
-                items.finish()
-            } else {
-                Err(stream_ended_unfinished())
-            };
-            return match answer {
-                Ok(answer) => Ok(Answer {
-                    body: BoundedBody {
-                        bytes: items_body(&answer, read.refund).to_string().into_bytes(),
-                        over_ceiling: false,
-                    },
-                    items: Some(Box::new(answer)),
-                }),
-                Err(error) => Err(Box::new(AnswerFailure {
-                    error,
-                    refund: read.refund,
-                })),
-            };
-        }
-        if !read.finished && !assembler.finished() {
-            return Err(Box::new(AnswerFailure {
-                error: stream_ended_unfinished(),
-                refund: read.refund,
-            }));
-        }
-        // Tool calls the stream named in a way that cannot be read are no
-        // answer: refused here, with why, as the streaming turn refuses them.
-        if let Some(error) = assembler.tool_call_failure() {
-            return Err(Box::new(AnswerFailure {
-                error,
-                refund: read.refund,
-            }));
-        }
-        let body = assembler.finish(read.refund);
-        Ok(Answer {
-            body: BoundedBody {
-                bytes: body.to_string().into_bytes(),
-                over_ceiling: false,
-            },
-            items: None,
+        let read = read_events(response, backend_id, envelope, self.strictness(), |event| {
+            items.read(event);
         })
+        .await;
+        // An answer that could not be read failed there, whatever its stream
+        // came to after, and one whose stream said it was over is whole,
+        // whatever followed. Past its ceiling it is read to its end all the
+        // same: the stream's refunds are there.
+        let broke = read.read_error.filter(|_| !read.finished);
+        let answer = if let Some(error) = items.failed().or(broke) {
+            Err(error)
+        } else if items.past_ceiling() {
+            Err(peer_read::answer_past_ceiling(backend_id))
+        } else if read.finished {
+            items.finish()
+        } else {
+            Err(stream_ended_unfinished())
+        };
+        match answer {
+            Ok(answer) => Ok(Answer {
+                body: BoundedBody {
+                    bytes: items_body(&answer, read.refund).to_string().into_bytes(),
+                    over_ceiling: false,
+                },
+                items: Some(Box::new(answer)),
+            }),
+            Err(error) => Err(Box::new(AnswerFailure {
+                error,
+                refund: read.refund,
+            })),
+        }
     }
 }
 
@@ -309,7 +250,7 @@ pub(crate) struct EventsRead {
     pub(crate) read_error: Option<AppError>,
     /// Whether `[DONE]` arrived.
     pub(crate) finished: bool,
-    /// The last `refunds` the stream carried: the gateway's terminal metadata
+    /// The last `refunds` the stream carried: the gateway's `response.refund`
     /// event, or an unterminated final event holding one.
     pub(crate) refund: Option<Value>,
 }
@@ -600,50 +541,6 @@ pub(crate) fn node_event(
     }
 }
 
-/// The `object` of the gateway's terminal metadata event.
-pub(crate) const METADATA_OBJECT: &str = "eidola.chat.completion.metadata";
-
-/// One choice as its deltas arrive.
-#[derive(Default)]
-struct ChoiceParts {
-    content: String,
-    reasoning_content: Option<String>,
-    reasoning: Option<String>,
-    /// The tool calls, assembled by the streaming turn's rule
-    /// ([`crate::ToolCallAssembler`]).
-    tool_calls: crate::ToolCallAssembler,
-    /// A `tool_calls` delta that is present, not null and not an array: kept
-    /// as it came, so the blocking reader refuses it as it refuses such a
-    /// body.
-    unusable_tool_calls: Option<Value>,
-    finish_reason: Option<Value>,
-    continuable: Option<bool>,
-}
-
-/// A completion being assembled from a stream's chunks.
-///
-/// Each choice's deltas joined in order (`content`, `reasoning_content`,
-/// `reasoning`, and each tool call by its `index`), its finish reason and
-/// `continuable` from the chunk that carries them, the last `usage` the
-/// stream reported, and the answer named (`id`, `created`, `model`) by its
-/// first chunk. The result is the completion a blocking answer is: `content`
-/// null when nothing was given out, the reasoning fields only when something
-/// was, `tool_calls` only when a call was made, each call without the
-/// stream's `index` framing key. Held to the record of the gateway's blocking
-/// answers by `tests::the_assembled_answer_is_the_blocking_answer`.
-#[derive(Default)]
-struct Assembler {
-    id: Option<Value>,
-    created: Option<Value>,
-    model: Option<Value>,
-    choices: BTreeMap<u64, ChoiceParts>,
-    usage: Option<Value>,
-    privacy: Option<Value>,
-    verification: Option<Value>,
-    /// What the deltas taken in add up to, against the answer's ceiling.
-    hold: AnswerHold,
-}
-
 /// What an answer read out of a stream has taken in, against its ceiling.
 ///
 /// **The ceiling is on the answer, not on the stream it arrives in**: every
@@ -652,8 +549,7 @@ struct Assembler {
 /// own ceiling ([`peer_read::MAX_ASSEMBLED_STREAM_BYTES`], asked by
 /// [`read_events`]) and this counts each delta as it came. Once the deltas
 /// pass the ceiling nothing more is taken in, and what was is not an answer;
-/// the stream is still read to its end, where its refunds are. The blocking
-/// read's [`Assembler`] and the streaming turn round both hold to it.
+/// the stream is still read to its end, where its refunds are.
 pub(crate) struct AnswerHold {
     ceiling: usize,
     held: usize,
@@ -685,164 +581,6 @@ impl AnswerHold {
     /// Whether a delta passed the ceiling.
     pub(crate) fn past_ceiling(&self) -> bool {
         self.past_ceiling
-    }
-}
-
-impl Default for AnswerHold {
-    /// A hold without a limit.
-    fn default() -> Self {
-        AnswerHold::under(usize::MAX)
-    }
-}
-
-impl Assembler {
-    /// An assembler that takes in at most `ceiling` bytes of deltas.
-    fn under(ceiling: usize) -> Self {
-        Assembler {
-            hold: AnswerHold::under(ceiling),
-            ..Assembler::default()
-        }
-    }
-
-    fn push(&mut self, event: &Value) {
-        if event.get("object").and_then(Value::as_str) == Some(METADATA_OBJECT) {
-            self.privacy = event.get("privacy").cloned();
-            self.verification = event.get("verification").cloned();
-            return;
-        }
-        if self.hold.past_ceiling() {
-            return;
-        }
-        if self.id.is_none() {
-            self.id = Some(event.get("id").cloned().unwrap_or_else(|| "".into()));
-            self.created = event.get("created").cloned();
-            self.model = event.get("model").cloned();
-        }
-        if let Some(usage) = event.get("usage").filter(|u| !u.is_null()) {
-            self.usage = Some(usage.clone());
-        }
-        let Some(choices) = event.get("choices").and_then(Value::as_array) else {
-            return;
-        };
-        for choice in choices {
-            let index = choice.get("index").and_then(Value::as_u64).unwrap_or(0);
-            if let Some(delta) = choice.get("delta").filter(|d| !d.is_null())
-                && !self.hold.take(delta)
-            {
-                return;
-            }
-            let parts = self.choices.entry(index).or_default();
-            if let Some(delta) = choice.get("delta") {
-                if let Some(text) = delta.get("content").and_then(Value::as_str) {
-                    parts.content.push_str(text);
-                }
-                if let Some(text) = delta.get("reasoning_content").and_then(Value::as_str) {
-                    parts
-                        .reasoning_content
-                        .get_or_insert_default()
-                        .push_str(text);
-                }
-                if let Some(text) = delta.get("reasoning").and_then(Value::as_str) {
-                    parts.reasoning.get_or_insert_default().push_str(text);
-                }
-                match delta.get("tool_calls") {
-                    None | Some(Value::Null) => {}
-                    Some(Value::Array(calls)) => {
-                        parts.tool_calls.push(calls);
-                    }
-                    Some(other) => {
-                        parts
-                            .unusable_tool_calls
-                            .get_or_insert_with(|| other.clone());
-                    }
-                }
-            }
-            if let Some(reason) = choice.get("finish_reason").filter(|r| !r.is_null()) {
-                parts.finish_reason = Some(reason.clone());
-            }
-            if let Some(continuable) = choice.get("continuable").and_then(Value::as_bool) {
-                parts.continuable = Some(continuable);
-            }
-        }
-    }
-
-    /// The first choice's tool-call assembly failure, if any
-    /// ([`crate::ToolCallAssembler`]).
-    fn tool_call_failure(&self) -> Option<AppError> {
-        self.choices.values().find_map(|c| c.tool_calls.failure())
-    }
-
-    /// Whether any choice named a finish reason: a stream that said it was
-    /// done in that place, if not with `[DONE]`.
-    fn finished(&self) -> bool {
-        self.choices.values().any(|c| c.finish_reason.is_some())
-    }
-
-    /// The completion, as a blocking body, carrying `refunds`.
-    fn finish(self, refunds: Option<Value>) -> Value {
-        let choices: Vec<Value> = self
-            .choices
-            .into_iter()
-            .map(|(index, parts)| {
-                let mut message = serde_json::Map::new();
-                message.insert("role".into(), "assistant".into());
-                message.insert(
-                    "content".into(),
-                    if parts.content.is_empty() {
-                        Value::Null
-                    } else {
-                        Value::String(parts.content)
-                    },
-                );
-                if let Some(text) = parts.reasoning_content.filter(|s| !s.is_empty()) {
-                    message.insert("reasoning_content".into(), Value::String(text));
-                }
-                if let Some(text) = parts.reasoning.filter(|s| !s.is_empty()) {
-                    message.insert("reasoning".into(), Value::String(text));
-                }
-                if let Some(unusable) = parts.unusable_tool_calls {
-                    message.insert("tool_calls".into(), unusable);
-                } else if !parts.tool_calls.is_empty() {
-                    message.insert(
-                        "tool_calls".into(),
-                        Value::Array(parts.tool_calls.objects()),
-                    );
-                }
-                let mut choice = serde_json::Map::new();
-                choice.insert("index".into(), index.into());
-                choice.insert("message".into(), Value::Object(message));
-                choice.insert(
-                    "finish_reason".into(),
-                    parts.finish_reason.unwrap_or(Value::Null),
-                );
-                if let Some(continuable) = parts.continuable {
-                    choice.insert("continuable".into(), continuable.into());
-                }
-                Value::Object(choice)
-            })
-            .collect();
-        let mut body = serde_json::Map::new();
-        body.insert("id".into(), self.id.unwrap_or_else(|| "".into()));
-        body.insert("object".into(), "chat.completion".into());
-        body.insert("created".into(), self.created.unwrap_or_else(|| 0.into()));
-        body.insert("model".into(), self.model.unwrap_or_else(|| "".into()));
-        body.insert("choices".into(), Value::Array(choices));
-        if let Some(usage) = self.usage {
-            body.insert("usage".into(), usage);
-        }
-        if let Some(privacy) = self.privacy {
-            body.insert("privacy".into(), privacy);
-        }
-        if let Some(verification) = self.verification {
-            body.insert("verification".into(), verification);
-        }
-        if let Some(refunds) = refunds {
-            body.insert(
-                eidola_common::spend_credentials::REFUNDS_MEMBER.into(),
-                refunds,
-            );
-        }
-        Value::Object(body)
     }
 }
 

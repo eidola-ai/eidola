@@ -181,7 +181,6 @@ struct ChatReader {
     /// calls are kept until the end, and nothing else counts them before.
     hold: AnswerHold,
     finish_reason: Option<String>,
-    continuable: Option<bool>,
     usage: Option<Usage>,
 }
 
@@ -199,7 +198,6 @@ impl ChatReader {
             unusable_calls: None,
             hold: AnswerHold::under(MAX_RESPONSE_BYTES),
             finish_reason: None,
-            continuable: None,
             usage: None,
         }
     }
@@ -232,9 +230,6 @@ impl ChatReader {
         }
         if let Some(reason) = crate::choice_finish_reason(chunk) {
             self.finish_reason = Some(reason.to_string());
-        }
-        if let Some(continuable) = crate::choice_continuable(chunk) {
-            self.continuable = Some(continuable);
         }
         let Some(said) = chunk["choices"].get(0).and_then(|c| c.get(member)) else {
             return Ok(out);
@@ -345,7 +340,7 @@ impl ChatReader {
                 output_tokens: 0,
                 reasoning_tokens: 0,
             }),
-            continuable: self.continuable.filter(|_| cut),
+            continuable: None,
             replay: None,
         });
         Ok((out, self))

@@ -13,7 +13,6 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use eidola_common::chat_request as contract;
 use eidola_common::engine_protocol::{self as protocol, SubsetError, ToolChoice};
 use eidola_common::items::{self, ItemsError};
 use eidola_common::prompt_rules::{self, PromptFormat};
@@ -150,8 +149,8 @@ pub(crate) fn local_sampling(
 ) -> Result<(), RequestRefusal> {
     local_seed(seed)?;
     if let Some(value) = top_k.filter(|v| !v.is_null()) {
-        let Some(read) = value.as_i64().and_then(contract::TopK::from_member) else {
-            return Err(RequestRefusal::invalid("top_k", contract::TOP_K_SHAPE));
+        let Some(read) = value.as_i64().and_then(items::TopK::from_member) else {
+            return Err(RequestRefusal::invalid("top_k", items::TOP_K_SHAPE));
         };
         if i64::from(read.get()) > LOCAL_MAX_TOP_K {
             return Err(RequestRefusal::unsupported(
@@ -289,7 +288,6 @@ pub(super) fn check_items(
     prompt_rules::thinking(
         format,
         prompt_rules::Thinking {
-            enable_thinking: None,
             reasoning_effort: request.reasoning_effort,
             continuation: subset.continuation,
         },
@@ -324,12 +322,12 @@ fn member_refused(body: &Value) -> &'static str {
     const MEMBERS: &[(&str, Reads)] = &[
         ("temperature", reads::<f32>),
         ("top_p", reads::<f32>),
-        ("top_k", reads::<contract::TopK>),
+        ("top_k", reads::<items::TopK>),
         ("min_p", reads::<f32>),
-        ("seed", reads::<contract::Seed>),
-        ("stop", reads::<contract::StopSequence>),
+        ("seed", reads::<items::Seed>),
+        ("stop", reads::<items::StopSequence>),
         ("tool_choice", reads::<ToolChoice>),
-        ("reasoning_effort", reads::<contract::ReasoningEffort>),
+        ("reasoning_effort", reads::<prompt_rules::ReasoningEffort>),
     ];
     MEMBERS
         .iter()

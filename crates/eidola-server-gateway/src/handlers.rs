@@ -1,5 +1,5 @@
 //! Top-level HTTP handlers: health, models, the account service's location,
-//! and the two routes that answer a paid request.
+//! and the route that answers a paid request.
 
 use std::time::Duration;
 
@@ -7,7 +7,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
-use eidola_common::items::{Request as ItemsBody, events::ClientEvent};
+use eidola_common::items::{Request as ResponseRequest, events::ClientEvent};
 use eidola_common::pricing;
 use opentelemetry::KeyValue;
 use tokio::sync::mpsc;
@@ -15,11 +15,11 @@ use tokio::sync::mpsc;
 use crate::AppState;
 use crate::auth::ActSpend;
 use crate::backend::{BackendStreamEvent, ResolvedModel};
-use crate::body::{BodyPermit, ChatRequest, ItemsRequest};
+use crate::body::{BodyPermit, PaidRequest};
 use crate::charge::{RequestPrice, check_completion_ceiling, check_declared_prompt};
-use crate::engine_trust::protocol::Validated;
+use crate::engine_router::subset;
+use crate::engine_trust::protocol::ValidatedRequest;
 use crate::error::ServerError;
-use crate::request::PaidRequest;
 use crate::settlement::{
     PaidInputs, RefusalLabel, check_presented_spends, error_response_with_refunds, record_inputs,
     settle_inputs,
@@ -28,7 +28,7 @@ use crate::stream::{
     EarlyEnding, MAX_REQUEST_DURATION, RequestLimit, handle_streaming_request,
     request_deadline_error, request_shutdown_error,
 };
-use crate::types::{ChatCompletionChunk, ChatCompletionRequest, ErrorResponse, ModelsResponse};
+use crate::types::{ErrorResponse, ModelsResponse};
 
 /// Legacy liveness check. Use `/health/live` for new deployments.
 #[utoipa::path(
@@ -157,9 +157,9 @@ pub async fn list_models(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 /// Send a request to the engines that serve its model, as a stream.
-async fn dispatch_stream<R: PaidRequest>(
+async fn dispatch_stream(
     state: &AppState,
-    request: &Validated<R>,
+    request: &ValidatedRequest,
 ) -> Result<mpsc::Receiver<Result<BackendStreamEvent, ServerError>>, ServerError> {
     engines(state)?.send_stream(request).await
 }
@@ -184,7 +184,7 @@ fn engines(state: &AppState) -> Result<&crate::engine_router::EngineRouter, Serv
 /// gets here ([`refuse_malformed_model`]).
 fn validate_request(
     hold: u128,
-    request: &impl PaidRequest,
+    request: &ResponseRequest,
     resolution: Result<&ResolvedModel, crate::models::ModelRefError>,
 ) -> Result<(ResolvedModel, RequestPrice), ServerError> {
     // The model, resolved to its weights hash, and its pricing.
@@ -243,7 +243,12 @@ pub(crate) fn check_hold_equals_worst_case(
     Ok(())
 }
 
-/// Create a chat completion.
+/// Answer a list of items, or continue the last of them.
+///
+/// A request says what a conversation is made of in the order it was made
+/// (messages, reasoning, function calls and their outputs), and the answer is
+/// more of the same: each output item is given out as it is generated, and can
+/// be sent back as it came.
 ///
 /// Paid with one or two ACT (Anonymous Credit Token) spends in the body's
 /// `credentials` member. Every spend proof is verified, every nullifier is
@@ -255,47 +260,13 @@ pub(crate) fn check_hold_equals_worst_case(
 /// `model` is `tag`, `tag@sha256:<hex>` or `sha256:<hex>` (a full SHA-256 in
 /// lowercase hex), resolved to the model's weights hash before anything else.
 /// A digest, when present, decides alone; a bare tag resolves through this
-/// build's catalog. The response's `model` is `tag@sha256:<hex>` (or
+/// build's catalog. The answer's `model` is `tag@sha256:<hex>` (or
 /// `sha256:<hex>` for a hash named alone).
-#[utoipa::path(
-    post,
-    path = "/v1/chat/completions",
-    tag = "Unlinked",
-    request_body = ChatCompletionRequest,
-    responses(
-        (status = 200, description = "The answer, as server-sent events written in fixed-size frames on a fixed tick: `ChatCompletionChunk` events, then an `EidolaStreamMetadata` event carrying the privacy and verification metadata and the refunds, then `[DONE]`. A stream that ended early (its engine failed, its client stopped reading, it reached the gateway's deadline, or the gateway ended it to shut down) carries the metadata event, charged for what was generated, and no `[DONE]`", content_type = "text/event-stream", body = ChatCompletionChunk),
-        (status = 400, description = "Invalid request; a member the request type does not name, at any depth; a request outside what a node serves (an image part, a `tool_choice` other than `auto` or `none`, a tool with `strict: true`, stop sequences, sampling or a continuation past their bounds) or, for a model that resolves, a conversation its prompt format does not render; a request that does not set `stream` to true (every chat answer is a stream), a malformed model reference (`invalid_model_reference`: not `tag`, `tag@sha256:<hex>` or `sha256:<hex>`), a `cached_prefix` without a `cache_key` or with no cached token, a malformed refund recovery key, more than two credentials, one credential presented twice, a share of zero, or a credential in a header (refused before any credential is spent); or, after the credentials are spent and charged only the request fee (each share's remainder refunded, in input order): a hold above the worst-case cost, a completion ceiling past the model's `max_output_tokens`, a `cached_prefix` to a model that sells no cached prompt rate or declaring a prompt longer than its context window", body = ErrorResponse),
-        (status = 401, description = "Authentication failed", body = ErrorResponse),
-        (status = 402, description = "A hold below the worst-case cost (charged the request fee, or the whole hold where it is smaller)", body = ErrorResponse),
-        (status = 404, description = "The model reference names no model (`model_not_found`); charged the request fee", body = ErrorResponse),
-        (status = 409, description = "A credential already spent (`conflict`; none of the request's credentials is recorded, nothing charged); or the engine refused the request's declared cached prefix before computing anything: `cached_prefix_missing` (its cache does not hold that many of the prompt's leading tokens under the request's `cache_key`) or `prompt_budget_exceeded` (the prompt is longer than `cached_tokens + new_tokens`), charged the request fee; send it again without the declaration", body = ErrorResponse),
-        (status = 410, description = "The model reference names a retired model (`model_retired`); charged the request fee", body = ErrorResponse),
-        (status = 502, description = "Inference engine error; charged the request fee when the engine produced nothing", body = ErrorResponse),
-        (status = 408, description = "The request body did not arrive within the gateway's read deadline; nothing spent", body = ErrorResponse),
-        (status = 503, description = "No engine is available for the model, charged the request fee; or, before anything is spent, the gateway is at capacity reading request bodies or verifying credentials (with `Retry-After`) or is shutting down; or the gateway, shutting down, ended the request before its engine answered: charged the request fee for a declared cached prefix, the whole hold otherwise", body = ErrorResponse, headers(("Retry-After" = u32, description = "Seconds to wait before trying again, sent when the gateway refused for load")))
-    )
-)]
-pub async fn chat_completions(
-    State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
-    ChatRequest(validated, reading): ChatRequest,
-) -> Result<axum::response::Response, ServerError> {
-    answer(state, headers, validated, reading).await
-}
-
-/// Answer a list of items, or continue the last of them.
-///
-/// Paid, priced, refused and refunded as `POST /v1/chat/completions` is, with
-/// the same credentials in the same member. A request says what a
-/// conversation is made of in the order it was made (messages, reasoning,
-/// function calls and their outputs), and the answer is more of the same:
-/// each output item is given out as it is generated, and can be sent back as
-/// it came.
 #[utoipa::path(
     post,
     path = "/v1/responses",
     tag = "Unlinked",
-    request_body = ItemsBody,
+    request_body = ResponseRequest,
     responses(
         (status = 200, description = "The answer, as server-sent events written in fixed-size frames on a fixed tick: `response.created`, each output item (`item.started`, `item.delta`s, `item.done`), `response.done`, then a `response.refund` event carrying the privacy and verification metadata and the refunds, then `[DONE]`. A stream that ended early (its engine failed, its client stopped reading, it reached the gateway's deadline, or the gateway ended it to shut down) carries the `response.refund` event, charged for what was generated, and no `[DONE]`", content_type = "text/event-stream", body = ClientEvent),
         (status = 400, description = "Invalid request; a member the request type does not name; a request outside what a node serves (an empty `input`, an `incomplete` item other than the last, `phase`, `status` or `tokens` on a system or user message, a tool with `strict: true`, stop sequences, sampling or a continuation past their bounds) or, for a model that resolves, a conversation its prompt format does not render; a malformed model reference (`invalid_model_reference`: not `tag`, `tag@sha256:<hex>` or `sha256:<hex>`), a `cached_prefix` without a `cache_key` or with no cached token, a malformed refund recovery key, more than two credentials, one credential presented twice, a share of zero, or a credential in a header (refused before any credential is spent); or, after the credentials are spent and charged only the request fee (each share's remainder refunded, in input order): a hold above the worst-case cost, a `max_output_tokens` past the model's, a `cached_prefix` to a model that sells no cached prompt rate or declaring a prompt longer than its context window", body = ErrorResponse),
@@ -312,17 +283,7 @@ pub async fn chat_completions(
 pub async fn responses(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
-    ItemsRequest(validated, reading): ItemsRequest,
-) -> Result<axum::response::Response, ServerError> {
-    answer(state, headers, validated, reading).await
-}
-
-/// Answer a paid request, whichever route it came by.
-async fn answer<R: PaidRequest>(
-    state: AppState,
-    headers: axum::http::HeaderMap,
-    mut validated: Validated<R>,
-    reading: BodyPermit,
+    PaidRequest(mut validated, reading): PaidRequest,
 ) -> Result<axum::response::Response, ServerError> {
     // The model reference is resolved to a weights hash here, at the edge:
     // the request is rewritten to name the hash, so routing, the node,
@@ -331,14 +292,14 @@ async fn answer<R: PaidRequest>(
     // spent; a well-formed one that names no served model is refused after
     // the credential is spent, charged the request fee, like every
     // validation refusal.
-    let resolution = state.catalog.resolve(validated.request().model());
+    let resolution = state.catalog.resolve(&validated.request().model);
     if let Ok(resolved) = &resolution {
         validated.resolve_model(&resolved.model.sha256);
         // A request that names no completion ceiling asks for the model's
         // declared one — written into the request, so pricing, settlement
         // and the body the node receives all read one number. Left absent,
         // the node would fill the rest of its window, past what was priced.
-        validated.default_completion_ceiling(resolved.model.max_output_tokens);
+        validated.default_ceiling(resolved.model.max_output_tokens);
     }
     // The counter's `model` label must come from the catalog, never the
     // caller's string (the fixed-list rule bounding label cardinality): the
@@ -347,17 +308,18 @@ async fn answer<R: PaidRequest>(
         .as_ref()
         .map(|r| r.model.sha256.clone())
         .unwrap_or_else(|_| "other".to_string());
-    let stream = validated.request().streams();
 
     // **Before any proof is verified**: a request a node would refuse is
     // refused while nothing is spent, which costs the gateway a parse and
     // costs the client nothing. Proof verification is the expensive step, so
     // nothing a client can make fail cheaply may come after it.
-    let presented = refuse_unstreamed(validated.request())
-        .and_then(|()| crate::auth::refuse_header_credentials(&headers))
+    let presented = crate::auth::refuse_header_credentials(&headers)
         .and_then(|()| refuse_malformed_model(resolution.as_ref().err().copied()))
-        .and_then(|()| refuse_unserved(&mut validated, resolution.as_ref().ok()))
-        .and_then(|()| crate::auth::presented_spends(validated.request().credentials()));
+        .and_then(|()| refuse_unserved(&validated, resolution.as_ref().ok()))
+        .and_then(|()| {
+            let presented = validated.request().credentials.as_ref();
+            crate::auth::presented_spends(presented.map_or(&[], |given| &given.0))
+        });
     let result = match presented {
         Ok(acts) => paid_phases(&state, acts, validated, resolution, reading).await,
         Err(e) => Err(e),
@@ -367,8 +329,8 @@ async fn answer<R: PaidRequest>(
     // refund-bearing 4xx/5xx built after the credential was spent — so
     // the status label reads the response, not the `Result`. `rejected`
     // is the pre-flight refusals (a request refused from its body alone, an
-    // invalid or duplicate credential). A streaming request counts
-    // `ok` once the SSE response opens; how the stream itself ends is
+    // invalid or duplicate credential). A request counts
+    // `ok` once its stream opens; how the stream itself ends is
     // `CHAT_STREAM_OUTCOME`'s job. `reason` is the refusal's fixed class.
     let (status, reason) = match &result {
         Ok(response) if response.status().is_success() => ("ok", "none"),
@@ -385,30 +347,12 @@ async fn answer<R: PaidRequest>(
         1,
         &[
             KeyValue::new("model", model_label),
-            KeyValue::new("stream", if stream { "true" } else { "false" }),
             KeyValue::new("status", status),
             KeyValue::new("reason", reason),
         ],
     );
 
     result
-}
-
-/// Refuse a chat request that does not ask for a stream, before anything is
-/// spent. A chat answer is served only as a stream: a stream hands its client
-/// what it paid for whatever ends the request, which one answer written at
-/// the end cannot (`docs/anonymous-credits.md` → Ending a request early). A
-/// client that reads one whole answer asks for a stream and assembles it.
-/// `stream_options` is the gateway's to decide: every request reaches the
-/// engine asking for its usage, and the final usage chunk reaches the client
-/// whatever it asked.
-fn refuse_unstreamed(request: &impl PaidRequest) -> Result<(), ServerError> {
-    if request.streams() {
-        return Ok(());
-    }
-    Err(ServerError::BadRequest {
-        message: "a chat completion is served only as a stream: set `stream` to true".to_string(),
-    })
 }
 
 /// Refuse, before anything is spent, a `model` that is not a reference at
@@ -430,21 +374,21 @@ fn refuse_malformed_model(
 /// resolved, a conversation its prompt format does not render (both by the
 /// node's own rules, `engine_router::subset`). A well-formed reference that
 /// did not resolve is refused after the spend, charged the request fee.
-fn refuse_unserved<R: PaidRequest>(
-    validated: &mut Validated<R>,
+fn refuse_unserved(
+    validated: &ValidatedRequest,
     resolved: Option<&ResolvedModel>,
 ) -> Result<(), ServerError> {
-    R::check(validated)?;
+    let subset = subset::check(validated)?;
     if let Some(resolved) = resolved {
-        R::check_prompt(validated, resolved.architecture)?;
+        subset::check_prompt(validated, &subset, resolved.architecture)?;
     }
     Ok(())
 }
 
-async fn paid_phases<R: PaidRequest>(
+async fn paid_phases(
     state: &AppState,
     acts: Vec<ActSpend>,
-    validated: Validated<R>,
+    validated: ValidatedRequest,
     resolution: Result<ResolvedModel, crate::models::ModelRefError>,
     reading: BodyPermit,
 ) -> Result<axum::response::Response, ServerError> {
@@ -480,9 +424,9 @@ async fn paid_phases<R: PaidRequest>(
 /// request fee ([`refuse_paid`]), and an opened stream finds its client gone at once, releases the
 /// engine and settles as that early ending ([`forward_stream`]). The deadline
 /// bounds it.
-pub(crate) async fn run_paid_request<R: PaidRequest>(
+pub(crate) async fn run_paid_request(
     state: AppState,
-    validated: Validated<R>,
+    validated: ValidatedRequest,
     resolution: Result<ResolvedModel, crate::models::ModelRefError>,
     recording: impl Future<Output = Result<PaidInputs, ServerError>> + Send + 'static,
 ) -> Result<axum::response::Response, ServerError> {
@@ -499,9 +443,9 @@ pub(crate) async fn run_paid_request<R: PaidRequest>(
 /// [`run_paid_request`] with the request's deadline `duration` from its
 /// start rather than [`MAX_REQUEST_DURATION`]: what tests of the deadline
 /// run.
-pub(crate) async fn run_paid_request_within<R: PaidRequest>(
+pub(crate) async fn run_paid_request_within(
     state: AppState,
-    validated: Validated<R>,
+    validated: ValidatedRequest,
     resolution: Result<ResolvedModel, crate::models::ModelRefError>,
     recording: impl Future<Output = Result<PaidInputs, ServerError>> + Send + 'static,
     duration: Duration,
@@ -559,9 +503,9 @@ async fn refuse_paid(
 /// answer, its refunds in it. A request the gateway's shutdown ends
 /// ([`RequestLimit`]) is settled the same way, and one ended before it was
 /// sent to any engine is refused for the request fee.
-pub(crate) async fn open_upstream<R: PaidRequest>(
+pub(crate) async fn open_upstream(
     state: &AppState,
-    validated: &Validated<R>,
+    validated: &ValidatedRequest,
     inputs: &PaidInputs,
     limit: &RequestLimit,
 ) -> Opened {
@@ -581,7 +525,7 @@ pub(crate) async fn open_upstream<R: PaidRequest>(
         ended = limit.reached() => ended,
     };
     let error = error(ended);
-    if validated.request().cached_prefix().is_some() {
+    if validated.request().cached_prefix.is_some() {
         return Opened::Answered(refuse_paid(state, inputs, &error).await);
     }
     let refunds = settle_inputs(state, inputs, inputs.hold()).await;
@@ -644,10 +588,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// A request for items is refused before any spend as a chat request is,
-    /// in the same order, through the router the server runs.
+    /// What is refused before any spend, and in what order, through the router
+    /// the server runs.
     #[tokio::test]
-    async fn the_items_route_refuses_before_any_spend() {
+    async fn the_route_refuses_before_any_spend() {
         use tower::ServiceExt;
 
         let state = crate::credentials::tests::unreachable_state(Default::default());
@@ -838,66 +782,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A token-priced model with easy integer math at `PRICING_SCALE_FACTOR`:
-    /// 1 credit per prompt token, 2 credits per completion token.
-    /// **A chat request that does not ask for a stream is refused before
-    /// anything is spent**, ahead of every check of its credentials: here a
-    /// credential that would itself be refused, which a request asking for a
-    /// stream is refused for instead. The refusal names what to change.
-    #[tokio::test]
-    async fn a_request_that_does_not_ask_for_a_stream_is_refused_before_any_spend() {
-        let state = crate::AppState::new(
-            crate::backend::Catalog::new(None).unwrap(),
-            None,
-            eidola_postgres::create_pool(
-                "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
-                None,
-                None,
-                eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
-            )
-            .unwrap(),
-            [0u8; 32],
-            std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
-            None,
-            None,
-        );
-        let ask = |stream: &str| {
-            let body = format!(
-                r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}]{stream},"credentials":[{{"token":"not-a-token","refund_key":"{}"}}]}}"#,
-                "0".repeat(64)
-            );
-            ChatRequest(
-                ValidatedRequest::from_bytes(axum::body::Bytes::from(body)).unwrap(),
-                BodyPermit(None),
-            )
-        };
-        for blocking in ["", r#","stream":false"#] {
-            let refused = chat_completions(
-                State(state.clone()),
-                axum::http::HeaderMap::new(),
-                ask(blocking),
-            )
-            .await
-            .unwrap_err();
-            let ServerError::BadRequest { message } = &refused else {
-                panic!("refused as a bad request: {refused:?}");
-            };
-            assert!(message.contains("`stream` to true"), "{message}");
-            assert_eq!(refused.status_code(), axum::http::StatusCode::BAD_REQUEST);
-        }
-        let streamed = chat_completions(
-            State(state.clone()),
-            axum::http::HeaderMap::new(),
-            ask(r#","stream":true"#),
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(streamed, ServerError::Unauthorized { .. }),
-            "a request asking for a stream reaches its credential's checks: {streamed:?}"
-        );
-    }
-
     /// **A request no node would serve is refused before any spend**, ahead
     /// of every check of its credentials: here a credential that would itself
     /// be refused, which the request is refused for instead.
@@ -920,21 +804,20 @@ pub(crate) mod tests {
         );
         let ask = |extra: &str| {
             let body = format!(
-                r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"stream":true{extra},"credentials":[{{"token":"not-a-token","refund_key":"{}"}}]}}"#,
+                r#"{{"model":"m","input":[{{"type":"message","role":"user","content":"hi"}}]{extra},"credentials":[{{"token":"not-a-token","refund_key":"{}"}}]}}"#,
                 "0".repeat(64)
             );
-            ChatRequest(
+            PaidRequest(
                 ValidatedRequest::from_bytes(axum::body::Bytes::from(body)).unwrap(),
                 BodyPermit(None),
             )
         };
         for unserved in [
-            r#","tool_choice":"required""#,
-            r#","tools":[{"type":"function","function":{"name":"f","strict":true}}]"#,
+            r#","tools":[{"type":"function","name":"f","strict":true}]"#,
             r#","temperature":-1"#,
             r#","stop":"""#,
         ] {
-            let refused = chat_completions(
+            let refused = responses(
                 State(state.clone()),
                 axum::http::HeaderMap::new(),
                 ask(unserved),
@@ -946,7 +829,7 @@ pub(crate) mod tests {
                 "{unserved}: {refused:?}"
             );
         }
-        let served = chat_completions(State(state.clone()), axum::http::HeaderMap::new(), ask(""))
+        let served = responses(State(state.clone()), axum::http::HeaderMap::new(), ask(""))
             .await
             .unwrap_err();
         assert!(
@@ -980,17 +863,17 @@ pub(crate) mod tests {
         );
         let ask = |model: &str, extra: &str| {
             let body = format!(
-                r#"{{"model":{},"messages":[{{"role":"user","content":"hi"}}],"stream":true{extra},"credentials":[{{"token":"not-a-token","refund_key":"{}"}}]}}"#,
+                r#"{{"model":{},"input":[{{"type":"message","role":"user","content":"hi"}}]{extra},"credentials":[{{"token":"not-a-token","refund_key":"{}"}}]}}"#,
                 serde_json::to_string(model).unwrap(),
                 "0".repeat(64)
             );
-            ChatRequest(
+            PaidRequest(
                 ValidatedRequest::from_bytes(axum::body::Bytes::from(body)).unwrap(),
                 BodyPermit(None),
             )
         };
         let answer = |model: &str, extra: &str| {
-            chat_completions(
+            responses(
                 State(state.clone()),
                 axum::http::HeaderMap::new(),
                 ask(model, extra),
@@ -1079,7 +962,7 @@ pub(crate) mod tests {
             check_hold_equals_worst_case(wc, &price).expect("the exact hold is accepted");
         }
         // The declared hold is its declaration's: 512 at 0.25, 40 at 1, 100
-        // completion at 2; the counted one is the byte contract's 48 at 1.
+        // of output at 2; the counted one is the byte contract's 48 at 1.
         assert_eq!(
             RequestPrice::of(&declared, &model).hold(),
             Some(FEE + 128 + 40 + 200)
@@ -1140,7 +1023,7 @@ pub(crate) mod tests {
         const CREDITS: u128 = 100_000;
         let body = |extra: &str| {
             format!(
-                r#"{{"model":"test-model","messages":[{{"role":"user","content":"hello world!"}}],"max_completion_tokens":100,"stream":true{extra}}}"#
+                r#"{{"model":"test-model","input":[{{"type":"message","role":"user","content":"hello world!"}}],"max_output_tokens":100{extra}}}"#
             )
         };
         let key = r#","cache_key":"_-0123456789abcdefghijklmnopqrstuvwxyzABCDE""#;
@@ -1148,12 +1031,10 @@ pub(crate) mod tests {
         let past_window =
             format!(r#"{key},"cached_prefix":{{"cached_tokens":8000,"new_tokens":193}}"#);
         let counted = body("");
-        let over_ceiling = counted.replace(
-            "\"max_completion_tokens\":100",
-            "\"max_completion_tokens\":4097",
-        );
+        let over_ceiling =
+            counted.replace("\"max_output_tokens\":100", "\"max_output_tokens\":4097");
         let hold_of = |text: &str, model: &Model| {
-            let request: ChatCompletionRequest = serde_json::from_str(text).unwrap();
+            let request: ResponseRequest = serde_json::from_str(text).unwrap();
             worst_case_cost(&request, model)
         };
         let counted_hold = hold_of(&counted, &test_model()).unwrap();
@@ -1329,9 +1210,9 @@ pub(crate) mod tests {
             let end = start + source[start..].find("\n}\n").expect("a closing brace");
             &source[start..end]
         };
-        let handler = body_of("answer");
+        let handler = body_of("responses");
         let default = handler
-            .find("default_completion_ceiling(")
+            .find("default_ceiling(")
             .expect("the handler gives an absent ceiling the declared one");
         let first_read = handler
             .find("paid_phases(")

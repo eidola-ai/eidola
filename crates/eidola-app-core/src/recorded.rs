@@ -211,19 +211,13 @@ mod tests {
     #[test]
     fn a_request_is_kept_as_sent_less_its_padding() {
         let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
-        let messages = [serde_json::json!({"role": "user", "content": "hi"})];
-        let mut sent = eidola_common::chat_completion_request_body(
-            "m",
-            &messages,
-            16,
-            &[],
-            false,
-            false,
-            Some(key),
-            None,
-        );
-        sent[eidola_common::spend_credentials::CREDENTIALS_MEMBER] =
-            serde_json::json!([{ "token": "a-spend-proof", "refund_key": "ab" }]);
+        let sent = serde_json::json!({
+            "model": "m",
+            "input": [{"type": "message", "role": "user", "content": "hi"}],
+            "max_output_tokens": 16,
+            "cache_key": key,
+            "credentials": [{ "token": "a-spend-proof", "refund_key": "ab" }],
+        });
         let text = sent.to_string();
         let padded =
             eidola_common::stream_shape::pad_request_body(text.clone().into_bytes(), 1 << 16);

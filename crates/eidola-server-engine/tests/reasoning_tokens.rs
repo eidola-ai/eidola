@@ -408,45 +408,20 @@ fn a_delimiter_spelled_in_pieces_counts_where_the_parser_splits() {
     }
 }
 
-/// Over the node's wire: every chunk's running usage carries the count, never above
-/// the completion tokens and never decreasing, and the final usage chunk carries the
-/// count the decoder makes of the same tokens.
+/// Over the node's wire: the final usage carries the count the decoder makes of the same
+/// tokens.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_stream_carries_the_count_to_its_final_usage() {
+async fn the_final_usage_carries_the_count() {
     let node = TestNode::start(&[]).await;
-    let events = node
-        .chat_stream(&request("Think about the weather.", 8))
-        .await;
-    let chunks: Vec<serde_json::Value> = events[..events.len() - 1]
-        .iter()
-        .map(|e| serde_json::from_str(e).unwrap())
-        .collect();
-    let mut last = 0;
-    for chunk in &chunks {
-        let Some(usage) = chunk.get("usage") else {
-            continue;
-        };
-        let reasoning = usage["completion_tokens_details"]["reasoning_tokens"]
-            .as_u64()
-            .unwrap_or_else(|| panic!("{chunk}"));
-        assert!(reasoning >= last, "{chunk}");
-        assert!(reasoning <= usage["completion_tokens"].as_u64().unwrap());
-        last = reasoning;
-    }
-    let usage = &chunks.last().unwrap()["usage"];
-    assert_eq!(usage["completion_tokens"], 8);
+    let (status, v) = node.answered(&request("Think about the weather.", 8)).await;
+    assert_eq!(status, 200, "{v}");
+    let usage = &v["usage"];
+    assert_eq!(usage["output_tokens"], 8);
+    assert!(usage["reasoning_tokens"].as_u64().unwrap() <= 8);
     // MiMo thinks by default: unless the dev model's gibberish closed its reasoning,
     // every token is reasoning.
-    let reasoning: String = chunks
-        .iter()
-        .filter_map(|c| c["choices"][0]["delta"]["reasoning_content"].as_str())
-        .collect();
-    let content: String = chunks
-        .iter()
-        .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
-        .collect();
-    if content.is_empty() {
-        assert!(!reasoning.is_empty());
-        assert_eq!(usage["completion_tokens_details"]["reasoning_tokens"], 8);
+    if v["content"] == "" {
+        assert_ne!(v["reasoning_content"], "");
+        assert_eq!(usage["reasoning_tokens"], 8);
     }
 }

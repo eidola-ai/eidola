@@ -36,7 +36,7 @@ fn prompt_text(messages: &Value, tools: Option<&Value>) -> String {
     let template = model.qwen_template();
     let input = ChatInput::from_json(
         &messages.to_string(),
-        tools.map(|t| t.to_string()).as_deref(),
+        tools.map(common::shown_tools_text).as_deref(),
     )
     .unwrap();
     template.render(&input, &qwen_options(None)).unwrap()
@@ -48,7 +48,7 @@ fn prompt_tokens(messages: &Value, tools: Option<&Value>) -> Vec<u32> {
     let template = model.qwen_template();
     let input = ChatInput::from_json(
         &messages.to_string(),
-        tools.map(|t| t.to_string()).as_deref(),
+        tools.map(common::shown_tools_text).as_deref(),
     )
     .unwrap();
     let prompt = template.render_prompt(&input, &qwen_options(None)).unwrap();
@@ -174,10 +174,10 @@ async fn every_prompt_thinks_at_the_templates_defaults() {
     );
 
     let node = QWEN.start(&[]).await;
-    let (status, v) = node.chat_json(&QWEN.body(messages.clone(), 2)).await;
+    let (status, v) = node.answered(&QWEN.body(messages.clone(), 2)).await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(
-        usage(&v, "prompt_tokens"),
+        usage(&v, "input_tokens"),
         prompt_tokens(&messages, None).len() as u64
     );
 }
@@ -235,9 +235,9 @@ async fn a_tool_round_renders_and_calls_come_back_as_tool_calls() {
     assert!(prompt_text(&messages, Some(&tools())).contains("<parameter=limit>\n2\n</parameter>"));
     let mut b = QWEN.body(messages, 4);
     b["tools"] = tools();
-    let (status, v) = node.chat_json(&b).await;
+    let (status, v) = node.answered(&b).await;
     assert_eq!(status, 200, "{v}");
-    assert_eq!(usage(&v, "prompt_tokens"), expected.len() as u64);
+    assert_eq!(usage(&v, "input_tokens"), expected.len() as u64);
 
     let text = "reason\n</think>\n\nsummary\n\n<tool_call>\n<function=lookup>\n\
                 <parameter=query>\nvalue\n</parameter>\n<parameter=limit>\n2\n</parameter>\n\

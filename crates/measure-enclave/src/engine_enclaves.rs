@@ -779,7 +779,7 @@ mod tests {
             "      - ENGINE_GATEWAY_TOKEN\n      - ENGINE_RUST_LOG\n",
         );
         assert!(entry(&extra_secret, &SIDECAR).contains("secrets must be exactly"));
-        let partial = edit(&good, "    - /*\n", "    - /v1/chat/completions\n");
+        let partial = edit(&good, "    - /*\n", "    - /v1/responses\n");
         assert!(entry(&partial, &SIDECAR).contains("shim.paths must expose"));
         let ungranted = edit(&good, "    models: [\"weights\"]\n", "");
         assert!(entry(&ungranted, &SIDECAR).contains("granted exactly the weights pack"));

@@ -25,12 +25,6 @@ pub fn asked() -> Option<Arc<items::Request>> {
     ASKED.try_with(Arc::clone).ok()
 }
 
-/// Whether `EIDOLA_TEST_WIRE=items` asks every harness core to ask Eidola's
-/// routes for items.
-pub fn by_default() -> bool {
-    std::env::var("EIDOLA_TEST_WIRE").as_deref() == Ok("items")
-}
-
 /// What each recorded chat form's items are priced at.
 static PRICES: std::sync::Mutex<Vec<(Value, u64)>> = std::sync::Mutex::new(Vec::new());
 
@@ -39,20 +33,15 @@ pub fn note_price(chat: &Value, request: &items::Request) {
     PRICES.lock().unwrap().push((chat.clone(), tokens));
 }
 
-/// The prompt tokens a request's hold covers, where it was one for items.
-pub fn prompt_tokens_of(chat: &Value) -> Option<u64> {
+/// The prompt tokens the hold of the request `chat` is the form of covers.
+pub fn prompt_tokens_of(chat: &Value) -> u64 {
     let prices = PRICES.lock().unwrap();
-    prices.iter().find(|(of, _)| of == chat).map(|(_, n)| *n)
+    let found = prices.iter().find(|(of, _)| of == chat);
+    found.expect("a request the mock was asked for items by").1
 }
 
-/// The path the harness cores ask Eidola's routes for an answer at.
-pub fn path() -> &'static str {
-    if by_default() {
-        "/v1/responses"
-    } else {
-        "/v1/chat/completions"
-    }
-}
+/// The path Eidola's routes are asked for an answer at.
+pub const PATH: &str = "/v1/responses";
 
 /// An answer the engine gave as items that render to what it generated.
 #[derive(Clone)]

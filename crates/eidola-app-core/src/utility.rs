@@ -212,27 +212,19 @@ impl Inner {
             turn_items::message(Role::System, system),
             turn_items::message(Role::User, user),
         ];
-        let messages = turn_items::chat_messages(&asks, &Default::default());
-
-        // A backend that answers chat only as a stream is asked for one, and
-        // its answer assembled into the body read below (`whole_answer`).
+        // A backend that answers only as a stream has its answer read into the
+        // body read below (`whole_answer`).
         let whole = route.upstream.whole_answer();
         let wire = route.wire;
-        let mut body = match wire {
+        let body = match wire {
             Wire::Items => {
                 turn_items::request_body(&route.wire_model, &asks, max_completion_tokens, &[], None)
             }
-            Wire::Chat => {
-                let mut body = serde_json::json!({
-                    "model": route.wire_model,
-                    "messages": messages,
-                    "max_completion_tokens": max_completion_tokens,
-                });
-                if whole.streams() {
-                    body["stream"] = true.into();
-                }
-                body
-            }
+            Wire::Chat => serde_json::json!({
+                "model": route.wire_model,
+                "messages": turn_items::chat_messages(&asks, &Default::default()),
+                "max_completion_tokens": max_completion_tokens,
+            }),
         };
 
         // The spend side runs only for a remote (eidola) target.
@@ -243,17 +235,11 @@ impl Inner {
                 // Validate the projected prompt against the gateway contract
                 // and known prompt format before asking for a spend hold.
                 if let Some(format) = route.prompt_format() {
-                    match wire {
-                        Wire::Chat => crate::preflight_eidola_prompt(format, &body)?,
-                        Wire::Items => crate::preflight_eidola_items(format, &body)?,
-                    }
+                    crate::preflight_eidola_prompt(format, &body)?;
                 }
                 // A chore call advertises no tools, so the tool-schema term of
                 // the pricing contract is the empty slice.
-                let prompt = match wire {
-                    Wire::Chat => pricing.counted_prompt(&messages, &[]),
-                    Wire::Items => pricing.prompt_of(items::prompt_tokens(&asks, None)),
-                };
+                let prompt = pricing.prompt_of(items::prompt_tokens(&asks, None));
                 let charge = pricing.hold(prompt, max_completion_tokens);
                 if charge == 0 {
                     return Err(AppError::Credential {
@@ -283,10 +269,6 @@ impl Inner {
             .record_credential(spend.as_ref().map(|spend| spend.first_nonce().to_string()));
         if whole.streams() {
             request = request.header("Accept", "text/event-stream");
-        }
-        // A node answers a chat completion only as a stream carrying its usage.
-        if route.upstream.node().is_some() && wire == Wire::Chat {
-            body["stream_options"] = serde_json::json!({ "include_usage": true });
         }
         let mut request = crate::with_chat_body(
             request,

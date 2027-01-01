@@ -34,21 +34,28 @@ use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::chat_request::{
-    CacheKey, CachedPrefixMember, Credentials, FunctionKind, StopSequence, TopK, never_serialized,
-};
 use crate::engine_protocol::{self as protocol, CachedPrefix, ContinueField, SubsetError};
 use crate::prompt_rules::{Follows, ReasoningEffort};
 
-pub use crate::chat_request::Seed;
 pub use crate::engine_protocol::ToolChoice;
 
 mod chat;
 pub mod events;
+mod members;
 mod token_lengths;
 
 pub use chat::{ChatMessage, ChatRole, FunctionCall, chat_messages, check_prompt};
+use members::never_serialized;
+pub use members::{
+    CACHE_KEY_SHAPE, CACHED_PREFIX_SHAPE, CacheKey, CachedPrefixMember, Credentials, FunctionKind,
+    MAX_SEED, MAX_TOP_K, SEED_SHAPE, Seed, StopSequence, TOP_K_SHAPE, TopK,
+};
+#[cfg(feature = "openapi")]
+pub use members::{CachedPrefixSchema, SpendCredential};
 pub use token_lengths::{TOKEN_LENGTHS_SHAPE, TokenLengths};
+
+/// The path a [`Request`] is posted to, at a gateway and at a node.
+pub const ROUTE: &str = "/v1/responses";
 
 /// A request for an answer to, or a continuation of, a list of items. Every
 /// answer is streamed ([`events`]).
@@ -132,7 +139,7 @@ pub struct Request {
     /// are in the engine's prefix cache under this request's `cache_key`, and
     /// it has at most `new_tokens` after them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(value_type = Option<crate::chat_request::CachedPrefixSchema>))]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<CachedPrefixSchema>))]
     pub cached_prefix: Option<CachedPrefixMember>,
 
     /// The anonymous credits paying for this request, in the order the charge
@@ -141,9 +148,21 @@ pub struct Request {
     #[serde(default, skip_serializing_if = "never_serialized")]
     #[cfg_attr(
         feature = "openapi",
-        schema(value_type = Vec<crate::chat_request::SpendCredential>, min_items = 1, max_items = 2)
+        schema(value_type = Vec<SpendCredential>, min_items = 1, max_items = 2)
     )]
     pub credentials: Option<Credentials>,
+}
+
+impl Request {
+    /// [`prompt_tokens`] of its input and tools.
+    pub fn prompt_tokens(&self) -> u64 {
+        prompt_tokens(&self.input, self.tools.as_deref())
+    }
+
+    /// What its `cached_prefix` declares.
+    pub fn declared(&self) -> Option<CachedPrefix> {
+        self.cached_prefix.map(|member| member.0)
+    }
 }
 
 /// One item of a conversation.
@@ -621,7 +640,7 @@ pub fn prompt_tokens(input: &[Item], tools: Option<&[Tool]>) -> u64 {
 
 /// The declaration for a request whose prompt begins with
 /// `anchor_prompt_tokens` tokens the client knows are cached, followed by the
-/// items `added` ([`protocol::declared_prompt`], whose terms these are).
+/// items `added` ([`protocol::declared_after`], whose terms these are).
 pub fn declared_prompt(
     anchor_prompt_tokens: u64,
     added: &[Item],

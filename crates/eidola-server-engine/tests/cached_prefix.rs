@@ -1,15 +1,16 @@
 //! A declared cached prefix (`cached_prefix`) end to end, in process: real HTTP, the
 //! pinned MiMo template and tokenizer, the engine core over the CPU executor, on the
 //! synthetic dev model. A client declares what an earlier request under the same key
-//! left in the engine by the shared rule (`eidola_common::engine_protocol::declared_prompt`);
+//! left in the engine by the shared rule (`eidola_common::engine_protocol::declared_after`);
 //! these tests hold the node and its engine to serving every such declaration, and to
 //! refusing every other one with `409` before anything of it is computed.
 
 mod common;
 
 use base64::Engine as _;
+use common::declared_prompt;
 use common::*;
-use eidola_common::engine_protocol::{CachedPrefix, declared_prompt};
+use eidola_common::engine_protocol::CachedPrefix;
 use eidola_engine::engine::{CacheScope, Engine, Request, SchedulerConfig};
 use eidola_engine::kv::CachePolicy;
 use eidola_engine::sampling::SamplingParams;
@@ -45,7 +46,7 @@ fn body(messages: Value, max_tokens: u32, key: Option<&str>) -> Value {
     let mut b = json!({
         "model": MODEL_ID,
         "messages": messages,
-        "max_completion_tokens": max_tokens,
+        "max_output_tokens": max_tokens,
         "temperature": 0.0,
     });
     if let Some(k) = key {
@@ -64,16 +65,11 @@ fn usage(v: &Value, member: &str) -> u64 {
 }
 
 fn cached(v: &Value) -> u64 {
-    v["usage"]["prompt_tokens_details"]["cached_tokens"]
-        .as_u64()
-        .unwrap()
+    v["usage"]["cached_tokens"].as_u64().unwrap()
 }
 
 fn message_text(v: &Value, member: &str) -> String {
-    v["choices"][0]["message"][member]
-        .as_str()
-        .unwrap_or("")
-        .to_string()
+    v[member].as_str().unwrap_or("").to_string()
 }
 
 /// Asserts a `409` with `kind`, a plain JSON error rather than a stream.
@@ -89,15 +85,15 @@ async fn first_turn(node: &TestNode, key: &str, max_tokens: u32) -> (Value, Valu
         max_tokens,
         Some(key),
     );
-    let (status, answer) = node.chat_json(&first).await;
+    let (status, answer) = node.answered(&first).await;
     assert_eq!(status, 200, "{answer}");
-    assert!(usage(&answer, "prompt_tokens") > 256, "{answer}");
+    assert!(usage(&answer, "input_tokens") > 256, "{answer}");
     (first, answer)
 }
 
 /// The conversation `first` began, extended by its answer and a new user message: the
-/// next turn's request, and the bytes and messages it adds as the pricing walk counts
-/// them (`eidola_common::PromptCharge`: each message, and its `content` and
+/// next turn's request, and the bytes and messages it adds as the pricing contract counts
+/// them (each message, and its `content` and
 /// `reasoning_content` strings).
 fn next_turn(first: &Value, answer: &Value, key: Option<&str>) -> (Value, u64, u64) {
     let reasoning = message_text(answer, "reasoning_content");
@@ -118,17 +114,17 @@ async fn a_new_turn_declaring_the_last_ones_prompt_is_served() {
     let k = key(1);
     let (first, answer) = first_turn(&node, &k, 6).await;
     let (next, bytes, messages) = next_turn(&first, &answer, Some(&k));
-    let prefix = declared_prompt(usage(&answer, "prompt_tokens"), bytes, messages, WINDOW).unwrap();
-    let (status, served) = node.chat_json(&declaring(next.clone(), prefix)).await;
+    let prefix = declared_prompt(usage(&answer, "input_tokens"), bytes, messages, WINDOW).unwrap();
+    let (status, served) = node.answered(&declaring(next.clone(), prefix)).await;
     assert_eq!(status, 200, "{served}");
     assert!(
         cached(&served) >= u64::from(prefix.cached_tokens),
         "{served} {prefix:?}"
     );
-    assert!(usage(&served, "prompt_tokens") <= prefix.prompt_limit());
+    assert!(usage(&served, "input_tokens") <= prefix.prompt_limit());
     // The declaration changes nothing about the answer.
-    let (_, undeclared) = node.chat_json(&next).await;
-    assert_eq!(served["choices"], undeclared["choices"]);
+    let (_, undeclared) = node.answered(&next).await;
+    assert_eq!(served["output"], undeclared["output"]);
 }
 
 /// A regeneration of the same request declaring its own prompt.
@@ -137,18 +133,18 @@ async fn a_regeneration_declaring_its_prompt_is_served() {
     let node = TestNode::start(&[]).await;
     let k = key(2);
     let (first, answer) = first_turn(&node, &k, 6).await;
-    let prefix = declared_prompt(usage(&answer, "prompt_tokens"), 0, 0, WINDOW).unwrap();
-    let (status, again) = node.chat_json(&declaring(first.clone(), prefix)).await;
+    let prefix = declared_prompt(usage(&answer, "input_tokens"), 0, 0, WINDOW).unwrap();
+    let (status, again) = node.answered(&declaring(first.clone(), prefix)).await;
     assert_eq!(status, 200, "{again}");
     assert!(cached(&again) >= u64::from(prefix.cached_tokens), "{again}");
-    assert_eq!(again["choices"], answer["choices"]);
+    assert_eq!(again["output"], answer["output"]);
     // Admitted and finished within one step (the uncached tail and one token): the
     // admission is announced before the tokens all the same.
     let mut one = declaring(first, prefix);
-    one["max_completion_tokens"] = 1.into();
-    let (status, v) = node.chat_json(&one).await;
+    one["max_output_tokens"] = 1.into();
+    let (status, v) = node.answered(&one).await;
     assert_eq!(status, 200, "{v}");
-    assert_eq!(usage(&v, "completion_tokens"), 1);
+    assert_eq!(usage(&v, "output_tokens"), 1);
 }
 
 /// A user message whose continued prompt is just under two quanta (474 tokens), so a
@@ -168,7 +164,6 @@ fn continuing(message: &str, content: &str, max_tokens: u32, key: &str) -> Value
         max_tokens,
         Some(key),
     );
-    b["add_generation_prompt"] = false.into();
     b["continue_final_message"] = "content".into();
     b
 }
@@ -266,15 +261,15 @@ async fn a_continuation_declaring_prompt_and_completion_needs_canonical_tokens()
     for (byte, max) in (20u8..).step_by(2).zip([8u32, 16, 34, 40, 45, 50, 60]) {
         let (full_key, safe_key) = (key(byte), key(byte + 1));
         let first = continuing(&message, so_far, max, &full_key);
-        let (status, answer) = node.chat_json(&first).await;
+        let (status, answer) = node.answered(&first).await;
         assert_eq!(status, 200, "{answer}");
-        let choice = &answer["choices"][0];
-        if choice["finish_reason"] != "length" || choice["continuable"] != true {
+        let choice = &answer;
+        if choice["finish"] != "length" || choice["continuable"] != true {
             continue;
         }
         let (prompt, completion) = (
-            usage(&answer, "prompt_tokens"),
-            usage(&answer, "completion_tokens"),
+            usage(&answer, "input_tokens"),
+            usage(&answer, "output_tokens"),
         );
         let content = message_text(&answer, "content");
         let next = |k: &str| continuing(&message, &format!("{so_far}{content}"), 6, k);
@@ -289,7 +284,7 @@ async fn a_continuation_declaring_prompt_and_completion_needs_canonical_tokens()
         let boundary = full.cached_tokens as usize;
         let canonical = continued_tokens(&next(&full_key))[..boundary] == resumed[..boundary];
 
-        let (status, v) = node.chat_json(&declaring(next(&full_key), full)).await;
+        let (status, v) = node.answered(&declaring(next(&full_key), full)).await;
         if canonical {
             assert_eq!(status, 200, "max {max}: {v} {full:?}");
             assert!(
@@ -304,12 +299,12 @@ async fn a_continuation_declaring_prompt_and_completion_needs_canonical_tokens()
 
         // The earlier prompt alone, under a key whose cache holds nothing else.
         let (status, again) = node
-            .chat_json(&continuing(&message, so_far, max, &safe_key))
+            .answered(&continuing(&message, so_far, max, &safe_key))
             .await;
         assert_eq!(status, 200);
-        assert_eq!(again["choices"], answer["choices"]);
+        assert_eq!(again["output"], answer["output"]);
         let safe = declared_prompt(prompt, content.len() as u64, 0, WINDOW).unwrap();
-        let (status, v) = node.chat_json(&declaring(next(&safe_key), safe)).await;
+        let (status, v) = node.answered(&declaring(next(&safe_key), safe)).await;
         assert_eq!(status, 200, "max {max}: {v} {safe:?}");
         assert!(
             cached(&v) >= u64::from(safe.cached_tokens),
@@ -347,7 +342,7 @@ async fn a_declaration_whose_entry_expired_is_refused_before_compute() {
 /// what it left, sent under `key`.
 async fn declarations(node: &TestNode, first_key: &str, key: &str) -> [Value; 2] {
     let (first, answer) = first_turn(node, first_key, 6).await;
-    let prompt = usage(&answer, "prompt_tokens");
+    let prompt = usage(&answer, "input_tokens");
     let (next, bytes, messages) = next_turn(&first, &answer, Some(key));
     let mut regen = declaring(first, declared_prompt(prompt, 0, 0, WINDOW).unwrap());
     regen["cache_key"] = key.into();
@@ -368,7 +363,7 @@ async fn refuse_without_a_step(node: &TestNode, bodies: [Value; 2]) {
                 s.in_engine == 0 && s.kv_keys_held == 0
             })
             .await;
-        let (status, v) = node.chat_json(&b).await;
+        let (status, v) = node.answered(&b).await;
         assert_refused(status, &v, "cached_prefix_missing");
         let after = node
             .wait_for(std::time::Duration::from_secs(5), |s| s.in_engine == 0)
@@ -387,7 +382,7 @@ async fn a_refusal_after_waiting_for_admission_is_still_a_plain_error() {
     let node = TestNode::start(&[(env::MAX_SEQS, "1")]).await;
     let busy = body(json!([{"role": "user", "content": "hi"}]), 200, None);
     let running = {
-        let req = node.chat(&busy);
+        let req = node.ask(&busy);
         tokio::spawn(async move { req.send().await.unwrap().bytes().await.unwrap() })
     };
     node.wait_for(std::time::Duration::from_secs(10), |s| s.in_engine == 1)
@@ -403,7 +398,7 @@ async fn a_refusal_after_waiting_for_admission_is_still_a_plain_error() {
             new_tokens: 1024,
         },
     );
-    let (status, v) = node.chat_json(&declared).await;
+    let (status, v) = node.answered(&declared).await;
     assert_refused(status, &v, "cached_prefix_missing");
     // The engine thread publishes its counters after it has answered.
     node.wait_for(std::time::Duration::from_secs(10), |s| {
@@ -420,7 +415,7 @@ async fn a_prompt_past_its_budget_is_refused_before_submission() {
     let node = TestNode::start(&[]).await;
     let k = key(12);
     let (first, answer) = first_turn(&node, &k, 6).await;
-    let prompt = usage(&answer, "prompt_tokens");
+    let prompt = usage(&answer, "input_tokens");
     let (next, bytes, messages) = next_turn(&first, &answer, Some(&k));
     let fair = declared_prompt(prompt, bytes, messages, WINDOW).unwrap();
     let before = node
@@ -438,9 +433,9 @@ async fn a_prompt_past_its_budget_is_refused_before_submission() {
             new_tokens: (prompt - 257) as u32,
         },
     ] {
-        let (status, v) = node.chat_json(&declaring(first.clone(), prefix)).await;
+        let (status, v) = node.answered(&declaring(first.clone(), prefix)).await;
         assert_refused(status, &v, "prompt_budget_exceeded");
-        let (status, v) = node.chat_json(&declaring(next.clone(), prefix)).await;
+        let (status, v) = node.answered(&declaring(next.clone(), prefix)).await;
         assert_refused(status, &v, "prompt_budget_exceeded");
     }
     let after = node.stats();
@@ -454,7 +449,7 @@ async fn a_prompt_past_its_budget_is_refused_before_submission() {
         cached_tokens: 256,
         new_tokens: (prompt - 256) as u32,
     };
-    let (status, v) = node.chat_json(&declaring(first.clone(), exact)).await;
+    let (status, v) = node.answered(&declaring(first.clone(), exact)).await;
     assert_eq!(status, 200, "{v}");
     assert!(cached(&v) >= 256);
     // Counted once it was served, with every refusal before it: none was the engine's.
@@ -473,7 +468,7 @@ async fn a_declared_prompt_past_the_window_is_refused_for_its_length() {
     let node = TestNode::start(&[]).await;
     let k = key(14);
     let (first, answer) = first_turn(&node, &k, 6).await;
-    let prompt = usage(&answer, "prompt_tokens");
+    let prompt = usage(&answer, "input_tokens");
     // The conversation, extended by a message that alone fills the window.
     let addition = long_message().repeat(4);
     let mut messages = first["messages"].as_array().unwrap().clone();
@@ -493,11 +488,11 @@ async fn a_declared_prompt_past_the_window_is_refused_for_its_length() {
         })
         .await;
 
-    let (status, v) = node.chat_json(&declaring(next.clone(), prefix)).await;
+    let (status, v) = node.answered(&declaring(next.clone(), prefix)).await;
     assert_eq!(status, 400, "{v}");
     assert_eq!(v["error"]["type"], "context_length_exceeded", "{v}");
     // Undeclared, it is refused the same way: the declaration changed nothing.
-    let (status, v) = node.chat_json(&next).await;
+    let (status, v) = node.answered(&next).await;
     assert_eq!(status, 400, "{v}");
     assert_eq!(v["error"]["type"], "context_length_exceeded", "{v}");
     let after = node.stats();
@@ -519,9 +514,9 @@ async fn a_declaration_covering_the_final_token_is_missing() {
     let node = TestNode::start(&[]).await;
     let k = key(13);
     let (first, answer) = first_turn(&node, &k, 6).await;
-    let prompt = usage(&answer, "prompt_tokens") as u32;
+    let prompt = usage(&answer, "input_tokens") as u32;
     let (status, v) = node
-        .chat_json(&declaring(
+        .answered(&declaring(
             first,
             CachedPrefix {
                 cached_tokens: prompt,
@@ -569,7 +564,7 @@ async fn a_declaration_outside_the_shape_or_without_a_key_is_invalid() {
         with(json!([256, 10]), true),
         with(json!(256), true),
     ] {
-        let (status, v) = node.chat_json(&b).await;
+        let (status, v) = node.answered(&b).await;
         assert_eq!(status, 400, "{b}: {v}");
         assert_eq!(v["error"]["type"], "invalid_request_error", "{b}: {v}");
     }
@@ -588,12 +583,12 @@ async fn a_declaration_outside_the_shape_or_without_a_key_is_invalid() {
 async fn a_null_declaration_is_none() {
     let node = TestNode::start(&[]).await;
     let mut b = body(json!([{"role": "user", "content": "hi"}]), 4, None);
-    let (status, plain) = node.chat_json(&b).await;
+    let (status, plain) = node.answered(&b).await;
     assert_eq!(status, 200);
     b["cached_prefix"] = Value::Null;
-    let (status, v) = node.chat_json(&b).await;
+    let (status, v) = node.answered(&b).await;
     assert_eq!(status, 200, "{v}");
-    assert_eq!(v["choices"], plain["choices"]);
+    assert_eq!(v["output"], plain["output"]);
 }
 
 /// With the prefix cache on, the block size must divide the declared quantum, or the

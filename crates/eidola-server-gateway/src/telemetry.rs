@@ -231,7 +231,7 @@ pub mod metrics {
             .build()
     });
 
-    /// Total tokens processed in chat completions (by model and type):
+    /// Total tokens processed in answers (by model and type):
     /// `prompt` and `completion` as the engine reported them, and
     /// `declared_cached_prompt`, the prompt tokens a request declared cached
     /// and was charged at the cached rate. What an engine reports about its
@@ -245,15 +245,14 @@ pub mod metrics {
     pub static CHAT_TOKENS: LazyLock<Counter<u64>> = LazyLock::new(|| {
         meter()
             .u64_counter("chat.completion.tokens")
-            .with_description("Chat completion tokens processed")
+            .with_description("Tokens processed by answered requests")
             .build()
     });
 
-    /// Total chat completion requests reaching the handler (by model,
-    /// stream, status, reason). `status` is `ok` (2xx response opened),
+    /// Total paid requests reaching the handler (by model, status, reason). `status` is `ok` (2xx response opened),
     /// `error` (a refund-bearing error response built after the credential
-    /// was spent), or `rejected` (pre-flight refusal: a request not asking
-    /// for a stream, an invalid or duplicate credential). `reason` is `none`
+    /// was spent), or `rejected` (pre-flight refusal: a request no node
+    /// serves, an invalid or duplicate credential). `reason` is `none`
     /// for `ok`, and otherwise the refusal's fixed class
     /// (`ServerError::label`): `bad_request`, `payment_required`,
     /// `unavailable` (no engine took it), an engine's error type resolved
@@ -264,7 +263,7 @@ pub mod metrics {
     pub static CHAT_REQUESTS: LazyLock<Counter<u64>> = LazyLock::new(|| {
         meter()
             .u64_counter("chat.completion.requests")
-            .with_description("Chat completion requests")
+            .with_description("Paid inference requests")
             .build()
     });
 
@@ -287,7 +286,7 @@ pub mod metrics {
     pub static CHAT_STREAM_DURATION: LazyLock<Histogram<f64>> = LazyLock::new(|| {
         meter()
             .f64_histogram("chat.completion.stream.duration")
-            .with_description("Wall time of a streaming chat completion")
+            .with_description("Wall time of a streamed answer")
             .with_unit("s")
             .with_boundaries(LATENCY_BUCKETS.to_vec())
             .build()
@@ -339,7 +338,7 @@ pub mod metrics {
             .build()
     });
 
-    /// Attempts to hand a chat request to an engine, by `model` and
+    /// Attempts to hand a request to an engine, by `model` and
     /// `outcome`: `response` (the engine answered with a stream),
     /// `no_headers` (no response headers in time), `opened_while_waiting`
     /// (a request that declares a cached prefix gave up on an engine whose
@@ -348,15 +347,14 @@ pub mod metrics {
     /// `misconfigured` (the engine refused the gateway's token, weights or
     /// model; its breaker opens), `overloaded` (at capacity; the next engine
     /// is tried), `draining` (shutting down; withdrawn from placement, and
-    /// the next engine is tried), `not_served` (the engine has no such route;
-    /// the next is tried), `refused` (any other answer, returned to
+    /// the next engine is tried), `refused` (any other answer, returned to
     /// the client), and
     /// `none_available` (no engine was left to try, counted once per
     /// request).
     pub static ENGINE_DISPATCH_ATTEMPTS: LazyLock<Counter<u64>> = LazyLock::new(|| {
         meter()
             .u64_counter("engine.dispatch.attempts")
-            .with_description("Attempts to dispatch a chat request to an engine, by outcome")
+            .with_description("Attempts to dispatch a request to an engine, by outcome")
             .build()
     });
 

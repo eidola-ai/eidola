@@ -237,10 +237,11 @@ pub fn check_weights_pack(
     Ok(())
 }
 
-/// The shim must expose chat, both routes the gateway probes before
-/// routing traffic, and the operator's liveness and readiness probes.
+/// The shim must expose the route that answers requests, both routes the
+/// gateway probes before routing traffic, and the operator's liveness and
+/// readiness probes.
 pub const NODE_ROUTES: &[&str] = &[
-    "/v1/chat/completions",
+    "/v1/responses",
     "/v1/engine/info",
     "/healthz",
     "/health/live",
@@ -628,14 +629,8 @@ mod tests {
 
     #[test]
     fn shim_paths_match_as_the_shim_matches() {
-        assert!(shim_path_matches(
-            "/v1/chat/completions",
-            "/v1/chat/completions"
-        ));
-        assert!(!shim_path_matches(
-            "/v1/chat/completions",
-            "/v1/chat/completions/x"
-        ));
+        assert!(shim_path_matches("/v1/responses", "/v1/responses"));
+        assert!(!shim_path_matches("/v1/responses", "/v1/responses/x"));
         assert!(shim_path_matches("/*", "/healthz"));
         assert!(shim_path_matches("/v1/*", "/v1/engine/info"));
         assert!(!shim_path_matches("/v1/*", "/v1"));
@@ -654,7 +649,7 @@ mod tests {
         }
         assert!(check_shim_paths(NODE_ROUTES).is_ok());
         assert!(check_shim_paths(&[]).is_err());
-        assert!(check_shim_paths(&["/v1/chat/completions"]).is_err());
+        assert!(check_shim_paths(&["/v1/responses"]).is_err());
         assert!(check_shim_paths(&["/*", "/admin"]).is_err());
         assert!(check_shim_paths(&["v1/*", "/healthz", "/health/*"]).is_err());
     }

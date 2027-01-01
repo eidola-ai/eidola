@@ -11,13 +11,12 @@ publish.workspace = true
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-# Contract fidelity, not convenience: the pricing contract's *walk* (which
-# parts of a chat-completion request count, and how each is measured) must be
-# one implementation, or the client and server drift. Both consumers already
-# carry serde_json 1 — this adds no code, trust, or compile time to any
-# binary. Declared featureless on purpose: see `json_text_bytes` on why
-# `preserve_order` cannot skew the measure, and the crate docs for the rule
-# that governs any future dependency here.
+# Contract fidelity, not convenience: what a request's prompt is priced as
+# (which parts count, and how each is measured) must be one implementation, or
+# the client and server drift. Every consumer already carries serde_json 1, so
+# this adds no code, trust, or compile time to any binary. Declared featureless
+# on purpose: a length does not depend on `preserve_order`. The crate docs have
+# the rule that governs any future dependency here.
 serde_json = { version = "1", default-features = false, features = ["std"] }
 # `engine_deployment::deployment`: one engine deployment's config and sidecar,
 # checked whole. Optional, enabled only by the gateway's build and tests and by
@@ -50,8 +49,8 @@ sha2 = { version = "0.11", optional = true }
 # through `hkdf`, the account service through `eidola-billing`),
 # `sha2 0.11` and `base64 0.23`.
 hmac = { version = "0.13", optional = true }
-# `chat_request`: the outer chat-completion request, one strict type read by
-# the gateway and the inference node and built and checked by app-core. Its
+# `items`: the request, one strict type read by the gateway and the inference
+# node and built and checked by app-core. Its
 # secret members (the prefix-cache key, the credentials' refund keys) are
 # scrubbed on drop. Optional, enabled only by those three, each of which
 # already depends on `serde` (derive), `zeroize 1` and `base64 0.23`.
@@ -65,8 +64,8 @@ deployment = ["dep:serde_yaml", "dep:serde", "dep:unsafe-libyaml", "dep:sha2"]
 spend-credentials = ["dep:base64", "dep:serde"]
 catalog = ["dep:toml", "dep:sha2", "dep:serde"]
 issuance-authorization = ["dep:hmac", "dep:sha2", "dep:base64"]
-chat-request = ["dep:serde", "dep:zeroize", "spend-credentials"]
-openapi = ["chat-request", "dep:utoipa"]
+items = ["dep:serde", "dep:zeroize", "spend-credentials"]
+openapi = ["items", "dep:utoipa"]
 # `test_fixtures`: deployments for tests. Enabled only by dev-dependencies.
 test-fixtures = []
 

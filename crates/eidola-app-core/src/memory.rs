@@ -56,7 +56,7 @@
 //! byte-stable, so a revision moves as few bytes as the rule allows.
 //!
 //! The bytes ride the `messages` array like everything else, so
-//! `eidola_common::prompt_charge` covers them on both sides by construction.
+//! `eidola_common::items::prompt_tokens` covers them on both sides by construction.
 //!
 //! # The tool seam
 //!

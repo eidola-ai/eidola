@@ -8,7 +8,7 @@
 //! * [`model`] — the weights hash, checked before loading, and the loaded model.
 //! * [`storage`] — the `verified-readonly` storage check (mount and superblock read-only).
 //! * [`swap`] — the boot refusal of a guest with active swap.
-//! * [`api`] — the strict request subset; [`error`] — refusals, with log-safe `Display`.
+//! * [`items`] — the wire contract; [`error`] — refusals, with log-safe `Display`.
 //! * [`pipeline`] — template, tokens, sampling and cache scope in; detokenizer, stop
 //!   sequences, reasoning and tool calls out.
 //! * [`worker`] — the engine's step loop on its own thread, and the bridge to it.
@@ -20,7 +20,6 @@
 //!
 //! Doctrine lives in this crate's `AGENTS.md`.
 
-pub mod api;
 pub mod auth;
 pub mod config;
 #[cfg(feature = "cuda")]

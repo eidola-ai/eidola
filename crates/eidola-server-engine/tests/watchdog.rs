@@ -183,10 +183,9 @@ async fn a_stalled_step_ends_the_stream_with_an_error_and_exits() {
     })
     .await;
 
-    let mut body = common::request("hello", 8);
-    body["stream"] = true.into();
+    let body = common::request("hello", 8);
     let start = Instant::now();
-    let events = tokio::time::timeout(Duration::from_secs(20), node.chat_stream(&body))
+    let events = tokio::time::timeout(Duration::from_secs(20), node.events(&body))
         .await
         .expect("the stalled stream ended");
     let took = start.elapsed();
@@ -224,7 +223,7 @@ async fn a_stalled_step_ends_the_stream_with_an_error_and_exits() {
     // A request after the trip is refused rather than queued behind the stuck step.
     let (status, _) = tokio::time::timeout(
         Duration::from_secs(5),
-        node.chat_json(&common::request("again", 4)),
+        node.answered(&common::request("again", 4)),
     )
     .await
     .expect("refused at once");

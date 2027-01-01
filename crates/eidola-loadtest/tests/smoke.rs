@@ -104,7 +104,7 @@ async fn a_short_run_settles_every_spend() {
         name,
         weight: 1,
         prompt_bytes,
-        max_completion_tokens: 8,
+        max_output_tokens: 8,
         reader,
     };
     let classes = vec![
