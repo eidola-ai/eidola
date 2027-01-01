@@ -8,7 +8,7 @@
 //! delete + re-insert with fresh ids), *any* save to the Default template — a
 //! removal, an addition, even a plain rename — left no row at the well-known
 //! id, so the next launch injected the seeded agent back into the template and
-//! from there into every new space (task 41).
+//! from there into every new space.
 //!
 //! These tests model a restart the way `db_lock.rs` does: drop the first core
 //! (releasing the advisory lock), then open a second one over the same dirs.
@@ -134,7 +134,7 @@ fn reopening_an_untouched_database_does_not_duplicate_the_seeded_agent() {
     });
 }
 
-/// The reported bug (task 41): the user removes the seeded agent from the
+/// The reported bug: the user removes the seeded agent from the
 /// Default template, keeping another. It must stay removed across a restart.
 #[test]
 fn a_removed_default_agent_stays_removed_across_a_restart() {

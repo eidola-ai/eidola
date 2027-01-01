@@ -19,7 +19,7 @@
 //! - [`inspector`] — the per-space settings panel that splits the window.
 //! - [`inspector_participants`] — that panel's Participants section (the roster
 //!   the standalone Participants window used to hold).
-//! - [`keyboard`] — the two-level keyboard model over the tree (wave B).
+//! - [`keyboard`] — the two-level keyboard model over the tree.
 //! - [`minimap`] — the topology minimap.
 //! - [`traces`] — the per-post trace disclosure (what a turn actually did).
 //!
@@ -531,8 +531,8 @@ pub struct SpaceView {
     /// quoted, awaiting a choice of which referencing post to visit. Window-
     /// local picker state, like the band menu.
     pub(crate) highlight_picker: Option<HighlightPicker>,
-    /// The open **quote-into-another-conversation** picker, if any (task 37's
-    /// creation UI): the passage, and — once a destination is chosen — the
+    /// The open **quote-into-another-conversation** picker, if any:
+    /// the passage, and — once a destination is chosen — the
     /// destination the visibility statement names. Window-local transient
     /// state, like the highlight picker it sits beside.
     pub(crate) quote_destination: Option<references::QuoteDestination>,
@@ -879,8 +879,8 @@ pub struct SpaceView {
     /// stay valid because the branch (and thus the page height) is fixed.
     pub(crate) minimap_drag: Option<minimap::MinimapDrag>,
 
-    /// A minimal honest error band (e.g. a submit failing before onboarding
-    /// exists). Full onboarding is a later, separate window.
+    /// A minimal honest error band (e.g. a submit that failed). Onboarding
+    /// is a separate window.
     ///
     /// **The typed error, not its text.** `error_copy` reads the reader's
     /// locale, so a formatted string held here is a cached render decision:
@@ -891,8 +891,8 @@ pub struct SpaceView {
     /// its `AppError` for the same reason.)
     pub(crate) error: Option<AppError>,
 
-    /// A quiet notice about a **reference** that could not be followed (task
-    /// 37): the reader clicked a quote from a conversation they take no part
+    /// A quiet notice about a **reference** that could not be followed:
+    /// the reader clicked a quote from a conversation they take no part
     /// in. Its own field rather than `error`'s, because a refusal is not a
     /// failure — nothing broke, there is nothing to retry, and the band it
     /// renders in is the muted one.
@@ -1031,7 +1031,7 @@ pub struct SpaceView {
     pub(crate) inspector_participant_add: Option<inspector_participants::ParticipantAdd>,
     /// The open "save these participants as a template" form, if any.
     pub(crate) inspector_template_form: Option<inspector_participants::TemplateForm>,
-    /// The open "Invite an agent…" form, if any — task 37's grant, where a
+    /// The open "Invite an agent…" form, if any — the grant, where a
     /// space gives an agent (shared, or one that has to be shared first)
     /// membership as an observer.
     pub(crate) inspector_invite: Option<inspector_participants::InviteForm>,
@@ -1128,7 +1128,7 @@ impl SpaceView {
             None => spaces.update(cx, |s, cx| s.create(cx)),
         };
         // Tell the entity this window is drawing it. A space is not a singleton
-        // on screen, so a cross-window handoff (task 37's quote) has to be able
+        // on screen, so a cross-window handoff (a quote) has to be able
         // to ask whether this conversation is *already* open, and to address
         // itself to one of the windows that has it. Registered on the entity
         // rather than in a store map keyed by id because the entity is the one
@@ -1431,7 +1431,7 @@ impl SpaceView {
 
     /// The **trailing** draft's editor state — the tail composer at the end of
     /// the current branch, whether or not it is the active one. The type-to-
-    /// compose jump (task 38) targets exactly this, so its test needs to seed
+    /// compose jump targets exactly this, so its test needs to seed
     /// and read it while nothing is composing.
     #[doc(hidden)]
     pub fn tail_draft_state_for_test(&self) -> Option<Entity<MarkdownEditorState>> {
@@ -3233,7 +3233,7 @@ impl Render for SpaceView {
         self.sync_shared_drafts(window, cx);
         self.sync_tail_drafts(window, cx);
         self.resume_composing(window, cx);
-        // A quote another window sent this space (task 37): take it and attach
+        // A quote another window sent this space: take it and attach
         // it to a draft. **After** `sync_tail_drafts`, so it lands in the
         // branch's real tail composer rather than minting one that the sync
         // would then prune.
@@ -3331,8 +3331,8 @@ impl Render for SpaceView {
         // Both ends of the branch, from the one definition every settle reads
         // (`layout::page_end_ys`): the document end bounds the scroll range,
         // and the *content* end — the document less a trailing draft's
-        // speculative runway — is where a reader comes to rest (task 46,
-        // bug 2). They coincide on every frame a turn is actually streaming.
+        // speculative runway — is where a reader comes to rest.
+        // They coincide on every frame a turn is actually streaming.
         let ends = self.page_end_ys(&tree, page_width, window_h);
         self.scroll_min_y.set(ends.document);
         let prev_content_end = self.follow_anchor.replace(ends.content);
@@ -3501,7 +3501,7 @@ impl Render for SpaceView {
             // what was painted before it — so as a *first* child the band both
             // sat under the posts (no fade) and let a press in the header reach
             // the `MarkdownEditor` beneath it, which then dragged out a
-            // selection while the window moved (task 32). It stays ahead of the
+            // selection while the window moved. It stays ahead of the
             // composer and minimap, which paint over it as before.
             // The find bar, painted **before** the drag band: its surface
             // spans from the window top so it reads as one panel, and the band
@@ -3820,8 +3820,8 @@ impl SpaceView {
     /// document** (`end`, the caller's `content_end`): a trailing draft's slot
     /// is a window of speculative runway, and a reader following a reply must
     /// come to rest on the reply — not be carried past it the moment the stream
-    /// closes and `sync_tail_drafts` docks a fresh composer under it (task 46,
-    /// bug 2). The two coincide whenever no draft trails the selected path,
+    /// closes and `sync_tail_drafts` docks a fresh composer under it.
+    /// The two coincide whenever no draft trails the selected path,
     /// which is every frame a turn is actually streaming. The *observation*
     /// reads the same value, so following survives the frame the draft appears
     /// on rather than disengaging on its own correction.
@@ -4349,8 +4349,8 @@ impl SpaceView {
         )
     }
 
-    /// A minimal honest error band pinned over the bottom (Phase 1 surface for a
-    /// typed submit failure; onboarding is a later, separate window). Renders
+    /// A minimal honest error band pinned over the bottom (for a
+    /// typed submit failure; onboarding is a separate window). Renders
     /// nothing when there's no error.
     /// The failed-attempt **recovery notice** — a dismissible, on-theme card
     /// attached to the bottom of the failed exchange (never a terminal wall).
@@ -4661,7 +4661,7 @@ impl SpaceView {
     const BAND_REFERENCE: usize = 1;
     const BAND_CASCADE: usize = 2;
 
-    /// The quiet, dismissible **denied-follow** notice (task 37): a quote whose
+    /// The quiet, dismissible **denied-follow** notice: a quote whose
     /// source conversation this reader takes no part in. Muted, not danger —
     /// nothing failed, and there is nothing to retry; the way onward is a
     /// membership the reader would have to be given. It carries no Copy either:

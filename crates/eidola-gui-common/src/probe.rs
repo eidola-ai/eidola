@@ -4,7 +4,7 @@
 //!
 //! 1. **Accessibility** (always): sets the AccessKit role and label on the
 //!    element via gpui's a11y builders, so assistive technology sees a real
-//!    node — and, since wave B, the **focus attributes derived from that
+//!    node — and the **focus attributes derived from that
 //!    role** (see [`crate::focus`]): an interactive role becomes a focusable
 //!    tab stop wearing the focus-visible ring, a container role stays a
 //!    container. This requires the element to also carry an [`ElementId`]
@@ -238,8 +238,8 @@ pub trait Probe: StatefulInteractiveElement + ParentElement + Sized {
     /// **Scope is deliberately narrow: only for a wrapper whose inner widget
     /// is itself the accessible node** (today: the `Input` wrappers — the
     /// widget owns the tracked focus handle, emits the `TextInput` node, and
-    /// carries the label via `Input::aria_label`). This is the bounds-only
-    /// slice of task 43's un-hoist design pulled forward. [`Probe::probe`]
+    /// carries the label via `Input::aria_label`).
+    /// [`Probe::probe`]
     /// remains the default annotation; reaching for this anywhere the wrapper
     /// is the control would silently remove the control from the a11y tree.
     ///
@@ -288,7 +288,7 @@ pub trait Probe: StatefulInteractiveElement + ParentElement + Sized {
                 this = this.aria_value(value);
             }
         }
-        // Wave B: focus is derived from the role, so one annotation still
+        // Focus is derived from the role, so one annotation still
         // carries everything. `tab_index(0)` puts the element at index 0 of
         // whatever tab *group* encloses it — the enclosing landmark supplies
         // the region's place in the order (`focus::region`), and equal indices

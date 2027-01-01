@@ -360,7 +360,7 @@ impl SpaceView {
         // no phantom reserve band above a sole composer.
         let reserve = self.doc_reserve();
         let selected_h = self.selected_total_height(roots, page_width, viewport_h);
-        // A floating, off-branch draft pads the page bottom (item 4); fold it
+        // A floating, off-branch draft pads the page bottom; fold it
         // into the denominator + a trailing spacer so the scroll indicator maps
         // 1:1 to the real scrollable height on every branch.
         let pad = self.floating_pad(roots, page_width, viewport_h);
@@ -505,8 +505,8 @@ impl SpaceView {
                         // VoiceOver activation is unaffected either way, since
                         // `Action::Click` synthesizes a press rather than
                         // invoking listeners. Giving the cells a *real*
-                        // keyboard activation is the recorded follow-up
-                        // (task 12); the arrow keys over the post tree are the
+                        // keyboard activation is still
+                        // to do; the arrow keys over the post tree are the
                         // conversation's navigation surface today.
                         .when(!interactive, |d| d.tab_stop(false))
                         .relative()

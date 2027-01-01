@@ -148,7 +148,7 @@ struct AppGlobal {
     /// every window's root is a `gpui_component::Root` (see
     /// [`try_focus_existing`]), so the view can't be recovered by
     /// downcasting the handle — and a deep link into a *specific* raw exchange
-    /// (a space's trace row, task 34) has to reach the view, not just the
+    /// (a space's trace row) has to reach the view, not just the
     /// window.
     record_view: Option<gpui::WeakEntity<RecordView>>,
     /// The raw exchange a deep link asked the Record window for while that
@@ -307,10 +307,10 @@ pub fn run() {
 /// Run the GUI application. The binary's `fn main()` is a thin shim around
 /// this; tests do not call this — they use `tests/visual.rs` instead.
 ///
-/// **The process outlives its windows** (task 17 wave 2) — see
+/// **The process outlives its windows** — see
 /// [`crate::lifecycle`] for the seams and the per-platform rules. On macOS
 /// ⌘Q retires it to the background behind the status item rather than ending
-/// it (wave 3b, [`crate::status_item`]); the full shutdown is the status
+/// it ([`crate::status_item`]); the full shutdown is the status
 /// menu's own Quit.
 pub fn run_with(opts: LaunchOptions) {
     // The one fallible startup step, taken before anything gpui-shaped exists.
@@ -349,7 +349,8 @@ pub fn run_with(opts: LaunchOptions) {
     // (registered before launch), not on `App`, and returns `&Self` rather
     // than `Self` so we can't chain it before `run()` (which consumes by
     // value). On Linux gpui stores the callback and nothing ever fires it —
-    // there is no platform mechanism; that door is the wave-4 socket.
+    // there is no platform mechanism, and the control socket has no verb
+    // that opens a window.
     application.on_reopen(|cx: &mut App| reactivate_app(cx));
 
     application.run(move |cx: &mut App| {
@@ -387,8 +388,8 @@ pub fn run_with(opts: LaunchOptions) {
         i18n::wire_config(&stores.config, cx);
 
         // Startup refreshes — each in its own store task slot, no shared
-        // busy flag, so none can starve another (the wave-2 launch-order
-        // bug is fixed structurally: the model list refresh cannot be
+        // busy flag, so none can starve another (the model list
+        // refresh cannot be
         // dropped by an in-flight wallet recovery).
         stores.backends.update(cx, |s, cx| s.refresh(cx));
         stores.models.update(cx, |s, cx| s.refresh(cx));
@@ -497,7 +498,7 @@ pub fn run_with(opts: LaunchOptions) {
         follow_language(cx);
 
         // The menu-bar face — and, because it exists, the thing ⌘Q retires
-        // *into* (task 17 waves 3/3b). After the action handlers, because
+        // *into*. After the action handlers, because
         // the status menu dispatches them; before any window opens, because
         // `base_window_options` asks it to assert `Regular`. A windowless
         // macOS launch gets one too — that is exactly the toolbar-app shape.
@@ -902,7 +903,7 @@ pub fn install_keybindings(cx: &mut App) {
 }
 
 fn install_action_handlers(cx: &mut App) {
-    // ⌘Q is now two-tier (task 17 wave 3b). Where a background layer exists —
+    // ⌘Q is two-tier. Where a background layer exists —
     // macOS with a status item standing — it retires into it: windows close,
     // the Dock indicator goes, the process and its loaded engines stay. Where
     // one does not (no status item; every non-macOS build, whose background
@@ -1354,7 +1355,7 @@ pub(crate) fn reopen_space_window(
 }
 
 /// Bring an already-open space window to the front. Returns whether it was
-/// still there to raise — a caller that addressed work to it (task 37's quote
+/// still there to raise — a caller that addressed work to it (the quote
 /// handoff) has to know, since a `false` means it must open one instead.
 ///
 /// Space windows are non-singleton by design, so there is no `AppGlobal` slot
@@ -1581,7 +1582,7 @@ fn open_record_window(cx: &mut App, saved: Option<&open_windows::Reopen>) {
 }
 
 /// Open the Record on one specific raw exchange — the deep link behind a
-/// space's trace rows (task 34). Raises the existing Record window when there
+/// space's trace rows. Raises the existing Record window when there
 /// is one (the singleton discipline) and opens it otherwise, then drives the
 /// view straight to that request's detail.
 ///

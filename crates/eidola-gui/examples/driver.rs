@@ -1897,7 +1897,7 @@ mod driver {
             scope: "global".into(),
             source: eidola_app_core::ParticipantSource::Referenced,
             kind: eidola_app_core::ParticipantKind::Human,
-            // The **wire** label (task 64); every surface shows "You".
+            // The **wire** label; every surface shows "You".
             label: "User".into(),
             model_ref: None,
             model_notices: Vec::new(),

@@ -1,6 +1,6 @@
 # Manual verification — macOS status item, the background app, login item, the command-line link, the startup dialog, the network pane
 
-The AppKit half of the app lifecycle (task 17, waves 3 and 3b) is a live-system surface no test platform reaches (see AGENTS.md → App lifecycle → "What only a human can verify"). This is the release-verification procedure for it. The cheap oracle for the activation policy:
+The AppKit half of the app lifecycle is a live-system surface no test platform reaches. This is the release-verification procedure for it. The cheap oracle for the activation policy:
 
 ```text
 lsappinfo info -only ApplicationType $(pgrep -x Eidola)
@@ -18,9 +18,9 @@ Build: `just build gui` (or `cargo build -p eidola-gui -p eidola-cli && ./script
 3. The engine section is grey and unclickable. With no models loaded it says "No models running". Load a model in Settings → Backends → Local, then reopen the status menu: the line now names the model and says "running" (and "loading…" while its engine warms). **Reopen the menu** to see the change — the menu re-reads at open, not while it is on screen.
 4. **New Space** opens a fresh space window. **Open Eidola** focuses an existing window, or opens the Library when there is none.
 
-## Closing windows changes nothing (the wave-3b reversal)
+## Closing windows changes nothing
 
-5. With a space window open, close it (⌘W). Expected: the **Dock icon stays**, the menu bar still says "Eidola", and **⌘N opens a new space**. `lsappinfo` still reads `"Foreground"`. (This is the behaviour wave 3 got wrong — the old build went menu-bar-only here and the reflexive ⌘N landed in whatever app was frontmost.)
+5. With a space window open, close it (⌘W). Expected: the **Dock icon stays**, the menu bar still says "Eidola", and **⌘N opens a new space**. `lsappinfo` still reads `"Foreground"`. (An app that went menu-bar-only here would let the reflexive ⌘N land in whatever app is frontmost.)
 6. Close every window and leave it a minute. Nothing changes; the app is simply an app with no windows.
 
 ## ⌘Q retires to the background
@@ -33,7 +33,7 @@ Build: `just build gui` (or `cargo build -p eidola-gui -p eidola-cli && ./script
 
 ## Full shutdown
 
-12. With a model loaded (as in 8), pick **Quit Eidola** from the status menu. Expected: process gone, and `pgrep -fl llama-server` empty — the status menu's Quit is the wave-2 `on_app_quit` teardown path.
+12. With a model loaded (as in 8), pick **Quit Eidola** from the status menu. Expected: process gone, and `pgrep -fl llama-server` empty — the status menu's Quit is the full `on_app_quit` teardown path.
 13. Repeat, but this time open the status menu and press **⌘Q** while it is open, instead of clicking the row. Expected: the same full shutdown. *If nothing happens*, note it — the `NSMenuItem` key equivalent is the "⌘Q while focused on the toolbar app" affordance and the clickable row is the guaranteed door; report it so the doc can be corrected rather than worked around.
 14. **⌘Q must not be stolen by the status menu while a window is open.** With a window focused and the status menu **closed**, ⌘Q must *retire* (step 7), never full-quit. (`NSStatusItem` menus are not part of the main menu, so their key equivalents should fire only while the menu is open — this step is the check on that assumption.)
 15. From the **already retired** state, ⌘Q (whichever menu takes it) is a **full shutdown**, not a second retire — there is nothing left to retire.

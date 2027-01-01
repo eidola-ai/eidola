@@ -300,7 +300,7 @@ pub fn kitchen_sink_posts() -> Vec<PostNode> {
 /// The cross-space quote scene: a persisted post quoting one passage from
 /// **this** conversation and two from conversations this window has never
 /// loaded — the state the footnote rail used to render as three rows all
-/// reading "another space" (task 68).
+/// reading "another space".
 ///
 /// Each row exercises one case of the rail's naming rule:
 ///
@@ -542,7 +542,7 @@ pub struct QuotedIncoming {
 }
 
 /// The quoted-references scene: a source post whose passages other posts have
-/// quoted, and the replies that quote them — the fixture behind the wave-2
+/// quoted, and the replies that quote them — the fixture behind the
 /// footnote rail, embed blocks, and source highlights.
 ///
 /// Returns `(posts, incoming)` where `incoming` is the reverse index the
@@ -675,7 +675,7 @@ pub fn quoted_reference_posts() -> (Vec<PostNode>, Vec<(String, Vec<QuotedIncomi
     (vec![source_post, reply, branch], incoming)
 }
 
-/// The **trace-visibility** scene (task 34): a conversation whose activity is
+/// The **trace-visibility** scene: a conversation whose activity is
 /// worth auditing.
 ///
 /// Returns `(posts, traces)` — the rendered tree plus the parallel trace index
@@ -857,7 +857,7 @@ pub fn trace_posts() -> (Vec<PostNode>, Vec<eidola_app_core::PostTrace>) {
     )
 }
 
-/// The Library index behind task 37's destination picker: the conversation
+/// The Library index behind the destination picker: the conversation
 /// being read plus two others to quote into.
 #[allow(dead_code)]
 pub fn destination_spaces() -> Vec<eidola_app_core::SpaceInfo> {
@@ -878,7 +878,7 @@ pub fn destination_spaces() -> Vec<eidola_app_core::SpaceInfo> {
     ]
 }
 
-/// The candidates behind task 37's grant picker: one already-shared agent, and
+/// The candidates behind the grant picker: one already-shared agent, and
 /// one that works in a single conversation and would have to be shared to join
 /// this one.
 #[allow(dead_code)]

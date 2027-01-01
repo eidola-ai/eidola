@@ -1,17 +1,16 @@
 //! App lifecycle — how long the process lives, what closing a window means,
-//! and what a reactivation does (task 17, wave 2).
+//! and what a reactivation does.
 //!
-//! The app is becoming longer-lived than its windows: loaded local engines,
-//! and soon continuous capture and an OpenAI-compatible proxy, all belong to
+//! The app is longer-lived than its windows: loaded local engines, the
+//! control socket and the OpenAI-compatible proxy all belong to
 //! the *process*, not to whichever window happens to be open. This module
 //! holds the small set of decisions that follow from that, kept out of
 //! `lib.rs` so the lifecycle rules read in one place.
 //!
-//! ## gpui's seams at our pin (spike, task 17 wave 2)
+//! ## gpui's seams at our pin
 //!
-//! The spike question was whether gpui at our pinned commit lets every window
-//! close without taking the process with it. It does, and the seams are all
-//! first-class:
+//! gpui at our pinned commit lets every window close without taking
+//! the process with it when asked to, and the seams are all first-class:
 //!
 //! - **[`gpui::QuitMode`]** (`Application::with_quit_mode` / `App::set_quit_mode`)
 //!   decides whether the window-close trail calls `cx.quit()` when the last
@@ -24,9 +23,9 @@
 //! - **`Application::on_reopen`** (macOS `applicationShouldHandleReopen:`) is
 //!   the Dock-click / Spotlight-relaunch signal. On Linux the callback is
 //!   stored but nothing ever invokes it — there is no platform mechanism —
-//!   which is exactly why "a second launch asks the running instance to open
-//!   a window" is the wave-4 socket's job there and not something wave 2 can
-//!   fake.
+//!   so a second launch there cannot ask the running instance to open a
+//!   window. The control socket has no verb for it either: the second launch
+//!   reports that the profile is in use.
 //! - **`App::on_app_quit`** runs (async, bounded by `gpui::SHUTDOWN_TIMEOUT`,
 //!   200ms) from AppKit's `applicationWillTerminate:`. It is the only hook
 //!   that runs on the macOS quit path at all: `[NSApp terminate:]` ends in
@@ -38,7 +37,7 @@
 //!   which is the same behaviour expressed at the one seam that can also say
 //!   "no".
 //!
-//! No fork, no upstream gap. Everything wave 2 needs is on the `Application`
+//! No fork, no upstream gap. Everything this module needs is on the `Application`
 //! builder or on `App`.
 
 use gpui::{App, QuitMode};
@@ -127,13 +126,13 @@ impl LaunchOptions {
 ///   and letting the last visitor leaving stop the service would defeat the
 ///   launch mode entirely.
 /// - **macOS with windows.** Never — the platform idiom, and the reason
-///   `on_reopen` exists. Leaving is `⌘Q`, which since wave 3b **retires the
+///   `on_reopen` exists. Leaving is `⌘Q`, which **retires the
 ///   app to the background** behind its status item rather than ending it
 ///   ([`crate::status_item::quit_or_retire`]); the full shutdown is the
 ///   status menu's own Quit.
 /// - **Linux with windows.** With the last window closed. There is no tray
-///   (decided): until the wave-4 socket, a Linux process with no window has
-///   no way to be reached or quit — a lingering headless process would just
+///   (decided), and neither a second launch nor the control socket can open a
+///   window in a running process — a lingering headless process would just
 ///   be a leak. A user who *wants* the long-lived process asks for it
 ///   explicitly with `--windowless`, which is what the systemd user unit
 ///   launches.
@@ -187,8 +186,8 @@ pub use eidola_gui_common::host::{OpenIntent, abandon_pending_opens, intend_to_o
 
 /// Close every open window, leaving the process running.
 ///
-/// The window half of ⌘Q's retire-to-the-background (task 17 wave 3b;
-/// `status_item::quit_or_retire` pairs it with the `Accessory` flip). It is
+/// The window half of ⌘Q's retire-to-the-background (`status_item::quit_or_retire`
+/// pairs it with the `Accessory` flip). It is
 /// deliberately *not* `cx.quit()`: nothing on the quit path runs, so
 /// [`install_shutdown`] never fires and the loaded engines survive.
 ///
@@ -346,7 +345,7 @@ impl gpui::Global for Quitting {}
 /// construction and says so: a quit that outruns the budget still exits. A
 /// hard guarantee wants the OS to enforce it (`PR_SET_PDEATHSIG` on Linux;
 /// macOS has no equivalent and would need an explicit synchronous reap in
-/// app-core) — a follow-up, not wave 2.
+/// app-core), which nothing does today.
 pub fn install_shutdown(
     stores: &Stores,
     bridge: BusBridge,

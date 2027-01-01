@@ -1,4 +1,4 @@
-//! `AgentsStore` — the shared **agent library** (Settings → Agents), task 36.
+//! `AgentsStore` — the shared **agent library** (Settings → Agents).
 //!
 //! Per `crates/eidola-gui/STATE.md`: one gpui entity owning the
 //! `Loadable<Vec<GlobalAgentInfo>>` snapshot, a refresh slot plus a

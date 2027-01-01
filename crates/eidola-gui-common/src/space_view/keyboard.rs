@@ -1,5 +1,4 @@
-//! The space window's keyboard model — wave B of the accessibility program,
-//! Mike's decided design.
+//! The space window's keyboard model.
 //!
 //! **Two devices, two jobs.** Tab moves *between* regions (the focus model in
 //! [`crate::focus`]); the arrow keys are the *within-region* device for the
@@ -253,7 +252,7 @@ fn compact_action_span(
     ((bottom - row_height).max(post_top), bottom)
 }
 
-/// Whether a keystroke is "the user started typing" for task 38 — printable
+/// Whether a keystroke is "the user started typing" for type-to-compose — printable
 /// text with no command modifier.
 ///
 /// Whitespace is excluded on purpose. Space is gpui's *activation* key on a
@@ -335,7 +334,7 @@ impl SpaceView {
             "enter" if !ev.keystroke.modifiers.modified() => self.enter_focus_level(window, cx),
             "escape" => self.leave_focus_level(window, cx),
             _ => {
-                // Task 38: typing anywhere in the window with nothing composing
+                // Type to compose: typing anywhere in the window with nothing composing
                 // starts the trailing draft, with the character applied.
                 match typed_character(&ev.keystroke) {
                     Some(ch) => self.type_to_compose(&ch, window, cx),
@@ -777,7 +776,7 @@ impl SpaceView {
         true
     }
 
-    /// Task 38 — **type to compose.** A printable character with nothing
+    /// **Type to compose.** A printable character with nothing
     /// composing jumps to the trailing speculative draft at the end of the
     /// current branch, caret after any text it already holds, and applies the
     /// character.
@@ -878,7 +877,7 @@ impl SpaceView {
     }
 
     /// Whether the post at `node_id` should show its affordance row: hovered,
-    /// **or** carrying keyboard focus. The focus half is wave B's S7 fix —
+    /// **or** carrying keyboard focus. The focus half is there because
     /// gpui suppresses hover entirely while the input modality is keyboard, so
     /// without it a keyboard user could focus a post and find its verbs gone.
     #[doc(hidden)]

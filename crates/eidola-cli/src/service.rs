@@ -1,5 +1,4 @@
-//! `eidola service {install,start,stop}` — the Linux long-lived-app sugar
-//! (task 17, wave 2).
+//! `eidola service {install,start,stop}` — the Linux long-lived-app sugar.
 //!
 //! On Linux the idiomatic long-lived per-user process is a **systemd user
 //! service**, not a tray icon (StatusNotifierItem is fragmented across

@@ -1,7 +1,7 @@
 //! End-to-end tests for `AppCore::chat` / `chat_stream` against an in-process
-//! mock upstream (see `chat_harness`). These pay down two waves of debt:
+//! mock upstream (see `chat_harness`). Among what they cover:
 //!
-//! * **Wave-3 failure-path bus emissions** — the exit-point table in
+//! * **Failure-path bus emissions** — the exit-point table in
 //!   `tests/bus.rs` was asserted-by-inspection only. Each typed-failure test
 //!   here asserts BOTH the returned error AND the emitted `Change`s, turning a
 //!   table row into an executed test.
@@ -2135,7 +2135,7 @@ fn persisted_thinking_is_not_sent_upstream() {
 }
 
 // ===========================================================================
-// Auto-provisioning (wave-1 debt)
+// Auto-provisioning
 // ===========================================================================
 
 #[test]
@@ -3453,7 +3453,7 @@ fn branch_reply_sends_only_its_branch_context() {
         // answer (and only it) rendered `assistant`.
         //
         // The sibling turn is *named* rather than shown: the space now branches
-        // at i1, so the turn carries a trailing thread map (task 21). That is
+        // at i1, so the turn carries a trailing thread map. That is
         // the whole point — the model learns the branch exists without its
         // bytes entering the trunk.
         let u2_item = item_id_of(&core, &first.space_id, "And why two per day?");
@@ -3511,7 +3511,7 @@ fn branch_reply_sends_only_its_branch_context() {
 }
 
 // ===========================================================================
-// Thread map (task 21)
+// Thread map
 // ===========================================================================
 
 /// Take one streaming turn, optionally branching at `reply_to`. The
@@ -3530,11 +3530,10 @@ fn turn(
 
 /// The linear common case sends **no** map, no map note, and no `tools` field.
 /// This is the pin that keeps the overwhelming majority of turns (and their
-/// upstream prefix caches) untouched by the thread-map feature. (It is no
-/// longer a claim of byte-*identity* with pre-task-21: task 64 added the
-/// identity line to every space. The rule it still enforces is that a feature's
-/// bytes appear with the feature and are stable after — `AGENTS.md` → Thread
-/// map.)
+/// upstream prefix caches) untouched by the thread-map feature. (It is not
+/// a claim that the system message carries no notes: every space gets the
+/// identity line. The rule it enforces is that a feature's
+/// bytes appear with the feature and are stable after.)
 #[test]
 fn a_linear_space_sends_no_thread_map_and_no_tools() {
     run(|| {
@@ -3715,7 +3714,7 @@ fn a_branched_eidola_turn_advertises_the_navigation_tools() {
     });
 }
 
-/// **The map's you-participated annotation (task 33).** A branch the
+/// **The map's you-participated annotation.** A branch the
 /// responding participant has posted in says so, with its own post count; a
 /// branch it has never touched says nothing. The map is the volatile tail, so
 /// this per-participant segment costs no shared prefix — and it is the
@@ -3920,7 +3919,7 @@ fn sibling_branch_turns_send_identical_trunk_bytes() {
 }
 
 // ===========================================================================
-// Navigation tools (task 21)
+// Navigation tools
 //
 // `prepare_turn` attaches the navigation tools when the space has branches AND
 // the endpoint has not been observed to reject a `tools` field — no backend
@@ -3947,7 +3946,7 @@ fn external_backend(core: &AppCore, base_url: &str) {
 
 /// The three navigation tools are advertised on a branched space's turn, and a
 /// round of real calls — including a deliberately stale handle — round-trips
-/// through the task-20 loop and comes back to the model as tool *results*.
+/// through the tool loop and comes back to the model as tool *results*.
 #[test]
 fn navigation_tools_round_trip_through_the_turn_loop() {
     run(|| {
@@ -3983,7 +3982,7 @@ fn navigation_tools_round_trip_through_the_turn_loop() {
         let i2_item = tree[3].item_id.clone();
         let i1_item = tree[1].item_id.clone();
         // The branch post quotes the post it branches off, so `read_thread`'s
-        // window has to render an embed marker (task 63): a model descending
+        // window has to render an embed marker: a model descending
         // into a branch reads the passage, not the marker.
         let quoted = tree[1].blocks[0].text.clone().expect("i1 text");
         let i1_label = tree[1].participant.label.clone();
@@ -4076,7 +4075,7 @@ fn navigation_tools_round_trip_through_the_turn_loop() {
             results[0]
         );
 
-        // read_thread: a bounded window, rendered in the task-19 header format,
+        // read_thread: a bounded window, rendered in the wire's header format,
         // stating honestly what it did not show.
         let u2_handle = eidola_app_core::post_handle(&u2_item);
         assert!(
@@ -5459,7 +5458,7 @@ fn single_agent_thread_renders_alternating_roles_with_headers() {
 /// that leading line removed before anything is persisted — the durable post,
 /// the returned `ChatResult`, **and the live stream** all carry the bare
 /// answer. The stream is included because the alternative is a header that
-/// shows while a reply arrives and vanishes when it lands (task 46, bug 1).
+/// shows while a reply arrives and vanishes when it lands.
 #[test]
 fn model_emitted_header_is_stripped_before_persisting() {
     run(|| {
@@ -5580,11 +5579,10 @@ fn item_id_of(core: &AppCore, space_id: &str, text: &str) -> String {
         .item_id
 }
 
-// Post-first contract (wave 5.2b): chat = post + run_turn. The post persists
+// Post-first contract: chat = post + run_turn. The post persists
 // the thought BEFORE the response request can fail on funding, so a NoAccount /
 // InsufficientBalance failure now leaves the saved post behind (and emits it),
-// while root() still routes onboarding. (Replaces the pre-inversion
-// "leaves_zero_trace" tests; decision #1 made concrete.)
+// while root() still routes onboarding.
 
 #[test]
 fn no_account_persists_post_then_fails_routing_to_onboarding() {
@@ -7286,7 +7284,7 @@ fn non_2xx_with_failed_refund_recovery_still_errors_and_emits_record() {
 }
 
 // ===========================================================================
-// Tool-calling turns (task 20)
+// Tool-calling turns
 //
 // The turn is a bounded agentic loop: the model either answers or asks for
 // tools, and a tool round persists a `tool_call` / `tool_result` pair, appends
@@ -7559,7 +7557,7 @@ fn contract_prompt_tokens(body: &serde_json::Value) -> u64 {
 /// **The pricing regression for the primary (eidola) backend.** Every round's
 /// hold is computed over the exact bytes that round put on the wire —
 /// including the advertised `tools` schema and the assistant's replayed
-/// `tool_calls`, which the pre-task-25 contract counted as zero. Recomputing
+/// `tool_calls`. Recomputing
 /// the server's side of the contract from the recorded bodies must reproduce
 /// each hold exactly, which is what makes hold ≥ charge structural for a tool
 /// turn rather than merely likely.
@@ -7759,10 +7757,10 @@ fn regenerate_does_not_replay_the_traces_of_the_generation_it_replaces() {
     });
 }
 
-/// The same pricing regression for a **replayed** trace (task 33): a later
+/// The same pricing regression for a **replayed** trace: a later
 /// turn's hold is computed over its own wire bytes, so the trace rounds it
 /// reads back are charged by exactly the walk the server will run over the
-/// same array — the task-25 tool-entry rule applies to a replayed call
+/// same array — the tool-entry rule applies to a replayed call
 /// identically to a live one, because it is the same function over the same
 /// bytes.
 #[test]
@@ -8427,7 +8425,7 @@ fn unknown_tool_name_is_reported_back_to_the_model() {
     });
 }
 
-/// **First-person traces (task 33).** A later turn of the *same* participant
+/// **First-person traces.** A later turn of the *same* participant
 /// reads its own prior tool rounds back, inline where they happened — between
 /// the post that prompted them and the answer they produced — in the wire shape
 /// the model emitted them in: an `assistant` message with `content: null` and
@@ -9242,7 +9240,7 @@ fn streamed_entries_that_cannot_be_told_apart_fail_before_any_call_runs() {
 }
 
 // ===========================================================================
-// Trace visibility (task 34) — the parallel read behind the space UI's
+// Trace visibility — the parallel read behind the space UI's
 // disclosure. These exercise the real SQL end to end; the grouping rules
 // themselves are unit-tested in `lib.rs`.
 // ===========================================================================
@@ -9297,8 +9295,8 @@ fn space_traces_anchor_a_turns_rounds_on_the_answer_it_produced() {
             other => panic!("expected a tool round, got {other:?}"),
         }
 
-        // A later turn of the same participant replays its own rounds (task
-        // 33) and records them in its assembly too — the round must still
+        // A later turn of the same participant replays its own rounds
+        // and records them in its assembly too — the round must still
         // render once, under the turn that ran it.
         let second = core
             .runtime()
@@ -9371,7 +9369,7 @@ fn space_traces_anchor_a_capped_turn_on_the_post_it_answered() {
 }
 
 // ===========================================================================
-// Identity, roster, and post timestamps (task 64)
+// Identity, roster, and post timestamps
 //
 // A model was never told which participant it is, nor who else is present.
 // The two halves are split by volatility: identity is static per participant

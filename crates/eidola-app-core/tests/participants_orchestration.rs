@@ -1,4 +1,4 @@
-//! Participants v1 — wave 2 orchestration tests, on the in-process
+//! Participants v1 orchestration tests, on the in-process
 //! mock-upstream harness (`chat_harness`). These exercise the new turn path
 //! end-to-end with *real* credential crypto:
 //!
@@ -278,7 +278,7 @@ fn explicit_participant_prepends_effective_system_prompt() {
     });
 }
 
-/// **First-person traces (task 33), the scoping half.** A trace is the private
+/// **First-person traces, the scoping half.** A trace is the private
 /// record of how one participant reached a conclusion; the post is its
 /// distillation. So Ada's tool round reaches Ada's next turn and reaches
 /// nobody else — Bo, answering on the very same branch, sees Ada's *post* and
@@ -918,7 +918,7 @@ fn default_agent_label() -> String {
 }
 
 // ===========================================================================
-// Override-here vs edit-everywhere (the wave-3 GUI fork's app-core surface)
+// Override-here vs edit-everywhere (the app-core surface of the GUI's fork)
 // ===========================================================================
 
 #[test]
@@ -1013,7 +1013,7 @@ fn referenced_global_override_and_edit_everywhere_fork() {
 }
 
 // ===========================================================================
-// Quoted references through the composer CTA path (wave 2)
+// Quoted references through the composer CTA path
 // ===========================================================================
 
 /// The GUI's Post-with-pending-references path end-to-end:
@@ -1100,7 +1100,7 @@ fn submit_with_references_carries_the_quote_to_the_wire() {
 }
 
 // ===========================================================================
-// May-decline router (task 22)
+// May-decline router
 //
 // The router is just another HTTP call, so the harness scripts it exactly like
 // a turn: `RouterBehavior` answers requests whose wire model is
@@ -1729,7 +1729,7 @@ fn the_router_reads_a_quoted_passage_not_its_marker() {
 }
 
 // ===========================================================================
-// Agent-side decline checkpoint (task 22)
+// Agent-side decline checkpoint
 // ===========================================================================
 
 #[test]
@@ -1867,7 +1867,7 @@ fn the_decline_name_alone_is_not_a_decline_without_the_tool_registered() {
 #[test]
 fn space_traces_put_a_decline_in_the_gap_under_the_post_it_answered() {
     run(|| {
-        // Task 34's read over task 22's decision: the turn wrote no post, so
+        // The trace read over a decline's decision: the turn wrote no post, so
         // its disclosure hangs under the post it declined — the non-event is
         // visible where the answer would have been, named for the agent that
         // made it.

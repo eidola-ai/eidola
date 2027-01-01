@@ -25,7 +25,7 @@
 //! hitbox doesn't hide what it covers — so a press on the transparent header
 //! reached the content beneath it too: over a space's transcript the press
 //! landed in the post's `MarkdownEditor` and the drag that moved the window
-//! also dragged out a text selection (task 32). Blocking is the whole point of
+//! also dragged out a text selection. Blocking is the whole point of
 //! a header: everything painted before the strip stops being hovered while the
 //! pointer is in it, so the press belongs to the window move alone. `_except_scroll`
 //! is deliberate — the space view's band is a *fade* over live content, and a
@@ -47,7 +47,7 @@ use crate::overlay::{Contain as _, Overlay};
 ///
 /// Settings used to reserve 44px here while every other window used 36 — an
 /// 8px strip of extra dead space that, once the band started *blocking* the
-/// mouse (task 32), swallowed the top of the Backends pane's tab strip and made
+/// mouse, swallowed the top of the Backends pane's tab strip and made
 /// the tabs unclickable. The panes carry their own heading padding; the band
 /// does not fake it for them.
 pub const DRAG_BAND_HEIGHT: gpui::Pixels = gpui::px(36.);

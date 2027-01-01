@@ -1,8 +1,8 @@
-//! "Open at login" — the opt-in auto-start (task 17, wave 3).
+//! "Open at login" — the opt-in auto-start.
 //!
 //! Opt-in, never default (decided). On macOS this is a `SMAppService` login
 //! item for the app bundle itself; the Linux analogue is `eidola service
-//! install` enabling the systemd user unit, which wave 2 shipped and which
+//! install` enabling the systemd user unit, which
 //! this module deliberately does not duplicate.
 //!
 //! **What login actually launches — and what it should (open question).**
@@ -10,7 +10,7 @@
 //! and launchd launches it exactly as a Dock click would: the ordinary
 //! windowed app, Dock icon and all. It takes **no arguments** — the class
 //! exposes no way to pass any (see `SMAppService.h`), so `--windowless`, the
-//! background/toolbar shape wave 3b made ⌘Q retire *into*, is unreachable
+//! background/toolbar shape ⌘Q retires *into*, is unreachable
 //! this way. Under the background-app model login ought to start that
 //! background layer, not put a window in the user's face at every login.
 //!
@@ -33,7 +33,7 @@
 //! bundle, needs a real signature to register at all (our ad-hoc dev build
 //! reports `Unsupported`, so it cannot be exercised locally), wants a
 //! migration for anyone already registered through `mainAppService`, and
-//! re-opens the TCC-identity question task 17 settled by keeping one
+//! re-opens the TCC-identity question settled by keeping one
 //! app-bundle process. That is a product-and-packaging decision with a
 //! logout/login verification cycle, not a code tidy. Until it is taken, the
 //! copy below says what actually happens rather than what we intend.

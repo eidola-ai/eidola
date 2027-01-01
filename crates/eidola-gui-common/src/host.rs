@@ -9,7 +9,7 @@ struct RetireGeneration(u64);
 impl gpui::Global for RetireGeneration {}
 
 /// A claim on opening a window, taken where the user asks for it and checked
-/// where the window is finally opened (task 17 wave 3b).
+/// where the window is finally opened.
 ///
 /// **The gap between the two is the problem.** Several window opens are set in
 /// motion by a click but completed by an `await` — the launch-time onboarding

@@ -253,7 +253,8 @@ pub enum AppError {
     /// of: creating a reference to a post in a space it does not take part in
     /// (rule 1 — "you may quote what you can read"), or following one into a
     /// space it does not take part in (rule 4 — "follow requires membership").
-    /// Membership is the cross-space ACL (task 36); the fix is an ordinary
+    /// Membership is the cross-space ACL (all four rules are listed in
+    /// `tests/cross_space_references.rs`); the fix is an ordinary
     /// grant, so the caller can retry with no special machinery.
     ///
     /// **The payload must never leak the referenced space.** It confirms only

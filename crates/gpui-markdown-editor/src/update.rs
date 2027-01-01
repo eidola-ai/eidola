@@ -1672,7 +1672,7 @@ fn table_cell_paste_text(text: &str) -> String {
 /// semantics reduce to verbatim semantics — literal `\n`s as line
 /// separators with chain prefix injected. The cursor explicitly chose
 /// plain, and inside a fence "plain" is "literal." Route through the
-/// same [`verbatim_paste`] helper Phase 1 uses so fence-widening still
+/// same [`verbatim_paste`] helper an ordinary paste uses there, so fence-widening still
 /// applies if the pasted bytes would close the construct.
 ///
 /// Markdown markers (`#`, `*`, `` ` ``, etc.) are *not* pre-escaped.
@@ -1698,7 +1698,7 @@ fn plain_paste(state: EditorState, text: &str, embeds: &EmbedMap) -> EditorState
     insert_text(mid, text, embeds)
 }
 
-/// Phase-1 verbatim paste: splice `text` at `cursor` inside a code
+/// Verbatim paste: splice `text` at `cursor` inside a code
 /// fence or block math construct, preserving line structure exactly.
 ///
 /// Two transforms apply:
@@ -1857,7 +1857,7 @@ fn closer_run_len(line: &str, fence_char: u8, min_run: usize) -> Option<usize> {
     }
 }
 
-/// Phase-2 markdown paste: splice `text` at `cursor` outside any
+/// Markdown paste: splice `text` at `cursor` outside any
 /// verbatim region.
 ///
 /// Three transforms apply, in order:
@@ -3382,7 +3382,7 @@ mod invariant_tests {
         assert_eq!(s.markdown, "hello\n");
     }
 
-    // ---- Phase 1: verbatim paste (Scenario 1 from AGENTS.md paste design) -----
+    // ---- verbatim paste --------------------------------------------------
     //
     // Cursor sits inside a fenced code block or block `$$..$$` math.
     // Paste must preserve `\n`s verbatim (no soft-break promotion),
@@ -3517,7 +3517,7 @@ mod invariant_tests {
         assert_eq!(s.markdown, "$$\na\nb\n$$");
     }
 
-    // ---- Phase 2: markdown paste (Scenario 2 from AGENTS.md paste design) ----
+    // ---- markdown paste --------------------------------------------------
     //
     // Cursor is outside any verbatim region. Pasted text is parsed
     // and canonicalized: paragraph-internal soft breaks collapse to
@@ -3701,8 +3701,7 @@ mod invariant_tests {
         assert_eq!(s.markdown, "- foo bar");
     }
 
-    // ---- Phase 3a: paste-as-plain-text (Scenario 3a from AGENTS.md
-    //      paste design) -----------------------------------------------------
+    // ---- paste-as-plain-text ---------------------------------------------
     //
     // User-triggered alternative to the markdown-canonicalize path.
     // Bytes splice raw: no parse, no soft-break collapse, no block
@@ -3716,9 +3715,9 @@ mod invariant_tests {
 
     #[test]
     fn paste_plain_promotes_newlines_to_paragraph_breaks() {
-        // The marquee Phase 3a behavior: lines stay as separate
+        // The marquee plain-paste behavior: lines stay as separate
         // paragraphs instead of being collapsed onto one row. This is
-        // exactly the opposite of Phase 2's
+        // exactly the opposite of the markdown paste's
         // `paste_hard_wrapped_paragraph_collapses_to_one_paragraph`.
         let s = update(st("", 0), paste_plain("line1\nline2\nline3"));
         assert_eq!(s.markdown, "line1\n\nline2\n\nline3");
@@ -3727,7 +3726,7 @@ mod invariant_tests {
     #[test]
     fn paste_plain_does_not_collapse_soft_breaks() {
         // Even content pulldown would parse as one Paragraph with two
-        // SoftBreaks (the Phase 2 collapse case) stays as three
+        // SoftBreaks (the case a markdown paste collapses) stays as three
         // paragraphs under PastePlain.
         let s = update(st("", 0), paste_plain("hard\nwrapped\nparagraph"));
         assert_eq!(s.markdown, "hard\n\nwrapped\n\nparagraph");
@@ -3765,7 +3764,7 @@ mod invariant_tests {
 
     #[test]
     fn paste_plain_inside_fence_widens_on_conflicting_run() {
-        // Phase-1's fence widening applies via the verbatim_paste
+        // The verbatim paste's fence widening applies via the verbatim_paste
         // fall-through — PastePlain inside a fence still bumps the
         // enclosing delimiter if pasted bytes would close it.
         let s = update(st("```\n\n```", 4), paste_plain("```"));
@@ -3787,7 +3786,7 @@ mod invariant_tests {
     #[test]
     fn paste_plain_ignores_clipboard_sentinel() {
         // Regular Paste with internal=true would skip canonicalization
-        // but still apply Phase 2 padding. PastePlain ignores the
+        // but still apply the markdown paste's padding. PastePlain ignores the
         // metadata entirely — the user-triggered plain semantics win.
         // The event-level shape doesn't carry an `internal` flag, so
         // there's nothing to ignore *in routing* — but verify that

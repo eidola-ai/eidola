@@ -185,8 +185,7 @@ enum Command {
             conflicts_with_all = ["prompt", "model", "space"]
         )]
         continue_post: Option<String>,
-        /// Model to use (defaults to the default template's agent model —
-        /// transitional until wave 2 makes turns participant-aware)
+        /// Model to use (defaults to the default template's agent model)
         #[arg(long, short)]
         model: Option<String>,
         /// Continue an existing conversation by space ID

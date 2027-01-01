@@ -483,7 +483,7 @@ impl SpaceView {
     /// definition every "scroll to the end" reads, so no caller can invent a
     /// second one.
     ///
-    /// The distinction is task 46, bug 2: a trailing draft's slot is a whole
+    /// The distinction matters: a trailing draft's slot is a whole
     /// window of *speculative* runway ([`Self::trailing_draft_slot_h`]), and
     /// coming to rest past the last written word carries the reply the reader
     /// was reading off the top of the window. So tail-following stops at
@@ -797,7 +797,7 @@ impl SpaceView {
     /// off-branch the floating bar occludes the bottom, so pad by its height
     /// ([`Self::composer_float_bar_h`] — fraction- and sizing-aware). This is
     /// what lets the minimap and the scroll range account for a foreign
-    /// floating draft (item 4).
+    /// floating draft.
     pub(crate) fn floating_pad(
         &self,
         roots: &[TreeNode],

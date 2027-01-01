@@ -25,9 +25,9 @@
 //!   mistake is, because both are model errors the model can correct on the
 //!   next round.
 //!
-//! Tasks 21 (thread map + navigation tools) and 22 (the may-decline router's
-//! agent-side `decline` tool) plug in here: they register [`Tool`]
-//! implementations and change nothing else about the turn machinery.
+//! The navigation tools are [`Tool`]s a branched space's turn adds to its own
+//! snapshot; the agent-side `decline` tool ([`crate::decline`]) is one a consumer
+//! registers.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -321,8 +321,8 @@ pub(crate) fn bound_result(mut text: String, max_bytes: usize) -> String {
 
 /// A trivial tool that returns its `text` argument verbatim.
 ///
-/// Ships with the registry so the loop is exercisable end-to-end before task
-/// 21's navigation tools land: it has no dependencies, no side effects, and a
+/// Ships with the registry so the loop is exercisable end-to-end without
+/// a branched space for the navigation tools: it has no dependencies, no side effects, and a
 /// deterministic result, which makes it the right fixture for the chat-path
 /// tests. Nothing registers it in production — the registry starts empty and a
 /// consumer must call [`crate::AppCore::register_tool`].
@@ -358,7 +358,7 @@ impl Tool for EchoTool {
 }
 
 // ---------------------------------------------------------------------------
-// Navigation tools (task 21)
+// Navigation tools
 //
 // The three tools a branched space's turn gets, so a model that reads a thread
 // map entry and wants more can descend. They are deliberately tiny and
@@ -514,7 +514,7 @@ impl Tool for ReadThreadTool {
 }
 
 /// The refusal a model reads when it follows a quote into a conversation it is
-/// not part of (task 37 rule 4).
+/// not part of.
 ///
 /// **Non-leaking by construction, and it must stay that way.** It confirms only
 /// what the model already sees — that this post quotes something from elsewhere,
@@ -529,7 +529,7 @@ pub const FOLLOW_DENIED: &str = "You do not take part in the conversation that p
      excerpt is what was shared here. If you need more, say so: a human can add you to that \
      conversation, and then this will work.";
 
-/// Render a post reached by following a quote (task 37). Pure over its inputs —
+/// Render a post reached by following a quote. Pure over its inputs —
 /// these are wire bytes a model reads, so they are unit-tested.
 ///
 /// The body goes through [`crate::with_header`] over
@@ -744,11 +744,11 @@ mod tests {
             );
         }
         assert!(!is_reserved_tool_name("echo"));
-        // Task 35's `remember` is reserved for the same reason: it is bound to
+        // `remember` is reserved for the same reason: it is bound to
         // the turn's responding participant, which the process registry has no
         // way to express.
         assert!(is_reserved_tool_name(crate::memory::REMEMBER_TOOL_NAME));
-        // Task 36's `list_my_spaces` likewise: it is bound to the responding
+        // `list_my_spaces` likewise: it is bound to the responding
         // participant, and membership is the boundary it enforces.
         assert!(is_reserved_tool_name(
             crate::discovery::LIST_MY_SPACES_TOOL_NAME

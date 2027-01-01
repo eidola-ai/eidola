@@ -666,7 +666,7 @@ impl SpaceView {
                 );
         }
 
-        // Revealed by hover **or by keyboard focus** (wave B / audit S7): gpui
+        // Revealed by hover **or by keyboard focus**: gpui
         // suppresses hover entirely while the input modality is keyboard, so a
         // hover-only gate would hide these verbs from exactly the user the
         // keyboard model exists for.

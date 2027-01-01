@@ -98,7 +98,7 @@ pub struct LibraryView {
     /// of the library. So the list holds focus (this handle, the sole stop of
     /// the `MAIN` region), ↑/↓/Home/End move [`Self::focused_row`] — scrolling
     /// it into view — and Enter opens it. The cursor's row wears the ring and
-    /// reveals its verbs (audit S7: gpui suppresses hover entirely under
+    /// reveals its verbs (gpui suppresses hover entirely under
     /// keyboard modality), and those verbs are ordinary tab stops painted
     /// inside the list, so Tab from the list reaches Rename then Archive for
     /// exactly that row.
@@ -510,7 +510,7 @@ impl LibraryView {
         let is_keyboard_row = focus.cursor == Some(idx);
         // Hover **or** the keyboard cursor: gpui suppresses hover entirely
         // under keyboard modality, so without the second half a keyboard user
-        // could reach a row and find its verbs gone (audit S7). This half uses
+        // could reach a row and find its verbs gone. This half uses
         // the *reveal* predicate, which survives Tab moving into the verbs.
         let hovered = self.hovered == Some(idx) || focus.revealed == Some(idx);
         let space_id = space.id.clone();

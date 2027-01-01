@@ -483,7 +483,7 @@ pub enum ChatBehavior {
     /// every call currently in [`MockConfig::tool_script`]**, consuming the
     /// script; later requests answer normally.
     ///
-    /// Exists for the task-21 navigation tools, whose arguments are post
+    /// Exists for the navigation tools, whose arguments are post
     /// handles that only exist once the fixture space has been built — so the
     /// script is set at runtime rather than at mock construction.
     ToolScript,
@@ -1809,8 +1809,8 @@ impl MockServer {
 /// over [`MODEL`], the model [`core_for`] seats it on.
 pub const DEFAULT_AGENT_LABEL: &str = "Gemma4 31b";
 
-/// The shared human participant's label. Viewpoint-neutral on the wire since
-/// task 64 — the GUI still *displays* "You" for a human labelled `user`, so the
+/// The shared human participant's label. Viewpoint-neutral on the
+/// wire — the GUI still *displays* "You" for a human labelled `user`, so the
 /// reader's experience is unchanged while the wire stops asserting second
 /// person at a participant who may not be the reader.
 pub const HUMAN_LABEL: &str = "User";
@@ -1832,7 +1832,7 @@ pub const TRAILING_BLOCK_NOTE: &str = "The last message is client-generated meta
      you are answering.";
 
 /// The thread-map protocol note app-core appends to the system message of a
-/// turn whose space has branches (task 21), after [`TRAILING_BLOCK_NOTE`].
+/// turn whose space has branches, after [`TRAILING_BLOCK_NOTE`].
 pub const THREAD_MAP_NOTE: &str = "This space is threaded: the conversation above is one branch of \
      it, and other branches exist. A `<thread-map>` block in that message lists them.";
 
@@ -1842,7 +1842,7 @@ pub const THREAD_MAP_TOOLS_NOTE: &str = "When a map entry looks relevant to what
      read it with the navigation tools (`list_branches`, `read_thread`, `read_post`); otherwise \
      answer from the conversation you were given — most replies need none.";
 
-/// The task-64 identity line: the sentence that tells a model which
+/// The identity line: the sentence that tells a model which
 /// participant it is. Written out long-hand (a byte pin, not a
 /// reimplementation) — it leads the notes, i.e. sits directly after the
 /// charter.
@@ -1879,7 +1879,7 @@ pub fn system_message_with(prompt: Option<&str>, responder: &str, extra_notes: &
     }
 }
 
-/// The exact task-64 roster block a turn prepends to its trailing volatile
+/// The exact roster block a turn prepends to its trailing volatile
 /// message when the space is multi-party (`has_map || participants > 2`).
 ///
 /// `members` is `(label, kind, is_you)` in membership order — written out
@@ -1914,7 +1914,7 @@ pub fn trailing(roster: Option<&str>, map: Option<&str>, respond_to: &str) -> St
 }
 
 /// The exact `<memory>` section a turn appends to its system message when the
-/// responding participant holds memory blocks (task 35).
+/// responding participant holds memory blocks.
 ///
 /// `blocks` is `(name, scope_label, text)` where `scope_label` is rendered
 /// verbatim (`"core"` / `"this space"`) — the expected bytes written out
@@ -1957,7 +1957,7 @@ pub fn thread_map(forks: &[(String, Vec<String>)]) -> String {
 }
 
 /// One thread-map entry line: `#handle · author · posts · when — opening`,
-/// with the task-33 `· you participated, <mine>` segment when the responding
+/// with the `· you participated, <mine>` segment when the responding
 /// participant posted in that branch.
 pub fn map_entry(
     item_id: &str,
@@ -1999,7 +1999,7 @@ pub fn map_entry_summarized(
 /// `#<handle> · <label> · <stamp>` header line, a blank line, then the text.
 ///
 /// `at_ms` is the post's **current generation's** creation time, which is what
-/// the header stamps (task 64). Tests read it from the space's post tree — see
+/// the header stamps. Tests read it from the space's post tree — see
 /// [`Stamps`] — because it is a real wall-clock value, and pinning it is
 /// exactly how the pins prove the stamp does not drift between turns.
 pub fn headed(item_id: &str, label: &str, at_ms: i64, text: &str) -> String {

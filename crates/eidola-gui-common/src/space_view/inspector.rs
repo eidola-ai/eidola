@@ -1,5 +1,5 @@
 //! The **space inspector** — the per-space settings panel inside the space
-//! window (task 26, wave 26.2).
+//! window.
 //!
 //! Per-space settings belong visually inside the space, so the inspector is a
 //! **real split** of the window rather than an overlay: the conversation keeps

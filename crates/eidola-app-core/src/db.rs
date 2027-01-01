@@ -639,7 +639,7 @@ pub async fn connect(db: &Database) -> Result<Connection, AppError> {
         .map_err(AppError::db)?;
     // turso is single-writer, and defaults to erroring immediately ("database
     // is locked") when a second connection tries to write concurrently.
-    // Participants v1 (wave 2) drives concurrent turns — a multi-participant
+    // Participants v1 drives concurrent turns — a multi-participant
     // fan-out runs several `respond_stream_as` at once, each writing its own
     // rows — so give every connection a bounded busy wait: a concurrent writer
     // blocks until the current write commits instead of failing. The
@@ -782,7 +782,7 @@ async fn apply_schema(
 /// with fresh ids), so after *any* save to the Default template — a removal, an
 /// addition, even a plain rename — nothing sat at the well-known id and the
 /// next open injected the seeded agent back into the template, and from there
-/// into every new space (task 41). So that row is seeded **only in the same
+/// into every new space. So that row is seeded **only in the same
 /// call that creates the template**: after the first open there is no path here
 /// that can touch a template's participants at all, which makes the
 /// re-injection unrepresentable rather than guarded.
@@ -5132,7 +5132,7 @@ pub async fn delete_template_owned_participants(
     Ok(())
 }
 
-// --- promotion (task 36): space-owned agent → global identity --------------
+// --- promotion: space-owned agent → global identity --------------
 
 /// A **validated** persona to write onto a participant's own config columns —
 /// the resolved form of a `ParticipantUpdate` (label trimmed and checked,
@@ -5201,7 +5201,7 @@ impl PersonaWrite {
     }
 }
 
-/// A membership to write **inside** another transaction — task 37's grant.
+/// A membership to write **inside** another transaction — the cross-space grant.
 ///
 /// The blocked-follow → grant → retry loop's middle step is ordinary
 /// membership, and for a space-owned agent it can only follow a promotion. Two
@@ -5223,8 +5223,8 @@ pub struct Promotion<'a> {
     pub role: &'a str,
     pub notebook_space_id: &'a str,
     pub notebook_title: &'a str,
-    /// A membership in **another** space to grant in the same transaction (task
-    /// 37's "Share this agent and add it to *A* as an observer"). The caller has
+    /// A membership in **another** space to grant in the same transaction
+    /// ("Share this agent and add it to *A* as an observer"). The caller has
     /// already established that the space exists and is not the home space (a
     /// second insert on the same PK would fail the whole transaction).
     pub grant: Option<MembershipGrant<'a>>,
@@ -5330,7 +5330,7 @@ async fn promote_participant_tx_body(
         promotion.now,
     )
     .await?;
-    // Task 37's grant. Inside the transaction the scope flip has just proved
+    // The grant. Inside the transaction the scope flip has just proved
     // this row live and space-owned, so the membership cannot be joined onto a
     // retired agent and a refusal anywhere above takes the grant back with it.
     if let Some(grant) = &promotion.grant {
@@ -5416,7 +5416,7 @@ pub struct GlobalAgentRow {
     pub notebook_space_id: Option<String>,
 }
 
-/// The live **global agents** — the shared agent library (task 36).
+/// The live **global agents** — the shared agent library.
 ///
 /// `kind = 'agent'` is what keeps the two seeded non-agent globals out: the
 /// shared human ("User") and Eidola-the-system are global rows too, and neither
@@ -5474,7 +5474,7 @@ pub enum GrantDecision {
 }
 
 /// **Grant `participant_id` membership of `space_id`, promoting first if — and
-/// only if — the row is still space-owned.** Task 37's grant, with the branch
+/// only if — the row is still space-owned.** The cross-space grant, with the branch
 /// moved inside the transaction.
 ///
 /// The picker's snapshot cannot decide this. It records whether a candidate was
@@ -5663,7 +5663,7 @@ async fn grant_space_membership_tx_body(
     Ok(GrantOutcome { decision, member })
 }
 
-/// One candidate for task 37's grant — an agent a reader could give membership
+/// One candidate for the grant picker — an agent a reader could give membership
 /// of a space (see [`list_grantable_agents`]).
 #[derive(Clone, Debug)]
 pub struct GrantableAgentRow {
@@ -5680,7 +5680,7 @@ pub struct GrantableAgentRow {
 }
 
 /// The agents that could be granted membership of `space_id`, as the viewer
-/// may see them (task 37's grant picker).
+/// may see them (the grant picker).
 ///
 /// Three exclusions, each a rule rather than a nicety:
 ///
@@ -5931,7 +5931,7 @@ async fn space_ids_where(
 /// Whether a participant is a member of one space — **owned row ∪ live
 /// reference row, and in both cases a live participant**: the same membership
 /// definition [`participant_spaces`] and [`space_participants`] read from their
-/// two sides, asked of a single space. This is the cross-space ACL (task 37):
+/// two sides, asked of a single space. This is the cross-space ACL:
 /// reference *creation* and reference *following* both gate on it.
 ///
 /// **Membership means live membership.** Retirement soft-removes the
@@ -6050,7 +6050,7 @@ pub async fn may_read_space(
     }
 }
 
-/// One post read through a `reference` edge (task 37's membership-gated
+/// One post read through a `reference` edge (the membership-gated
 /// follow): everything needed to render it in the wire format, for an action
 /// that may live in another space — so it is a **concrete generation** read by
 /// id, not a tree walk. `space_title` is `None` for an untitled space.
@@ -6152,7 +6152,7 @@ pub async fn referenced_post(
 /// and in both cases a live participant** ([`is_space_member`] states why
 /// retirement has to be visible here). The same membership definition
 /// [`space_participants`] reads from the other side. This is the boundary for
-/// everything cross-space: task 36's `list_my_spaces` reaches exactly these and
+/// everything cross-space: `list_my_spaces` reaches exactly these and
 /// nothing else.
 ///
 /// Rows carry the same activity signals as [`list_spaces`], and notebooks are
@@ -6918,8 +6918,8 @@ async fn effective_participants(
 
 /// Resolve the space's agent participant whose **effective** model_ref matches,
 /// returning `(participant_id, scope)` for the composite echo an action needs.
-/// The wave-1 seam so an inference records a real per-space (or referenced
-/// global) agent while `run_turn` still takes a model string.
+/// With it a turn asked for by model string (`TurnSelector::Model`) records a
+/// real per-space (or referenced global) agent.
 pub async fn space_agent_participant_by_model(
     conn: &Connection,
     space_id: &str,
@@ -9090,7 +9090,7 @@ pub struct RawActionRow {
     pub id: String,
     pub action_type: ActionType,
     /// The acting participant, with the pinned composite echo of its scope.
-    /// The echo is a constraint device, not a historical claim — task 36's
+    /// The echo is a constraint device, not a historical claim —
     /// in-place promotion rewrites it across an agent's whole trail via
     /// `ON UPDATE CASCADE` while `participant_id`, the identity, never moves.
     pub participant_id: String,
@@ -9300,7 +9300,7 @@ pub async fn context_assembly_actions(
 pub const DECLINE_TRACE_ORDINAL: i64 = 1;
 
 /// One trace action of a space — a `tool_call`, `tool_result` or `decision`
-/// row with everything the space UI's audit disclosure needs (task 34).
+/// row with everything the space UI's audit disclosure needs.
 ///
 /// The render views collapse these types out by design; this is the parallel
 /// read that puts them back, keyed off the posts already on screen.
@@ -9322,7 +9322,7 @@ pub struct TraceActionRow {
     pub reply_to_current: Option<String>,
     /// The **earliest** inference whose context assembly recorded this action:
     /// the turn that produced it. A later turn of the same participant replays
-    /// its own rounds (task 33) and so records them again, which is why the
+    /// its own rounds and so records them again, which is why the
     /// earliest wins.
     ///
     /// `None` is the gap case the disclosure exists to make visible — a turn
@@ -9335,8 +9335,8 @@ pub struct TraceActionRow {
     /// chain** ([`DECLINE_TRACE_ORDINAL`]) — the durable link that says which
     /// turn declined.
     ///
-    /// A decision hangs off the *post* it declines, not off the chain (task
-    /// 22), so nothing structural would otherwise tie it to the rounds it ran
+    /// A decision hangs off the *post* it declines, not off the chain,
+    /// so nothing structural would otherwise tie it to the rounds it ran
     /// — and a participant may decline the same post more than once. `None`
     /// on every non-`decision` row (a round's own chain root is reachable by
     /// walking its `reply_to` edges).
@@ -9421,7 +9421,7 @@ pub async fn space_trace_rows(
 
 /// One replayable content block of a **trace** action recorded in some
 /// inference's context assembly — the rows a later turn of the same
-/// participant replays as its own first-person memory (task 33).
+/// participant replays as its own first-person memory.
 #[derive(Debug, PartialEq, Eq)]
 pub struct TraceBlockRow {
     /// The `tool_call` / `tool_result` action the block belongs to.
@@ -12569,7 +12569,7 @@ mod tests {
     /// NULL child column skips the composite FK — must NOT error); (d) CHECK
     /// violations error; (e) `ON UPDATE CASCADE` on a composite FK really
     /// cascades — a parent `(id, scope)` update rewrites the child echo
-    /// columns (task 36's in-place promotion rests on exactly this).
+    /// columns (in-place promotion rests on exactly this).
     /// Also confirms the pragma is load-bearing (default-off lets a dangling
     /// FK through).
     #[tokio::test]
@@ -12687,7 +12687,7 @@ mod tests {
             .await
             .expect("(d) a satisfied CHECK must be accepted");
 
-        // (e) ON UPDATE CASCADE on a composite FK. Task 36 promotes an agent
+        // (e) ON UPDATE CASCADE on a composite FK. Promotion shares an agent
         // in place — the same participant row flips scope 'space' → 'global' —
         // and the pinned echo on every past `action` (and `memory_block`) must
         // follow declaratively rather than by an app-layer rewrite. Prove the
@@ -15467,8 +15467,8 @@ mod tests {
         assert_eq!(owned[0].persona.notify_policy, "human");
     }
 
-    /// The primitive behind task 41: a re-seed must not re-populate a template
-    /// whose agents the user has replaced. `update_template_tx` replaces the
+    /// The primitive behind a removed seeded agent staying removed:
+    /// a re-seed must not re-populate a template whose agents the user has replaced. `update_template_tx` replaces the
     /// owned set by hard-deleting it, so "the seeded id is absent" is the
     /// *normal* state of an edited template — never a reason to write.
     #[tokio::test]
@@ -17438,7 +17438,7 @@ mod tests {
     ///
     /// Several of app-core's transactions read before they write: they check a
     /// scope, a membership, a `left_at`, and choose what to write from what they
-    /// found (task 36's promotion guard, task 37's promote-or-join grant, the
+    /// found (the promotion guard, the promote-or-join grant, the
     /// notebook-owner removal guard). That shape is only worth anything if the read
     /// and the write are one act against one snapshot — and a *deferred* `BEGIN`
     /// (what plain `BEGIN` means here as in SQLite) reserves nothing.

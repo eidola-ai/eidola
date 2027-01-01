@@ -1,4 +1,4 @@
-//! LLM-written branch summaries (task 21's checkpoint 3), on the in-process
+//! LLM-written branch summaries, on the in-process
 //! mock-upstream harness (`chat_harness`). The summarizer is scripted by a
 //! `SummaryBehavior` arm that recognizes a summary request by its system
 //! prompt, so one mock serves the turns and the chore in one test.
@@ -249,7 +249,7 @@ fn branch_tail_action(core: &AppCore, space: &str, text: &str) -> String {
 /// The trailing map of the most recent turn request.
 /// The `<thread-map>` block of the last request's trailing message.
 ///
-/// The trailing block also carries the task-64 roster ahead of the map — pinned
+/// The trailing block also carries the roster ahead of the map — pinned
 /// in `chat_path` and `participants_orchestration`, where it is the subject.
 /// Here the map is, so this trims to it.
 fn last_map(mock: &MockServer) -> String {

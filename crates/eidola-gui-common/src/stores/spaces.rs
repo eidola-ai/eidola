@@ -5,8 +5,8 @@
 //! this store holds `HashMap<SpaceId, WeakEntity<Space>>`. Opening a space goes
 //! through [`SpacesStore::open`], which gets-or-creates: two windows on the
 //! same space share **one** `Space` entity (and one transcript load), which is
-//! the structural fix for wave-2 bug 4 (a submit/stream in window A appears in
-//! window B). [`SpacesStore::create`] is the ⌘N door: it mints the id, hands
+//! what makes a submit/stream in window A appear in
+//! window B. [`SpacesStore::create`] is the ⌘N door: it mints the id, hands
 //! back a registered entity in the same breath, and commits the row behind it
 //! — so there is no window without a space, and no space outside the
 //! registry.
@@ -296,7 +296,7 @@ impl SpacesStore {
     /// Join-existing: if a live entity is already registered for `id` (another
     /// window opened it), the *same* `Entity<Space>` is returned — both
     /// windows then observe one entity and one transcript load, so a
-    /// submit/stream in one appears in the other (wave-2 bug 4). A miss (no
+    /// submit/stream in one appears in the other. A miss (no
     /// entry, or a collected weak) creates a fresh `Space::existing`, which
     /// kicks off the transcript load once; the second concurrent open joins
     /// that same in-flight load by sharing the entity rather than starting a

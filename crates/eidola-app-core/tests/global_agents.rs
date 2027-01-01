@@ -1,4 +1,4 @@
-//! Global agents and in-place promotion (task 36) on the in-process
+//! Global agents and in-place promotion on the in-process
 //! mock-upstream harness (`chat_harness`).
 //!
 //! What is pinned here:
@@ -42,7 +42,7 @@ use eidola_app_core::subspaces::DELEGATE_NOTE;
 const MODEL: &str = "qwen3-8b@ext";
 
 /// The label the minted agent for [`MODEL`] carries (`db::default_agent_label`)
-/// — the subject of the task-64 identity line in every request below.
+/// — the subject of the identity line in every request below.
 const AGENT_LABEL: &str = "Qwen3 8b";
 
 fn run<F>(f: F)
@@ -1158,7 +1158,7 @@ fn list_my_spaces_reports_membership_and_nothing_else() {
 
 /// Nothing is enabled until something is promoted: a space-owned agent's turn
 /// carries no `tools` field and no global-agent note, byte-identical to an
-/// install that has never heard of task 36.
+/// install with no global agent.
 #[test]
 fn a_space_owned_agent_is_offered_no_cross_space_tool() {
     run(|| {

@@ -1,4 +1,4 @@
-//! Cross-space references (task 37, wave 1: the permission model) on the
+//! Cross-space references (the permission model) on the
 //! in-process mock-upstream harness (`chat_harness`).
 //!
 //! The rule being pinned is one sentence — *you may quote what you can read;
@@ -204,7 +204,7 @@ fn the_shared_you_may_quote_across_its_own_conversations() {
     });
 }
 
-/// Rule 1's teeth. An agent's notebook (task 36) is the one space the shared
+/// Rule 1's teeth. An agent's notebook is the one space the shared
 /// "You" is not a member of — promotion gives the *agent* the membership and
 /// nobody else — so it is the honest fixture for "a conversation you are not
 /// in". The refusal is typed, leaves zero durable trace, and names nothing
@@ -282,10 +282,10 @@ fn quoting_a_conversation_you_are_not_in_is_refused_with_zero_trace() {
 /// agent is *not* a member of it but whose thread quotes it.
 ///
 /// The second space is branched deliberately: the navigation tools (and so the
-/// follow affordance) attach only where there is a map to descend, which is
-/// unchanged in this wave. See the AGENTS.md note — widening that gate to "this
-/// space contains a quote worth following" is the GUI wave's call, since it
-/// changes the wire bytes of spaces that send none today.
+/// follow affordance) attach only where there is a map to descend, so
+/// widening that gate to "this
+/// space contains a quote worth following" would
+/// change the wire bytes of spaces that send none today.
 struct Scenario {
     source_space: String,
     source_post: String,
@@ -342,8 +342,8 @@ fn scenario(core: &AppCore) -> Scenario {
 /// Rule 2. Copy-semantics is the whole privacy model: the excerpt was *copied*
 /// into this conversation, so everyone here reads it — including a participant
 /// that cannot follow the link back. Nothing about the permission model changed
-/// that, and this pins it — now with the attribution the passage travels under
-/// (task 63): a bare blockquote inside someone else's post reads as that
+/// that, and this pins it — now with the attribution the passage travels under:
+/// a bare blockquote inside someone else's post reads as that
 /// someone's own words.
 #[test]
 fn a_quoted_passage_reaches_participants_who_cannot_follow_it() {
@@ -470,8 +470,8 @@ fn an_agent_follows_a_quote_only_once_it_is_granted_membership() {
         // --- granted ---------------------------------------------------
         // Through the door the reader actually presses (the inspector's "Invite
         // an agent…"): ordinary membership, which for a space-owned agent means
-        // promotion first — anything cross-space implies a shared identity
-        // (task 36). Both halves travel in **one** transaction, which also
+        // promotion first — anything cross-space implies a shared identity.
+        // Both halves travel in **one** transaction, which also
         // decides *whether* the sharing half is needed at all, so the
         // irreversible one can never land alone or be asked for twice.
         let member = core
@@ -1661,7 +1661,7 @@ fn a_human_following_a_quote_into_a_space_they_are_not_in_is_refused() {
 /// own author is a human and a join that drifted onto it would say so. Without
 /// the pair the GUI's footnote rail had no second source for a blank label and
 /// fell back to "another space", which is the attribution changing at the
-/// durability boundary — the defect task 68 exists to fix, one layer down.
+/// durability boundary.
 #[test]
 fn a_cross_space_quote_carries_its_authors_kind_beside_its_label() {
     run(|| {

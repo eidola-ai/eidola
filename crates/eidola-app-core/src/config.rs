@@ -1072,7 +1072,7 @@ mod tests {
     #[test]
     fn circadian_settings_default_and_round_trip_via_toml() {
         // Absent keys → the resolvers fall back to the defaults (`auto` —
-        // follow the sun — since the local-inference wave flipped it).
+        // follow the sun).
         let cfg: Config = toml::from_str("").expect("deserialize empty");
         assert_eq!(cfg.appearance(), AppearanceSetting::Auto);
         assert_eq!(cfg.time_of_day_tint(), TimeOfDayTint::On);

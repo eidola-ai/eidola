@@ -146,7 +146,8 @@ pub fn install(stores: &Stores, opts: &LaunchOptions, cx: &mut App) {
     let Some((item, target)) = build(mirror.clone(), cx, mtm) else {
         // No door was built, so none is claimed: without the global,
         // `quit_or_retire` sees `status_item_present = false` and ⌘Q stays
-        // the full shutdown it has always been — the wave-2 shape, which is
+        // the full shutdown it has always been — a windowed app with no
+        // background layer, which is
         // a perfectly good app. This early return is the whole reason the
         // safety gate holds by construction rather than by AppKit trivia.
         return;
@@ -155,7 +156,7 @@ pub fn install(stores: &Stores, opts: &LaunchOptions, cx: &mut App) {
     cx.set_global(StatusItemGlobal {
         _item: item,
         _target: target,
-        // A bundled app launches Regular, and wave 3b keeps it there for as
+        // A bundled app launches Regular, and stays there for as
         // long as the app is "open" — however many windows it has. Only ⌘Q
         // moves this.
         applied: ActivationPolicy::Regular,
@@ -335,9 +336,9 @@ fn apply(policy: ActivationPolicy, cx: &mut App) {
 /// the menu is a second door, never a second implementation.
 ///
 /// **Quit is the one command that does not share the app's ⌘Q**, and that is
-/// the wave-3b decision rather than an oversight: `actions::Quit` now retires
+/// a decision rather than an oversight: `actions::Quit` retires
 /// to the background, so the status menu dispatches `actions::QuitApp`, the
-/// full shutdown. Both are ordinary actions, so wave 2's `on_app_quit` engine
+/// full shutdown. Both are ordinary actions, so the `on_app_quit` engine
 /// teardown still runs from exactly one place.
 fn dispatch(command: StatusCommand, cx: &mut App) {
     match command {
