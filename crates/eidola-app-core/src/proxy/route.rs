@@ -54,7 +54,7 @@ use crate::error::AppError;
 use crate::keyed::{CACHE_KEY_PLACEHOLDER, KeyedBody};
 use crate::peer_read::MAX_RESPONSE_BYTES;
 use crate::prefix_cache::{CacheScope, KeyIdentity, ResumePoint};
-use crate::proxy_cache::{Anchor, KeptLengths, ProxyCacheStore, ProxyLineage};
+use crate::proxy_cache::{Anchor, Generated, ProxyCacheStore, ProxyLineage};
 use crate::route::{Catalog, Opening, Requester, Route, Target, Upstream};
 use crate::turn_items::Wire;
 use crate::whole_answer::{NodeEvent, WholeAnswer};
@@ -1542,6 +1542,12 @@ impl Inner {
             // it is none. Nothing after it is the answer's: a route that bills
             // is read on for its refunds alone.
             let mut ending: Option<Result<Answered, AppError>> = None;
+            // **Only a whole answer is bookkept as one**: a stream that said it
+            // finished is an answer whatever the caller saw of it (the engine
+            // computed and holds the prompt either way), and one that did not
+            // leaves its lineage where it was.
+            let (kept, asked, sent) = (&exchange.route, &exchange.request, &exchange.body);
+            let keep = |answer: &Answered| note_answer(kept, asked, sent, answer);
             let mut done = false;
             // **The caller has gone, and what that ends depends on what is owed.**
             // A spending route's refund arrives at the *end* of the stream, so the
@@ -1655,7 +1661,7 @@ impl Inner {
                             // **The answer's end is sent here**, not when the
                             // body ends: what follows it is padding.
                             if let Some(reader) = reader.take() {
-                                ending = Some(out.end(reader, true, &mut writer).await);
+                                ending = Some(out.end(reader, true, &mut writer, keep).await);
                             }
                             continue;
                         }
@@ -1728,7 +1734,7 @@ impl Inner {
             // finish reason; one that says neither was cut short
             // ([`AnswerReader::end`]).
             if read_to_end && let Some(reader) = reader.take() {
-                ending = Some(out.end(reader, false, &mut writer).await);
+                ending = Some(out.end(reader, false, &mut writer, keep).await);
             }
             // An answer that failed says why, whatever then stopped its stream.
             let ending = match (read_error, ending) {
@@ -1749,13 +1755,6 @@ impl Inner {
             // refund, and sends it even when its own persistence of that token
             // failed — the one case where recovery can never answer.
             exchange.settle(inline_refund.as_ref()).await;
-            // **Only a whole answer is bookkept as one**: a stream that said it
-            // finished is an answer whatever the caller saw of it (the engine
-            // computed and holds the prompt either way), and one that did not
-            // leaves its lineage where it was.
-            if let Some(Ok(answer)) = &ending {
-                note_answer(&exchange.route, &exchange.request, &exchange.body, answer);
-            }
             let failure = ending.and_then(Result::err);
             exchange
                 .note(verdict_of(
@@ -2261,10 +2260,10 @@ fn note_answer(route: &ProxyRoute, request: &ProxyRequest, body: &Value, answer:
             tokens: i64::from(usage.output_tokens),
         }),
     };
-    let lengths = KeptLengths::of(&request.input, &given.items);
+    let generated = Generated::of(&request.input, &given.items);
     cache
         .store
-        .note_answered(&cache.lineage, identity, Anchor { point, lengths });
+        .note_answered(&cache.lineage, identity, Anchor { point, generated });
 }
 
 /// An event of any stream but a node's: `[DONE]`, its JSON data, or `None`
@@ -2503,18 +2502,22 @@ impl<'a> Delivery<'a> {
     }
 
     /// Send the end of the answer `reader` read, where the stream gave a whole
-    /// one; `said_so` is whether it ended with `[DONE]`.
+    /// one; `said_so` is whether it ended with `[DONE]`. `keep` is given the
+    /// answer first: a tool sends its next request as soon as it has this one's
+    /// end, and that one may declare what this one left.
     async fn end(
         &mut self,
         mut reader: AnswerReader,
         said_so: bool,
         writer: &mut Writer,
+        keep: impl FnOnce(&Answered),
     ) -> Result<Answered, AppError> {
         let mut last = Vec::new();
         reader.end(said_so, |event, items| {
             last.extend(writer.write(event, items));
         })?;
         let answer = reader.finish()?;
+        keep(&answer);
         last.extend(writer.finish(&answer));
         self.send(last, writer).await;
         // Nothing after a whole answer is followed by word that it was cut.
@@ -2928,7 +2931,7 @@ mod tests {
         let chunk =
             serde_json::json!({"choices": [{"delta": {"content": "hi"}, "finish_reason": "stop"}]});
         reader.read(&chunk, |_, _| {}).expect("a chunk");
-        out.end(reader, true, &mut writer())
+        out.end(reader, true, &mut writer(), |_| {})
             .await
             .expect("a whole answer");
         for _ in 0..2 {

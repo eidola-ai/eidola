@@ -49,8 +49,10 @@
 //! tool speaks has a place for them, so they are put back here where the tool
 //! sends the same items again ([`ProxyCacheStore::restore`]): the model is then
 //! shown its answer as it wrote it, and the request may declare a prefix that
-//! reaches past it. They live as long as the anchor does, and all of them
-//! together are bounded ([`MAX_KEPT_LENGTHS`]).
+//! reaches past it. So are a call's `arguments`, which a tool that reads them
+//! may send back as the same JSON spaced its own way: the anchor keeps the
+//! model's own text of them. Both live as long as the anchor does, and all of
+//! them together are bounded ([`MAX_KEPT_GENERATED`]).
 
 #![cfg_attr(not(feature = "desktop"), allow(dead_code))]
 
@@ -77,9 +79,9 @@ pub(crate) const MAX_LINEAGES_PER_KEY: usize = 128;
 /// The most anchors one lineage keeps.
 pub(crate) const MAX_ANCHORS: usize = 8;
 
-/// The most bytes of token lengths the store keeps, across every lineage: about
-/// a byte for each token of an answer that has any.
-pub(crate) const MAX_KEPT_LENGTHS: usize = 16 << 20;
+/// The most bytes of token lengths and arguments the store keeps, across every
+/// lineage: lengths are about a byte for each token of an answer that has any.
+pub(crate) const MAX_KEPT_GENERATED: usize = 16 << 20;
 
 /// The scope a proxied request's prefix-cache key belongs to. See the module
 /// documentation for why each member is here.
@@ -164,46 +166,80 @@ pub(crate) fn head_digest(tools: &[Value], first: Option<&Value>) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// One request a lineage may declare a prefix from, and the token lengths of
-/// its items.
+/// One request a lineage may declare a prefix from, and its items as they were
+/// generated.
 pub(crate) struct Anchor {
     pub point: ResumePoint,
-    pub lengths: KeptLengths,
+    pub generated: Generated,
 }
 
-/// The token lengths of a conversation's items, and what it is known by where a
-/// caller sends it without them.
-pub(crate) struct KeptLengths {
+/// What a caller does not send back of a conversation's items as it was
+/// generated, and what the conversation is known by without it.
+pub(crate) struct Generated {
     /// The digests of the prompt's items and of those and the answer's, as a
     /// caller sends them ([`bare_digests`]), each with how many they are.
     conversations: [(usize, [u8; 32]); 2],
-    /// Each item's that has any, by its index.
-    of: Vec<(usize, TokenLengths)>,
+    /// The token lengths of each item that has any, by its index.
+    lengths: Vec<(usize, TokenLengths)>,
+    /// The `arguments` of each call that a caller may write otherwise, by its
+    /// index.
+    arguments: Vec<(usize, String)>,
 }
 
-impl KeptLengths {
+impl Generated {
     /// Of the items `input` and its `answer`.
     pub(crate) fn of(input: &[Item], answer: &[Item]) -> Self {
         let all: Vec<Item> = input.iter().chain(answer).cloned().collect();
         let digests = bare_digests(&all);
+        let items = || all.iter().enumerate();
         Self {
             conversations: [input.len(), all.len()].map(|n| (n, digests[n])),
-            of: all
-                .iter()
-                .enumerate()
+            lengths: items()
                 .filter_map(|(i, item)| Some((i, item.tokens()?.clone())))
+                .collect(),
+            arguments: items()
+                .filter_map(|(i, item)| match item {
+                    Item::FunctionCall { arguments, .. }
+                        if compact(arguments).is_some_and(|text| text != *arguments) =>
+                    {
+                        Some((i, arguments.clone()))
+                    }
+                    _ => None,
+                })
                 .collect(),
         }
     }
 
     fn bytes(&self) -> usize {
-        self.of.iter().map(|(_, t)| t.as_str().len()).sum()
+        let lengths = self.lengths.iter().map(|(_, t)| t.as_str().len());
+        let arguments = self.arguments.iter().map(|(_, text)| text.len());
+        lengths.chain(arguments).sum()
+    }
+
+    /// Write the first `items` of this conversation into `input` as they were
+    /// generated.
+    fn put_back(&self, items: usize, input: &mut [Item]) {
+        for (i, tokens) in self.lengths.iter().filter(|(i, _)| *i < items) {
+            set_tokens(&mut input[*i], Some(tokens.clone()));
+        }
+        for (i, text) in self.arguments.iter().filter(|(i, _)| *i < items) {
+            if let Item::FunctionCall { arguments, .. } = &mut input[*i] {
+                arguments.clone_from(text);
+            }
+        }
     }
 }
 
+/// The JSON `arguments` are, written without spaces; `None` where they are no
+/// JSON.
+fn compact(arguments: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(arguments).ok()?;
+    Some(value.to_string())
+}
+
 /// The digest of each run of `items` from the first, from none of them to all,
-/// without what a caller is not given back: token lengths, and whether the last
-/// was cut off.
+/// without what a caller does not give back as it was: token lengths, whether
+/// the last was cut off, and how a call's arguments are spaced.
 fn bare_digests(items: &[Item]) -> Vec<[u8; 32]> {
     use sha2::{Digest, Sha256};
     let mut digests = vec![[0u8; 32]];
@@ -211,6 +247,11 @@ fn bare_digests(items: &[Item]) -> Vec<[u8; 32]> {
         let mut item = item.clone();
         set_tokens(&mut item, None);
         set_incomplete(std::slice::from_mut(&mut item), false);
+        if let Item::FunctionCall { arguments, .. } = &mut item
+            && let Some(text) = compact(arguments)
+        {
+            *arguments = text;
+        }
         let mut h = Sha256::new();
         h.update(b"eidola/proxy/conversation/v1");
         h.update(digests[digests.len() - 1]);
@@ -373,8 +414,8 @@ impl ProxyCacheStore {
             .is_some_and(|entry| entry.identity == identity && entry.holds(key_model, scope, at))
     }
 
-    /// Put back the token lengths of the items `input` begins with, where
-    /// `lineage` keeps them: of the longest conversation of its anchors that
+    /// Put back what was generated of the items `input` begins with, where
+    /// `lineage` keeps it ([`Generated`]): of the longest conversation of its anchors that
     /// `input` repeats, while its key holds at `now` for the same weights.
     pub(crate) fn restore(
         &self,
@@ -389,7 +430,7 @@ impl ProxyCacheStore {
             .entries
             .get(lineage)
             .filter(|entry| entry.holds(key_model, scope, now))
-            .filter(|entry| entry.anchors.iter().any(|a| !a.lengths.of.is_empty()))
+            .filter(|entry| entry.anchors.iter().any(|a| a.generated.bytes() > 0))
         else {
             return;
         };
@@ -398,15 +439,13 @@ impl ProxyCacheStore {
             .anchors
             .iter()
             .flat_map(|anchor| {
-                let lengths = &anchor.lengths;
-                lengths.conversations.iter().map(move |c| (c, lengths))
+                let generated = &anchor.generated;
+                generated.conversations.iter().map(move |c| (c, generated))
             })
             .filter(|((n, digest), _)| sent.get(*n) == Some(digest))
             .max_by_key(|((n, _), _)| *n);
-        if let Some(((n, _), lengths)) = repeated {
-            for (i, tokens) in lengths.of.iter().filter(|(i, _)| i < n) {
-                set_tokens(&mut input[*i], Some(tokens.clone()));
-            }
+        if let Some(((n, _), generated)) = repeated {
+            generated.put_back(*n, input);
         }
     }
 
@@ -440,8 +479,9 @@ impl ProxyCacheStore {
     /// carried the request it describes**: a no-op when `identity` is no
     /// longer the lineage's key. The most recent first; an anchor with the
     /// same prompt is replaced, and the oldest past [`MAX_ANCHORS`] dropped.
-    /// Anchors with token lengths are dropped, the least recently used
-    /// lineage's first, while the store keeps more than [`MAX_KEPT_LENGTHS`].
+    /// Anchors that keep anything as it was generated are dropped, the least
+    /// recently used lineage's first, while the store keeps more than
+    /// [`MAX_KEPT_GENERATED`] of it.
     pub(crate) fn note_answered(
         &self,
         lineage: &ProxyLineage,
@@ -461,7 +501,7 @@ impl ProxyCacheStore {
             .retain(|kept| kept.point.prompt_digest != anchor.point.prompt_digest);
         entry.anchors.push_front(anchor);
         entry.anchors.truncate(MAX_ANCHORS);
-        bound_lengths(&mut state.entries, MAX_KEPT_LENGTHS);
+        bound_generated(&mut state.entries, MAX_KEPT_GENERATED);
     }
 
     /// Forget every anchor of `lineage`: the engine refused a declaration
@@ -488,10 +528,11 @@ impl ProxyCacheStore {
     }
 }
 
-/// Drop anchors that hold token lengths until the store's are at most `limit`:
+/// Drop anchors that keep [`Generated`] bytes until the store's are at most `limit`:
 /// the least recently used lineage's first, its oldest first.
-fn bound_lengths(entries: &mut HashMap<ProxyLineage, Entry>, limit: usize) {
-    let bytes = |entry: &Entry| -> usize { entry.anchors.iter().map(|a| a.lengths.bytes()).sum() };
+fn bound_generated(entries: &mut HashMap<ProxyLineage, Entry>, limit: usize) {
+    let bytes =
+        |entry: &Entry| -> usize { entry.anchors.iter().map(|a| a.generated.bytes()).sum() };
     let mut kept: usize = entries.values().map(bytes).sum();
     while kept > limit {
         let Some(entry) = entries
@@ -504,10 +545,10 @@ fn bound_lengths(entries: &mut HashMap<ProxyLineage, Entry>, limit: usize) {
         if let Some(oldest) = entry
             .anchors
             .iter()
-            .rposition(|anchor| anchor.lengths.bytes() > 0)
+            .rposition(|anchor| anchor.generated.bytes() > 0)
             && let Some(dropped) = entry.anchors.remove(oldest)
         {
-            kept -= dropped.lengths.bytes();
+            kept -= dropped.generated.bytes();
         }
     }
 }
@@ -585,7 +626,7 @@ mod tests {
     fn anchor(point: ResumePoint) -> Anchor {
         Anchor {
             point,
-            lengths: KeptLengths::of(&[], &[]),
+            generated: Generated::of(&[], &[]),
         }
     }
 
@@ -620,8 +661,8 @@ mod tests {
                 prompt_tokens: 1_000,
                 answer: None,
             });
-            let lengths = KeptLengths::of(input, answer);
-            store.note_answered(&l, id, Anchor { point, lengths });
+            let generated = Generated::of(input, answer);
+            store.note_answered(&l, id, Anchor { point, generated });
         };
         keep(std::slice::from_ref(&ask), std::slice::from_ref(&given));
         let bare = answered("one", &[]);
@@ -650,6 +691,41 @@ mod tests {
         assert_eq!(restored(longer, 1_001, "w"), whole);
     }
 
+    /// A call a tool sends back as the same JSON written another way is the
+    /// model's own; one that says anything else is the tool's.
+    #[test]
+    fn a_calls_arguments_are_put_back_as_the_model_wrote_them() {
+        let store = ProxyCacheStore::default();
+        let l = lineage(None, "s");
+        let (_, id) = claimed(store.claim(&l, "w", &scope(), store.epoch(), None, 1_000));
+        let call = |arguments: &str| -> Vec<Item> {
+            serde_json::from_value(serde_json::json!([
+                {"type": "function_call", "call_id": "c", "name": "n", "arguments": arguments}
+            ]))
+            .unwrap()
+        };
+        let restored = |arguments: &str| {
+            let mut input = call(arguments);
+            store.restore(&l, "w", &scope(), 1_001, &mut input);
+            input
+        };
+        let wrote = r#"{"path": "a.txt", "lines": [1, 2]}"#;
+        let point = ResumePoint {
+            prompt_digest: [0; 32],
+            message_count: 0,
+            prompt_tokens: 1_000,
+            answer: None,
+        };
+        let generated = Generated::of(&[], &call(wrote));
+        store.note_answered(&l, id, Anchor { point, generated });
+        for same in [wrote, r#"{"path":"a.txt","lines":[1,2]}"#] {
+            assert_eq!(restored(same), call(wrote));
+        }
+        for other in [r#"{"path":"b.txt","lines":[1,2]}"#, r#"{"path": "a.txt""#] {
+            assert_eq!(restored(other), call(other));
+        }
+    }
+
     /// The store's token lengths are bounded together, the least recently used
     /// lineage's dropped first.
     #[test]
@@ -665,7 +741,7 @@ mod tests {
                 prompt_tokens: 1_000,
                 answer: None,
             });
-            anchor.lengths = KeptLengths::of(&[], &[answered("four", &[1, 1, 1, 1])]);
+            anchor.generated = Generated::of(&[], &[answered("four", &[1, 1, 1, 1])]);
             store.note_answered(&l, id, anchor);
         }
         let mut state = store.state();
@@ -673,14 +749,14 @@ mod tests {
             state.entries[&lineage(Some(name), "s")]
                 .anchors
                 .iter()
-                .map(|a| a.lengths.bytes())
+                .map(|a| a.generated.bytes())
                 .sum::<usize>()
         };
         let each = kept(&state, "a");
         assert!(each > 0);
-        bound_lengths(&mut state.entries, 2 * each);
+        bound_generated(&mut state.entries, 2 * each);
         assert_eq!((kept(&state, "a"), kept(&state, "b")), (each, each));
-        bound_lengths(&mut state.entries, 2 * each - 1);
+        bound_generated(&mut state.entries, 2 * each - 1);
         assert_eq!((kept(&state, "a"), kept(&state, "b")), (0, each));
     }
 

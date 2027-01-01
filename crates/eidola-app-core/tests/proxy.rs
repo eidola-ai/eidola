@@ -2623,6 +2623,11 @@ fn streamed_post(key: &str) -> String {
 }
 
 async fn open_stream(core: &Arc<AppCore>, key: &str) -> OpenStream {
+    read_until(core, &streamed_post(key), chat_harness::STREAM_CONTENT).await
+}
+
+/// `request`'s answer, read as far as `mark`.
+async fn read_until(core: &Arc<AppCore>, request: &str, mark: &str) -> OpenStream {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let (client, server) = tokio::io::duplex(1024 * 1024);
@@ -2633,22 +2638,22 @@ async fn open_stream(core: &Arc<AppCore>, key: &str) -> OpenStream {
     ));
     let (mut reader, mut writer) = tokio::io::split(client);
     writer
-        .write_all(streamed_post(key).as_bytes())
+        .write_all(request.as_bytes())
         .await
         .expect("write the request");
     writer.flush().await.expect("flush");
     let mut seen = Vec::new();
-    let delta = chat_harness::STREAM_CONTENT.as_bytes();
+    let mark = mark.as_bytes();
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         let mut buf = [0u8; 4096];
-        while !seen.windows(delta.len()).any(|w| w == delta) {
+        while !seen.windows(mark.len()).any(|w| w == mark) {
             let n = reader.read(&mut buf).await.expect("read");
-            assert!(n > 0, "the stream ended before its first delta: {seen:?}");
+            assert!(n > 0, "the stream ended too early: {seen:?}");
             seen.extend_from_slice(&buf[..n]);
         }
     })
     .await
-    .expect("the first delta arrives");
+    .expect("the answer gets that far");
     OpenStream {
         reader,
         _writer: writer,
@@ -7561,6 +7566,9 @@ fn an_answer_a_tool_sends_back_is_declared_cached() {
             let reasoning = output[0].as_object_mut().unwrap();
             assert!(reasoning.remove("content").is_some());
             assert!(reasoning["encrypted_content"].is_string());
+            // As a tool that reads the arguments writes them again.
+            assert_eq!(output[2]["arguments"], "{\"q\":  \"tides\"}");
+            output[2]["arguments"] = "{\"q\":\"tides\"}".into();
             input.extend(output);
             input.push(serde_json::json!(
                 {"type": "function_call_output", "call_id": "c1", "output": "high"}
@@ -7659,6 +7667,43 @@ fn an_answer_from_other_weights_says_so_however_its_stream_ends() {
             });
         }
     }
+}
+
+/// **What an answer left is declared as soon as its caller has its end**: a
+/// tool sends its next request at once, while the gateway's stream may still be
+/// being read and its hold settled.
+#[test]
+fn a_request_sent_at_an_answers_end_declares_it() {
+    run_with_short_deadlines(|| {
+        eidola_app_core::proxy::route::set_gateway_stream_idle_for_test(20_000);
+        let hold = chat_harness::StreamHold::default();
+        let (mock, core, _dir) = core_for(MockConfig {
+            stream_hold: hold.clone(),
+            ..caching_config(ChatBehavior::StreamingDoneThenHeld)
+        });
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let mut input = vec![serde_json::json!({"role": "user", "content": long_prompt("one")})];
+        let extra = serde_json::json!({"prompt_cache_key": "s", "stream": true});
+        let request = |input: &[serde_json::Value]| {
+            let body = completion_body(&input.to_vec().into(), extra.clone());
+            post("/v1/responses", &key, &body)
+        };
+        core.runtime().block_on(async {
+            let end = "event: response.completed";
+            let first = read_until(&core, &request(&input), end).await;
+            input.push(serde_json::json!({"role": "user", "content": "and the poles?"}));
+            let second = read_until(&core, &request(&input), end).await;
+            // The mock holds no prefix before its answer's body has ended, and
+            // refuses the declaration; what matters is that one was made.
+            assert!(mock.chat_bodies()[1].get("cached_prefix").is_some());
+            assert_eq!(hold.waiting(), 2, "neither stream has ended");
+            hold.release();
+            first.serving.await.unwrap();
+            second.serving.await.unwrap();
+        });
+    });
 }
 
 /// The hold a request that declares nothing takes for `body` at the harness's
