@@ -2,16 +2,18 @@
 
 Six layers in the released pattern counted from the last (global layers 1 and
 5 without rotary position, sliding layers between), and a DFlash-2 drafter in
-`drafter/`, in each of the two released storage formats.
+`drafter/`, in each of the two released storage formats; and, in NVFP4, once
+more at what the GPU kernels fix: heads of the released width, MLP widths of
+whole steps of 64, and the released block and count of candidates.
 
-| | Released | `muse_tiny` (NVFP4) | `muse_tiny_bf16` |
-|---|---|---|---|
-| hidden, intermediate | 6656, 19968 | 288, 576 (18 and 36 blocks of 16, so a pinned sum has a tail) | 96, 160 |
-| query heads, KV heads, head dim | 32, 2, 128 | 8, 2, 32 | 8, 2, 32 |
-| window | 2048 | 16 | 16 |
-| drafter layers, KV heads, taps, block | 5, 8, 5, 16 | 2, 4, 3, 8 | 2, 4, 3, 8 |
-| selector rank, candidates | 256, 16 | 16, 4 | 16, 4 |
-| vocabulary | 202048 | 512 | 512 |
+| | Released | `muse_tiny` (NVFP4) | `muse_tiny_bf16` | `muse_tiny_d128` (NVFP4) |
+|---|---|---|---|---|
+| hidden, intermediate | 6656, 19968 | 288, 576 (18 and 36 blocks of 16, so a pinned sum has a tail) | 96, 160 | 128, 192 |
+| query heads, KV heads, head dim | 32, 2, 128 | 8, 2, 32 | 8, 2, 32 | 4, 1, 128 |
+| window; the drafter's | 2048, 2048 | 16, 16 | 16, 16 | 16, 24 |
+| drafter layers, KV heads, taps, block | 5, 8, 5, 16 | 2, 4, 3, 8 | 2, 4, 3, 8 | 2, 2, 3, 16 |
+| selector rank, candidates | 256, 16 | 16, 4 | 16, 4 | 16, 16 |
+| vocabulary | 202048 | 512 | 512 | 512 |
 
 Planted so each rule the forward must get right changes the output:
 
@@ -29,6 +31,8 @@ Planted so each rule the forward must get right changes the output:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 import torch
 
@@ -39,22 +43,37 @@ SEED = 20261231
 SEQ_LEN = 64
 # The second draft block's context: shorter than the window.
 SHORT = 5
-DRAFTS = 7
 VOCAB = 512
 IMAGE_TOKEN, VIDEO_TOKEN, MASK_TOKEN = 500, 501, 502
 # Two pairs of equal head rows, the second the first's negation.
 TIED, OPPOSED = (7, 11), (13, 17)
 LAYERS = 6
 TAPS = [0, 2, 4]
-FORMATS = {"muse_tiny": "nvfp4", "muse_tiny_bf16": "bf16"}
 
 
-def _dims(fmt: str) -> tuple[int, int]:
-    return (288, 576) if fmt == "nvfp4" else (96, 160)
+@dataclass(frozen=True)
+class Size:
+    fmt: str
+    hidden: int
+    inner: int
+    heads: int = 8
+    kv: int = 2
+    draft_kv: int = 4
+    head_dim: int = 32
+    draft_window: int = 16
+    block: int = 8
+    top: int = 4
 
 
-def config(fmt: str) -> dict:
-    h, i = _dims(fmt)
+SIZES = {
+    "muse_tiny": Size("nvfp4", 288, 576),
+    "muse_tiny_bf16": Size("bf16", 96, 160),
+    "muse_tiny_d128": Size("nvfp4", 128, 192, 4, 1, 2, 128, 24, 16, 16),
+}
+
+
+def config(size: Size) -> dict:
+    fmt, h, i = size.fmt, size.hidden, size.inner
     is_global = [(LAYERS - 1 - k) % 4 == 0 for k in range(LAYERS)]
     out = {
         "architectures": ["MuseGlimmerForConditionalGeneration"],
@@ -70,7 +89,7 @@ def config(fmt: str) -> dict:
             "bos_token_id": 509,
             "eos_token_id": 510,
             "final_logit_softcapping": 20.0,
-            "head_dim": 32,
+            "head_dim": size.head_dim,
             "hidden_activation": "silu",
             "hidden_size": h,
             "initializer_range": 0.02,
@@ -79,9 +98,9 @@ def config(fmt: str) -> dict:
             "layer_types": ["full_attention" if g else "sliding_attention" for g in is_global],
             "max_position_embeddings": 4096,
             "model_type": "muse_glimmer_text",
-            "num_attention_heads": 8,
+            "num_attention_heads": size.heads,
             "num_hidden_layers": LAYERS,
-            "num_key_value_heads": 2,
+            "num_key_value_heads": size.kv,
             "output_multiplier": 0.19611613513818404,
             "pad_token_id": 511,
             "post_norm_eps": 1e-08,
@@ -122,24 +141,24 @@ def config(fmt: str) -> dict:
     return out
 
 
-def drafter_config(fmt: str) -> dict:
-    h, i = _dims(fmt)
+def drafter_config(size: Size) -> dict:
+    fmt, h, i = size.fmt, size.hidden, size.inner
     out = {
         "architectures": ["DFlash2DraftModel"],
         "attention_bias": False,
         "bos_token_id": 509,
         "dflash_config": {
-            "block_size": DRAFTS + 1,
+            "block_size": size.block,
             "conv_group_size": 16,
             "conv_kernel_size": 2,
             "mask_token_id": MASK_TOKEN,
             "selector_rank": 16,
-            "selector_top_k": 4,
+            "selector_top_k": size.top,
             "target_layer_ids": TAPS,
         },
         "dtype": "bfloat16",
         "eos_token_id": [510],
-        "head_dim": 32,
+        "head_dim": size.head_dim,
         "hidden_act": "silu",
         "hidden_size": h,
         "intermediate_size": i,
@@ -148,14 +167,14 @@ def drafter_config(fmt: str) -> dict:
         "max_position_embeddings": 4096,
         "max_window_layers": 2,
         "model_type": "qwen3",
-        "num_attention_heads": 8,
+        "num_attention_heads": size.heads,
         "num_hidden_layers": 2,
-        "num_key_value_heads": 4,
+        "num_key_value_heads": size.draft_kv,
         "num_target_layers": LAYERS,
         "pad_token_id": 511,
         "rms_norm_eps": 1e-05,
         "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},
-        "sliding_window": 16,
+        "sliding_window": size.draft_window,
         "tie_word_embeddings": False,
         "use_cache": False,
         "use_sliding_window": True,
@@ -202,9 +221,10 @@ class Gen:
                 self.out[f"{name}.input_scale"] = st.entry(torch.tensor(input_scale / 2688.0, dtype=torch.float32))
 
 
-def weights(fmt: str) -> dict:
-    g = Gen(SEED, fmt)
-    h, i = _dims(fmt)
+def weights(size: Size) -> dict:
+    g = Gen(SEED, size.fmt)
+    h, i = size.hidden, size.inner
+    q_width, kv_width = size.heads * size.head_dim, size.kv * size.head_dim
     p = "model.language_model."
 
     def tie(w):
@@ -223,26 +243,27 @@ def weights(fmt: str) -> dict:
         q = f"{p}layers.{k}."
         for n in ("input", "post_attention", "pre_feedforward", "post_feedforward"):
             g.bf16(f"{q}{n}_layernorm.weight", g.normal((h,), 0.2))
-        g.linears(f"{q}self_attn.", {"q_proj": (256, h), "k_proj": (64, h), "v_proj": (64, h), "gate_proj": (256, h)}, std=1.5 * h**-0.5)
-        g.linears(f"{q}self_attn.", {"o_proj": (h, 256)})
+        g.linears(f"{q}self_attn.", {"q_proj": (q_width, h), "k_proj": (kv_width, h), "v_proj": (kv_width, h), "gate_proj": (q_width, h)}, std=1.5 * h**-0.5)
+        g.linears(f"{q}self_attn.", {"o_proj": (h, q_width)})
         g.linears(f"{q}mlp.", {"gate_proj": (i, h), "up_proj": (i, h)}, input_scale=3.0, edit=silence, std=1.5 * h**-0.5, scalar=True)
         g.linears(f"{q}mlp.", {"down_proj": (h, i)}, input_scale=2.5, scalar=True)
     return g.out
 
 
-def drafter_weights(fmt: str) -> dict:
-    g = Gen(SEED + 1, fmt)
-    h, i = _dims(fmt)
-    c = drafter_config(fmt)["dflash_config"]
+def drafter_weights(size: Size) -> dict:
+    g = Gen(SEED + 1, size.fmt)
+    h, i, d = size.hidden, size.inner, size.head_dim
+    q_width, kv_width = size.heads * d, size.draft_kv * d
+    c = drafter_config(size)["dflash_config"]
     g.linears("", {"fc": (h, h * len(TAPS))})
     for n, size in (("hidden_norm", h), ("norm", h)):
         g.bf16(f"{n}.weight", 1.0 + g.normal((size,), 0.2))
     for k in range(2):
         q = f"layers.{k}."
-        for n, size in (("input_layernorm", h), ("post_attention_layernorm", h), ("self_attn.q_norm", 32), ("self_attn.k_norm", 32)):
+        for n, size in (("input_layernorm", h), ("post_attention_layernorm", h), ("self_attn.q_norm", d), ("self_attn.k_norm", d)):
             g.bf16(f"{q}{n}.weight", 1.0 + g.normal((size,), 0.2))
-        g.linears(f"{q}self_attn.", {"q_proj": (256, h), "k_proj": (128, h), "v_proj": (128, h)}, std=2.0 * h**-0.5)
-        g.linears(f"{q}self_attn.", {"o_proj": (h, 256)})
+        g.linears(f"{q}self_attn.", {"q_proj": (q_width, h), "k_proj": (kv_width, h), "v_proj": (kv_width, h)}, std=2.0 * h**-0.5)
+        g.linears(f"{q}self_attn.", {"o_proj": (h, q_width)})
         g.linears(f"{q}mlp.", {"gate_proj": (i, h), "up_proj": (i, h)})
         g.linears(f"{q}mlp.", {"down_proj": (h, i)})
         for n in ("attention_conv", "mlp_conv"):
