@@ -15,8 +15,9 @@ pub(super) async fn responses(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Some(status) = *state.unrouted.lock().unwrap() {
-        return padded(status, "text/plain", b"no such path".to_vec());
+    if let Some((status, refusal)) = *state.unrouted.lock().unwrap() {
+        *state.refused.lock().unwrap() += 1;
+        return refusal.answer(status);
     }
     if !authorized(&state, &headers) {
         return error(StatusCode::UNAUTHORIZED, "authentication_error");
@@ -71,6 +72,46 @@ fn done(output_tokens: u32) -> Value {
     json!({"type": "response.done", "status": "completed",
            "usage": {"input_tokens": PROMPT_TOKENS, "cached_tokens": 0,
                      "output_tokens": output_tokens, "reasoning_tokens": 0}})
+}
+
+/// [`done`] after 3 tokens, with a `replay` of `tokens`.
+fn done_with_replay(tokens: Value) -> Value {
+    let mut end = done(3);
+    end["replay"] = json!({"tokens": tokens});
+    end
+}
+
+/// How an engine without the route for items refuses a request for them.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Refusal {
+    Whole,
+    /// Part of its body, and then nothing.
+    Stalled,
+    /// Part of its body, and then the connection's end.
+    Dropped,
+}
+
+impl Refusal {
+    fn answer(self, status: StatusCode) -> Response {
+        let begun = futures_util::stream::once(async {
+            Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"no such"))
+        });
+        let body = match self {
+            Refusal::Whole => return padded(status, "text/plain", b"no such path".to_vec()),
+            Refusal::Stalled => {
+                axum::body::Body::from_stream(begun.chain(futures_util::stream::pending()))
+            }
+            // Once the status and what came before have gone out through the
+            // attesting proxy.
+            Refusal::Dropped => {
+                axum::body::Body::from_stream(begun.chain(futures_util::stream::once(async {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    Err(std::io::Error::other("dropped"))
+                })))
+            }
+        };
+        (status, body).into_response()
+    }
 }
 
 fn whole() -> Vec<Value> {
@@ -340,6 +381,14 @@ fn a_node_that_breaks_the_order_ends_the_request() {
         ("an end in an item", vec![done(3)]),
         ("another prompt", vec![item_done(0), wrong_prompt]),
         ("fewer at the end", vec![item_done(0), done(1)]),
+        (
+            "a replay of no item",
+            vec![item_done(0), done_with_replay(json!([]))],
+        ),
+        (
+            "a replay of more items",
+            vec![item_done(0), done_with_replay(json!([null, "B"]))],
+        ),
         ("fewer in a delta", vec![said(0, "x", 1)]),
         ("fewer alone", vec![counted(1)]),
         ("an uncounted delta", vec![uncounted]),
@@ -569,7 +618,7 @@ fn an_engine_without_the_route_is_passed_over() {
             router.apply_placement(&rows).await;
             router.probe_due().await;
             let (old, new) = (&engines[0], &engines[1]);
-            *old.state.unrouted.lock().unwrap() = Some(status);
+            *old.state.unrouted.lock().unwrap() = Some((status, Refusal::Whole));
             new.says(&whole(), true);
             let key = key_text(key_ranking_first(
                 &router,
@@ -595,13 +644,129 @@ fn an_engine_without_the_route_is_passed_over() {
                 .unwrap();
             assert_eq!(old.chats().len(), 1, "chat left the engine it ranks first");
 
-            *new.state.unrouted.lock().unwrap() = Some(status);
+            *new.state.unrouted.lock().unwrap() = Some((status, Refusal::Whole));
             let (answered, _, credits, _) =
                 paid_request_for(&router, items_request(&keyed), hold, MAX_REQUEST_DURATION).await;
             assert_eq!(answered, 503, "{status}");
             assert_eq!(credits, CREDITS - fee(), "{status}");
         }
     });
+}
+
+/// **Engines without the route use up none of a request's attempts**: one that
+/// has it, ranked behind more of them than a request is tried on, answers.
+/// An engine that fails is an attempt still.
+#[tokio::test]
+async fn engines_without_the_route_are_no_attempts() {
+    let engines = [
+        engine(Identity::of(MODEL_A)).await,
+        engine(Identity::of(MODEL_A)).await,
+        engine(Identity::of(MODEL_A)).await,
+        engine(Identity::of(MODEL_A)).await,
+    ];
+    let refs: Vec<&Engine> = engines.iter().collect();
+    let config = RouterConfig {
+        request_attempts: 2,
+        ..fast_config()
+    };
+    let router = router_with(&refs, models(), config);
+    let rows: Vec<EnginePlacementRow> = engines
+        .iter()
+        .map(|e| e.row(MODEL_A, DEPLOYMENT_A))
+        .collect();
+    router.apply_placement(&rows).await;
+    router.probe_due().await;
+    let order: Vec<&str> = engines.iter().map(|e| e.base_url.as_str()).collect();
+    let key = key_text(key_ranking(&router, MODEL_A, &order));
+    let keyed = items_request(&format!(r#","cache_key":"{key}""#));
+    let [olds @ .., new] = &engines;
+    for old in olds {
+        *old.state.unrouted.lock().unwrap() = Some((StatusCode::NOT_FOUND, Refusal::Whole));
+    }
+    new.says(&whole(), true);
+    let mut events = router
+        .send_stream(&keyed)
+        .await
+        .expect("the newest serves it");
+    while let Some(event) = events.recv().await {
+        event.unwrap();
+    }
+    assert_eq!(new.asked().len(), 1);
+    for old in olds {
+        assert_eq!(
+            *old.state.refused.lock().unwrap(),
+            1,
+            "asked once, in order"
+        );
+        assert!(upstream(&router, MODEL_A, &old.base_url).routable());
+    }
+
+    // Two that are at capacity are the two it is tried on.
+    *olds[2].state.unrouted.lock().unwrap() = None;
+    *olds[1].state.unrouted.lock().unwrap() = None;
+    olds[1].set_mode(Mode::Overloaded);
+    olds[2].set_mode(Mode::Overloaded);
+    assert!(router.send_stream(&keyed).await.is_err());
+    assert_eq!(new.asked().len(), 1, "past the attempts a request has");
+}
+
+/// **A refusal that does not come whole says nothing of the route**: one whose
+/// body stalls or breaks off is a broken answer, returned and counted against
+/// the engine, whatever its status.
+#[tokio::test]
+async fn a_refusal_that_does_not_come_whole_is_a_failure() {
+    for status in [
+        StatusCode::FORBIDDEN,
+        StatusCode::NOT_FOUND,
+        StatusCode::METHOD_NOT_ALLOWED,
+    ] {
+        for refusal in [Refusal::Stalled, Refusal::Dropped] {
+            let case = format!("{status} {refusal:?}");
+            let engines = [
+                engine(Identity::of(MODEL_A)).await,
+                engine(Identity::of(MODEL_A)).await,
+            ];
+            let refs: Vec<&Engine> = engines.iter().collect();
+            let config = RouterConfig {
+                // A body that breaks off is not waited for.
+                stream_idle_limit: match refusal {
+                    Refusal::Dropped => Duration::from_secs(60),
+                    _ => Duration::from_millis(300),
+                },
+                ..fast_config()
+            };
+            let router = router_with(&refs, models(), config);
+            let rows: Vec<EnginePlacementRow> = engines
+                .iter()
+                .map(|e| e.row(MODEL_A, DEPLOYMENT_A))
+                .collect();
+            router.apply_placement(&rows).await;
+            router.probe_due().await;
+            let (broken, other) = (&engines[0], &engines[1]);
+            let key = key_text(key_ranking_first(
+                &router,
+                MODEL_A,
+                &broken.base_url,
+                &[&other.base_url],
+            ));
+            let keyed = items_request(&format!(r#","cache_key":"{key}""#));
+            *broken.state.unrouted.lock().unwrap() = Some((status, refusal));
+            other.says(&whole(), true);
+            for _ in 0..2 {
+                match router.send_stream(&keyed).await {
+                    Err(ServerError::Backend { status: got, .. }) => {
+                        assert_eq!(got, status.as_u16(), "{case}");
+                    }
+                    other => panic!("{case}: ok={}", other.is_ok()),
+                }
+            }
+            assert!(other.asked().is_empty(), "{case}: tried elsewhere");
+            assert!(
+                !upstream(&router, MODEL_A, &broken.base_url).routable(),
+                "{case}: not counted against the engine"
+            );
+        }
+    }
 }
 
 /// A client that leaves while its engine works releases it, and its spend is

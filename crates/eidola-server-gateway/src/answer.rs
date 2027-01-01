@@ -7,7 +7,7 @@
 //! off what it passes on ([`Chunk::for_client`]); a count alone goes no
 //! further ([`Chunk::counts_only`]).
 
-use eidola_common::items::events::Event;
+use eidola_common::items::events::{Event, Replay};
 use serde::{Serialize, Serializer};
 
 use crate::coalesce;
@@ -280,8 +280,8 @@ impl Items {
                 if self.open || *index != self.items {
                     return None;
                 }
+                self.items = self.items.checked_add(1)?;
                 self.open = true;
-                self.items += 1;
                 None
             }
             Event::ItemDelta {
@@ -298,11 +298,15 @@ impl Items {
                 None
             }
             Event::Usage { output_tokens } => Some(*output_tokens),
-            Event::Done { usage, .. } => {
-                if self.open || usage.input_tokens != input_tokens {
+            Event::Done { usage, replay, .. } => {
+                // A replay says what to send back with each item.
+                let whole = |replay: &Replay| replay.tokens.len() == self.items as usize;
+                if self.open
+                    || usage.input_tokens != input_tokens
+                    || !replay.as_ref().is_none_or(whole)
+                {
                     return None;
                 }
-                self.done = true;
                 Some(usage.output_tokens)
             }
             Event::Created { .. } | Event::Refund { .. } => return None,
@@ -315,6 +319,7 @@ impl Items {
             return None;
         }
         self.output_tokens = output_tokens;
+        self.done = matches!(event, Event::Done { .. });
         Some(Some(self.usage(input_tokens)))
     }
 

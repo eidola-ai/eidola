@@ -213,7 +213,9 @@ struct EngineState {
     asked: Mutex<Vec<Received>>,
     answer: Mutex<Vec<Written>>,
     /// The refusal of an engine that has no route for them.
-    unrouted: Mutex<Option<StatusCode>>,
+    unrouted: Mutex<Option<(StatusCode, items::Refusal)>>,
+    /// How many requests it refused so.
+    refused: Mutex<usize>,
     health_checks: AtomicUsize,
     release: tokio::sync::Notify,
     /// Held streams whose connection went away before they were released,
@@ -296,6 +298,7 @@ async fn engine(identity: Identity) -> Engine {
         asked: Mutex::new(Vec::new()),
         answer: Mutex::new(Vec::new()),
         unrouted: Mutex::new(None),
+        refused: Mutex::new(0),
         health_checks: AtomicUsize::new(0),
         release: tokio::sync::Notify::new(),
         abandoned: AtomicUsize::new(0),

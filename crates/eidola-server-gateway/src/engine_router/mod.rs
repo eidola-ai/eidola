@@ -33,8 +33,8 @@
 //!   before anything is sent.
 //!
 //! A request is tried on at most [`RouterConfig::request_attempts`] engines,
-//! in rank order (an engine that admits nothing when its turn comes is
-//! passed over, and is not one of them), moving on only when the engine gave no response (no
+//! in rank order (an engine that admits nothing when its turn comes, or has
+//! no route for the request, is passed over, and is not one of them), moving on only when the engine gave no response (no
 //! attested connection, a connection that closed under the request, or
 //! response headers not within [`STREAM_HEADERS_LIMIT`]; for a request that
 //! declares a cached prefix, which waits for its engine's admission, its
@@ -550,6 +550,11 @@ enum Attempt {
     /// The engine did not run the request; try the next. The label is the
     /// attempt's `engine.dispatch.attempts` outcome.
     Next(&'static str),
+    /// The engine has no route for the request; try the next. It is not one
+    /// of the engines the request is tried on: engines that have the route
+    /// may be ranked behind any number that do not. The model's engines and
+    /// the request's deadline bound how many are asked.
+    NotServed,
     /// The request failed in a way another engine would not change.
     Fail(ServerError),
 }
@@ -560,6 +565,7 @@ impl Attempt {
         match self {
             Attempt::Response(_) => "response",
             Attempt::Next(outcome) => outcome,
+            Attempt::NotServed => "not_served",
             Attempt::Fail(_) => "refused",
         }
     }
@@ -1034,16 +1040,20 @@ impl EngineRouter {
         // and as the node's error shape is a broken response: a failure of
         // the upstream, and returned rather than retried, since nothing says
         // the engine refused it before admission.
-        let Some(e) = read_error_body(response, self.inner.config.stream_idle_limit)
-            .await
-            .and_then(|body| serde_json::from_slice::<ErrorResponse>(&body).ok())
-        else {
+        let body = read_error_body(response, self.inner.config.stream_idle_limit).await;
+        let refusal = body
+            .as_deref()
+            .and_then(|body| serde_json::from_slice::<ErrorResponse>(body).ok());
+        let Some(e) = refusal else {
             // A route no pinned engine has to serve (`NODE_ROUTES`), refused
-            // by what stands in front of the node's handlers: this engine
-            // has no such path. Nothing read the request, and it is as
-            // healthy as it was.
-            if !NODE_ROUTES.contains(&R::NODE_PATH) && matches!(status.as_u16(), 403..=405) {
-                return Attempt::Next("not_served");
+            // by what stands in front of the node's handlers, in a body that
+            // came whole: this engine has no such path. Nothing read the
+            // request, and it is as healthy as it was.
+            if body.is_some()
+                && !NODE_ROUTES.contains(&R::NODE_PATH)
+                && matches!(status.as_u16(), 403..=405)
+            {
+                return Attempt::NotServed;
             }
             in_flight.failed(config);
             return Attempt::Fail(ServerError::Backend {
@@ -1155,14 +1165,14 @@ impl EngineRouter {
             let Some(in_flight) = upstream.admit() else {
                 continue;
             };
-            attempts += 1;
             let attempt = self
                 .attempt::<R>(model_id, &upstream, &in_flight, &headers, &body, declared)
                 .await;
             count_dispatch(model_id, attempt.outcome());
+            attempts += usize::from(!matches!(attempt, Attempt::NotServed));
             let response = match attempt {
                 Attempt::Response(response) => response,
-                Attempt::Next(_) => continue,
+                Attempt::Next(_) | Attempt::NotServed => continue,
                 Attempt::Fail(e) => return Err(e),
             };
             let (tx, rx) = mpsc::channel(32);
