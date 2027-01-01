@@ -29,6 +29,7 @@ use crate::error::ChatError;
 use crate::json::{self, Json, py_float_repr};
 use crate::prompt::ChatInput;
 use crate::pysem::{is_py_space, py_strip};
+use crate::replay::{Codec, Given, MarksOf, Piece, Pieces, TurnLengths};
 
 use super::tokenizer::Qwen4Tokenizer;
 use super::{IM_END, IM_START, THINK_END, THINK_START, TOOL_CALL_END, TOOL_CALL_START};
@@ -241,9 +242,28 @@ impl Qwen4Tokenizer {
         prompt: &Qwen4Prompt,
         limit: usize,
     ) -> Result<Option<SpannedIds>, ChatError> {
+        self.encode_prompt_as_sampled(prompt, &[], limit)
+    }
+
+    /// [`Qwen4Tokenizer::encode_prompt_spans`], the texts of each of the prompt's
+    /// assistant messages encoded as they were sampled where `turns` has their lengths
+    /// ([`crate::replay`]): one entry per assistant message, in order.
+    pub fn encode_prompt_as_sampled(
+        &self,
+        prompt: &Qwen4Prompt,
+        turns: &[TurnLengths],
+        limit: usize,
+    ) -> Result<Option<SpannedIds>, ChatError> {
         let mut out = Vec::new();
         if limit == 0 {
             return Ok(None);
+        }
+        if let Some(given) = Given::new(&self.replay_marks().0, turns) {
+            let Some(at) = self.encode_given(prompt, given, &mut out, limit)? else {
+                return Ok(None);
+            };
+            let spans = generated_spans(prompt, &at);
+            return Ok(Some((out, spans)));
         }
         // Token offset at each segment's start, and at the end.
         let mut at = Vec::with_capacity(prompt.segments.len() + 1);
@@ -260,18 +280,146 @@ impl Qwen4Tokenizer {
             }
         }
         at.push(out.len() as u32);
-        let mut spans: Vec<Range<u32>> = Vec::new();
-        for g in &prompt.generated {
-            let span = at[g.start]..at[g.end];
-            if span.is_empty() {
-                continue;
+        let spans = generated_spans(prompt, &at);
+        Ok(Some((out, spans)))
+    }
+
+    /// Encodes `prompt` onto `out` with the runs `given` has the sampled ids of as
+    /// those. Returns the token offset each segment starts at, and the end's; for one
+    /// that starts inside a run, the run's (a generated span starts and ends at a
+    /// control token). `None` at `limit`.
+    fn encode_given(
+        &self,
+        prompt: &Qwen4Prompt,
+        mut given: Given<'_>,
+        out: &mut Vec<u32>,
+        limit: usize,
+    ) -> Result<Option<Vec<u32>>, ChatError> {
+        // A run's text, from the first of its parts to the last. Each part is encoded
+        // by itself: a segment's.
+        let mut run: Vec<Range<usize>> = Vec::new();
+        let flush = |run: &mut Vec<Range<usize>>, given: &mut Given<'_>, out: &mut Vec<u32>| {
+            let (Some(first), Some(last)) = (run.first(), run.last()) else {
+                return Ok(true);
+            };
+            let text = &prompt.text[first.start..last.end];
+            if let Some(ids) = given.run(text, |piece| self.base_token(piece)) {
+                out.extend(ids);
+            } else {
+                for part in run.iter() {
+                    if !self.encode_ordinary_into(&prompt.text[part.clone()], out, limit)? {
+                        return Ok(false);
+                    }
+                }
             }
-            match spans.last_mut() {
-                Some(last) if last.end == span.start => last.end = span.end,
-                _ => spans.push(span),
+            run.clear();
+            Ok::<bool, ChatError>(out.len() < limit)
+        };
+        let mut at = Vec::with_capacity(prompt.segments.len() + 1);
+        for segment in &prompt.segments {
+            at.push(out.len() as u32);
+            for piece in self.segment_pieces(prompt, segment) {
+                match piece {
+                    Piece::Run(range) => run.push(range),
+                    Piece::Added(id) => {
+                        if !flush(&mut run, &mut given, out)? {
+                            return Ok(None);
+                        }
+                        given.added(id);
+                        out.push(id);
+                        if out.len() >= limit {
+                            return Ok(None);
+                        }
+                    }
+                }
             }
         }
-        Ok(Some((out, spans)))
+        if !flush(&mut run, &mut given, out)? {
+            return Ok(None);
+        }
+        at.push(out.len() as u32);
+        Ok(Some(at))
+    }
+
+    /// A segment's pieces, their runs as ranges of the prompt's text.
+    fn segment_pieces(&self, prompt: &Qwen4Prompt, segment: &Segment) -> Vec<Piece> {
+        if !segment.scaffolding {
+            return vec![Piece::Run(segment.range.clone())];
+        }
+        let start = segment.range.start;
+        let mut pieces = Vec::new();
+        self.split_specials(&prompt.text[segment.range.clone()], |piece| {
+            pieces.push(match piece {
+                Piece::Run(range) => Piece::Run(start + range.start..start + range.end),
+                added => added,
+            });
+        });
+        pieces
+    }
+}
+
+/// The token ranges of the segments the model generated, from the token offset each
+/// segment starts at.
+fn generated_spans(prompt: &Qwen4Prompt, at: &[u32]) -> Vec<Range<u32>> {
+    let mut spans: Vec<Range<u32>> = Vec::new();
+    for g in &prompt.generated {
+        let span = at[g.start]..at[g.end];
+        if span.is_empty() {
+            continue;
+        }
+        match spans.last_mut() {
+            Some(last) if last.end == span.start => last.end = span.end,
+            _ => spans.push(span),
+        }
+    }
+    spans
+}
+
+impl Codec for Qwen4Tokenizer {
+    type Prompt = Qwen4Prompt;
+
+    fn pieces(&self, prompt: &Qwen4Prompt) -> Result<Pieces, ChatError> {
+        let mut pieces: Vec<Piece> = Vec::new();
+        for segment in &prompt.segments {
+            for piece in self.segment_pieces(prompt, segment) {
+                match (pieces.last_mut(), piece) {
+                    (Some(Piece::Run(last)), Piece::Run(next)) => last.end = next.end,
+                    (_, piece) => pieces.push(piece),
+                }
+            }
+        }
+        Ok(Pieces(pieces))
+    }
+
+    fn encode_run(&self, prompt: &Qwen4Prompt, range: Range<usize>) -> Result<Vec<u32>, ChatError> {
+        let mut out = Vec::new();
+        let first = prompt
+            .segments
+            .partition_point(|segment| segment.range.end <= range.start);
+        for segment in &prompt.segments[first..] {
+            let part = segment.range.start.max(range.start)..segment.range.end.min(range.end);
+            if part.is_empty() {
+                break;
+            }
+            self.encode_ordinary_into(&prompt.text[part], &mut out, usize::MAX)?;
+        }
+        Ok(out)
+    }
+
+    fn ordinary_token(&self, bytes: &[u8]) -> Option<u32> {
+        self.base_token(bytes)
+    }
+
+    fn token(&self, id: u32) -> Option<(&[u8], bool)> {
+        Some((self.token_bytes(id)?, self.is_special(id)))
+    }
+
+    fn text(prompt: &Qwen4Prompt) -> &str {
+        &prompt.text
+    }
+
+    fn marks(&self) -> &MarksOf {
+        self.replay_marks()
     }
 }
 

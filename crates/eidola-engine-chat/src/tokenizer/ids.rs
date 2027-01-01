@@ -6,6 +6,7 @@ use super::Tokenizer;
 #[cfg(test)]
 use super::tokenization_failed;
 use crate::ChatError;
+use crate::replay::{Codec, Given, Piece};
 use aho_corasick::{AhoCorasick, MatchKind};
 use std::{collections::HashMap, ops::Range};
 use tokenizers::utils::SysRegex as Regex;
@@ -144,12 +145,15 @@ impl IdsEncoder {
     /// words use the same priority with a linear minimum search. No word cache is
     /// kept. A normalized interval longer than remaining IDs × longest base token
     /// is refused before merging; otherwise traversal stops at `limit` IDs.
+    ///
+    /// A run `given` has the sampled ids of takes those instead ([`crate::replay`]).
     pub(super) fn encode(
         &self,
         owner: &Tokenizer,
         text: &str,
         data: &[Range<usize>],
         limit: usize,
+        mut given: Option<Given<'_>>,
     ) -> Result<Option<Vec<u32>>, ChatError> {
         if limit == 0 {
             return Ok(None);
@@ -160,6 +164,37 @@ impl IdsEncoder {
             capacity_limit: text.len().min(limit),
             block_size: 4,
         };
+        let whole = self.split_added(owner, text, data, |piece| match piece {
+            Piece::Added(id) => {
+                if let Some(given) = &mut given {
+                    given.added(id);
+                }
+                Ok(output.push(id))
+            }
+            Piece::Run(range) => {
+                let text = &text[range];
+                let sampled = given
+                    .as_mut()
+                    .and_then(|given| given.run(text, |piece| owner.ordinary_token(piece)));
+                match sampled {
+                    Some(ids) => Ok(ids.into_iter().all(|id| output.push(id))),
+                    None => self.plain(text, &mut output),
+                }
+            }
+        })?;
+        Ok(whole.then_some(output.ids))
+    }
+
+    /// Gives `piece` the pieces of `text`, in order, until it answers `false`: the
+    /// added tokens that touch none of `data`, and the runs of text between them.
+    /// `false` if it did.
+    pub(super) fn split_added(
+        &self,
+        owner: &Tokenizer,
+        text: &str,
+        data: &[Range<usize>],
+        mut piece: impl FnMut(Piece) -> Result<bool, ChatError>,
+    ) -> Result<bool, ChatError> {
         let (mut start, mut suppressed) = (0, false);
         for found in self.added.find_iter(text) {
             let at = data.partition_point(|s| s.end <= found.start());
@@ -170,11 +205,11 @@ impl IdsEncoder {
             if suppressed {
                 owner.refuse_hidden_token(text, start..found.start(), data)?;
             }
-            if !self.plain(&text[start..found.start()], &mut output)? {
-                return Ok(None);
+            if start < found.start() && !piece(Piece::Run(start..found.start()))? {
+                return Ok(false);
             }
-            if !output.push(self.added_ids[found.pattern().as_usize()]) {
-                return Ok(None);
+            if !piece(Piece::Added(self.added_ids[found.pattern().as_usize()]))? {
+                return Ok(false);
             }
             start = found.end();
             suppressed = false;
@@ -182,10 +217,22 @@ impl IdsEncoder {
         if suppressed {
             owner.refuse_hidden_token(text, start..text.len(), data)?;
         }
-        if !self.plain(&text[start..], &mut output)? {
-            return Ok(None);
+        if start < text.len() {
+            return piece(Piece::Run(start..text.len()));
         }
-        Ok(Some(output.ids))
+        Ok(true)
+    }
+
+    /// The ids of a run by itself.
+    pub(super) fn encode_run(&self, text: &str) -> Result<Vec<u32>, ChatError> {
+        let mut output = Output {
+            ids: Vec::new(),
+            limit: usize::MAX,
+            capacity_limit: text.len(),
+            block_size: 4,
+        };
+        self.plain(text, &mut output)?;
+        Ok(output.ids)
     }
 
     fn plain(&self, text: &str, output: &mut Output) -> Result<bool, ChatError> {

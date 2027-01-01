@@ -60,6 +60,7 @@ pub mod pysem;
 pub mod qwen;
 pub mod qwen4;
 pub mod reasoning;
+pub mod replay;
 pub mod tokenizer;
 pub mod tool_call;
 

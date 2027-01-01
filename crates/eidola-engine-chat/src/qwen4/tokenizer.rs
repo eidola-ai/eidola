@@ -33,6 +33,7 @@ use tokenizers::utils::SysRegex;
 use crate::error::ChatError;
 use crate::json::{self, Json};
 use crate::prompt::sha256_hex;
+use crate::replay::{Marks, MarksOf, Piece};
 use crate::tokenizer::{GENERATION_CONFIG_FILE, parse_eos_at};
 
 /// The vocabulary file inside the model directory.
@@ -82,6 +83,8 @@ pub struct Qwen4Tokenizer {
     /// The longest base token, in bytes: a piece of `n` bytes needs at least
     /// `n / longest` ids.
     longest: usize,
+    /// The special tokens that place a prompt's runs.
+    marks: MarksOf,
 }
 
 impl std::fmt::Debug for Qwen4Tokenizer {
@@ -233,7 +236,12 @@ impl Qwen4Tokenizer {
                 ));
             }
         }
+        let marks = MarksOf(Marks::of(|name| {
+            let slot = names.iter().position(|known| known == name)?;
+            Some(BASE_TOKENS + slot as u32)
+        }));
         Ok(Qwen4Tokenizer {
+            marks,
             ranks,
             token_bytes,
             specials,
@@ -352,6 +360,31 @@ impl Qwen4Tokenizer {
     /// Whether `id` is a special slot (named or reserved).
     pub fn is_special(&self, id: u32) -> bool {
         (BASE_TOKENS..BASE_TOKENS + SPECIAL_SLOTS).contains(&id)
+    }
+
+    /// The ordinary token with these bytes.
+    pub(crate) fn base_token(&self, bytes: &[u8]) -> Option<u32> {
+        self.ranks.get(bytes).copied()
+    }
+
+    pub(crate) fn replay_marks(&self) -> &MarksOf {
+        &self.marks
+    }
+
+    /// Gives `piece` each special token `text` spells and the ordinary text around it,
+    /// in order.
+    pub(crate) fn split_specials(&self, text: &str, mut piece: impl FnMut(Piece)) {
+        let mut start = 0;
+        for found in self.specials.find_iter(text) {
+            if start < found.start() {
+                piece(Piece::Run(start..found.start()));
+            }
+            piece(Piece::Added(BASE_TOKENS + found.pattern().as_u32()));
+            start = found.end();
+        }
+        if start < text.len() {
+            piece(Piece::Run(start..text.len()));
+        }
     }
 
     /// End-of-sequence ids from `generation_config.json`.
