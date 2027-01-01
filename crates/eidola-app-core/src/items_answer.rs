@@ -27,7 +27,9 @@ pub(crate) struct Ending {
     pub(crate) resumable: bool,
     /// Its items, sent back as they are, render to the tokens generated.
     pub(crate) replays: bool,
-    /// It was stopped in, or before, a segment that is none of its items.
+    /// It was stopped in, or before, a segment that is none of its items. Only the
+    /// proxy asks.
+    #[cfg(any(test, feature = "desktop"))]
     pub(crate) unfinished: bool,
     pub(crate) usage: Usage,
 }
@@ -326,6 +328,7 @@ impl Reader {
                     truncated,
                     resumable,
                     replays,
+                    #[cfg(any(test, feature = "desktop"))]
                     unfinished: self.unfinished,
                     usage,
                 });
