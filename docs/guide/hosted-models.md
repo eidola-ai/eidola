@@ -23,7 +23,7 @@ You almost never need to convert credits manually. While Eidola is open, it quie
 
 If you open Eidola for the first time, return after a quiet week, or run a one-off terminal command with the desktop app closed, your wallet may not have a token ready yet. In that case your app converts a token right before sending your message — it works seamlessly, though that single first spend happens close in time to the conversion (subsequent spends from its change are fully separated again).
 
-To learn more about how tokens, refunds, and weekly key windows work under the hood, see [Anonymous credits](../anonymous-credits.md).
+To learn more about how tokens, refunds, and key schedules work under the hood, see [Anonymous credits](../anonymous-credits.md).
 
 ## Choosing a model: tags vs. pinned weights
 

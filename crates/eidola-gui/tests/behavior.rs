@@ -2995,7 +2995,7 @@ fn config_state(has_account: bool) -> ConfigState {
         has_account_secret: has_account,
         account_id: has_account.then(|| "00000000-0000-7000-8000-000000000111".into()),
         account_secret: has_account.then(|| "behavior-account-secret".into()),
-        domain_separator: "ACT-v1:eidola:inference:production:2026-03-05".into(),
+        domain_separator: "ACT-v1:eidola:inference:production:2027-01-01".into(),
         appearance: eidola_app_core::config::AppearanceSetting::System,
         time_of_day_tint: eidola_app_core::config::TimeOfDayTint::On,
         light_character: eidola_app_core::config::LightCharacter::Neutral,
@@ -18628,14 +18628,14 @@ async fn a_refused_issuer_key_says_so_in_the_readers_language(cx: &mut gpui::Tes
             "Le serveur d’Eidola a proposé une clé de paiement qui ne suit pas",
         ),
         (
-            IssuerKeyRefusal::SecondKeyForEpoch { epoch: 2966 },
-            "Eidola’s server offered a different payment key this week",
-            "Le serveur d’Eidola a proposé cette semaine une clé de paiement différente",
+            IssuerKeyRefusal::SecondKeyForEpoch { epoch: 744 },
+            "Eidola’s server offered a different payment key from the one this app already has",
+            "Le serveur d’Eidola a proposé une clé de paiement différente de celle que",
         ),
         (
-            IssuerKeyRefusal::OneKeyForSeveralEpochs { epoch: 2967 },
-            "Eidola’s server offered the same payment key for two different weeks",
-            "Le serveur d’Eidola a proposé la même clé de paiement pour deux semaines",
+            IssuerKeyRefusal::OneKeyForSeveralEpochs { epoch: 745 },
+            "Eidola’s server offered the same payment key for two different periods",
+            "Le serveur d’Eidola a proposé la même clé de paiement pour deux périodes",
         ),
     ] {
         cx.update(|cx| eidola_gui::i18n::apply("en", cx));

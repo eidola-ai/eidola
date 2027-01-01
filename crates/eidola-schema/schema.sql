@@ -149,14 +149,17 @@ CREATE TABLE issuer_key (
     CONSTRAINT id_is_key_hash CHECK (id = encode(sha256(public_key), 'hex')),
     CONSTRAINT issue_window CHECK (issue_from < issue_until),
     CONSTRAINT grace_window CHECK (issue_until <= accept_until),
-    -- One key per epoch: an honest gateway never mints a second.
-    CONSTRAINT one_key_per_epoch UNIQUE (issue_from)
+    -- One key per epoch under one separator: an honest gateway never mints a
+    -- second. Another separator's keys are another deployment's, or an
+    -- earlier calendar's, and take no epoch of this one's.
+    CONSTRAINT one_key_per_epoch UNIQUE (domain_separator, issue_from)
 );
 
 COMMENT ON TABLE issuer_key IS
-    'Credential issuer key pairs, one per epoch of the public issuer calendar '
-    '(eidola_common::issuer_calendar: 7-day epochs from the Unix epoch; a key '
-    'issues for its epoch and is accepted for one more). The private key is '
+    'Credential issuer key pairs, one per domain separator and epoch of the '
+    'public issuer calendar (eidola_common::issuer_calendar: 35-day epochs '
+    'from the Unix epoch; a key issues for its epoch and is accepted for one '
+    'more). The private key is '
     'encrypted at rest under a TEE-held master key, with the id, public key, '
     'domain separator and all three windows bound into the encryption as '
     'associated data: a row whose plain columns were edited does not decrypt, '
@@ -1201,5 +1204,5 @@ COMMENT ON COLUMN schema_migration.previous IS
     'The migration before this one, which must be here already; NULL only on '
     'the lowest row.';
 
-INSERT INTO schema_migration (number, name) VALUES (4, '0004_document_required_from');
+INSERT INTO schema_migration (number, name) VALUES (5, '0005_issuer_key_per_separator');
 COMMIT;

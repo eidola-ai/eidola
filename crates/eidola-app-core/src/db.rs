@@ -40,6 +40,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../schema/migrations/0007_participant_seed.sql"),
     include_str!("../schema/migrations/0008_delegation_end.sql"),
     include_str!("../schema/migrations/0009_items.sql"),
+    include_str!("../schema/migrations/0010_issuer_key_epoch_separator.sql"),
 ];
 
 /// Current schema version: the anchor's with every migration applied, which a
@@ -1008,17 +1009,19 @@ pub struct PinnedIssuerKey {
     pub also_recorded_for: Option<u64>,
 }
 
-/// Record `issuer_key_id` as the key for `epoch` at `scope` (the base URL
-/// `backend_id` resolved to) unless one is
-/// already recorded, and say what the record holds either way: the key
-/// recorded for the epoch (the first key seen for an epoch is the one that
-/// stands; see the `issuer_key_epoch` table), and any other epoch the same
-/// key is recorded for. Epochs before `oldest_kept` are pruned in the same
-/// transaction.
+/// Record `issuer_key_id` as the key for `epoch` of `separator` at `scope` (the
+/// base URL `backend_id` resolved to) unless one is already recorded, and say
+/// what the record holds either way: the key recorded for the epoch (the first
+/// key seen for an epoch is the one that stands; see the `issuer_key_epoch`
+/// table), and any other epoch of the separator the same key is recorded for.
+/// The separator's epochs before `oldest_kept` are pruned in the same
+/// transaction; another separator numbers its epochs by its own calendar.
+#[allow(clippy::too_many_arguments)]
 pub async fn pin_issuer_key_epoch(
     conn: &Connection,
     backend_id: &str,
     scope: &str,
+    separator: &str,
     epoch: u64,
     issuer_key_id: &str,
     oldest_kept: u64,
@@ -1030,15 +1033,26 @@ pub async fn pin_issuer_key_epoch(
     let oldest = i64::try_from(oldest_kept).unwrap_or(i64::MAX);
     write_tx(
         conn,
-        pin_issuer_key_epoch_body(conn, backend_id, scope, epoch, issuer_key_id, oldest, now),
+        pin_issuer_key_epoch_body(
+            conn,
+            backend_id,
+            scope,
+            separator,
+            epoch,
+            issuer_key_id,
+            oldest,
+            now,
+        ),
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn pin_issuer_key_epoch_body(
     conn: &Connection,
     backend_id: &str,
     scope: &str,
+    separator: &str,
     epoch: i64,
     issuer_key_id: &str,
     oldest: i64,
@@ -1046,25 +1060,28 @@ async fn pin_issuer_key_epoch_body(
 ) -> Result<PinnedIssuerKey, AppError> {
     let backend = || Value::Text(backend_id.to_string());
     conn.execute(
-        "DELETE FROM issuer_key_epoch WHERE backend_id = ?3 AND scope = ?1 AND epoch < ?2",
+        "DELETE FROM issuer_key_epoch \
+         WHERE backend_id = ?3 AND scope = ?1 AND epoch < ?2 AND domain_separator = ?4",
         (
             Value::Text(scope.to_string()),
             Value::Integer(oldest),
             backend(),
+            Value::Text(separator.to_string()),
         ),
     )
     .await
     .map_err(AppError::db)?;
     conn.execute(
         "INSERT OR IGNORE INTO issuer_key_epoch \
-             (backend_id, scope, epoch, issuer_key_id, first_seen) \
-         VALUES (?5, ?1, ?2, ?3, ?4)",
+             (backend_id, scope, epoch, issuer_key_id, first_seen, domain_separator) \
+         VALUES (?5, ?1, ?2, ?3, ?4, ?6)",
         (
             Value::Text(scope.to_string()),
             Value::Integer(epoch),
             Value::Text(issuer_key_id.to_string()),
             Value::Integer(now),
             backend(),
+            Value::Text(separator.to_string()),
         ),
     )
     .await
@@ -1072,11 +1089,13 @@ async fn pin_issuer_key_epoch_body(
     let mut rows = conn
         .query(
             "SELECT issuer_key_id FROM issuer_key_epoch \
-             WHERE backend_id = ?3 AND scope = ?1 AND epoch = ?2",
+             WHERE backend_id = ?3 AND scope = ?1 AND epoch = ?2 \
+               AND domain_separator = ?4",
             (
                 Value::Text(scope.to_string()),
                 Value::Integer(epoch),
                 backend(),
+                Value::Text(separator.to_string()),
             ),
         )
         .await
@@ -1094,12 +1113,14 @@ async fn pin_issuer_key_epoch_body(
         .query(
             "SELECT epoch FROM issuer_key_epoch \
              WHERE backend_id = ?4 AND scope = ?1 AND issuer_key_id = ?2 AND epoch != ?3 \
+               AND domain_separator = ?5 \
              ORDER BY epoch LIMIT 1",
             (
                 Value::Text(scope.to_string()),
                 Value::Text(issuer_key_id.to_string()),
                 Value::Integer(epoch),
                 backend(),
+                Value::Text(separator.to_string()),
             ),
         )
         .await
@@ -1263,13 +1284,14 @@ pub async fn abandon_pre_credential_issuance(
     Ok(())
 }
 
-/// The issuer key this client recorded for `epoch` of `backend_id` under
-/// `scope` (the server's base URL), if it has seen one: what the server
+/// The issuer key this client recorded for `epoch` of `separator` at
+/// `backend_id` under `scope` (the server's base URL), if it has seen one: what the server
 /// listed first for that epoch.
 pub async fn issuer_key_for_epoch(
     conn: &Connection,
     backend_id: &str,
     scope: &str,
+    separator: &str,
     epoch: u64,
 ) -> Result<Option<String>, AppError> {
     let Ok(epoch) = i64::try_from(epoch) else {
@@ -1278,7 +1300,8 @@ pub async fn issuer_key_for_epoch(
     let mut stmt = conn
         .prepare(
             "SELECT issuer_key_id FROM issuer_key_epoch \
-             WHERE backend_id = ?3 AND scope = ?1 AND epoch = ?2",
+             WHERE backend_id = ?3 AND scope = ?1 AND epoch = ?2 \
+               AND domain_separator = ?4",
         )
         .await
         .map_err(AppError::db)?;
@@ -1287,6 +1310,7 @@ pub async fn issuer_key_for_epoch(
             Value::Text(scope.to_string()),
             Value::Integer(epoch),
             Value::Text(backend_id.to_string()),
+            Value::Text(separator.to_string()),
         ))
         .await
         .map_err(AppError::db)?;
@@ -14552,22 +14576,24 @@ mod tests {
     /// The first key recorded for an epoch stands: a second one for the same
     /// epoch reads back the first, another epoch's key is recorded on its
     /// own, a key recorded for one epoch is reported when it turns up for
-    /// another, another server's record is separate, and epochs past the
-    /// record's horizon are pruned.
+    /// another, another server's record and another separator's are separate,
+    /// and epochs past the record's horizon are pruned.
     #[tokio::test]
     async fn the_first_key_seen_for_an_epoch_stands() {
         let db = open_memory_fresh().await;
         let conn = db.connect().unwrap();
         let a = "https://a.example";
         let b = "https://b.example";
-        let pin = |scope: &'static str, epoch: u64, id: &'static str, oldest: u64| {
-            let conn = conn.clone();
-            async move {
-                pin_issuer_key_epoch(&conn, "eidola", scope, epoch, id, oldest, 1)
-                    .await
-                    .unwrap()
-            }
-        };
+        let pin_under =
+            |ds: &'static str, scope: &'static str, epoch: u64, id: &'static str, oldest: u64| {
+                let conn = conn.clone();
+                async move {
+                    pin_issuer_key_epoch(&conn, "eidola", scope, ds, epoch, id, oldest, 1)
+                        .await
+                        .unwrap()
+                }
+            };
+        let pin = |scope, epoch, id, oldest| pin_under("ds", scope, epoch, id, oldest);
         let first = |id: &str| PinnedIssuerKey {
             key_id: id.to_string(),
             also_recorded_for: None,
@@ -14600,7 +14626,20 @@ mod tests {
             "another server's record is not consulted"
         );
 
-        // Moving on prunes epochs before the horizon for that server only.
+        // Another separator's epoch of the same number has a key of its own.
+        assert_eq!(pin_under("ds2", a, 10, "new10", 9).await, first("new10"));
+        for (ds, key) in [("ds", "k10"), ("ds2", "new10")] {
+            assert_eq!(
+                issuer_key_for_epoch(&conn, "eidola", a, ds, 10)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(key)
+            );
+        }
+
+        // Moving on prunes epochs before the horizon for that server and
+        // separator only.
         assert_eq!(
             pin(a, 12, "k12", 11).await,
             PinnedIssuerKey {
@@ -14622,6 +14661,7 @@ mod tests {
         assert_eq!(
             seen,
             vec![
+                (a.to_string(), 10),
                 (a.to_string(), 11),
                 (a.to_string(), 12),
                 (a.to_string(), 13),

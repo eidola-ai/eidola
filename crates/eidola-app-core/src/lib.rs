@@ -2542,7 +2542,7 @@ pub enum ProvisionOutcome {
 /// handshake, a transport retry or two, and whatever disagreement there is
 /// between this machine's clock and the server's. Ten minutes covers all of
 /// that with room for a clock that has drifted by minutes, and costs about a
-/// thousandth of the default seven-day acceptance window. A spend already in
+/// five-thousandth of a key's acceptance window past its epoch. A spend already in
 /// flight when the margin begins is unaffected: it stays recoverable until
 /// `accept_until` itself (see the `credential_lifecycle` view).
 pub const CREDENTIAL_SPEND_MARGIN: std::time::Duration = std::time::Duration::from_secs(10 * 60);
@@ -2586,9 +2586,9 @@ fn listed_key_is_its_hash(key: &IssuerKeyResponse) -> bool {
 }
 
 /// How many epochs of the per-epoch key record are kept: a year's. Rows are
-/// one per epoch per server, and a longer memory is what lets the client
+/// one per epoch per server and separator, and a longer memory is what lets the client
 /// notice a key it already saw for one epoch being offered for another.
-const ISSUER_KEY_RECORD_EPOCHS: u64 = 52;
+const ISSUER_KEY_RECORD_EPOCHS: u64 = 13;
 
 /// The keys a `/v1/keys` listing offers under `ds`, each with its epoch, in
 /// epoch order — **once the whole listing is one an honest gateway could
@@ -5988,7 +5988,15 @@ impl Inner {
             .and_then(|secs| self.issuer_calendar().epoch_at(secs))
         {
             Some(epoch) => {
-                match db::issuer_key_for_epoch(&db_conn, backend, &eidola.base_url, epoch).await? {
+                match db::issuer_key_for_epoch(
+                    &db_conn,
+                    backend,
+                    &eidola.base_url,
+                    &self.domain_separator(backend).await?,
+                    epoch,
+                )
+                .await?
+                {
                     Some(key_id) => {
                         let issued =
                             db::issuances_under_key(&db_conn, backend, account_id, &key_id).await?;
@@ -16654,8 +16662,9 @@ impl AppCore {
             "INSERT INTO issuer_key (backend_id, id, params_hash, public_key_data, \
              params_data, spend_until, accept_until, created_at) \
              VALUES (?1, 'k', 'h', x'00', x'00', 1, 2, 0)",
-            "INSERT INTO issuer_key_epoch (backend_id, scope, epoch, issuer_key_id, first_seen) \
-             VALUES (?1, 's', 1, 'k', 0)",
+            "INSERT INTO issuer_key_epoch \
+             (backend_id, scope, domain_separator, epoch, issuer_key_id, first_seen) \
+             VALUES (?1, 's', 'd', 1, 'k', 0)",
             "INSERT INTO spend_group (id, backend_id, created_at) VALUES ('g-' || ?1, ?1, 0)",
             "INSERT INTO backend_account (backend_id, updated_at) VALUES (?1, 0)",
         ];
@@ -24501,6 +24510,7 @@ async fn current_issuer_key(
             db_conn,
             backend,
             base_url,
+            expected_ds,
             listed_epoch,
             &listed.id,
             oldest_kept,
@@ -25521,7 +25531,7 @@ mod tests {
     /// must rebuild the same key, and two spends must not share one.
     #[test]
     fn the_refund_recovery_key_is_rebuilt_from_the_stored_pre_refund() {
-        let params = Params::new("eidola", "inference", "production", "2026-03-05");
+        let params = Params::new("eidola", "inference", "production", "2027-01-01");
         let issuer = anonymous_credits::p384::PrivateKey::random(OsRng);
         let pre = anonymous_credits::p384::PreIssuance::random(OsRng);
         let request = pre.request(&params, OsRng);
@@ -26369,7 +26379,7 @@ mod tests {
 
     // --- Issuer key listings against the public calendar ---
 
-    const LISTED_DS: &str = "ACT-v1:eidola:inference:production:2026-03-05";
+    const LISTED_DS: &str = "ACT-v1:eidola:inference:production:2027-01-01";
 
     /// A listed key for `epoch` on the production calendar, whose public key
     /// is `fill` repeated (the listing check hashes it, never decodes it).
@@ -26396,18 +26406,18 @@ mod tests {
 
     #[test]
     fn an_honest_listing_is_accepted_in_epoch_order() {
-        let mut other_ds = listed(2967, 9);
+        let mut other_ds = listed(745, 9);
         other_ds.domain_separator = "ACT-v1:someone:else:x:y".into();
-        let keys = [listed(2967, 3), listed(2965, 1), other_ds, listed(2966, 2)];
+        let keys = [listed(745, 3), listed(743, 1), other_ds, listed(744, 2)];
         let checked = checked_listing(&ISSUER_CALENDAR, &keys, LISTED_DS).unwrap();
         let epochs: Vec<u64> = checked.iter().map(|(e, _)| *e).collect();
         assert_eq!(
             epochs,
-            [2965, 2966, 2967],
+            [743, 744, 745],
             "another separator's key is ignored"
         );
         // A key listed twice, identically, is one key.
-        assert_eq!(refusal_of(&[listed(2966, 2), listed(2966, 2)]), None);
+        assert_eq!(refusal_of(&[listed(744, 2), listed(744, 2)]), None);
     }
 
     /// The windows must be the calendar's own spelling, byte for byte: a
@@ -26437,7 +26447,7 @@ mod tests {
             }),
         ];
         for (what, spell) in spellings {
-            let mut key = listed(2966, 2);
+            let mut key = listed(744, 2);
             spell(&mut key);
             assert_eq!(
                 refusal_of(&[key]),
@@ -26445,11 +26455,11 @@ mod tests {
                 "{what} was accepted"
             );
         }
-        // A normalized instant: 24:00 on the 4th is the 5th to a lenient parser.
-        let mut key = listed(2966, 2);
-        let w = ISSUER_CALENDAR.windows(2966).unwrap();
-        assert_eq!(rfc3339_utc(w.issue_from), "2026-11-05T00:00:00Z");
-        key.issue_from = "2026-11-04T24:00:00Z".into();
+        // A normalized instant: 24:00 on the 6th is the 7th to a lenient parser.
+        let mut key = listed(595, 2);
+        let w = ISSUER_CALENDAR.windows(595).unwrap();
+        assert_eq!(rfc3339_utc(w.issue_from), "2027-01-07T00:00:00Z");
+        key.issue_from = "2027-01-06T24:00:00Z".into();
         assert_eq!(refusal_of(&[key]), Some(IssuerKeyRefusal::NotOnCalendar));
     }
 
@@ -26458,19 +26468,19 @@ mod tests {
     /// unrecorded for a different key to fill when it arrives.
     #[test]
     fn one_key_listed_for_two_epochs_is_refused() {
-        let mut next = listed(2966, 2);
-        let w = ISSUER_CALENDAR.windows(2967).unwrap();
+        let mut next = listed(744, 2);
+        let w = ISSUER_CALENDAR.windows(745).unwrap();
         next.issue_from = rfc3339_utc(w.issue_from);
         next.issue_until = rfc3339_utc(w.issue_until);
         next.accept_until = rfc3339_utc(w.accept_until);
         for keys in [
-            vec![listed(2966, 2), next.clone()],
-            vec![next.clone(), listed(2966, 2)],
-            vec![listed(2965, 1), next, listed(2966, 2)],
+            vec![listed(744, 2), next.clone()],
+            vec![next.clone(), listed(744, 2)],
+            vec![listed(743, 1), next, listed(744, 2)],
         ] {
             assert_eq!(
                 refusal_of(&keys),
-                Some(IssuerKeyRefusal::OneKeyForSeveralEpochs { epoch: 2967 })
+                Some(IssuerKeyRefusal::OneKeyForSeveralEpochs { epoch: 745 })
             );
         }
     }
@@ -26481,9 +26491,9 @@ mod tests {
     #[test]
     fn two_keys_for_any_one_epoch_are_refused() {
         for keys in [
-            vec![listed(2966, 2), listed(2967, 3), listed(2967, 4)],
-            vec![listed(2967, 4), listed(2966, 2), listed(2967, 3)],
-            vec![listed(2966, 5), listed(2966, 2)],
+            vec![listed(744, 2), listed(745, 3), listed(745, 4)],
+            vec![listed(745, 4), listed(744, 2), listed(745, 3)],
+            vec![listed(744, 5), listed(744, 2)],
         ] {
             assert!(matches!(
                 refusal_of(&keys),
@@ -26496,16 +26506,16 @@ mod tests {
     /// that escaped them would escape being recorded.
     #[test]
     fn every_listed_key_is_held_to_the_checks() {
-        let mut off = listed(2967, 3);
+        let mut off = listed(745, 3);
         off.issue_from = off.issue_from.replace("T00", "T01");
         assert_eq!(
-            refusal_of(&[listed(2966, 2), off]),
+            refusal_of(&[listed(744, 2), off]),
             Some(IssuerKeyRefusal::NotOnCalendar)
         );
-        let mut mislabelled = listed(2967, 3);
-        mislabelled.id = listed(2967, 4).id;
+        let mut mislabelled = listed(745, 3);
+        mislabelled.id = listed(745, 4).id;
         assert!(matches!(
-            checked_listing(&ISSUER_CALENDAR, &[listed(2966, 2), mislabelled], LISTED_DS),
+            checked_listing(&ISSUER_CALENDAR, &[listed(744, 2), mislabelled], LISTED_DS),
             Err(AppError::Credential { .. })
         ));
     }
@@ -26539,7 +26549,7 @@ mod tests {
     #[test]
     fn the_compiled_in_parameters_are_the_separators() {
         let shared = params_from_domain_separator(config::DEFAULT_DOMAIN_SEPARATOR).unwrap();
-        let built = Params::new("eidola", "inference", "production", "2026-03-05");
+        let built = Params::new("eidola", "inference", "production", "2027-01-01");
         let request = anonymous_credits::p384::PreIssuance::random(OsRng).request(&built, OsRng);
         let credits = credit_to_scalar::<ACT_L>(1).unwrap();
         assert_eq!(request.verify::<ACT_L>(&shared, credits), Ok(()));

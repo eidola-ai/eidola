@@ -1124,8 +1124,8 @@ const MINT_RETRY_PAUSE: Duration = Duration::from_millis(50);
 /// One key per epoch: a gateway never mints a key for an epoch it already
 /// holds one for, even when the database no longer shows it.
 ///
-/// Race safety: uses a serializable transaction (and the table's unique
-/// `issue_from`) so concurrent server instances cannot create duplicate keys.
+/// Race safety: uses a serializable transaction (and the table's one key
+/// per separator and `issue_from`) so concurrent server instances cannot create duplicate keys.
 pub async fn ensure_keys(
     key_cache: &KeyCache,
     master_key: &[u8; 32],
@@ -1152,8 +1152,8 @@ pub async fn ensure_keys(
         let current = epoch_at(SystemTime::now())?;
         let wanted = [epoch_instants(current)?.0, epoch_instants(current + 1)?.0];
 
-        let result = db::insert_issuer_key_checked(pool, &wanted, move |rows| {
-            // A row occupies its epoch's slot (the table's unique
+        let result = db::insert_issuer_key_checked(pool, DOMAIN_SEPARATOR, &wanted, move |rows| {
+            // A row occupies its epoch's slot (unique per separator and
             // `issue_from`) whether or not it authenticates; one that does
             // not is refused when it is loaded, below.
             let present = rows
@@ -1200,7 +1200,7 @@ pub async fn ensure_keys(
     // does not authenticate is refused (and logged) and the rest still load.
     // Re-read the epoch: the provisioning round-trips may have crossed a
     // boundary.
-    let rows = db::get_valid_issuer_keys(pool).await?;
+    let rows = db::get_valid_issuer_keys(pool, DOMAIN_SEPARATOR).await?;
     let mut cache = key_cache.write().await;
     for row in &rows {
         let _ = cache_key(&mut cache, master_key, row);
@@ -2220,7 +2220,7 @@ pub(crate) mod tests {
 
     // --- Key records bound to their windows ---
 
-    const WEEK_SECS: u64 = 7 * 86_400;
+    use eidola_common::issuer_calendar::EPOCH_SECS;
 
     fn current_epoch() -> u64 {
         epoch_at(SystemTime::now()).unwrap()
@@ -2287,7 +2287,7 @@ pub(crate) mod tests {
                     &row.public_key,
                     &row.domain_separator,
                     EpochWindows {
-                        issue_until: windows.issue_until + WEEK_SECS,
+                        issue_until: windows.issue_until + EPOCH_SECS,
                         ..windows
                     },
                 ),
@@ -2299,7 +2299,7 @@ pub(crate) mod tests {
                     &row.public_key,
                     &row.domain_separator,
                     EpochWindows {
-                        accept_until: windows.accept_until + WEEK_SECS,
+                        accept_until: windows.accept_until + EPOCH_SECS,
                         ..windows
                     },
                 ),
@@ -2325,7 +2325,7 @@ pub(crate) mod tests {
         let hash = cache_key(&mut cache, &master_key, &row).unwrap();
         assert_eq!(cache[&hash].epoch, n);
 
-        let week = Duration::from_secs(WEEK_SECS);
+        let length = Duration::from_secs(EPOCH_SECS);
         let other = generate_key(&master_key, n).unwrap();
         type Edit = fn(&mut db::IssuerKeyRow, &db::IssuerKeyRow, Duration);
         let edits: [(&str, Edit); 8] = [
@@ -2366,7 +2366,7 @@ pub(crate) mod tests {
                 issue_until: row.issue_until,
                 accept_until: row.accept_until,
             };
-            edit(&mut edited, &other, week);
+            edit(&mut edited, &other, length);
             let mut fresh = Cache::new();
             assert!(
                 cache_key(&mut fresh, &master_key, &edited).is_err(),
@@ -2387,8 +2387,8 @@ pub(crate) mod tests {
         let (issue_from, _, _) = epoch_instants(current_epoch()).unwrap();
         // The pre-calendar shape: a window starting at an arbitrary instant.
         let issue_from = issue_from + Duration::from_secs(3_600);
-        let issue_until = issue_from + Duration::from_secs(WEEK_SECS);
-        let accept_until = issue_until + Duration::from_secs(WEEK_SECS);
+        let issue_until = issue_from + Duration::from_secs(EPOCH_SECS);
+        let accept_until = issue_until + Duration::from_secs(EPOCH_SECS);
         let windows = calendar_windows(issue_from, issue_until, accept_until).unwrap();
         let aad = issuer_key_aad(&id, &public_key, DOMAIN_SEPARATOR, windows);
         let row = db::IssuerKeyRow {
@@ -2422,12 +2422,12 @@ pub(crate) mod tests {
             let row = generate_key(&master_key, epoch).unwrap();
             let secs = |t: SystemTime| t.duration_since(UNIX_EPOCH).unwrap().as_secs();
             assert_eq!(
-                secs(row.issue_from) % WEEK_SECS,
+                secs(row.issue_from) % EPOCH_SECS,
                 0,
-                "a boundary is a multiple of a week"
+                "a boundary is a multiple of the epoch's length"
             );
-            assert_eq!(secs(row.issue_until), secs(row.issue_from) + WEEK_SECS);
-            assert_eq!(secs(row.accept_until), secs(row.issue_until) + WEEK_SECS);
+            assert_eq!(secs(row.issue_until), secs(row.issue_from) + EPOCH_SECS);
+            assert_eq!(secs(row.accept_until), secs(row.issue_until) + EPOCH_SECS);
             assert_eq!(
                 canonical_epoch(row.issue_from, row.issue_until, row.accept_until),
                 Some(epoch)
@@ -2496,7 +2496,7 @@ pub(crate) mod tests {
         // The domain separator must never change between key rotations.
         assert_eq!(
             DOMAIN_SEPARATOR,
-            "ACT-v1:eidola:inference:production:2026-03-05"
+            "ACT-v1:eidola:inference:production:2027-01-01"
         );
     }
 
@@ -3841,9 +3841,11 @@ pub(crate) mod tests {
 
         // Two instances that each saw neither key: the second to commit
         // cannot be serialized after the first, though their rows differ.
-        let raced = insert_issuer_key_checked(pool, &wanted, |present| {
+        let raced = insert_issuer_key_checked(pool, DOMAIN_SEPARATOR, &wanted, |present| {
             assert!(present.is_empty());
-            let other = insert_issuer_key_checked(pool, &wanted, |_| Ok(Some(key(n + 1))));
+            let other = insert_issuer_key_checked(pool, DOMAIN_SEPARATOR, &wanted, |_| {
+                Ok(Some(key(n + 1)))
+            });
             let other =
                 tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(other));
             assert!(other.unwrap().is_some());
@@ -3852,16 +3854,65 @@ pub(crate) mod tests {
         .await;
         assert!(matches!(raced, Err(MintError::LostRace(_))));
 
-        let taken = insert_issuer_key_checked(pool, &wanted, |_| Ok(Some(key(n + 1)))).await;
+        let taken =
+            insert_issuer_key_checked(pool, DOMAIN_SEPARATOR, &wanted, |_| Ok(Some(key(n + 1))))
+                .await;
         assert!(matches!(taken, Err(MintError::LostRace(_))));
 
-        let refused = insert_issuer_key_checked(pool, &wanted, |_| {
+        let refused = insert_issuer_key_checked(pool, DOMAIN_SEPARATOR, &wanted, |_| {
             let mut backwards = key(n);
             std::mem::swap(&mut backwards.issue_from, &mut backwards.issue_until);
             Ok(Some(backwards))
         })
         .await;
         assert!(matches!(refused, Err(MintError::Failed(_))));
+    }
+
+    /// **Another separator's key takes no epoch's place.** The calendar v0.1.0
+    /// kept had 7-day epochs under another separator, and some of its keys
+    /// begin exactly where this calendar's do: the gateway mints its own beside
+    /// them, lists only those, and refuses a spend under the other.
+    #[tokio::test]
+    #[ignore = "needs a disposable BILLING_TEST_DATABASE_URL"]
+    async fn a_key_of_another_separator_does_not_stand_in_an_epochs_place() {
+        let database =
+            eidola_postgres::test_support::TestDatabase::new(eidola_schema::SCHEMA).await;
+        let pool = &database.pool;
+        let n = current_epoch();
+        let week = Duration::from_secs(7 * 86_400);
+        let mut older = Vec::new();
+        for epoch in [n, n + 1] {
+            let from = epoch_instants(epoch).unwrap().0;
+            let mut row = generate_key(&[7; 32], epoch).unwrap();
+            row.domain_separator = "ACT-v1:eidola:inference:production:2026-03-05".into();
+            // Long accepted, so the gateway cannot pass over it as expired.
+            (row.issue_until, row.accept_until) = (from + week, from + 20 * week);
+            older.push(compute_key_hash(&row.public_key));
+            let separator = row.domain_separator.clone();
+            db::insert_issuer_key_checked(pool, &separator, &[from], |present| {
+                assert!(present.is_empty());
+                Ok(Some(row))
+            })
+            .await
+            .unwrap();
+        }
+
+        let cache = KeyCache::default();
+        let current = ensure_keys(&cache, &[7; 32], pool).await.unwrap();
+        assert!(!older.contains(&current));
+        let listed = db::get_valid_issuer_keys(pool, DOMAIN_SEPARATOR)
+            .await
+            .unwrap();
+        let listed: Vec<_> = listed
+            .iter()
+            .map(|r| canonical_epoch(r.issue_from, r.issue_until, r.accept_until))
+            .collect();
+        assert_eq!(listed, [Some(n), Some(n + 1)]);
+        assert_eq!(cache.read().await.len(), 2);
+        for key in &older {
+            let spending = load_key(&cache, &[7; 32], pool, key, KeyUse::Spend).await;
+            assert!(spending.is_err(), "a spend under another separator's key");
+        }
     }
 
     /// A recording whose outcome was unknown is this call's only when every

@@ -20,6 +20,9 @@ const ANCHOR_SHA256: &str = "b90fcfe3e2213768b535bc3ee8cf121a1ebf511182d40ea8d53
 const CHANGED: &[&str] = &[
     // 0001: only an attested connection keeps its row.
     "connection plain: gone",
+    // 0010: no key is recorded for an epoch. The fixture's issuer key passed
+    // both its deadlines long ago and keeps them.
+    "issuer_key_epoch eidola,https://gateway.example,7: gone",
     "request r-plain.connection_id: plain -> NULL",
 ];
 
@@ -442,6 +445,80 @@ async fn a_populated_profile_is_carried_into_the_current_schema() {
     let settled = rows_of(&conn).await;
     initialize(&conn).await.unwrap();
     assert_eq!(row_changes(&settled, &rows_of(&conn).await), [""; 0]);
+}
+
+/// **0010 retires what was held under the earlier calendar's keys**: nothing
+/// more is spent under them, what was unspent shows as expired as of now, a
+/// spend still waiting for its refund is not waited for, an issuance still
+/// waiting for its answer bars no new one, and no epoch has a key recorded. A
+/// key that had already lapsed keeps its dates.
+#[tokio::test]
+async fn credentials_of_the_earlier_calendar_are_retired() {
+    let (db, conn) = memory().await;
+    make_v0_1_0_profile(&conn).await;
+    conn.execute_batch(
+        "INSERT INTO issuer_key (backend_id, id, params_hash, public_key_data, params_data,
+                                 spend_until, accept_until, created_at)
+             VALUES ('eidola', 'lapsed', 'params', x'01', x'02', 100, 200, 10);
+         UPDATE issuer_key SET spend_until = 32000000000000, accept_until = 32000000000100
+             WHERE id = 'key-1';
+         INSERT INTO pre_credential (id, backend_id, type, issuer_key_id, data, credits,
+                                     idempotency_key, issuance_request, account_id, created_at)
+             VALUES ('issued-2', 'eidola', 'issuance', 'key-1', x'03', 500, randomblob(32), x'04',
+                     'acct-1', 11);
+         INSERT INTO credential (nonce, backend_id, pre_credential_id, issuer_key_id, data,
+                                 credits, generation, created_at)
+             VALUES ('in-flight', 'eidola', 'issued-2', 'key-1', x'07', 500, 0, 11);
+         INSERT INTO spend_group (id, backend_id, created_at) VALUES ('group-2', 'eidola', 12);
+         INSERT INTO pre_credential (id, backend_id, type, credential_nonce, issuer_key_id, data,
+                                     spend_amount, spend_proof_data, spend_group, created_at)
+             VALUES ('refund-2', 'eidola', 'refund', 'in-flight', 'key-1', x'08', 40, x'09',
+                     'group-2', 12);",
+    )
+    .await
+    .unwrap();
+    const STATES: &str = "SELECT nonce, state FROM credential_lifecycle ORDER BY nonce";
+    assert_eq!(
+        rows(&conn, STATES).await,
+        [
+            ["in-flight", "spending"],
+            ["spent", "spent"],
+            ["unspent", "active"]
+        ]
+    );
+
+    let clock = async || -> i64 {
+        rows(&conn, "SELECT strftime('%s', 'now') * 1000").await[0][0]
+            .parse()
+            .unwrap()
+    };
+    let before = clock().await;
+    migrate(&conn, ANCHOR_VERSION).await.unwrap();
+    let after = clock().await;
+    let conn = connect(&db).await.unwrap();
+
+    for state in rows(&conn, STATES).await {
+        assert_eq!(state[1], "expired", "{state:?}");
+    }
+    let in_flight = list_spending_credentials(&conn, "eidola").await.unwrap();
+    assert_eq!(in_flight.len(), 0);
+    let pending = list_pending_issuances(&conn, "eidola", after)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 0);
+    let keys = rows(
+        &conn,
+        "SELECT id, spend_until, accept_until FROM issuer_key ORDER BY id",
+    )
+    .await;
+    assert_eq!(keys.len(), 2);
+    for deadline in &keys[0][1..] {
+        let deadline: i64 = deadline.parse().unwrap();
+        assert!((before..=after).contains(&deadline), "{deadline}");
+    }
+    assert_eq!(keys[1], ["lapsed", "100", "200"]);
+    let recorded = rows(&conn, "SELECT count(*) FROM issuer_key_epoch").await;
+    assert_eq!(recorded, [["0"]]);
 }
 
 /// **0008 moves a delegation's ending out of the note it was kept in**, and
@@ -1162,6 +1239,9 @@ const CONVERSATIONS: &str = "
         VALUES ('talk', 'helper', 'eidola', 'model-a', 'domain', 1, randomblob(32), 44, 44, zeroblob(32), 3, 900);
 ";
 
+/// Where 0009, which made conversations items, is in [`MIGRATIONS`].
+const ITEMS: usize = 8;
+
 /// The fixture and [`CONVERSATIONS`], at the schema `migrations` of the
 /// anchor's reach.
 async fn with_conversations(conn: &Connection, migrations: usize) -> i64 {
@@ -1176,18 +1256,23 @@ async fn with_conversations(conn: &Connection, migrations: usize) -> i64 {
 }
 
 /// **Every conversation comes through to items**, from the oldest schema and
-/// from the one before: no row or value differs, and each turn reads back as
+/// from the one before 0009: no row or value of them differs, and each turn reads back as
 /// the items it was, a cut-off one as what its continuation goes on from.
 #[tokio::test]
 async fn conversations_are_carried_into_items() {
     use crate::turn_items::{chat_messages, said, values};
-    for migrated in [0, MIGRATIONS.len() - 1] {
+    for migrated in [0, ITEMS] {
         let (_db, conn) = memory().await;
         let version = with_conversations(&conn, migrated).await;
         let before = rows_of(&conn).await;
         migrate(&conn, version).await.unwrap();
         let changed = row_changes(&before, &rows_of(&conn).await);
-        assert_eq!(changed, if migrated == 0 { CHANGED } else { &[] });
+        let expected: Vec<&str> = CHANGED
+            .iter()
+            .copied()
+            .filter(|change| migrated == 0 || change.starts_with("issuer_key"))
+            .collect();
+        assert_eq!(changed, expected);
         assert_eq!(dangling(&conn).await, Vec::<String>::new());
 
         let given = rows(
@@ -1239,7 +1324,7 @@ async fn conversations_are_carried_into_items() {
 /// statements, whether the next one fails or the app is gone.
 #[tokio::test]
 async fn items_half_migrated_are_not_kept() {
-    let last = MIGRATIONS.len() - 1;
+    let last = ITEMS;
     let sql = MIGRATIONS[last];
     // Each statement's end: a `;` that ends its line outside a trigger's body.
     let mut ends = Vec::new();
@@ -1323,7 +1408,7 @@ async fn items_migration_over_a_large_profile() {
         std::env::var("EIDOLA_ITEMS_PROFILE_THREADS").map_or(500, |n| n.parse().unwrap());
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("eidola.db");
-    let last = MIGRATIONS.len() - 1;
+    let last = ITEMS;
     let (version, blocks) = {
         let (_db, conn) = open_file(&path).await;
         let version = with_conversations(&conn, last).await;

@@ -108,11 +108,11 @@ No privacy system is finished on day one. This page catalogues every known gap o
 
 ### Anonymity-set size
 
-**Why it matters.** An anonymous credit token is unlinkable only *within the crowd of accounts* that converted tokens under the same weekly issuer key ([Key epochs and the public calendar](anonymous-credits.md#key-epochs-and-the-public-calendar)). Early in Eidola's life — or during a quiet week — that crowd may be small. In the extreme case where only one account converted tokens in a given week, an operator could attribute spends by elimination even though the cryptography held. Presenting two tokens in one request narrows the set to accounts that received at least two tokens under those keys (which background buffering mitigates by minting two tokens per key for every active user).
+**Why it matters.** An anonymous credit token is unlinkable only *within the crowd of accounts* that converted tokens under the same issuer key ([Key epochs and the public calendar](anonymous-credits.md#key-epochs-and-the-public-calendar)). Early in Eidola's life — or in the first days of a new key — that crowd may be small. In the extreme case where only one account had converted tokens under a key, an operator could attribute spends by elimination even though the cryptography held. Presenting two tokens in one request narrows the set to accounts that received at least two tokens under those keys (which background buffering mitigates by minting two tokens per key for every active user).
 
-**Where things stand today.** Weekly epochs, a fixed non-rotating protocol context, and a full-week grace period keep partitions as coarse as billing hygiene allows, and two-per-key buffering keeps multi-token spends ordinary. None of those increases a small user population on its own.
+**Where things stand today.** 35-day epochs, one protocol context for everyone, and a 35-day grace period mean most active accounts share each key, and two-per-key buffering keeps multi-token spends ordinary. None of those increases a small user population on its own.
 
-**Direction.** The anonymity set grows naturally with adoption; if early traffic is sparse, epoch lengths can be widened in a visible release.
+**Direction.** The anonymity set grows naturally with adoption; a later release may change the epoch lengths, weighing the size of this crowd against how long a key stays in use.
 
 ### Database spend timing
 
@@ -130,11 +130,11 @@ No privacy system is finished on day one. This page catalogues every known gap o
 
 Running `eidola serve` between CLI invocations gives the headless wallet the same opportunity to buffer. Starting it immediately before a request does not.
 
-### First sight of a weekly key
+### First sight of an issuer key
 
-**Why it matters.** Your app prevents a malicious gateway or database from singling you out with a private issuer key by pinning the first key it sees for each weekly epoch — including next week's key, published a full week early ([Key epochs and the public calendar](anonymous-credits.md#key-epochs-and-the-public-calendar)). However, a brand-new install (or a device that hasn't checked in for over a week) has no prior record for the current epoch and must accept the first valid key it is shown.
+**Why it matters.** Your app prevents a malicious gateway or database from singling you out with a private issuer key by pinning the first key it sees for each epoch — including the next epoch's key, published a full epoch early ([Key epochs and the public calendar](anonymous-credits.md#key-epochs-and-the-public-calendar)). However, a brand-new install, a device that hasn't checked in since before the last epoch began, or an app just updated to a release with a new domain separator has no prior record for the current epoch and must accept the first valid key it is shown.
 
-**Where things stand today.** Active apps record every key a week before it starts issuing, forcing an attacker to target a user well in advance and stay consistent across every check. Still, first sight remains unverified against what other users saw.
+**Where things stand today.** v0.2.0 has a new domain separator, so every app updated to it starts from first sight once. After that, active apps record every key up to 35 days before it starts issuing, forcing an attacker to target a user well in advance and stay consistent across every check. Still, first sight remains unverified against what other users saw.
 
 **Direction.** Making every epoch's issuer key verifiable on first contact — either by publishing each key to an independent public transparency log or by deriving keys deterministically from measured enclave state — would let even a brand-new install confirm it received the same key as everyone else.
 
@@ -150,7 +150,7 @@ Running `eidola serve` between CLI invocations gives the headless wallet the sam
 
 **Why it matters.** Two small edge cases can cost a user a limited amount of prepaid credit:
 
-- **Credit left in a token when its weekly key expires.** Because refund change stays under the spent token's original weekly key so expired credits cannot live forever, any leftover change still unspent when a key's two-week lifetime ends is lost ([When a key expires](anonymous-credits.md#when-a-key-expires)).
+- **Credit left in a token when its key expires.** Because refund change stays under the spent token's original key so expired credits cannot live forever, any leftover change still unspent when a key's ten-week lifetime ends is lost ([When a key expires](anonymous-credits.md#when-a-key-expires)).
 - **A gateway crash mid-request.** If the gateway crashes between recording a spend's nullifier and writing its final refund, or is stopped before a shutdown can write it, crash recovery returns the rest of your token immediately via the provisional refund, but the single request's upfront hold is lost ([Sealed refunds and crash recovery](anonymous-credits.md#sealed-refunds-and-crash-recovery)).
 
 **Where things stand today.** Small $1.00 allocations, oldest-first spending, two-token draining, and pausing background buffering for idle wallets keep expiring leftovers small. The app shows how much of the wallet must be spent by each deadline, warns a few days before a meaningful amount reaches one, and shows what has already expired unspent. Gateway crashes are rare, and the provisional refund ensures a crash can never wipe out a token's whole balance — only the hold of the one interrupted request.

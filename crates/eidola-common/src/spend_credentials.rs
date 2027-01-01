@@ -79,12 +79,14 @@ pub const ACT_L: usize = 32;
 ///
 /// Per the ACT specification the version is the date the parameters were
 /// generated. The separator isolates deployments, services and protocol
-/// versions; it is not rotated with issuer keys. Rotating it would shrink each
+/// versions; it is not rotated with issuer keys. One calendar belongs to one
+/// separator: epochs are numbered from the calendar's anchor, and the gateway
+/// and the client each keep one key per separator and epoch. Rotating it would shrink each
 /// anonymity set (the clients sharing a key *and* a separator) for nothing
 /// key rotation does not already give: keys bound credential lifetimes and
 /// partition nullifiers. Changing it makes every outstanding credential
 /// unspendable, so it changes only with a migration plan.
-pub const DOMAIN_SEPARATOR: &str = "ACT-v1:eidola:inference:production:2026-03-05";
+pub const DOMAIN_SEPARATOR: &str = "ACT-v1:eidola:inference:production:2027-01-01";
 
 /// The wire form of one Token: padded base64url.
 pub fn encode_token(token: &[u8]) -> String {

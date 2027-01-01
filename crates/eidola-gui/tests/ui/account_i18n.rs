@@ -30,7 +30,7 @@ fn config() -> ConfigState {
         has_account_secret: true,
         account_id: Some("00000000-0000-7000-8000-000000000111".into()),
         account_secret: Some("a-secret".into()),
-        domain_separator: "ACT-v1:eidola:inference:production:2026-03-05".into(),
+        domain_separator: "ACT-v1:eidola:inference:production:2027-01-01".into(),
         appearance: eidola_app_core::config::AppearanceSetting::System,
         time_of_day_tint: eidola_app_core::config::TimeOfDayTint::On,
         light_character: eidola_app_core::config::LightCharacter::Neutral,
