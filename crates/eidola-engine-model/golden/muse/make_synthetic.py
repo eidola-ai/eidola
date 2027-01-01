@@ -61,12 +61,13 @@ def planted(model, run: dict, tokens: list[int], fmt: str) -> None:
         assert down.input_scale is not None and min(seen.values()) > 0, seen
 
 
-def draft(golden: dict, name: str, model, drafter, run: dict, n: int) -> bool:
-    """The drafter after the target ran `n` positions. Whether the tied tokens
+def draft(golden: dict, name: str, model, drafter, run: dict, n: int, anchor: int | None = None) -> bool:
+    """The drafter after the target ran `n` positions, from `anchor` or the
+    target's best token. Whether the tied tokens
     are among a row's candidates."""
     taps = torch.cat([run["streams"][i][:n] for i in synthetic.TAPS], dim=-1)
     context = drafter.context(taps)
-    anchor = reference.argmax(run["logits"][n - 1])
+    anchor = reference.argmax(run["logits"][n - 1]) if anchor is None else anchor
     d = drafter.block(anchor, context, synthetic.DRAFTS)
     for i, (k, v) in enumerate(context):
         golden[f"{name}.context.{i}.keys"] = st.entry(k.transpose(0, 1).flatten(1).contiguous())
@@ -106,6 +107,8 @@ def make(out: Path, fmt: str) -> None:
         draft(golden, "draft", model, drafter, one, len(tokens)),
         draft(golden, "short", model, drafter, one, synthetic.SHORT),
     ]
+    at = tokens.index(synthetic.IMAGE_TOKEN)
+    draft(golden, "placeholder", model, drafter, one, at, synthetic.IMAGE_TOKEN)
     assert any(tied), "no tie among the candidates"
     st.write_file(out / "golden.safetensors", golden)
 

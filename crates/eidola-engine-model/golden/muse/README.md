@@ -26,7 +26,7 @@ uv sync --frozen && uv run --frozen python make_synthetic.py
 
 `make_synthetic.py` rewrites `tests/fixtures/muse_tiny/` (NVFP4) and `tests/fixtures/muse_tiny_bf16/`: a model of six layers and a drafter of two, seeded random weights in the released storage formats. `muse_golden/synthetic.py` gives the dimensions and what is planted (tied head rows, logits at the soft cap, zero and saturated activation blocks, an image placeholder, a sequence four windows long).
 
-`golden.safetensors` holds `tokens` (64), `logits`, `normed`, every layer's `stream.{i}` and `cache.{i}.*` (a sliding layer's holds the last 15 positions), and one drafted block after the whole sequence (`draft.*`) and after its first five tokens (`short.*`): the context, the candidates and their logits, the selector's scores, and the drafts.
+`golden.safetensors` holds `tokens` (64), `logits`, `normed`, every layer's `stream.{i}` and `cache.{i}.*` (a sliding layer's holds the last 15 positions), and a drafted block after the whole sequence (`draft.*`) after its first five tokens (`short.*`), and from the image placeholder after the tokens before it (`placeholder.*`): the context, the candidates and their logits, the selector's scores, and the drafts.
 
 Output is deterministic down to the file bytes. After regenerating, run `cargo test -p eidola-engine-model --test muse_tiny`.
 

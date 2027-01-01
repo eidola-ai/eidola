@@ -209,6 +209,8 @@ fn the_drafter_matches_the_reference_exactly() {
             ("draft", vec![64]),
             ("draft", vec![1, 30, 33]),
             ("short", vec![5]),
+            // From the image placeholder itself, which has its own row here.
+            ("placeholder", vec![21]),
         ] {
             let context = f.context(&out, &calls);
             for (i, c) in context.iter().enumerate() {
@@ -227,6 +229,25 @@ fn the_drafter_matches_the_reference_exactly() {
             let scores: Vec<f32> = d.scores.iter().flat_map(|s| s.data.clone()).collect();
             f.same(&format!("{name}.scores"), &scores);
             assert_eq!(d.drafts, f.ids(&format!("{name}.drafts")), "{name}");
+        }
+    }
+}
+
+/// The target runs an image or video placeholder as token 0; the drafter reads
+/// each one's own row.
+#[test]
+fn only_the_target_replaces_placeholders() {
+    for f in fixtures() {
+        let ids = f.model.config().vision_token_ids;
+        assert_eq!(f.ids("placeholder.anchor"), ids[..1]);
+        let first = |t| f.model.first_stream(&[t]).unwrap();
+        let (own, zero) = (f.model.embed(&ids).unwrap(), f.model.embed(&[0]).unwrap());
+        for (r, &t) in ids.iter().enumerate() {
+            let mut stored = vec![0.0; own.cols];
+            f.model.weights.embed.row_into(t as usize, &mut stored);
+            assert_eq!(own.row(r), stored, "{} {t}", f.name);
+            assert_ne!(own.row(r), zero.row(0), "{} {t}", f.name);
+            assert_eq!(first(t), first(0), "{} {t}", f.name);
         }
     }
 }
