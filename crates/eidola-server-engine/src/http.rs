@@ -3,13 +3,12 @@
 //! | Route | Auth | Purpose |
 //! |---|---|---|
 //! | `POST /v1/responses` | gateway token + weights hash | a list of items, answered as a stream of them |
-//! | `POST /v1/chat/completions` | gateway token + weights hash | the strict chat subset, answered as a stream |
 //! | `GET /v1/engine/info` | gateway token | model id, weights hash, build, executor, device, instance id |
 //! | `GET /health/live` | none | engine thread health |
 //! | `GET /health/ready` | none | model loaded, engine healthy, not draining |
 //! | `GET /healthz` | none | gateway probe with storage mode; `503 draining` while draining |
 //!
-//! Either request is refused, in this order and before anything is computed: a missing
+//! A request is refused, in this order and before anything is computed: a missing
 //! or wrong gateway token; a missing or different `X-Eidola-Weights-Sha256` (checked
 //! before the body is read); a draining node or a full admission bound (checked before
 //! the body is read, `crate::drain`); a
@@ -22,14 +21,14 @@
 //! not opened until the engine has admitted it, so both are plain HTTP errors; a request
 //! that declares nothing opens its response as soon as the engine accepts it.
 //!
-//! **Every response is shaped** (`eidola_common::stream_shape`): a chat answer, always a
+//! **Every response is shaped** (`eidola_common::stream_shape`): an answer, always a
 //! stream, is written as frames of one size at [`STREAM_CADENCE`] from the moment it
 //! opens, and every other one, refusals included, is padded to a size bucket ([`shape_response`],
 //! around every route). The host and the network between this node and the gateway see
 //! how long a response ran and a padded one's bucket, not the size or timing of its
 //! steps.
 //!
-//! **A finished answer to `/v1/responses` may be checked** (`crate::replay`) before its
+//! **A finished answer may be checked** (`crate::replay`) before its
 //! `response.done` is written: after the engine is done with it, while its frames go on
 //! being written, and for [`crate::replay::CHECK_LIMIT`] at most.
 //!
@@ -83,12 +82,11 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::time::{Interval, MissedTickBehavior};
 
-use crate::api::{self, ValidRequest};
 use crate::auth::CallerTokens;
 use crate::config::WeightsStorage;
 use crate::drain::Drain;
 use crate::error::ApiError;
-use crate::items::{self, Answer};
+use crate::items::{self, Answer, ValidRequest};
 use crate::model::LoadedModel;
 use crate::pipeline::{self, Decoder, Prepared};
 use crate::replay::{Check, Checked};
@@ -307,8 +305,7 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WriteDeadline<S
 /// The node's router, every response shaped ([`shape_response`]).
 pub fn router(state: Arc<AppState>) -> Router {
     let authenticated = Router::new()
-        .route("/v1/responses", post(responses))
-        .route("/v1/chat/completions", post(chat_completions))
+        .route(eidola_common::items::ROUTE, post(responses))
         .route("/v1/engine/info", get(engine_info))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -460,20 +457,9 @@ fn check_weights_header(state: &AppState, headers: &HeaderMap) -> Result<(), Api
     }
 }
 
-async fn chat_completions(State(state): State<Arc<AppState>>, request: Request) -> Response {
-    answered(state.clone(), chat(state, request)).await
-}
-
+/// Answers a request, a refusal counted where it is the node's own failure.
 async fn responses(State(state): State<Arc<AppState>>, request: Request) -> Response {
-    answered(state.clone(), respond(state, request)).await
-}
-
-/// `answer`, a refusal counted where it is the node's own failure.
-async fn answered(
-    state: Arc<AppState>,
-    answer: impl Future<Output = Result<Response, ApiError>>,
-) -> Response {
-    match answer.await {
+    match respond(state.clone(), request).await {
         Ok(r) => r,
         Err(e) => {
             // Counted, never logged: a line per request would be a record of it.
@@ -485,34 +471,14 @@ async fn answered(
     }
 }
 
-async fn chat(state: Arc<AppState>, request: Request) -> Result<Response, ApiError> {
-    let parse = |body: &[u8], model: &str| Ok((api::parse_request(body, model)?, ()));
-    let Admitted { run, decoder, .. } =
-        admit(state, request, "chatcmpl-", parse, |_, (), _| ()).await?;
-    Ok(stream_response(ChatEvents {
-        run,
-        decoder,
-        reported: 0,
-    }))
-}
-
 async fn respond(state: Arc<AppState>, request: Request) -> Result<Response, ApiError> {
     let Admitted {
         run,
         decoder,
         declared,
-        kept: (continued, checked),
-    } = admit(
-        state,
-        request,
-        "resp_",
-        items::parse_request,
-        |model, mut answer, prompt| {
-            let continued = answer.continued.take();
-            (continued, Checked::new(model, answer, prompt))
-        },
-    )
-    .await?;
+        continued,
+        checked,
+    } = admit(state, request).await?;
     Ok(stream_response(ItemEvents {
         run,
         decoder: Some(decoder),
@@ -526,24 +492,20 @@ async fn respond(state: Arc<AppState>, request: Request) -> Result<Response, Api
 }
 
 /// A request in the engine, and what is kept of it to answer it by.
-struct Admitted<K> {
+struct Admitted {
     run: Run,
     decoder: Decoder,
     /// The tokens it declared cached.
     declared: u32,
-    kept: K,
+    /// The item its answer continues.
+    continued: Option<Item>,
+    checked: Option<Checked>,
 }
 
-/// Takes `request` from its headers to the engine (module docs). `parse` reads its body,
-/// and `keep` what its answer needs of it and of the ids it was rendered to; both run
-/// off the async runtime.
-async fn admit<A: Send + 'static, K: Send + 'static>(
-    state: Arc<AppState>,
-    request: Request,
-    id_prefix: &str,
-    parse: impl FnOnce(&[u8], &str) -> Result<(ValidRequest, A), ApiError> + Send + 'static,
-    keep: impl FnOnce(&LoadedModel, A, &[u32]) -> K + Send + 'static,
-) -> Result<Admitted<K>, ApiError> {
+/// Takes `request` from its headers to the engine (module docs). Its body is read, and
+/// what its answer needs of it and of the ids it was rendered to is kept, off the async
+/// runtime.
+async fn admit(state: Arc<AppState>, request: Request) -> Result<Admitted, ApiError> {
     check_weights_header(&state, request.headers())?;
     // Held from before the first body byte until the request's last token, so it bounds
     // the requests waiting for a preparation slot too. `Draining` and `Overloaded` only
@@ -586,8 +548,8 @@ async fn admit<A: Send + 'static, K: Send + 'static>(
     // preparation slot go with the body and its parse and come back with the result: a
     // handler dropped meanwhile leaves the parse to finish inside both.
     let parse_state = state.clone();
-    let ((req, answer), permit, preparing) = spawn_parse(permit, preparing, move || {
-        let req = parse(&body, &parse_state.model_id);
+    let ((req, mut answer), permit, preparing) = spawn_parse(permit, preparing, move || {
+        let req = items::parse_request(&body, &parse_state.model_id);
         drop(body);
         req
     })
@@ -601,13 +563,15 @@ async fn admit<A: Send + 'static, K: Send + 'static>(
     // disconnect). The slot is released there once the request is prepared; the permit
     // comes back with the prepared request and goes on into the engine with the
     // submission, released only when the work it admitted has ended.
-    let ((prepared, kept), permit) = spawn_preparation(permit, preparing, move || {
-        let prepared = prepare(&prep_state, id, req)?;
-        let kept = keep(&prep_state.model, answer, &prepared.request.prompt);
-        Ok((prepared, kept))
-    })
-    .await
-    .map_err(|_| ApiError::Internal("request preparation panicked"))??;
+    let ((prepared, continued, checked), permit) =
+        spawn_preparation(permit, preparing, move || {
+            let prepared = prepare(&prep_state, id, req)?;
+            let continued = answer.continued.take();
+            let checked = Checked::new(&prep_state.model, answer, &prepared.request.prompt);
+            Ok((prepared, continued, checked))
+        })
+        .await
+        .map_err(|_| ApiError::Internal("request preparation panicked"))??;
     let Prepared {
         request,
         prompt_tokens,
@@ -631,8 +595,7 @@ async fn admit<A: Send + 'static, K: Send + 'static>(
         await_admission(guard, events, prompt_tokens, declared, &state.drain).await?;
 
     let response = ResponseMeta {
-        id: pipeline::random_id(id_prefix),
-        created: unix_now(),
+        id: pipeline::random_id("resp_"),
         model: state.model_id.clone(),
         prompt_tokens,
     };
@@ -650,7 +613,8 @@ async fn admit<A: Send + 'static, K: Send + 'static>(
         run,
         decoder,
         declared: declared_tokens,
-        kept,
+        continued,
+        checked,
     })
 }
 
@@ -762,19 +726,11 @@ fn submit_error(e: SubmitError, prompt_tokens: u32) -> ApiError {
     }
 }
 
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-/// What every chunk of one response names.
-pub struct ResponseMeta {
-    pub id: String,
-    pub created: u64,
-    pub model: String,
-    pub prompt_tokens: u32,
+/// What one response's first event names.
+struct ResponseMeta {
+    id: String,
+    model: String,
+    prompt_tokens: u32,
 }
 
 /// One admitted request in flight.
@@ -786,27 +742,6 @@ struct Run {
     events: mpsc::Receiver<Output>,
     response: ResponseMeta,
     cached_prompt_tokens: u32,
-}
-
-/// The decoder's `usage`, with `prompt_tokens_details.cached_tokens` and
-/// `completion_tokens_details.reasoning_tokens` (`Decoder::reasoning_tokens`):
-/// both informational only (nothing here prices; the gateway's charge never depends on
-/// either).
-fn usage(prompt_tokens: u32, decoder: &Decoder, cached: u32) -> Value {
-    let completion_tokens = decoder.completion_tokens();
-    json!({
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "total_tokens": prompt_tokens + completion_tokens,
-        "prompt_tokens_details": {"cached_tokens": cached},
-        "completion_tokens_details": {"reasoning_tokens": decoder.reasoning_tokens()},
-    })
-}
-
-/// What reading the next engine event produced.
-enum Polled {
-    Step(pipeline::Step),
-    Failed(ApiError),
 }
 
 impl Run {
@@ -839,22 +774,6 @@ impl Run {
         }
     }
 
-    /// What one engine event (or the channel's end, `None`) produced.
-    fn on_output(&mut self, output: Option<Output>, decoder: &mut Decoder) -> Polled {
-        let step = self
-            .take(output)
-            .and_then(|(tokens, finish)| decoder.push(&tokens, finish));
-        match step {
-            Ok(step) => {
-                if step.stopped_by_sequence {
-                    self.guard.cancel();
-                }
-                Polled::Step(step)
-            }
-            Err(e) => Polled::Failed(e),
-        }
-    }
-
     /// Ends the response with `error`.
     fn fail(&self, error: ApiError, framer: &mut Framer) {
         // Counted, never logged: a line per stream would be a record of it.
@@ -879,64 +798,6 @@ impl Run {
     }
 }
 
-/// A finishing choice, carrying `continuable` on a `length` ending: whether the
-/// reasoning and content it gave out can be sent back as a continued final message
-/// that renders exactly the text the model generated (`OutputParser::resumes_exactly`).
-/// A client offers continuation only where it is `true`.
-fn finish_choice(mut choice: Value, continuable: Option<bool>) -> Value {
-    if let Some(c) = continuable {
-        choice["continuable"] = Value::Bool(c);
-    }
-    choice
-}
-
-/// The chunk that gives out `delta`, with the running `usage`.
-pub fn delta_event(
-    r: &ResponseMeta,
-    delta: &eidola_engine_chat::ChatDelta,
-    usage: Value,
-) -> StreamEvent {
-    chunk(
-        r,
-        json!([{"index": 0, "delta": delta.to_openai_delta(), "finish_reason": null}]),
-        Some(usage),
-    )
-}
-
-fn chunk(r: &ResponseMeta, choices: Value, usage: Option<Value>) -> StreamEvent {
-    let mut c = json!({
-        "id": r.id,
-        "object": "chat.completion.chunk",
-        "created": r.created,
-        "model": r.model,
-        "choices": choices,
-    });
-    if let Some(u) = usage {
-        c["usage"] = u;
-    }
-    StreamEvent::Json(c.to_string())
-}
-
-/// What a streamed response's events come from.
-trait Source: Unpin + Send + 'static {
-    fn run(&mut self) -> &mut Run;
-
-    /// Queues the events a response opens with, before the first token is computed.
-    fn open(&mut self, framer: &mut Framer);
-
-    /// Queues the events one engine event (or the channel's end) produced.
-    fn on_output(&mut self, output: Option<Output>, framer: &mut Framer);
-
-    /// Ends the response now, short of the engine's own end.
-    fn cut(&mut self, framer: &mut Framer);
-
-    /// Whether the engine's output is over and only the response's last events are to
-    /// come; queues them on `framer` once they can be.
-    fn ending(&mut self, _framer: &mut Framer) -> bool {
-        false
-    }
-}
-
 /// The answer to an admitted request, **written in frames** ([`Shaped`]): the events go
 /// into a [`Framer`], and the body is one frame of [`STREAM_CADENCE`]'s size per tick,
 /// from the moment the response opens (its first event is in the first) until the frame
@@ -951,7 +812,7 @@ trait Source: Unpin + Send + 'static {
 /// count it received, so a request it cuts short (its client went away, or it reached
 /// its deadline) is charged for what was generated rather than for nothing or for
 /// everything. The gateway forwards none of these counts but the final one.
-fn stream_response(mut events: impl Source) -> Response {
+fn stream_response(mut events: ItemEvents) -> Response {
     let mut framer = Framer::new(STREAM_CADENCE);
     events.open(&mut framer);
     let mut interval = tokio::time::interval(STREAM_CADENCE.tick());
@@ -975,91 +836,7 @@ fn stream_response(mut events: impl Source) -> Response {
     response
 }
 
-/// A chat request's events: a role chunk, one chunk per non-empty delta, a finish chunk,
-/// the usage chunk (`choices: []`), then `[DONE]`. The role chunk, every delta chunk and a
-/// chunk with an empty delta that is the count alone carry the running `usage`.
-struct ChatEvents {
-    run: Run,
-    decoder: Decoder,
-    /// The completion count the last chunk sent carried.
-    reported: u32,
-}
-
-impl ChatEvents {
-    /// The running `usage`.
-    fn running_usage(&mut self) -> Value {
-        self.reported = self.decoder.completion_tokens();
-        usage(
-            self.run.response.prompt_tokens,
-            &self.decoder,
-            self.run.cached_prompt_tokens,
-        )
-    }
-}
-
-impl Source for ChatEvents {
-    fn run(&mut self) -> &mut Run {
-        &mut self.run
-    }
-
-    fn open(&mut self, framer: &mut Framer) {
-        let running = self.running_usage();
-        framer.push(&chunk(
-            &self.run.response,
-            json!([{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]),
-            Some(running),
-        ));
-    }
-
-    fn on_output(&mut self, output: Option<Output>, framer: &mut Framer) {
-        match self.run.on_output(output, &mut self.decoder) {
-            Polled::Step(step) => {
-                if !step.delta.is_empty() {
-                    let running = self.running_usage();
-                    framer.push(&delta_event(&self.run.response, &step.delta, running));
-                } else if step.finish.is_none() && self.decoder.completion_tokens() != self.reported
-                {
-                    // The count moved and nothing was given out: the count alone.
-                    let running = self.running_usage();
-                    framer.push(&chunk(
-                        &self.run.response,
-                        json!([{"index": 0, "delta": {}, "finish_reason": null}]),
-                        Some(running),
-                    ));
-                }
-                if let Some(reason) = step.finish {
-                    framer.push(&chunk(
-                        &self.run.response,
-                        json!([finish_choice(
-                            json!({"index": 0, "delta": {}, "finish_reason": reason.as_str()}),
-                            step.continuable
-                        )]),
-                        None,
-                    ));
-                    let r = &self.run.response;
-                    framer.push(&chunk(
-                        r,
-                        json!([]),
-                        Some(usage(
-                            r.prompt_tokens,
-                            &self.decoder,
-                            self.run.cached_prompt_tokens,
-                        )),
-                    ));
-                    framer.push(&StreamEvent::Done);
-                }
-            }
-            Polled::Failed(e) => self.run.fail(e, framer),
-        }
-    }
-
-    fn cut(&mut self, framer: &mut Framer) {
-        let ending = self.run.cut(&mut self.decoder);
-        self.on_output(Some(ending), framer);
-    }
-}
-
-/// An items request's events (`eidola_common::items::events`).
+/// An answer's events (`eidola_common::items::events`).
 struct ItemEvents {
     run: Run,
     /// Until the answer ends.
@@ -1158,13 +935,8 @@ impl ItemEvents {
             check,
         });
     }
-}
 
-impl Source for ItemEvents {
-    fn run(&mut self) -> &mut Run {
-        &mut self.run
-    }
-
+    /// Queues the events a response opens with, before the first token is computed.
     fn open(&mut self, framer: &mut Framer) {
         // What the prefix cache held beyond what the request declared is not known
         // before the first token; `response.done` says.
@@ -1180,6 +952,7 @@ impl Source for ItemEvents {
         push_events(framer, &events);
     }
 
+    /// Queues the events one engine event (or the channel's end, `None`) produced.
     fn on_output(&mut self, output: Option<Output>, framer: &mut Framer) {
         let mut events = Vec::new();
         let Some(mut decoder) = self.decoder.take() else {
@@ -1230,6 +1003,7 @@ impl Source for ItemEvents {
         self.ending(framer);
     }
 
+    /// Ends the response now, short of the engine's own end.
     fn cut(&mut self, framer: &mut Framer) {
         if let Some(decoder) = &mut self.decoder {
             let ending = self.run.cut(decoder);
@@ -1237,6 +1011,8 @@ impl Source for ItemEvents {
         }
     }
 
+    /// Whether the engine's output is over and only the response's last events are to
+    /// come; queues them on `framer` once they can be.
     fn ending(&mut self, framer: &mut Framer) -> bool {
         let Some(ending) = &mut self.ending else {
             return false;
@@ -1281,15 +1057,15 @@ fn push_events(framer: &mut Framer, events: &[Event]) {
 /// the ticks, and so the reading of the engine's output: the engine cuts the request off
 /// once its buffer is full, and the connection fails once its writes have stalled for
 /// [`WRITE_STALL_DEADLINE`], which drops this stream. Past the drain's deadline the
-/// next tick ends the stream ([`Source::cut`]), and sooner when it holds as much as it
+/// next tick ends the stream ([`ItemEvents::cut`]), and sooner when it holds as much as it
 /// can still deliver before serving stops (`Drain::stream_budget`).
-struct Shaped<S> {
-    events: S,
+struct Shaped {
+    events: ItemEvents,
     framer: Framer,
     interval: Interval,
 }
 
-impl<S: Source> Stream for Shaped<S> {
+impl Stream for Shaped {
     type Item = Result<Vec<u8>, Infallible>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -1304,7 +1080,7 @@ impl<S: Source> Stream for Shaped<S> {
         // included, before serving stops; once it holds that much it ends.
         let budget = this
             .events
-            .run()
+            .run
             .state
             .drain
             .stream_budget(tokio::time::Instant::now());
@@ -1312,7 +1088,7 @@ impl<S: Source> Stream for Shaped<S> {
         // An answer whose output is over reads no more of it.
         let mut ending = this.events.ending(&mut this.framer);
         while !ending && !this.framer.done() && this.framer.backlog() < limit {
-            let output = match this.events.run().events.try_recv() {
+            let output = match this.events.run.events.try_recv() {
                 Ok(output) => Some(output),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => None,
@@ -1321,7 +1097,7 @@ impl<S: Source> Stream for Shaped<S> {
             ending = this.events.ending(&mut this.framer);
         }
         let full = budget.is_some_and(|b| this.framer.backlog() >= b);
-        if !ending && !this.framer.done() && (full || this.events.run().state.drain.cutting()) {
+        if !ending && !this.framer.done() && (full || this.events.run.state.drain.cutting()) {
             this.events.cut(&mut this.framer);
         }
         Poll::Ready(Some(Ok(this.framer.frame())))

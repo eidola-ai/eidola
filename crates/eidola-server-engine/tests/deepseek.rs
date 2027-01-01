@@ -38,7 +38,7 @@ fn prompt_tokens(messages: &Value, tools: Option<&Value>, options: EncodeOptions
     let model = DEEPSEEK.loaded();
     let input = ChatInput::from_json(
         &messages.to_string(),
-        tools.map(|t| t.to_string()).as_deref(),
+        tools.map(common::shown_tools_text).as_deref(),
     )
     .unwrap();
     let prompt = deepseek::encode(&input, options).unwrap();
@@ -154,7 +154,6 @@ fn continued(content: &str, reasoning: &str, field: Value, effort: Option<&str>)
         ]),
         6,
     );
-    b["add_generation_prompt"] = false.into();
     b["continue_final_message"] = field;
     if let Some(effort) = effort {
         b["reasoning_effort"] = effort.into();
@@ -299,11 +298,11 @@ async fn every_prompt_thinks_at_the_default_effort() {
     assert!(chat.text().ends_with("<｜Assistant｜></think>"));
 
     let node = DEEPSEEK.start(&[]).await;
-    let (status, v) = node.chat_json(&DEEPSEEK.body(messages.clone(), 2)).await;
+    let (status, v) = node.answered(&DEEPSEEK.body(messages.clone(), 2)).await;
     assert_eq!(status, 200, "{v}");
     let on = prompt_tokens(&messages, None, options);
     let off = prompt_tokens(&messages, None, EncodeOptions::new(false));
-    assert_eq!(usage(&v, "prompt_tokens"), on.len() as u64);
+    assert_eq!(usage(&v, "input_tokens"), on.len() as u64);
     assert_ne!(on, off);
     // The BOS is the prompt's own text: one, at the start.
     let bos = DEEPSEEK
@@ -320,7 +319,7 @@ async fn every_prompt_thinks_at_the_default_effort() {
 
 /// A `length` ending says whether it can be continued exactly: the choice's
 /// `continuable` is the chat layer's verdict over the very tokens the engine generated,
-/// in thinking and chat mode, on both transports, and absent on any other ending.
+/// in thinking and chat mode, and absent on any other ending.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_length_ending_says_whether_it_can_be_continued_exactly() {
     let node = DEEPSEEK.start(&[]).await;
@@ -335,9 +334,9 @@ async fn a_length_ending_says_whether_it_can_be_continued_exactly() {
             if let Some(effort) = effort {
                 b["reasoning_effort"] = effort.into();
             }
-            let (status, v) = node.chat_json(&b).await;
+            let (status, v) = node.answered(&b).await;
             assert_eq!(status, 200, "{v}");
-            let choice = &v["choices"][0];
+            let choice = &v;
             if finish != FinishReason::Length {
                 assert!(choice.get("continuable").is_none(), "{v}");
                 continue;
@@ -347,15 +346,6 @@ async fn a_length_ending_says_whether_it_can_be_continued_exactly() {
                 choice["continuable"], expected,
                 "max {max} ({thinking}): {v}"
             );
-            b["stream"] = true.into();
-            let events = node.chat_stream(&b).await;
-            let finish_choice = events[..events.len() - 1]
-                .iter()
-                .map(|e| serde_json::from_str::<Value>(e).unwrap())
-                .filter_map(|c| c["choices"].get(0).cloned())
-                .find(|c| c["finish_reason"] == "length")
-                .expect("a finishing chunk");
-            assert_eq!(finish_choice["continuable"], expected, "max {max} streamed");
             checked += 1;
             continuable += usize::from(expected);
         }
@@ -401,7 +391,6 @@ async fn a_continuation_resumes_inside_the_final_message() {
         (
             {
                 let mut b = continued("", "Still reasoning", json!("reasoning_content"), None);
-                b.as_object_mut().unwrap().remove("add_generation_prompt");
                 b["messages"][1].as_object_mut().unwrap().remove("content");
                 b
             },
@@ -415,23 +404,19 @@ async fn a_continuation_resumes_inside_the_final_message() {
         let (tokens, finish) = direct_greedy(prompt, 6);
         let (expected, reason) = expected_output_in(&tokens, finish, *thinking, Some(field));
 
-        let (status, v) = node.chat_json(body).await;
+        let (status, v) = node.answered(body).await;
         assert_eq!(status, 200, "{body}: {v}");
-        let choice = &v["choices"][0];
-        assert_eq!(choice["finish_reason"], reason, "{body}");
-        let message = &choice["message"];
+        let choice = &v;
+        assert_eq!(choice["finish"], reason, "{body}");
+        let message = choice;
         assert_eq!(
             text_of(message, "reasoning_content"),
             expected.reasoning_content,
             "{body}"
         );
         assert_eq!(text_of(message, "content"), expected.content, "{body}");
-        assert_eq!(usage(&v, "prompt_tokens"), n_prompt as u64, "{body}");
-        assert_eq!(
-            usage(&v, "completion_tokens"),
-            tokens.len() as u64,
-            "{body}"
-        );
+        assert_eq!(usage(&v, "input_tokens"), n_prompt as u64, "{body}");
+        assert_eq!(usage(&v, "output_tokens"), tokens.len() as u64, "{body}");
         if finish == FinishReason::Length {
             assert_eq!(
                 choice["continuable"],
@@ -443,7 +428,7 @@ async fn a_continuation_resumes_inside_the_final_message() {
 }
 
 /// **An answer cut where the node says it continues, and continued, is the
-/// uninterrupted answer.** A greedy answer is cut by `max_completion_tokens` after each
+/// uninterrupted answer.** A greedy answer is cut by `max_output_tokens` after each
 /// of its tokens, in thinking and chat mode; wherever the node reports the cut
 /// continuable and the client's continuation (the answer so far, or the reasoning
 /// before any) encodes to the original prompt followed by exactly the tokens generated
@@ -464,9 +449,9 @@ async fn a_cut_answer_continues_into_the_uninterrupted_answer() {
             if let Some(effort) = effort {
                 first["reasoning_effort"] = effort.into();
             }
-            let (status, v) = node.chat_json(&first).await;
+            let (status, v) = node.answered(&first).await;
             assert_eq!(status, 200, "{v}");
-            let choice = &v["choices"][0];
+            let choice = &v;
             assert_eq!(
                 choice["continuable"],
                 chat_verdict(&tokens[..cut as usize], thinking, None),
@@ -475,7 +460,7 @@ async fn a_cut_answer_continues_into_the_uninterrupted_answer() {
             if choice["continuable"] != true {
                 continue;
             }
-            let message = &choice["message"];
+            let message = choice;
             let (reasoning, content) = (
                 text_of(message, "reasoning_content"),
                 text_of(message, "content"),
@@ -483,22 +468,22 @@ async fn a_cut_answer_continues_into_the_uninterrupted_answer() {
             let (wire_field, field) = field_for(&content);
             let mut next = continued(&content, &reasoning, wire_field, effort);
             next["messages"][0] = messages[0].clone();
-            next["max_completion_tokens"] = (MAX - cut).into();
+            next["max_output_tokens"] = (MAX - cut).into();
             let resumed = [&prompt[..], &tokens[..cut as usize]].concat();
             if continued_prompt_tokens(&next, thinking, field) != resumed {
                 continue;
             }
-            let (status, v) = node.chat_json(&next).await;
+            let (status, v) = node.answered(&next).await;
             assert_eq!(status, 200, "{v}");
-            assert_eq!(usage(&v, "prompt_tokens"), resumed.len() as u64);
+            assert_eq!(usage(&v, "input_tokens"), resumed.len() as u64);
             assert_eq!(
-                usage(&v, "completion_tokens"),
+                usage(&v, "output_tokens"),
                 (tokens.len() - cut as usize) as u64,
                 "cut at {cut}"
             );
             let (rest, _) =
                 expected_output_in(&tokens[cut as usize..], finish, thinking, Some(field));
-            let message = &v["choices"][0]["message"];
+            let message = &v;
             assert_eq!(
                 text_of(message, "reasoning_content"),
                 rest.reasoning_content
@@ -522,17 +507,13 @@ async fn a_cut_answer_continues_into_the_uninterrupted_answer() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_continuation_reuses_what_its_generation_cached() {
     let node = DEEPSEEK.start(&[]).await;
-    let cached = |v: &Value| {
-        v["usage"]["prompt_tokens_details"]["cached_tokens"]
-            .as_u64()
-            .unwrap()
-    };
+    let cached = |v: &Value| v["usage"]["cached_tokens"].as_u64().unwrap();
     let mut first = DEEPSEEK.user(&LONG_TEXT.repeat(3), 40);
     first["cache_key"] = key(7).into();
-    let (status, answered) = node.chat_json(&first).await;
+    let (status, answered) = node.answered(&first).await;
     assert_eq!(status, 200, "{answered}");
-    let original_prompt = usage(&answered, "prompt_tokens");
-    let message = &answered["choices"][0]["message"];
+    let original_prompt = usage(&answered, "input_tokens");
+    let message = &answered;
     let (reasoning, content) = (
         text_of(message, "reasoning_content"),
         text_of(message, "content"),
@@ -541,9 +522,9 @@ async fn a_continuation_reuses_what_its_generation_cached() {
     let mut next = continued(&content, &reasoning, field, None);
     next["messages"][0] = first["messages"][0].clone();
     next["cache_key"] = key(7).into();
-    let (status, resumed) = node.chat_json(&next).await;
+    let (status, resumed) = node.answered(&next).await;
     assert_eq!(status, 200, "{resumed}");
-    let prompt = usage(&resumed, "prompt_tokens");
+    let prompt = usage(&resumed, "input_tokens");
     assert!(prompt > original_prompt, "{prompt} vs {original_prompt}");
     // At least the original prompt's whole blocks.
     let floor = (original_prompt - 1) / 16 * 16;
@@ -554,7 +535,7 @@ async fn a_continuation_reuses_what_its_generation_cached() {
     );
 
     next["cache_key"] = key(8).into();
-    let (_, other) = node.chat_json(&next).await;
+    let (_, other) = node.answered(&next).await;
     assert_eq!(cached(&other), 0, "another key shares nothing");
 }
 
@@ -584,27 +565,25 @@ async fn a_length_ending_at_the_context_window_is_not_continuable() {
     let with_limit = |limit: Option<u32>| {
         let mut b = base.clone();
         match limit {
-            Some(m) => b["max_completion_tokens"] = m.into(),
+            Some(m) => b["max_output_tokens"] = m.into(),
             None => {
-                b.as_object_mut().unwrap().remove("max_completion_tokens");
+                b.as_object_mut().unwrap().remove("max_output_tokens");
             }
         }
         b
     };
     for limit in [None, Some(room), Some(100)] {
-        let (status, v) = node.chat_json(&with_limit(limit)).await;
+        let (status, v) = node.answered(&with_limit(limit)).await;
         assert_eq!(status, 200, "{v}");
-        let choice = &v["choices"][0];
-        assert_eq!(choice["finish_reason"], "length", "{limit:?}: {v}");
+        let choice = &v;
+        assert_eq!(choice["finish"], "length", "{limit:?}: {v}");
         assert_eq!(choice["continuable"], false, "{limit:?}: {v}");
 
         let mut next = base.clone();
-        next["messages"][1]["content"] = json!(format!(
-            "The answer so far{}",
-            text_of(&choice["message"], "content")
-        ));
-        next["max_completion_tokens"] = 4.into();
-        let (status, v) = node.chat_json(&next).await;
+        next["messages"][1]["content"] =
+            json!(format!("The answer so far{}", text_of(choice, "content")));
+        next["max_output_tokens"] = 4.into();
+        let (status, v) = node.answered(&next).await;
         assert_eq!(
             status, 400,
             "the continuation it did not offer is refused: {v}"
@@ -612,9 +591,9 @@ async fn a_length_ending_at_the_context_window_is_not_continuable() {
         assert_eq!(v["error"]["type"], "context_length_exceeded");
     }
     let (below, _) = direct_greedy(prompt, room - 2);
-    let (_, v) = node.chat_json(&with_limit(Some(room - 2))).await;
+    let (_, v) = node.answered(&with_limit(Some(room - 2))).await;
     assert_eq!(
-        v["choices"][0]["continuable"],
+        v["continuable"],
         chat_verdict(&below, true, Some("content")),
         "{v}"
     );
@@ -650,9 +629,9 @@ async fn a_tool_round_is_encoded_as_the_format_does() {
     let expected = prompt_tokens(&messages, Some(&tools()), deepseek_options(None).unwrap());
     let mut b = DEEPSEEK.body(messages, 4);
     b["tools"] = tools();
-    let (status, v) = node.chat_json(&b).await;
+    let (status, v) = node.answered(&b).await;
     assert_eq!(status, 200, "{v}");
-    assert_eq!(usage(&v, "prompt_tokens"), expected.len() as u64);
+    assert_eq!(usage(&v, "input_tokens"), expected.len() as u64);
     // The model's own call markup comes back as a tool call.
     let text = format!(
         "reason</think>summary\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n\
@@ -740,21 +719,19 @@ async fn declared_turn(
             declaring(b.clone(), prefix)
         }
     };
-    let (status, answer) = node.chat_json(&request).await;
+    let (status, answer) = node.answered(&request).await;
     assert_eq!(status, 200, "{answer}");
     if let Some(prefix) = request.get("cached_prefix") {
         let declared = prefix["cached_tokens"].as_u64().unwrap();
-        let cached = answer["usage"]["prompt_tokens_details"]["cached_tokens"]
-            .as_u64()
-            .unwrap();
+        let cached = answer["usage"]["cached_tokens"].as_u64().unwrap();
         assert!(cached >= declared, "{cached} cached, {declared} declared");
-        let (status, undeclared) = node.chat_json(&b).await;
+        let (status, undeclared) = node.answered(&b).await;
         assert_eq!(status, 200, "{undeclared}");
-        assert_eq!(answer["choices"], undeclared["choices"]);
+        assert_eq!(answer["output"], undeclared["output"]);
     }
     let anchor = Anchor {
         messages: sent.len(),
-        prompt_tokens: usage(&answer, "prompt_tokens"),
+        prompt_tokens: usage(&answer, "input_tokens"),
     };
     (answer, anchor)
 }
@@ -762,7 +739,7 @@ async fn declared_turn(
 /// The assistant message a client sends back for an answer: its reasoning and content
 /// as given out.
 fn returned(answer: &Value) -> Value {
-    let message = &answer["choices"][0]["message"];
+    let message = &answer;
     json!({
         "role": "assistant",
         "reasoning_content": text_of(message, "reasoning_content"),
@@ -854,7 +831,7 @@ async fn a_tool_conversation_declares_each_anchor() {
 async fn text_spelling_the_image_placeholder_is_refused() {
     let node = DEEPSEEK.start(&[]).await;
     let spelled = DEEPSEEK.user(&format!("look: {}", deepseek::IMAGE_PLACEHOLDER), 2);
-    let (status, v) = node.chat_json(&spelled).await;
+    let (status, v) = node.answered(&spelled).await;
     assert_invalid(status, &v, "image placeholder");
 }
 
@@ -874,17 +851,16 @@ async fn what_the_subset_or_the_format_does_not_have_is_refused() {
     ] {
         let mut b = DEEPSEEK.user("hi", 2);
         b[field] = value;
-        let (status, v) = node.chat_json(&b).await;
+        let (status, v) = node.answered(&b).await;
         assert_eq!(status, 400, "{field}: {v}");
     }
     let developer = DEEPSEEK.body(json!([{"role": "developer", "content": "hi"}]), 2);
-    let (status, v) = node.chat_json(&developer).await;
+    let (status, v) = node.answered(&developer).await;
     assert_eq!(status, 400, "{v}");
 
     let continuing = |messages: Value, field: Value| {
         let mut b = DEEPSEEK.body(messages, 2);
         b["continue_final_message"] = field;
-        b["add_generation_prompt"] = false.into();
         b
     };
     let system = json!({"role": "system", "content": "s"});
@@ -892,7 +868,7 @@ async fn what_the_subset_or_the_format_does_not_have_is_refused() {
     let thought = json!({"role": "assistant", "reasoning_content": "r"});
     let hi = json!({"role": "user", "content": "hi"});
     let (status, v) = node
-        .chat_json(&continuing(json!([hi, partial]), true.into()))
+        .answered(&continuing(json!([hi, partial]), true.into()))
         .await;
     assert_eq!(status, 200, "{v}");
     for messages in [
@@ -901,16 +877,16 @@ async fn what_the_subset_or_the_format_does_not_have_is_refused() {
         json!([hi, partial, partial]),
     ] {
         let (status, v) = node
-            .chat_json(&continuing(messages.clone(), true.into()))
+            .answered(&continuing(messages.clone(), true.into()))
             .await;
         assert_invalid(status, &v, "message before the continued one");
     }
     let mut off = continuing(json!([hi, thought]), "reasoning_content".into());
     off["reasoning_effort"] = "none".into();
-    let (status, v) = node.chat_json(&off).await;
+    let (status, v) = node.answered(&off).await;
     assert_invalid(status, &v, "cannot turn reasoning off");
     let (status, v) = node
-        .chat_json(&continuing(
+        .answered(&continuing(
             json!([hi, partial]),
             "reasoning_content".into(),
         ))
@@ -920,7 +896,7 @@ async fn what_the_subset_or_the_format_does_not_have_is_refused() {
         {"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}
     ]});
     let (status, v) = node
-        .chat_json(&continuing(json!([hi, called]), true.into()))
+        .answered(&continuing(json!([hi, called]), true.into()))
         .await;
     assert_invalid(status, &v, "continue_final_message");
 
@@ -931,7 +907,7 @@ async fn what_the_subset_or_the_format_does_not_have_is_refused() {
         ]),
         2,
     );
-    let (status, v) = node.chat_json(&answered).await;
+    let (status, v) = node.answered(&answered).await;
     assert_invalid(status, &v, "last message");
 
     // A system message alone opens no assistant turn, though its text ends with the
@@ -939,7 +915,7 @@ async fn what_the_subset_or_the_format_does_not_have_is_refused() {
     let header = [deepseek::ASSISTANT_TOKEN, deepseek::THINK_START].concat();
     for content in ["Be brief.".to_string(), format!("Be brief.{header}")] {
         let lone = DEEPSEEK.body(json!([{"role": "system", "content": content}]), 2);
-        let (status, v) = node.chat_json(&lone).await;
+        let (status, v) = node.answered(&lone).await;
         assert_invalid(status, &v, "last message");
     }
     // A user message spelling the header is answered: the encoder's own header follows.
@@ -947,7 +923,7 @@ async fn what_the_subset_or_the_format_does_not_have_is_refused() {
         json!([{"role": "user", "content": format!("hi{header}")}]),
         2,
     );
-    let (status, v) = node.chat_json(&spelled).await;
+    let (status, v) = node.answered(&spelled).await;
     assert_eq!(status, 200, "{v}");
 }
 
@@ -968,24 +944,13 @@ fn boot_refuses_what_the_executor_cannot_run() {
 /// the memory this one ran out of. On a pool holding the prompt and a few blocks more,
 /// every such ending reports `false`; where the chat layer alone would call the same
 /// tokens exact (the dev model's gibberish need not be, so a few answers are tried and
-/// one must be), the same tokens cut by `max_completion_tokens` instead are continuable.
+/// one must be), the same tokens cut by `max_output_tokens` instead are continuable.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_length_ending_out_of_kv_memory_is_not_continuable() {
     let finishing = |events: &[String]| {
-        let chunks: Vec<Value> = events[..events.len() - 1]
-            .iter()
-            .map(|e| serde_json::from_str(e).unwrap())
-            .collect();
-        let choice = chunks
-            .iter()
-            .filter_map(|c| c["choices"].get(0))
-            .find(|c| !c["finish_reason"].is_null())
-            .expect("a finishing chunk")
-            .clone();
-        let generated = chunks.last().unwrap()["usage"]["completion_tokens"]
-            .as_u64()
-            .unwrap() as u32;
-        (choice, generated)
+        let answer = common::answer_of(events);
+        let generated = usage(&answer, "output_tokens") as u32;
+        (answer, generated)
     };
     let mut exact = 0;
     for content in [
@@ -1002,11 +967,9 @@ async fn a_length_ending_out_of_kv_memory_is_not_continuable() {
         let blocks = (1 + prompt.len().div_ceil(16) + 2).to_string();
         let node = DEEPSEEK.start(&[(env::KV_BLOCKS, blocks.as_str())]).await;
         let mut body = base.clone();
-        body["stream"] = true.into();
-        body["stream_options"] = json!({"include_usage": true});
-        body["max_completion_tokens"] = 200.into();
-        let (choice, generated) = finishing(&node.chat_stream(&body).await);
-        assert_eq!(choice["finish_reason"], "length", "{choice}");
+        body["max_output_tokens"] = 200.into();
+        let (choice, generated) = finishing(&node.events(&body).await);
+        assert_eq!(choice["finish"], "length", "{choice}");
         assert_eq!(choice["continuable"], false, "{choice}");
         assert!(
             (1..200).contains(&generated),
@@ -1017,10 +980,10 @@ async fn a_length_ending_out_of_kv_memory_is_not_continuable() {
         if !chat_verdict(&tokens, true, Some("content")) {
             continue;
         }
-        body["max_completion_tokens"] = generated.into();
-        let (choice, cut) = finishing(&node.chat_stream(&body).await);
+        body["max_output_tokens"] = generated.into();
+        let (choice, cut) = finishing(&node.events(&body).await);
         assert_eq!(cut, generated);
-        assert_eq!(choice["finish_reason"], "length", "{choice}");
+        assert_eq!(choice["finish"], "length", "{choice}");
         assert_eq!(
             choice["continuable"], true,
             "the same tokens, cut by the limit: {choice}"

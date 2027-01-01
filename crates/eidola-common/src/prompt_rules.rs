@@ -32,8 +32,8 @@
 //! JSON (a replayed tool call's `arguments`) is read by the node's own decoder
 //! ([`crate::py_json`]).
 //!
-//! [`thinking`] is the same kind of rule for a request's thinking settings
-//! (`enable_thinking`, `reasoning_effort`): what each renders on a format, or
+//! [`thinking`] is the same kind of rule for a request's thinking setting
+//! (`reasoning_effort`): what it renders on a format, or
 //! the refusal of one that would not apply as sent. The node renders with its
 //! answer, and the property tests hold the two to each other as they do
 //! [`check`].
@@ -870,11 +870,9 @@ impl ReasoningEffort {
     }
 }
 
-/// A request's thinking settings, as the request type reads them.
+/// A request's thinking setting, as the request type reads them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Thinking {
-    /// `enable_thinking`.
-    pub enable_thinking: Option<bool>,
     /// `reasoning_effort`.
     pub reasoning_effort: Option<ReasoningEffort>,
     /// The final message's field a continuation extends, or `None` for a
@@ -882,14 +880,7 @@ pub struct Thinking {
     pub continuation: Option<ContinueField>,
 }
 
-impl Thinking {
-    /// Whether the request sets anything.
-    pub fn is_set(&self) -> bool {
-        self.enable_thinking.is_some() || self.reasoning_effort.is_some()
-    }
-}
-
-/// What a format renders for a request's thinking settings.
+/// What a format renders for a request's thinking setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Thinks {
     /// No reasoning: the prompt closes the think block.
@@ -906,8 +897,6 @@ impl Thinks {
     }
 }
 
-const THINKING_CONFLICT: &str =
-    "enable_thinking and reasoning_effort disagree: send one, or the two agreeing";
 const NO_THINKING_TO_CONTINUE: &str = "a continuation of the reasoning cannot turn reasoning off";
 
 /// The levels a format reasons at, lowest first, and its default: what its
@@ -962,14 +951,10 @@ fn level(format: PromptFormat, effort: ReasoningEffort) -> Option<&'static str> 
 /// format's default renders), the setting it renders otherwise, or the
 /// refusal of one that would not apply as sent.
 ///
-/// - `enable_thinking` `false`, or `reasoning_effort` `none`: no reasoning,
-///   on every format.
-/// - `enable_thinking` `true`: reasoning at the format's default level.
+/// - `reasoning_effort` `none`: no reasoning, on every format.
 /// - Any other level: reasoning at the level [`level`]'s table names.
 ///
-/// Refused: `enable_thinking` `false` beside a level other than `none`, or
-/// `true` beside `none` (one of the two would not apply), and turning
-/// reasoning off for a continuation of the reasoning. On MiMo-V2.6 a
+/// Refused: turning reasoning off for a continuation of the reasoning. On MiMo-V2.6 a
 /// continuation renders no setting (the prompt ends inside the final message,
 /// after the template's generation header). On DeepSeek-V4.1 the setting still
 /// picks the generation header the continued message follows (`<think>` or
@@ -978,33 +963,17 @@ fn level(format: PromptFormat, effort: ReasoningEffort) -> Option<&'static str> 
 /// with. On either, a setting is accepted only where it agrees with the field
 /// continued.
 pub fn thinking(format: PromptFormat, thinking: Thinking) -> Result<Option<Thinks>, Refusal> {
-    let effort_says = thinking
-        .reasoning_effort
-        .map(|e| e != ReasoningEffort::None);
-    if let (Some(enable), Some(effort)) = (thinking.enable_thinking, effort_says)
-        && enable != effort
-    {
-        return Err(Refusal::new("reasoning_effort", THINKING_CONFLICT));
-    }
-    let Some(on) = thinking.enable_thinking.or(effort_says) else {
+    let Some(effort) = thinking.reasoning_effort else {
         return Ok(None);
     };
+    let on = effort != ReasoningEffort::None;
     if !on && thinking.continuation == Some(ContinueField::ReasoningContent) {
-        let param = if thinking.enable_thinking.is_some() {
-            "enable_thinking"
-        } else {
-            "reasoning_effort"
-        };
-        return Err(Refusal::new(param, NO_THINKING_TO_CONTINUE));
+        return Err(Refusal::new("reasoning_effort", NO_THINKING_TO_CONTINUE));
     }
     if !on {
         return Ok(Some(Thinks::Off));
     }
-    let level = match thinking.reasoning_effort {
-        Some(effort) => level(format, effort),
-        None => levels(format).1,
-    };
-    Ok(Some(Thinks::On(level)))
+    Ok(Some(Thinks::On(level(format, effort))))
 }
 
 /// What `format` renders with no thinking setting.
@@ -1313,11 +1282,10 @@ mod tests {
     fn thinking_settings_render_at_the_nearest_level_at_or_above() {
         use PromptFormat::*;
         use ReasoningEffort as E;
-        let t = |format, enable_thinking, reasoning_effort| {
+        let t = |format, reasoning_effort| {
             thinking(
                 format,
                 Thinking {
-                    enable_thinking,
                     reasoning_effort,
                     continuation: None,
                 },
@@ -1325,28 +1293,19 @@ mod tests {
         };
         let on = |level| Ok(Some(Thinks::On(level)));
         for format in PromptFormat::ALL {
-            assert_eq!(t(format, None, None), Ok(None), "{format:?}");
-            assert_eq!(t(format, Some(false), None), Ok(Some(Thinks::Off)));
-            assert_eq!(t(format, None, Some(E::None)), Ok(Some(Thinks::Off)));
-            assert_eq!(t(format, Some(false), Some(E::None)), Ok(Some(Thinks::Off)));
-            assert!(t(format, Some(true), Some(E::None)).is_err());
-            assert!(t(format, Some(false), Some(E::Low)).is_err());
-            assert_eq!(
-                t(format, Some(true), None),
-                Ok(Some(Thinks::On(levels(format).1)))
-            );
+            assert_eq!(t(format, None), Ok(None), "{format:?}");
+            assert_eq!(t(format, Some(E::None)), Ok(Some(Thinks::Off)));
         }
-        assert_eq!(t(Qwen38, None, Some(E::Minimal)), on(Some("low")));
-        assert_eq!(t(Qwen38, Some(true), Some(E::Medium)), on(Some("medium")));
-        assert_eq!(t(Qwen38, None, Some(E::High)), on(Some("xhigh")));
-        assert_eq!(t(Qwen4, None, Some(E::Medium)), on(Some("high")));
-        assert_eq!(t(Qwen4, None, Some(E::Xhigh)), on(Some("xhigh")));
-        assert_eq!(t(DeepSeekV41, None, Some(E::Xhigh)), on(Some("high")));
-        assert_eq!(t(DeepSeekV41, None, Some(E::Minimal)), on(Some("low")));
-        assert_eq!(t(Qwen35, None, Some(E::Low)), on(None));
-        assert_eq!(t(Qwen35, Some(true), None), on(None));
-        assert_eq!(t(Qwen35, Some(true), Some(E::Medium)), on(None));
-        assert_eq!(t(MimoV26, None, Some(E::Xhigh)), on(None));
+        assert_eq!(t(Qwen38, Some(E::Minimal)), on(Some("low")));
+        assert_eq!(t(Qwen38, Some(E::Medium)), on(Some("medium")));
+        assert_eq!(t(Qwen38, Some(E::High)), on(Some("xhigh")));
+        assert_eq!(t(Qwen4, Some(E::Medium)), on(Some("high")));
+        assert_eq!(t(Qwen4, Some(E::Xhigh)), on(Some("xhigh")));
+        assert_eq!(t(DeepSeekV41, Some(E::Xhigh)), on(Some("high")));
+        assert_eq!(t(DeepSeekV41, Some(E::Minimal)), on(Some("low")));
+        assert_eq!(t(Qwen35, Some(E::Low)), on(None));
+        assert_eq!(t(Qwen35, Some(E::Medium)), on(None));
+        assert_eq!(t(MimoV26, Some(E::Xhigh)), on(None));
         assert_eq!(default_thinking(Qwen35), Thinks::Off);
         assert_eq!(default_thinking(Qwen4), Thinks::On(Some("high")));
     }
@@ -1354,11 +1313,10 @@ mod tests {
     #[test]
     fn a_continuation_of_the_reasoning_keeps_it_on() {
         for format in [PromptFormat::MimoV26, PromptFormat::DeepSeekV41] {
-            let t = |enable_thinking, reasoning_effort, continuation| {
+            let t = |reasoning_effort, continuation| {
                 thinking(
                     format,
                     Thinking {
-                        enable_thinking,
                         reasoning_effort,
                         continuation,
                     },
@@ -1366,11 +1324,11 @@ mod tests {
                 .is_ok()
             };
             let reasoning = Some(ContinueField::ReasoningContent);
-            assert!(!t(Some(false), None, reasoning), "{format:?}");
-            assert!(!t(None, Some(ReasoningEffort::None), reasoning));
-            assert!(t(None, Some(ReasoningEffort::Low), reasoning));
-            assert!(t(None, None, reasoning));
-            assert!(t(Some(false), None, Some(ContinueField::Content)));
+            let none = Some(ReasoningEffort::None);
+            assert!(!t(none, reasoning), "{format:?}");
+            assert!(t(Some(ReasoningEffort::Low), reasoning));
+            assert!(t(None, reasoning));
+            assert!(t(none, Some(ContinueField::Content)));
         }
     }
 

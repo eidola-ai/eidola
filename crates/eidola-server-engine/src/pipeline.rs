@@ -51,8 +51,8 @@ use eidola_engine_chat::{
     Prompt, StopCause, Tokenizer, ToolSchemas,
 };
 
-use crate::api::ValidRequest;
 use crate::error::ApiError;
+use crate::items::ValidRequest;
 use crate::model::{Codec, LoadedModel, TextPrompt};
 
 /// How a response's tokens are read, by the tokenizer that encoded its prompt.
@@ -109,7 +109,7 @@ pub struct Prepared {
     /// The request's stop sequences, for every decoding.
     pub stop: Vec<String>,
     /// The completion limit is the room left in the context window rather than the
-    /// request's own `max_completion_tokens` or the node's `MAX_COMPLETION_TOKENS`: an
+    /// request's own `max_output_tokens` or the node's `MAX_COMPLETION_TOKENS`: an
     /// ending there leaves no room for a continuation's prompt, so it is never reported
     /// continuable.
     pub window_bound: bool,
@@ -152,7 +152,6 @@ pub fn check_format(model: &LoadedModel, req: &ValidRequest) -> Result<(), ApiEr
 
 fn thinking_of(req: &ValidRequest) -> Thinking {
     Thinking {
-        enable_thinking: req.enable_thinking,
         reasoning_effort: req.reasoning_effort,
         continuation: req.continuation,
     }
@@ -175,7 +174,7 @@ pub fn prepare_checked(
         messages,
         tools,
         parse_tools,
-        max_completion_tokens,
+        max_output_tokens,
         temperature,
         top_p,
         top_k,
@@ -261,7 +260,7 @@ pub fn prepare_checked(
     }
     let room = max_model_len - prompt_tokens;
     // A request asking for more than a node generates, or for no limit, is given that.
-    let limit = max_completion_tokens
+    let limit = max_output_tokens
         .unwrap_or(MAX_COMPLETION_TOKENS)
         .min(MAX_COMPLETION_TOKENS);
     let max_tokens = limit.min(room);
@@ -569,7 +568,6 @@ pub fn render_answer(
 ) -> Result<RenderedAnswer, ApiError> {
     let invalid = |e: eidola_engine_chat::ChatError| ApiError::invalid(e.to_string());
     let thinking = Thinking {
-        enable_thinking: None,
         reasoning_effort,
         continuation: None,
     };

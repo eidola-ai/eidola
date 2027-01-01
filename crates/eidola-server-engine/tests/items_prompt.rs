@@ -1,12 +1,11 @@
 //! A conversation is the same prompt as items as it is as chat messages, token for
 //! token, in every format: every conversation of the formats' fixtures, and generated
-//! ones. What items cannot say is counted by name ([`Unsayable`]).
+//! ones, given to the prompt's renderer as they are and as the items request that says
+//! the same. What items cannot say is counted by name ([`Unsayable`]).
 //!
-//! The ids the chat route renders some of them to are frozen in `fixtures/items/`, which
-//! the items route is held to by itself. `EIDOLA_WRITE_ITEM_FIXTURES=1` writes them again.
+//! The ids some of them render to as messages are frozen in `fixtures/items/`, which the
+//! items are held to by themselves. `EIDOLA_WRITE_ITEM_FIXTURES=1` writes them again.
 
-#[path = "support/chat_requests.rs"]
-mod chat_requests;
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,237 +13,28 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use common::as_items::{Unsayable, given, items_request, strings_for_arguments};
+use common::conversations::{self, put_right};
 use common::{DEEPSEEK, DevModel, MIMO, QWEN, QWEN4, QWEN35};
-use eidola_common::chat_request::ReasoningEffort;
+use eidola_common::engine_protocol::ContinueField;
 use eidola_common::items::TokenLengths;
 use eidola_common::pricing::{Prompt, PromptTier, TokenPricing, TokenRates};
-use eidola_common::prompt_rules::{self, PromptFormat, Thinking};
+use eidola_common::prompt_rules::{self, PromptFormat, ReasoningEffort, Thinking, Thinks};
 use eidola_common::{SAFE_COST_FACTOR_DEN, SAFE_COST_FACTOR_NUM};
 use eidola_engine::secret::SaltDeriver;
 use eidola_engine_chat::json::{self as chat_json, Json};
+use eidola_server_engine::items::{self, ValidRequest};
 use eidola_server_engine::model::LoadedModel;
-use eidola_server_engine::{api, items, pipeline};
+use eidola_server_engine::pipeline;
 use proptest::strategy::{Strategy, ValueTree};
 use proptest::test_runner::TestRunner;
 use serde_json::{Value, json};
-
-/// What a chat request can say and items cannot.
-type Unsayable = &'static str;
-
-const NAMESPACE_OBJECT: Unsayable = "a call whose namespace is an object";
-const NAMESPACE_SCALAR: Unsayable = "a call whose namespace is a number";
-const ARGUMENTS: Unsayable = "a call whose arguments are not a string";
-const NO_CALL_ID: Unsayable = "a call without an id";
-const NO_ANSWERED_CALL: Unsayable = "a tool message that names no call";
-const NO_CONTENT: Unsayable = "a system, user or tool message without content";
-const OTHERS_REASONING: Unsayable = "reasoning on a message that is not the assistant's";
-const OTHERS_CALLS: Unsayable = "calls on a message that is not the assistant's";
-const TOOL_ORDER: Unsayable = "a tool whose `function` does not come last, after its `type`";
-const TWO_SETTINGS: Unsayable = "`enable_thinking` and a `reasoning_effort` that disagree";
-const CONTINUED_PARTS: Unsayable = "a continued message whose content is a list of parts";
-
-fn object(members: Vec<(&str, Json)>) -> Json {
-    let members = members.into_iter();
-    Json::Object(
-        members
-            .map(|(name, value)| (name.to_string(), value))
-            .collect(),
-    )
-}
-
-fn string(text: &str) -> Json {
-    Json::Str(text.to_string())
-}
-
-/// A member, where it is given and not `null`.
-fn given<'a>(object: &'a Json, name: &str) -> Option<&'a Json> {
-    object.get(name).filter(|value| **value != Json::Null)
-}
-
-/// Chat messages as items that group back into them, the last left open where the
-/// request continues it. `null` content is the empty text where a boundary must be
-/// written out.
-fn input(messages: &[Json], continues: Option<&str>) -> Result<Vec<Json>, Unsayable> {
-    let mut items = Vec::new();
-    let mut after_calls = false;
-    for (m, message) in messages.iter().enumerate() {
-        let role = message.get("role").and_then(Json::as_str).unwrap();
-        let continued = continues.filter(|_| m + 1 == messages.len());
-        let content = given(message, "content");
-        let reasoning = given(message, "reasoning_content");
-        let calls = given(message, "tool_calls")
-            .and_then(Json::as_array)
-            .unwrap_or_default();
-        if role != "assistant" {
-            if reasoning.is_some() {
-                return Err(OTHERS_REASONING);
-            }
-            if !calls.is_empty() {
-                return Err(OTHERS_CALLS);
-            }
-            let content = content.ok_or(NO_CONTENT)?.clone();
-            items.push(if role == "tool" {
-                let call = given(message, "tool_call_id").ok_or(NO_ANSWERED_CALL)?;
-                object(vec![
-                    ("type", string("function_call_output")),
-                    ("call_id", call.clone()),
-                    ("output", content),
-                ])
-            } else {
-                object(vec![
-                    ("type", string("message")),
-                    ("role", string(role)),
-                    ("content", content),
-                ])
-            });
-            after_calls = false;
-            continue;
-        }
-        if let Some(reasoning) = reasoning {
-            let mut item = vec![
-                ("type", string("reasoning")),
-                ("content", reasoning.clone()),
-            ];
-            if continued == Some("reasoning_content") {
-                item.push(("status", string("incomplete")));
-                items.push(object(item));
-                break;
-            }
-            items.push(object(item));
-        }
-        let boundary = calls.is_empty() || (after_calls && reasoning.is_none());
-        if content.is_some() || boundary {
-            let mut item = vec![
-                ("type", string("message")),
-                ("role", string("assistant")),
-                ("content", content.cloned().unwrap_or(string(""))),
-            ];
-            if calls.is_empty() {
-                item.push(("phase", string("final_answer")));
-            }
-            if continued.is_some() {
-                if matches!(content, Some(Json::Array(_))) {
-                    return Err(CONTINUED_PARTS);
-                }
-                item.push(("status", string("incomplete")));
-            }
-            items.push(object(item));
-        }
-        for call in calls {
-            let function = call.get("function").unwrap();
-            let arguments = function
-                .get("arguments")
-                .filter(|a| matches!(a, Json::Str(_)));
-            let mut item = vec![
-                ("type", string("function_call")),
-                ("call_id", given(call, "id").ok_or(NO_CALL_ID)?.clone()),
-                ("name", function.get("name").unwrap().clone()),
-                ("arguments", arguments.ok_or(ARGUMENTS)?.clone()),
-            ];
-            match given(call, "namespace") {
-                Some(Json::Object(_)) => return Err(NAMESPACE_OBJECT),
-                Some(Json::Str(namespace)) => item.push(("namespace", string(namespace))),
-                Some(_) => return Err(NAMESPACE_SCALAR),
-                None => {}
-            }
-            items.push(object(item));
-        }
-        after_calls = !calls.is_empty();
-    }
-    Ok(items)
-}
-
-/// A chat format's tool as a flat one, its members in the order they came in.
-fn flat_tool(tool: &Json) -> Result<Json, Unsayable> {
-    let members = tool.as_object().unwrap();
-    let order: Vec<&str> = members.iter().map(|(name, _)| name.as_str()).collect();
-    if !matches!(
-        order[..],
-        ["type", "function"] | ["type", "namespace", "function"]
-    ) {
-        return Err(TOOL_ORDER);
-    }
-    let mut flat = vec![members[0].clone()];
-    flat.extend(
-        tool.get("function")
-            .unwrap()
-            .as_object()
-            .unwrap()
-            .iter()
-            .cloned(),
-    );
-    flat.extend(members[1..members.len() - 1].iter().cloned());
-    Ok(Json::Object(flat))
-}
-
-/// The items request that asks what the chat request `body` asks, one the chat route
-/// takes, of a model of `format`.
-fn items_request(format: PromptFormat, body: &str) -> Result<String, Unsayable> {
-    let chat = chat_json::parse(body).unwrap();
-    let continues = match given(&chat, "continue_final_message") {
-        None | Some(Json::Bool(false)) => None,
-        Some(Json::Bool(true)) => Some("content"),
-        Some(field) => field.as_str(),
-    };
-    let messages = chat.get("messages").and_then(Json::as_array).unwrap();
-    let mut request = vec![
-        ("model", chat.get("model").unwrap().clone()),
-        ("input", Json::Array(input(messages, continues)?)),
-    ];
-    if let Some(tools) = given(&chat, "tools") {
-        let tools = tools.as_array().unwrap().iter().map(flat_tool);
-        request.push(("tools", Json::Array(tools.collect::<Result<_, _>>()?)));
-    }
-    for name in ["tool_choice", "stop"] {
-        if let Some(value) = given(&chat, name) {
-            request.push((name, value.clone()));
-        }
-    }
-    let thinking = |enable_thinking, reasoning_effort| {
-        let setting = Thinking {
-            enable_thinking,
-            reasoning_effort,
-            continuation: None,
-        };
-        prompt_rules::thinking(format, setting).unwrap()
-    };
-    let enable = match given(&chat, "enable_thinking") {
-        Some(Json::Bool(enable)) => Some(*enable),
-        _ => None,
-    };
-    let effort = given(&chat, "reasoning_effort").and_then(Json::as_str);
-    if let (Some(effort), Some(enable)) = (effort, enable)
-        && (effort != "none") != enable
-    {
-        return Err(TWO_SETTINGS);
-    }
-    let effort = match (effort, enable) {
-        (Some(effort), _) => Some(effort.to_string()),
-        (None, Some(false)) => Some("none".to_string()),
-        // On, at the format's own level.
-        (None, Some(true)) => {
-            let on = ReasoningEffort::ALL
-                .into_iter()
-                .find(|effort| thinking(None, Some(*effort)) == thinking(Some(true), None));
-            Some(
-                on.expect("an effort that is the format's own")
-                    .as_str()
-                    .to_string(),
-            )
-        }
-        (None, None) => None,
-    };
-    if let Some(effort) = effort {
-        request.push(("reasoning_effort", string(&effort)));
-    }
-    Ok(chat_json::dumps_default(&object(request)))
-}
 
 /// What `request` renders to, or how it is refused.
 fn rendered(
     model: &LoadedModel,
     salts: &SaltDeriver,
-    request: Result<api::ValidRequest, eidola_server_engine::error::ApiError>,
+    request: Result<ValidRequest, eidola_server_engine::error::ApiError>,
 ) -> Result<(Vec<u32>, Vec<std::ops::Range<u32>>), String> {
     request
         .and_then(|request| pipeline::prepare(model, salts, 1 << 24, 1, request))
@@ -252,7 +42,66 @@ fn rendered(
         .map_err(|e| format!("{e:?}"))
 }
 
-/// The conversations of `format`'s fixtures as chat request bodies, arguments written as
+/// The request that is the conversation `body` asks about, its messages given to the
+/// renderer as they are.
+fn as_messages(body: &str) -> ValidRequest {
+    let asked = chat_json::parse(body).unwrap();
+    let text = |name: &str| given(&asked, name).and_then(Json::as_str);
+    let tools = given(&asked, "tools").filter(|_| text("tool_choice") != Some("none"));
+    let stop = given(&asked, "stop").and_then(Json::as_array);
+    ValidRequest {
+        messages: asked.get("messages").unwrap().clone(),
+        parse_tools: tools
+            .and_then(Json::as_array)
+            .is_some_and(|tools| !tools.is_empty()),
+        tools: tools.cloned(),
+        max_output_tokens: None,
+        temperature: None,
+        top_p: None,
+        top_k: None,
+        min_p: None,
+        seed: None,
+        stop: stop
+            .unwrap_or_default()
+            .iter()
+            .map(|stop| stop.as_str().unwrap().to_string())
+            .collect(),
+        cache_key: None,
+        continuation: match given(&asked, "continue_final_message") {
+            None | Some(Json::Bool(false)) => None,
+            Some(Json::Str(field)) if field == "reasoning_content" => {
+                Some(ContinueField::ReasoningContent)
+            }
+            Some(_) => Some(ContinueField::Content),
+        },
+        cached_prefix: None,
+        reasoning_effort: text("reasoning_effort")
+            .map(|effort| ReasoningEffort::parse(effort).unwrap()),
+        turns: Vec::new(),
+    }
+}
+
+/// An effort that is `format`'s own level, which its template reasons at where it is
+/// told only to reason.
+fn own_effort(format: PromptFormat) -> ReasoningEffort {
+    let rendered = |effort| {
+        let setting = Thinking {
+            reasoning_effort: Some(effort),
+            continuation: None,
+        };
+        prompt_rules::thinking(format, setting).unwrap().unwrap()
+    };
+    let own = match prompt_rules::default_thinking(format) {
+        Thinks::Off => Thinks::On(None),
+        own => own,
+    };
+    ReasoningEffort::ALL
+        .into_iter()
+        .find(|effort| rendered(*effort) == own)
+        .expect("an effort that is the format's own")
+}
+
+/// The conversations of `format`'s fixtures as their templates take them, arguments written as
 /// the strings a client sends, each once.
 fn fixture_bodies(format: PromptFormat) -> Vec<(String, String)> {
     let (dir, file) = match format {
@@ -274,36 +123,33 @@ fn fixture_bodies(format: PromptFormat) -> Vec<(String, String)> {
         };
         strings_for_arguments(&mut messages);
         let mut request = vec![
-            ("model", string("m")),
-            ("stream", Json::Bool(true)),
-            (
-                "stream_options",
-                object(vec![("include_usage", Json::Bool(true))]),
-            ),
-            ("messages", messages),
+            ("model".to_string(), Json::Str("m".into())),
+            ("messages".to_string(), messages),
         ];
         let Ok(tools) = case["tools"].as_str().map(chat_json::parse).transpose() else {
             continue;
         };
-        request.extend(tools.map(|tools| ("tools", tools)));
+        request.extend(tools.map(|tools| ("tools".to_string(), tools)));
+        let mut set = |name: &str, value: &str| {
+            request.push((name.to_string(), Json::Str(value.to_string())));
+        };
         let enable = case["enable_thinking"]
             .as_bool()
             .or(case["thinking"].as_bool());
-        request.extend(enable.map(|on| ("enable_thinking", Json::Bool(on))));
-        // The references ignore the effort with thinking off; the routes refuse the two.
-        if let Some(effort) = case["reasoning_effort"]
-            .as_str()
-            .filter(|_| enable != Some(false))
-        {
-            request.push(("reasoning_effort", string(effort)));
+        // The references ignore the effort with thinking off.
+        match (case["reasoning_effort"].as_str(), enable) {
+            (_, Some(false)) => set("reasoning_effort", "none"),
+            (Some(effort), _) => set("reasoning_effort", effort),
+            (None, Some(true)) => set("reasoning_effort", own_effort(format).as_str()),
+            (None, None) => {}
         }
         if let Some(field) = case["continue_final_message"].as_str() {
-            request.push(("continue_final_message", string(field)));
+            set("continue_final_message", field);
         }
         if case["continue_final_message"] == json!(true) {
-            request.push(("continue_final_message", Json::Bool(true)));
+            request.push(("continue_final_message".to_string(), Json::Bool(true)));
         }
-        let body = chat_json::dumps_default(&object(request));
+        let body = chat_json::dumps_default(&Json::Object(request));
         bodies
             .entry(body)
             .or_insert_with(|| case["name"].as_str().unwrap().to_string());
@@ -314,139 +160,24 @@ fn fixture_bodies(format: PromptFormat) -> Vec<(String, String)> {
         .collect()
 }
 
-fn strings_for_arguments(messages: &mut Json) {
-    let Json::Array(messages) = messages else {
-        return;
-    };
-    for message in messages {
-        let Json::Object(members) = message else {
-            continue;
-        };
-        let calls = members.iter_mut().find(|(name, _)| name == "tool_calls");
-        let Some((_, Json::Array(calls))) = calls else {
-            continue;
-        };
-        for call in calls {
-            let Json::Object(call) = call else {
-                continue;
-            };
-            let function = call.iter_mut().find(|(name, _)| name == "function");
-            let Some((_, Json::Object(function))) = function else {
-                continue;
-            };
-            for (name, value) in function {
-                if name == "arguments" && matches!(value, Json::Object(_)) {
-                    *value = Json::Str(chat_json::dumps_default(value));
-                }
-            }
-        }
-    }
-}
-
-/// `body` with what most often keeps a generated one from being items put right: calls
-/// answered by id, a tool's `function` last, reasoning and calls on the assistant's messages alone, and content
-/// where there is none. What is left unsayable or refused is left.
-fn put_right(body: &str) -> String {
-    let mut request = chat_json::parse(body).unwrap();
-    let Json::Object(members) = &mut request else {
-        unreachable!("a request is an object");
-    };
-    for (name, value) in members.iter_mut() {
-        if let ("messages", Json::Array(messages)) = (name.as_str(), &mut *value) {
-            messages.iter_mut().for_each(put_message_right);
-        }
-        if let ("tools", Json::Array(tools)) = (name.as_str(), value) {
-            tools.retain(|tool| tool.get("type").is_some());
-            for tool in tools {
-                if let Json::Object(members) = tool {
-                    members.sort_by_key(|(name, _)| {
-                        ["type", "namespace", "function"]
-                            .iter()
-                            .position(|held| held == name)
-                    });
-                }
-            }
-        }
-    }
-    chat_json::dumps_default(&request)
-}
-
-fn put_message_right(message: &mut Json) {
-    let role = message
-        .get("role")
-        .and_then(Json::as_str)
-        .unwrap()
-        .to_string();
-    let content = given(message, "content").is_some();
-    let answers = given(message, "tool_call_id").is_some();
-    let Json::Object(members) = message else {
-        unreachable!("a message is an object");
-    };
-    members.retain(|(name, _)| name != "name");
-    if role != "assistant" {
-        members.retain(|(name, _)| !matches!(name.as_str(), "reasoning_content" | "tool_calls"));
-        if !content {
-            members.retain(|(name, _)| name != "content");
-            members.push(("content".to_string(), string("q")));
-        }
-        if role == "tool" && !answers {
-            members.push(("tool_call_id".to_string(), string("c1")));
-        }
-    }
-    for (name, calls) in members {
-        let ("tool_calls", Json::Array(calls)) = (name.as_str(), calls) else {
-            continue;
-        };
-        calls.retain(|call| matches!(call.get("function"), Some(Json::Object(_))));
-        for call in calls {
-            let Json::Object(call) = call else {
-                continue;
-            };
-            call.retain(|(name, _)| matches!(name.as_str(), "function" | "type" | "namespace"));
-            call.push(("id".to_string(), string("c1")));
-            for (name, function) in call {
-                if let ("function", Json::Object(function)) = (name.as_str(), function) {
-                    function.retain(|(name, value)| {
-                        name == "name" || (name == "arguments" && matches!(value, Json::Str(_)))
-                    });
-                    if !function.iter().any(|(name, _)| name == "arguments") {
-                        function.push(("arguments".to_string(), string("{}")));
-                    }
-                }
-            }
-        }
-    }
-}
-
 #[derive(Debug, Default)]
 struct Tally {
     same: usize,
     refused_alike: usize,
-    /// What the chat route's own request type refuses.
-    not_chat: BTreeMap<String, usize>,
     unsayable: BTreeMap<Unsayable, usize>,
     differ: Vec<String>,
 }
 
-/// Compares the two routes' prompts for a chat request, and returns the items request
-/// and ids where both render it.
+/// Compares a conversation's prompt as messages with its prompt as items, and returns
+/// the items request and ids where both render it.
 fn compare(
     model: &LoadedModel,
     salts: &SaltDeriver,
     body: &str,
     tally: &mut Tally,
 ) -> Option<(String, Vec<u32>)> {
-    let chat = match api::parse_request(body.as_bytes(), "m") {
-        Ok(chat) => chat,
-        Err(e) => {
-            let why = format!("{e:?}");
-            let why = why.split(" at line ").next().unwrap().to_string();
-            *tally.not_chat.entry(why).or_default() += 1;
-            return None;
-        }
-    };
-    let chat = rendered(model, salts, Ok(chat));
-    let request = match items_request(model.codec().format(), body) {
+    let messages = rendered(model, salts, Ok(as_messages(body)));
+    let request = match items_request(body) {
         Ok(request) => request,
         Err(what) => {
             *tally.unsayable.entry(what).or_default() += 1;
@@ -454,20 +185,15 @@ fn compare(
         }
     };
     let parsed = items::parse_request(request.as_bytes(), "m").map(|(request, _)| request);
-    match (chat, rendered(model, salts, parsed)) {
-        (Ok(chat), Ok(items)) if chat == items => {
+    match (messages, rendered(model, salts, parsed)) {
+        (Ok(messages), Ok(items)) if messages == items => {
             tally.same += 1;
-            return Some((request, chat.0));
+            return Some((request, messages.0));
         }
-        // One setting turns thinking off where chat has two.
-        (Err(chat), Err(items))
-            if chat.replace("enable_thinking: ", "reasoning_effort: ") == items =>
-        {
-            tally.refused_alike += 1;
-        }
-        (chat, items) => tally.differ.push(format!(
-            "{body}\n{request}\nchat:  {}\nitems: {}",
-            describe(&chat),
+        (Err(messages), Err(items)) if messages == items => tally.refused_alike += 1,
+        (messages, items) => tally.differ.push(format!(
+            "{body}\n{request}\nmessages: {}\nitems: {}",
+            describe(&messages),
             describe(&items)
         )),
     }
@@ -533,7 +259,7 @@ fn holds(dev: &DevModel) {
     ] {
         let (mut generated, mut sayable) = (Tally::default(), Tally::default());
         for case in 0..cases {
-            let body = chat_requests::request()
+            let body = conversations::request()
                 .new_tree(&mut runner)
                 .unwrap()
                 .current();
@@ -640,7 +366,7 @@ fn empty_content_is_no_content() {
                             after.clone(),
                         ]
                         .concat();
-                        let mut body = json!({"model": "m", "stream": true, "stream_options": {"include_usage": true}, "messages": messages});
+                        let mut body = json!({"model": "m", "messages": messages});
                         if tools {
                             body["tools"] =
                                 json!([{"type": "function", "function": {"name": "f"}}]);
@@ -648,11 +374,7 @@ fn empty_content_is_no_content() {
                         if let Some(effort) = effort {
                             body["reasoning_effort"] = json!(effort);
                         }
-                        rendered(
-                            &model,
-                            &salts,
-                            api::parse_request(body.to_string().as_bytes(), "m"),
-                        )
+                        rendered(&model, &salts, Ok(as_messages(&body.to_string())))
                     };
                     let (null, empty) = (prompt(Value::Null), prompt(json!("")));
                     rendered_alike += usize::from(null.is_ok());
@@ -791,10 +513,6 @@ fn pricings() -> [TokenPricing; 3] {
 /// The most tokens a format writes of its own where a request has tools.
 const TOOLS_PREAMBLE: u64 = 400;
 
-/// The most tokens a call costs as part of a chat message beyond what it does as an item:
-/// the 21 bytes more of its JSON, with a `namespace` of `null`.
-const CHAT_CALL_TOKENS: i64 = 14;
-
 /// Holds every price of `request` to what the node counted of it.
 fn priced(request: &eidola_common::items::Request, tokens: u64, name: &str) -> u64 {
     let chargeable = eidola_common::items::prompt_tokens(&request.input, request.tools.as_deref());
@@ -829,11 +547,7 @@ fn prices(dev: &DevModel) {
     let format = model.codec().format();
     let salts = SaltDeriver::new();
     let mut bodies = fixture_bodies(format);
-    let chat = |messages: Value| {
-        json!({"model": "m", "stream": true, "stream_options": {"include_usage": true},
-               "messages": messages})
-        .to_string()
-    };
+    let chat = |messages: Value| json!({"model": "m", "messages": messages}).to_string();
     let long = "a b".repeat(2000);
     bodies.push((
         "long".into(),
@@ -857,7 +571,6 @@ fn prices(dev: &DevModel) {
         ]));
         bodies.push((name.into(), turn));
     }
-    // The call that costs the most more as a chat message.
     bodies.push((
         "a bare call".into(),
         chat(json!([
@@ -869,7 +582,7 @@ fn prices(dev: &DevModel) {
     let same_every_run = bodies.len();
     let mut runner = TestRunner::default();
     for case in 0..1000 {
-        let body = chat_requests::request().new_tree(&mut runner).unwrap();
+        let body = conversations::request().new_tree(&mut runner).unwrap();
         bodies.push((format!("generated/{case}"), put_right(&body.current())));
     }
     let count = |request: &str| {
@@ -879,13 +592,8 @@ fn prices(dev: &DevModel) {
     let (mut counted, mut priced_every_run) = (0, 0);
     let mut found_denser = BTreeSet::new();
     let mut worst = (0i64, 0u64, String::new());
-    let mut against_chat = (i64::MAX, String::new());
     for (at, (case, body)) in bodies.into_iter().enumerate() {
-        let chat = api::parse_request(body.as_bytes(), "m");
-        if rendered(&model, &salts, chat).is_err() {
-            continue;
-        }
-        let Ok(request) = items_request(format, &body) else {
+        let Ok(request) = items_request(&body) else {
             continue;
         };
         let Ok(plain) = count(&request) else { continue };
@@ -944,30 +652,10 @@ fn prices(dev: &DevModel) {
             if under > worst.0 {
                 worst = (under, tokens, format!("{case}, {kind}"));
             }
-            if kind == "plain" {
-                let chat: Value = serde_json::from_str(&body).unwrap();
-                let as_chat = eidola_common::prompt_charge(
-                    chat["messages"].as_array().unwrap(),
-                    chat["tools"].as_array().map(Vec::as_slice),
-                );
-                let over = chargeable as i64 - as_chat.chargeable_prompt_tokens() as i64;
-                // The same conversation costs no less than it does as chat messages, but
-                // for what a call is written with there and not here.
-                let calls: usize = chat["messages"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|message| message["tool_calls"].as_array().map_or(0, Vec::len))
-                    .sum();
-                assert!(over >= -CHAT_CALL_TOKENS * calls as i64, "{name}: {over}");
-                if over < against_chat.0 {
-                    against_chat = (over, case.clone());
-                }
-            }
         }
     }
     eprintln!(
-        "{format:?}: {counted} priced, {} requests denser; most under {worst:?}; least against chat {against_chat:?}",
+        "{format:?}: {counted} priced, {} requests denser; most under {worst:?}",
         found_denser.len()
     );
     assert!(priced_every_run > 300, "{priced_every_run}");

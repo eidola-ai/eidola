@@ -8,6 +8,7 @@ mod common;
 use std::time::Duration;
 
 use common::*;
+use eidola_common::items::events::Event;
 use eidola_engine::engine::{CacheScope, Engine, FinishReason, Request, SchedulerConfig};
 use eidola_engine::kv::CachePolicy;
 use eidola_engine::sampling::SamplingParams;
@@ -17,8 +18,8 @@ use eidola_engine_chat::{
     ChatDelta, ChatInput, OutputConfig, OutputParser, PrefixedCallIds, StopCause,
 };
 use eidola_engine_cpu::mimo::{MimoCpuExecutor, MimoCpuExecutorConfig, MtpHidden};
-use eidola_server_engine::api::MAX_STOP_BYTES;
 use eidola_server_engine::config::env;
+use eidola_server_engine::items::MAX_STOP_BYTES;
 use eidola_server_engine::worker::Stats;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -169,9 +170,8 @@ fn continued(content: &str, reasoning: &str, field: Value) -> Value {
             {"role": "user", "content": LONG_TEXT},
             {"role": "assistant", "reasoning_content": reasoning, "content": content},
         ],
-        "max_completion_tokens": 6,
+        "max_output_tokens": 6,
         "temperature": 0.0,
-        "add_generation_prompt": false,
         "continue_final_message": field,
     })
 }
@@ -202,7 +202,7 @@ fn continued_prompt_tokens(body: &Value, field: &'static str) -> Vec<u32> {
 async fn gateway_token_is_required() {
     let node = TestNode::start(&[]).await;
     let body = request("hi", 4);
-    let url = format!("{}/v1/chat/completions", node.base);
+    let url = format!("{}/v1/responses", node.base);
     for auth in [
         None,
         Some("Bearer wrong"),
@@ -311,7 +311,7 @@ async fn info_reports_the_node_identity() {
 #[tokio::test(flavor = "multi_thread")]
 async fn weights_hash_mismatch_is_refused_before_admission() {
     let node = TestNode::start(&[]).await;
-    let url = format!("{}/v1/chat/completions", node.base);
+    let url = format!("{}/v1/responses", node.base);
     let mut other = weights_hash().to_string();
     other.replace_range(..1, if other.starts_with('0') { "1" } else { "0" });
     for body in [request("hi", 4).to_string(), "this is not json".to_string()] {
@@ -355,12 +355,7 @@ async fn weights_hash_mismatch_is_refused_before_admission() {
             "x-eidola-weights-sha256",
             weights_hash().to_ascii_uppercase(),
         )
-        .json(&{
-            let mut body = request("hi", 2);
-            body["stream"] = true.into();
-            body["stream_options"] = json!({"include_usage": true});
-            body
-        })
+        .json(&{ request("hi", 2) })
         .send()
         .await
         .unwrap();
@@ -381,7 +376,7 @@ async fn wrong_model_is_refused() {
     let node = TestNode::start(&[]).await;
     let mut body = request("hi", 4);
     body["model"] = "some-other-model".into();
-    let (status, v) = node.chat_json(&body).await;
+    let (status, v) = node.answered(&body).await;
     assert_eq!(status, 404);
     assert_eq!(v["error"]["type"], "model_not_found");
     assert_eq!(node.stats(), Stats::default());
@@ -396,7 +391,7 @@ async fn wrong_model_is_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn strict_schema_refuses_what_it_does_not_name() {
     let node = TestNode::start(&[]).await;
-    let base = request("hi", 4);
+    let base = asked(&request("hi", 4));
     let with = |k: &str, v: Value| {
         let mut b = base.clone();
         b[k] = v;
@@ -410,26 +405,25 @@ async fn strict_schema_refuses_what_it_does_not_name() {
         with("seed", json!(u64::MAX)),
         with("logprobs", true.into()),
         with("chat_template_kwargs", json!({"enable_thinking": false})),
+        with("messages", json!([{"role": "user", "content": "hi"}])),
         with(
-            "messages",
-            json!([{"role": "user", "content": "hi", "extra": 1}]),
+            "input",
+            json!([{"type": "message", "role": "user", "content": "hi", "extra": 1}]),
         ),
-        with("messages", json!([{"role": "developer", "content": "hi"}])),
-        with("messages", json!([])),
         with(
-            "messages",
-            json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:,"}}]}]),
+            "input",
+            json!([{"type": "message", "role": "developer", "content": "hi"}]),
         ),
-        with("stream_options", json!({"include_usage": true, "other": 1})),
-        // The node answers only a stream carrying its usage.
+        with("input", json!([])),
+        with(
+            "input",
+            json!([{"type": "message", "role": "user", "content": [
+                {"type": "input_image", "image_url": "data:,"}]}]),
+        ),
+        // The node answers only a stream, and is not asked for one.
         with("stream", false.into()),
-        with("stream_options", Value::Null),
-        with("stream_options", json!({"include_usage": false})),
         with("tool_choice", "required".into()),
-        with(
-            "tool_choice",
-            json!({"type": "function", "function": {"name": "f"}}),
-        ),
+        with("tool_choice", json!({"type": "function", "name": "f"})),
         with("stop", json!(["a", "b", "c", "d", "e"])),
         with("stop", "".into()),
         // One byte over the per-sequence cap, as one sequence or among four.
@@ -438,7 +432,7 @@ async fn strict_schema_refuses_what_it_does_not_name() {
             "stop",
             json!(["a", "b", "c", "é".repeat(MAX_STOP_BYTES / 2 + 1)]),
         ),
-        with("max_completion_tokens", 0.into()),
+        with("max_output_tokens", 0.into()),
         with("top_p", 0.0.into()),
         with("temperature", (-1.0).into()),
         with("cache_key", "too-short".into()),
@@ -451,32 +445,30 @@ async fn strict_schema_refuses_what_it_does_not_name() {
             b["best_of"] = 7.into();
             b
         },
-        // Continuations outside the rule: another field, a value of another type, a
-        // generation prompt asked for as well, one turned off with nothing continued,
-        // a final message that is not an assistant's, one that called tools, and a
-        // reasoning continued past an answer.
-        with("continue_final_message", "tool_calls".into()),
-        with("continue_final_message", 1.into()),
-        {
-            let mut b = continued("partial", "", json!(true));
-            b["add_generation_prompt"] = true.into();
-            b
-        },
-        with("add_generation_prompt", false.into()),
-        with("continue_final_message", true.into()),
-        {
-            let mut b = continued("partial", "", json!(true));
-            b["messages"][1]["tool_calls"] = json!([{"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}]);
-            b
-        },
-        continued("an answer", "thinking", json!("reasoning_content")),
+        // Continuations outside the rule: of a message that is not the assistant's, one
+        // that is not the last, one of a call.
         with(
-            "messages",
-            json!([{"role": "assistant", "content": "x", "reasoning": "vLLM's spelling"}]),
+            "input",
+            json!([{"type": "message", "role": "user", "content": "x", "status": "incomplete"}]),
+        ),
+        with(
+            "input",
+            json!([
+                {"type": "message", "role": "assistant", "content": "x", "status": "incomplete"},
+                {"type": "message", "role": "user", "content": "hi"},
+            ]),
+        ),
+        with(
+            "input",
+            json!([
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "function_call", "call_id": "c", "name": "f", "arguments": "{}",
+                 "status": "incomplete"},
+            ]),
         ),
     ];
     for body in &cases {
-        let (status, v) = node.chat_json(body).await;
+        let (status, v) = node.answered(body).await;
         assert_eq!(status, 400, "{body}: {v}");
         assert_eq!(v["error"]["type"], "invalid_request_error", "{body}");
     }
@@ -494,24 +486,22 @@ async fn strict_schema_refuses_what_it_does_not_name() {
         "model": MODEL_ID,
         "messages": [
             {"role": "system", "content": "be terse"},
-            {"role": "user", "content": [{"type": "text", "text": "hi"}], "name": "u"},
+            {"role": "user", "content": [{"type": "text", "text": "hi"}]},
         ],
-        "max_completion_tokens": 2,
+        "max_output_tokens": 2,
         "temperature": null,
         "top_p": null,
-        "stream": true,
-        "stream_options": {"include_usage": true},
         "stop": null,
         "cache_key": "A".repeat(43),
     });
-    let (status, v) = node.chat_json(&ok).await;
+    let (status, v) = node.answered(&ok).await;
     assert_eq!(status, 200, "{v}");
 
     // Four sequences of exactly the cap are accepted.
     let mut at_cap = request("hi", 2);
     at_cap["stop"] =
         json!(["\u{1}", "\u{2}", "\u{3}", "é"].map(|c: &str| c.repeat(MAX_STOP_BYTES / c.len())));
-    let (status, v) = node.chat_json(&at_cap).await;
+    let (status, v) = node.answered(&at_cap).await;
     assert_eq!(status, 200, "{v}");
 }
 
@@ -528,30 +518,23 @@ async fn the_answer_matches_the_engine_token_for_token() {
         let (tokens, finish) = direct_greedy(prompt, max);
         let (expected, reason) = expected_output(&tokens, finish);
 
-        let (status, v) = node.chat_json(&request(text, max)).await;
+        let (status, v) = node.answered(&request(text, max)).await;
         assert_eq!(status, 200, "{v}");
-        assert_eq!(v["object"], "chat.completion");
         assert_eq!(v["model"], MODEL_ID);
-        assert!(v["id"].as_str().unwrap().starts_with("chatcmpl-"));
-        assert!(v["created"].as_u64().unwrap() > 0);
-        let choice = &v["choices"][0];
-        assert_eq!(v["choices"].as_array().unwrap().len(), 1);
-        assert_eq!(choice["index"], 0);
-        assert_eq!(choice["finish_reason"], reason);
-        let message = &choice["message"];
-        assert_eq!(message["role"], "assistant");
+        assert!(!v["id"].as_str().unwrap().is_empty());
+        let choice = &v;
+        assert_eq!(choice["finish"], reason);
+        let message = choice;
         assert_eq!(
             text_of(message, "reasoning_content"),
             expected.reasoning_content
         );
         assert_eq!(text_of(message, "content"), expected.content);
-        assert!(message.get("tool_calls").is_none());
 
         let usage = &v["usage"];
-        assert_eq!(usage["prompt_tokens"], n_prompt);
-        assert_eq!(usage["completion_tokens"], tokens.len());
-        assert_eq!(usage["total_tokens"], n_prompt + tokens.len());
-        assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 0);
+        assert_eq!(usage["input_tokens"], n_prompt);
+        assert_eq!(usage["output_tokens"], tokens.len());
+        assert_eq!(usage["cached_tokens"], 0);
     }
     let s = node
         .wait_for(Duration::from_secs(5), |s| s.finished == 3)
@@ -577,7 +560,7 @@ async fn a_seeded_answer_is_the_engines_draw_and_continues_where_it_was_cut() {
         b["temperature"] = 1.0.into();
         b["top_p"] = 1.0.into();
         b["seed"] = seed.into();
-        b["max_completion_tokens"] = max.into();
+        b["max_output_tokens"] = max.into();
         b
     };
     let base = ask("The answer so far", MAX, SEED);
@@ -585,58 +568,47 @@ async fn a_seeded_answer_is_the_engines_draw_and_continues_where_it_was_cut() {
     let (tokens, finish) = direct(prompt.clone(), MAX, sampled(SEED));
     let (expected, reason) = expected_output_in(&tokens, finish, Some("content"));
 
-    let alone = [node.chat_json(&base).await, node.chat_json(&base).await];
-    let together = futures_util::future::join_all((0..3).map(|_| node.chat_json(&base))).await;
+    let alone = [node.answered(&base).await, node.answered(&base).await];
+    let together = futures_util::future::join_all((0..3).map(|_| node.answered(&base))).await;
     for (status, v) in alone.iter().chain(&together) {
         assert_eq!(*status, 200, "{v}");
-        let choice = &v["choices"][0];
-        assert_eq!(
-            text_of(&choice["message"], "content"),
-            expected.content,
-            "{v}"
-        );
-        assert_eq!(choice["finish_reason"], reason, "{v}");
-        assert_eq!(v["usage"]["completion_tokens"], tokens.len(), "{v}");
+        let choice = &v;
+        assert_eq!(text_of(choice, "content"), expected.content, "{v}");
+        assert_eq!(choice["finish"], reason, "{v}");
+        assert_eq!(v["usage"]["output_tokens"], tokens.len(), "{v}");
     }
 
     let other = node
-        .chat_json(&ask("The answer so far", MAX, SEED + 1))
+        .answered(&ask("The answer so far", MAX, SEED + 1))
         .await
         .1;
     assert_ne!(
-        text_of(&other["choices"][0]["message"], "content"),
+        text_of(&other, "content"),
         expected.content,
         "another seed answers differently"
     );
 
     let mut checked = 0;
     for cut in 1..tokens.len() as u32 {
-        let (status, v) = node.chat_json(&ask("The answer so far", cut, SEED)).await;
+        let (status, v) = node.answered(&ask("The answer so far", cut, SEED)).await;
         assert_eq!(status, 200, "{v}");
-        let choice = &v["choices"][0];
+        let choice = &v;
         if choice["continuable"] != true {
             continue;
         }
-        let so_far = format!(
-            "The answer so far{}",
-            text_of(&choice["message"], "content")
-        );
+        let so_far = format!("The answer so far{}", text_of(choice, "content"));
         let next = ask(&so_far, MAX - cut, SEED);
         let mut resumed = prompt.clone();
         resumed.extend(&tokens[..cut as usize]);
         if continued_prompt_tokens(&next, "content") != resumed {
             continue;
         }
-        let (status, v) = node.chat_json(&next).await;
+        let (status, v) = node.answered(&next).await;
         assert_eq!(status, 200, "{v}");
         let (rest, _) = expected_output_in(&tokens[cut as usize..], finish, Some("content"));
+        assert_eq!(text_of(&v, "content"), rest.content, "cut at {cut}: {v}");
         assert_eq!(
-            text_of(&v["choices"][0]["message"], "content"),
-            rest.content,
-            "cut at {cut}: {v}"
-        );
-        assert_eq!(
-            v["usage"]["completion_tokens"],
+            v["usage"]["output_tokens"],
             tokens.len() - cut as usize,
             "cut at {cut}"
         );
@@ -659,7 +631,7 @@ async fn top_k_and_min_p_filter_the_engines_draw() {
         b["temperature"] = 1.5.into();
         b["top_p"] = 1.0.into();
         b["seed"] = seed.into();
-        b["max_completion_tokens"] = MAX.into();
+        b["max_output_tokens"] = MAX.into();
         for (key, value) in filters.as_object().unwrap() {
             b[key] = value.clone();
         }
@@ -677,15 +649,15 @@ async fn top_k_and_min_p_filter_the_engines_draw() {
             let params = SamplingParams::new(1.5, top_k, 1.0, min_p, seed).unwrap();
             let (tokens, finish) = direct(prompt.clone(), MAX, params);
             let (expected, reason) = expected_output_in(&tokens, finish, Some("content"));
-            let (status, v) = node.chat_json(&ask(seed, filters.clone())).await;
+            let (status, v) = node.answered(&ask(seed, filters.clone())).await;
             assert_eq!(status, 200, "{v}");
-            let choice = &v["choices"][0];
+            let choice = &v;
             assert_eq!(
-                text_of(&choice["message"], "content"),
+                text_of(choice, "content"),
                 expected.content,
                 "seed {seed}, {filters}"
             );
-            assert_eq!(choice["finish_reason"], reason, "{v}");
+            assert_eq!(choice["finish"], reason, "{v}");
             let plain = SamplingParams::new(1.5, defaults.top_k, 1.0, 0.0, seed).unwrap();
             if direct(prompt.clone(), MAX, plain).0 != tokens {
                 changed += 1;
@@ -742,7 +714,7 @@ async fn raw_exchange(
 async fn a_broken_upload_is_not_called_too_large() {
     let node = TestNode::start(&[]).await;
     let broken = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nhost: node\r\nauthorization: Bearer {TOKEN}\r\n\
+        "POST /v1/responses HTTP/1.1\r\nhost: node\r\nauthorization: Bearer {TOKEN}\r\n\
          x-eidola-weights-sha256: {}\r\ncontent-type: application/json\r\n\
          transfer-encoding: chunked\r\nconnection: close\r\n\r\n5\r\n{{\"mo\r\nzz\r\n",
         weights_hash()
@@ -766,12 +738,9 @@ async fn a_streamed_answer_is_frames_of_one_size_on_a_tick() {
     use eidola_common::engine_protocol::STREAM_CADENCE;
     use eidola_common::stream_shape::{StreamEvent, StreamReader};
     let node = TestNode::start(&[]).await;
-    let mut body = request(LONG_TEXT, 24);
-    body["stream"] = true.into();
-    body["stream_options"] = json!({"include_usage": true});
-    let body = body.to_string();
+    let body = asked(&request(LONG_TEXT, 24)).to_string();
     let request = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nhost: node\r\nauthorization: Bearer {TOKEN}\r\n\
+        "POST /v1/responses HTTP/1.1\r\nhost: node\r\nauthorization: Bearer {TOKEN}\r\n\
          x-eidola-weights-sha256: {}\r\ncontent-type: application/json\r\n\
          content-length: {}\r\nconnection: close\r\n\r\n{body}",
         weights_hash(),
@@ -808,22 +777,22 @@ async fn a_streamed_answer_is_frames_of_one_size_on_a_tick() {
         .count();
     assert!(
         chunk_count >= 3,
-        "role, deltas, finish and usage: {events:?}"
+        "the start, deltas and the end: {events:?}"
     );
 }
 
 /// Every response that is not a stream is padded to a size bucket, with its length to
-/// match: the chat handler's refusal of a body (one asking for a blocking answer), a
+/// match: the handler's refusal of a body (one naming a member it does not have), a
 /// refusal before any handler runs, an unknown path, the health check.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_other_response_is_padded_to_a_bucket() {
     let node = TestNode::start(&[]).await;
-    let mut blocking = request("hi", 4);
-    blocking["stream"] = false.into();
-    let refused_body = node.chat(&blocking).send().await.unwrap();
+    let mut unknown = request("hi", 4);
+    unknown["stream"] = false.into();
+    let refused_body = node.ask(&unknown).send().await.unwrap();
     let refused = node
         .client
-        .post(format!("{}/v1/chat/completions", node.base))
+        .post(format!("{}/v1/responses", node.base))
         .json(&request("hi", 4))
         .send()
         .await
@@ -862,101 +831,62 @@ async fn every_other_response_is_padded_to_a_bucket() {
     }
 }
 
-fn parse_chunks(events: &[String]) -> (Vec<Value>, bool) {
-    let done = events.last().map(String::as_str) == Some("[DONE]");
-    let chunks = events
-        .iter()
-        .filter(|e| e.as_str() != "[DONE]")
-        .map(|e| serde_json::from_str(e).unwrap())
-        .collect();
-    (chunks, done)
+/// The text events carry, of reasoning and answer alike.
+fn text_in(events: &[Event]) -> String {
+    let delta = |event: &Event| match event {
+        Event::ItemDelta { delta, .. } => Some(delta.to_string()),
+        _ => None,
+    };
+    events.iter().filter_map(delta).collect()
 }
 
+/// The running counts events carry.
+fn counts_in(events: &[Event]) -> Vec<u32> {
+    let count = |event: &Event| match event {
+        Event::Usage { output_tokens } => Some(*output_tokens),
+        Event::ItemDelta { output_tokens, .. } => *output_tokens,
+        _ => None,
+    };
+    events.iter().filter_map(count).collect()
+}
+
+/// The stream opens with the prompt's size and ends with the final usage, and between
+/// them the running count, which the gateway bills a stream it cuts short by, only grows,
+/// up to the final one.
 #[tokio::test(flavor = "multi_thread")]
-async fn streaming_shapes_text_and_usage() {
+async fn the_stream_carries_the_text_and_the_running_usage() {
     let node = TestNode::start(&[]).await;
-    let mut body = request(LONG_TEXT, 16);
-    let (_, plain) = node.chat_json(&body).await;
-
-    body["stream"] = true.into();
-    body["stream_options"] = json!({"include_usage": true});
-    let events = node.chat_stream(&body).await;
-    let (chunks, done) = parse_chunks(&events);
-    assert!(done, "the stream ends with [DONE]");
-    let id = chunks[0]["id"].as_str().unwrap();
-    assert!(id.starts_with("chatcmpl-"));
-    for c in &chunks {
-        assert_eq!(c["object"], "chat.completion.chunk");
-        assert_eq!(c["id"], id);
-        assert_eq!(c["model"], MODEL_ID);
-    }
-    // Role first.
-    assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
-    // Then deltas; exactly one finish; then the usage chunk with no choices.
-    let usage_chunk = chunks.last().unwrap();
-    assert_eq!(usage_chunk["choices"], json!([]));
-    let finish_chunks: Vec<&Value> = chunks
-        .iter()
-        .filter(|c| {
-            c["choices"]
-                .get(0)
-                .is_some_and(|ch| !ch["finish_reason"].is_null())
-        })
-        .collect();
-    assert_eq!(finish_chunks.len(), 1);
-    let finish = &finish_chunks[0]["choices"][0];
+    let body = request(LONG_TEXT, 16);
+    let (_, plain) = node.answered(&body).await;
+    let events = parsed_events(&node.events(&body).await);
+    let Some(Event::Created {
+        input_tokens,
+        cached_tokens,
+        model,
+        ..
+    }) = events.first()
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(plain["usage"]["input_tokens"], *input_tokens);
+    assert_eq!(plain["usage"]["cached_tokens"], *cached_tokens);
+    assert_eq!(model.as_str(), MODEL_ID);
     assert_eq!(
-        finish["finish_reason"],
-        plain["choices"][0]["finish_reason"]
+        text_in(&events),
+        text_of(&plain, "reasoning_content") + &text_of(&plain, "content")
     );
-    assert_eq!(finish["delta"], json!({}));
-    let (mut reasoning, mut content) = (String::new(), String::new());
-    for c in &chunks[1..chunks.len() - 2] {
-        let delta = &c["choices"][0]["delta"];
-        assert!(delta.get("role").is_none());
-        let keys: Vec<&String> = delta.as_object().unwrap().keys().collect();
-        assert!(
-            !keys.is_empty() || c.get("usage").is_some(),
-            "an empty delta carries the running count"
-        );
-        assert!(
-            keys.iter()
-                .all(|k| ["reasoning_content", "content", "tool_calls"].contains(&k.as_str()))
-        );
-        reasoning.push_str(delta["reasoning_content"].as_str().unwrap_or(""));
-        content.push_str(delta["content"].as_str().unwrap_or(""));
-    }
-    let message = &plain["choices"][0]["message"];
-    assert_eq!(reasoning, text_of(message, "reasoning_content"));
-    assert_eq!(content, text_of(message, "content"));
-    assert_eq!(usage_chunk["usage"], plain["usage"]);
-
-    // With include_usage the role chunk and every delta chunk carry the running
-    // count, which the gateway bills a stream it cuts short by: the prompt from the
-    // start, and completion tokens that only grow, up to the final count.
-    assert_eq!(
-        chunks[0]["usage"]["prompt_tokens"],
-        plain["usage"]["prompt_tokens"]
-    );
-    assert_eq!(chunks[0]["usage"]["completion_tokens"], 0);
-    let mut last = 0;
-    for c in &chunks[1..chunks.len() - 2] {
-        let running = c["usage"]["completion_tokens"]
-            .as_u64()
-            .expect("a delta chunk carries the running count");
-        assert!(running >= last && running > 0, "{running} after {last}");
-        assert_eq!(c["usage"]["prompt_tokens"], plain["usage"]["prompt_tokens"]);
-        last = running;
-    }
-    assert!(last <= plain["usage"]["completion_tokens"].as_u64().unwrap());
+    let counts = counts_in(&events);
+    assert!(counts.len() > 1 && counts.is_sorted(), "{counts:?}");
+    assert!(counts[0] > 0, "{counts:?}");
+    assert_eq!(plain["usage"]["output_tokens"], *counts.last().unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stop_sequences_truncate_the_output_and_end_the_request() {
     let node = TestNode::start(&[]).await;
     let max = 32;
-    let (_, full) = node.chat_json(&request(LONG_TEXT, max)).await;
-    let message = &full["choices"][0]["message"];
+    let (_, full) = node.answered(&request(LONG_TEXT, max)).await;
+    let message = &full;
     let full_text = text_of(message, "reasoning_content") + &text_of(message, "content");
     // A stop sequence taken from the middle of what the model says.
     let chars: Vec<char> = full_text.chars().collect();
@@ -970,36 +900,13 @@ async fn stop_sequences_truncate_the_output_and_end_the_request() {
     // `finished`, not cancelled.
     let mut body = request(LONG_TEXT, 16 * max);
     body["stop"] = json!([stop, "\u{1}never\u{1}"]);
-    for stream in [false, true] {
-        let (text, finish, usage) = if stream {
-            body["stream"] = true.into();
-            body["stream_options"] = json!({"include_usage": true});
-            let (chunks, _) = parse_chunks(&node.chat_stream(&body).await);
-            let mut text = String::new();
-            let mut finish = Value::Null;
-            for c in &chunks {
-                if let Some(ch) = c["choices"].get(0) {
-                    text.push_str(ch["delta"]["reasoning_content"].as_str().unwrap_or(""));
-                    text.push_str(ch["delta"]["content"].as_str().unwrap_or(""));
-                    if !ch["finish_reason"].is_null() {
-                        finish = ch["finish_reason"].clone();
-                    }
-                }
-            }
-            (text, finish, chunks.last().unwrap()["usage"].clone())
-        } else {
-            let (status, v) = node.chat_json(&body).await;
-            assert_eq!(status, 200);
-            let m = &v["choices"][0]["message"];
-            (
-                text_of(m, "reasoning_content") + &text_of(m, "content"),
-                v["choices"][0]["finish_reason"].clone(),
-                v["usage"].clone(),
-            )
-        };
-        assert_eq!(text, full_text[..cut], "stream={stream}");
-        assert_eq!(finish, "stop");
-        let used = usage["completion_tokens"].as_u64().unwrap();
+    for _ in 0..2 {
+        let (status, v) = node.answered(&body).await;
+        assert_eq!(status, 200);
+        let text = text_of(&v, "reasoning_content") + &text_of(&v, "content");
+        assert_eq!(text, full_text[..cut]);
+        assert_eq!(v["finish"], "stop");
+        let used = v["usage"]["output_tokens"].as_u64().unwrap();
         assert!(used >= 1 && used < max as u64, "{used}");
     }
     // Both stopped requests were cancelled in the engine, not run to max_tokens.
@@ -1011,15 +918,15 @@ async fn stop_sequences_truncate_the_output_and_end_the_request() {
 
 /// A step that gives out no text still reports the running count: while the stop
 /// matcher holds back the beginning of a stop sequence the output then departs from,
-/// chunks with an empty delta carry the count, so a stream cut there is billed for the
+/// the count is sent alone, so a stream cut there is billed for the
 /// tokens generated.
 #[tokio::test(flavor = "multi_thread")]
 async fn held_back_steps_report_the_running_count() {
     let node = TestNode::start(&[]).await;
     let max = 32;
     let mut body = request(LONG_TEXT, max);
-    let (_, plain) = node.chat_json(&body).await;
-    let message = &plain["choices"][0]["message"];
+    let (_, plain) = node.answered(&body).await;
+    let message = &plain;
     let full_text = text_of(message, "reasoning_content") + &text_of(message, "content");
     // The end of the text, then a character the model never says: held back step
     // after step, and never matched.
@@ -1027,35 +934,29 @@ async fn held_back_steps_report_the_running_count() {
     assert!(chars.len() >= 40, "{full_text:?}");
     let held: String = chars[chars.len() - 40..].iter().collect();
     body["stop"] = json!([held + "\u{1}"]);
-    body["stream"] = true.into();
-    body["stream_options"] = json!({"include_usage": true});
-    let (chunks, done) = parse_chunks(&node.chat_stream(&body).await);
-    assert!(done);
+    let payloads = node.events(&body).await;
+    let events = parsed_events(&payloads);
 
-    let mut text = String::new();
-    let mut counts_alone = 0;
-    let mut last = 0;
-    for c in &chunks[1..chunks.len() - 2] {
-        let choice = &c["choices"][0];
-        assert!(choice["finish_reason"].is_null());
-        let running = c["usage"]["completion_tokens"]
-            .as_u64()
-            .expect("every chunk before the finish carries the running count");
-        if choice["delta"] == json!({}) {
-            assert!(running > last, "a count alone is sent only when it moved");
-            counts_alone += 1;
-        }
-        assert!(running >= last);
-        last = running;
-        text.push_str(choice["delta"]["reasoning_content"].as_str().unwrap_or(""));
-        text.push_str(choice["delta"]["content"].as_str().unwrap_or(""));
-    }
+    // Counts that come one after another, with no text between them.
+    let counts_alone = events
+        .windows(2)
+        .filter(|pair| matches!(pair, [Event::Usage { .. }, Event::Usage { .. }]))
+        .count();
     assert!(
         counts_alone > 1,
         "{counts_alone} steps reported a count alone"
     );
-    assert_eq!(text, full_text, "held-back text is released whole");
-    assert_eq!(chunks.last().unwrap()["usage"], plain["usage"]);
+    let counts = counts_in(&events);
+    assert!(
+        counts.windows(2).all(|pair| pair[0] < pair[1]),
+        "{counts:?}"
+    );
+    assert_eq!(
+        text_in(&events),
+        full_text,
+        "held-back text is released whole"
+    );
+    assert_eq!(answer_of(&payloads)["usage"], plain["usage"]);
 }
 
 /// A long stop sequence that the output never begins does not delay the stream: text is
@@ -1064,30 +965,17 @@ async fn held_back_steps_report_the_running_count() {
 async fn a_long_stop_sequence_does_not_hold_back_the_stream() {
     let node = TestNode::start(&[]).await;
     let mut body = request(LONG_TEXT, 24);
-    let (_, plain) = node.chat_json(&body).await;
-    body["stop"] = json!(["\u{1}".repeat(eidola_server_engine::api::MAX_STOP_BYTES)]);
-    body["stream"] = true.into();
-    let (chunks, _) = parse_chunks(&node.chat_stream(&body).await);
-    let deltas: Vec<&Value> = chunks
+    let (_, plain) = node.answered(&body).await;
+    body["stop"] = json!(["\u{1}".repeat(MAX_STOP_BYTES)]);
+    let events = parsed_events(&node.events(&body).await);
+    let deltas = events
         .iter()
-        .filter_map(|c| c["choices"].get(0))
-        .filter(|ch| ch["finish_reason"].is_null() && ch["delta"].get("role").is_none())
-        .collect();
-    assert!(deltas.len() > 4, "text streamed in {} deltas", deltas.len());
-    let text: String = deltas
-        .iter()
-        .map(|d| {
-            d["delta"]["reasoning_content"]
-                .as_str()
-                .unwrap_or("")
-                .to_string()
-                + d["delta"]["content"].as_str().unwrap_or("")
-        })
-        .collect();
-    let m = &plain["choices"][0]["message"];
+        .filter(|event| matches!(event, Event::ItemDelta { .. }))
+        .count();
+    assert!(deltas > 4, "text streamed in {deltas} deltas");
     assert_eq!(
-        text,
-        text_of(m, "reasoning_content") + &text_of(m, "content")
+        text_in(&events),
+        text_of(&plain, "reasoning_content") + &text_of(&plain, "content")
     );
 }
 
@@ -1095,20 +983,20 @@ async fn a_long_stop_sequence_does_not_hold_back_the_stream() {
 async fn max_tokens_ends_with_length() {
     let node = TestNode::start(&[]).await;
     let (tokens, finish) = direct_greedy(prompt_tokens(LONG_TEXT), 5);
-    let (_, v) = node.chat_json(&request(LONG_TEXT, 5)).await;
-    assert_eq!(v["usage"]["completion_tokens"], tokens.len());
+    let (_, v) = node.answered(&request(LONG_TEXT, 5)).await;
+    assert_eq!(v["usage"]["output_tokens"], tokens.len());
     let expected = if finish == FinishReason::Length {
         "length"
     } else {
         "stop"
     };
-    assert_eq!(v["choices"][0]["finish_reason"], expected);
+    assert_eq!(v["finish"], expected);
 }
 
 /// A `length` ending says whether it can be continued exactly: the choice's
 /// `continuable` is the chat layer's verdict over the very tokens the engine
 /// generated (`OutputParser::resumes_exactly`, the decoder's lossy UTF-8
-/// included), on both transports, and absent on any other ending.
+/// included), and absent on any other ending.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_length_ending_says_whether_it_can_be_continued_exactly() {
     let node = TestNode::start(&[]).await;
@@ -1116,8 +1004,8 @@ async fn a_length_ending_says_whether_it_can_be_continued_exactly() {
     let mut checked = 0;
     for max in [1u32, 2, 3, 5, 8, 13] {
         let (tokens, finish) = direct_greedy(prompt_tokens(LONG_TEXT), max);
-        let (_, v) = node.chat_json(&request(LONG_TEXT, max)).await;
-        let choice = &v["choices"][0];
+        let (_, v) = node.answered(&request(LONG_TEXT, max)).await;
+        let choice = &v;
         if finish != FinishReason::Length {
             assert!(choice.get("continuable").is_none(), "{v}");
             continue;
@@ -1135,16 +1023,6 @@ async fn a_length_ending_says_whether_it_can_be_continued_exactly() {
         parser.finish(StopCause::MaxTokens);
         let expected = parser.resumes_exactly();
         assert_eq!(choice["continuable"], expected, "max {max}: {v}");
-
-        let mut body = request(LONG_TEXT, max);
-        body["stream"] = true.into();
-        let (chunks, _) = parse_chunks(&node.chat_stream(&body).await);
-        let finish_choice = chunks
-            .iter()
-            .filter_map(|c| c["choices"].get(0))
-            .find(|c| c["finish_reason"] == "length")
-            .expect("a finishing chunk");
-        assert_eq!(finish_choice["continuable"], expected, "max {max} streamed");
         checked += 1;
     }
     assert!(checked > 0, "some ceiling must cut the dev model off");
@@ -1173,7 +1051,7 @@ fn parser_verdict(tokens: &[u32], continuing: Option<&'static str>) -> bool {
 
 /// A `length` ending at the **context window** is never continuable: a
 /// continuation's prompt would be the whole window or more, which the node refuses
-/// (`context_length_exceeded`). Only a request whose own `max_completion_tokens`
+/// (`context_length_exceeded`). Only a request whose own `max_output_tokens`
 /// stopped it below the window's room can be. Run on a continuation of an answer
 /// (whose output needs no opening `<think>`, so the dev model's text can be
 /// exact), with the window just past its prompt: no limit, and a limit at or past
@@ -1201,28 +1079,28 @@ async fn a_length_ending_at_the_context_window_is_not_continuable() {
     let with_limit = |limit: Option<u32>| {
         let mut b = base.clone();
         match limit {
-            Some(m) => b["max_completion_tokens"] = m.into(),
+            Some(m) => b["max_output_tokens"] = m.into(),
             None => {
-                b.as_object_mut().unwrap().remove("max_completion_tokens");
+                b.as_object_mut().unwrap().remove("max_output_tokens");
             }
         }
         b
     };
     for limit in [None, Some(room), Some(100)] {
-        let (status, v) = node.chat_json(&with_limit(limit)).await;
+        let (status, v) = node.answered(&with_limit(limit)).await;
         assert_eq!(status, 200, "{v}");
-        let choice = &v["choices"][0];
-        assert_eq!(choice["finish_reason"], "length", "{limit:?}: {v}");
+        let choice = &v;
+        assert_eq!(choice["finish"], "length", "{limit:?}: {v}");
         assert_eq!(choice["continuable"], false, "{limit:?}: {v}");
 
         let mut next = base.clone();
-        let message = &choice["message"];
+        let message = &choice;
         next["messages"][1]["content"] = json!(format!(
             "The answer so far{}",
             message["content"].as_str().unwrap_or("")
         ));
-        next["max_completion_tokens"] = 4.into();
-        let (status, v) = node.chat_json(&next).await;
+        next["max_output_tokens"] = 4.into();
+        let (status, v) = node.answered(&next).await;
         assert_eq!(
             status, 400,
             "the continuation it did not offer is refused: {v}"
@@ -1232,9 +1110,9 @@ async fn a_length_ending_at_the_context_window_is_not_continuable() {
 
     // Below the room, the request's own limit stopped it: the chat layer decides.
     let (below, _) = direct_greedy(prompt, room - 2);
-    let (_, v) = node.chat_json(&with_limit(Some(room - 2))).await;
+    let (_, v) = node.answered(&with_limit(Some(room - 2))).await;
     assert_eq!(
-        v["choices"][0]["continuable"],
+        v["continuable"],
         parser_verdict(&below, Some("content")),
         "{v}"
     );
@@ -1243,7 +1121,7 @@ async fn a_length_ending_at_the_context_window_is_not_continuable() {
 /// A generation that KV memory cannot grow ends `length` like one cut by its limit, but
 /// is never continuable: a continuation's prompt is the same tokens and needs at least
 /// the memory this one ran out of. On a pool holding the prompt and a few blocks more,
-/// the same tokens cut by `max_completion_tokens` instead are continuable.
+/// the same tokens cut by `max_output_tokens` instead are continuable.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_length_ending_out_of_kv_memory_is_not_continuable() {
     // A conversation whose dev-model output up to the memory bound is valid UTF-8,
@@ -1254,23 +1132,14 @@ async fn a_length_ending_out_of_kv_memory_is_not_continuable() {
     let blocks = (1 + prompt.len().div_ceil(16) + 2).to_string();
     let node = TestNode::start(&[(env::KV_BLOCKS, blocks.as_str())]).await;
     let finishing = |events: &[String]| {
-        let (chunks, done) = parse_chunks(events);
-        assert!(done, "{events:?}");
-        let choice = chunks
-            .iter()
-            .filter_map(|c| c["choices"].get(0))
-            .find(|c| !c["finish_reason"].is_null())
-            .expect("a finishing chunk")
-            .clone();
-        let usage = chunks.last().unwrap()["usage"].clone();
-        (choice, usage["completion_tokens"].as_u64().unwrap() as u32)
+        let answer = answer_of(events);
+        let generated = answer["usage"]["output_tokens"].as_u64().unwrap() as u32;
+        (answer, generated)
     };
     let mut body = base.clone();
-    body["stream"] = true.into();
-    body["stream_options"] = json!({"include_usage": true});
-    body["max_completion_tokens"] = 200.into();
-    let (choice, generated) = finishing(&node.chat_stream(&body).await);
-    assert_eq!(choice["finish_reason"], "length", "{choice}");
+    body["max_output_tokens"] = 200.into();
+    let (choice, generated) = finishing(&node.events(&body).await);
+    assert_eq!(choice["finish"], "length", "{choice}");
     assert_eq!(choice["continuable"], false, "{choice}");
     assert!(
         (1..200).contains(&generated),
@@ -1283,10 +1152,10 @@ async fn a_length_ending_out_of_kv_memory_is_not_continuable() {
         "the chat layer alone would call this cut exact, so only memory can refuse it"
     );
 
-    body["max_completion_tokens"] = generated.into();
-    let (choice, cut) = finishing(&node.chat_stream(&body).await);
+    body["max_output_tokens"] = generated.into();
+    let (choice, cut) = finishing(&node.events(&body).await);
     assert_eq!(cut, generated);
-    assert_eq!(choice["finish_reason"], "length", "{choice}");
+    assert_eq!(choice["finish"], "length", "{choice}");
     assert_eq!(
         choice["continuable"], true,
         "the same tokens, cut by the limit: {choice}"
@@ -1296,14 +1165,13 @@ async fn a_length_ending_out_of_kv_memory_is_not_continuable() {
 #[tokio::test(flavor = "multi_thread")]
 async fn client_disconnect_cancels_in_the_engine() {
     let node = TestNode::start(&[]).await;
-    let mut body = request("Tell me a very long story.", 1000);
-    body["stream"] = true.into();
-    let response = node.chat(&body).send().await.unwrap();
+    let body = request("Tell me a very long story.", 1000);
+    let response = node.ask(&body).send().await.unwrap();
     assert_eq!(response.status().as_u16(), 200);
     let mut stream = response.bytes_stream();
     // Read until generated text arrives, so the request is running in the engine.
     let mut seen = String::new();
-    while !seen.contains("reasoning_content") && !seen.contains("\"content\":\"") {
+    while !seen.contains("item.delta") {
         seen.push_str(&String::from_utf8_lossy(
             &stream.next().await.unwrap().unwrap(),
         ));
@@ -1327,7 +1195,7 @@ async fn client_disconnect_cancels_in_the_engine() {
     );
 
     // The node keeps serving.
-    let (status, _) = node.chat_json(&request("hi", 2)).await;
+    let (status, _) = node.answered(&request("hi", 2)).await;
     assert_eq!(status, 200);
 }
 
@@ -1336,21 +1204,20 @@ async fn client_disconnect_cancels_in_the_engine() {
 #[tokio::test(flavor = "multi_thread")]
 async fn disconnect_while_queued_cancels_in_the_engine() {
     let node = TestNode::start(&[(env::MAX_SEQS, "1")]).await;
-    let mut long = request("Tell me a very long story.", 1000);
-    long["stream"] = true.into();
-    let running = node.chat(&long).send().await.unwrap();
+    let long = request("Tell me a very long story.", 1000);
+    let running = node.ask(&long).send().await.unwrap();
     let mut running = running.bytes_stream();
     let mut seen = String::new();
-    while !seen.contains("reasoning_content") && !seen.contains("\"content\":\"") {
+    while !seen.contains("item.delta") {
         seen.push_str(&String::from_utf8_lossy(
             &running.next().await.unwrap().unwrap(),
         ));
     }
-    let queued = node.chat(&long).send().await.unwrap();
+    let queued = node.ask(&long).send().await.unwrap();
     assert_eq!(queued.status().as_u16(), 200);
     let mut queued = queued.bytes_stream();
-    let role = String::from_utf8_lossy(&queued.next().await.unwrap().unwrap()).to_string();
-    assert!(role.contains("\"role\":\"assistant\""), "{role}");
+    let first = queued.next().await.unwrap().unwrap();
+    assert!(!first.is_empty(), "a queued request's stream is open");
     node.wait_for(Duration::from_secs(5), |s| s.in_engine == 2)
         .await;
     drop(queued);
@@ -1366,13 +1233,12 @@ async fn disconnect_while_queued_cancels_in_the_engine() {
 #[tokio::test(flavor = "multi_thread")]
 async fn admission_is_bounded() {
     let node = TestNode::start(&[(env::MAX_REQUESTS, "1")]).await;
-    let mut long = request("Tell me a very long story.", 1000);
-    long["stream"] = true.into();
-    let response = node.chat(&long).send().await.unwrap();
+    let long = request("Tell me a very long story.", 1000);
+    let response = node.ask(&long).send().await.unwrap();
     let mut stream = response.bytes_stream();
     stream.next().await.unwrap().unwrap();
 
-    let (status, v) = node.chat_json(&request("hi", 2)).await;
+    let (status, v) = node.answered(&request("hi", 2)).await;
     assert_eq!(status, 503);
     assert_eq!(v["error"]["type"], "overloaded");
     // The only admission permit is busy. Neither health probe needs a permit
@@ -1402,7 +1268,7 @@ async fn admission_is_bounded() {
     // The slot is released with the request: the next one is admitted.
     let mut admitted = false;
     for _ in 0..100 {
-        let (status, _) = node.chat_json(&request("hi", 2)).await;
+        let (status, _) = node.answered(&request("hi", 2)).await;
         if status == 200 {
             admitted = true;
             break;
@@ -1429,7 +1295,7 @@ async fn reading_bodies_is_bounded_by_the_preparation_slots() {
     let stall = || {
         let mut s = std::net::TcpStream::connect(addr).unwrap();
         let head = format!(
-            "POST /v1/chat/completions HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {TOKEN}\r\n\
+            "POST /v1/responses HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {TOKEN}\r\n\
              x-eidola-weights-sha256: {}\r\ncontent-type: application/json\r\n\
              content-length: 1000000\r\n\r\n{{\"model\":",
             weights_hash()
@@ -1449,7 +1315,7 @@ async fn reading_bodies_is_bounded_by_the_preparation_slots() {
 
     // A complete request takes the last permit and waits for a slot.
     let waiting = tokio::spawn({
-        let send = node.chat(&request("hi", 1)).send();
+        let send = node.ask(&request("hi", 1)).send();
         async move { send.await.unwrap().status() }
     });
     let start = std::time::Instant::now();
@@ -1464,7 +1330,7 @@ async fn reading_bodies_is_bounded_by_the_preparation_slots() {
     assert!(!waiting.is_finished(), "it waits for a preparation slot");
 
     // Past the admission bound a request is refused at once, unread.
-    let (status, v) = node.chat_json(&request("hi", 1)).await;
+    let (status, v) = node.answered(&request("hi", 1)).await;
     assert_eq!(status, 503);
     assert_eq!(v["error"]["type"], "overloaded");
     assert_eq!(node.stats().submitted, 0, "nothing was submitted");
@@ -1486,7 +1352,7 @@ async fn refusals_do_not_echo_large_input() {
     let node = TestNode::start(&[]).await;
     let mut body = request("hi", 1);
     body[&"f".repeat(31 << 20)] = 1.into();
-    let response = node.chat(&body).send().await.unwrap();
+    let response = node.ask(&body).send().await.unwrap();
     assert_eq!(response.status().as_u16(), 400);
     let bytes = response.bytes().await.unwrap();
     assert!(bytes.len() < 64 << 10, "{} bytes", bytes.len());
@@ -1519,7 +1385,7 @@ async fn stalled_uploads_are_refused_at_the_deadline() {
         .map(|_| {
             let mut s = std::net::TcpStream::connect(addr).unwrap();
             let head = format!(
-                "POST /v1/chat/completions HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {TOKEN}\r\n\
+                "POST /v1/responses HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {TOKEN}\r\n\
                  x-eidola-weights-sha256: {}\r\ncontent-type: application/json\r\n\
                  content-length: 1000000\r\n\r\n{{\"model\":",
                 weights_hash()
@@ -1537,7 +1403,7 @@ async fn stalled_uploads_are_refused_at_the_deadline() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let (status, _) =
-        tokio::time::timeout(Duration::from_secs(30), node.chat_json(&request("hi", 1)))
+        tokio::time::timeout(Duration::from_secs(30), node.answered(&request("hi", 1)))
             .await
             .expect("the waiting request was served once the stalled uploads were refused");
     assert_eq!(status, 200);
@@ -1558,12 +1424,11 @@ async fn live_requests_hold_no_preparation_slot() {
     let live = PREPARATION_SLOTS as usize + 2;
     let node =
         TestNode::start(&[(env::MAX_SEQS, "1"), (env::MAX_REQUESTS, &live.to_string())]).await;
-    let mut long = request("Tell me a very long story.", 1000);
-    long["stream"] = true.into();
+    let long = request("Tell me a very long story.", 1000);
     let mut streams = Vec::new();
     for i in 0..live {
         // A request waiting on a slot held by a live one would never answer.
-        let response = tokio::time::timeout(Duration::from_secs(20), node.chat(&long).send())
+        let response = tokio::time::timeout(Duration::from_secs(20), node.ask(&long).send())
             .await
             .unwrap_or_else(|_| panic!("request {i} waited for a preparation slot"))
             .unwrap();
@@ -1602,29 +1467,25 @@ async fn cache_key_reuses_the_prefix_only_for_the_same_key() {
         }
         b
     };
-    let cached = |v: &Value| {
-        v["usage"]["prompt_tokens_details"]["cached_tokens"]
-            .as_u64()
-            .unwrap()
-    };
+    let cached = |v: &Value| v["usage"]["cached_tokens"].as_u64().unwrap();
 
-    let (_, first) = node.chat_json(&keyed(Some(&key_a))).await;
+    let (_, first) = node.answered(&keyed(Some(&key_a))).await;
     assert_eq!(cached(&first), 0);
-    let prompt = first["usage"]["prompt_tokens"].as_u64().unwrap();
+    let prompt = first["usage"]["input_tokens"].as_u64().unwrap();
     assert!(prompt > 32, "the prompt spans several KV blocks ({prompt})");
 
-    let (_, second) = node.chat_json(&keyed(Some(&key_a))).await;
+    let (_, second) = node.answered(&keyed(Some(&key_a))).await;
     let hit = cached(&second);
     assert!(hit > 0 && hit < prompt, "{hit} of {prompt}");
     assert_eq!(hit % 16, 0, "hits are whole blocks");
     // Reuse is exact: the same greedy output.
-    assert_eq!(second["choices"], first["choices"]);
+    assert_eq!(second["output"], first["output"]);
 
-    let (_, other_key) = node.chat_json(&keyed(Some(&key_b))).await;
+    let (_, other_key) = node.answered(&keyed(Some(&key_b))).await;
     assert_eq!(cached(&other_key), 0, "another key shares nothing");
-    let (_, no_key) = node.chat_json(&keyed(None)).await;
+    let (_, no_key) = node.answered(&keyed(None)).await;
     assert_eq!(cached(&no_key), 0, "no key, no reuse");
-    let (_, no_key_again) = node.chat_json(&keyed(None)).await;
+    let (_, no_key_again) = node.answered(&keyed(None)).await;
     assert_eq!(
         cached(&no_key_again),
         0,
@@ -1632,14 +1493,9 @@ async fn cache_key_reuses_the_prefix_only_for_the_same_key() {
     );
 
     // Streaming reports it too.
-    let mut body = keyed(Some(&key_a));
-    body["stream"] = true.into();
-    body["stream_options"] = json!({"include_usage": true});
-    let (chunks, _) = parse_chunks(&node.chat_stream(&body).await);
-    assert_eq!(
-        chunks.last().unwrap()["usage"]["prompt_tokens_details"]["cached_tokens"],
-        hit
-    );
+    let body = keyed(Some(&key_a));
+    let (_, v) = node.answered(&body).await;
+    assert_eq!(v["usage"]["cached_tokens"], hit);
 }
 
 /// With a host tier, a conversation pushed off small KV pools by other keys' requests
@@ -1654,11 +1510,7 @@ async fn a_host_tier_keeps_a_conversation_through_kv_pressure() {
         b["cache_key"] = b64(key).into();
         b
     };
-    let cached = |v: &Value| {
-        v["usage"]["prompt_tokens_details"]["cached_tokens"]
-            .as_u64()
-            .unwrap()
-    };
+    let cached = |v: &Value| v["usage"]["cached_tokens"].as_u64().unwrap();
     let model = loaded();
     let probe = MimoCpuExecutorConfig {
         block_size: 16,
@@ -1701,15 +1553,15 @@ async fn a_host_tier_keeps_a_conversation_through_kv_pressure() {
     let mut runs = Vec::new();
     for host in ["0", host_bytes.as_str()] {
         let node = TestNode::start(&[(env::KV_BLOCKS, "16"), (env::KV_HOST_BYTES, host)]).await;
-        let (_, first) = node.chat_json(&keyed(1)).await;
-        let (_, hit) = node.chat_json(&keyed(1)).await;
+        let (_, first) = node.answered(&keyed(1)).await;
+        let (_, hit) = node.answered(&keyed(1)).await;
         assert!(cached(&hit) > 0);
         for other in 2..9u8 {
-            let (status, _) = node.chat_json(&keyed(other)).await;
+            let (status, _) = node.answered(&keyed(other)).await;
             assert_eq!(status, 200);
         }
-        let (_, after) = node.chat_json(&keyed(1)).await;
-        assert_eq!(after["choices"], first["choices"]);
+        let (_, after) = node.answered(&keyed(1)).await;
+        assert_eq!(after["output"], first["output"]);
         runs.push((cached(&hit), cached(&after)));
     }
     assert_eq!(
@@ -1742,17 +1594,17 @@ async fn tools_and_tool_history_render_and_parse() {
         ],
         "tools": tools,
         "tool_choice": "auto",
-        "max_completion_tokens": 6,
+        "max_output_tokens": 6,
         "temperature": 0,
     });
-    let (status, v) = node.chat_json(&body).await;
+    let (status, v) = node.answered(&body).await;
     assert_eq!(status, 200, "{v}");
-    assert!(v["usage"]["prompt_tokens"].as_u64().unwrap() > 20);
+    assert!(v["usage"]["input_tokens"].as_u64().unwrap() > 20);
 
     // History arguments that are not a JSON object are refused before admission.
     let mut bad = body.clone();
     bad["messages"][1]["tool_calls"][0]["function"]["arguments"] = "[1, 2]".into();
-    let (status, v) = node.chat_json(&bad).await;
+    let (status, v) = node.answered(&bad).await;
     assert_eq!(status, 400, "{v}");
     assert_eq!(node.stats().submitted, 1);
     let s = node.stats_after_one_more().await;
@@ -1766,7 +1618,7 @@ async fn tools_and_tool_history_render_and_parse() {
 #[tokio::test(flavor = "multi_thread")]
 async fn prompts_beyond_the_model_length_are_refused() {
     let node = TestNode::start(&[(env::MAX_MODEL_LEN, "64")]).await;
-    let (status, v) = node.chat_json(&request(&LONG_TEXT.repeat(4), 4)).await;
+    let (status, v) = node.answered(&request(&LONG_TEXT.repeat(4), 4)).await;
     assert_eq!(status, 400);
     assert_eq!(v["error"]["type"], "context_length_exceeded");
     assert_eq!(node.stats().submitted, 0);
@@ -1792,7 +1644,7 @@ async fn boot_verifies_loads_and_serves() {
         .unwrap();
     assert_eq!(node.weights_hash, weights_hash());
     let node = TestNode::serve(node).await;
-    let (status, _) = node.chat_json(&request("hi", 2)).await;
+    let (status, _) = node.answered(&request("hi", 2)).await;
     assert_eq!(status, 200);
 }
 
@@ -1975,18 +1827,18 @@ async fn tool_choice_none_renders_without_tools() {
         "type": "function",
         "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},
     }]);
-    let prompt_tokens = |v: &Value| v["usage"]["prompt_tokens"].as_u64().unwrap();
-    let (_, plain) = node.chat_json(&request("Weather in Paris?", 2)).await;
+    let prompt_tokens = |v: &Value| v["usage"]["input_tokens"].as_u64().unwrap();
+    let (_, plain) = node.answered(&request("Weather in Paris?", 2)).await;
     let mut with_tools = request("Weather in Paris?", 2);
     with_tools["tools"] = tools;
-    let (_, auto) = node.chat_json(&with_tools).await;
+    let (_, auto) = node.answered(&with_tools).await;
     with_tools["tool_choice"] = "none".into();
-    let (status, none) = node.chat_json(&with_tools).await;
+    let (status, none) = node.answered(&with_tools).await;
     assert_eq!(status, 200, "{none}");
     assert!(prompt_tokens(&auto) > prompt_tokens(&plain));
     assert_eq!(prompt_tokens(&none), prompt_tokens(&plain));
     assert_eq!(
-        none["choices"], plain["choices"],
+        none["output"], plain["output"],
         "the same prompt, the same greedy output"
     );
 }
@@ -2014,7 +1866,6 @@ async fn a_continuation_resumes_inside_the_final_message() {
         (
             {
                 let mut b = continued("", "Still reasoning", json!("reasoning_content"));
-                b.as_object_mut().unwrap().remove("add_generation_prompt");
                 b["messages"][1].as_object_mut().unwrap().remove("content");
                 b
             },
@@ -2027,19 +1878,19 @@ async fn a_continuation_resumes_inside_the_final_message() {
         let (tokens, finish) = direct_greedy(prompt, 6);
         let (expected, reason) = expected_output_in(&tokens, finish, Some(field));
 
-        let (status, v) = node.chat_json(body).await;
+        let (status, v) = node.answered(body).await;
         assert_eq!(status, 200, "{body}: {v}");
-        let choice = &v["choices"][0];
-        assert_eq!(choice["finish_reason"], reason, "{body}");
-        let message = &choice["message"];
+        let choice = &v;
+        assert_eq!(choice["finish"], reason, "{body}");
+        let message = &choice;
         assert_eq!(
             text_of(message, "reasoning_content"),
             expected.reasoning_content,
             "{body}"
         );
         assert_eq!(text_of(message, "content"), expected.content, "{body}");
-        assert_eq!(v["usage"]["prompt_tokens"], n_prompt, "{body}");
-        assert_eq!(v["usage"]["completion_tokens"], tokens.len(), "{body}");
+        assert_eq!(v["usage"]["input_tokens"], n_prompt, "{body}");
+        assert_eq!(v["usage"]["output_tokens"], tokens.len(), "{body}");
     }
 }
 
@@ -2051,18 +1902,14 @@ async fn a_continuation_reuses_what_its_generation_cached() {
     let node = TestNode::start(&[]).await;
     use base64::Engine as _;
     let key = |byte: u8| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([byte; 32]);
-    let cached = |v: &Value| {
-        v["usage"]["prompt_tokens_details"]["cached_tokens"]
-            .as_u64()
-            .unwrap()
-    };
+    let cached = |v: &Value| v["usage"]["cached_tokens"].as_u64().unwrap();
 
     let mut first = request(LONG_TEXT, 40);
     first["cache_key"] = key(7).into();
-    let (status, answered) = node.chat_json(&first).await;
+    let (status, answered) = node.answered(&first).await;
     assert_eq!(status, 200, "{answered}");
-    let original_prompt = answered["usage"]["prompt_tokens"].as_u64().unwrap();
-    let message = &answered["choices"][0]["message"];
+    let original_prompt = answered["usage"]["input_tokens"].as_u64().unwrap();
+    let message = &answered;
     let (reasoning, content) = (
         text_of(message, "reasoning_content"),
         text_of(message, "content"),
@@ -2075,9 +1922,9 @@ async fn a_continuation_reuses_what_its_generation_cached() {
 
     let mut next = continued(&content, &reasoning, field);
     next["cache_key"] = key(7).into();
-    let (status, resumed) = node.chat_json(&next).await;
+    let (status, resumed) = node.answered(&next).await;
     assert_eq!(status, 200, "{resumed}");
-    let prompt = resumed["usage"]["prompt_tokens"].as_u64().unwrap();
+    let prompt = resumed["usage"]["input_tokens"].as_u64().unwrap();
     assert!(prompt > original_prompt, "{prompt} vs {original_prompt}");
     // At least the original prompt's whole blocks; the generation's own blocks too where
     // its text re-encodes to the tokens it was sampled as (the dev model's gibberish
@@ -2090,7 +1937,7 @@ async fn a_continuation_reuses_what_its_generation_cached() {
     );
 
     next["cache_key"] = key(8).into();
-    let (_, other) = node.chat_json(&next).await;
+    let (_, other) = node.answered(&next).await;
     assert_eq!(cached(&other), 0, "another key shares nothing");
 }
 
@@ -2107,21 +1954,22 @@ async fn multimodal_keys_in_text_parts_are_refused() {
         "input_audio",
         "file",
     ] {
-        let mut part = json!({"type": "text", "text": "hi"});
+        let mut part = json!({"type": "input_text", "text": "hi"});
         part[key] = json!({"url": "data:,"});
         let body = json!({
             "model": MODEL_ID,
-            "messages": [{"role": "user", "content": [part]}],
-            "max_completion_tokens": 2,
+            "input": [{"type": "message", "role": "user", "content": [part]}],
+            "max_output_tokens": 2,
         });
-        let (status, v) = node.chat_json(&body).await;
+        let (status, v) = node.answered(&body).await;
         assert_eq!(status, 400, "{key}: {v}");
         assert_eq!(v["error"]["type"], "invalid_request_error");
         // And on the image part itself.
-        let mut part = json!({"type": "image_url", "image_url": {"url": "data:,"}});
+        let mut part = json!({"type": "input_image", "image_url": "data:,"});
         part[key] = json!("x");
-        let body = json!({"model": MODEL_ID, "messages": [{"role": "user", "content": [part]}]});
-        let (status, _) = node.chat_json(&body).await;
+        let body = json!({"model": MODEL_ID, "input": [
+            {"type": "message", "role": "user", "content": [part]}]});
+        let (status, _) = node.answered(&body).await;
         assert_eq!(status, 400, "{key} on an image part");
     }
     assert_eq!(node.stats(), Stats::default());
@@ -2293,16 +2141,14 @@ fn boot_reads_the_machines_own_swap_list() {
 fn generation_is_capped_at_the_node() {
     use eidola_common::engine_protocol::MAX_COMPLETION_TOKENS;
     use eidola_engine::secret::SaltDeriver;
-    use eidola_server_engine::{api, pipeline};
+    use eidola_server_engine::pipeline;
 
     let model = loaded();
     let salts = SaltDeriver::new();
     let prepare = |asked: Option<u32>, window| {
         let mut body = request("hi", 1);
-        body["stream"] = true.into();
-        body["stream_options"] = json!({"include_usage": true});
-        body["max_completion_tokens"] = json!(asked);
-        let req = api::parse_request(body.to_string().as_bytes(), MODEL_ID).unwrap();
+        body["max_output_tokens"] = json!(asked);
+        let req = read_request(&body);
         pipeline::prepare(&model, &salts, window, 1, req).unwrap()
     };
     let cap = MAX_COMPLETION_TOKENS;

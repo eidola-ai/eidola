@@ -25042,7 +25042,6 @@ pub(crate) fn preflight_eidola_prompt(
     prompt_rules::thinking(
         format,
         Thinking {
-            enable_thinking: None,
             reasoning_effort: request.reasoning_effort,
             continuation: subset.continuation,
         },

@@ -11,10 +11,16 @@ use eidola_common::engine_protocol::{
     GATEWAY_MAX_REQUEST_BODY_BYTES, MAX_REQUEST_BODY_BYTES, check_request_json,
 };
 use eidola_engine::secret::SaltDeriver;
-use eidola_server_engine::{api::parse_request, pipeline};
+use eidola_server_engine::items::{self, ValidRequest};
+use eidola_server_engine::pipeline;
 use std::sync::atomic::Ordering;
 
 // All measurements in this binary share one allocator's counters.
+/// The request alone: what its answer is checked with is not preparation's.
+fn parse_request(body: &str) -> ValidRequest {
+    items::parse_request(body.as_bytes(), "m").unwrap().0
+}
+
 static MEASUREMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
@@ -46,7 +52,8 @@ fn expanded_words_peak() {
                 ("reordered_marks", "\u{315}\u{344}\u{327}"),
                 ("hangul", "각"),
             ] {
-                let prefix = r#"{"model":"m","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"a "#;
+                let prefix =
+                    r#"{"model":"m","input":[{"type":"message","role":"user","content":"a "#;
                 let suffix = "\"}]}";
                 let repeats = (size - prefix.len() - suffix.len()) / pattern.len();
                 let mut body = String::with_capacity(size);
@@ -58,7 +65,7 @@ fn expanded_words_peak() {
                 body.extend(std::iter::repeat_n(' ', size - body.len()));
                 let values = check_request_json(body.as_bytes()).unwrap().values;
                 let before = CURRENT.load(Ordering::SeqCst);
-                let req = parse_request(body.as_bytes(), "m").unwrap();
+                let req = parse_request(&body);
                 PEAK.store(CURRENT.load(Ordering::SeqCst), Ordering::SeqCst);
                 let result = pipeline::prepare(&model, &salts, caps::MAX_MODEL_LEN, 1, req);
                 let peak = PEAK.load(Ordering::SeqCst) - before;
@@ -141,8 +148,7 @@ fn an_answer_with_its_lengths_is_prepared_within_the_reservation() {
                 + size * PREPARED_PER_BODY_BYTE
                 + 6 * u64::from(caps::MAX_MODEL_LEN);
             let before = CURRENT.load(Ordering::SeqCst);
-            let (request, kept) =
-                eidola_server_engine::items::parse_request(body.as_bytes(), "m").unwrap();
+            let (request, kept) = items::parse_request(body.as_bytes(), "m").unwrap();
             PEAK.store(CURRENT.load(Ordering::SeqCst), Ordering::SeqCst);
             let result = pipeline::prepare(&model, &salts, caps::MAX_MODEL_LEN, 1, request);
             let peak = PEAK.load(Ordering::SeqCst) - before;
@@ -156,8 +162,7 @@ fn an_answer_with_its_lengths_is_prepared_within_the_reservation() {
                 .remove("tokens");
             let without = without.to_string();
             let before = CURRENT.load(Ordering::SeqCst);
-            let (request, kept) =
-                eidola_server_engine::items::parse_request(without.as_bytes(), "m").unwrap();
+            let (request, kept) = items::parse_request(without.as_bytes(), "m").unwrap();
             PEAK.store(CURRENT.load(Ordering::SeqCst), Ordering::SeqCst);
             drop(pipeline::prepare(
                 &model,
@@ -219,7 +224,7 @@ fn preparation_peaks(sizes: &[usize], fixed_token_bytes: u64) {
             ] {
                 let wrap = |s: &str| {
                     format!(
-                        r#"{{"model":"m","stream":true,"stream_options":{{"include_usage":true}},"messages":[{{"role":"user","content":{}}}]}}"#,
+                        r#"{{"model":"m","input":[{{"type":"message","role":"user","content":{}}}]}}"#,
                         serde_json::to_string(s).unwrap()
                     )
                 };
@@ -250,7 +255,7 @@ fn preparation_peaks(sizes: &[usize], fixed_token_bytes: u64) {
                     for &limit in limits {
                         let before = CURRENT.load(Ordering::SeqCst);
                         PEAK.store(before, Ordering::SeqCst);
-                        let req = parse_request(body.as_bytes(), "m").unwrap();
+                        let req = parse_request(&body);
                         let read_peak = PEAK.load(Ordering::SeqCst) - before + body.len();
                         assert!(read_peak as u64 <= read_slot_bytes(size as u64, values as u64));
                         // The HTTP task drops the body before preparation. Its
@@ -293,6 +298,19 @@ fn preparation_peaks(sizes: &[usize], fixed_token_bytes: u64) {
     }
 }
 
+fn message(role: &str, content: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"type": "message", "role": role, "content": content})
+}
+
+/// A conversation whose one call has `arguments`.
+fn called(arguments: String) -> serde_json::Value {
+    serde_json::json!([
+        message("user", "hi".into()),
+        {"type": "function_call", "call_id": "c", "name": "f", "arguments": arguments},
+        {"type": "function_call_output", "call_id": "c", "output": "ok"},
+    ])
+}
+
 #[test]
 #[ignore = "rendering and nested request data at both body caps"]
 fn rendered_data_peak() {
@@ -322,62 +340,56 @@ fn rendered_data_peak() {
                 "schema",
             ] {
                 let mut request = serde_json::json!({
-                    "model": "m", "stream": true, "stream_options": {"include_usage": true},
-                    "messages": [{"role": "user", "content": "hi"}]
+                    "model": "m",
+                    "input": [message("user", "hi".into())]
                 });
                 let text = format!("a {}\n", "\u{344}".repeat((size - 8192) / 2));
                 match shape {
                     "description" => {
-                        request["tools"] = serde_json::json!([{"type":"function", "function":{"name":"f", "description":text, "parameters":{"type":"object"}}}])
+                        request["tools"] = serde_json::json!([{"type":"function", "name":"f", "description":text, "parameters":{"type":"object"}}])
                     }
                     "arguments" => {
-                        request["messages"] = serde_json::json!([
-                            {"role":"user", "content":"hi"},
-                            {"role":"assistant", "tool_calls":[{"id":"c", "type":"function", "function":{"name":"f", "arguments":serde_json::to_string(&serde_json::json!({"a": text})).unwrap()}}]},
-                            {"role":"tool", "tool_call_id":"c", "content":"ok"}
-                        ])
+                        let arguments = serde_json::json!({"a": text}).to_string();
+                        request["input"] = called(arguments);
                     }
                     "reasoning" => {
-                        request["messages"] = serde_json::json!([
-                            {"role":"user", "content":"hi"},
-                            {"role":"assistant", "content":"ok", "reasoning_content":text},
-                            {"role":"user", "content":"hi"}
+                        request["input"] = serde_json::json!([
+                            message("user", "hi".into()),
+                            {"type": "reasoning", "content": text},
+                            message("assistant", "ok".into()),
+                            message("user", "hi".into()),
                         ])
                     }
                     "escaped" => {
-                        request["messages"][0]["content"] =
+                        request["input"][0]["content"] =
                             serde_json::Value::String(format!("{}\n", "a".repeat(size - 8192)))
                     }
                     "parts" => {
                         let part = serde_json::json!({"type":"text", "text":"a"});
-                        request["messages"][0]["content"] =
+                        request["input"][0]["content"] =
                             serde_json::Value::Array(vec![part; 50_000]);
                     }
                     "parameters" | "parameters_tail" => {
-                        let args: serde_json::Map<_, _> = (0..120_000)
+                        let mut args: serde_json::Map<_, _> = (0..120_000)
                             .map(|i| (format!("a{i}"), serde_json::json!("")))
                             .collect();
-                        request["messages"] = serde_json::json!([
-                            {"role":"user", "content":"hi"},
-                            {"role":"assistant", "tool_calls":[{"id":"c", "type":"function", "function":{"name":"f", "arguments":args}}]},
-                            {"role":"tool", "tool_call_id":"c", "content":"ok"}
-                        ]);
                         if shape == "parameters_tail" {
                             // Combine per-parameter markup with a nearly full
                             // body of NFC-expanding text and a long whitespace run.
-                            let base = serde_json::to_string(&request).unwrap().len();
+                            let text = serde_json::to_string(&args).unwrap();
+                            let base = serde_json::to_string(&text).unwrap().len();
                             let spaces = 1_000_005;
                             let content = format!(
                                 "a{}{}",
                                 " ".repeat(spaces),
                                 "\u{344}".repeat((size - base - spaces - 8192) / 2)
                             );
-                            request["messages"][1]["tool_calls"][0]["function"]["arguments"]["a0"] =
-                                serde_json::Value::String(content);
+                            args.insert("a0".into(), serde_json::Value::String(content));
                         }
+                        request["input"] = called(serde_json::to_string(&args).unwrap());
                     }
                     "schema" => {
-                        request["tools"] = serde_json::json!([{"type":"function", "function":{"name":"f", "parameters":vec![serde_json::json!({"a":[0]}); 60_000]}}])
+                        request["tools"] = serde_json::json!([{"type":"function", "name":"f", "parameters":vec![serde_json::json!({"a":[0]}); 60_000]}])
                     }
                     _ => unreachable!(),
                 }
@@ -388,7 +400,7 @@ fn rendered_data_peak() {
                 body.extend(std::iter::repeat_n(' ', size - body.len()));
                 let values = check_request_json(body.as_bytes()).unwrap().values;
                 let before = CURRENT.load(Ordering::SeqCst);
-                let req = parse_request(body.as_bytes(), "m").unwrap();
+                let req = parse_request(&body);
                 PEAK.store(CURRENT.load(Ordering::SeqCst), Ordering::SeqCst);
                 let result = pipeline::prepare(&model, &salts, caps::MAX_MODEL_LEN, 1, req);
                 let peak = PEAK.load(Ordering::SeqCst) - before;

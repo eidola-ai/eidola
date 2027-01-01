@@ -389,7 +389,6 @@ pub(crate) fn keeps_answer(
         return false;
     };
     let thinking = prompt_rules::Thinking {
-        enable_thinking: None,
         reasoning_effort,
         continuation,
     };

@@ -121,7 +121,7 @@ async fn the_counts_follow_the_engine_coarsened() {
     let mut keyed = request(&"a story about a lighthouse keeper ".repeat(6), 4);
     keyed["cache_key"] = "A".repeat(43).into();
     for _ in 0..2 {
-        let (status, v) = node.chat_json(&keyed).await;
+        let (status, v) = node.answered(&keyed).await;
         assert_eq!(status, 200, "{v}");
     }
     let s = node.stats();
@@ -133,7 +133,7 @@ async fn the_counts_follow_the_engine_coarsened() {
     // While a long request runs, it is a running sequence, and the only admission slot
     // is taken, so the next request is refused `overloaded`.
     let long = request("Tell me a very long story.", 1000);
-    let running = node.chat(&long).send().await.unwrap();
+    let running = node.ask(&long).send().await.unwrap();
     let mut running = running.bytes_stream();
     running.next().await.unwrap().unwrap();
     node.wait_for(Duration::from_secs(10), |s| s.running == 1)
@@ -143,7 +143,7 @@ async fn the_counts_follow_the_engine_coarsened() {
         count(&node, "engine.node.sequences", &[("state", "running")]),
         1
     );
-    let (status, v) = node.chat_json(&request("hi", 2)).await;
+    let (status, v) = node.answered(&request("hi", 2)).await;
     assert_eq!(status, 503);
     assert_eq!(v["error"]["type"], "overloaded");
     drop(running);
@@ -237,7 +237,7 @@ async fn the_instruments_export_what_the_node_observes() {
             &provider, "test",
         ));
 
-    let (status, v) = node.chat_json(&request("hi", 2)).await;
+    let (status, v) = node.answered(&request("hi", 2)).await;
     assert_eq!(status, 200, "{v}");
     assert!(
         exporter.get_finished_metrics().unwrap().is_empty(),
@@ -339,25 +339,23 @@ async fn a_seed_reaches_no_log_metric_or_refusal() {
     let mut seeded = request("hi", 4);
     seeded["temperature"] = 1.0.into();
     seeded["seed"] = SEED.into();
-    let (status, v) = node.chat_json(&seeded).await;
+    let (status, v) = node.answered(&seeded).await;
     assert_eq!(status, 200, "{v}");
-    let mut streamed = seeded.clone();
-    streamed["stream"] = true.into();
-    let events = node.chat_stream(&streamed).await;
+    let events = node.events(&seeded).await;
     assert!(!events.concat().contains(&seed));
 
     let mut refused = seeded.clone();
     refused["stop"] = serde_json::json!(["a", "b", "c", "d", "e"]);
-    let (status, v) = node.chat_json(&refused).await;
+    let (status, v) = node.answered(&refused).await;
     assert_eq!(status, 400, "{v}");
     assert!(!v.to_string().contains(&seed), "{v}");
     let mut negative = request("hi", 4);
     negative["seed"] = serde_json::json!(-(SEED as i64));
-    let (status, v) = node.chat_json(&negative).await;
+    let (status, v) = node.answered(&negative).await;
     assert_eq!(status, 400, "{v}");
     assert!(!v.to_string().contains(&seed), "{v}");
 
-    // The same by the items route, with a cache key and what was said.
+    // With a cache key and what was said, too.
     const SAID: &str = "xylophone-confidence";
     let key = common::api_suite::key(0x5a);
     let items = serde_json::json!({

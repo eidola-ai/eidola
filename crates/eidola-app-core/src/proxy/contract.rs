@@ -289,7 +289,6 @@ pub(super) fn check_items(
     prompt_rules::thinking(
         format,
         prompt_rules::Thinking {
-            enable_thinking: None,
             reasoning_effort: request.reasoning_effort,
             continuation: subset.continuation,
         },

@@ -63,7 +63,6 @@ pub fn check_prompt(
     prompt_rules::thinking(
         format,
         Thinking {
-            enable_thinking: None,
             reasoning_effort: sent.reasoning_effort,
             continuation: subset.continuation,
         },

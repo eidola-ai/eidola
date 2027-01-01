@@ -24,7 +24,7 @@ use eidola_server_engine::http::{self, AppState};
 use eidola_server_engine::pipeline::Decoder;
 use eidola_server_engine::telemetry::{Source, Value as Observed};
 use eidola_server_engine::worker::{self, Admission, EngineHandle};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 /// The mock executor's step time.
 const STEP: Duration = Duration::from_millis(20);
@@ -161,16 +161,13 @@ async fn node_stepping(config: DrainConfig, max_seqs: u32, step: Duration) -> No
     }
 }
 
-/// A chat request to the node at `base`, as the gateway sends it.
-fn chat(client: &reqwest::Client, base: &str, body: &Value) -> reqwest::RequestBuilder {
-    let mut body = body.clone();
-    body["stream"] = true.into();
-    body["stream_options"] = json!({"include_usage": true});
+/// What `body` asks ([`common::asked`]), sent to the node at `base`, as the gateway sends it.
+fn ask(client: &reqwest::Client, base: &str, body: &Value) -> reqwest::RequestBuilder {
     client
-        .post(format!("{base}/v1/chat/completions"))
+        .post(format!("{base}/v1/responses"))
         .bearer_auth(common::TOKEN)
         .header("x-eidola-weights-sha256", common::weights_hash())
-        .json(&body)
+        .json(&common::asked(body))
 }
 
 /// A probe's status and unpadded body.
@@ -186,8 +183,8 @@ async fn get(client: &reqwest::Client, base: &str, path: &str) -> (u16, String) 
 }
 
 impl Node {
-    fn chat(&self, body: &Value) -> reqwest::RequestBuilder {
-        chat(&self.client, &self.base, body)
+    fn ask(&self, body: &Value) -> reqwest::RequestBuilder {
+        ask(&self.client, &self.base, body)
     }
 
     async fn get(&self, path: &str) -> (u16, String) {
@@ -231,8 +228,8 @@ async fn read_stream(response: reqwest::Response) -> (Vec<String>, Value) {
     assert_eq!(response.status().as_u16(), 200);
     let wire = response.bytes().await.unwrap();
     let events = common::events_of(&wire);
-    let completion = common::completion(&events);
-    (events, completion)
+    let answer = common::answer_of(&events);
+    (events, answer)
 }
 
 /// `body`'s refusal: its status and `error.type`.
@@ -253,14 +250,14 @@ async fn streams_in_flight_finish_whole_within_the_deadline() {
         flush: Duration::from_secs(1),
     };
     let mut node = node(config, 4).await;
-    let a = node.chat(&common::request("one", 40)).send().await.unwrap();
-    let b = node.chat(&common::request("two", 40)).send().await.unwrap();
+    let a = node.ask(&common::request("one", 40)).send().await.unwrap();
+    let b = node.ask(&common::request("two", 40)).send().await.unwrap();
     let start = node.begin_drain();
     for response in [a, b] {
         let (events, done) = read_stream(response).await;
         assert_eq!(events.last().unwrap(), "[DONE]");
-        assert_eq!(done["choices"][0]["finish_reason"], "length", "{done}");
-        assert_eq!(done["usage"]["completion_tokens"], 40, "{done}");
+        assert_eq!(done["finish"], "length", "{done}");
+        assert_eq!(done["usage"]["output_tokens"], 40, "{done}");
     }
     let served = tokio::time::timeout(Duration::from_secs(10), &mut node.served)
         .await
@@ -294,7 +291,7 @@ async fn new_requests_during_the_drain_are_refused_before_admission() {
     node.begin_drain();
     node.draining().await;
 
-    let (status, kind) = refusal(node.chat(&common::request("hi", 4)).send().await.unwrap()).await;
+    let (status, kind) = refusal(node.ask(&common::request("hi", 4)).send().await.unwrap()).await;
     assert_eq!((status, kind.as_str()), (503, "draining"));
     assert_eq!(
         refused_before_admission(status, &kind),
@@ -302,7 +299,7 @@ async fn new_requests_during_the_drain_are_refused_before_admission() {
     );
     let unread = node
         .client
-        .post(format!("{}/v1/chat/completions", node.base))
+        .post(format!("{}/v1/responses", node.base))
         .bearer_auth(common::TOKEN)
         .header("x-eidola-weights-sha256", common::weights_hash())
         .header("content-type", "application/json")
@@ -375,7 +372,7 @@ async fn the_deadline_ends_what_is_left_with_its_usage() {
     // One seat: the declared request waits behind the long one.
     let mut node = node(config, 1).await;
     let long = node
-        .chat(&common::request("go on", 900))
+        .ask(&common::request("go on", 900))
         .send()
         .await
         .unwrap();
@@ -398,7 +395,7 @@ async fn the_deadline_ends_what_is_left_with_its_usage() {
         new_tokens: 1000,
     }
     .to_value();
-    let waiting = tokio::spawn(node.chat(&declared).send());
+    let waiting = tokio::spawn(node.ask(&declared).send());
     while node.engine.stats().waiting < 1 {
         assert!(start.elapsed() < Duration::from_secs(20), "it never queued");
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -407,16 +404,16 @@ async fn the_deadline_ends_what_is_left_with_its_usage() {
     let start = node.begin_drain();
     let (events, done) = read_stream(long).await;
     assert_eq!(events.last().unwrap(), "[DONE]");
-    assert_eq!(done["choices"][0]["finish_reason"], "length", "{done}");
-    let generated = done["usage"]["completion_tokens"].as_u64().unwrap();
+    assert_eq!(done["finish"], "length", "{done}");
+    let generated = done["usage"]["output_tokens"].as_u64().unwrap();
     assert!(generated > 0 && generated < 900, "{done}");
     // The final usage is the count of the last running usage, past which nothing was
     // given out.
     let running: Vec<u64> = events
         .iter()
         .filter_map(|e| serde_json::from_str::<Value>(e).ok())
-        .filter(|c| !c["choices"].as_array().unwrap().is_empty())
-        .filter_map(|c| c["usage"]["completion_tokens"].as_u64())
+        .filter(|e| e["type"] != "response.done")
+        .filter_map(|e| e["output_tokens"].as_u64())
         .collect();
     assert_eq!(running.last().copied(), Some(generated));
     assert!(start.elapsed() >= config.deadline);
@@ -461,7 +458,7 @@ async fn a_draining_stream_ends_in_time_to_deliver_its_ending() {
     };
     let mut node = node_stepping(config, 4, Duration::ZERO).await;
     let long = node
-        .chat(&common::request("go on", 900))
+        .ask(&common::request("go on", 900))
         .send()
         .await
         .unwrap();
@@ -471,8 +468,8 @@ async fn a_draining_stream_ends_in_time_to_deliver_its_ending() {
     let took = start.elapsed();
     assert!(took < config.deadline + config.flush, "{took:?}");
     assert_eq!(events.last().unwrap(), "[DONE]");
-    assert_eq!(done["choices"][0]["finish_reason"], "length", "{done}");
-    let generated = done["usage"]["completion_tokens"].as_u64().unwrap();
+    assert_eq!(done["finish"], "length", "{done}");
+    let generated = done["usage"]["output_tokens"].as_u64().unwrap();
     assert!(generated < 900, "it was ended short: {done}");
     assert_eq!(node.drain.streams_cut(), 1);
     let served = tokio::time::timeout(Duration::from_secs(10), &mut node.served)
@@ -582,7 +579,7 @@ async fn sigterm_drains_the_node() {
     .unwrap();
     let base = format!("http://{addr}");
     let client = common::http_client();
-    let open = chat(&client, &base, &common::request("hi", 40))
+    let open = ask(&client, &base, &common::request("hi", 40))
         .send()
         .await
         .unwrap();
@@ -595,7 +592,7 @@ async fn sigterm_drains_the_node() {
     let late = common::http_client();
     let start = Instant::now();
     let (status, kind) = loop {
-        let r = chat(&late, &base, &common::request("late", 4))
+        let r = ask(&late, &base, &common::request("late", 4))
             .send()
             .await
             .unwrap();
@@ -610,8 +607,8 @@ async fn sigterm_drains_the_node() {
 
     let (events, done) = read_stream(open).await;
     assert_eq!(events.last().unwrap(), "[DONE]");
-    assert_eq!(done["choices"][0]["finish_reason"], "length", "{done}");
-    assert_eq!(done["usage"]["completion_tokens"], 40, "{done}");
+    assert_eq!(done["finish"], "length", "{done}");
+    assert_eq!(done["usage"]["output_tokens"], 40, "{done}");
 
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {

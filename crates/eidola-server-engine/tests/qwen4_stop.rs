@@ -430,16 +430,8 @@ fn where_a_stop_falls() {
     assert_eq!(run(&["more and"]), plain);
 }
 
-fn parse_chunks(events: &[String]) -> Vec<Value> {
-    assert_eq!(events.last().map(String::as_str), Some("[DONE]"));
-    events[..events.len() - 1]
-        .iter()
-        .map(|e| serde_json::from_str(e).unwrap())
-        .collect()
-}
-
 /// On the node: a stop taken from the middle of the model's reasoning ends the answer
-/// there, streamed or not, with `stop` and the tokens counted to it, and cancels the
+/// there, with `stop` and the tokens counted to it, and cancels the
 /// request in the engine.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stop_ends_the_answer_and_the_request() {
@@ -449,16 +441,13 @@ async fn a_stop_ends_the_answer_and_the_request() {
         json!({
             "model": QWEN4_MODEL_ID,
             "messages": [{"role": "user", "content": "Tell me about the quick brown fox."}],
-            "max_completion_tokens": max,
+            "max_output_tokens": max,
             "temperature": 0.0,
         })
     };
-    let (status, full) = node.chat_json(&request(max)).await;
+    let (status, full) = node.answered(&request(max)).await;
     assert_eq!(status, 200, "{full}");
-    let reasoning = full["choices"][0]["message"]["reasoning_content"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
+    let reasoning = full["reasoning_content"].as_str().unwrap_or("").to_string();
     // Three characters from the middle that are the model's own bytes (no U+FFFD the
     // decoding put in place of invalid ones).
     let chars: Vec<char> = reasoning.chars().collect();
@@ -471,36 +460,13 @@ async fn a_stop_ends_the_answer_and_the_request() {
 
     let mut body = request(16 * max);
     body["stop"] = json!([stop, "\u{1}never\u{1}"]);
-    for stream in [false, true] {
-        let (text, finish, usage) = if stream {
-            let chunks = parse_chunks(&node.chat_stream(&body).await);
-            let mut text = String::new();
-            let mut finish = Value::Null;
-            for c in &chunks {
-                if let Some(ch) = c["choices"].get(0) {
-                    text.push_str(ch["delta"]["reasoning_content"].as_str().unwrap_or(""));
-                    assert!(ch["delta"]["content"].as_str().unwrap_or("").is_empty());
-                    if !ch["finish_reason"].is_null() {
-                        finish = ch["finish_reason"].clone();
-                    }
-                }
-            }
-            (text, finish, chunks.last().unwrap()["usage"].clone())
-        } else {
-            let (status, v) = node.chat_json(&body).await;
-            assert_eq!(status, 200, "{v}");
-            let m = &v["choices"][0]["message"];
-            assert!(m["content"].as_str().unwrap_or("").is_empty(), "{v}");
-            (
-                m["reasoning_content"].as_str().unwrap_or("").to_string(),
-                v["choices"][0]["finish_reason"].clone(),
-                v["usage"].clone(),
-            )
-        };
-        assert_eq!(text, reasoning[..cut], "stream={stream}");
-        assert_eq!(finish, "stop");
-        assert!(finish != "length");
-        let used = usage["completion_tokens"].as_u64().unwrap();
+    for _ in 0..2 {
+        let (status, v) = node.answered(&body).await;
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(v["content"], "", "{v}");
+        assert_eq!(v["reasoning_content"], reasoning[..cut], "{v}");
+        assert_eq!(v["finish"], "stop");
+        let used = v["usage"]["output_tokens"].as_u64().unwrap();
         assert!(used >= 1 && used < max as u64, "{used}");
     }
     let s = node

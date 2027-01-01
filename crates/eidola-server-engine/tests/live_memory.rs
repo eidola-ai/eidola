@@ -48,8 +48,6 @@ use eidola_engine::engine::{CacheScope, Request, SchedulerConfig};
 use eidola_engine::mock::{Geometry, MockConfig, MockExecutor, mimo_like_spec};
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::secret::SaltDeriver;
-use eidola_server_engine::api::parse_request;
-use eidola_server_engine::http::{ResponseMeta, delta_event};
 use eidola_server_engine::items::{self, Answer};
 use eidola_server_engine::model::{Codec, LoadedModel};
 use eidola_server_engine::pipeline::{self, Decoder};
@@ -78,11 +76,11 @@ fn models() -> [(&'static str, Load, Architecture); 5] {
 }
 
 /// A tool to call, so every format parses calls.
-const TOOLS: &str = r#"[{"type":"function","function":{"name":"run","parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}}}]"#;
+const TOOLS: &str = r#"[{"type":"function","name":"run","parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}}]"#;
 
 fn body(tools: &str) -> String {
     format!(
-        r#"{{"model":"m","stream":true,"stream_options":{{"include_usage":true}},"messages":[{{"role":"user","content":"hi"}}],"tools":{tools}}}"#
+        r#"{{"model":"m","input":[{{"type":"message","role":"user","content":"hi"}}],"tools":{tools}}}"#
     )
 }
 
@@ -177,12 +175,6 @@ fn encode(model: &LoadedModel, text: &str) -> Vec<u32> {
 fn output_peaks(n_text_bytes: usize) {
     let _measurement = MEASUREMENT.lock().unwrap_or_else(|p| p.into_inner());
     let salts = SaltDeriver::new();
-    let meta = ResponseMeta {
-        id: "chatcmpl-0".into(),
-        created: 0,
-        model: "m".into(),
-        prompt_tokens: 1,
-    };
     for (name, load, arch) in models() {
         let model = load();
         let budget = arch.devices()[0].output_bytes_per_token;
@@ -211,53 +203,13 @@ fn output_peaks(n_text_bytes: usize) {
                     EngineFinish::Length,
                 ),
             ] {
-                let req = parse_request(body(TOOLS).as_bytes(), "m").unwrap();
-                let prepared =
-                    pipeline::prepare(&model, &salts, caps::MAX_MODEL_LEN, 1, req).unwrap();
                 let ids: Vec<u32> = opening
                     .iter()
                     .copied()
                     .chain(std::iter::repeat_n(token, n))
                     .chain(closing.iter().copied())
                     .collect();
-                let before = CURRENT.load(Ordering::SeqCst);
-                PEAK.store(before, Ordering::SeqCst);
-                let mut decoder =
-                    Decoder::new(model.clone(), prepared.output, prepared.stop, "c".into());
-                let mut framer = Framer::new(STREAM_CADENCE);
-                let (mut calls, mut given) = (0, 0);
-                let chunks = ids.chunks(4).count();
-                for (i, chunk) in ids.chunks(4).enumerate() {
-                    let last = i + 1 == chunks;
-                    let step = decoder.push(chunk, last.then_some(finish)).unwrap();
-                    // As the response's stream queues it: the chunk is encoded while the
-                    // step is held, and waits in the framer for its frames.
-                    if !step.delta.is_empty() {
-                        let usage = serde_json::json!({"completion_tokens": i});
-                        framer.push(&delta_event(&meta, &step.delta, usage));
-                    }
-                    calls += step.delta.tool_calls.len();
-                    given += step.delta.content.len() + step.delta.reasoning_content.len();
-                    drop(step);
-                    while framer.backlog() > 0 {
-                        drop(framer.frame());
-                    }
-                }
-                let peak = PEAK.load(Ordering::SeqCst) - before;
-                let per_token = peak as f64 / n as f64;
-                println!("OUTPUT {name} {shape} token={token} cost={cost} n={n} {per_token:.1}");
-                match shape {
-                    "call" => assert_eq!(calls, 1, "{name}/{token}: the call is parsed"),
-                    _ => assert!(given >= n, "{name}/{shape}/{token}: the text is given out"),
-                }
-                assert!(
-                    peak as u64 <= budget * n as u64 + 64 * 1024,
-                    "{name}/{shape}/{token}: {peak} > {budget} × {n}"
-                );
-                drop((decoder, framer));
-                drop(prepared.request);
-
-                let asked = items_body(TOOLS);
+                let asked = body(TOOLS);
                 let (req, answer_of) = items::parse_request(asked.as_bytes(), "m").unwrap();
                 let prepared =
                     pipeline::prepare(&model, &salts, caps::MAX_MODEL_LEN, 1, req).unwrap();
@@ -267,35 +219,18 @@ fn output_peaks(n_text_bytes: usize) {
                 let (read, checking) = item_output(&model, prepared, checked, &ids, finish);
                 let peak = PEAK.load(Ordering::SeqCst) - before;
                 println!(
-                    "ITEMS {name} {shape} token={token} cost={cost} n={n} {:.1}, {:.1} checking",
+                    "OUTPUT {name} {shape} token={token} cost={cost} n={n} {:.1}, {:.1} checking",
                     read as f64 / n as f64,
                     checking as f64 / n as f64
                 );
                 assert!(
                     peak as u64 <= budget * n as u64 + 64 * 1024,
-                    "items {name}/{shape}/{token}: {peak} > {budget} × {n}"
+                    "{name}/{shape}/{token}: {peak} > {budget} × {n}"
                 );
                 drop(ids);
             }
         }
     }
-}
-
-/// An items request with these tools.
-fn items_body(tools: &str) -> String {
-    let chat: serde_json::Value = serde_json::from_str(&body(tools)).unwrap();
-    let mut tools = chat["tools"].clone();
-    for tool in tools.as_array_mut().unwrap() {
-        let mut function = tool["function"].take();
-        function["type"] = "function".into();
-        *tool = function;
-    }
-    serde_json::json!({
-        "model": "m",
-        "input": [{"type": "message", "role": "user", "content": "hi"}],
-        "tools": tools,
-    })
-    .to_string()
 }
 
 /// Reads `ids` into an answer's items as their stream does, its events queued for their
@@ -411,7 +346,7 @@ fn a_check_is_within_the_output_it_checks() {
     for (name, load, arch) in models() {
         let model = load();
         let budget = arch.devices()[0].output_bytes_per_token;
-        let mut asked: serde_json::Value = serde_json::from_str(&items_body(TOOLS)).unwrap();
+        let mut asked: serde_json::Value = serde_json::from_str(&body(TOOLS)).unwrap();
         asked["reasoning_effort"] = "high".into();
         let asked = asked.to_string();
         for split in [false, true] {
@@ -441,8 +376,8 @@ fn a_check_is_within_the_output_it_checks() {
 
 fn plain_request() -> serde_json::Value {
     serde_json::json!({
-        "model": "m", "stream": true, "stream_options": {"include_usage": true},
-        "messages": [{"role": "user", "content": "hi"}]
+        "model": "m",
+        "input": [{"type": "message", "role": "user", "content": "hi"}]
     })
 }
 
@@ -464,15 +399,15 @@ fn generation_is_capped_at_the_node() {
     ] {
         let mut request = plain_request();
         if let Some(n) = asked {
-            request["max_completion_tokens"] = n.into();
+            request["max_output_tokens"] = n.into();
         }
-        let req = parse_request(request.to_string().as_bytes(), "m").unwrap();
+        let (req, _) = items::parse_request(request.to_string().as_bytes(), "m").unwrap();
         let prepared = pipeline::prepare(&model, &salts, caps::MAX_MODEL_LEN, 1, req).unwrap();
         assert_eq!(prepared.request.max_tokens, given, "{asked:?}");
         assert_eq!(prepared.window_bound, window_bound, "{asked:?}");
     }
     // A window that leaves less is what bounds it, and the ending is the window's.
-    let req = parse_request(plain_request().to_string().as_bytes(), "m").unwrap();
+    let (req, _) = items::parse_request(plain_request().to_string().as_bytes(), "m").unwrap();
     let prepared = pipeline::prepare(&model, &salts, 4096, 1, req).unwrap();
     assert_eq!(prepared.request.max_tokens, 4096 - prepared.prompt_tokens);
     assert!(prepared.window_bound);
@@ -495,7 +430,7 @@ fn output_reading_at_scale() {
 fn shaped_request(shape: &str, count: usize) -> String {
     let tool = |i: usize, properties: &str, description: &str| {
         format!(
-            r#"{{"type":"function","function":{{"name":"t{i}","description":"{description}","parameters":{{"type":"object","properties":{{{properties}}}}}}}}}"#
+            r#"{{"type":"function","name":"t{i}","description":"{description}","parameters":{{"type":"object","properties":{{{properties}}}}}}}"#
         )
     };
     match shape {
@@ -531,7 +466,7 @@ fn shaped_request(shape: &str, count: usize) -> String {
                 .map(|i| format!(r#""{}{i}""#, "s".repeat(count.min(255))))
                 .collect();
             format!(
-                r#"{{"model":"m","stream":true,"stream_options":{{"include_usage":true}},"messages":[{{"role":"user","content":"hi"}}],"stop":[{}]}}"#,
+                r#"{{"model":"m","input":[{{"type":"message","role":"user","content":"hi"}}],"stop":[{}]}}"#,
                 stop.join(",")
             )
         }
@@ -559,7 +494,7 @@ fn prepared_peaks(size: usize) {
                 if text.len() > size {
                     return None;
                 }
-                let req = parse_request(text.as_bytes(), "m").ok()?;
+                let (req, _) = items::parse_request(text.as_bytes(), "m").ok()?;
                 let prepared =
                     pipeline::prepare(&model, &salts, caps::MAX_MODEL_LEN, 1, req).ok()?;
                 Some((text.len(), prepared))

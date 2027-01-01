@@ -3,7 +3,7 @@
 //!
 //! It drives the node's own path without its HTTP side: `LoadedModel::load` (the weights
 //! hash checked, the reference model and the Engram map built as the node builds them),
-//! `api::parse_request` and `pipeline::prepare` (the format's encoder and tokenizer), the
+//! `items::parse_request` and `pipeline::prepare` (the format's encoder and tokenizer), the
 //! node's executor and scheduler configuration (`deepseek_cpu_config`,
 //! `scheduler_config`) over `DsCpuExecutor` and the engine core, and `pipeline::Decoder`
 //! (detokenizer, reasoning and tool-call parsers). The one difference from a node is the
@@ -27,8 +27,13 @@ use eidola_engine_cpu::deepseek::DsCpuExecutor;
 use eidola_server_engine::config::{CacheConfig, ExecutorKind, Sizing, WeightsStorage};
 use eidola_server_engine::model::{Codec, LoadedModel, Served};
 use eidola_server_engine::pipeline::{self, Decoder, Prepared};
-use eidola_server_engine::{api, deepseek_cpu_config, scheduler_config};
+use eidola_server_engine::{deepseek_cpu_config, items, scheduler_config};
 use serde_json::{Value, json};
+
+// The tests that include this file have it twice.
+#[allow(clippy::duplicate_mod)]
+#[path = "../../tests/support/as_items.rs"]
+mod as_items;
 
 /// The model id the runner's requests name (the node checks it; nothing else reads it).
 const MODEL_ID: &str = "deepseek-v4.1-flash";
@@ -114,26 +119,24 @@ impl PromptSpec {
         Ok(out)
     }
 
-    /// The request body the node would be sent, as its text: greedy, a stream with usage,
-    /// as the gateway forwards one, the messages and tools as the prompts file gives them.
-    fn body(&self, max_new_tokens: u32) -> String {
+    /// The request body the node would be sent, as its text: greedy, the items
+    /// that say what the prompts file's messages and tools do, every schema in the key order
+    /// it has there.
+    fn body(&self, max_new_tokens: u32) -> Result<String, String> {
         let mut body = ObjectBuilder::default();
         let mut put = |key: &str, value: Json| body.insert(key.to_string(), value);
         put("model", Json::Str(MODEL_ID.to_string()));
         put("messages", self.messages.clone());
         put(
-            "max_completion_tokens",
+            "max_output_tokens",
             BigInt::from_digits(false, &max_new_tokens.to_string()).into(),
         );
         put("temperature", Json::Float(0.0));
-        put("stream", Json::Bool(true));
-        let mut usage = ObjectBuilder::default();
-        usage.insert("include_usage".to_string(), Json::Bool(true));
-        put("stream_options", usage.finish());
         if let Some(tools) = &self.tools {
             put("tools", tools.clone());
         }
-        json::dumps_default(&body.finish())
+        as_items::items_request(&json::dumps_default(&body.finish()))
+            .map_err(|why| format!("{}: no items say {why}", self.name))
     }
 }
 
@@ -503,11 +506,11 @@ fn prepare(
     spec: &PromptSpec,
     max_new: u32,
 ) -> Result<Prepared, String> {
-    let body = spec.body(max_new).into_bytes();
+    let body = spec.body(max_new)?;
     let refused = |e: eidola_server_engine::error::ApiError| {
         format!("{}: refused: {}", spec.name, e.to_body())
     };
-    let valid = api::parse_request(&body, MODEL_ID).map_err(refused)?;
+    let (valid, _) = items::parse_request(body.as_bytes(), MODEL_ID).map_err(refused)?;
     pipeline::prepare(model, salts, max_model_len, id, valid).map_err(refused)
 }
 

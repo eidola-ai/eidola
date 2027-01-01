@@ -154,9 +154,9 @@ fn a_request_samples_at_the_model_cards_defaults() {
     let model = QWEN35.loaded();
     let sampling = |extra: &str| {
         let body = format!(
-            r#"{{"model": "m", "messages": [{{"role": "user", "content": "hi"}}], {extra}"max_completion_tokens": 1, "stream": true, "stream_options": {{"include_usage": true}}}}"#
+            r#"{{"model": "m", "messages": [{{"role": "user", "content": "hi"}}], {extra}"max_output_tokens": 1}}"#
         );
-        let valid = eidola_server_engine::api::parse_request(body.as_bytes(), "m").unwrap();
+        let valid = common::read_request(&serde_json::from_str(&body).unwrap());
         eidola_server_engine::pipeline::prepare(
             &model,
             &eidola_engine::secret::SaltDeriver::new(),
@@ -211,16 +211,11 @@ async fn every_prompt_answers_without_thinking() {
         "{text:?}"
     );
     let node = QWEN35.start(&[]).await;
-    let events = node
-        .chat_stream(&QWEN35.body(json!([user(LONG_TEXT)]), 6))
+    let (_, v) = node
+        .answered(&QWEN35.body(json!([user(LONG_TEXT)]), 6))
         .await;
-    let chunks: Vec<Value> = events[..events.len() - 1]
-        .iter()
-        .map(|e| serde_json::from_str(e).unwrap())
-        .collect();
-    let finish = &chunks[chunks.len() - 2]["choices"][0];
-    assert_eq!(finish["finish_reason"], "length");
-    assert_eq!(finish["continuable"], false);
+    assert_eq!(v["finish"], "length");
+    assert_eq!(v["continuable"], false);
 }
 
 /// Any reasoning effort but `none` turns Qwen3.5's thinking on, its one level: the node
@@ -243,40 +238,21 @@ async fn a_reasoning_effort_turns_thinking_on() {
     let node = QWEN35.start(&[]).await;
     let mut request = QWEN35.body(messages.clone(), 12);
     request["reasoning_effort"] = json!("low");
-    let (status, v) = node.chat_json(&request).await;
+    let (status, v) = node.answered(&request).await;
     assert_eq!(status, 200, "{v}");
-    let message = &v["choices"][0]["message"];
+    let message = &v;
     assert_eq!(
         text_of(message, "reasoning_content"),
         expected.reasoning_content
     );
     assert_eq!(text_of(message, "content"), expected.content);
-    assert_eq!(v["choices"][0]["finish_reason"], reason);
-    assert_eq!(usage(&v, "prompt_tokens"), ids.len() as u64);
+    assert_eq!(v["finish"], reason);
+    assert_eq!(usage(&v, "input_tokens"), ids.len() as u64);
 
     request["reasoning_effort"] = json!("none");
-    let (status, v) = node.chat_json(&request).await;
+    let (status, v) = node.answered(&request).await;
     assert_eq!(status, 200, "{v}");
-    assert_eq!(usage(&v, "prompt_tokens"), prompt_of_default(&messages));
-
-    let mut enable_on = QWEN35.body(messages.clone(), 12);
-    enable_on["enable_thinking"] = json!(true);
-    let (status, v) = node.chat_json(&enable_on).await;
-    assert_eq!(status, 200, "{v}");
-    let message = &v["choices"][0]["message"];
-    assert_eq!(
-        text_of(message, "reasoning_content"),
-        expected.reasoning_content
-    );
-    assert_eq!(text_of(message, "content"), expected.content);
-    assert_eq!(v["choices"][0]["finish_reason"], reason);
-    assert_eq!(usage(&v, "prompt_tokens"), ids.len() as u64);
-
-    let mut enable_off = QWEN35.body(messages.clone(), 12);
-    enable_off["enable_thinking"] = json!(false);
-    let (status, v) = node.chat_json(&enable_off).await;
-    assert_eq!(status, 200, "{v}");
-    assert_eq!(usage(&v, "prompt_tokens"), prompt_of_default(&messages));
+    assert_eq!(usage(&v, "input_tokens"), prompt_of_default(&messages));
 }
 
 fn prompt_of_default(messages: &Value) -> u64 {
@@ -351,24 +327,24 @@ async fn a_tool_round_declaring_the_last_prompt_is_served() {
     let messages = first_turn_where(|n| n > 256);
     let mut first = QWEN35.body(messages.clone(), 6);
     first["cache_key"] = key(1).into();
-    let (status, answer) = node.chat_json(&first).await;
+    let (status, answer) = node.answered(&first).await;
     assert_eq!(status, 200, "{answer}");
-    let content = text_of(&answer["choices"][0]["message"], "content");
+    let content = text_of(&answer, "content");
     let mut round = messages.as_array().unwrap().clone();
     round.push(json!({"role": "assistant", "content": content, "tool_calls": [bash("ls")]}));
     round.push(json!({"role": "tool", "tool_call_id": "call_1", "content": "a.txt"}));
     let mut next = QWEN35.body(Value::Array(round), 6);
     next["cache_key"] = key(1).into();
     let added = (content.len() + 40) as u64;
-    let prefix = declared_prompt(usage(&answer, "prompt_tokens"), added, 2, WINDOW).unwrap();
-    let (status, served) = node.chat_json(&declaring(next.clone(), prefix)).await;
+    let prefix = declared_prompt(usage(&answer, "input_tokens"), added, 2, WINDOW).unwrap();
+    let (status, served) = node.answered(&declaring(next.clone(), prefix)).await;
     assert_eq!(status, 200, "{served}");
     assert!(
         cached(&served) >= u64::from(prefix.cached_tokens),
         "{served}"
     );
-    let (_, undeclared) = node.chat_json(&next).await;
-    assert_eq!(served["choices"], undeclared["choices"]);
+    let (_, undeclared) = node.answered(&next).await;
+    assert_eq!(served["output"], undeclared["output"]);
 }
 
 /// A new user message declaring the last request's prompt by the shared rule
@@ -385,9 +361,9 @@ async fn a_new_user_turns_declaration_holds_unless_the_last_block_ends_in_the_he
         let messages = first_turn_where(|n| n > 256 && ((n - 1) % BLOCK >= 3) == served);
         let mut first = QWEN35.body(messages.clone(), 6);
         first["cache_key"] = key(byte).into();
-        let (status, answer) = node.chat_json(&first).await;
+        let (status, answer) = node.answered(&first).await;
         assert_eq!(status, 200, "{answer}");
-        let content = text_of(&answer["choices"][0]["message"], "content");
+        let content = text_of(&answer, "content");
         let question = "And what would a second, shorter answer say?";
         let mut turn = messages.as_array().unwrap().clone();
         turn.push(json!({"role": "assistant", "content": content}));
@@ -395,8 +371,8 @@ async fn a_new_user_turns_declaration_holds_unless_the_last_block_ends_in_the_he
         let mut next = QWEN35.body(Value::Array(turn), 6);
         next["cache_key"] = key(byte).into();
         let added = (content.len() + question.len()) as u64;
-        let prefix = declared_prompt(usage(&answer, "prompt_tokens"), added, 2, WINDOW).unwrap();
-        let (status, v) = node.chat_json(&declaring(next.clone(), prefix)).await;
+        let prefix = declared_prompt(usage(&answer, "input_tokens"), added, 2, WINDOW).unwrap();
+        let (status, v) = node.answered(&declaring(next.clone(), prefix)).await;
         if served {
             assert_eq!(status, 200, "{v}");
             assert!(cached(&v) >= u64::from(prefix.cached_tokens), "{v}");
@@ -404,10 +380,10 @@ async fn a_new_user_turns_declaration_holds_unless_the_last_block_ends_in_the_he
             assert_eq!(status, 409, "{v}");
             assert_eq!(v["error"]["type"], "cached_prefix_missing", "{v}");
         }
-        let (status, undeclared) = node.chat_json(&next).await;
+        let (status, undeclared) = node.answered(&next).await;
         assert_eq!(status, 200, "{undeclared}");
         if served {
-            assert_eq!(v["choices"], undeclared["choices"]);
+            assert_eq!(v["output"], undeclared["output"]);
         }
     }
 }
@@ -423,31 +399,28 @@ async fn after_a_long_tool_loop_a_new_user_turns_declaration_is_refused() {
     let messages = json!([user("List the files.")]);
     let mut first = QWEN35.body(messages.clone(), 4);
     first["cache_key"] = key(4).into();
-    let (status, answer) = node.chat_json(&first).await;
+    let (status, answer) = node.answered(&first).await;
     assert_eq!(status, 200, "{answer}");
-    let content = text_of(&answer["choices"][0]["message"], "content");
+    let content = text_of(&answer, "content");
     let mut turn = messages.as_array().unwrap().clone();
     turn.push(json!({"role": "assistant", "content": content, "tool_calls": [bash("ls")]}));
     turn.push(json!({"role": "tool", "tool_call_id": "call_1", "content": LONG_TEXT.repeat(8)}));
     let mut round = QWEN35.body(Value::Array(turn.clone()), 4);
     round["cache_key"] = key(4).into();
-    let (status, last) = node.chat_json(&round).await;
+    let (status, last) = node.answered(&round).await;
     assert_eq!(status, 200, "{last}");
-    let last_prompt = usage(&last, "prompt_tokens");
-    assert!(
-        last_prompt > usage(&answer, "prompt_tokens") + 256,
-        "{last}"
-    );
-    let reply = text_of(&last["choices"][0]["message"], "content");
+    let last_prompt = usage(&last, "input_tokens");
+    assert!(last_prompt > usage(&answer, "input_tokens") + 256, "{last}");
+    let reply = text_of(&last, "content");
     turn.push(json!({"role": "assistant", "content": reply}));
     turn.push(user("Thanks. And their sizes?"));
     let mut next = QWEN35.body(Value::Array(turn), 4);
     next["cache_key"] = key(4).into();
     let prefix = declared_prompt(last_prompt, (reply.len() + 30) as u64, 2, WINDOW).unwrap();
-    let (status, v) = node.chat_json(&declaring(next.clone(), prefix)).await;
+    let (status, v) = node.answered(&declaring(next.clone(), prefix)).await;
     assert_eq!(status, 409, "{v}");
     assert_eq!(v["error"]["type"], "cached_prefix_missing", "{v}");
-    let (status, v) = node.chat_json(&next).await;
+    let (status, v) = node.answered(&next).await;
     assert_eq!(status, 200, "{v}");
 }
 
@@ -469,7 +442,7 @@ async fn a_past_call_with_empty_arguments_is_refused() {
         ]),
         2,
     );
-    let (status, v) = node.chat_json(&empty_arguments).await;
+    let (status, v) = node.answered(&empty_arguments).await;
     assert_eq!(status, 400, "{v}");
 }
 
