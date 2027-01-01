@@ -197,13 +197,6 @@ pub(crate) mod tests {
 
     pub(crate) const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
 
-    /// Providers that must outlive the subscriber: dropping one shuts it
-    /// down.
-    pub(crate) type Providers = (
-        opentelemetry_sdk::trace::SdkTracerProvider,
-        opentelemetry_sdk::logs::SdkLoggerProvider,
-    );
-
     /// A tracing stack built like production's (the same filter over
     /// `rust_log`, trace layer and log bridge), exporting through `spans` and
     /// `logs`.
@@ -211,7 +204,7 @@ pub(crate) mod tests {
         rust_log: &str,
         spans: &InMemorySpanExporter,
         logs: &InMemoryLogExporter,
-    ) -> (impl tracing::Subscriber + Send + Sync, Providers) {
+    ) -> impl tracing::Subscriber + Send + Sync + use<> {
         let tracer_provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
             .with_sampler(ClientDirectedSampler)
             .with_simple_exporter(spans.clone())
@@ -223,7 +216,12 @@ pub(crate) mod tests {
             .with(SERVER.log_filter(rust_log))
             .with(trace_layer(tracer_provider.tracer(SERVER.name)))
             .with(log_layer(&logger_provider));
-        (subscriber, (tracer_provider, logger_provider))
+        // Never dropped. `tracing` can drop the last reference to a subscriber
+        // while it holds its registry's lock, if another test builds or drops
+        // one meanwhile; a provider dropped there logs, which waits for that
+        // same lock.
+        std::mem::forget((tracer_provider, logger_provider));
+        subscriber
     }
 
     /// However far `RUST_LOG` is raised, a dependency's events below `warn`
@@ -232,7 +230,7 @@ pub(crate) mod tests {
     fn a_raised_rust_log_exports_no_dependency_debug_output() {
         let spans = InMemorySpanExporter::default();
         let logs = InMemoryLogExporter::default();
-        let (subscriber, _providers) = stack("trace", &spans, &logs);
+        let subscriber = stack("trace", &spans, &logs);
 
         tracing::subscriber::with_default(subscriber, || {
             tracing::debug!(target: "tokio_postgres::query", "executing statement with parameters");
@@ -270,7 +268,7 @@ pub(crate) mod tests {
         ] {
             let spans = InMemorySpanExporter::default();
             let logs = InMemoryLogExporter::default();
-            let (subscriber, _providers) = stack(rust_log, &spans, &logs);
+            let subscriber = stack(rust_log, &spans, &logs);
             let _default = tracing::subscriber::set_default(subscriber);
 
             let request =
@@ -311,7 +309,7 @@ pub(crate) mod tests {
     fn exported_logs_carry_no_trace_context() {
         let spans = InMemorySpanExporter::default();
         let logs = InMemoryLogExporter::default();
-        let (subscriber, _providers) = stack("", &spans, &logs);
+        let subscriber = stack("", &spans, &logs);
 
         tracing::subscriber::with_default(subscriber, || {
             {

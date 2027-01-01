@@ -598,6 +598,11 @@ pub(crate) mod capture {
                 tracer_provider.tracer(super::SERVER.name),
             ))
             .with(eidola_telemetry::server::log_layer(&logger_provider));
+        // Never dropped. `tracing` can drop the last reference to a subscriber
+        // while it holds its registry's lock, if another test builds or drops
+        // one meanwhile; a provider dropped there logs, which waits for that
+        // same lock.
+        std::mem::forget((tracer_provider, logger_provider));
         tracing::subscriber::with_default(subscriber, run);
         let logs = logs.get_emitted_logs().expect("reading emitted logs").len();
         let spans = spans.0.lock().unwrap().clone();
