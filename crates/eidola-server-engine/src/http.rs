@@ -909,12 +909,10 @@ impl ItemEvents {
             output_tokens: decoder.completion_tokens(),
             reasoning_tokens: decoder.reasoning_tokens(),
         };
-        // A matched stop sequence was generated and not given out; and where the format
-        // continues an answer cut off, one that would not resume as it was being read
-        // (half a tag, half a stop sequence) is not checked either.
-        let continues = self.run.state.model.codec().format().continues_messages();
-        let whole = !step.stopped_by_sequence
-            && (status == Status::Completed || step.resumes || !continues);
+        // A matched stop sequence was generated and not given out; and an answer cut off
+        // that would not resume as it was being read (half a tag, half a stop sequence) is
+        // not checked either.
+        let whole = !step.stopped_by_sequence && (status == Status::Completed || step.resumes);
         let items = std::mem::take(&mut self.answer).into_items();
         // One that can be continued is sent back to be.
         let sent_back = if step.continuable == Some(true) {

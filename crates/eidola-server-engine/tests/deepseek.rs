@@ -179,7 +179,7 @@ fn continued_prompt_tokens(body: &Value, thinking: bool, field: &'static str) ->
     prompt_tokens(&body["messages"], None, options)
 }
 
-api_suite!(&DEEPSEEK, continues: true);
+api_suite!(&DEEPSEEK);
 
 // ---------------------------------------------------------------------------------------
 // The served model.

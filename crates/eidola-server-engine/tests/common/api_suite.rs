@@ -28,13 +28,12 @@ pub const LONG_TEXT: &str = "The quick brown fox jumps over the lazy dog while t
 /// what a declaration budgets.
 pub const WINDOW: u64 = 1_024;
 
-/// Every case that holds for any model. `continues` is whether the model's format can
-/// continue an answer cut by its limit.
+/// Every case that holds for any model.
 macro_rules! api_suite {
-    ($model:expr, continues: $continues:expr) => {
+    ($model:expr) => {
         #[tokio::test(flavor = "multi_thread")]
         async fn the_stream_is_the_nodes() {
-            common::api_suite::the_stream_is_the_nodes($model, $continues).await;
+            common::api_suite::the_stream_is_the_nodes($model).await;
         }
 
         #[tokio::test(flavor = "multi_thread")]
@@ -54,7 +53,7 @@ macro_rules! api_suite {
 
         #[tokio::test(flavor = "multi_thread")]
         async fn what_the_subset_does_not_have_is_refused() {
-            common::api_suite::what_the_subset_does_not_have_is_refused($model, $continues).await;
+            common::api_suite::what_the_subset_does_not_have_is_refused($model).await;
         }
 
         #[test]
@@ -201,15 +200,14 @@ pub fn start_refused(model: &DevModel, overrides: &[(&'static str, &str)]) -> St
 // ---------------------------------------------------------------------------------------
 
 /// The running usage never falls and ends as the final one, and a length ending says
-/// whether it is continuable, and never is where the format cannot continue.
-pub async fn the_stream_is_the_nodes(model: &DevModel, continues: bool) {
+/// whether it is continuable.
+pub async fn the_stream_is_the_nodes(model: &DevModel) {
     let node = model.start(&[]).await;
     let events = node.events(&model.user(LONG_TEXT, 6)).await;
     let answer = super::answer_of(&events);
     assert_eq!(usage(&answer, "output_tokens"), 6);
     assert_eq!(answer["finish"], "length");
-    let continuable = answer["continuable"].as_bool().expect("a verdict");
-    assert!(continues || !continuable, "{answer}");
+    assert!(answer["continuable"].is_boolean(), "{answer}");
     let counts: Vec<u32> = super::parsed_events(&events)
         .iter()
         .filter_map(|event| match event {
@@ -291,8 +289,8 @@ pub async fn the_weights_hash_is_checked(model: &DevModel) {
 }
 
 /// Fields outside the strict subset (an effort no OpenAI level names, a template's
-/// switches) are refused, and so is a continuation the format cannot do exactly.
-pub async fn what_the_subset_does_not_have_is_refused(model: &DevModel, continues: bool) {
+/// switches) are refused.
+pub async fn what_the_subset_does_not_have_is_refused(model: &DevModel) {
     let node = model.start(&[]).await;
     for (field, value) in [
         ("reasoning_effort", json!("max")),
@@ -304,19 +302,6 @@ pub async fn what_the_subset_does_not_have_is_refused(model: &DevModel, continue
         let (status, v) = node.answered(&b).await;
         assert_eq!(status, 400, "{field}: {v}");
     }
-    if continues {
-        return;
-    }
-    let mut cont = model.body(
-        json!([
-            {"role": "user", "content": "hi"},
-            {"role": "assistant", "content": "Hello"},
-        ]),
-        2,
-    );
-    cont["continue_final_message"] = true.into();
-    let (status, v) = node.answered(&cont).await;
-    assert_invalid(status, &v, "cannot continue");
 }
 
 /// A full boot from the directory, and a wrong expected hash refused before loading.

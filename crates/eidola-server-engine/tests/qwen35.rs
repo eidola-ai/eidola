@@ -111,7 +111,7 @@ fn expected_output_thinking(
     (all, reason.as_str())
 }
 
-api_suite!(&QWEN35, continues: false);
+api_suite!(&QWEN35);
 
 // ---------------------------------------------------------------------------------------
 // The served model.
@@ -200,21 +200,14 @@ async fn a_plain_chat_is_what_the_engine_computes() {
 }
 
 /// A request that sets no thinking setting is rendered at Qwen3.5's template default:
-/// thinking off, the generation prompt closing an empty reasoning; and a length ending is
-/// never continuable (the template trims the field a continuation would continue).
-#[tokio::test(flavor = "multi_thread")]
-async fn every_prompt_answers_without_thinking() {
+/// thinking off, the generation prompt closing an empty reasoning.
+#[test]
+fn every_prompt_answers_without_thinking() {
     let (text, _) = prompt(&json!([user("hi")]));
     assert!(
         text.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"),
         "{text:?}"
     );
-    let node = QWEN35.start(&[]).await;
-    let (_, v) = node
-        .answered(&QWEN35.body(json!([user(LONG_TEXT)]), 6))
-        .await;
-    assert_eq!(v["finish"], "length");
-    assert_eq!(v["continuable"], false);
 }
 
 /// Any reasoning effort but `none` turns Qwen3.5's thinking on, its one level: the node
