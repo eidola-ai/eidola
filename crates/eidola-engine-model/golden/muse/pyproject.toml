@@ -1,0 +1,27 @@
+[project]
+name = "eidola-engine-model-golden-muse"
+version = "0.0.0"
+description = "Dev-only generator of golden reference outputs for the Muse Glimmer 1.5 reference forward (never a build input)."
+requires-python = "==3.12.*"
+dependencies = [
+    "jinja2==3.1.6",
+    "numpy==2.3.4",
+    "torch==2.14.0",
+    "transformers==5.27.1",
+]
+
+[tool.uv]
+package = false
+# Transformers depends on the hub `kernels` package, which can replace the
+# model code's own PyTorch paths; the pinned reference runs without it.
+override-dependencies = ["kernels; sys_platform == 'never'"]
+
+# The generator runs torch on CPU only: PyTorch's CPU-only index carries no
+# CUDA runtime, so no `nvidia-*` or `triton` package enters the lock.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
