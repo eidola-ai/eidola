@@ -108,6 +108,63 @@ fn preparation_peak_at_body_caps() {
     );
 }
 
+/// An answer sent back with the lengths it was sampled in is prepared within the same
+/// reservation, whether it fits the window or not.
+#[test]
+fn an_answer_with_its_lengths_is_prepared_within_the_reservation() {
+    let _measurement = MEASUREMENT.lock().unwrap();
+    let salts = SaltDeriver::new();
+    for (name, load) in [
+        ("mimo", common::loaded as fn() -> _),
+        ("deepseek", common::deepseek_loaded),
+        ("qwen", common::qwen_loaded),
+        ("qwen35", common::qwen35_loaded),
+        ("qwen4", common::qwen4_loaded),
+    ] {
+        let model = load();
+        for (text, fits) in [(200_000usize, true), (2 << 20, false)] {
+            let lengths = eidola_common::items::TokenLengths::from_lengths(vec![1; text]).unwrap();
+            let body = serde_json::json!({
+                "model": "m",
+                "input": [
+                    {"type": "message", "role": "user", "content": "hi"},
+                    {"type": "message", "role": "assistant", "content": "a".repeat(text),
+                        "tokens": lengths.as_str()},
+                    {"type": "message", "role": "user", "content": "hi"},
+                ],
+            })
+            .to_string();
+            drop(lengths);
+            let values = check_request_json(body.as_bytes()).unwrap().values;
+            let size = body.len() as u64;
+            let budget = ordered_tree_bytes(size, values as u64)
+                + size * PREPARED_PER_BODY_BYTE
+                + 6 * u64::from(caps::MAX_MODEL_LEN);
+            let before = CURRENT.load(Ordering::SeqCst);
+            let (request, kept) =
+                eidola_server_engine::items::parse_request(body.as_bytes(), "m").unwrap();
+            PEAK.store(CURRENT.load(Ordering::SeqCst), Ordering::SeqCst);
+            let result = pipeline::prepare(&model, &salts, caps::MAX_MODEL_LEN, 1, request);
+            let peak = PEAK.load(Ordering::SeqCst) - before;
+            drop(kept);
+            println!("LENGTHS {name} {text} {peak} {budget}");
+            // The Qwen3 templates drop an answer's empty reasoning before a user's message,
+            // and the run its text is then part of is another: these are not its lengths.
+            if !name.starts_with("qwen") || name == "qwen4" {
+                let tokens = result
+                    .as_ref()
+                    .map(|prepared| prepared.prompt_tokens as usize);
+                assert_eq!(tokens.is_ok(), fits, "{name}/{text}");
+                assert!(
+                    tokens.is_err() || tokens.is_ok_and(|n| n > text),
+                    "{name}: a token a byte"
+                );
+            }
+            assert!(peak as u64 <= budget, "{name}/{text}: {peak} > {budget}");
+        }
+    }
+}
+
 fn preparation_peaks(sizes: &[usize], fixed_token_bytes: u64) {
     let _measurement = MEASUREMENT.lock().unwrap();
     let salts = SaltDeriver::new();
