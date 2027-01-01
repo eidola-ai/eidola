@@ -13,6 +13,7 @@ use anonymous_credits::p384::{
 };
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use eidola_common::items::{self, Item, events::Event};
 use eidola_common::pricing::{Prompt, PromptTier, TokenPricing, TokenRates};
 use eidola_common::spend_credentials::{ACT_L, credentials_member};
 use eidola_common::stream_shape::{StreamEvent, StreamReader};
@@ -21,7 +22,7 @@ use sha2::{Digest, Sha256};
 
 use crate::stack::Error;
 
-/// The longest any call but a chat waits for its whole answer.
+/// The longest any call but a paid one waits for its whole answer.
 const CALL_LIMIT: Duration = Duration::from_secs(60);
 
 const ACT_TOKEN_TYPE: u16 = 0xE5AD;
@@ -58,17 +59,14 @@ pub struct ModelPrice {
 }
 
 impl ModelPrice {
-    /// The hold of a request with `messages` and `max_completion_tokens`, by
-    /// the shared contract's functions: exactly what the gateway recomputes.
-    pub fn hold(&self, messages: &[serde_json::Value], max_completion_tokens: u32) -> Option<u128> {
+    /// The hold of a request with `input` and `max_output_tokens`, by the
+    /// shared contract's functions: exactly what the gateway recomputes.
+    pub fn hold(&self, input: &[Item], max_output_tokens: u32) -> Option<u128> {
         if let Some(flat) = self.per_request {
             return Some(eidola_common::pricing::request_hold(flat));
         }
-        let prompt = Prompt::counted(
-            eidola_common::prompt_charge(messages, None).chargeable_prompt_tokens(),
-            self.context_length,
-        );
-        self.rates?.hold(prompt, u64::from(max_completion_tokens))
+        let prompt = Prompt::counted(items::prompt_tokens(input, None), self.context_length);
+        self.rates?.hold(prompt, u64::from(max_output_tokens))
     }
 }
 
@@ -149,7 +147,7 @@ impl Endpoints {
         Self {
             gateway: gateway.to_string(),
             accounts: accounts.to_string(),
-            // Every call is bounded: a chat by its own limit, the rest by
+            // Every call is bounded: a paid one by its own limit, the rest by
             // this, so a server held by its database never holds the run.
             http: reqwest::Client::builder()
                 .pool_max_idle_per_host(256)
@@ -533,19 +531,18 @@ pub enum Reader {
     Slow(u32),
 }
 
-/// The body of a chat request: `messages`, the ceiling and the spend,
-/// padded to its size bucket as shipped clients send it.
-pub fn chat_body(
+/// The body of a paid request: `input`, the ceiling and the spend, padded to
+/// its size bucket as shipped clients send it.
+pub fn request_body(
     model: &str,
-    messages: &[serde_json::Value],
-    max_completion_tokens: u32,
+    input: &[Item],
+    max_output_tokens: u32,
     credentials: serde_json::Value,
 ) -> Vec<u8> {
     let body = serde_json::json!({
         "model": model,
-        "messages": messages,
-        "stream": true,
-        "max_completion_tokens": max_completion_tokens,
+        "input": input,
+        "max_output_tokens": max_output_tokens,
         "credentials": credentials,
     });
     eidola_common::stream_shape::pad_request_body(
@@ -555,15 +552,15 @@ pub fn chat_body(
 }
 
 impl Endpoints {
-    /// Send a chat request and read its answer as `reader` does, within
+    /// Send a paid request and read its answer as `reader` does, within
     /// `limit`.
-    pub async fn chat(&self, body: Vec<u8>, reader: Reader, limit: Duration) -> Answer {
+    pub async fn ask(&self, body: Vec<u8>, reader: Reader, limit: Duration) -> Answer {
         let started = Instant::now();
         let mut answer = Answer::default();
         let sent = tokio::time::timeout(
             limit,
             self.http
-                .post(format!("{}/v1/chat/completions", self.gateway))
+                .post(format!("{}{}", self.gateway, items::ROUTE))
                 .timeout(limit)
                 .header("content-type", "application/json")
                 .body(body)
@@ -617,17 +614,15 @@ impl Endpoints {
             loop {
                 match events.next_event() {
                     Ok(Some(StreamEvent::Json(data))) => {
-                        let Ok(event) = serde_json::from_str::<serde_json::Value>(&data) else {
-                            continue;
-                        };
-                        if event["object"] == "eidola.chat.completion.metadata" {
-                            answer.refunds = event.get("refunds").cloned();
-                        } else if answer.first_content.is_none()
-                            && event["choices"][0]["delta"]["content"]
-                                .as_str()
-                                .is_some_and(|c| !c.is_empty())
-                        {
-                            answer.first_content = Some(started.elapsed());
+                        // A failure's error object is not one of these.
+                        match serde_json::from_str::<Event>(&data) {
+                            Ok(Event::Refund { refunds, .. }) => {
+                                answer.refunds = serde_json::to_value(refunds).ok();
+                            }
+                            Ok(Event::ItemDelta { .. }) if answer.first_content.is_none() => {
+                                answer.first_content = Some(started.elapsed());
+                            }
+                            _ => {}
                         }
                     }
                     Ok(Some(StreamEvent::Done)) => {
@@ -675,14 +670,14 @@ impl Endpoints {
 mod tests {
     use super::*;
 
-    /// A slow reader is held to the chat's deadline even when one chunk
+    /// A slow reader is held to the request's deadline even when one chunk
     /// would take it far longer to take in.
     #[tokio::test]
     async fn a_slow_reader_stops_at_the_deadline() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = axum::Router::new().route(
-            "/v1/chat/completions",
+            items::ROUTE,
             axum::routing::post(|| async {
                 let first = Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b' '; 64 * 1024]));
                 let body = futures_util::StreamExt::chain(
@@ -697,7 +692,7 @@ mod tests {
         let started = Instant::now();
         // 64 KiB at 1 KiB/s would take a minute.
         let answer = ep
-            .chat(b"{}".to_vec(), Reader::Slow(1024), Duration::from_secs(1))
+            .ask(b"{}".to_vec(), Reader::Slow(1024), Duration::from_secs(1))
             .await;
         assert!(
             started.elapsed() < Duration::from_secs(5),

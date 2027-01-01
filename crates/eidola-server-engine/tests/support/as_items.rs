@@ -19,6 +19,13 @@ pub const OTHERS_CALLS: Unsayable = "calls on a message that is not the assistan
 pub const TOOL_ORDER: Unsayable = "a tool whose `function` does not come last, after its `type`";
 pub const TOOL: Unsayable = "a tool that is no function";
 pub const CALL: Unsayable = "a call that is no function's";
+pub const CONTINUED_OTHERS: Unsayable = "another's message continued";
+pub const CONTINUED_NOTHING: Unsayable = "a field continued that is not there";
+pub const MEMBER: Unsayable = "a member or a part that is not a chat completion's";
+pub const MESSAGES: Unsayable = "no list of messages";
+pub const ROLE: Unsayable = "a message whose role is none of a chat's";
+pub const CONTINUED_CALLS: Unsayable = "a continued message with calls";
+pub const CONTINUED_ANSWERED: Unsayable = "reasoning continued beside an answer";
 pub const CONTINUED_PARTS: Unsayable = "a continued message whose content is a list of parts";
 
 fn json_object(members: Vec<(&str, Json)>) -> Json {
@@ -39,6 +46,49 @@ pub fn given<'a>(object: &'a Json, name: &str) -> Option<&'a Json> {
     object.get(name).filter(|value| **value != Json::Null)
 }
 
+/// Whether `object` is one, of no members but `names`.
+fn only(object: &Json, names: &[&str]) -> bool {
+    object
+        .as_object()
+        .is_some_and(|members| members.iter().all(|(n, _)| names.contains(&n.as_str())))
+}
+
+/// Whether `message` has a chat completion's members and no others, and its content is a
+/// text or parts that are. The templates read more than that.
+fn is_chat(message: &Json) -> bool {
+    let members = [
+        "role",
+        "content",
+        "name",
+        "tool_calls",
+        "tool_call_id",
+        "reasoning_content",
+    ];
+    let text = |part: &Json| {
+        only(part, &["type", "text"])
+            && part.get("type").and_then(Json::as_str) == Some("text")
+            && part.get("text").is_some_and(|text| text.as_str().is_some())
+    };
+    let calls = given(message, "tool_calls").and_then(Json::as_array);
+    only(message, &members)
+        && match given(message, "content") {
+            None | Some(Json::Str(_)) => true,
+            Some(content) => content
+                .as_array()
+                .is_some_and(|parts| parts.iter().all(text)),
+        }
+        && given(message, "reasoning_content").is_none_or(|text| text.as_str().is_some())
+        && calls.unwrap_or_default().iter().all(|call| {
+            only(call, &["id", "type", "function", "namespace"])
+                && given(call, "type").is_none_or(|kind| kind.as_str() == Some("function"))
+                && given(call, "id").is_none_or(|id| id.as_str().is_some())
+                && given(call, "function").is_none_or(|f| {
+                    only(f, &["name", "arguments"])
+                        && given(f, "name").is_none_or(|name| name.as_str().is_some())
+                })
+        })
+}
+
 /// Chat messages as items that group back into them, the last left open where the
 /// request continues it. `null` content is the empty text where a boundary must be
 /// written out.
@@ -46,14 +96,24 @@ fn input(messages: &[Json], continues: Option<&str>) -> Result<Vec<Json>, Unsaya
     let mut items = Vec::new();
     let mut after_calls = false;
     for (m, message) in messages.iter().enumerate() {
-        let role = message.get("role").and_then(Json::as_str).unwrap();
+        if !is_chat(message) {
+            return Err(MEMBER);
+        }
+        let role = given(message, "role")
+            .and_then(Json::as_str)
+            .filter(|role| ["system", "user", "assistant", "tool"].contains(role))
+            .ok_or(ROLE)?;
         let continued = continues.filter(|_| m + 1 == messages.len());
         let content = given(message, "content");
         let reasoning = given(message, "reasoning_content");
-        let calls = given(message, "tool_calls")
-            .and_then(Json::as_array)
-            .unwrap_or_default();
+        let calls = match given(message, "tool_calls") {
+            Some(calls) => calls.as_array().ok_or(CALL)?,
+            None => &[],
+        };
         if role != "assistant" {
+            if continued.is_some() {
+                return Err(CONTINUED_OTHERS);
+            }
             if reasoning.is_some() {
                 return Err(OTHERS_REASONING);
             }
@@ -77,6 +137,16 @@ fn input(messages: &[Json], continues: Option<&str>) -> Result<Vec<Json>, Unsaya
             });
             after_calls = false;
             continue;
+        }
+        if continued.is_some() && !calls.is_empty() {
+            return Err(CONTINUED_CALLS);
+        }
+        let answered = matches!(content, Some(content) if content.as_str() != Some(""));
+        if continued == Some("reasoning_content") && answered {
+            return Err(CONTINUED_ANSWERED);
+        }
+        if continued.is_some_and(|field| given(message, field).is_none()) {
+            return Err(CONTINUED_NOTHING);
         }
         if let Some(reasoning) = reasoning {
             let mut item = vec![
@@ -144,6 +214,16 @@ fn flat_tool(tool: &Json) -> Result<Json, Unsayable> {
     ) {
         return Err(TOOL_ORDER);
     }
+    let defined = tool.get("function").ok_or(TOOL)?;
+    let strict = given(defined, "strict");
+    if !only(defined, &["name", "description", "parameters", "strict"])
+        || defined.get("name").and_then(Json::as_str).is_none()
+        || given(defined, "description").is_some_and(|text| text.as_str().is_none())
+        || strict.is_some_and(|strict| !matches!(strict, Json::Bool(_)))
+        || tool.get("type").and_then(Json::as_str) != Some("function")
+    {
+        return Err(TOOL);
+    }
     let mut flat = vec![members[0].clone()];
     flat.extend(
         tool.get("function")
@@ -169,11 +249,11 @@ pub fn items_request(body: &str) -> Result<String, Unsayable> {
     for (name, value) in asked.as_object().unwrap() {
         match name.as_str() {
             "messages" => {
-                let messages = value.as_array().unwrap();
+                let messages = value.as_array().filter(|m| !m.is_empty()).ok_or(MESSAGES)?;
                 request.push(("input", Json::Array(input(messages, continues)?)));
             }
             "tools" if *value != Json::Null => {
-                let tools = value.as_array().unwrap().iter().map(flat_tool);
+                let tools = value.as_array().ok_or(TOOL)?.iter().map(flat_tool);
                 request.push(("tools", Json::Array(tools.collect::<Result<_, _>>()?)));
             }
             "continue_final_message" => {}

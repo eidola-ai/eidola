@@ -151,9 +151,15 @@ fn every_member_of_the_request_is_named_when_refused() {
         "credentials",
         "cached_prefix",
     ];
-    for member in contract::members::<items::Request>() {
+    // The type's own refusal of a member it has not lists those it has.
+    let refusal = serde_json::from_str::<items::Request>(r#"{"?": 1}"#)
+        .unwrap_err()
+        .to_string();
+    let members: Vec<&str> = refusal.split('`').skip(3).step_by(2).collect();
+    assert_eq!(members.len(), named.len() + built_here.len(), "{refusal}");
+    for member in members {
         assert!(
-            named.contains(member) || built_here.contains(member),
+            named.contains(&member) || built_here.contains(&member),
             "{member}"
         );
     }

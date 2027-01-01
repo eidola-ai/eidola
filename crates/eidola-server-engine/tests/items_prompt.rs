@@ -16,7 +16,7 @@ use std::sync::Arc;
 use common::as_items::{Unsayable, given, items_request, strings_for_arguments};
 use common::conversations::{self, put_right};
 use common::{DEEPSEEK, DevModel, MIMO, QWEN, QWEN4, QWEN35};
-use eidola_common::engine_protocol::ContinueField;
+use eidola_common::engine_protocol::{ContinueField, SubsetError};
 use eidola_common::items::TokenLengths;
 use eidola_common::pricing::{Prompt, PromptTier, TokenPricing, TokenRates};
 use eidola_common::prompt_rules::{self, PromptFormat, ReasoningEffort, Thinking, Thinks};
@@ -43,13 +43,23 @@ fn rendered(
 }
 
 /// The request that is the conversation `body` asks about, its messages given to the
-/// renderer as they are.
-fn as_messages(body: &str) -> ValidRequest {
+/// renderer as they are. `None` where no request may ask it, whatever its
+/// messages: its effort is no level, or a tool asks for structured outputs.
+fn as_messages(body: &str) -> Option<ValidRequest> {
     let asked = chat_json::parse(body).unwrap();
     let text = |name: &str| given(&asked, name).and_then(Json::as_str);
     let tools = given(&asked, "tools").filter(|_| text("tool_choice") != Some("none"));
+    let strict = |tool: &Json| tool.get("function")?.get("strict").cloned();
+    let defined = given(&asked, "tools").and_then(Json::as_array);
+    if (defined.unwrap_or_default().iter()).any(|tool| strict(tool) == Some(Json::Bool(true))) {
+        return None;
+    }
     let stop = given(&asked, "stop").and_then(Json::as_array);
-    ValidRequest {
+    let reasoning_effort = match text("reasoning_effort") {
+        Some(effort) => Some(ReasoningEffort::parse(effort)?),
+        None => None,
+    };
+    Some(ValidRequest {
         messages: asked.get("messages").unwrap().clone(),
         parse_tools: tools
             .and_then(Json::as_array)
@@ -75,10 +85,9 @@ fn as_messages(body: &str) -> ValidRequest {
             Some(_) => Some(ContinueField::Content),
         },
         cached_prefix: None,
-        reasoning_effort: text("reasoning_effort")
-            .map(|effort| ReasoningEffort::parse(effort).unwrap()),
+        reasoning_effort,
         turns: Vec::new(),
-    }
+    })
 }
 
 /// An effort that is `format`'s own level, which its template reasons at where it is
@@ -176,7 +185,6 @@ fn compare(
     body: &str,
     tally: &mut Tally,
 ) -> Option<(String, Vec<u32>)> {
-    let messages = rendered(model, salts, Ok(as_messages(body)));
     let request = match items_request(body) {
         Ok(request) => request,
         Err(what) => {
@@ -184,13 +192,27 @@ fn compare(
             return None;
         }
     };
+    let Some(messages) = as_messages(body) else {
+        let parsed = items::parse_request(request.as_bytes(), "m");
+        assert!(parsed.is_err(), "{request}");
+        tally.refused_alike += 1;
+        return None;
+    };
+    let messages = rendered(model, salts, Ok(messages));
     let parsed = items::parse_request(request.as_bytes(), "m").map(|(request, _)| request);
     match (messages, rendered(model, salts, parsed)) {
         (Ok(messages), Ok(items)) if messages == items => {
             tally.same += 1;
             return Some((request, messages.0));
         }
-        (Err(messages), Err(items)) if messages == items => tally.refused_alike += 1,
+        // What a request is read by comes before its format's own rules.
+        (Err(messages), Err(items))
+            if messages == items
+                || items.contains("invalid request body")
+                || items.contains(&SubsetError::ArgumentsTooDeep.to_string()) =>
+        {
+            tally.refused_alike += 1;
+        }
         (messages, items) => tally.differ.push(format!(
             "{body}\n{request}\nmessages: {}\nitems: {}",
             describe(&messages),
@@ -374,7 +396,7 @@ fn empty_content_is_no_content() {
                         if let Some(effort) = effort {
                             body["reasoning_effort"] = json!(effort);
                         }
-                        rendered(&model, &salts, Ok(as_messages(&body.to_string())))
+                        rendered(&model, &salts, Ok(as_messages(&body.to_string()).unwrap()))
                     };
                     let (null, empty) = (prompt(Value::Null), prompt(json!("")));
                     rendered_alike += usize::from(null.is_ok());

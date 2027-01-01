@@ -314,7 +314,10 @@ async fn weights_hash_mismatch_is_refused_before_admission() {
     let url = format!("{}/v1/responses", node.base);
     let mut other = weights_hash().to_string();
     other.replace_range(..1, if other.starts_with('0') { "1" } else { "0" });
-    for body in [request("hi", 4).to_string(), "this is not json".to_string()] {
+    for body in [
+        asked(&request("hi", 4)).to_string(),
+        "this is not json".to_string(),
+    ] {
         let r = node
             .client
             .post(&url)
@@ -355,7 +358,7 @@ async fn weights_hash_mismatch_is_refused_before_admission() {
             "x-eidola-weights-sha256",
             weights_hash().to_ascii_uppercase(),
         )
-        .json(&{ request("hi", 2) })
+        .json(&asked(&request("hi", 2)))
         .send()
         .await
         .unwrap();

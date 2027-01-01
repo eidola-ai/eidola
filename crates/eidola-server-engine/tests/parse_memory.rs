@@ -20,7 +20,7 @@ use eidola_common::engine_deployment::{
 };
 use eidola_common::engine_protocol::{
     GATEWAY_MAX_REQUEST_BODY_BYTES, MAX_REQUEST_BODY_BYTES, MAX_REQUEST_JSON_VALUES,
-    check_request_json, check_tool_call_arguments,
+    check_arguments_texts, check_request_json,
 };
 use eidola_common::items::{Request, TokenLengths};
 use eidola_engine_chat::ChatInput;
@@ -142,14 +142,9 @@ fn values_of(body: &str) -> (usize, usize) {
         .expect("within the cap")
         .values;
     let parsed: serde_json::Value = serde_json::from_str(body).expect("valid JSON");
-    let calls: Vec<serde_json::Value> = parsed["input"]
-        .as_array()
-        .expect("an input")
-        .iter()
-        .filter(|item| item["type"] == "function_call")
-        .map(|item| serde_json::json!({"function": {"arguments": item["arguments"]}}))
-        .collect();
-    let total = check_tool_call_arguments(values, calls.iter()).expect("within the cap");
+    let items = parsed["input"].as_array().expect("an input").iter();
+    let arguments = items.filter_map(|item| item["arguments"].as_str());
+    let total = check_arguments_texts(values, arguments).expect("within the cap");
     (values, total)
 }
 
@@ -216,7 +211,7 @@ fn shapes() -> Vec<(&'static str, String)> {
             "minimal call items",
             most(&|n| {
                 as_input(&repeated(
-                    r#"{"type":"function_call","call_id":"","name":"","arguments":""}"#,
+                    r#"{"type":"function_call","call_id":"","name":"","arguments":"{}"}"#,
                     n,
                 ))
             }),
@@ -528,7 +523,7 @@ fn the_densest_bodies_stay_within_the_read_and_admission_budgets() {
     assert!(check_request_json(over.as_bytes()).unwrap().values < 64);
     let err = parse_request(over.as_bytes(), "m").err().expect("refused");
     assert!(
-        matches!(&err, ApiError::InvalidRequest(m) if m.contains("string arguments")),
+        matches!(&err, ApiError::InvalidRequest(m) if m.contains("its calls' arguments")),
         "{err:?}"
     );
 

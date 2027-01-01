@@ -878,10 +878,7 @@ mod tests {
         let measured = request.request().tools.as_ref().unwrap();
         assert_eq!(sent.tools.len(), measured.len());
         for (text, tool) in sent.tools.iter().zip(measured) {
-            assert_eq!(
-                text.get().len() as u64,
-                eidola_common::json_text_bytes(tool.as_value())
-            );
+            assert_eq!(text.get().len(), tool.as_value().to_string().len());
         }
     }
 }

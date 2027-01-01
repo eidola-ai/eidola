@@ -183,7 +183,6 @@ fn assert_shared_request_body(body: &serde_json::Value) {
             true,
             include_usage,
             None,
-            None,
         ),
         "dispatch must send exactly the shared chat request body"
     );
@@ -7543,6 +7542,20 @@ fn each_tool_round_acquires_its_own_hold() {
     });
 }
 
+/// What `messages` would count were their content all that is priced.
+fn content_only_tokens(messages: &serde_json::Value) -> u64 {
+    let counted = |message: &serde_json::Value| {
+        let bytes = message["content"].as_str().map_or(0, str::len) as u64;
+        (bytes * 2).div_ceil(3) + 8
+    };
+    32 + messages
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(counted)
+        .sum::<u64>()
+}
+
 /// The contract's chargeable prompt tokens for a recorded request.
 fn contract_prompt_tokens(body: &serde_json::Value) -> u64 {
     chat_harness::items::prompt_tokens_of(body)
@@ -7557,7 +7570,7 @@ fn contract_prompt_tokens(body: &serde_json::Value) -> u64 {
 /// turn rather than merely likely.
 ///
 /// The harness prices the model at 1 credit per token, scale factor 1, so
-/// `hold = chargeable_prompt_tokens + max_completion_tokens` — the credits on
+/// `hold = prompt tokens + max_completion_tokens` — the credits on
 /// the rows are directly comparable to the contract's token counts.
 #[test]
 fn a_tool_rounds_hold_covers_the_tool_bytes_it_sends() {
@@ -7605,18 +7618,8 @@ fn a_tool_rounds_hold_covers_the_tool_bytes_it_sends() {
 
         // And the extension is load-bearing: the old content-only walk of
         // round 2 would have under-counted the very bytes that were sent.
-        let mut content_only = eidola_common::PromptCharge::new();
-        for message in bodies[1]["messages"].as_array().unwrap() {
-            content_only.add_message(
-                message
-                    .get("content")
-                    .and_then(|c| c.as_str())
-                    .map(|s| s.len() as u64)
-                    .unwrap_or(0),
-            );
-        }
         assert!(
-            content_only.chargeable_prompt_tokens() < contract_prompt_tokens(&bodies[1]),
+            content_only_tokens(&bodies[1]["messages"]) < contract_prompt_tokens(&bodies[1]),
             "the tools schema and replayed tool call must contribute chargeable bytes"
         );
     });
@@ -7801,17 +7804,7 @@ fn a_later_turns_hold_covers_the_traces_it_replays() {
 
         // The replayed call and its result really are chargeable bytes — a
         // content-only walk of the same array under-counts.
-        let mut content_only = eidola_common::PromptCharge::new();
-        for message in last["messages"].as_array().unwrap() {
-            content_only.add_message(
-                message
-                    .get("content")
-                    .and_then(|c| c.as_str())
-                    .map(|s| s.len() as u64)
-                    .unwrap_or(0),
-            );
-        }
-        assert!(content_only.chargeable_prompt_tokens() < contract_prompt_tokens(last));
+        assert!(content_only_tokens(&last["messages"]) < contract_prompt_tokens(last));
     });
 }
 
@@ -10079,7 +10072,6 @@ fn assert_continues(original: &serde_json::Value, continued: &serde_json::Value,
                 .get("stream_options")
                 .and_then(|o| o.get("include_usage"))
                 == Some(&serde_json::json!(true)),
-            None,
             Some(continuation),
         ),
         "the shared construction, and nothing else"
@@ -14124,18 +14116,18 @@ fn assert_shared_keyed_body(body: &serde_json::Value, stream: bool, key: &str) {
         .and_then(|o| o.get("include_usage"))
         .and_then(|v| v.as_bool())
         == Some(true);
+    let mut shared = eidola_common::chat_completion_request_body(
+        body["model"].as_str().unwrap(),
+        body["messages"].as_array().unwrap(),
+        u32::try_from(body["max_completion_tokens"].as_u64().unwrap()).unwrap(),
+        tools,
+        stream,
+        include_usage,
+        None,
+    );
+    shared["cache_key"] = key.into();
     assert_eq!(
-        body,
-        &eidola_common::chat_completion_request_body(
-            body["model"].as_str().unwrap(),
-            body["messages"].as_array().unwrap(),
-            u32::try_from(body["max_completion_tokens"].as_u64().unwrap()).unwrap(),
-            tools,
-            stream,
-            include_usage,
-            Some(key),
-            None,
-        ),
+        body, &shared,
         "the shared body, plus the key and nothing else"
     );
 }
@@ -18571,8 +18563,7 @@ fn a_continuation_declares_its_anchor() {
         // What follows the anchor — the partial message — is the budget's.
         let partial = bodies[1]["messages"].as_array().unwrap().last().unwrap();
         assert!(
-            new >= eidola_common::prompt_charge(std::slice::from_ref(partial), None)
-                .chargeable_prompt_tokens(),
+            new >= content_only_tokens(&serde_json::json!([partial])),
             "the answer so far is priced as added: {new}"
         );
         assert_declarations_exact(&mock);

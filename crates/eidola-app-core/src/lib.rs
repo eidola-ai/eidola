@@ -9905,7 +9905,7 @@ impl Inner {
         // leading `system` message (Participants v1), with the header
         // rendering-protocol note appended to it. Both ride in the same
         // `messages` array the charge estimate and the wire request use, so
-        // the server recomputes the identical `chargeable_prompt_tokens` over
+        // the server recomputes the identical `items::prompt_tokens` over
         // the identical array and the hold still covers the charge by
         // construction. Neither is persisted as an action — the forensics
         // doctrine keeps mutable participant config out of the trail (a hash
@@ -9990,7 +9990,7 @@ impl Inner {
         // a tool loop append to exactly this vector, which is what keeps their
         // holds computed over the same bytes the request carries. Replayed
         // trace messages ride in it too, so the shared
-        // `eidola_common::prompt_charge` walk covers their bytes on both sides
+        // `eidola_common::items::prompt_tokens` covers their bytes on both sides
         // by construction (a `tool_calls` entry is charged whole; a `tool`
         // message's result is charged as content).
         //
@@ -17798,7 +17798,7 @@ struct TurnContext {
     /// and every round's wire request read this one array, exactly as they
     /// both read `messages` — the schemas are part of the prompt the model
     /// reads, so the pricing contract charges their bytes (see
-    /// `eidola_common::prompt_charge`).
+    /// `eidola_common::items::prompt_tokens`).
     tool_schemas: Vec<serde_json::Value>,
     /// The actions fed upstream at preparation, **in the order their messages
     /// were sent** — the posts of the spine with each one's replayed trace
@@ -18886,7 +18886,6 @@ impl TurnPrep {
         max_completion_tokens: u32,
         declared: Option<eidola_common::engine_protocol::CachedPrefix>,
     ) -> Result<serde_json::Value, AppError> {
-        let cache_key = self.cache_scope.as_ref().map(|_| CACHE_KEY_PLACEHOLDER);
         let mut body = match self.route.wire {
             Wire::Chat => eidola_common::chat_completion_request_body(
                 &self.route.wire_model,
@@ -18895,7 +18894,6 @@ impl TurnPrep {
                 &self.context.tool_schemas,
                 true,
                 include_usage,
-                cache_key,
                 self.context.continuation.as_ref().map(|c| c.field),
             ),
             Wire::Items => turn_items::request_body(
@@ -18903,7 +18901,7 @@ impl TurnPrep {
                 &self.context.items,
                 max_completion_tokens,
                 &turn_items::flat_tools(&self.context.tool_schemas)?,
-                cache_key,
+                self.cache_scope.as_ref().map(|_| CACHE_KEY_PLACEHOLDER),
             ),
         };
         if let Some(prefix) = declared {
@@ -23037,7 +23035,7 @@ fn actions_to_messages(action_rows: &[db::SpaceActionRow]) -> Vec<SpaceMessage> 
 ///   the handle is not (uniformity beats the token savings, and the handle is
 ///   what a model needs to name a post).
 ///
-/// Headers ride inside the messages array, so `chargeable_prompt_tokens`
+/// Headers ride inside the messages array, so `items::prompt_tokens`
 /// covers them on both sides by construction — no pricing change.
 ///
 /// Each message is paired with the action id it renders: the turn path needs

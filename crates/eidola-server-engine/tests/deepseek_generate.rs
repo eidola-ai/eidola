@@ -106,7 +106,7 @@ fn the_runner_generates_checkpoints_and_resumes() {
         )));
         assert_eq!(
             saved["prompt_token_ids"].as_array().unwrap().len() as u64,
-            saved["input_tokens"].as_u64().unwrap()
+            saved["prompt_tokens"].as_u64().unwrap()
         );
         let pieces = saved["generated_pieces"].as_array().unwrap();
         let ids: Vec<&Value> = pieces.iter().map(|p| &p["id"]).collect();

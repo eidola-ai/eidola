@@ -2,7 +2,7 @@
 //!
 //! It starts a disposable stack (a fresh database behind a degradable proxy,
 //! a mock engine node behind an attestation shim, and the account service and
-//! development gateway as child processes), drives it with paid chat at an
+//! development gateway as child processes), drives it with paid requests at an
 //! arrival rate and size mix, unauthenticated abuse of the pre-payment
 //! limits, registration, issuance and recovery, and repeats the paid load
 //! with the database slowed, reset and partitioned. It reports latency
@@ -50,7 +50,7 @@ pub struct RunConfig {
     pub keep: bool,
 }
 
-/// The default mix: short chat, long prompts past the gateway's ungated
+/// The default mix: short prompts, long ones past the gateway's ungated
 /// body size, and streams read slower than the gateway writes them.
 pub fn default_classes(long_bytes: usize, slow_rate: u32) -> Vec<Class> {
     vec![
@@ -58,21 +58,21 @@ pub fn default_classes(long_bytes: usize, slow_rate: u32) -> Vec<Class> {
             name: "short",
             weight: 7,
             prompt_bytes: 2 * 1024,
-            max_completion_tokens: 128,
+            max_output_tokens: 128,
             reader: Reader::Fast,
         },
         Class {
             name: "long",
             weight: 1,
             prompt_bytes: long_bytes,
-            max_completion_tokens: 64,
+            max_output_tokens: 64,
             reader: Reader::Fast,
         },
         Class {
             name: "slow reader",
             weight: 2,
             prompt_bytes: 2 * 1024,
-            max_completion_tokens: 128,
+            max_output_tokens: 128,
             reader: Reader::Slow(slow_rate),
         },
     ]
@@ -391,7 +391,7 @@ impl Report {
         ));
         out.push_str(&t.render());
 
-        out.push_str("\n### Paid chat\n\n");
+        out.push_str("\n### Paid requests\n\n");
         let mut t = Table::new(&[
             "load",
             "class",

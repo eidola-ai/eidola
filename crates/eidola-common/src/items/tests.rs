@@ -769,10 +769,6 @@ proptest! {
         let tools = with_tools.then(|| vec![Tool::new(tool()).unwrap()]);
         let messages: Vec<Value> = chat_messages(&items).iter().map(ChatMessage::to_value).collect();
         let chat_tools = tools.as_ref().map(|t| Value::Array(t.iter().map(Tool::to_chat).collect()));
-        for message in &messages {
-            let message = serde_json::from_value::<crate::chat_request::Message>(message.clone());
-            prop_assert!(message.is_ok(), "{message:?}");
-        }
         for format in PromptFormat::ALL {
             let lent = check_prompt(format, &items, tools.as_deref(), None);
             let written = prompt_rules::check(format, &prompt_rules::Conversation {
@@ -903,6 +899,191 @@ fn an_answer_is_kept_by_format_and_by_what_follows() {
 }
 
 // ---------------------------------------------------------------------------
+// The members beside the conversation
+// ---------------------------------------------------------------------------
+
+fn asking(member: &str, value: Value) -> Result<Request, String> {
+    let mut body = request(json!([user("q")]));
+    body[member] = value;
+    parse(body)
+}
+
+const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+
+/// Each member's refusal is its fixed message, which quotes nothing of what
+/// was sent; only `serde_json`'s position follows it.
+#[test]
+fn a_members_refusal_never_quotes_what_was_sent() {
+    let not_numbers = ["1e3", "7.0", "7.5", "\"7\"", "true", "[7]", "{\"seed\":7}"];
+    let refused = [
+        (
+            "seed",
+            SEED_SHAPE,
+            &["-1", "9223372036854775808", "18446744073709551616"][..],
+        ),
+        (
+            "top_k",
+            TOP_K_SHAPE,
+            &[
+                "-2",
+                "-9223372036854775808",
+                "4294967296",
+                "18446744073709551615",
+            ],
+        ),
+    ];
+    for (member, shape, numbers) in refused {
+        for text in numbers.iter().chain(&not_numbers) {
+            refuses(member, shape, text);
+        }
+    }
+    for text in [
+        "5",
+        "-5",
+        "0.5",
+        "true",
+        "{\"a\":1}",
+        "[\"x\",5]",
+        "[[\"x\"]]",
+        "[null]",
+    ] {
+        refuses("stop", "stop must be a string or a list of strings", text);
+    }
+    for text in [
+        "{}",
+        "\"512\"",
+        "{\"cached_tokens\":512}",
+        "{\"cached_tokens\":512,\"new_tokens\":-1}",
+        "{\"cached_tokens\":512,\"new_tokens\":4294967296}",
+        "{\"cached_tokens\":512,\"new_tokens\":1,\"x\":1}",
+    ] {
+        refuses("cached_prefix", CACHED_PREFIX_SHAPE, text);
+    }
+    for text in [
+        format!("\"{}\"", &KEY[1..]),
+        format!("\"{KEY}=\""),
+        format!("\"{KEY}A\""),
+        format!("\"+{}\"", &KEY[1..]),
+        // The last character's low bits are not the key's.
+        format!("\"{}9\"", &KEY[..42]),
+    ] {
+        refuses("cache_key", CACHE_KEY_SHAPE, &text);
+    }
+}
+
+fn refuses(member: &str, shape: &str, text: &str) {
+    let body = format!(r#"{{"model":"m","input":[],"{member}":{text}}}"#);
+    let error = serde_json::from_str::<Request>(&body)
+        .unwrap_err()
+        .to_string();
+    let (message, at) = error.split_once(" at line ").unwrap();
+    assert_eq!(message, shape, "{member}: {text}");
+    assert!(at.starts_with("1 column "), "{member}: {text}: {error}");
+}
+
+#[test]
+fn the_members_read_their_range() {
+    for (value, seed) in [
+        (json!(0), Some(0)),
+        (json!(i64::MAX), Some(MAX_SEED)),
+        (Value::Null, None),
+    ] {
+        assert_eq!(asking("seed", value).unwrap().seed.map(Seed::get), seed);
+    }
+    assert_eq!(Seed::new(MAX_SEED + 1), None);
+    for (value, top_k) in [
+        (json!(1), Some(1)),
+        (json!(0), Some(0)),
+        (json!(-1), Some(0)),
+        (json!(u32::MAX), Some(MAX_TOP_K)),
+        (Value::Null, None),
+    ] {
+        let request = asking("top_k", value).unwrap();
+        assert_eq!(request.top_k.map(TopK::get), top_k);
+        // Written as the engine's number.
+        let written = serde_json::to_value(&request).unwrap();
+        assert_eq!(written.get("top_k").cloned(), top_k.map(Value::from));
+    }
+    for (value, stops) in [
+        (json!("x"), vec!["x"]),
+        (json!(["x", "y"]), vec!["x", "y"]),
+        (json!([]), vec![]),
+    ] {
+        assert_eq!(
+            asking("stop", value).unwrap().stop.unwrap().as_slice(),
+            stops
+        );
+    }
+    for (value, served) in [
+        (0.0, true),
+        (0.05, true),
+        (1.0, true),
+        (-0.01, false),
+        (1.01, false),
+    ] {
+        let verdict = check(&asking("min_p", json!(value)).unwrap(), 0);
+        assert_eq!(verdict.map_err(|r| r.param).is_ok(), served, "{value}");
+    }
+    // Past an `f32`, a number is infinite or unreadable by how `serde_json`
+    // is built; it is refused either way.
+    let served = |min_p: &str| {
+        let body = request(json!([user("q")])).to_string();
+        let text = body.replacen('{', &format!("{{\"min_p\":{min_p},"), 1);
+        serde_json::from_str::<Request>(&text).is_ok_and(|read| check(&read, 0).is_ok())
+    };
+    assert!(served("1") && !served("1e39"));
+    for effort in ReasoningEffort::ALL {
+        let request = asking("reasoning_effort", json!(effort.as_str())).unwrap();
+        assert_eq!(request.reasoning_effort, Some(effort));
+        assert_eq!(serde_json::to_value(effort).unwrap(), effort.as_str());
+    }
+    for refused in [
+        json!("max"),
+        json!("HIGH"),
+        json!("off"),
+        json!(75),
+        json!(true),
+    ] {
+        assert!(asking("reasoning_effort", refused).is_err());
+    }
+}
+
+/// A key reads as the bytes its encoder wrote.
+#[test]
+fn a_cache_key_reads_back_as_its_bytes() {
+    for bytes in [[0; 32], [0xff; 32], std::array::from_fn(|i| i as u8)] {
+        let text = String::from_utf8(protocol::encode_cache_key(&bytes).to_vec()).unwrap();
+        let key = asking("cache_key", json!(text)).unwrap().cache_key.unwrap();
+        assert_eq!(key.as_bytes(), &bytes);
+        assert_eq!(CacheKey::from_bytes(bytes).as_bytes(), &bytes);
+    }
+}
+
+/// A request's secrets and its seed are in neither its `Debug` nor any
+/// serialization of it, and refuse to be serialized alone.
+#[test]
+fn secrets_never_print_or_serialize() {
+    let refund_key = "ab".repeat(32);
+    let mut body = request(json!([user("q")]));
+    body["cache_key"] = json!(KEY);
+    body["seed"] = json!(8_675_309_123_u64);
+    body["credentials"] = json!([{"token": "AAAA", "refund_key": refund_key}]);
+    let read = parse(body).unwrap();
+    let printed = format!("{read:?}");
+    for secret in [KEY, &refund_key, "AAAA", "8675309123"] {
+        assert!(!printed.contains(secret), "{printed}");
+    }
+    assert!(printed.contains("Seed(<redacted>)") && printed.contains("CacheKey(<redacted>)"));
+    assert_eq!(
+        serde_json::to_value(&read).unwrap(),
+        request(json!([user("q")]))
+    );
+    assert!(serde_json::to_string(&read.cache_key).is_err());
+    assert!(serde_json::to_string(&read.seed).is_err());
+    assert!(serde_json::to_string(&read.credentials).is_err());
+}
+
+// ---------------------------------------------------------------------------
 // Prices
 // ---------------------------------------------------------------------------
 
@@ -962,11 +1143,6 @@ fn a_declaration_budgets_the_items_after_its_anchor() {
     let capped = declared_prompt(1000, &added, 1010).unwrap();
     assert_eq!(capped.prompt_limit(), 1010);
     assert_eq!(declared_prompt(256, &added, 0), None);
-    // As the chat form of the same budget.
-    assert_eq!(
-        declared_prompt(1000, &items(json!([user("abc")])), 0),
-        protocol::declared_prompt(1000, 3, 1, 0)
-    );
 }
 
 fn pricing() -> impl Strategy<Value = TokenPricing> {
@@ -1039,7 +1215,7 @@ proptest! {
         let named: u64 = items.iter().filter_map(Item::tokens).map(TokenLengths::count).sum();
         let bytes: u64 = items.iter().map(Item::priced_bytes).sum();
         prop_assert!(count >= named + 8 * items.len() as u64 + 32);
-        prop_assert!(count >= crate::chargeable_prompt_tokens(bytes, items.len() as u64));
+        prop_assert!(count >= crate::byte_tokens(bytes) + 8 * items.len() as u64 + 32);
 
         let at = at.index(items.len());
         let mut more = items.clone();

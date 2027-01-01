@@ -1,15 +1,16 @@
 //! A declared cached prefix (`cached_prefix`) end to end, in process: real HTTP, the
 //! pinned MiMo template and tokenizer, the engine core over the CPU executor, on the
 //! synthetic dev model. A client declares what an earlier request under the same key
-//! left in the engine by the shared rule (`eidola_common::engine_protocol::declared_prompt`);
+//! left in the engine by the shared rule (`eidola_common::engine_protocol::declared_after`);
 //! these tests hold the node and its engine to serving every such declaration, and to
 //! refusing every other one with `409` before anything of it is computed.
 
 mod common;
 
 use base64::Engine as _;
+use common::declared_prompt;
 use common::*;
-use eidola_common::engine_protocol::{CachedPrefix, declared_prompt};
+use eidola_common::engine_protocol::CachedPrefix;
 use eidola_engine::engine::{CacheScope, Engine, Request, SchedulerConfig};
 use eidola_engine::kv::CachePolicy;
 use eidola_engine::sampling::SamplingParams;
@@ -91,8 +92,8 @@ async fn first_turn(node: &TestNode, key: &str, max_tokens: u32) -> (Value, Valu
 }
 
 /// The conversation `first` began, extended by its answer and a new user message: the
-/// next turn's request, and the bytes and messages it adds as the pricing walk counts
-/// them (`eidola_common::PromptCharge`: each message, and its `content` and
+/// next turn's request, and the bytes and messages it adds as the pricing contract counts
+/// them (each message, and its `content` and
 /// `reasoning_content` strings).
 fn next_turn(first: &Value, answer: &Value, key: Option<&str>) -> (Value, u64, u64) {
     let reasoning = message_text(answer, "reasoning_content");

@@ -10,7 +10,6 @@ use std::sync::Arc;
 
 use common::api_suite::*;
 use common::*;
-use eidola_common::engine_protocol::declared_prompt;
 use eidola_common::prompt_rules::PromptFormat;
 use eidola_engine::engine::FinishReason;
 use eidola_engine::spec::Bucket;
@@ -708,14 +707,13 @@ async fn declared_turn(
     let request = match anchor {
         None => b.clone(),
         Some(anchor) => {
-            let added = eidola_common::prompt_charge(&sent[anchor.messages..], None);
-            let prefix = declared_prompt(
-                anchor.prompt_tokens,
-                added.total_content_bytes(),
-                added.message_count(),
-                WINDOW,
-            )
-            .expect("the anchor spans a quantum");
+            let added = json!({"messages": sent[anchor.messages..]}).to_string();
+            let added = common::as_items::items_request(&added).unwrap();
+            let added = serde_json::from_str::<Value>(&added).unwrap()["input"].take();
+            let added: Vec<eidola_common::items::Item> = serde_json::from_value(added).unwrap();
+            let prefix =
+                eidola_common::items::declared_prompt(anchor.prompt_tokens, &added, WINDOW)
+                    .expect("the anchor spans a quantum");
             declaring(b.clone(), prefix)
         }
     };
@@ -838,9 +836,8 @@ async fn text_spelling_the_image_placeholder_is_refused() {
 /// Fields outside the strict subset (an effort no OpenAI level names, the template's
 /// switches, a `developer` message) are refused; so is a request whose last message is
 /// the assistant's, which the format does not answer, and a continuation the format
-/// cannot render: of a message that does not follow the generation header, of the
-/// reasoning in chat mode, or of the reasoning beside an answer or of a message with
-/// tool calls (the wire subset's own refusals).
+/// cannot render: of a message that does not follow the generation header, or of the
+/// reasoning in chat mode.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_the_subset_or_the_format_does_not_have_is_refused() {
     let node = DEEPSEEK.start(&[]).await;
@@ -854,7 +851,8 @@ async fn what_the_subset_or_the_format_does_not_have_is_refused() {
         let (status, v) = node.answered(&b).await;
         assert_eq!(status, 400, "{field}: {v}");
     }
-    let developer = DEEPSEEK.body(json!([{"role": "developer", "content": "hi"}]), 2);
+    let developer = json!({"model": DEEPSEEK.id, "input": [
+        {"type": "message", "role": "developer", "content": "hi"}]});
     let (status, v) = node.answered(&developer).await;
     assert_eq!(status, 400, "{v}");
 
@@ -885,20 +883,6 @@ async fn what_the_subset_or_the_format_does_not_have_is_refused() {
     off["reasoning_effort"] = "none".into();
     let (status, v) = node.answered(&off).await;
     assert_invalid(status, &v, "cannot turn reasoning off");
-    let (status, v) = node
-        .answered(&continuing(
-            json!([hi, partial]),
-            "reasoning_content".into(),
-        ))
-        .await;
-    assert_invalid(status, &v, "continue_final_message");
-    let called = json!({"role": "assistant", "content": "a", "tool_calls": [
-        {"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}
-    ]});
-    let (status, v) = node
-        .answered(&continuing(json!([hi, called]), true.into()))
-        .await;
-    assert_invalid(status, &v, "continue_final_message");
 
     let answered = DEEPSEEK.body(
         json!([

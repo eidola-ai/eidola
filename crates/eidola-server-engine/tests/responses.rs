@@ -1134,7 +1134,10 @@ async fn what_is_not_an_items_request_is_refused() {
             "credentials",
         ),
         (with("stream", json!(true)), "stream"),
-        (with("max_output_tokens", json!(3)), "max_output_tokens"),
+        (
+            with("max_completion_tokens", json!(3)),
+            "max_completion_tokens",
+        ),
         (with("max_output_tokens", json!(0)), "max_output_tokens"),
         (
             json!({"model": MIMO.id, "messages": [{"role": "user", "content": "Hi"}]}),

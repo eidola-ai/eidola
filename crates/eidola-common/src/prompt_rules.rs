@@ -824,7 +824,7 @@ fn mimo_call<J: JsonView>(call: &J, at: &str) -> Result<(), Refusal> {
 /// refused as a shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(
-    feature = "chat-request",
+    feature = "items",
     derive(serde::Serialize, serde::Deserialize),
     serde(rename_all = "lowercase")
 )]

@@ -5,8 +5,9 @@
 
 #![allow(unused_macros, unused_imports)]
 
+use super::declared_prompt;
 use base64::Engine as _;
-use eidola_common::engine_protocol::{CachedPrefix, declared_prompt};
+use eidola_common::engine_protocol::CachedPrefix;
 use eidola_common::items::events::Event;
 use eidola_engine::engine::{CacheScope, Engine, FinishReason, Request, SchedulerConfig};
 use eidola_engine::executor::Executor;

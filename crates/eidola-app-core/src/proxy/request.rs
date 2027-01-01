@@ -138,7 +138,6 @@ impl ProxyRequest {
                 &self.chat_tools(),
                 stream,
                 stream,
-                None,
                 self.begun().map(continued_field),
             ),
         };

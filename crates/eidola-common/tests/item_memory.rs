@@ -5,7 +5,7 @@
 //! chat messages, holding it to a format's rules and pricing it take none. A
 //! counting allocator measures each, so this binary holds one test.
 
-#![cfg(feature = "chat-request")]
+#![cfg(feature = "items")]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};

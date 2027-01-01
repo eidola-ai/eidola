@@ -592,9 +592,10 @@ fn append(text: &mut Value, more: &str) {
 
 /// The items request that asks what `body` asks. A test writes a conversation as the
 /// chat templates take it (`messages`, `tools`, `continue_final_message`), which is also
-/// what it renders the prompt to expect from; a body without `messages` is as it is.
+/// what it renders the prompt to expect from; a body without `messages`, or with an
+/// `input` beside them, is as it is.
 pub fn asked(body: &Value) -> Value {
-    if body.get("messages").is_none() {
+    if body.get("messages").is_none() || body.get("input").is_some() {
         return body.clone();
     }
     let mut conversation = chat_json::parse(&body.to_string()).unwrap();
@@ -638,4 +639,17 @@ pub fn read_request(body: &Value) -> ValidRequest {
     parse_request(body.to_string().as_bytes(), model)
         .expect("a valid request")
         .0
+}
+
+/// What a client declares whose prompt begins with an answered one of `anchor`
+/// tokens, `messages` messages of `bytes` of text added to it.
+pub fn declared_prompt(
+    anchor: u64,
+    bytes: u64,
+    messages: u64,
+    window: u64,
+) -> Option<eidola_common::engine_protocol::CachedPrefix> {
+    use eidola_common::{PER_MESSAGE_TOKENS, PER_REQUEST_TOKENS};
+    let added = (bytes * 2).div_ceil(3) + PER_MESSAGE_TOKENS * messages + PER_REQUEST_TOKENS;
+    eidola_common::engine_protocol::declared_after(anchor, added, window)
 }

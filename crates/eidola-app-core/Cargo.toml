@@ -36,7 +36,7 @@ dirs = "7"
 ecdsa = { version = "0.17", features = ["der"] }
 ed25519-dalek = { version = "3", features = ["pkcs8"] }
 eidola-attestation = { path = "../eidola-attestation" }
-eidola-common = { path = "../eidola-common", features = ["spend-credentials", "chat-request"] }
+eidola-common = { path = "../eidola-common", features = ["items"] }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 p384 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 rand_core = "0.10"

@@ -12,7 +12,6 @@ use std::sync::Arc;
 use common::api_suite::*;
 use common::*;
 use eidola_common::architecture::Architecture;
-use eidola_common::engine_protocol::declared_prompt;
 use eidola_common::prompt_rules::PromptFormat;
 use eidola_engine::engine::FinishReason;
 use eidola_engine::spec::Bucket;
@@ -336,7 +335,7 @@ async fn a_tool_round_declaring_the_last_prompt_is_served() {
     let mut next = QWEN35.body(Value::Array(round), 6);
     next["cache_key"] = key(1).into();
     let added = (content.len() + 40) as u64;
-    let prefix = declared_prompt(usage(&answer, "input_tokens"), added, 2, WINDOW).unwrap();
+    let prefix = common::declared_prompt(usage(&answer, "input_tokens"), added, 2, WINDOW).unwrap();
     let (status, served) = node.answered(&declaring(next.clone(), prefix)).await;
     assert_eq!(status, 200, "{served}");
     assert!(
@@ -371,7 +370,8 @@ async fn a_new_user_turns_declaration_holds_unless_the_last_block_ends_in_the_he
         let mut next = QWEN35.body(Value::Array(turn), 6);
         next["cache_key"] = key(byte).into();
         let added = (content.len() + question.len()) as u64;
-        let prefix = declared_prompt(usage(&answer, "input_tokens"), added, 2, WINDOW).unwrap();
+        let prefix =
+            common::declared_prompt(usage(&answer, "input_tokens"), added, 2, WINDOW).unwrap();
         let (status, v) = node.answered(&declaring(next.clone(), prefix)).await;
         if served {
             assert_eq!(status, 200, "{v}");
@@ -416,7 +416,8 @@ async fn after_a_long_tool_loop_a_new_user_turns_declaration_is_refused() {
     turn.push(user("Thanks. And their sizes?"));
     let mut next = QWEN35.body(Value::Array(turn), 4);
     next["cache_key"] = key(4).into();
-    let prefix = declared_prompt(last_prompt, (reply.len() + 30) as u64, 2, WINDOW).unwrap();
+    let prefix =
+        common::declared_prompt(last_prompt, (reply.len() + 30) as u64, 2, WINDOW).unwrap();
     let (status, v) = node.answered(&declaring(next.clone(), prefix)).await;
     assert_eq!(status, 409, "{v}");
     assert_eq!(v["error"]["type"], "cached_prefix_missing", "{v}");
