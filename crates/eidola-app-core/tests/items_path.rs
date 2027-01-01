@@ -386,6 +386,59 @@ fn rounds_that_reason_declare_each_other_and_leave_the_next_turn_its_own() {
     });
 }
 
+/// **A refused declaration is not made again by the same turn**, where the
+/// prefix held the turn's own reasoning: the requests that go on with the
+/// answer declare nothing, so none is refused in its turn.
+#[test]
+fn a_refused_declaration_of_a_turns_own_reasoning_is_forgotten() {
+    run(|| {
+        let thought = with(
+            reasoning(&"the moon pulls on the sea. ".repeat(200)),
+            "tokens",
+            "CB",
+        );
+        let script = |items: Vec<Value>, output_tokens, cut| Script {
+            items,
+            output_tokens,
+            cut,
+        };
+        // A refused request takes its script with it.
+        let refused = || script(vec![text("Refused.")], 1, false);
+        let scripts = [
+            script(
+                vec![thought, with(call("c1", "{}"), "tokens", "CD")],
+                1_500,
+                false,
+            ),
+            refused(),
+            script(vec![with(text("The moon "), "tokens", "BH")], 1_300, true),
+            refused(),
+            script(vec![with(text("pulls"), "tokens", "BHF")], 1, true),
+            script(vec![with(text(" hard."), "tokens", "BHFG")], 1, false),
+        ];
+        let mut config = declaring(MIMO, true, &scripts);
+        config.declared_max_output = Some(131_072);
+        config.context_length = Some(262_144);
+        let refuse_next = config.refuse_next_declared.clone();
+        let (mock, core, _dir) = setup(config);
+        // The round after the tool meets an emptied cache, and its
+        // continuation, the first to declare the reasoning, the refusal.
+        let evict = mock.evictor();
+        core.register_tool(Arc::new(Lookup(Box::new(move || {
+            evict();
+            *refuse_next.lock().unwrap() = Some("prompt_budget_exceeded");
+        }))))
+        .unwrap();
+        let answer = turn(&core, &question(), None).unwrap();
+        assert_eq!(answer.content, "The moon pulls hard.");
+        let declared = declared(&mock);
+        let declares: Vec<bool> = declared.iter().map(Option::is_some).collect();
+        assert_eq!(declares, [false, true, false, true, false, false]);
+        assert!(declared[3] > declared[1], "the reasoning with it");
+        assert_eq!(mock.declaration_mismatches(), 0);
+    });
+}
+
 /// **A declared prefix passes an answer only where its tokens are known to
 /// be the prompt's**: the engine said so (`replay`), its items are sent as
 /// they were given, and the model's format renders them as they were

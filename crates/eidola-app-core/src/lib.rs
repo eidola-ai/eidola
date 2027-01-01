@@ -10668,9 +10668,10 @@ impl Inner {
 
     /// Send a round again **without its declared cached prefix**, after the
     /// engine refused the declaration (`409 cached_prefix_missing` or
-    /// `prompt_budget_exceeded`): the lineage's resume point is forgotten,
-    /// the refused request's hold is settled (it was charged the request
-    /// fee), and a fresh hold is taken for the undeclared request.
+    /// `prompt_budget_exceeded`): the lineage's resume point and the turn's
+    /// own anchor are forgotten, the refused request's hold is settled (it
+    /// was charged the request fee), and a fresh hold is taken for the
+    /// undeclared request.
     ///
     /// **That hold never converts account credit** ([`Funding::HeldOnly`]):
     /// it is paid from what the wallet holds, or what a settlement in flight
@@ -10687,6 +10688,7 @@ impl Inner {
         {
             eprintln!("warning: a lineage's cache resume point could not be forgotten: {e}");
         }
+        *prep.own_anchor.lock().expect("own anchor lock poisoned") = None;
         self.fund_round(prep, Funding::HeldOnly, false).await
     }
 
