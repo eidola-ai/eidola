@@ -1,6 +1,8 @@
 //! Drafting with the Muse block drafter through the real engine: what a request emits is
 //! the same at every draft width and whatever the drafts are, a draft is the same at every
-//! width, and the KV both leave is the same. The other Muse suites draft too, and hold each drafted block to the reference drafter over the dense forward's streams.
+//! width and depends on its own request alone, and the KV both leave is the same. The other
+//! Muse suites draft too, and hold each drafted block to the reference drafter over the dense
+//! forward's streams.
 
 mod muse_common;
 
@@ -90,6 +92,51 @@ fn a_draft_is_the_same_at_every_width() {
             }
         }
         assert!(compared > 50, "{compared}");
+    }
+}
+
+/// A request's drafts are the same whatever the chunks its prompt ran in, beside others with
+/// seeds of their own, and after a prefix hit; with another seed they are others.
+#[test]
+fn a_requests_drafts_depend_on_it_alone() {
+    for rig in rigs().into_iter().filter(|r| r.drafts > 0) {
+        let prompt = TestRng(50).tokens(38, VOCAB);
+        let drafted = |h: &Harness, id: u64| -> Vec<(u32, Vec<u32>)> {
+            let all = [&prompt[..], &h.outputs[&id]].concat();
+            (h.records.iter())
+                .filter(|r| !r.drafts.is_empty() && r.sampling == h.prompts[&id].1)
+                .filter(|r| all.starts_with(&r.tokens[..(r.context_len + r.num_tokens) as usize]))
+                .map(|r| (r.context_len, r.drafts.clone()))
+                .collect()
+        };
+        let run = |p: SamplingParams, chunk: u32, mates: u64| {
+            let mut h = rig.harness(exec_config(512, 256), chunked(chunk));
+            let mut rng = TestRng(51);
+            for id in 10..10 + mates {
+                let mate = rng.var_tokens(3, 30, VOCAB);
+                h.submit(request(id, mate, params(id), 40, CacheScope::Private));
+            }
+            if mates > 0 {
+                h.step();
+            }
+            h.submit(request(1, prompt.clone(), p, 24, keyed(1)));
+            h.run();
+            let cold = drafted(&h, 1);
+            h.records.clear();
+            h.submit(request(2, prompt.clone(), p, 24, keyed(1)));
+            h.run();
+            assert_eq!(h.cached[&2], 36);
+            assert_eq!(drafted(&h, 2), cold, "after a hit");
+            cold
+        };
+        for p in [params(1), params(2)] {
+            let want = run(p, 64, 0);
+            assert!(want.len() > 1);
+            for (chunk, mates) in [(3, 0), (11, 0), (64, 5), (7, 5)] {
+                assert_eq!(run(p, chunk, mates), want, "chunk {chunk}, {mates} others");
+            }
+            assert_ne!(run(p.with_seed(77), 64, 0), want);
+        }
     }
 }
 
@@ -321,4 +368,19 @@ fn a_width_past_the_drafters_block_is_refused() {
     };
     assert!(refused(true, 8).contains("the drafter's block holds 7"));
     assert!(refused(false, 1).contains("the drafter's block holds 0"));
+}
+
+#[test]
+#[ignore = "every draft width: see AGENTS.md"]
+fn every_draft_width() {
+    at_every_width(tests![
+        every_width_emits_the_same_tokens,
+        a_draft_is_the_same_at_every_width,
+        a_requests_drafts_depend_on_it_alone,
+        drafts_wrong_at_any_depth_change_only_the_step_count,
+        the_other_id_of_a_tie_is_rejected,
+        drafting_leaves_the_same_target_kv,
+        the_edges_of_a_sequence_are_the_same_at_every_width,
+        a_cancelled_neighbour_changes_nothing,
+    ]);
 }

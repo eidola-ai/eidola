@@ -11,9 +11,8 @@
 //! same candidates and scores:
 //!
 //! - **best**: the best-scored candidate each step, the reference's;
-//! - **seeded**: each step's scores sampled with the request's own parameters and the
-//!   uniform the target uses at that position ([`sampling::propose`]), the candidates in
-//!   id order as the target's distribution is.
+//! - **seeded**: the executor's, each step's scores sampled with the request's own
+//!   parameters and the uniform the target uses at that position ([`seeded_path`]).
 //!
 //! What a request emits is the target's own sample either way, so one reply serves both.
 //! For each position of it, as if a step began there, the test prints how many drafts each
@@ -26,25 +25,10 @@ mod muse_upstream;
 use std::time::Instant;
 
 use eidola_engine::sampling::{self, Logits, SamplingParams};
-use eidola_engine_model::muse::{DraftBlock, LogitRows, MuseOptions};
+use eidola_engine_cpu::muse::seeded_path;
+use eidola_engine_model::muse::{LogitRows, MuseOptions};
 
 const DRAFTS: usize = 15;
-
-/// The path sampled with the target's draws: the token at position `first + i` takes the
-/// uniform of that position.
-fn seeded(block: &DraftBlock, params: &SamplingParams, first: u64) -> Vec<u32> {
-    let mut at = 0;
-    (block.candidates.iter().zip(&block.scores).enumerate())
-        .map(|(i, (ids, scores))| {
-            let mut order: Vec<usize> = (0..ids.len()).collect();
-            order.sort_unstable_by_key(|&c| ids[c]);
-            let row: Vec<f32> = order.iter().map(|&c| scores.row(at)[c]).collect();
-            let logits = Logits::new(&row, row.len() as u32);
-            at = order[sampling::propose(logits, params, first + i as u64) as usize];
-            ids[at]
-        })
-        .collect()
-}
 
 fn kept(path: &[u32], actual: &[u32]) -> usize {
     (path.iter().zip(actual))
@@ -64,60 +48,6 @@ fn per_step(kept: &[usize], width: usize) -> f64 {
 
 fn setting(name: &str, default: usize) -> usize {
     std::env::var(name).map_or(default, |v| v.parse().unwrap())
-}
-
-#[test]
-fn the_seeded_path_uses_the_targets_draws() {
-    use eidola_engine_model::Matrix;
-    // Two steps of three candidates, listed best first; the second step's scores depend on
-    // the first's choice.
-    let row = |v: [f32; 3]| v.to_vec();
-    let scores = [
-        [row([2.0, 1.0, 0.0]), row([9.0, 9.0, 9.0]), row([9.0; 3])].concat(),
-        [
-            row([5.0, 0.0, 0.0]),
-            row([0.0, 5.0, 0.0]),
-            row([0.0, 0.0, 5.0]),
-        ]
-        .concat(),
-    ];
-    let block = DraftBlock {
-        normed: Matrix::zeros(2, 1),
-        candidates: vec![vec![30, 10, 20], vec![7, 5, 6]],
-        logits: Matrix::zeros(2, 3),
-        scores: (scores.into_iter())
-            .map(|data| Matrix {
-                rows: 3,
-                cols: 3,
-                data,
-            })
-            .collect(),
-        drafts: vec![30, 7],
-    };
-    assert_eq!(seeded(&block, &SamplingParams::greedy(), 4), [30, 7]);
-    let mut seen = std::collections::BTreeSet::new();
-    for seed in 0..64 {
-        let p = SamplingParams::random(1.0, seed).unwrap();
-        let path = seeded(&block, &p, 4);
-        // The same distributions over the whole vocabulary, as a target that agrees with
-        // the drafter has them.
-        let wide = |ids: [usize; 3], s: [f32; 3]| {
-            let mut l = vec![f32::NEG_INFINITY; 32];
-            ids.iter().zip(s).for_each(|(&i, s)| l[i] = s);
-            l
-        };
-        let first = sampling::sample(Logits::new(&wide([30, 10, 20], [2.0, 1.0, 0.0]), 32), &p, 4);
-        assert_eq!(path[0], first, "seed {seed}");
-        let s = match first {
-            30 => [5.0, 0.0, 0.0],
-            10 => [0.0, 5.0, 0.0],
-            _ => [0.0, 0.0, 5.0],
-        };
-        let second = sampling::sample(Logits::new(&wide([7, 5, 6], s), 32), &p, 5);
-        assert_eq!(path[1], second, "seed {seed}");
-        seen.insert(path);
-    }
-    assert!(seen.len() > 3);
 }
 
 #[test]
@@ -160,7 +90,7 @@ fn drafts_kept_by_each_path() {
             let t = sampling::sample(Logits::new(out.logits.row(0), vocab), &params, p);
             tokens.push(t);
             let block = d.draft(&m, &context, t, DRAFTS, vocab).unwrap();
-            paths.push([seeded(&block, &params, p + 1), block.drafts]);
+            paths.push([seeded_path(&block, &params, p + 1), block.drafts]);
             out = m.forward(&mut state, &[t], &opts).unwrap();
             d.extend_context(&mut context, &out.streams).unwrap();
         }

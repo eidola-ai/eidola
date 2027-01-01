@@ -4,7 +4,8 @@
 //! block starts at that token (the anchor) and reads the drafter's context KV at the
 //! positions before `p`, which earlier steps wrote. The block is always the drafter's
 //! whole one, whatever the step asks for, because its rows attend to one another: draft
-//! `i` is then the same at every width. Its own keys and values are never stored. One
+//! `i` is then the same at every width. The drafts are the path the request's own sampling
+//! parameters take through the block's candidates ([`seeded_path`]). Its own keys and values are never stored. One
 //! target pass then runs the host tokens and the drafts, and the residual streams it
 //! passes through become the drafter's context at every one of those positions. A rejected
 //! position's KV, in every group, is rewritten by the next step before anything reads it.
@@ -19,6 +20,7 @@ use eidola_engine_model::muse::weights::AttentionWeights;
 use eidola_engine_model::muse::{DraftBlock, LayerKind, MuseDrafter, MuseModel};
 use rayon::prelude::*;
 
+use super::selector::seeded_path;
 use crate::maintenance::{Group, Log, Maintained, Tiered, memory_inspection};
 use crate::page::Tag;
 use crate::pool::{GroupLayout, Pool};
@@ -80,7 +82,8 @@ pub struct RowRecord {
     pub tokens: Vec<u32>,
     /// Logits at every host and drafted position.
     pub target_logits: Vec<(u32, Vec<f32>)>,
-    /// The drafter's whole block, if the row drafted.
+    /// The drafter's whole block, if the row drafted. Its own `drafts` are the best-score
+    /// path; the row's are in [`RowRecord::drafts`].
     pub block: Option<DraftBlock>,
     /// The drafts the row verified.
     pub drafts: Vec<u32>,
@@ -473,7 +476,8 @@ impl Executor for MuseCpuExecutor {
             let host = &step.token_ids[e.token_start as usize..][..e.num_tokens as usize];
             assert_eq!(host.len(), 1, "a drafting row has one host token");
             let block = self.draft(e.slot, p, host[0])?;
-            drafts[row] = block.drafts[..e.num_drafts as usize].to_vec();
+            drafts[row] = seeded_path(&block, &e.sampling, u64::from(p) + 1);
+            drafts[row].truncate(e.num_drafts as usize);
             if let Some(f) = &self.replace_drafts {
                 let known = [&self.prefix_tokens(e.slot, p)[..], host].concat();
                 drafts[row] = f(&known, &drafts[row]);

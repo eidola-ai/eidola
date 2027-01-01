@@ -5,20 +5,23 @@
 
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use eidola_engine::engine::{CacheScope, Engine, FinishReason, Request, SchedulerConfig};
 use eidola_engine::kv::CachePolicy;
-use eidola_engine::sampling::{SamplingParams, mix64};
+use eidola_engine::sampling::{SamplingParams, Stream, det_exp, mix64, uniform};
 use eidola_engine::secret::{BootKey, CacheKey, Lineage, SaltDeriver};
 use eidola_engine::spec::{Bucket, ModelSpec};
 use eidola_engine_cpu::muse::{
     MuseCpuExecutor, MuseCpuExecutorConfig, MuseDenseOracle, MuseDenseRun, ReplaceDrafts, RowRecord,
 };
 use eidola_engine_model::WeightSet;
-use eidola_engine_model::muse::{MuseConfig, MuseDrafter, MuseModel, load_drafter, model_of};
+use eidola_engine_model::muse::{
+    DraftBlock, MuseConfig, MuseDrafter, MuseModel, load_drafter, model_of,
+};
 
 /// Deterministic test RNG (SplitMix64).
 pub struct TestRng(pub u64);
@@ -167,12 +170,102 @@ pub fn drafting(block: usize, widths: &[u32]) -> Vec<Rig> {
     rigs
 }
 
+thread_local! {
+    static EVERY_WIDTH: Cell<bool> = const { Cell::new(false) };
+}
+
 /// Both fixtures undrafted, at two widths of their own block of 8 rows, its widest among
-/// them, and at 15 from a block of the released 16. (`muse_drafting.rs` runs every width.)
+/// them, and at 15 from a block of the released 16; inside [`at_every_width`], at every
+/// width of the block of 8.
 pub fn rigs() -> Vec<Rig> {
-    let mut rigs = drafting(8, &[0, 3, 7]);
+    let mut rigs = if EVERY_WIDTH.get() {
+        drafting(8, &[0, 1, 2, 3, 4, 5, 6, 7])
+    } else {
+        drafting(8, &[0, 3, 7])
+    };
     rigs.extend(drafting(16, &[15]));
     rigs
+}
+
+/// Tests by name, for [`at_every_width`].
+#[allow(unused_macros)]
+macro_rules! tests {
+    ($($test:ident),* $(,)?) => {
+        &[$((stringify!($test), $test as fn())),*]
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use tests;
+
+/// Runs each test with [`rigs`] at every width, all of them before any failure is reported.
+pub fn at_every_width(tests: &[(&str, fn())]) {
+    let failed: Vec<&str> = std::thread::scope(|s| {
+        let run = |test: fn()| {
+            move || {
+                EVERY_WIDTH.set(true);
+                test();
+            }
+        };
+        let running: Vec<_> = (tests.iter())
+            .map(|&(name, test)| (name, s.spawn(run(test))))
+            .collect();
+        (running.into_iter())
+            .filter_map(|(name, t)| t.join().is_err().then_some(name))
+            .collect()
+    });
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// The path a request with `p` takes through `block` from position `first`, worked out from
+/// the definition and by none of the code the executor runs for it.
+pub fn expected_path(block: &DraftBlock, p: &SamplingParams, first: u64) -> Vec<u32> {
+    let (mut path, mut before) = (Vec::new(), 0);
+    for (i, ids) in block.candidates.iter().enumerate() {
+        let scores = block.scores[i].row(before);
+        if p.is_greedy() {
+            let best = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            before = scores.iter().position(|&s| s == best).unwrap();
+            path.push(ids[before]);
+            continue;
+        }
+        let t = f64::from(p.temperature());
+        let z: BTreeMap<u32, f64> = (ids.iter().zip(scores))
+            .map(|(&id, &s)| (id, f64::from(s) / t))
+            .collect();
+        let max = z.values().copied().fold(f64::NEG_INFINITY, f64::max);
+        let e: BTreeMap<u32, f64> = z.iter().map(|(&id, z)| (id, det_exp(z - max))).collect();
+        let total: f64 = e.values().sum();
+        let mut q: BTreeMap<u32, f64> = e.iter().map(|(&id, e)| (id, e / total)).collect();
+        // Best first; a stable sort of ids in order leaves the lower of a tie first.
+        let mut rank: Vec<u32> = q.keys().copied().collect();
+        rank.sort_by(|a, b| q[b].total_cmp(&q[a]));
+        if p.top_k() > 0 {
+            rank.truncate(p.top_k() as usize);
+        }
+        let mass = |kept: &[u32]| -> f64 {
+            (q.iter().filter(|(id, _)| kept.contains(id)))
+                .map(|(_, q)| q)
+                .sum()
+        };
+        let enough = f64::from(p.top_p()) * mass(&rank);
+        let n = (1..=rank.len()).find(|&n| mass(&rank[..n]) >= enough);
+        rank.truncate(n.unwrap());
+        let floor = f64::from(p.min_p()) * q[&rank[0]];
+        rank.retain(|id| q[id] >= floor);
+        let kept = mass(&rank);
+        q.retain(|id, _| rank.contains(id));
+        q.values_mut().for_each(|q| *q /= kept);
+        let u = uniform(p.seed(), first + i as u64, Stream::Sample) * q.values().sum::<f64>();
+        let mut sum = 0.0;
+        let chosen = q.iter().find(|(_, q)| {
+            sum += **q;
+            sum > u
+        });
+        let id = *chosen.unwrap().0;
+        before = ids.iter().position(|&c| c == id).unwrap();
+        path.push(id);
+    }
+    path
 }
 
 /// Blocks of 4, `blocks` global and `window_blocks` sliding ones (and as many for a
@@ -236,7 +329,8 @@ pub fn params(i: u64) -> SamplingParams {
     match i % 3 {
         0 => SamplingParams::greedy(),
         1 => SamplingParams::random(1.0, 1000 + i).unwrap(),
-        _ => SamplingParams::new(0.7, 8, 0.9, 0.05, 2000 + i).unwrap(),
+        // A top-k that also cuts the fixtures' four candidates.
+        _ => SamplingParams::new(0.7, 3, 0.95, 0.05, 2000 + i).unwrap(),
     }
 }
 
@@ -290,6 +384,8 @@ pub struct Harness {
     pub eng: Engine<MuseCpuExecutor>,
     pub spec: ModelSpec,
     pub rig: Rig,
+    /// Whether the drafts verified are another's ([`Rig::replacing`]).
+    pub replaced: bool,
     pub now: u64,
     pub outputs: HashMap<u64, Vec<u32>>,
     pub finished: HashMap<u64, FinishReason>,
@@ -306,6 +402,7 @@ impl Harness {
         replace: Option<ReplaceDrafts>,
     ) -> Self {
         let mut exec = MuseCpuExecutor::new(rig.model.clone(), rig.drafter.clone(), cfg);
+        let replaced = replace.is_some();
         if let Some(f) = replace {
             exec.replace_drafts(f);
         }
@@ -314,6 +411,7 @@ impl Harness {
             eng: Engine::new(exec, sched).expect("valid configuration"),
             spec,
             rig: rig.clone(),
+            replaced,
             now: 0,
             outputs: HashMap::new(),
             finished: HashMap::new(),
@@ -453,7 +551,7 @@ impl Harness {
 
     /// Checks every finished output against dense generation and every row of every step
     /// against the dense oracle, bit for bit: the logits at every position it computed, the
-    /// whole block it drafted and the tokens it produced.
+    /// whole block it drafted, the path it took through it and the tokens it produced.
     pub fn check_all(&mut self) -> Checked {
         let mut cache = DenseCache::default();
         let mut sum = Checked::default();
@@ -491,6 +589,10 @@ impl Harness {
             } else {
                 let block = oracle.block(&dense, p, host[p as usize]).unwrap();
                 assert!(r.block.as_ref() == Some(&block), "{at}: the block");
+                if !self.replaced {
+                    let path = expected_path(&block, &r.sampling, u64::from(p) + 1);
+                    assert_eq!(r.drafts, path[..r.drafts.len()], "{at}: the path");
+                }
                 sum.blocks += 1;
             }
             let (mut same, mut dense) = cache.nearest(&r.tokens).unwrap();

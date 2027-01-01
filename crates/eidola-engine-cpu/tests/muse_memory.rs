@@ -156,3 +156,14 @@ fn a_randomized_workload_keeps_every_invariant() {
     println!("{hits} hits, {preemptions} preemptions");
     assert!(hits > 0 && preemptions > 0);
 }
+
+#[test]
+#[ignore = "every draft width: see AGENTS.md"]
+fn every_draft_width() {
+    at_every_width(tests![
+        idle_blocks_are_ciphertext_and_a_hit_after_them_is_exact,
+        the_host_tier_round_trips_every_group,
+        expiry_zeroes_what_the_cache_held,
+        a_randomized_workload_keeps_every_invariant,
+    ]);
+}

@@ -1,8 +1,7 @@
 //! The Muse executor through the real engine on the committed fixtures, NVFP4 and BF16:
 //! the logits at every position every step computed and every produced token equal to the
 //! dense reference forward, bit for bit, across chunk sizes, step budgets, interleavings,
-//! prefix hits, preemption and sequences past the window, without drafting and at every
-//! draft width.
+//! prefix hits, preemption and sequences past the window, without drafting and drafting.
 
 mod muse_common;
 
@@ -345,4 +344,19 @@ fn a_model_of_one_layer_kind_is_refused() {
     let err = std::panic::catch_unwind(build).expect_err("a refused construction");
     let msg = err.downcast_ref::<&str>().copied().unwrap_or_default();
     assert!(msg.contains("both layer kinds"), "{msg}");
+}
+
+#[test]
+#[ignore = "every draft width: see AGENTS.md"]
+fn every_draft_width() {
+    at_every_width(tests![
+        requests_match_the_reference_at_every_chunking,
+        interleaved_rows_under_any_budget_match_the_reference,
+        a_row_does_not_depend_on_its_batch_mates,
+        prefix_hits_match_the_reference,
+        sequences_far_past_the_window_run_through_a_small_sliding_pool,
+        greedy_ties_at_the_soft_cap_go_to_the_lower_id,
+        preemption_and_resumes_match_the_reference,
+        padded_head_rows_are_never_sampled,
+    ]);
 }

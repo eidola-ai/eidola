@@ -17,7 +17,7 @@ Oracle every GPU executor diffs against: proves paged, chunked, prefix-cached, p
 
 ## Drafter and architecture row-layout invariants
 
-- **Muse drafter:** always the drafter's whole block, never `k + 1` rows: they attend both ways, so a shorter block is another draft.
+- **Muse drafter:** always the drafter's whole block, never `k + 1` rows: they attend both ways, so a shorter block is another draft. The path through its candidates is the request's own sampling over the selector's scores; `src/muse/selector.rs` pins that arithmetic for every executor.
 - **MiMo MTP (normative for GPU):** depth `d` at slot `s` (`s >= d + 1`) consumes token `s` and **target** hidden state at anchor `a = s - 1 - d` (non-chained vendor convention).
 - Uses RoPE `a`, writes KV at `s`, predicts `s + 1`.
 - Consumed-token indexing preserves the block invariant; every drafter block stores a **boundary tap** (levels `0..k`) for prefix-hit resumes.
@@ -42,6 +42,9 @@ cargo test -p eidola-engine-cpu
 cargo test --release -p eidola-engine-cpu --test mimo_real_flash -- --ignored
 cargo test --release -p eidola-engine-cpu --test deepseek_real -- --ignored
 cargo test --release -p eidola-engine-cpu --test qwen_real -- --ignored
+cargo test --release -p eidola-engine-cpu --test muse_real -- --ignored
+# Muse at every draft width (0 to 7, and 15); the suites themselves run 0, 3, 7 and 15.
+cargo test -p eidola-engine-cpu --test muse_engine --test muse_memory --test muse_drafting -- --ignored
 ```
 
 - CPU numerics tests are slow (~6 min full suite); workspace dev profile builds this crate at `opt-level = 3`, while real-weights `--ignored` tests still need `--release`.
