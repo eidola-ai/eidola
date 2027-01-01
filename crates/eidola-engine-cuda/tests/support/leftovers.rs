@@ -1,6 +1,6 @@
-//! What requests leave in a Qwen-family executor's memory once they have given everything
-//! back, over every allocation it holds: steps handed to the executor directly, and the
-//! host device's record of its allocations.
+//! What requests leave in an executor's memory once they have given everything back, over
+//! every allocation it holds: steps handed to the executor directly, and the host device's
+//! record of its allocations. The model may keep a recurrent state or none.
 
 use eidola_engine::executor::{
     Executor, Maintenance, RowAux, RowState, SeqEntry, StateRow, StateWrite, StepInput, TableUpdate,
@@ -98,7 +98,7 @@ fn row(
         history: std::iter::repeat_n(0, history - known.len())
             .chain(known.iter().copied())
             .collect(),
-        state: Some(RowState {
+        state: spec.state.as_ref().map(|_| RowState {
             base,
             writes: Vec::new(),
             chunked: false,
@@ -108,15 +108,15 @@ fn row(
     step
 }
 
-/// Runs `prompt` (six tokens, in blocks of four) in slot 0 with its state at 4 written, and a
-/// drafted decode step after it, saves its state at 4 again, and demotes that state and its
-/// first block of every group to the host tier as ciphertext in a step that prefills
-/// `other` in slot 1. Live KV, state buffers, tails,
-/// kept states, scratch and both host tiers all hold data when it returns.
+/// Runs `prompt` (six tokens, in blocks of four) in slot 0 and a drafted decode step after
+/// it, and demotes its first block of every group to the host tier as ciphertext in a step
+/// that prefills `other` in slot 1. A model with a state has it written at 4, saved there
+/// again, and demoted with the blocks. Live KV, scratch, the host tier and everything kept
+/// of a state all hold data when it returns.
 pub fn used<E: Executor>(ex: &mut E, prompt: &[u32], other: &[u32]) {
     let spec = ex.spec().clone();
-    let state = spec.state_pool().expect("a recurrent model");
-    ex.execute(&prefill(ex, 0, prompt, 1, Some(2)))
+    let state = spec.state_pool();
+    ex.execute(&prefill(ex, 0, prompt, 1, state.map(|_| 2)))
         .expect("the prefill");
     let base = StateRow {
         base: 2,
@@ -144,10 +144,13 @@ pub fn used<E: Executor>(ex: &mut E, prompt: &[u32], other: &[u32]) {
         len: 4,
         buffer: 1,
     };
-    ex.execute(&rowless(ex, vec![save])).expect("the save");
+    if state.is_some() {
+        ex.execute(&rowless(ex, vec![save])).expect("the save");
+    }
     let mut step = prefill(ex, 1, other, 11, None);
     step.kv_keys = vec![KvKey::from_bytes([7; 32])];
-    for group in 0..=state {
+    let groups = u32::try_from(spec.kv_groups.len()).expect("groups");
+    for group in (0..groups).chain(state) {
         step.maintenance.push(Maintenance::Encrypt {
             group,
             block: 1,
@@ -167,12 +170,11 @@ pub fn used<E: Executor>(ex: &mut E, prompt: &[u32], other: &[u32]) {
 /// state buffer and host block zeroed; then the idle step that scrubs the scratch.
 pub fn give_back<E: Executor>(ex: &mut E) {
     let spec = ex.spec().clone();
-    let state = spec.state.as_ref().expect("a recurrent model");
     let pools = spec
         .kv_groups
         .iter()
         .map(|g| (g.num_blocks, g.host_blocks))
-        .chain([(state.num_buffers, state.host_buffers)]);
+        .chain((spec.state.iter()).map(|s| (s.num_buffers, s.host_buffers)));
     let mut all: Vec<Maintenance> = (0..spec.num_state_slots)
         .map(|slot| Maintenance::ResetSlot { slot })
         .collect();

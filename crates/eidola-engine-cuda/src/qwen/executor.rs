@@ -61,7 +61,7 @@ use crate::fa2::d256::{self, Fa2Geometry, Fa2Pass};
 use crate::fa2::plan::{PassCaps, Reduction};
 use crate::live_state::{Src, StateStrategy};
 use crate::memory::Alloc;
-use crate::pools::{KvPool, Maintained, Plane, PoolCounts, Pools};
+use crate::pools::{KvPool, Maintained, Plane, Pools, StatePool};
 use crate::profile::QwenProfile;
 use crate::qwen::rungs::{Rung, StepTable, pick_rung};
 pub use crate::rungs::{CudaGraphs, DecodePath};
@@ -248,6 +248,8 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
                 block_bytes,
                 planes,
                 layers: u32of(layers, "layers")?,
+                num_blocks: cfg.num_blocks,
+                host_blocks: cfg.host_blocks,
             });
         }
         let data_bytes = dn_layers * dims.layer_floats() * 4;
@@ -255,14 +257,12 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
         let pools = Pools::new(
             &dev,
             pools,
-            PoolCounts {
-                num_blocks: cfg.num_blocks,
-                host_blocks: cfg.host_blocks,
-                state_buffers: cfg.state_buffers,
-                host_state_buffers: cfg.host_state_buffers,
+            StatePool {
+                buffers: cfg.state_buffers,
+                host_buffers: cfg.host_state_buffers,
+                data_bytes,
+                image_stride,
             },
-            data_bytes,
-            image_stride,
         )?;
         let tail_cap = tail_cap(bs, k);
         let group = |name: &str, role, layers: usize| KvGroupSpec {

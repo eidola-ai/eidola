@@ -103,7 +103,7 @@ use crate::fa2::plan::{PassCaps, Reduction};
 use crate::live_state::Src;
 pub use crate::live_state::StateStrategy;
 use crate::memory::{Alloc, HostAlloc, IdleTimes};
-use crate::pools::{KvPool, Maintained, Plane, PoolCounts, Pools};
+use crate::pools::{KvPool, Maintained, Plane, Pools, StatePool};
 use crate::qwen::QwenProfile;
 use crate::qwen::abi::{NORM_MAX, ROPE_MAX};
 use crate::rungs::DecodeStats;
@@ -798,6 +798,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 block_bytes,
                 planes,
                 layers: u32of(layers, "layers")?,
+                num_blocks: cfg.num_blocks,
+                host_blocks: cfg.host_blocks,
             });
         }
         let data_bytes = dims.data_bytes();
@@ -808,14 +810,12 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let pools = Pools::new(
             &dev,
             pools,
-            PoolCounts {
-                num_blocks: cfg.num_blocks,
-                host_blocks: cfg.host_blocks,
-                state_buffers: cfg.state_buffers,
-                host_state_buffers: cfg.host_state_buffers,
+            StatePool {
+                buffers: cfg.state_buffers,
+                host_buffers: cfg.host_state_buffers,
+                data_bytes,
+                image_stride,
             },
-            data_bytes,
-            image_stride,
         )?;
         let tail_cap = tail_cap(bs, k);
         let done = Alloc::new(&dev, 4)?;

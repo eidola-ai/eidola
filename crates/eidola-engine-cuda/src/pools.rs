@@ -1,6 +1,6 @@
-//! A Qwen-family executor's pools and their maintenance: the KV groups' blocks, the
-//! recurrent state's buffers, the host tier of both, and what the host knows of each
-//! block (encrypted or not, which boundary a state buffer holds).
+//! An executor's pools and their maintenance: the KV groups' blocks, the buffers of a
+//! recurrent state where the model has one, the host tier of both, and what the host knows
+//! of each block (encrypted or not, which boundary a state buffer holds).
 //!
 //! [`maintain`] runs a step's [`Maintenance`] in its order on any [`DeviceMemory`]:
 //! copies, zeroes, demotions and promotions as whole block images, and consecutive
@@ -29,6 +29,10 @@ pub struct KvPool {
     pub block_bytes: usize,
     pub planes: Vec<Plane>,
     pub layers: u32,
+    /// Blocks the seam names, including the null block 0; `data` may hold more.
+    pub num_blocks: u32,
+    /// Host-tier blocks, including the null block 0; 0 for none.
+    pub host_blocks: u32,
 }
 
 /// A block plane of a [`KvPool`]: `bytes` a block, block `b` at `b · bytes`.
@@ -70,31 +74,30 @@ impl KvPool {
     }
 }
 
-/// The counts of the pools' blocks: the seam's configuration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PoolCounts {
-    /// Physical blocks per KV group, including the null block 0.
-    pub num_blocks: u32,
-    /// Host-tier blocks per KV group, including the null block 0; 0 for none.
-    pub host_blocks: u32,
+/// The state buffers to make; the default is none, for a model without a recurrent state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatePool {
     /// State buffers, including the reserved zero state 0.
-    pub state_buffers: u32,
+    pub buffers: u32,
     /// Host-tier state buffers, including a reserved buffer 0; 0 for none.
-    pub host_state_buffers: u32,
+    pub host_buffers: u32,
+    /// Bytes of a state image's data, and between images: a tag word follows the data.
+    pub data_bytes: usize,
+    pub image_stride: usize,
 }
 
 /// The KV groups' pools, the state buffers, their host tier and what the host knows of
 /// every block.
 pub struct Pools {
     pub kv: Vec<KvPool>,
-    host_kv: Vec<HostAlloc>,
-    /// State buffers: `[state_buffers]` images of `image_stride` bytes (data, then a tag).
+    host_kv: Vec<Option<HostAlloc>>,
+    /// State buffers: `[buffers]` images of `image_stride` bytes (data, then a tag).
     pub states: Alloc,
     host_states: Option<HostAlloc>,
     pub image_stride: usize,
     /// Bytes of an image's data; the tag word follows.
     pub data_bytes: usize,
-    counts: PoolCounts,
+    host_state_buffers: u32,
     kv_encrypted: Vec<Vec<bool>>,
     state_encrypted: Vec<bool>,
     /// Host mirror of each state buffer's tag (its boundary plus one).
@@ -112,57 +115,58 @@ pub(crate) struct CryptBlock(pub(crate) u32, pub(crate) u32);
 type CryptBlocks = HashSet<CryptBlock>;
 
 impl Pools {
-    /// The pools over `kv` (each group's device memory, already allocated): the host tier
-    /// of each group and of the state buffers (both, or neither), then the state buffers
-    /// of `data_bytes` and a tag, `image_stride` bytes apart.
+    /// The pools over `kv` (each group's device memory, already allocated): each group's
+    /// host tier, and the state buffers with theirs. A model with a state has a host tier
+    /// for the KV and the state alike, or for neither.
     pub fn new<D: DeviceMemory + ?Sized>(
         dev: &D,
         kv: Vec<KvPool>,
-        counts: PoolCounts,
-        data_bytes: usize,
-        image_stride: usize,
+        state: StatePool,
     ) -> Result<Pools> {
-        let tiered = counts.host_blocks > 0;
-        if tiered != (counts.host_state_buffers > 0) {
+        let StatePool {
+            buffers,
+            host_buffers,
+            data_bytes,
+            image_stride,
+        } = state;
+        if buffers > 0 && kv.iter().any(|p| (p.host_blocks > 0) != (host_buffers > 0)) {
             return Err(CudaError::new(
                 "a host tier for the KV and the state alike, or neither",
             ));
         }
-        assert!(image_stride >= data_bytes + 4, "an image holds its tag");
-        let mut host_kv = Vec::new();
-        if tiered {
-            for p in &kv {
-                let bytes = counts.host_blocks as usize * p.host_block_bytes();
-                host_kv.push(HostAlloc::new(dev, bytes)?);
-            }
-        }
-        let states = Alloc::new(dev, counts.state_buffers as usize * image_stride)?;
-        let host_states = if tiered {
-            Some(HostAlloc::new(
-                dev,
-                counts.host_state_buffers as usize * image_stride,
-            )?)
-        } else {
-            None
+        assert!(
+            buffers == 0 || image_stride >= data_bytes + 4,
+            "an image holds its tag"
+        );
+        let tier = |blocks: u32, bytes: usize| -> Result<Option<HostAlloc>> {
+            (blocks > 0)
+                .then(|| HostAlloc::new(dev, blocks as usize * bytes))
+                .transpose()
         };
-        let groups = kv.len();
+        let host_kv = (kv.iter())
+            .map(|p| tier(p.host_blocks, p.host_block_bytes()))
+            .collect::<Result<_>>()?;
+        let states = Alloc::new(dev, buffers as usize * image_stride)?;
+        let host_states = tier(host_buffers, image_stride)?;
+        let flags = |blocks: fn(&KvPool) -> u32| -> Vec<Vec<bool>> {
+            (kv.iter())
+                .map(|p| vec![false; blocks(p) as usize])
+                .collect()
+        };
         Ok(Pools {
-            kv_encrypted: vec![vec![false; counts.num_blocks as usize]; groups],
-            state_encrypted: vec![false; counts.state_buffers as usize],
-            state_tags: vec![0; counts.state_buffers as usize],
-            host_kv_encrypted: vec![
-                vec![false; counts.host_blocks as usize];
-                if tiered { groups } else { 0 }
-            ],
-            host_state_encrypted: vec![false; counts.host_state_buffers as usize],
-            host_state_tags: vec![0; counts.host_state_buffers as usize],
+            kv_encrypted: flags(|p| p.num_blocks),
+            state_encrypted: vec![false; buffers as usize],
+            state_tags: vec![0; buffers as usize],
+            host_kv_encrypted: flags(|p| p.host_blocks),
+            host_state_encrypted: vec![false; host_buffers as usize],
+            host_state_tags: vec![0; host_buffers as usize],
+            host_state_buffers: host_buffers,
             kv,
             host_kv,
             states,
             host_states,
             image_stride,
             data_bytes,
-            counts,
         })
     }
 
@@ -199,12 +203,13 @@ impl Pools {
         let (base, blocks) = if group == self.state_pool() {
             (
                 self.host_states.as_ref().map(|h| h.ptr),
-                self.counts.host_state_buffers,
+                self.host_state_buffers,
             )
         } else {
+            let g = group as usize;
             (
-                self.host_kv.get(group as usize).map(|h| h.ptr),
-                self.counts.host_blocks,
+                self.host_kv[g].as_ref().map(|h| h.ptr),
+                self.kv[g].host_blocks,
             )
         };
         let base = base.unwrap_or_else(|| panic!("group {group} has no host tier"));
@@ -344,7 +349,7 @@ impl Pools {
     /// No queued copy reads or writes the host tier: the device's queue has drained, or
     /// the device has failed and runs nothing.
     pub unsafe fn scrub_host(&mut self) {
-        for h in self.host_kv.iter().chain(&self.host_states) {
+        for h in self.host_kv.iter().flatten().chain(&self.host_states) {
             // SAFETY: the whole host allocation; the caller's.
             unsafe { std::ptr::write_bytes(h.ptr, 0, h.bytes) };
         }
