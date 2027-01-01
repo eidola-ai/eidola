@@ -329,7 +329,8 @@ impl EngineHandle {
     /// finished); the receiver yields [`Output::Accepted`] or [`Output::Rejected`] first.
     ///
     /// The permit is held by both the engine's record and the guard; keep the guard
-    /// together with the receiver (the slot is released when both are gone).
+    /// together with the receiver (the slot is released when both are gone, and whatever
+    /// else holds [`RequestGuard::permit`]).
     pub fn submit(
         &self,
         request: Request,
@@ -354,7 +355,7 @@ impl EngineHandle {
                 id,
                 commands: self.commands.clone(),
                 done: false,
-                _permit: permit,
+                permit,
             },
             rx,
         ))
@@ -381,10 +382,15 @@ pub struct RequestGuard {
     id: RequestId,
     commands: std_mpsc::Sender<Command>,
     done: bool,
-    _permit: Arc<Permit>,
+    permit: Arc<Permit>,
 }
 
 impl RequestGuard {
+    /// The request's permit, for work on its answer that may outlive the response.
+    pub fn permit(&self) -> Arc<Permit> {
+        self.permit.clone()
+    }
+
     /// The request finished in the engine; nothing to cancel.
     pub fn finished(&mut self) {
         self.done = true;
@@ -407,7 +413,7 @@ impl RequestGuard {
             id,
             commands: tx,
             done: false,
-            _permit: Arc::new(permit),
+            permit: Arc::new(permit),
         };
         let cancelled = move || {
             let mut ids = Vec::new();

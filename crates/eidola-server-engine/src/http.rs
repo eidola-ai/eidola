@@ -923,7 +923,8 @@ impl ItemEvents {
             .filter(|_| whole && !draining)
             .map(|checked| {
                 let state = self.run.state.clone();
-                Check::start(state.checks.clone(), move |cancelled| {
+                let permit = self.run.guard.permit();
+                Check::start(state.checks.clone(), permit, move |cancelled| {
                     checked.replay(&state.model, items, cancelled)
                 })
             });
