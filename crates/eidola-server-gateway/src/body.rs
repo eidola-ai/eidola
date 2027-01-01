@@ -9,9 +9,10 @@ use axum::extract::{FromRequest, Request};
 use axum::response::IntoResponse;
 use serde::de::DeserializeOwned;
 
-use crate::engine_trust::protocol::ValidatedRequest;
+use crate::engine_trust::protocol::{Validated, ValidatedItems, ValidatedRequest};
 use crate::error::ServerError;
-use crate::types::{ChatCompletionRequest, ErrorResponse};
+use crate::request::PaidRequest;
+use crate::types::ErrorResponse;
 
 /// `Json<T>` wrapper that counts the rejection's class on failure
 /// (`http.server.body.rejected`) and answers it with a fixed message for
@@ -367,41 +368,61 @@ fn refusal(status: axum::http::StatusCode, message: &'static str) -> axum::respo
         .into_response()
 }
 
-/// The chat request: [`LoggedJson`]'s checks and refusals, keeping the body's
+/// A paid request: [`LoggedJson`]'s checks and refusals, keeping the body's
 /// bytes with the strict parse. A request bound for an Eidola-hosted engine
-/// is forwarded from its bytes (`engine_trust::protocol::ValidatedRequest`),
-/// whose only constructor parses exactly those bytes.
+/// is forwarded from its bytes (`engine_trust::protocol::Validated`), whose
+/// only constructor parses exactly those bytes.
 ///
 /// The content type and the JSON syntax are checked first by axum's own
 /// extractor over a parse that keeps nothing; a body that fails any check is
-/// refused by axum's parse of the strict type, exactly as before.
+/// refused by axum's parse of the strict type.
+#[allow(clippy::result_large_err)]
+async fn paid_request<R: PaidRequest, S: Send + Sync>(
+    req: Request,
+    state: &S,
+) -> Result<(Validated<R>, BodyPermit), axum::response::Response> {
+    let (parts, bytes, permit) = checked_body::<R>(req).await?;
+    let shape_ok =
+        Json::<serde::de::IgnoredAny>::from_request(read_body(parts.clone(), bytes.clone()), state)
+            .await
+            .is_ok();
+    if shape_ok && let Ok(validated) = Validated::from_bytes(bytes.clone()) {
+        return Ok((validated, permit));
+    }
+    parse_logged::<R, S>(parts, bytes.clone(), state).await?;
+    // axum accepted a body the strict parse refused; both parse the same
+    // bytes with the same type, so this is not reached.
+    Validated::from_bytes(bytes)
+        .map(|validated| (validated, permit))
+        .map_err(|_| {
+            ServerError::BadRequest {
+                message: "invalid request body".to_string(),
+            }
+            .into_response()
+        })
+}
+
+/// A chat completion request ([`paid_request`]).
 pub struct ChatRequest(pub ValidatedRequest, pub BodyPermit);
 
 impl<S: Send + Sync> FromRequest<S> for ChatRequest {
     type Rejection = axum::response::Response;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let (parts, bytes, permit) = checked_body::<ChatCompletionRequest>(req).await?;
-        let shape_ok = Json::<serde::de::IgnoredAny>::from_request(
-            read_body(parts.clone(), bytes.clone()),
-            state,
-        )
-        .await
-        .is_ok();
-        if shape_ok && let Ok(validated) = ValidatedRequest::from_bytes(bytes.clone()) {
-            return Ok(Self(validated, permit));
-        }
-        parse_logged::<ChatCompletionRequest, S>(parts, bytes.clone(), state).await?;
-        // axum accepted a body the strict parse refused; both parse the same
-        // bytes with the same type, so this is not reached.
-        ValidatedRequest::from_bytes(bytes)
-            .map(|validated| Self(validated, permit))
-            .map_err(|_| {
-                ServerError::BadRequest {
-                    message: "invalid request body".to_string(),
-                }
-                .into_response()
-            })
+        let (validated, permit) = paid_request(req, state).await?;
+        Ok(Self(validated, permit))
+    }
+}
+
+/// A request for an answer to a list of items ([`paid_request`]).
+pub struct ItemsRequest(pub ValidatedItems, pub BodyPermit);
+
+impl<S: Send + Sync> FromRequest<S> for ItemsRequest {
+    type Rejection = axum::response::Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let (validated, permit) = paid_request(req, state).await?;
+        Ok(Self(validated, permit))
     }
 }
 
@@ -409,6 +430,7 @@ impl<S: Send + Sync> FromRequest<S> for ChatRequest {
 pub(crate) mod tests {
     use super::*;
     use crate::padding;
+    use crate::types::ChatCompletionRequest;
 
     /// The extractor's result over `body`: the value, or the refusal's status and text.
     pub(crate) async fn extract(

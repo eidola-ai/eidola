@@ -13,7 +13,7 @@ use eidola_engine_chat::qwen4::{self, Qwen4Prompt, Qwen4Tokenizer};
 use eidola_engine_chat::replay::{Codec, Lengths, Slot, TurnLengths, last_turn, sampled_lengths};
 use eidola_engine_chat::{ChatFormat, ChatInput, Prompt, Tokenizer, deepseek, mimo, qwen};
 use proptest::prelude::*;
-use proptest::test_runner::{Config, TestRunner};
+use proptest::test_runner::{Config, TestCaseError, TestRunner};
 use serde_json::{Value, json};
 
 fn path(name: &str) -> PathBuf {
@@ -281,6 +281,9 @@ fn answer() -> impl Strategy<Value = Value> {
 
 const NEVER: &dyn Fn() -> bool = &|| false;
 
+/// An answer before, the answer, how its runs are split and where it is cut off.
+type Case = (Value, Value, Vec<usize>, u16);
+
 fn holds<F: Format>(format: F) {
     let codec = format.codec();
     let mut runner = TestRunner::new(Config {
@@ -288,93 +291,103 @@ fn holds<F: Format>(format: F) {
         cases: 256,
         ..Config::default()
     });
-    let given = std::sync::atomic::AtomicUsize::new(0);
     let strategy = (
         answer(),
         answer(),
         prop::collection::vec(0usize..24, 1..40),
-        any::<prop::sample::Index>(),
+        any::<u16>(),
     );
+    // Holds one answer, its runs split as `picks` says, and gives how many of its runs
+    // came with lengths and how many more tokens they made.
+    let check = |(before, answered, picks, cut): Case| -> Result<(usize, isize), TestCaseError> {
+        let user = json!({"role": "user", "content": "q"});
+        let rendered = format.render(&json!([user, answered]));
+        let canonical = format.encode(&rendered, &[], usize::MAX).unwrap();
+        let start = last_turn(codec, &canonical).unwrap();
+        let turn = &canonical[start..];
+        let sampled = resampled(codec, turn, &picks, false);
+        let lengths = sampled_lengths(codec, &rendered, &sampled, 1, NEVER).unwrap();
+        let lengths = lengths.expect("the texts are the answer's");
+        let runs = lengths.len();
+        let lengths = turn_lengths(lengths);
+
+        // Encoded with them, the prompt is the ids sampled.
+        let replayed = format.encode(&rendered, std::slice::from_ref(&lengths), usize::MAX);
+        let replayed = replayed.unwrap();
+        prop_assert_eq!(&replayed[..start], &canonical[..start]);
+        prop_assert_eq!(&replayed[start..], &sampled[..]);
+
+        // Wherever the answer stands in a longer conversation, every other message
+        // is encoded as before; a limit counts the ids it is encoded to.
+        let both = format.render(&json!([user, before, user, answered, user]));
+        let plain = format.encode(&both, &[], usize::MAX).unwrap();
+        let turns = [TurnLengths::default(), lengths.clone()];
+        let longer = format.encode(&both, &turns, usize::MAX).unwrap();
+        let grown = sampled.len() as isize - turn.len() as isize;
+        if format.keeps_reasoning() {
+            prop_assert_eq!(longer.len() as isize - plain.len() as isize, grown);
+            let found = longer.windows(sampled.len()).any(|w| w == &sampled[..]);
+            prop_assert!(found || sampled.last() != turn.last());
+        }
+        prop_assert_eq!(decoded(codec, &longer), decoded(codec, &plain));
+        prop_assert_eq!(format.encode(&both, &turns, longer.len()), None);
+        prop_assert!(format.encode(&both, &turns, longer.len() + 1).is_some());
+
+        // Lengths that are not the text's change nothing.
+        let wrong = TurnLengths {
+            reasoning: lengths.content.clone().map(|mut l| {
+                l.push(1);
+                l
+            }),
+            content: Some(vec![1]),
+            calls: vec![Some(vec![255, 255]); 3],
+        };
+        let ignored = format.encode(&rendered, &[wrong], usize::MAX).unwrap();
+        prop_assert_eq!(decoded(codec, &ignored), decoded(codec, &canonical));
+
+        // An answer cut off is checked as far as it goes: the run it stops in must
+        // be whole.
+        let at = 1 + usize::from(cut) % sampled.len();
+        let cut = &sampled[..at];
+        if let Some(lengths) = sampled_lengths(codec, &rendered, cut, 1, NEVER).unwrap() {
+            let turn = turn_lengths(lengths);
+            let replayed = format.encode(&rendered, &[turn], usize::MAX).unwrap();
+            prop_assert_eq!(&replayed[start..start + at], cut);
+        }
+
+        // A run that holds none of the texts has no lengths to send, and a token
+        // that is not the answer's has none either.
+        let other = resampled(codec, turn, &picks, true);
+        if let Some(lengths) = sampled_lengths(codec, &rendered, &other, 1, NEVER).unwrap() {
+            let turn = turn_lengths(lengths);
+            let replayed = format.encode(&rendered, &[turn], usize::MAX).unwrap();
+            prop_assert_eq!(&replayed[start..], &other[..]);
+        }
+        let mut extra = sampled.clone();
+        extra.insert(1 + picks[0] % sampled.len().max(2).min(sampled.len()), 11);
+        prop_assert_eq!(
+            sampled_lengths(codec, &rendered, &extra, 1, NEVER).unwrap(),
+            None
+        );
+        prop_assert_eq!(
+            sampled_lengths(codec, &rendered, &sampled, 1, &|| true).unwrap(),
+            None
+        );
+        Ok((runs, grown))
+    };
+    // A byte a token: reasoning, text and, where a call has lengths, a call.
+    let said = json!({
+        "role": "assistant",
+        "reasoning_content": "hello there",
+        "content": "hello there",
+        "tool_calls": [{"id": "c", "type": "function",
+            "function": {"name": "f", "arguments": "{\"k0\":\"hello there\"}"}}],
+    });
+    let (runs, grown) = check((said.clone(), said, vec![0], 9)).unwrap();
+    assert!(runs >= 2 && grown > 10, "{runs} runs, {grown} more tokens");
     runner
-        .run(&strategy, |(before, answered, picks, cut)| {
-            let user = json!({"role": "user", "content": "q"});
-            let rendered = format.render(&json!([user, answered]));
-            let canonical = format.encode(&rendered, &[], usize::MAX).unwrap();
-            let start = last_turn(codec, &canonical).unwrap();
-            let turn = &canonical[start..];
-            let sampled = resampled(codec, turn, &picks, false);
-            let lengths = sampled_lengths(codec, &rendered, &sampled, 1, NEVER).unwrap();
-            let lengths = lengths.expect("the texts are the answer's");
-            given.fetch_add(lengths.len(), std::sync::atomic::Ordering::Relaxed);
-            let lengths = turn_lengths(lengths);
-
-            // Encoded with them, the prompt is the ids sampled.
-            let replayed = format.encode(&rendered, std::slice::from_ref(&lengths), usize::MAX);
-            let replayed = replayed.unwrap();
-            prop_assert_eq!(&replayed[..start], &canonical[..start]);
-            prop_assert_eq!(&replayed[start..], &sampled[..]);
-
-            // Wherever the answer stands in a longer conversation, every other message
-            // is encoded as before; a limit counts the ids it is encoded to.
-            let both = format.render(&json!([user, before, user, answered, user]));
-            let plain = format.encode(&both, &[], usize::MAX).unwrap();
-            let turns = [TurnLengths::default(), lengths.clone()];
-            let longer = format.encode(&both, &turns, usize::MAX).unwrap();
-            let grown = sampled.len() as isize - turn.len() as isize;
-            if format.keeps_reasoning() {
-                prop_assert_eq!(longer.len() as isize - plain.len() as isize, grown);
-                let found = longer.windows(sampled.len()).any(|w| w == &sampled[..]);
-                prop_assert!(found || sampled.last() != turn.last());
-            }
-            prop_assert_eq!(decoded(codec, &longer), decoded(codec, &plain));
-            prop_assert_eq!(format.encode(&both, &turns, longer.len()), None);
-            prop_assert!(format.encode(&both, &turns, longer.len() + 1).is_some());
-
-            // Lengths that are not the text's change nothing.
-            let wrong = TurnLengths {
-                reasoning: lengths.content.clone().map(|mut l| {
-                    l.push(1);
-                    l
-                }),
-                content: Some(vec![1]),
-                calls: vec![Some(vec![255, 255]); 3],
-            };
-            let ignored = format.encode(&rendered, &[wrong], usize::MAX).unwrap();
-            prop_assert_eq!(decoded(codec, &ignored), decoded(codec, &canonical));
-
-            // An answer cut off is checked as far as it goes: the run it stops in must
-            // be whole.
-            let at = 1 + cut.index(sampled.len());
-            let cut = &sampled[..at];
-            if let Some(lengths) = sampled_lengths(codec, &rendered, cut, 1, NEVER).unwrap() {
-                let turn = turn_lengths(lengths);
-                let replayed = format.encode(&rendered, &[turn], usize::MAX).unwrap();
-                prop_assert_eq!(&replayed[start..start + at], cut);
-            }
-
-            // A run that holds none of the texts has no lengths to send, and a token
-            // that is not the answer's has none either.
-            let other = resampled(codec, turn, &picks, true);
-            if let Some(lengths) = sampled_lengths(codec, &rendered, &other, 1, NEVER).unwrap() {
-                let turn = turn_lengths(lengths);
-                let replayed = format.encode(&rendered, &[turn], usize::MAX).unwrap();
-                prop_assert_eq!(&replayed[start..], &other[..]);
-            }
-            let mut extra = sampled.clone();
-            extra.insert(1 + picks[0] % sampled.len().max(2).min(sampled.len()), 11);
-            prop_assert_eq!(
-                sampled_lengths(codec, &rendered, &extra, 1, NEVER).unwrap(),
-                None
-            );
-            prop_assert_eq!(
-                sampled_lengths(codec, &rendered, &sampled, 1, &|| true).unwrap(),
-                None
-            );
-            Ok(())
-        })
+        .run(&strategy, |case| check(case).map(|_| ()))
         .unwrap();
-    let given = given.into_inner();
-    assert!(given > 256, "only {given} runs were split otherwise");
 }
 
 /// A text an encoder would normalize (to NFC) was sampled as it stands, and comes back

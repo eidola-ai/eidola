@@ -252,7 +252,8 @@ impl Answer {
                     assert!(!open, "every item is done: {items:?}");
                     assert!(events.next().is_none(), "nothing follows the end");
                     assert!(counts.is_sorted(), "{counts:?}");
-                    assert!(counts.last().is_none_or(|n| *n <= usage.output_tokens));
+                    // Told before the end, which a long `replay` can hold up.
+                    assert_eq!(counts.last().copied().unwrap_or(0), usage.output_tokens);
                     let replay = replay.map(|replay| {
                         assert_eq!(replay.tokens.len(), items.len());
                         let tokens = replay.tokens.into_iter();
@@ -1008,9 +1009,9 @@ async fn a_call_being_read_is_counted() {
         let ids = said(&model, &asked, &answer_items(true));
         let answer = node.says(&ids, &asked).await;
         let told: BTreeMap<u32, ()> = answer.counts.iter().map(|n| (*n, ())).collect();
-        // A step a token: each count but the last, which the end itself tells.
+        // A step a token.
         assert!(
-            told.len() + 1 >= ids.len(),
+            told.len() >= ids.len(),
             "{}: {} of {}",
             dev.id,
             told.len(),

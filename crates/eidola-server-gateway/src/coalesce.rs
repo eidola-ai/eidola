@@ -28,6 +28,7 @@
 
 use std::io;
 
+use eidola_common::items::events::Event;
 use serde_json::Value;
 
 use crate::types::{ChatCompletionChunk, ChunkChoice};
@@ -138,7 +139,7 @@ impl Extension<'_> {
     /// The bytes it adds to the tail's serialization: its text as a JSON
     /// string's contents, since escaping is per character.
     pub fn encoded_len(&self) -> usize {
-        encoded_len(&self.text) - 2
+        text_len(self.text)
     }
 
     /// Append it to `tail`, which [`extension`] found it extends.
@@ -163,6 +164,32 @@ impl Extension<'_> {
             .expect("an extension applies to the chunk it was found for")
             .push_str(self.text);
     }
+}
+
+/// The text `next` appends to `tail`, if it only gives out more of the same
+/// item: the same rule for an items answer, whose events carry no envelope.
+pub fn item_extension<'a>(tail: &Event, next: &'a Event) -> Option<&'a str> {
+    match (tail, next) {
+        (
+            Event::ItemDelta {
+                index: of,
+                output_tokens: None,
+                ..
+            },
+            Event::ItemDelta {
+                index,
+                delta,
+                output_tokens: None,
+            },
+        ) if of == index => Some(delta),
+        _ => None,
+    }
+}
+
+/// The bytes `text` takes inside a JSON string: escaping is per character, so
+/// a string's length is the sum of its parts'.
+pub fn text_len(text: &str) -> usize {
+    encoded_len(text) - 2
 }
 
 /// The length of `value`'s compact JSON serialization, written nowhere.

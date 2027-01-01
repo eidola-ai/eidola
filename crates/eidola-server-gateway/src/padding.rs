@@ -66,9 +66,8 @@ use futures_util::{FutureExt, Stream};
 use tokio::sync::Notify;
 use tokio::time::{Interval, MissedTickBehavior};
 
-use crate::coalesce;
+use crate::answer::Chunk;
 use crate::error::ServerError;
-use crate::types::ChatCompletionChunk;
 
 /// The size of every write of a streamed chat response, in bytes.
 ///
@@ -141,7 +140,7 @@ struct SharedState {
 
 /// A chunk held open to merging.
 struct Tail {
-    chunk: ChatCompletionChunk,
+    chunk: Chunk,
     /// It encoded, until something is merged into it.
     encoded: Option<Encoded>,
     /// Its length encoded.
@@ -154,7 +153,7 @@ struct Tail {
 }
 
 /// `chunk` encoded as an event.
-fn encode_chunk(chunk: &ChatCompletionChunk) -> Encoded {
+fn encode_chunk(chunk: &Chunk) -> Encoded {
     StreamEvent::Json(serde_json::to_string(chunk).expect("a chunk serializes")).encode()
 }
 
@@ -226,7 +225,8 @@ impl EventSender {
     /// only appends the same kind of text (`crate::coalesce`), so long as the
     /// merged chunk still ends in the frame the first would have ended in.
     /// The backlog bound counts a merged chunk at its merged length.
-    pub async fn send_chunk(&self, chunk: ChatCompletionChunk) -> Result<(), StreamClosed> {
+    pub async fn send_chunk(&self, chunk: impl Into<Chunk>) -> Result<(), StreamClosed> {
+        let chunk = chunk.into();
         let encoded = encode_chunk(&chunk);
         let len = encoded.len();
         let mut chunk = Some((chunk, encoded));
@@ -239,21 +239,16 @@ impl EventSender {
                 }
                 let waiting = state.waiting();
                 let (next, _) = chunk.as_ref().expect("taken only on return");
-                let mut merge = None;
-                if let Some(tail) = &state.tail
-                    && let Some(extension) = coalesce::extension(&tail.chunk, next)
-                {
-                    let added = extension.encoded_len();
-                    if tail.len + added <= tail.limit {
-                        merge = Some((extension, added));
-                    }
-                }
-                if let Some((extension, added)) = merge {
+                let merge = state.tail.as_ref().and_then(|tail| {
+                    let added = tail.chunk.extended_by(next)?;
+                    (tail.len + added <= tail.limit).then_some(added)
+                });
+                if let Some(added) = merge {
                     // Merged, it adds less than it would alone, so it waits
                     // only while it would not fit alone either.
                     if waiting + added <= self.shared.max_backlog_bytes {
                         let tail = state.tail.as_mut().expect("merged into the tail");
-                        extension.apply(&mut tail.chunk);
+                        tail.chunk.extend(next);
                         tail.encoded = None;
                         tail.len += added;
                         return Ok(());
@@ -261,7 +256,7 @@ impl EventSender {
                 } else if waiting == 0 || waiting + len <= self.shared.max_backlog_bytes {
                     state.release_tail();
                     let (chunk, encoded) = chunk.take().expect("taken only on return");
-                    if coalesce::extendable(&chunk) {
+                    if chunk.extendable() {
                         let frame = self.shared.frame_bytes;
                         let start = state.framer.backlog() % frame;
                         let limit = (start + len).div_ceil(frame) * frame - start;
@@ -531,3 +526,5 @@ mod tests;
 
 #[cfg(test)]
 mod delivery_tests;
+#[cfg(test)]
+mod items_tests;

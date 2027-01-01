@@ -33,8 +33,8 @@
 //!   before anything is sent.
 //!
 //! A request is tried on at most [`RouterConfig::request_attempts`] engines,
-//! in rank order (an engine that admits nothing when its turn comes is
-//! passed over, and is not one of them), moving on only when the engine gave no response (no
+//! in rank order (an engine that admits nothing when its turn comes, or has
+//! no route for the request, is passed over, and is not one of them), moving on only when the engine gave no response (no
 //! attested connection, a connection that closed under the request, or
 //! response headers not within [`STREAM_HEADERS_LIMIT`]; for a request that
 //! declares a cached prefix, which waits for its engine's admission, its
@@ -63,14 +63,17 @@ use tinfoil_verifier::AllowedMeasurement;
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
+use crate::answer::{Reading, Unread};
 use crate::backend::{BackendMeta, BackendStreamEvent};
 use crate::db::EnginePlacementRow;
 use crate::engine_trust::protocol::{
-    EngineToken, ValidatedRequest, engine_request_headers, engine_wire_body,
+    EngineToken, Validated, engine_request_headers, engine_wire_body,
 };
 use crate::engine_trust::{self, PinnedModel};
 use crate::error::ServerError;
-use crate::types::{ChatCompletionChunk, ErrorResponse};
+use crate::request::PaidRequest;
+use crate::types::ErrorResponse;
+use eidola_common::engine_deployment::NODE_ROUTES;
 use eidola_common::engine_protocol::{
     DeclaredPrefixRefusal, HEALTH_DRAINING, INFO_DRAINING, PreAdmission, declared_prefix_refusal,
     refused_before_admission,
@@ -547,6 +550,11 @@ enum Attempt {
     /// The engine did not run the request; try the next. The label is the
     /// attempt's `engine.dispatch.attempts` outcome.
     Next(&'static str),
+    /// The engine has no route for the request; try the next. It is not one
+    /// of the engines the request is tried on: engines that have the route
+    /// may be ranked behind any number that do not. The model's engines and
+    /// the request's deadline bound how many are asked.
+    NotServed,
     /// The request failed in a way another engine would not change.
     Fail(ServerError),
 }
@@ -557,6 +565,7 @@ impl Attempt {
         match self {
             Attempt::Response(_) => "response",
             Attempt::Next(outcome) => outcome,
+            Attempt::NotServed => "not_served",
             Attempt::Fail(_) => "refused",
         }
     }
@@ -929,15 +938,15 @@ impl EngineRouter {
     /// The upstreams a request tries, in order, with the headers and body it
     /// sends. The subset check comes first, so a request a node would refuse
     /// is refused here whether or not an engine is available.
-    fn plan(&self, request: &ValidatedRequest) -> Result<Plan<'_>, ServerError> {
-        subset::check(request)?;
+    fn plan<R: PaidRequest>(&self, request: &Validated<R>) -> Result<Plan<'_>, ServerError> {
+        R::check(request)?;
         let parsed = request.request();
-        let model = self.inner.models.get(&parsed.model).ok_or_else(|| {
+        let model = self.inner.models.get(parsed.model()).ok_or_else(|| {
             ServerError::ServiceUnavailable("model is not served by an engine".to_string())
         })?;
         let snapshot = self.inner.upstreams.load();
         let routable: Vec<Arc<Upstream>> = snapshot
-            .get(&parsed.model)
+            .get(parsed.model())
             .into_iter()
             .flatten()
             .filter(|u| u.routable())
@@ -946,7 +955,7 @@ impl EngineRouter {
         // Every routable upstream, in rank order: how many are tried is
         // counted at admission (`dispatch`), since one routable now may admit
         // nothing when its turn comes.
-        let ranked = match &parsed.cache_key {
+        let ranked = match parsed.cache_key() {
             Some(key) => rendezvous::rank_by_key(key, routable),
             None => rendezvous::rank_by_load(
                 routable,
@@ -974,7 +983,7 @@ impl EngineRouter {
     /// headers limit are no response, unless the request `declared` a cached
     /// prefix: then they are waited for until the upstream's breaker opens
     /// ([`STREAM_HEADERS_LIMIT`]).
-    async fn attempt(
+    async fn attempt<R: PaidRequest>(
         &self,
         model_id: &str,
         upstream: &Upstream,
@@ -986,7 +995,7 @@ impl EngineRouter {
         let config = &self.inner.config.breaker;
         let sent = upstream
             .client
-            .post(upstream.url("/v1/chat/completions"))
+            .post(upstream.url(R::NODE_PATH))
             .headers(headers.clone())
             .header(CONTENT_TYPE, "application/json")
             .body(body.clone())
@@ -1031,10 +1040,21 @@ impl EngineRouter {
         // and as the node's error shape is a broken response: a failure of
         // the upstream, and returned rather than retried, since nothing says
         // the engine refused it before admission.
-        let Some(e) = read_error_body(response, self.inner.config.stream_idle_limit)
-            .await
-            .and_then(|body| serde_json::from_slice::<ErrorResponse>(&body).ok())
-        else {
+        let body = read_error_body(response, self.inner.config.stream_idle_limit).await;
+        let refusal = body
+            .as_deref()
+            .and_then(|body| serde_json::from_slice::<ErrorResponse>(body).ok());
+        let Some(e) = refusal else {
+            // A route no pinned engine has to serve (`NODE_ROUTES`), refused
+            // by what stands in front of the node's handlers, in a body that
+            // came whole: this engine has no such path. Nothing read the
+            // request, and it is as healthy as it was.
+            if body.is_some()
+                && !NODE_ROUTES.contains(&R::NODE_PATH)
+                && matches!(status.as_u16(), 403..=405)
+            {
+                return Attempt::NotServed;
+            }
             in_flight.failed(config);
             return Attempt::Fail(ServerError::Backend {
                 status: status.as_u16(),
@@ -1111,9 +1131,9 @@ impl EngineRouter {
     /// stream with its usage (`protocol::engine_request_body`). Every attempt is
     /// counted by its outcome (`engine.dispatch.attempts`), and a request no
     /// engine took as `none_available`.
-    pub async fn send_stream(
+    pub async fn send_stream<R: PaidRequest>(
         &self,
-        request: &ValidatedRequest,
+        request: &Validated<R>,
     ) -> Result<mpsc::Receiver<Result<BackendStreamEvent, ServerError>>, ServerError> {
         let span = tracing::info_span!(
             "engine.chat_stream",
@@ -1122,9 +1142,9 @@ impl EngineRouter {
         eidola_telemetry::trace::in_span(span, self.dispatch(request)).await
     }
 
-    async fn dispatch(
+    async fn dispatch<R: PaidRequest>(
         &self,
-        request: &ValidatedRequest,
+        request: &Validated<R>,
     ) -> Result<mpsc::Receiver<Result<BackendStreamEvent, ServerError>>, ServerError> {
         let Plan {
             model,
@@ -1133,7 +1153,7 @@ impl EngineRouter {
             body,
         } = self.plan(request)?;
         let model_id = model.pinned.id();
-        let declared = request.request().cached_prefix.is_some();
+        let declared = request.request().cached_prefix().is_some();
         let mut attempts = 0;
         for upstream in upstreams {
             if attempts == self.inner.config.request_attempts.max(1) {
@@ -1145,14 +1165,14 @@ impl EngineRouter {
             let Some(in_flight) = upstream.admit() else {
                 continue;
             };
-            attempts += 1;
             let attempt = self
-                .attempt(model_id, &upstream, &in_flight, &headers, &body, declared)
+                .attempt::<R>(model_id, &upstream, &in_flight, &headers, &body, declared)
                 .await;
             count_dispatch(model_id, attempt.outcome());
+            attempts += usize::from(!matches!(attempt, Attempt::NotServed));
             let response = match attempt {
                 Attempt::Response(response) => response,
-                Attempt::Next(_) => continue,
+                Attempt::Next(_) | Attempt::NotServed => continue,
                 Attempt::Fail(e) => return Err(e),
             };
             let (tx, rx) = mpsc::channel(32);
@@ -1160,9 +1180,8 @@ impl EngineRouter {
                 response,
                 in_flight,
                 model.pinned.id().to_string(),
-                self.inner.config.breaker,
-                self.inner.config.stream_idle_limit,
-                self.inner.config.stream_event_limit,
+                self.inner.config,
+                R::reading(),
                 tx,
             ));
             return Ok(rx);
@@ -1246,21 +1265,20 @@ fn error_chain(e: &reqwest::Error) -> String {
 /// Relay an engine's SSE stream as backend events, read out of the node's
 /// frames by `stream_shape`'s reader (the padding dispatches nothing). Every
 /// way the stream can go wrong ends it with an error (silence for
-/// `idle_limit`, and an event that runs past `event_limit` bytes, among
+/// `stream_idle_limit`, and an event that runs past `stream_event_limit` bytes, among
 /// them), counted against the upstream's health, and
 /// the handler settles it as a failed stream: the node's `event: error` frame,
-/// an end without `[DONE]`, a broken connection, a chunk that does not parse,
-/// a block that is not UTF-8, or an event type the node does not send. Nothing
-/// is skipped. Each failure is counted by its reason
+/// an end without `[DONE]`, a broken connection, an event that does not parse
+/// or is not where a node writes it ([`Reading::read`]), a block that is not
+/// UTF-8, or an event type the node does not send. Nothing is skipped. Each failure is counted by its reason
 /// (`engine.stream.failures`), under `model`, the pinned weights hash. A
 /// stream that completes reports the engine's usage in `Done`.
 async fn relay_stream(
     response: reqwest::Response,
     in_flight: InFlight,
     model: String,
-    breaker: BreakerConfig,
-    idle_limit: Duration,
-    event_limit: usize,
+    config: RouterConfig,
+    mut reading: Reading,
     tx: mpsc::Sender<Result<BackendStreamEvent, ServerError>>,
 ) {
     let mut stream = std::pin::pin!(response.bytes_stream());
@@ -1275,7 +1293,7 @@ async fn relay_stream(
                 opentelemetry::KeyValue::new("reason", reason),
             ],
         );
-        in_flight.failed(&breaker);
+        in_flight.failed(&config.breaker);
         Err(e)
     };
     loop {
@@ -1287,7 +1305,7 @@ async fn relay_stream(
         let read = tokio::select! {
             biased;
             () = tx.closed() => return,
-            read = tokio::time::timeout(idle_limit, stream.next()) => read,
+            read = tokio::time::timeout(config.stream_idle_limit, stream.next()) => read,
         };
         let Ok(read) = read else {
             // Not even a padding frame: the node or the path to it stopped.
@@ -1355,6 +1373,10 @@ async fn relay_stream(
                     return;
                 }
                 StreamEvent::Done => {
+                    if let Err(Unread { reason, error }) = reading.done() {
+                        let _ = tx.send(fail(reason, error)).await;
+                        return;
+                    }
                     let ended_at = Instant::now();
                     // Finished: no longer counted against the upstream's load.
                     in_flight.served();
@@ -1364,7 +1386,7 @@ async fn relay_stream(
                     // attested connection is back in the pool for whatever
                     // the handler sends next; one dropped unread is closed,
                     // and the next request pays a new handshake.
-                    let _ = tokio::time::timeout(idle_limit, async {
+                    let _ = tokio::time::timeout(config.stream_idle_limit, async {
                         while let Some(Ok(_)) = stream.next().await {}
                     })
                     .await;
@@ -1373,38 +1395,31 @@ async fn relay_stream(
                     return;
                 }
             };
-            match serde_json::from_str::<ChatCompletionChunk>(&data) {
-                Ok(chunk) => {
-                    if chat_id.is_none() {
-                        chat_id = Some(chunk.id.clone());
-                    }
-                    if chunk.usage.is_some() {
-                        usage.clone_from(&chunk.usage);
-                    }
-                    if tx
-                        .send(Ok(BackendStreamEvent::Chunk(chunk, received_at)))
-                        .await
-                        .is_err()
-                    {
-                        // The client went away; dropping the response closes
-                        // the connection, which cancels the node's request.
-                        return;
-                    }
-                }
-                // A chunk this relay cannot read ends the stream as an error:
-                // skipping it would forward truncated output, and a later
-                // `[DONE]` would bill it as complete.
-                Err(e) => {
-                    let summary = crate::error::parse_error_summary(&e);
-                    let _ = tx
-                        .send(fail("unparsed_chunk", ServerError::Parse(summary)))
-                        .await;
+            let chunk = match reading.read(&data) {
+                Ok(chunk) => chunk,
+                Err(Unread { reason, error }) => {
+                    let _ = tx.send(fail(reason, error)).await;
                     return;
                 }
+            };
+            if chat_id.is_none() {
+                chat_id = chunk.id().map(str::to_owned);
+            }
+            if let Some(count) = chunk.count() {
+                usage = Some(count.clone());
+            }
+            if tx
+                .send(Ok(BackendStreamEvent::Chunk(chunk, received_at)))
+                .await
+                .is_err()
+            {
+                // The client went away; dropping the response closes the
+                // connection, which cancels the node's request.
+                return;
             }
         }
         // Every whole event is out; what is left is the start of the next.
-        if reader.pending() > event_limit {
+        if reader.pending() > config.stream_event_limit {
             let _ = tx
                 .send(fail(
                     "oversized_event",

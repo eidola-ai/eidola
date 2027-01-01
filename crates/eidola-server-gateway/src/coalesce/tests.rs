@@ -386,3 +386,80 @@ fn only_a_bare_argument_fragment_extends_a_tool_call() {
         .push(first);
     assert!(!extendable(&two));
 }
+
+fn item_event() -> impl Strategy<Value = Event> {
+    let delta = (0u32..3, text()).prop_map(|(index, delta)| Event::ItemDelta {
+        index,
+        delta,
+        output_tokens: None,
+    });
+    prop_oneof![
+        8 => delta,
+        1 => (0u32..3).prop_map(|index| Event::ItemDone { index, phase: None }),
+        1 => Just(Event::ItemStarted {
+            index: 1,
+            item: eidola_common::items::events::StartedItem::Reasoning,
+        }),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2000))]
+
+    /// The events of an items answer merge only where one gives out more of
+    /// the same item's text next after another, all of those do, and by as
+    /// many bytes as [`text_len`] says.
+    #[test]
+    fn only_runs_of_one_items_text_merge(
+        events in proptest::collection::vec(item_event(), 0..40),
+    ) {
+        use crate::answer::Chunk;
+        let chunk = |event: &Event| Chunk::Item { event: event.clone(), count: None };
+        let mut merged: Vec<Chunk> = Vec::new();
+        for next in events.iter().map(chunk) {
+            if let Some(tail) = merged.last_mut()
+                && let Some(added) = tail.extended_by(&next)
+            {
+                prop_assert!(tail.extendable());
+                let before = encoded_len(tail);
+                tail.extend(&next);
+                prop_assert_eq!(encoded_len(tail), before + added);
+            } else {
+                merged.push(next);
+            }
+        }
+        let mut expected: Vec<Value> = Vec::new();
+        for event in &events {
+            let next = serde_json::to_value(event).unwrap();
+            match expected.last_mut() {
+                Some(tail)
+                    if next["type"] == "item.delta"
+                        && tail["type"] == "item.delta"
+                        && tail["index"] == next["index"] =>
+                {
+                    let text = [&tail["delta"], &next["delta"]].map(|d| d.as_str().unwrap());
+                    tail["delta"] = text.concat().into();
+                }
+                _ => expected.push(next),
+            }
+        }
+        prop_assert_eq!(
+            merged.iter().map(|c| serde_json::to_value(c).unwrap()).collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+/// A node's delta says what was generated, which is taken off before it can
+/// wait to be merged; one that still says so is merged with nothing.
+#[test]
+fn a_delta_with_a_count_is_not_merged() {
+    let delta = |output_tokens| Event::ItemDelta {
+        index: 0,
+        delta: "a".into(),
+        output_tokens,
+    };
+    assert!(item_extension(&delta(None), &delta(None)).is_some());
+    assert!(item_extension(&delta(Some(1)), &delta(None)).is_none());
+    assert!(item_extension(&delta(None), &delta(Some(2))).is_none());
+}

@@ -275,7 +275,7 @@ pub struct FunctionTool {
 /// is what the model is shown and what is priced.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[cfg_attr(feature = "openapi", schema(value_type = FunctionTool))]
+#[cfg_attr(feature = "openapi", schema(as = ItemToolDefinition, value_type = FunctionTool))]
 #[serde(transparent)]
 pub struct Tool(Value);
 
