@@ -550,12 +550,12 @@ impl Reading {
                         "status",
                     ],
                 );
-                let name = text("name")?;
+                let name = said(object.get("name")).ok_or_else(|| invalid(".name", "a name"))?;
                 let name = match object.get("namespace") {
-                    None | Some(Value::Null) => name,
+                    None | Some(Value::Null) => name.to_string(),
                     namespace => within(
                         said(namespace).ok_or_else(|| invalid(".namespace", "a name"))?,
-                        &name,
+                        name,
                     ),
                 };
                 let item = Item::FunctionCall {
