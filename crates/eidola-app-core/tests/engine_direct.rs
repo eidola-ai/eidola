@@ -248,6 +248,16 @@ fn real_node(core: &AppCore) -> RealNode {
 /// weights recorded, and every connection it rode attested by the shim.
 #[test]
 fn a_turn_on_the_real_node_is_answered_directly() {
+    answered_by_the_real_node(false);
+}
+
+/// The same asked for as items: the node's own events, read as they come.
+#[test]
+fn a_turn_asked_for_as_items_is_answered_by_the_real_node() {
+    answered_by_the_real_node(true);
+}
+
+fn answered_by_the_real_node(by_items: bool) {
     let (_, hash) = dev_model();
     let hash: &'static str = Box::leak(hash.into_boxed_str());
     let rows: &'static [eidola_app_core::model_catalog::CatalogRow] =
@@ -280,6 +290,9 @@ fn a_turn_on_the_real_node_is_answered_directly() {
     };
     let dir = tempfile::tempdir().expect("tempdir");
     let core = core_for_shim(&dir, catalog, rows);
+    if by_items {
+        core.test_ask_for_items();
+    }
     let node = real_node(&core);
     let shim = shim(&core, &node.base_url, 0x31, 0x42);
     point_at(&core, &shim, NODE_TOKEN);
@@ -341,10 +354,16 @@ fn a_turn_on_the_real_node_is_answered_directly() {
         .runtime()
         .block_on(core.list_requests(10, 0))
         .expect("the Record");
+    let path = if by_items {
+        "/v1/responses"
+    } else {
+        "/v1/chat/completions"
+    };
+    assert_eq!(requests.iter().filter(|r| r.path == path).count(), 2);
     assert!(
         requests
             .iter()
-            .filter(|r| r.path == "/v1/chat/completions")
+            .filter(|r| r.path == path)
             .all(|r| r.attestation_hash.is_some() && r.response_status == Some(200)),
         "every chat request rode an attested connection: {requests:?}"
     );
