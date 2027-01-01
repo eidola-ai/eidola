@@ -10,8 +10,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use eidola_engine::engine::{CacheScope, FinishReason};
+use eidola_engine::executor::Executor;
 use eidola_engine::sampling::{Logits, SamplingParams, argmax};
 use eidola_engine_cpu::muse::{MuseCpuExecutor, MuseCpuExecutorConfig, ReplaceDrafts};
+use eidola_engine_model::muse::{DrafterWeights, MuseDrafter, load_drafter};
 use muse_common::*;
 
 /// Every width of the fixtures' block and some of a block of the released 16 rows; each
@@ -368,6 +370,55 @@ fn a_width_past_the_drafters_block_is_refused() {
     };
     assert!(refused(true, 8).contains("the drafter's block holds 7"));
     assert!(refused(false, 1).contains("the drafter's block holds 0"));
+}
+
+/// The fixture `name` with its drafter changed.
+fn redrafted(name: &str, change: impl FnOnce(&mut DrafterWeights)) -> Rig {
+    let model = load(name, |c| c);
+    let mut weights = load_drafter(&fixture_dir(name).join("drafter"), &model)
+        .unwrap()
+        .weights;
+    change(&mut weights);
+    Rig {
+        model,
+        drafter: Some(Arc::new(MuseDrafter::new(weights))),
+        drafts: 7,
+    }
+}
+
+/// A drafter's heads may be of another width than the model's: here twice as many of half
+/// the width.
+#[test]
+fn the_drafters_heads_keep_their_own_width() {
+    for name in FIXTURES {
+        let rig = redrafted(name, |w| {
+            let a = &mut w.config.attention;
+            a.head_dim /= 2;
+            a.num_q_heads *= 2;
+            a.num_kv_heads *= 2;
+            a.softmax_scale = (a.head_dim as f64).powf(-0.5) as f32;
+            for l in &mut w.layers {
+                l.q_norm.truncate(a.head_dim);
+                l.k_norm.truncate(a.head_dim);
+            }
+        });
+        let a = rig.drafter.as_ref().unwrap().config().attention.clone();
+        let (heads, half) = (a.num_kv_heads, a.head_dim as u32);
+        assert_eq!(a.head_dim * 2, rig.model.config().attention.head_dim);
+        let mut h = rig.harness(exec_config(90, 60), chunked(9));
+        let group = &h.eng.executor().spec().kv_groups[DRAFTER as usize];
+        assert_eq!(
+            (group.num_kv_heads, group.head_dim_qk, group.head_dim_v),
+            (heads as u32, half, half)
+        );
+        for id in 0..3 {
+            let prompt = TestRng(id).tokens(21, VOCAB);
+            h.submit(request(id, prompt, params(id), 12, CacheScope::Private));
+        }
+        h.run();
+        assert!(h.eng.stats().drafted > 0);
+        h.check_all();
+    }
 }
 
 #[test]
