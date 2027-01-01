@@ -202,7 +202,7 @@ mod tests {
             InMemorySpanExporter::default(),
             InMemoryLogExporter::default(),
         );
-        let (subscriber, _providers) = stack("", &spans, &logs);
+        let subscriber = stack("", &spans, &logs);
         let _default = tracing::subscriber::set_default(subscriber);
         let app = axum::Router::new()
             .route("/fail", get(|| async { StatusCode::SERVICE_UNAVAILABLE }))

@@ -18,7 +18,9 @@ cannot be inferred soundly from rerun-if-changed. Missing/unrecognized dep-info
 also runs the suite. A sandbox setup failure fails the job, never runs unconfined.
 
 Test executables run concurrently, `--jobs` at a time (default: the usable CPUs),
-longest first. Each one's output is printed as one group when it exits.
+longest first. Each one's output is printed as one group when it exits. One that
+outlasts SUITE_LIMIT is killed and fails: its output, printed then, names the
+test that hung, which the job's own limit would discard.
 """
 
 import argparse
@@ -55,6 +57,10 @@ SLOW_FIRST = (
     ("eidola-server-engine", "prepare_memory"),
     ("eidola-engine-cpu", "qwen_engine"),
 )
+
+
+# Seconds. About three times what the longest suite takes on CI.
+SUITE_LIMIT = 45 * 60
 
 
 def global_change(path):
@@ -283,7 +289,11 @@ def execute(metadata, artifacts, plan, summary=None, jobs=1):
         with tempfile.TemporaryFile() as log:
             try:
                 status = subprocess.run(command, cwd=directory, stdin=subprocess.DEVNULL,
-                                        stdout=log, stderr=subprocess.STDOUT).returncode
+                                        stdout=log, stderr=subprocess.STDOUT,
+                                        timeout=SUITE_LIMIT).returncode
+            except subprocess.TimeoutExpired:
+                log.write(f"\n{label} was killed after {SUITE_LIMIT} seconds\n".encode())
+                status = 1
             except OSError as error:
                 log.write(f"Could not run {label}: {error}\n".encode())
                 status = 1
