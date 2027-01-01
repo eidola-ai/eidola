@@ -13,11 +13,11 @@
 use serde::{Deserialize, Serialize};
 
 /// How far ahead of a key's deadline [`WalletExpiry::notice`] starts speaking.
-pub const EXPIRY_NOTICE_WINDOW_MS: i64 = 3 * 86_400_000;
+pub const EXPIRY_NOTICE_WINDOW_MS: i64 = 7 * 86_400_000;
 
-/// The least value worth a notice: five hundredths of one standard
-/// allocation. Below it, what lapses is the dust a drained token leaves.
-pub const EXPIRY_NOTICE_MIN_CREDITS: i64 = crate::DEFAULT_ALLOCATION_CREDITS / 20;
+/// The least value worth a notice, $0.05, whatever size credits were converted
+/// in. Below it, what lapses is the dust a drained token leaves.
+pub const EXPIRY_NOTICE_MIN_CREDITS: i64 = 50_000;
 
 /// One issuer key's share of a wallet, in credits.
 ///
@@ -257,11 +257,11 @@ mod tests {
     }
 
     #[test]
-    fn the_notice_opens_three_days_ahead_and_counts_only_what_is_held() {
+    fn the_notice_opens_seven_days_ahead_and_counts_only_what_is_held() {
         let wallet = WalletExpiry {
             keys: vec![
-                key("soon", NOW + 3 * DAY, 30_000, 20_000, 900_000),
-                key("later", NOW + 3 * DAY + 1, 1_000_000, 0, 0),
+                key("soon", NOW + 7 * DAY, 30_000, 20_000, 900_000),
+                key("later", NOW + 7 * DAY + 1, 1_000_000, 0, 0),
             ],
         };
         // Conversions awaiting an answer are not counted: 30,000 + 20,000.
@@ -269,7 +269,7 @@ mod tests {
             wallet.notice(NOW),
             Some(ExpiryNotice {
                 credits: 50_000,
-                first_deadline: NOW + 3 * DAY,
+                first_deadline: NOW + 7 * DAY,
             })
         );
         // A millisecond earlier, the window does not reach the deadline yet.
@@ -277,13 +277,13 @@ mod tests {
         // Once the key has lapsed, it is history, not a notice; the next key's
         // window has opened by then.
         assert_eq!(
-            wallet.notice(NOW + 3 * DAY),
+            wallet.notice(NOW + 7 * DAY),
             Some(ExpiryNotice {
                 credits: 1_000_000,
-                first_deadline: NOW + 3 * DAY + 1,
+                first_deadline: NOW + 7 * DAY + 1,
             })
         );
-        assert_eq!(wallet.notice(NOW + 3 * DAY + 1), None);
+        assert_eq!(wallet.notice(NOW + 7 * DAY + 1), None);
     }
 
     #[test]
@@ -341,7 +341,7 @@ mod tests {
     fn the_next_change_is_a_window_opening_or_a_deadline() {
         let wallet = WalletExpiry {
             keys: vec![
-                key("a", NOW + 5 * DAY, 1, 0, 0),
+                key("a", NOW + 9 * DAY, 1, 0, 0),
                 key("b", NOW + DAY, 1, 0, 0),
             ],
         };
@@ -351,7 +351,7 @@ mod tests {
         // "a"'s notice window opens a millisecond before its count of days
         // drops.
         assert_eq!(wallet.next_change(NOW + 2 * DAY - 1), Some(NOW + 2 * DAY));
-        assert_eq!(wallet.next_change(NOW + 5 * DAY), None);
+        assert_eq!(wallet.next_change(NOW + 9 * DAY), None);
     }
 
     /// Time left reads in whole days, then hours, then minutes, and the next

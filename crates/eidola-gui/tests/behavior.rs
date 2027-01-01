@@ -19105,20 +19105,20 @@ fn a_refusal_for_a_model_with_nothing_serving_it_corrects_the_pickers(cx: &mut T
     );
 }
 
-/// **A hold past one denomination is the request's problem, and the notice
+/// **A hold past one credential is the request's problem, and the notice
 /// says so in the reader's language.**
 ///
 /// App-core refuses a turn whose worst-case cost is more than a held
-/// credential and one fresh denomination pay together
+/// credential and one fresh one pay together
 /// (`AppError::HoldExceedsDenomination`), because the alternative is an
-/// issuance sized to the request. Adding credit cannot lift that, so the copy
+/// issuance sized to the request. Adding credit need not lift that, so the copy
 /// must not route the reader to buy any: it says the request was not sent and
 /// names what does help, with no figures. **It promises nothing about the rest
 /// of the reply**: the refusal can come at a later tool round, or at the resend
 /// of a request the server refused, after earlier requests were charged.
 /// Switched to French without re-emitting, as every localized arm is pinned.
 #[gpui::test]
-async fn a_hold_past_one_denomination_is_explained_without_offering_to_sell_credit(
+async fn a_hold_past_one_credential_is_explained_without_offering_to_sell_credit(
     cx: &mut gpui::TestAppContext,
 ) {
     let stores = stub_stores_with_agents(cx, "s");
@@ -19159,7 +19159,7 @@ async fn a_hold_past_one_denomination_is_explained_without_offering_to_sell_cred
         "earlier requests of the reply may have been sent and charged: {english}"
     );
     assert!(
-        english.contains("Adding credit won’t change that"),
+        english.contains("Adding credit may not change that"),
         "{english}"
     );
     assert!(

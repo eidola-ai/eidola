@@ -70,7 +70,7 @@ onboarding-purchase-body =
 
     Choisissez une formule ou achetez directement des crédits. Nous utilisons Stripe pour traiter les paiements.
 
-    Les crédits d’abonnement durent le temps de leur période de facturation ; les achats ponctuels durent un an. Les crédits inutilisés et non expirés sont remboursables sur demande.
+    Les crédits d’abonnement durent le temps de leur période de facturation ; les achats ponctuels durent un an. Les crédits inutilisés et non expirés sont remboursables sur demande, tant que l’application ne les a pas convertis en identifiants de dépense anonymes. Elle peut convertir jusqu’à 2 $ dès l’arrivée du crédit, puis davantage à mesure que vous utilisez Eidola. Le crédit converti n’est pas remboursable et expire dans un délai maximal de dix semaines.
 
 onboarding-back = Revenir à l’étape précédente
 

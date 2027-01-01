@@ -392,7 +392,7 @@ impl DelegationFailure {
             AppError::NoAccount
             | AppError::InsufficientBalance { .. }
             // The turn could not be paid for: its hold is past what a held
-            // credential and one fresh denomination pay together.
+            // credential and one fresh one pay together.
             | AppError::HoldExceedsDenomination { .. }
             | AppError::ProvisioningTimeout { .. }
             // A refused cached prefix the held credits could not resend.
@@ -2271,11 +2271,11 @@ mod tests {
         assert_eq!(retry_pause(u32::MAX), MAX_RETRY_PAUSE);
     }
 
-    /// **A turn refused for a hold past what one denomination pays could not
+    /// **A turn refused for a hold past what one credential pays could not
     /// be paid for**, and the report says so as funding: the kind, not the
     /// figures.
     #[test]
-    fn a_hold_past_one_denomination_is_a_funding_failure() {
+    fn a_hold_past_one_credential_is_a_funding_failure() {
         assert_eq!(
             DelegationFailure::of(&AppError::HoldExceedsDenomination {
                 hold: 1_400_000,

@@ -110,7 +110,7 @@ onboarding-purchase-body =
 
     Choose a plan or purchase credits directly. We use Stripe to process payments.
 
-    Subscription credits last their billing period; one-time purchases last a year. Unused, unexpired credits are refundable on request.
+    Subscription credits last their billing period; one-time purchases last a year. Unused, unexpired credits are refundable on request until the app converts them into anonymous spend credentials. It may convert up to $2 as soon as credit arrives, and more as you use Eidola. Converted credit can’t be refunded and expires within ten weeks.
 
 # -- Moving through the flow -------------------------------------------------
 

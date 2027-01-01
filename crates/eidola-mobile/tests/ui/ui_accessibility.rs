@@ -530,7 +530,7 @@ fn what_expires_is_told_in_the_readers_language(cx: &mut TestAppContext) {
     assert_eq!(notice.role, Role::Alert);
     assert_eq!(
         notice.label.as_ref(),
-        format!("850,000 点额度将在 3 天内到期，最早一笔在 {when}。截止时未使用的额度将会失效。")
+        format!("850,000 点额度将在 7 天内到期，最早一笔在 {when}。截止时未使用的额度将会失效。")
     );
     let tree = phone.tree();
     let summary = format!(

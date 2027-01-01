@@ -1,5 +1,6 @@
 mod account_service;
 pub mod accounts;
+mod allocation;
 pub mod backends;
 mod catalog_notice;
 pub mod changes;
@@ -2220,63 +2221,64 @@ pub struct SpendTrailEntry {
     pub linkability: Option<String>,
 }
 
-/// **The denomination**: the one public size this client issues credentials
-/// in, ahead of need ([`Inner::provision_once`]) and just in time
-/// ([`auto_allocation_amount`]), the latter converting the whole remaining
-/// balance instead when that is less. Credits are micro-USD, so this is
-/// $1.00.
+/// **The smallest standard size** this client issues credentials in. Credits
+/// are micro-USD, so this is $1.00. An automatic conversion, ahead of need
+/// ([`Inner::provision_once`]) or just in time ([`auto_allocation_amount`]),
+/// is of the account's standard size: this, or a larger public rung when the
+/// facts the account service holds allow it ([`allocation::standard_size`]).
+/// Just in time the whole remaining balance is converted instead when that is
+/// less.
 ///
-/// One size makes every issuance look like every other on the account
-/// surface, which is where the amount is visible; no issuance is ever sized
-/// to the request it pays for, since a request's share is visible at its
-/// spend and the two would match. The size is a trade: large enough that
-/// issuance, an account-linked and timed operation, is rare against what
-/// ordinary turns hold, and small enough that little of a customer's balance
-/// sits in anonymous credentials ahead of need, where it lapses with its key.
+/// Few public sizes, chosen without the request, make an issuance look like
+/// every other on the account surface, which is where the amount is visible;
+/// no issuance is ever sized to the request it pays for, since a request's
+/// share is visible at its spend and the two would match. The smallest is a
+/// trade: large enough that issuance, an account-linked and timed operation,
+/// is rare against what ordinary turns hold, and small enough that little of
+/// a customer's balance sits in anonymous credentials ahead of need, where it
+/// lapses with its key.
 /// What a request holds is the shared pricing contract
 /// (`eidola_common::pricing`): the request fee, its prompt at the catalog
 /// row's rates (counted by its bytes, or declared cached), and the completion
-/// ceiling it names. So how many requests one denomination carries is a
-/// property of the catalog and of the requests, not of this constant. The
-/// ceiling a paid turn names is lowered until the hold fits or the lowest
-/// rung is reached ([`ladder_ceiling`], [`whole_limit_ceiling`]).
+/// ceiling it names. So how many requests one credential carries is a
+/// property of the catalog and of the requests, not of this constant.
+///
+/// **The ceiling a paid turn names is fitted to this size for everyone**: it
+/// is lowered until the hold fits or the lowest rung is reached
+/// ([`ladder_ceiling`], [`whole_limit_ceiling`]). It never reads the
+/// account's own size, which would show the gateway something of the account.
 /// A request is paid when what the wallet holds, or one held credential
-/// drained beside one fresh denomination, covers its hold, and refused
+/// drained beside one fresh credential, covers its hold, and refused
 /// otherwise ([`AppError::HoldExceedsDenomination`]);
-/// `docs/anonymous-credits.md` → Issuance sizing.
+/// `docs/anonymous-credits.md` → Fixed denominations and buffering ahead.
 pub const DEFAULT_ALLOCATION_CREDITS: i64 = 1_000_000;
 
 // --- Ahead-of-need provisioning ---------------------------------------------
 //
-// Every value below is a public constant of the client: an observer of the
-// account surface learns from an issuance only what these already say, never
-// anything about the request that will follow it. See
+// Every value below is a public constant of the client, and the size an
+// issuance has follows from the account service's own facts: an observer of
+// the account surface learns from an issuance only what these already say,
+// never anything about the request that will follow it. The buffer is one
+// standard size: when the credits the wallet can spend for at least
+// `PROVISION_HORIZON` fall below it, more are issued. So the credential
+// already held normally carries the requests made between the provisioner's
+// looks, and a new one is first spent only once that runs out, at a time set
+// by the reader's own use rather than by the issuance. What is held at once
+// is at most that threshold plus `PROVISION_CREDENTIALS_PER_KEY` sizes. See
 // `AppCore::start_credential_provisioner` and docs/anonymous-credits.md.
 
-/// The buffer the provisioner keeps: when the credits the wallet can spend
-/// for at least [`PROVISION_HORIZON`] fall below this, it issues credentials
-/// of [`DEFAULT_ALLOCATION_CREDITS`] ([`PROVISION_CREDENTIALS_PER_KEY`]).
-///
-/// A quarter of an allocation, so the credential already held normally
-/// carries the requests made between the provisioner's looks (how many is a
-/// property of the catalog's rates and declared ceilings), and the new one is
-/// first spent only once that runs out, at a time set by the reader's own use
-/// rather than by the issuance. Small, so what is held at once is at most this
-/// plus [`PROVISION_CREDENTIALS_PER_KEY`] allocations.
-pub const PROVISION_THRESHOLD_CREDITS: i64 = DEFAULT_ALLOCATION_CREDITS / 4;
-
-/// How many credentials of [`DEFAULT_ALLOCATION_CREDITS`] the provisioner
-/// sees this account issued under each key it provisions under: when it
-/// issues under a key, it issues until the account holds this many issuances
-/// under it (one more, once it has), in one pass.
+/// How many credentials the provisioner sees this account issued under each
+/// key it provisions under: when it issues under a key, it issues until the
+/// account holds this many issuances under it (one more, once it has), in one
+/// pass, all of one size.
 ///
 /// A request presenting two inputs under one key shows that its client was
 /// issued at least two credentials under that key, which narrows its
 /// anonymity set to the accounts issued that many. Two per key makes that
 /// every account that provisioned, not the heavy users: a drain-and-fill
 /// request is then as anonymous as a single spend among provisioning
-/// accounts. Both are the one public denomination, so no new amount appears
-/// on the issuance surface. With at most two inputs per request
+/// accounts. Both are a standard size, so no new amount appears on the
+/// issuance surface. With at most two inputs per request
 /// (`eidola_common::spend_credentials::MAX_CREDENTIALS_PER_REQUEST`), nothing
 /// a request presents can tell two issuances from more.
 pub const PROVISION_CREDENTIALS_PER_KEY: i64 = 2;
@@ -2291,9 +2293,11 @@ pub const PROVISION_HORIZON: std::time::Duration = std::time::Duration::from_sec
 /// a buffer at all. A credential's value dies with its key at most two epochs
 /// after issuance, so issuing ahead for a profile nobody is using converts
 /// credit that will most likely lapse unspent. Only *whether* a buffer is kept
-/// reads this local history; when and how much is issued never does.
+/// reads this local history; when and how much is issued never does. An
+/// account's first credit is the exception, converted for a wallet that has
+/// never spent ([`AppCore::start_credential_provisioner`]).
 pub const PROVISION_ACTIVITY_WINDOW: std::time::Duration =
-    std::time::Duration::from_secs(7 * 24 * 60 * 60);
+    std::time::Duration::from_secs(28 * 24 * 60 * 60);
 
 /// The provisioner looks at the wallet at intervals drawn uniformly from
 /// `[PROVISION_CHECK_MIN, PROVISION_CHECK_MAX]`, fresh each time, starting one
@@ -2306,14 +2310,14 @@ pub const PROVISION_CHECK_MIN: std::time::Duration = std::time::Duration::from_s
 pub const PROVISION_CHECK_MAX: std::time::Duration = std::time::Duration::from_secs(50 * 60);
 
 /// Late in a key's issuing window — within this of `issue_until` — the
-/// provisioner waits for the next key while what is held is at least
-/// [`PROVISION_DEFER_FLOOR_CREDITS`]. A credential issued early in a window
+/// provisioner waits for the next key while what is held is at least a tenth
+/// of the standard size ([`PROVISION_DEFER_DIVISOR`]), enough to carry the
+/// requests of the hours until then. A credential issued early in a window
 /// is spendable for up to two epochs; one issued at its end, for one.
-pub const PROVISION_LATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(12 * 60 * 60);
+pub const PROVISION_LATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
-/// See [`PROVISION_LATE_WINDOW`]: a tenth of an allocation, enough that what
-/// is held carries the requests of the hours until the next key.
-pub const PROVISION_DEFER_FLOOR_CREDITS: i64 = DEFAULT_ALLOCATION_CREDITS / 10;
+/// See [`PROVISION_LATE_WINDOW`].
+const PROVISION_DEFER_DIVISOR: i64 = 10;
 
 /// How old a pending issuance must be before it is asked for again. Longer
 /// than any issuance request can take on the server, so a retry never races an
@@ -2477,11 +2481,22 @@ impl TermsHolds {
     }
 }
 
+/// Why the provisioner is looking.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProvisionPass {
+    /// Its ordinary look, at a random time.
+    Look,
+    /// A balance read showed the account's first credit: convert that, and do
+    /// nothing else, so the rest of a pass keeps its random times.
+    FirstCredit,
+}
+
 /// What the just-in-time path found the account could still be converted
 /// into, and so which verdict a request it cannot pay gets.
 enum Convertible {
-    /// Its available balance, too small for what is missing.
-    Balance(i64),
+    /// Its available balance, too small for what is missing, and the standard
+    /// size one issuance would have had.
+    Balance { available: i64, size: i64 },
     /// Nothing: an issuance is pending, and nothing is converted beside it.
     PendingIssuance,
     /// Nothing: the terms gate holds the account ([`TermsHolds`]).
@@ -2501,18 +2516,19 @@ fn terms_hold_error() -> AppError {
 /// What one pass of the provisioner did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProvisionOutcome {
-    /// Issued credentials of [`DEFAULT_ALLOCATION_CREDITS`]: as many as bring
+    /// Issued credentials of the account's standard size: as many as bring
     /// the account to [`PROVISION_CREDENTIALS_PER_KEY`] issuances under the
     /// key, or one once it has them, as far as the balance covers.
     Issued { nonces: Vec<String> },
-    /// The wallet already holds at least [`PROVISION_THRESHOLD_CREDITS`]
-    /// spendable past [`PROVISION_HORIZON`].
+    /// The wallet already holds at least one standard size spendable past
+    /// [`PROVISION_HORIZON`].
     Covered,
-    /// No spend began within [`PROVISION_ACTIVITY_WINDOW`]; no buffer is kept.
+    /// No spend began within [`PROVISION_ACTIVITY_WINDOW`], and the account
+    /// has no first credit to convert; no buffer is kept.
     Idle,
     /// No account is configured.
     NoAccount,
-    /// The available balance is below one standard allocation.
+    /// The available balance is below [`DEFAULT_ALLOCATION_CREDITS`].
     LowBalance,
     /// The current key lapses within [`PROVISION_HORIZON`], so a credential
     /// issued under it would not count toward the buffer.
@@ -2646,28 +2662,26 @@ const PROVISION_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 const PROVISION_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// What a just-in-time issuance converts, given the account's `available`
-/// balance and `need`, the least a new credential must hold for the request
-/// waiting on it to be paid.
+/// balance, its standard `size` ([`allocation::standard_size`]) and `need`,
+/// the least a new credential must hold for the request waiting on it to be
+/// paid.
 ///
-/// **The amount is never a function of the request.** It is the denomination
-/// ([`DEFAULT_ALLOCATION_CREDITS`]), or the whole available balance when that
-/// is less. `need` decides only *whether* to issue: `None` when that amount
-/// would not cover it (an empty account, a balance below `need`, or a `need`
-/// past one denomination), and nothing is converted.
-fn auto_allocation_amount(available: i64, need: i64) -> Option<i64> {
-    let amount = available.min(DEFAULT_ALLOCATION_CREDITS);
+/// **The amount is never a function of the request.** It is the size, or the
+/// whole available balance when that is less. `need` decides only *whether*
+/// to issue: `None` when that amount would not cover it (an empty account, a
+/// balance below `need`, or a `need` past the size), and nothing is converted.
+fn auto_allocation_amount(available: i64, size: i64, need: i64) -> Option<i64> {
+    let amount = available.min(size);
     (amount > 0 && amount >= need).then_some(amount)
 }
 
 /// The largest hold a request can be paid without issuing more than one
-/// credential, and that one only of the denomination: any two of the
-/// wallet's credentials (`held`, and `in_flight` at their face value, the
-/// most a successor can hold), or the largest of them drained beside one
-/// fresh [`DEFAULT_ALLOCATION_CREDITS`]. A request past it is refused
-/// ([`AppError::HoldExceedsDenomination`]) before anything is touched; this
-/// bounds what any wait or issuance could make payable, whatever the
-/// account's balance.
-pub(crate) fn largest_payable_hold(held: &[i64], in_flight: &[i64]) -> i64 {
+/// credential, and that one of `size`: any two of the wallet's credentials
+/// (`held`, and `in_flight` at their face value, the most a successor can
+/// hold), or the largest of them drained beside one fresh credential. A
+/// request past it is refused ([`AppError::HoldExceedsDenomination`]): it
+/// bounds what any wait or issuance could make payable.
+pub(crate) fn largest_payable_hold(held: &[i64], in_flight: &[i64], size: i64) -> i64 {
     let mut top = [0i64; 2];
     for &balance in held.iter().chain(in_flight) {
         if balance > top[0] {
@@ -2676,7 +2690,7 @@ pub(crate) fn largest_payable_hold(held: &[i64], in_flight: &[i64]) -> i64 {
             top[1] = balance;
         }
     }
-    top[0].saturating_add(top[1].max(DEFAULT_ALLOCATION_CREDITS))
+    top[0].saturating_add(top[1].max(size))
 }
 
 /// Incremental events emitted by `AppCore::chat_stream`. The terminal
@@ -2978,6 +2992,14 @@ struct Inner {
     /// The accounts the account service's terms gate is refusing: see
     /// [`TermsHolds`].
     terms_holds: TermsHolds,
+    /// What each account's last balance read said of its standard size.
+    known_accounts: allocation::KnownAccounts,
+    /// First-credit pairs begun and not known to be finished.
+    first_pairs: allocation::FirstPairs,
+    /// [`allocation::KNOWN_SIZE_AGE`] in milliseconds; only a test moves it.
+    known_size_ms: std::sync::atomic::AtomicI64,
+    /// Wakes a provisioner loop for an account's first credit.
+    funding_wakes: allocation::FundingWakes,
     /// The provisioner's look interval bounds in milliseconds (see
     /// [`PROVISION_CHECK_MIN`]); only a test moves them.
     provision_check_ms: Mutex<(u64, u64)>,
@@ -5403,17 +5425,51 @@ impl Inner {
         })
     }
 
-    /// The profile's account's balance. Its `terms_outstanding` is the
-    /// account's standing with the terms gate, so every read also starts or
-    /// ends the account's hold, and keeps what it names for
-    /// [`AppCore::account_terms`] ([`TermsHolds`]).
+    /// The profile's account's balance, for its owner. A read that shows the
+    /// account's first credit wakes the backend's provisioner loop to convert
+    /// it ([`Inner::await_look`]): credit is converted when it is seen to have
+    /// arrived, which says nothing of a request. Only a read no request and no
+    /// provisioner pass made does this, so a conversion never follows a
+    /// request's own read, and a failed pass does not wake itself.
     async fn account_balances(&self, backend: &str) -> Result<BalancesResult, AppError> {
+        let read = self.read_account(backend).await?;
+        self.wake_for_first_funding(backend, &read);
+        Ok(read.balances)
+    }
+
+    /// Read the profile's account. Its `terms_outstanding` is the account's
+    /// standing with the terms gate, so every read also starts or ends the
+    /// account's hold, and keeps what it names for
+    /// [`AppCore::account_terms`] ([`TermsHolds`]); and it keeps the
+    /// account's standard size ([`allocation::KnownAccounts`]).
+    async fn read_account(&self, backend: &str) -> Result<allocation::AccountRead, AppError> {
         let (id, secret) = self.require_credentials(backend).await?;
-        let balances = self
+        let read = self
             .account_balances_as(backend, &id, secret.expose())
             .await?;
-        self.announce_terms(self.terms_holds.read(backend, &id, &balances));
-        Ok(balances)
+        self.learn_account(backend, &id, &read);
+        Ok(read)
+    }
+
+    /// Keep what `read` says of `backend`'s account `id`.
+    fn learn_account(&self, backend: &str, id: &str, read: &allocation::AccountRead) {
+        self.announce_terms(self.terms_holds.read(backend, id, &read.balances));
+        self.known_accounts.read(backend, id, read, now_ms());
+    }
+
+    fn wake_for_first_funding(&self, backend: &str, read: &allocation::AccountRead) {
+        if read.first_funding_due() {
+            self.funding_wakes.of(backend).notify_one();
+        }
+    }
+
+    /// `account_id`'s standard size at `backend` as last read, while that is
+    /// recent.
+    fn known_size(&self, backend: &str, account_id: &str) -> Option<i64> {
+        let age = self
+            .known_size_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        self.known_accounts.size(backend, account_id, now_ms(), age)
     }
 
     /// Emit [`Change::Terms`] when a [`TermsHolds`] write moved something.
@@ -5424,7 +5480,7 @@ impl Inner {
     }
 
     /// While `backend`'s account is held by the terms gate, read its standing
-    /// again ([`Inner::account_balances`]), which ends the hold once nothing
+    /// again ([`Inner::read_account`]), which ends the hold once nothing
     /// is outstanding — accepted here or on another device. Whether the
     /// account is still held; a read that fails leaves it held.
     async fn refresh_terms_hold(&self, backend: &str) -> bool {
@@ -5434,7 +5490,7 @@ impl Inner {
         if !self.terms_holds.held(backend, account_id.as_str()) {
             return false;
         }
-        let _ = self.account_balances_bounded(backend).await;
+        let _ = self.read_account_bounded(backend).await;
         self.terms_holds.held(backend, account_id.as_str())
     }
 
@@ -5456,12 +5512,13 @@ impl Inner {
         if self.account_state(backend).await?.has_account() {
             return Err(already());
         }
-        let balances = self.account_balances_as(backend, id, secret).await?;
+        let read = self.account_balances_as(backend, id, secret).await?;
         if !self.link_account(backend, id, secret).await? {
             return Err(already());
         }
-        self.announce_terms(self.terms_holds.read(backend, id, &balances));
-        Ok(balances)
+        self.learn_account(backend, id, &read);
+        self.wake_for_first_funding(backend, &read);
+        Ok(read.balances)
     }
 
     /// `backend`'s balance as the account `id` / `secret` sees it, whether or
@@ -5471,7 +5528,7 @@ impl Inner {
         backend: &str,
         id: &str,
         secret: &str,
-    ) -> Result<BalancesResult, AppError> {
+    ) -> Result<allocation::AccountRead, AppError> {
         let service = self.account_service(backend).await?;
         let (status, body) = service
             .request(
@@ -5487,7 +5544,12 @@ impl Inner {
                 message: format!("failed to parse response: {e}"),
             })?;
 
-        Ok(BalancesResult {
+        let facts = allocation::AccountFacts {
+            subscription_grant_30d: balances.subscription_grant_30d,
+            converted_30d: balances.converted_30d,
+            ever_converted: balances.ever_converted,
+        };
+        let balances = BalancesResult {
             available: balances.available,
             pools: balances
                 .pools
@@ -5513,7 +5575,8 @@ impl Inner {
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?,
-        })
+        };
+        Ok(allocation::AccountRead { balances, facts })
     }
 
     fn issuance_request_timeout(&self) -> std::time::Duration {
@@ -5553,14 +5616,17 @@ impl Inner {
             .map_err(|_| issuance_gate_timeout())
     }
 
-    /// `backend`'s account balance, read under the issuance deadline.
-    async fn account_balances_bounded(&self, backend: &str) -> Result<BalancesResult, AppError> {
+    /// [`Inner::read_account`] under the issuance deadline.
+    async fn read_account_bounded(
+        &self,
+        backend: &str,
+    ) -> Result<allocation::AccountRead, AppError> {
         // The bound is sized for a direct connection, and a connection the
         // backend's transport takes longer to open must not spend it.
         let allowance = self.eidola_resolved(backend).await?.connection_allowance();
         rt::timeout(
             self.issuance_request_timeout() + allowance,
-            self.account_balances(backend),
+            self.read_account(backend),
         )
         .await
         .map_err(|_| AppError::Network {
@@ -5931,11 +5997,27 @@ impl Inner {
     /// One pass of the **ahead-of-need provisioner** (see
     /// [`AppCore::start_credential_provisioner`]): recover any issuance whose
     /// response was lost, then decide whether to issue credentials of the
-    /// standard size now: enough to bring the account to
+    /// account's standard size now: enough to bring the account to
     /// [`PROVISION_CREDENTIALS_PER_KEY`] issuances under the current key, or
-    /// one more once it has them. Every rule here is a public constant or a fact about
-    /// the wallet; nothing about a request that is about to be made enters it.
+    /// one more once it has them. An account's first credit is converted in
+    /// the smallest size, whatever its standard size. Every rule here is a
+    /// public constant, a fact the account service holds or a fact about the
+    /// wallet; nothing about a request that is about to be made enters it.
+    ///
+    /// The balance is read when something may be issued, and otherwise only
+    /// when the wallet holds less than the largest size and the account's own
+    /// is not known from a recent read. A wallet that has not spent lately
+    /// reads it only to learn whether first credit has arrived, no more often
+    /// than that, and never once the account is known to have converted.
     async fn provision_once(&self, backend: &str) -> Result<ProvisionOutcome, AppError> {
+        Box::pin(self.provision_pass(backend, ProvisionPass::Look)).await
+    }
+
+    async fn provision_pass(
+        &self,
+        backend: &str,
+        pass: ProvisionPass,
+    ) -> Result<ProvisionOutcome, AppError> {
         let _issuing = self
             .lock_issuance_gate(backend, rt::Instant::now() + self.provision_wait())
             .await?;
@@ -5949,17 +6031,34 @@ impl Inner {
             return Ok(ProvisionOutcome::NoAccount);
         };
         let account_id = account_id.as_str();
-        // Held by the terms gate: the standing is read in place of anything
-        // the gate would refuse, whatever the wallet's activity, since a held
-        // account's requests can make none. Nothing it refused is sent until
-        // that read finds the terms accepted, here or on another device.
-        if self.refresh_terms_hold(backend).await {
-            let _ = Box::pin(self.recover_pending_issuances_locked(backend)).await;
-            return Ok(ProvisionOutcome::TermsRequired);
-        }
-        let _ = Box::pin(self.recover_pending_issuances_locked(backend)).await;
-
         let db_conn = self.db_conn().await?;
+        if pass == ProvisionPass::Look {
+            // Held by the terms gate: the standing is read in place of
+            // anything the gate would refuse, whatever the wallet's activity,
+            // since a held account's requests can make none. Nothing it
+            // refused is sent until that read finds the terms accepted, here
+            // or on another device.
+            let held = self.refresh_terms_hold(backend).await;
+            let _ = Box::pin(self.recover_pending_issuances_locked(backend)).await;
+            if held {
+                return Ok(ProvisionOutcome::TermsRequired);
+            }
+        }
+        // Decided under the gate: a request's own conversion made since a
+        // balance read woke this pass is the account's first, and nothing is
+        // added to it. The local record is asked as well as the account
+        // service, whose word alone would otherwise convert at every read.
+        let never_converted = !db::has_issuance(&db_conn, backend, account_id).await?
+            && !self.known_accounts.has_converted(backend, account_id);
+        if pass == ProvisionPass::FirstCredit {
+            if !never_converted {
+                return Ok(ProvisionOutcome::Idle);
+            }
+            if self.terms_holds.held(backend, account_id) {
+                return Ok(ProvisionOutcome::TermsRequired);
+            }
+        }
+
         let now = now_ms();
         let horizon_until = now.saturating_add(duration_ms(PROVISION_HORIZON));
         // An issuance whose response was lost may already have been paid for,
@@ -5967,7 +6066,7 @@ impl Inner {
         // new is issued beside it, retry hold-off included. Otherwise every
         // pass whose recovery failed would convert another allocation, and
         // what is held would no longer be bounded by the threshold plus
-        // [`PROVISION_CREDENTIALS_PER_KEY`] allocations.
+        // [`PROVISION_CREDENTIALS_PER_KEY`] sizes.
         let pending: Vec<db::PendingIssuance> = db::list_pending_issuances(&db_conn, backend, now)
             .await?
             .into_iter()
@@ -5980,8 +6079,8 @@ impl Inner {
         // never made, say because the first one's response was lost and only
         // recovered on a later pass) is finished even when the buffer is
         // covered, so the account still ends up with two issuances under the
-        // key. Only while one more allocation keeps what is held within the
-        // threshold plus two.
+        // key. Only while one more credential keeps what is held within the
+        // threshold plus two sizes.
         let eidola = self.eidola_resolved(backend).await?;
         let unfinished_pair = match u64::try_from(now.div_euclid(1000))
             .ok()
@@ -6007,23 +6106,87 @@ impl Inner {
             }
             None => false,
         };
-        if held >= PROVISION_THRESHOLD_CREDITS
-            && !(unfinished_pair && held < PROVISION_THRESHOLD_CREDITS + DEFAULT_ALLOCATION_CREDITS)
-        {
+        let covered =
+            |size: i64| held >= size && !(unfinished_pair && held < size.saturating_mul(2));
+        // Covered at the largest size is covered at every size, so the
+        // account's own need not be known.
+        let known = self.known_size(backend, account_id);
+        if covered(allocation::MAX_ALLOCATION_CREDITS) || known.is_some_and(covered) {
             return Ok(ProvisionOutcome::Covered);
         }
         if !pending.is_empty() {
             return Ok(ProvisionOutcome::Unresolved);
         }
         // A wallet that has not spent lately keeps no buffer: a credential
-        // issued for it would most likely lapse unspent.
+        // issued for it would most likely lapse unspent. Only its account's
+        // first credit is converted for it, a pair of which one response was
+        // lost included.
         let active_since = now.saturating_sub(duration_ms(PROVISION_ACTIVITY_WINDOW));
-        if !db::last_spend_at(&db_conn, backend)
-            .await?
-            .is_some_and(|at| at >= active_since)
+        let last_spend = db::last_spend_at(&db_conn, backend).await?;
+        let active = pass == ProvisionPass::Look && last_spend.is_some_and(|at| at >= active_since);
+        let finishing_first =
+            unfinished_pair && last_spend.is_none() && self.first_pairs.begun(backend, account_id);
+        if !active && !never_converted && !finishing_first {
+            return Ok(ProvisionOutcome::Idle);
+        }
+        // Nor is the balance of an account with no credit read at every look:
+        // a read the owner makes wakes the loop when credit comes, and this
+        // one catches what no such read has shown.
+        let age = self
+            .known_size_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if !active
+            && !finishing_first
+            && pass == ProvisionPass::Look
+            && self
+                .known_accounts
+                .no_first_funding(backend, account_id, now, age)
         {
             return Ok(ProvisionOutcome::Idle);
         }
+
+        // What a balance read says to issue, each of it, or why nothing. An
+        // account's first credit is converted in the smallest size, so most
+        // of a new payment stays in the account.
+        let size_from = |read: &allocation::AccountRead| {
+            if !read.balances.terms_outstanding.is_empty() {
+                return Err(ProvisionOutcome::TermsRequired);
+            }
+            let size = if finishing_first || (never_converted && read.first_funding_due()) {
+                DEFAULT_ALLOCATION_CREDITS
+            } else if active {
+                read.size()
+            } else {
+                return Err(ProvisionOutcome::Idle);
+            };
+            if covered(size) {
+                return Err(ProvisionOutcome::Covered);
+            }
+            // Background issuance is always the full size. A balance that
+            // cannot cover the smallest is left for the just-in-time path to
+            // convert when a request needs it.
+            if read.balances.available < DEFAULT_ALLOCATION_CREDITS {
+                return Err(ProvisionOutcome::LowBalance);
+            }
+            Ok(size)
+        };
+        // With the size known, the balance is read last, only when something
+        // is about to be issued.
+        let (early, expected) = match known {
+            Some(size) if active => (None, size),
+            _ => {
+                let read = self.read_account_bounded(backend).await?;
+                match size_from(&read) {
+                    Ok(size) => (Some(read), size),
+                    Err(outcome) => {
+                        if finishing_first && matches!(outcome, ProvisionOutcome::LowBalance) {
+                            self.first_pairs.end(backend, account_id);
+                        }
+                        return Ok(outcome);
+                    }
+                }
+            }
+        };
 
         let client = self.build_client(&eidola).await?;
         let key = current_issuer_key(
@@ -6046,21 +6209,22 @@ impl Inner {
         // Prefer a key's early life: late in its issuing window, while what is
         // held still covers the next while, wait for the next key, whose
         // credentials live a full epoch longer.
-        let issue_until = iso_to_ms(&key.listed.issue_until)?;
-        if issue_until.saturating_sub(now) < duration_ms(PROVISION_LATE_WINDOW)
-            && held >= PROVISION_DEFER_FLOOR_CREDITS
-        {
+        let late = iso_to_ms(&key.listed.issue_until)?.saturating_sub(now)
+            < duration_ms(PROVISION_LATE_WINDOW);
+        let deferred = |size: i64| late && held >= size / PROVISION_DEFER_DIVISOR;
+        if deferred(expected) {
             return Ok(ProvisionOutcome::Deferred);
         }
-        // Background issuance is always the standard size. A balance that
-        // cannot cover it is left for the just-in-time path to convert when a
-        // request needs it.
-        let balances = self.account_balances_bounded(backend).await?;
-        if !balances.terms_outstanding.is_empty() {
-            return Ok(ProvisionOutcome::TermsRequired);
-        }
-        if balances.available < DEFAULT_ALLOCATION_CREDITS {
-            return Ok(ProvisionOutcome::LowBalance);
+        let read = match early {
+            Some(read) => read,
+            None => self.read_account_bounded(backend).await?,
+        };
+        let size = match size_from(&read) {
+            Ok(size) => size,
+            Err(outcome) => return Ok(outcome),
+        };
+        if deferred(size) {
+            return Ok(ProvisionOutcome::Deferred);
         }
         // Two issuances under each key this account provisions under, so a
         // request draining one credential and filling from another under the
@@ -6071,8 +6235,11 @@ impl Inner {
             db::issuances_under_key(&db_conn, backend, account_id, &key.listed.id).await?;
         let wanted = (PROVISION_CREDENTIALS_PER_KEY - already)
             .max(1)
-            .min(balances.available / DEFAULT_ALLOCATION_CREDITS);
+            .min(read.balances.available / size);
         let account = self.account_service_of(&eidola, Some(&client)).await?;
+        if !active && wanted > 1 {
+            self.first_pairs.begin(backend, account_id);
+        }
         let mut nonces = Vec::new();
         for _ in 0..wanted {
             match Box::pin(self.allocate_with_key(
@@ -6081,7 +6248,7 @@ impl Inner {
                 &eidola.base_url,
                 &account,
                 &key,
-                DEFAULT_ALLOCATION_CREDITS,
+                size,
             ))
             .await
             {
@@ -6096,7 +6263,33 @@ impl Inner {
                 }
             }
         }
+        if i64::try_from(nonces.len()).is_ok_and(|issued| issued == wanted) {
+            self.first_pairs.end(backend, account_id);
+        }
         Ok(ProvisionOutcome::Issued { nonces })
+    }
+
+    /// Wait out part of the provisioner's interval, converting `backend`'s
+    /// first credit if a balance read shows it meanwhile. The interval is
+    /// kept whatever happens in it, so the ordinary look comes at the random
+    /// time it was drawn for. A pass that fails is not tried again here
+    /// until another read wakes it.
+    async fn await_look(&self, backend: &str, interval: std::time::Duration) {
+        let until = rt::Instant::now() + interval;
+        let wake = self.funding_wakes.of(backend);
+        while rt::timeout_at(until, wake.notified()).await.is_ok() {
+            if !self.provisioned_backend_live(backend).await {
+                return;
+            }
+            let _ = rt::timeout(
+                PROVISION_PASS_DEADLINE,
+                changes::with_origin(
+                    changes::ChangeOrigin::Unattended,
+                    Box::pin(self.provision_pass(backend, ProvisionPass::FirstCredit)),
+                ),
+            )
+            .await;
+        }
     }
 
     async fn wallet_credentials(&self, backend: &str) -> Result<Vec<CredentialInfo>, AppError> {
@@ -6359,10 +6552,11 @@ impl Inner {
 
     /// **One Eidola backend's provisioner**, for as long as it is a live one:
     /// its own random look interval, its own stranded-hold sweep inside it,
-    /// its own pass. Each backend's loop draws its times on its own, so what
-    /// one gateway sees of this client's issuance and recovery times says
-    /// nothing about when another gateway sees them, and a gateway that
-    /// stalls a pass never delays another's. Ends when the backend is
+    /// its own pass, its own first credit ([`Inner::await_look`]). Each
+    /// backend's loop draws its times on its own, so what one gateway sees of
+    /// this client's issuance and recovery times says nothing about when
+    /// another gateway sees them, and a gateway that stalls a pass never
+    /// delays another's. Ends when the backend is
     /// removed (or is no longer an Eidola one); a restored one gets a new
     /// loop from [`AppCore::start_credential_provisioner`]'s supervisor.
     async fn provision_backend_loop(self: Arc<Self>, backend: String) {
@@ -6377,9 +6571,11 @@ impl Inner {
             );
             // The look for stranded holds is an unlinked request and the
             // provisioner's pass an account-authenticated one, so they
-            // are kept at least a quarter of the interval apart.
+            // are kept at least a quarter of the interval apart. Only an
+            // account's first conversion may follow the sweep sooner, at the
+            // time a balance read showed its credit.
             let before_sweep = provision_delay(interval / 4, interval * 3 / 4);
-            rt::sleep(before_sweep).await;
+            self.await_look(&backend, before_sweep).await;
             if !self.provisioned_backend_live(&backend).await {
                 return;
             }
@@ -6394,7 +6590,8 @@ impl Inner {
                 ),
             )
             .await;
-            rt::sleep(interval.saturating_sub(before_sweep)).await;
+            self.await_look(&backend, interval.saturating_sub(before_sweep))
+                .await;
             if !self.provisioned_backend_live(&backend).await {
                 return;
             }
@@ -9001,12 +9198,14 @@ impl Inner {
     ///
     /// Resolution order:
     /// 1. The wallet covers the hold, alone or as a drain and a fill → use it.
-    /// 2. The hold is past [`largest_payable_hold`] — more than any two of the
-    ///    wallet's credentials, held or in flight, or the largest of them
-    ///    beside one fresh denomination, can pay → refused with
-    ///    [`AppError::HoldExceedsDenomination`] before anything else: no
-    ///    recovery, no balance read, no issuance, no credential touched.
-    ///    Nothing is ever issued sized to the request.
+    /// 2. The hold is past [`largest_payable_hold`] for the largest standard
+    ///    size — more than any two of the wallet's credentials, held or in
+    ///    flight, or the largest of them beside one fresh credential of that
+    ///    size, can pay → refused with [`AppError::HoldExceedsDenomination`]
+    ///    before anything else: no recovery, no balance read, no issuance, no
+    ///    credential touched. The account's own size may be smaller, and is
+    ///    known only from its balance, so the same bound for that size is
+    ///    checked in step 5. Nothing is ever issued sized to the request.
     /// 3. Under [`Funding::MayConvert`], only the oldest request at the
     ///    backend that has reached this step may act on the account side
     ///    ([`spend_queue::Place::account_turn`]); a younger one waits for it
@@ -9026,9 +9225,11 @@ impl Inner {
     ///    convertible; when the wait cannot help,
     ///    [`AppError::ProvisioningTimeout`]. Otherwise, when the amount a
     ///    just-in-time issuance converts ([`auto_allocation_amount`]: the
-    ///    denomination, or the whole available balance when less) covers
-    ///    `need` → issue exactly that amount and choose again: the new
-    ///    credential is the fill, or the whole.
+    ///    account's standard size, or the whole available balance when less)
+    ///    covers `need` → issue exactly that amount and choose again: the new
+    ///    credential is the fill, or the whole. A hold past what the wallet
+    ///    and one credential of that size could pay is refused with
+    ///    [`AppError::HoldExceedsDenomination`] and nothing issued.
     /// 6. No issuance covers it but a mid-spend credential could pay, alone
     ///    or as one of two inputs ([`settlement_could_cover`]; a concurrent
     ///    turn holds usable coverage) → wait for its refund to write a
@@ -9044,9 +9245,10 @@ impl Inner {
     /// declaration) nothing past the stranded-hold ask of step 4 runs: the
     /// request waits only for a settlement in flight that could pay it, and
     /// otherwise fails with [`AppError::UncachedRetryUnfunded`] — nothing is
-    /// converted and nothing is sent to the account surface. Step 2 applies
-    /// to it as to any request, so a hold no later attempt could pay is told
-    /// apart from one an attempt that may convert would.
+    /// converted and nothing is sent to the account surface. A hold no later
+    /// attempt could pay is told apart from one an attempt that may convert
+    /// would: by step 2, and by the same bound for the account's own size
+    /// when a recent balance read has left it known.
     async fn look_for_inputs(
         &self,
         backend: &str,
@@ -9061,9 +9263,10 @@ impl Inner {
                 return Ok(Look::Paid(inputs));
             }
 
-            // Past what the wallet and one fresh denomination could ever pay:
-            // refused before a stranded hold is asked for, a balance read or
-            // anything issued, since none of them could make it payable.
+            // Past what the wallet and one fresh credential of any size could
+            // ever pay: refused before a stranded hold is asked for, a balance
+            // read or anything issued, since none of them could make it
+            // payable.
             //
             // In flight is read first. A settlement is not under
             // `spend_gate`, so one can land between the two reads; it moves
@@ -9082,10 +9285,11 @@ impl Inner {
                 .into_iter()
                 .map(|c| c.credits)
                 .collect();
-            if charge_credits > largest_payable_hold(&held, &in_flight) {
+            let top = allocation::MAX_ALLOCATION_CREDITS;
+            if charge_credits > largest_payable_hold(&held, &in_flight, top) {
                 return Err(AppError::HoldExceedsDenomination {
                     hold: charge_credits,
-                    denomination: DEFAULT_ALLOCATION_CREDITS,
+                    denomination: top,
                 });
             }
 
@@ -9125,10 +9329,26 @@ impl Inner {
                         behind: false,
                     });
                 }
-                return match chosen_inputs(db_conn, backend, charge_credits).await? {
-                    Ok(inputs) => Ok(Look::Paid(inputs)),
-                    Err(_) => Err(AppError::UncachedRetryUnfunded),
+                if let Ok(inputs) = chosen_inputs(db_conn, backend, charge_credits).await? {
+                    return Ok(Look::Paid(inputs));
+                }
+                // Past what the account's own size pays too, as last read: an
+                // attempt free to convert would be refused as well.
+                let known = match self.require_credentials(backend).await {
+                    Ok((account_id, _)) => self.known_size(backend, account_id.as_str()),
+                    Err(_) => None,
                 };
+                return Err(match known {
+                    Some(size)
+                        if charge_credits > largest_payable_hold(&held, &in_flight, size) =>
+                    {
+                        AppError::HoldExceedsDenomination {
+                            hold: charge_credits,
+                            denomination: size,
+                        }
+                    }
+                    _ => AppError::UncachedRetryUnfunded,
+                });
             }
 
             if !self.account_state(backend).await?.has_account() {
@@ -9170,25 +9390,26 @@ impl Inner {
                 } else if waiting + unresolved > 0 {
                     (Convertible::PendingIssuance, need)
                 } else {
-                    let balances = self.account_balances_bounded(backend).await?;
-                    if !balances.terms_outstanding.is_empty() {
+                    let read = self.read_account_bounded(backend).await?;
+                    let (available, size) = (read.balances.available, read.size());
+                    if !read.balances.terms_outstanding.is_empty() {
                         (Convertible::TermsRequired, need)
-                    // The amount is the denomination or the whole balance,
-                    // whatever the request; what is missing decides only
-                    // whether it is issued.
-                    } else if let Some(amount) = auto_allocation_amount(balances.available, need) {
+                    // The amount is the account's standard size or the whole
+                    // balance, whatever the request; what is missing decides
+                    // only whether it is issued.
+                    } else if let Some(amount) = auto_allocation_amount(available, size, need) {
                         self.allocate_on_its_own_task(backend, amount).await?;
                         continue;
                     } else {
-                        (Convertible::Balance(balances.available), need)
+                        (Convertible::Balance { available, size }, need)
                     }
                 }
             };
             // What the account could still be converted into: nothing while
             // an issuance is pending or the terms gate holds the account.
-            let available = match convertible {
-                Convertible::Balance(available) => available,
-                Convertible::PendingIssuance | Convertible::TermsRequired => 0,
+            let (available, size) = match convertible {
+                Convertible::Balance { available, size } => (available, size),
+                Convertible::PendingIssuance | Convertible::TermsRequired => (0, 0),
             };
 
             // Balance can't cover a fresh allocation. Waiting only helps if a
@@ -9200,23 +9421,42 @@ impl Inner {
             // helps only when some in-flight credential, at its face value,
             // could pay alone or as one of two inputs ([`settlement_could_cover`]),
             // the other being a held credential or the one a just-in-time
-            // issuance would make from the available balance (the
-            // denomination, or the balance when less; the in-flight
-            // credential drained, the issuance filling the rest); otherwise
-            // this is a true shortfall.
+            // issuance would make from the available balance (the standard
+            // size, or the balance when less; the in-flight credential
+            // drained, the issuance filling the rest); otherwise this is a
+            // true shortfall, or a hold past what this account's size pays.
             let in_flight: Vec<i64> = db::list_spending_credentials(db_conn, backend)
                 .await?
                 .into_iter()
                 .map(|c| c.credits)
                 .collect();
-            let held: Vec<i64> = db::spendable_credentials(db_conn, backend)
+            let mut held: Vec<i64> = db::spendable_credentials(db_conn, backend)
                 .await?
                 .into_iter()
                 .map(|c| c.credits)
-                .chain(std::iter::once(
-                    available.clamp(0, DEFAULT_ALLOCATION_CREDITS),
-                ))
                 .collect();
+            // Past what this account's size could make payable, which no wait
+            // changes: the request's problem, told apart from a balance too
+            // small and from an account that can convert nothing for now,
+            // whose size is the last one read, if that is recent. Read in
+            // flight first, as above, so a settlement landing between the two
+            // reads can only raise the bound.
+            let bound = match convertible {
+                Convertible::Balance { size, .. } => Some(size),
+                Convertible::PendingIssuance | Convertible::TermsRequired => {
+                    let (account_id, _) = self.require_credentials(backend).await?;
+                    self.known_size(backend, account_id.as_str())
+                }
+            };
+            if let Some(size) = bound
+                && charge_credits > largest_payable_hold(&held, &in_flight, size)
+            {
+                return Err(AppError::HoldExceedsDenomination {
+                    hold: charge_credits,
+                    denomination: size,
+                });
+            }
+            held.push(available.clamp(0, size));
             let recoverable = settlement_could_cover(&in_flight, &held, charge_credits);
             let now = rt::Instant::now();
             if recoverable && now < deadline {
@@ -9265,7 +9505,8 @@ impl Inner {
             match chosen_inputs(db_conn, backend, charge_credits).await? {
                 Ok(inputs) => return Ok(Look::Paid(inputs)),
                 Err(missing)
-                    if missing < need && auto_allocation_amount(available, missing).is_some() =>
+                    if missing < need
+                        && auto_allocation_amount(available, size, missing).is_some() =>
                 {
                     continue;
                 }
@@ -9280,7 +9521,7 @@ impl Inner {
                 });
             }
             return Err(match convertible {
-                Convertible::Balance(available) => AppError::InsufficientBalance {
+                Convertible::Balance { available, .. } => AppError::InsufficientBalance {
                     available,
                     required: need,
                 },
@@ -10417,11 +10658,11 @@ impl Inner {
         // look took is held through `insert_spend_inputs` below (the point
         // the inputs become `spending`); the HTTP request runs outside it.
         // A hold too large for the wallet's arithmetic is far past anything one
-        // denomination pays, and is refused as that, before anything is read.
+        // credential pays, and is refused as that, before anything is read.
         let hold =
             i64::try_from(charge_credits).map_err(|_| AppError::HoldExceedsDenomination {
                 hold: i64::MAX,
-                denomination: DEFAULT_ALLOCATION_CREDITS,
+                denomination: allocation::MAX_ALLOCATION_CREDITS,
             })?;
         let place = self.spend_gate.join(backend);
         let mut clock = FundingClock::new(&self.funding_diagnostics, backend);
@@ -13270,6 +13511,12 @@ impl AppCore {
                     spend_recovery_gate: BackendGates::default(),
                     provisioner_started: std::sync::atomic::AtomicBool::new(false),
                     terms_holds: TermsHolds::default(),
+                    known_accounts: allocation::KnownAccounts::default(),
+                    first_pairs: allocation::FirstPairs::default(),
+                    known_size_ms: std::sync::atomic::AtomicI64::new(duration_ms(
+                        allocation::KNOWN_SIZE_AGE,
+                    )),
+                    funding_wakes: allocation::FundingWakes::default(),
                     provision_check_ms: Mutex::new((
                         duration_ms(PROVISION_CHECK_MIN) as u64,
                         duration_ms(PROVISION_CHECK_MAX) as u64,
@@ -14218,15 +14465,23 @@ impl AppCore {
     /// small buffer instead, issued at times unrelated to any request: at
     /// random intervals ([`PROVISION_CHECK_MIN`]..[`PROVISION_CHECK_MAX`], the
     /// first one interval after start) it recovers any issuance whose response
-    /// was lost, and issues credentials of [`DEFAULT_ALLOCATION_CREDITS`]
-    /// ([`PROVISION_CREDENTIALS_PER_KEY`] under a key the account has not been
-    /// issued under, one more once it has them) when what the wallet can spend
-    /// past [`PROVISION_HORIZON`] is below [`PROVISION_THRESHOLD_CREDITS`]. It keeps no buffer for a wallet that
-    /// has not spent within [`PROVISION_ACTIVITY_WINDOW`], issues nothing
-    /// without an account, below a standard allocation of balance, or under a
-    /// key that would lapse within the horizon, and prefers a key's early life
+    /// was lost, and issues credentials of the account's standard size
+    /// ([`allocation::standard_size`]; [`PROVISION_CREDENTIALS_PER_KEY`] under
+    /// a key the account has not been issued under, one more once it has them)
+    /// when what the wallet can spend past [`PROVISION_HORIZON`] is below one
+    /// of that size. It keeps no buffer for a wallet that has not spent within
+    /// [`PROVISION_ACTIVITY_WINDOW`], issues nothing without an account, below
+    /// [`DEFAULT_ALLOCATION_CREDITS`] of balance, or under a key that would
+    /// lapse within the horizon, and prefers a key's early life
     /// ([`PROVISION_LATE_WINDOW`]). The just-in-time path stays as the
     /// fallback when nothing held covers a request.
+    ///
+    /// **An account's first credit is converted when it is seen**, for a
+    /// wallet that has never spent: as soon as a balance read shows credit on
+    /// an account that has never converted any, or at the ordinary look that
+    /// finds it. Two credentials of the smallest size, whatever was bought
+    /// ([`Inner::await_look`]). Its time is when credit arrived, so a first
+    /// request need not convert at its own.
     ///
     /// **The same loop asks again for stranded holds**
     /// ([`Inner::recover_stranded_spends`]): once inside each interval, at a
@@ -14242,10 +14497,10 @@ impl AppCore {
     /// **For the long-lived process only** — the app, which holds the profile
     /// and answers for it over the control socket. A one-shot CLI invocation
     /// does not start it: it would exit before its first look. **On by
-    /// default, with no setting**: the amounts and times are public constants,
-    /// what is held at once is bounded by the threshold plus
-    /// [`PROVISION_CREDENTIALS_PER_KEY`] allocations, an idle wallet is left alone, and turning it off would only restore the
-    /// linkable default. Idempotent — at most one supervisor is ever spawned.
+    /// default, with no setting**: the sizes and times follow public rules,
+    /// what is held at once is bounded by one standard size plus
+    /// [`PROVISION_CREDENTIALS_PER_KEY`] more, an idle wallet is left alone,
+    /// and turning it off would only restore the linkable default. Idempotent — at most one supervisor is ever spawned.
     pub fn start_credential_provisioner(&self) {
         if self
             .inner
@@ -14308,6 +14563,16 @@ impl AppCore {
             .spawn(async move { Box::pin(inner.provision_once(&backend)).await })
             .await
             .map_err(join_err)?
+    }
+
+    /// **Test-only seam.** How long the standard size a balance read left
+    /// known is used ([`allocation::KNOWN_SIZE_AGE`]).
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn test_set_known_size_age(&self, age: std::time::Duration) {
+        self.inner
+            .known_size_ms
+            .store(duration_ms(age), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// **Test-only seam.** How old a pending issuance must be before it is
@@ -17216,6 +17481,9 @@ struct PortalResponse {
 #[derive(Deserialize)]
 struct BalancesResponse {
     available: i64,
+    subscription_grant_30d: i64,
+    converted_30d: i64,
+    ever_converted: bool,
     pools: Vec<BalancePoolResponse>,
     terms_outstanding: Vec<String>,
     terms_upcoming: Vec<UpcomingTermsResponse>,
@@ -18770,8 +19038,8 @@ async fn chosen_inputs(
 /// 3. If no pair covers `W` (or the wallet is empty), a new credential is
 ///    allocated, and the rule runs again: it fills beside a drain (or pays
 ///    alone). It must hold at least `W` less the largest balance; it is
-///    issued only at the denomination or the whole remaining balance, never
-///    at that size ([`auto_allocation_amount`]).
+///    issued only at the account's standard size or the whole remaining
+///    balance, never at that amount ([`auto_allocation_amount`]).
 ///
 /// Every share is `W`, a drained balance, or the rest of `W` after a drain,
 /// so the shares sum to exactly `W` and reveal nothing but the drained
@@ -26816,60 +27084,61 @@ mod tests {
     // --- Auto-provisioning decision logic ---------------------------------
 
     #[test]
-    fn auto_allocation_issues_the_denomination_when_balance_is_plentiful() {
-        // Plenty of balance, small need → the denomination, leaving the rest
-        // of the balance in the account.
-        let amount = auto_allocation_amount(10 * DEFAULT_ALLOCATION_CREDITS, 6_200);
-        assert_eq!(amount, Some(DEFAULT_ALLOCATION_CREDITS));
+    fn auto_allocation_issues_the_size_when_balance_is_plentiful() {
+        // Plenty of balance, small need → the size, leaving the rest of the
+        // balance in the account.
+        for size in allocation::ALLOCATION_RUNGS {
+            let amount = auto_allocation_amount(10 * size, size, 6_200);
+            assert_eq!(amount, Some(size));
+        }
     }
 
     #[test]
-    fn auto_allocation_issues_the_whole_balance_when_less_than_the_denomination() {
-        assert_eq!(auto_allocation_amount(50_000, 6_200), Some(50_000));
-        assert_eq!(auto_allocation_amount(6_200, 6_200), Some(6_200));
+    fn auto_allocation_issues_the_whole_balance_when_less_than_the_size() {
+        let d = DEFAULT_ALLOCATION_CREDITS;
+        assert_eq!(auto_allocation_amount(50_000, d, 6_200), Some(50_000));
+        assert_eq!(auto_allocation_amount(6_200, d, 6_200), Some(6_200));
     }
 
-    /// REGRESSION: **a need past the denomination is never issued to its own
-    /// size.** The amount issued is visible on the account surface and a
-    /// fill's share at its spend, so an issuance equal to the share links the
-    /// two. Nothing is issued instead, however large the balance.
+    /// REGRESSION: **a need past the size is never issued to its own size.**
+    /// The amount issued is visible on the account surface and a fill's share
+    /// at its spend, so an issuance equal to the share links the two. Nothing
+    /// is issued instead, however large the balance.
     #[test]
     fn auto_allocation_never_grows_to_cover_a_large_need() {
-        let need = DEFAULT_ALLOCATION_CREDITS + 500_000;
-        assert_eq!(
-            auto_allocation_amount(10 * DEFAULT_ALLOCATION_CREDITS, need),
-            None
-        );
-        assert_eq!(auto_allocation_amount(i64::MAX, need), None);
+        for size in allocation::ALLOCATION_RUNGS {
+            let need = size + 500_000;
+            assert_eq!(auto_allocation_amount(10 * size, size, need), None);
+            assert_eq!(auto_allocation_amount(i64::MAX, size, need), None);
+        }
     }
 
     #[test]
     fn auto_allocation_issues_nothing_a_balance_cannot_cover() {
-        assert_eq!(auto_allocation_amount(1_000, 6_200), None);
-        assert_eq!(auto_allocation_amount(0, 1), None);
-        assert_eq!(auto_allocation_amount(-5, 1), None);
+        let d = DEFAULT_ALLOCATION_CREDITS;
+        assert_eq!(auto_allocation_amount(1_000, d, 6_200), None);
+        assert_eq!(auto_allocation_amount(0, d, 1), None);
+        assert_eq!(auto_allocation_amount(-5, d, 1), None);
     }
 
     /// **The amount issued is never a function of the need.** Over edge
-    /// values and a seeded sweep: whenever anything is issued, it is the
-    /// denomination or the whole balance when less, and it is issued exactly
-    /// when that amount covers the need.
+    /// values and a seeded sweep: whenever anything is issued, it is the size
+    /// or the whole balance when less, and it is issued exactly when that
+    /// amount covers the need.
     #[test]
     fn the_issued_amount_never_depends_on_the_need() {
         let d = DEFAULT_ALLOCATION_CREDITS;
-        let check = |available: i64, need: i64| {
-            let issuable = available.min(d);
-            match auto_allocation_amount(available, need) {
+        let check = |available: i64, size: i64, need: i64| {
+            let issuable = available.min(size);
+            let case = format!("available {available}, size {size}, need {need}");
+            match auto_allocation_amount(available, size, need) {
                 Some(amount) => {
-                    assert_eq!(amount, issuable, "available {available}, need {need}");
-                    assert!(
-                        amount >= need && amount > 0,
-                        "available {available}, need {need}"
-                    );
+                    assert_eq!(amount, issuable, "{case}");
+                    assert!(amount >= need && amount > 0, "{case}");
                 }
                 None => assert!(
                     issuable < need || issuable <= 0,
-                    "available {available}, need {need}: an issuance would have paid"
+                    "{case}: an issuance would have paid"
                 ),
             }
         };
@@ -26888,9 +27157,11 @@ mod tests {
             i64::MAX - 1,
             i64::MAX,
         ];
-        for &available in &edges {
-            for &need in &edges {
-                check(available, need);
+        for size in allocation::ALLOCATION_RUNGS {
+            for &available in &edges {
+                for &need in &edges {
+                    check(available, size, need);
+                }
             }
         }
         // A fixed-seed splitmix64, so a failure names a reproducible case.
@@ -26902,14 +27173,15 @@ mod tests {
             z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
             z ^ (z >> 31)
         };
-        for _ in 0..20_000 {
-            let available = (next() % (4 * d as u64)) as i64;
-            let need = 1 + (next() % (3 * d as u64)) as i64;
-            check(available, need);
+        for i in 0..20_000 {
+            let size = allocation::ALLOCATION_RUNGS[i % 4];
+            let available = (next() % (4 * size as u64)) as i64;
+            let need = 1 + (next() % (3 * size as u64)) as i64;
+            check(available, size, need);
             // The same balance answers every need it covers with one amount.
             if let (Some(a), Some(b)) = (
-                auto_allocation_amount(available, need),
-                auto_allocation_amount(available, 1),
+                auto_allocation_amount(available, size, need),
+                auto_allocation_amount(available, size, 1),
             ) {
                 assert_eq!(a, b, "available {available}");
             }
@@ -26917,28 +27189,33 @@ mod tests {
     }
 
     /// The largest payable hold: any two credentials, held or in flight, or
-    /// the largest beside one fresh denomination.
+    /// the largest beside one fresh credential.
     #[test]
-    fn the_largest_payable_hold_is_two_credentials_or_one_beside_a_denomination() {
+    fn the_largest_payable_hold_is_two_credentials_or_one_beside_a_fresh_one() {
         let d = DEFAULT_ALLOCATION_CREDITS;
+        for size in allocation::ALLOCATION_RUNGS {
+            assert_eq!(
+                largest_payable_hold(&[], &[], size),
+                size,
+                "an empty wallet: one fresh credential"
+            );
+            assert_eq!(largest_payable_hold(&[1_000], &[], size), 1_000 + size);
+            assert_eq!(
+                largest_payable_hold(&[1_000, 600_000, 3_000], &[], size),
+                600_000 + size,
+                "the largest residual, not the first, is drained"
+            );
+            assert_eq!(largest_payable_hold(&[], &[700_000], size), 700_000 + size);
+            assert_eq!(
+                largest_payable_hold(&[i64::MAX], &[i64::MAX], size),
+                i64::MAX
+            );
+        }
         assert_eq!(
-            largest_payable_hold(&[], &[]),
-            d,
-            "an empty wallet: one denomination"
-        );
-        assert_eq!(largest_payable_hold(&[1_000], &[]), 1_000 + d);
-        assert_eq!(
-            largest_payable_hold(&[1_000, 600_000, 3_000], &[]),
-            600_000 + d,
-            "the largest residual, not the first, is drained"
-        );
-        assert_eq!(largest_payable_hold(&[], &[700_000]), 700_000 + d);
-        assert_eq!(
-            largest_payable_hold(&[2 * d], &[3 * d]),
+            largest_payable_hold(&[2 * d], &[3 * d], d),
             5 * d,
-            "two credentials larger than the denomination pay together"
+            "two credentials larger than the size pay together"
         );
-        assert_eq!(largest_payable_hold(&[i64::MAX], &[i64::MAX]), i64::MAX);
     }
 
     /// A required-document row as `current_terms` would hand it back. Only
