@@ -25,12 +25,12 @@ use std::time::Duration;
 
 use eidola_common::items::events::Replay;
 use eidola_common::items::{Content, Item};
-use eidola_engine_chat::json::{self as chat_json, Json};
+use eidola_engine_chat::json::Json;
 use eidola_engine_chat::replay::{Codec, Lengths, Slot, last_turn, sampled_lengths};
 use tokio::sync::{Semaphore, oneshot};
 use tokio::time::Instant;
 
-use crate::items::{AnswerOf, chat_messages, item_lengths, slots};
+use crate::items::{AnswerOf, chat_messages, chat_tools, item_lengths, slots};
 use crate::model::{Codec as ModelCodec, LoadedModel};
 use crate::pipeline::{self, RenderedAnswer};
 
@@ -110,7 +110,7 @@ impl Checked {
         ]);
         messages.insert(0, question);
         let tools = match request.tools.ok()? {
-            Some(tools) => Some(chat_json::parse(&tools).ok()?),
+            Some(tools) => Some(chat_tools(&tools).ok()?),
             None => None,
         };
         let rendered = pipeline::render_answer(

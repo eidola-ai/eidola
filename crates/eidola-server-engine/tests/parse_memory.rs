@@ -32,6 +32,8 @@ struct Counting;
 
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+/// Every byte asked for, freed since or not.
+static ASKED: AtomicUsize = AtomicUsize::new(0);
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -39,6 +41,7 @@ unsafe impl GlobalAlloc for Counting {
         if !p.is_null() {
             let now = CURRENT.fetch_add(layout.size(), Ordering::SeqCst) + layout.size();
             PEAK.fetch_max(now, Ordering::SeqCst);
+            ASKED.fetch_add(layout.size(), Ordering::SeqCst);
         }
         p
     }
@@ -172,6 +175,14 @@ fn in_items_schema(payload: &str) -> String {
     )
 }
 
+/// An items request whose `input` is `items`, with one tool whose `parameters` is
+/// `payload`.
+fn in_both(items: &str, payload: &str) -> String {
+    format!(
+        r#"{{"model":"m","input":[{items}],"tools":[{{"type":"function","name":"f","parameters":{payload}}}]}}"#
+    )
+}
+
 /// An items request whose history holds one call with `arguments` as the string `text`.
 fn in_items_arguments(text: &str) -> String {
     let text = quoted(text);
@@ -200,7 +211,45 @@ fn items_shapes() -> Vec<(&'static str, String)> {
         format!("[{}]", repeated(&one, n))
     };
     let long = |wrap: &dyn Fn(&str) -> String| filled(MAX_REQUEST_BODY_BYTES, wrap);
+    let message = r#"{"type":"message","role":"user","content":""}"#;
     vec![
+        (
+            "minimal message items beside a small tool",
+            most(&|n| in_both(&repeated(message, n), "{}")),
+        ),
+        (
+            "minimal message items beside as many values in a tool schema",
+            most(&|n| {
+                in_both(
+                    &repeated(message, n),
+                    &format!("[{}]", repeated(r#"{"":0}"#, 2 * n)),
+                )
+            }),
+        ),
+        (
+            "a long message item beside a small tool, one trailing escape",
+            long(&|t| {
+                in_both(
+                    &format!(
+                        r#"{{"type":"message","role":"user","content":{}}}"#,
+                        quoted(t)
+                    ),
+                    "{}",
+                )
+            }),
+        ),
+        (
+            "a long continued item beside a small tool, one trailing escape",
+            long(&|t| {
+                in_both(
+                    &format!(
+                        r#"{{"type":"message","role":"user","content":"hi"}},{{"type":"reasoning","content":{},"status":"incomplete"}}"#,
+                        quoted(t)
+                    ),
+                    "{}",
+                )
+            }),
+        ),
         (
             "minimal reasoning items",
             most(&|n| as_input(&repeated(r#"{"type":"reasoning","content":""}"#, n))),
@@ -584,6 +633,22 @@ fn the_densest_bodies_stay_within_the_read_and_admission_budgets() {
         check!(peak as u64 <= read, "{name}: peak {peak} > {read}");
         check!(kept as u64 <= keeps, "{name}: kept {kept} > {keeps}");
     }
+
+    // A tool costs the parse of its own text, not another of the input beside it.
+    let asked = |body: &str| {
+        let before = ASKED.load(Ordering::SeqCst);
+        drop(items::parse_request(body.as_bytes(), "m").expect("a valid request"));
+        ASKED.load(Ordering::SeqCst) - before
+    };
+    let item = format!(
+        r#"{{"type":"message","role":"user","content":"{}"}}"#,
+        "a".repeat(1 << 20)
+    );
+    let (without, with) = (asked(&as_input(&item)), asked(&in_both(&item, "{}")));
+    check!(
+        with < without + (16 << 10),
+        "a small tool beside a long item: {with} bytes asked for, {without} without it"
+    );
 
     // A refused body holds its read slot until the refusal is made: its parse, and the
     // refusal's message, stay within the same budget.

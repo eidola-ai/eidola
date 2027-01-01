@@ -5,8 +5,8 @@
 //! The items are grouped into the chat messages the prompt formats are written for
 //! (`items::chat_messages`, the only grouping) and rendered by the same renderers as a
 //! chat request, so a conversation is the same prompt by either route. The strict type
-//! only validates `tools`: what is rendered is the same body parsed again by the chat
-//! crate's order-preserving parser, as `crate::api` has it.
+//! only validates `tools`: what is rendered is their text in the same body, parsed by the
+//! chat crate's order-preserving parser.
 
 use eidola_common::engine_protocol::{CachedPrefix, ToolChoice};
 use eidola_common::items::events::{Event, StartedItem};
@@ -18,19 +18,20 @@ use eidola_engine::secret::CacheKey;
 use eidola_engine_chat::json::{self as chat_json, Json};
 use eidola_engine_chat::replay::{Lengths, Slot, TurnLengths, run_lengths};
 use eidola_engine_chat::{ChatDelta, ToolCall};
-use zeroize::Zeroize;
+use serde::Deserialize;
+use serde_json::value::RawValue;
 
 use crate::api::ValidRequest;
 use crate::error::ApiError;
 
 /// The most text a request's tools may have for its answer to be checked against them
-/// (`crate::replay`): they are kept until the answer ends, beside what every live
+/// (`crate::replay`), as it was sent: it is kept until the answer ends, beside what every live
 /// request keeps (`engine_deployment::live_request_bytes`).
 pub const CHECKED_TOOLS_BYTES: usize = 256 << 10;
 
 /// What of a request its answer's check needs once the answer ends.
 pub struct AnswerOf {
-    /// The tools shown to the model, as JSON; `Err` where they are more than
+    /// The tools shown to the model, as they were sent ([`chat_tools`]); `Err` where they are more than
     /// [`CHECKED_TOOLS_BYTES`], and the answer is not checked.
     pub tools: Result<Option<String>, TooLarge>,
     pub reasoning_effort: Option<ReasoningEffort>,
@@ -101,22 +102,16 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<(ValidRequest, Answe
         reasoning_effort: req.reasoning_effort,
         turns,
     };
-    // The strict tree is dropped before the second parse, as in `api`.
+    // The strict tree is dropped before the second parse, as in `api`, and that parse is
+    // of the tools alone.
     drop(req);
-    let tools = if shown { chat_tools(body)? } else { None };
-    let kept = match &tools {
-        Some(tools) => {
-            let text = chat_json::dumps_default(tools);
-            if text.len() <= CHECKED_TOOLS_BYTES {
-                Ok(Some(text))
-            } else {
-                Err(TooLarge)
-            }
-        }
-        None => Ok(None),
-    };
+    let sent = if shown { tools_text(body)? } else { None };
+    let tools = sent.map(chat_tools).transpose()?;
     let answer = AnswerOf {
-        tools: kept,
+        tools: match sent {
+            Some(text) if text.len() > CHECKED_TOOLS_BYTES => Err(TooLarge),
+            text => Ok(text.map(str::to_string)),
+        },
         reasoning_effort: request.reasoning_effort,
         continued,
     };
@@ -221,24 +216,25 @@ fn turn_lengths(messages: &[ChatMessage<'_>], input: &[Item]) -> Vec<TurnLengths
         .collect()
 }
 
-/// The body's `tools` as a chat format is shown them (`Tool::to_chat`), every member in
-/// the order it was sent in.
-fn chat_tools(body: &[u8]) -> Result<Option<Json>, ApiError> {
-    let body = std::str::from_utf8(body).map_err(|_| ApiError::invalid("body is not UTF-8"))?;
-    let Json::Object(members) =
-        chat_json::parse(body).map_err(|_| ApiError::invalid("body is not valid JSON"))?
-    else {
-        return Ok(None);
-    };
-    let mut tools = None;
-    for (name, value) in members {
-        match (name.as_str(), value) {
-            ("tools", Json::Array(given)) => tools = Some(given),
-            ("cache_key", Json::Str(mut key)) => key.zeroize(),
-            _ => {}
-        }
+/// The text of the body's `tools`, where it stands in the body: nothing else is copied or
+/// read into a tree.
+fn tools_text(body: &[u8]) -> Result<Option<&str>, ApiError> {
+    #[derive(Deserialize)]
+    struct Tools<'a> {
+        #[serde(borrow)]
+        tools: Option<&'a RawValue>,
     }
-    Ok(tools.map(|tools| Json::Array(tools.into_iter().map(chat_tool).collect())))
+    let body: Tools<'_> = serde_json::from_slice(body).map_err(ApiError::from_serde)?;
+    Ok(body.tools.map(RawValue::get))
+}
+
+/// A request's `tools` as a chat format is shown them (`Tool::to_chat`), every member in
+/// the order it was sent in.
+pub(crate) fn chat_tools(text: &str) -> Result<Json, ApiError> {
+    match chat_json::parse(text) {
+        Ok(Json::Array(tools)) => Ok(Json::Array(tools.into_iter().map(chat_tool).collect())),
+        _ => Err(ApiError::invalid("tools is not an array of JSON")),
+    }
 }
 
 fn chat_tool(tool: Json) -> Json {

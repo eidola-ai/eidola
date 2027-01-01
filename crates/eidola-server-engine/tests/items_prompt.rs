@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use common::{DEEPSEEK, DevModel, MIMO, QWEN, QWEN4, QWEN35};
 use eidola_common::chat_request::ReasoningEffort;
+use eidola_common::items::TokenLengths;
 use eidola_common::prompt_rules::{self, PromptFormat, Thinking};
 use eidola_engine::secret::SaltDeriver;
 use eidola_engine_chat::json::{self as chat_json, Json};
@@ -656,6 +657,61 @@ fn empty_content_is_no_content() {
             }
         }
         assert!(rendered_alike > 400, "{}: {rendered_alike}", dev.id);
+    }
+}
+
+/// **Token lengths that are not their text's are as good as none**: whether they do not
+/// add up to it or cut a piece that is no token, the prompt is the one without them, and
+/// a window that one fits is enough however many ids the wrong ones began with.
+#[test]
+fn lengths_that_are_not_the_texts_change_nothing() {
+    let salts = SaltDeriver::new();
+    let text = "hello there zqxjkvwy";
+    for (dev, around) in [
+        (&MIMO, 0),
+        (&DEEPSEEK, 0),
+        // These write a blank line before an answer's text, which its tokens cover too.
+        (&QWEN, 2),
+        (&QWEN35, 2),
+        (&QWEN4, 0),
+    ] {
+        let bytes = text.len() + around;
+        let model = dev.loaded();
+        let prompt = |lengths: Option<Vec<usize>>, window: u32| {
+            let mut answer = json!({"type": "message", "role": "assistant", "content": text});
+            if let Some(lengths) = lengths {
+                answer["tokens"] = json!(TokenLengths::from_lengths(lengths).unwrap().as_str());
+            }
+            let body = json!({"model": "m", "input": [
+                {"type": "message", "role": "user", "content": "q"},
+                {"type": "reasoning", "content": "r"},
+                answer,
+                {"type": "function_call_output", "call_id": "c", "output": "t"},
+            ]});
+            let (request, _) = items::parse_request(body.to_string().as_bytes(), "m").unwrap();
+            pipeline::prepare(&model, &salts, window, 1, request)
+                .map(|prepared| prepared.request.prompt)
+                .map_err(|e| format!("{e:?}"))
+        };
+        let plain = prompt(None, 1 << 20).unwrap();
+        // A token a byte is a split of it, and another prompt.
+        let split = prompt(Some(vec![1; bytes]), 1 << 20).unwrap();
+        assert!(split.len() > plain.len(), "{}", dev.id);
+        let window = plain.len() as u32 + 1;
+        assert!(prompt(Some(vec![1; bytes]), window).is_err(), "{}", dev.id);
+        for lengths in [
+            vec![1],
+            vec![1; bytes - 1],
+            vec![1; bytes + 1],
+            vec![255; 40],
+            vec![bytes],
+            [vec![1; bytes - 8], vec![8]].concat(),
+        ] {
+            for window in [1 << 20, window] {
+                let same = prompt(Some(lengths.clone()), window);
+                assert_eq!(same.as_ref(), Ok(&plain), "{}: {lengths:?}", dev.id);
+            }
+        }
     }
 }
 

@@ -122,7 +122,7 @@ fn an_answer_with_its_lengths_is_prepared_within_the_reservation() {
         ("qwen4", common::qwen4_loaded),
     ] {
         let model = load();
-        for (text, fits) in [(200_000usize, true), (2 << 20, false)] {
+        for (text, fits) in [(200_000usize, true), (2 << 20, false), (15 << 20, false)] {
             let lengths = eidola_common::items::TokenLengths::from_lengths(vec![1; text]).unwrap();
             let body = serde_json::json!({
                 "model": "m",
@@ -147,7 +147,30 @@ fn an_answer_with_its_lengths_is_prepared_within_the_reservation() {
             let result = pipeline::prepare(&model, &salts, caps::MAX_MODEL_LEN, 1, request);
             let peak = PEAK.load(Ordering::SeqCst) - before;
             drop(kept);
-            println!("LENGTHS {name} {text} {peak} {budget}");
+            // The same answer without them: with them, a byte a token is kept, and no more
+            // ids than the window has positions.
+            let mut without: serde_json::Value = serde_json::from_str(&body).unwrap();
+            without["input"][1]
+                .as_object_mut()
+                .unwrap()
+                .remove("tokens");
+            let without = without.to_string();
+            let before = CURRENT.load(Ordering::SeqCst);
+            let (request, kept) =
+                eidola_server_engine::items::parse_request(without.as_bytes(), "m").unwrap();
+            PEAK.store(CURRENT.load(Ordering::SeqCst), Ordering::SeqCst);
+            drop(pipeline::prepare(
+                &model,
+                &salts,
+                caps::MAX_MODEL_LEN,
+                1,
+                request,
+            ));
+            let plain = PEAK.load(Ordering::SeqCst) - before;
+            drop(kept);
+            println!("LENGTHS {name} {text} {peak} {plain} {budget}");
+            let most = plain + text + 6 * caps::MAX_MODEL_LEN as usize;
+            assert!(peak <= most, "{name}/{text}: {peak} > {most}");
             // The Qwen3 templates drop an answer's empty reasoning before a user's message,
             // and the run its text is then part of is another: these are not its lengths.
             if !name.starts_with("qwen") || name == "qwen4" {
