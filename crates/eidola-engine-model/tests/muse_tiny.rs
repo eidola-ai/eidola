@@ -282,6 +282,51 @@ fn candidates_are_the_best_emittable_ids() {
     }
 }
 
+/// A cache of another length, at any layer and in either half, is refused, and
+/// what it was given with is left as it was.
+#[test]
+fn a_cache_of_the_wrong_length_is_refused_and_nothing_changes() {
+    let f = fixtures().next().unwrap();
+    let (out, state) = f.run(&f.ids("tokens")[..9], &[9]);
+    let context = f.context(&out, &[9]);
+    let broken = |caches: &[KvCache]| {
+        let mut all = vec![];
+        for layer in 0..caches.len() {
+            let mut c = caches.to_vec();
+            c[layer].keys.pop();
+            all.push(c);
+            let mut c = caches.to_vec();
+            c[layer].values.push(0.0);
+            all.push(c);
+            let mut c = caches.to_vec();
+            c[layer] = KvCache::default();
+            all.push(c);
+        }
+        all
+    };
+    for layers in broken(&state.layers) {
+        let mut given = SequenceState {
+            layers,
+            position: state.position,
+        };
+        let before = given.clone();
+        let run = f.model.forward(&mut given, &[1], &MuseOptions::default());
+        assert!(run.is_err());
+        assert!(given == before, "a refused call changed its state");
+    }
+    let taps = f.drafter.config().target_layers.iter();
+    let taps: Vec<Matrix> = taps.map(|&l| out.streams[l].select_rows(&[0])).collect();
+    let v = f.model.config().vocab_size as u32;
+    let mut contexts = broken(&context);
+    contexts.extend([vec![], context[1..].to_vec()]);
+    for mut given in contexts {
+        let before = given.clone();
+        assert!(f.drafter.draft(&f.model, &given, 1, 7, v).is_err());
+        assert!(f.drafter.extend_context(&mut given, &taps).is_err());
+        assert!(given == before, "a refused call changed its context");
+    }
+}
+
 #[test]
 fn bad_input_is_refused() {
     let f = fixtures().next().unwrap();

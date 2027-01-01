@@ -158,13 +158,20 @@ impl MuseDrafter {
         Ok(w.layers.iter().map(kv).collect())
     }
 
-    /// Extend `context` by the positions whose target streams are `streams`.
-    pub fn extend_context(&self, context: &mut [KvCache], streams: &[Matrix]) -> Result<()> {
+    /// The positions `context` holds, the same at every layer.
+    fn context_len(&self, context: &[KvCache]) -> Result<usize> {
         let c = self.config();
-        if context.len() != c.layers {
+        let width = c.attention.kv_width();
+        let len = context.first().map_or(0, |l| l.len(width));
+        if context.len() != c.layers || !context.iter().all(|l| l.holds(len, width)) {
             return Err(Error::Input("drafter context for another model".into()));
         }
-        let start = context[0].len(c.attention.kv_width());
+        Ok(len)
+    }
+
+    /// Extend `context` by the positions whose target streams are `streams`.
+    pub fn extend_context(&self, context: &mut [KvCache], streams: &[Matrix]) -> Result<()> {
+        let start = self.context_len(context)?;
         let rows = streams.first().map_or(0, |s| s.rows);
         let positions: Vec<usize> = (start..start + rows).collect();
         for (cache, (k, v)) in context
@@ -236,15 +243,12 @@ impl MuseDrafter {
         drafts: usize,
         emittable: u32,
     ) -> Result<DraftBlock> {
+        let start = self.context_len(context)?;
         let width = self.config().attention.kv_width();
-        if context.len() != self.config().layers {
-            return Err(Error::Input("drafter context for another model".into()));
-        }
         let rows = |layer: usize, pos: usize| {
             let (at, c) = (pos * width..(pos + 1) * width, &context[layer]);
             (&c.keys[at.clone()], &c.values[at])
         };
-        let start = context[0].len(width);
         self.draft_at(target, start, &rows, anchor, drafts, emittable)
     }
 
