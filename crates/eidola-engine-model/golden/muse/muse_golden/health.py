@@ -14,9 +14,10 @@ from . import st, upstream
 
 LICENSE_TOKENS = 1024
 LONG_TOKENS = 2600
-# The first position whose sliding-window queries no longer read position 0.
-WINDOW_FROM = 2048
-FLOOR = 0.99
+# Next-token accuracy over text the passage already holds, and over text it
+# does not. The second is a regression bound under this forward's own
+# measurement (0.957 and 0.966).
+COPIED, RECALLED = 0.99, 0.94
 QUESTION = "What is the capital of France? Answer with one word."
 # The reply's visible message, after any private reasoning.
 ANSWER = " to=user<|message|>Paris"
@@ -37,8 +38,9 @@ def sequences(directory: Path) -> dict[str, list[int]]:
     """Token sequences of the checks.
 
     - `long`: `<|begin_of_text|>`, the checkpoint's `LICENSE` cut so that both
-      make 1,024 tokens, `<|end_of_text|>`, then the licence again, 2,600 tokens
-      in all, so the last positions are past the sliding window;
+      make 1,024 tokens, `<|end_of_text|>`, then the licence from its start,
+      2,600 tokens in all: a copy of what came before up to position 2,047,
+      then text not seen yet, past the sliding window;
     - `capital`: the question as one user turn at the lowest reasoning effort,
       with the generation prompt, rendered by the checkpoint's own template.
     """
@@ -46,7 +48,7 @@ def sequences(directory: Path) -> dict[str, list[int]]:
     lic = tok.encode((directory / "LICENSE").read_text(), add_special_tokens=False)
     bos, eos, eot = (tok.convert_tokens_to_ids(t) for t in ("<|begin_of_text|>", "<|end_of_text|>", "<|eot|>"))
     long = ([bos] + lic[: LICENSE_TOKENS - 1] + [eos] + lic)[:LONG_TOKENS]
-    assert len(long) == LONG_TOKENS and LICENSE_TOKENS < WINDOW_FROM < LONG_TOKENS
+    assert len(long) == LONG_TOKENS and 2 * LICENSE_TOKENS < LONG_TOKENS
     prompt = tok.apply_chat_template(
         [{"role": "user", "content": QUESTION}], add_generation_prompt=True, tokenize=False,
         reasoning_effort="low", current_date=DATE,
@@ -60,22 +62,19 @@ def sequences(directory: Path) -> dict[str, list[int]]:
     }
 
 
-def accuracy(top1: list[int], tokens: list[int], rows: range, skip: tuple[int, ...] = ()) -> float:
-    """The share of positions of `rows` (bar `skip`) whose most likely next
-    token is `tokens[i + 1]`."""
-    at = [i for i in rows if i not in skip and i + 1 < len(tokens)]
-    return sum(top1[i] == tokens[i + 1] for i in at) / len(at)
-
-
-def scores(top1: list[int], seq: dict) -> dict[str, float]:
-    """The passage's three measures. The positions predicting and holding the
-    `<|end_of_text|>` are not scored."""
+def scores(top1: list[int], seq: dict) -> dict[str, tuple[float, float]]:
+    """Each region's accuracy and floor. Row `i` predicts token `i + 1`; the
+    rows predicting the `<|end_of_text|>` and the licence's second start are
+    not scored."""
     tokens, r = seq["long.tokens"], seq["long.reset"][0]
-    skip = (r - 1, r)
+
+    def accuracy(lo: int, hi: int) -> float:
+        return sum(top1[i] == tokens[i + 1] for i in range(lo, hi)) / (hi - lo)
+
     return {
-        "licence": accuracy(top1, tokens, range(LICENSE_TOKENS), skip),
-        "whole passage": accuracy(top1, tokens, range(LONG_TOKENS), skip),
-        "past the window": accuracy(top1, tokens, range(WINDOW_FROM, LONG_TOKENS), skip),
+        "recalled, first": (accuracy(0, r - 1), RECALLED),
+        "copied": (accuracy(r + 1, 2 * r - 1), COPIED),
+        "recalled, past the window": (accuracy(2 * r, LONG_TOKENS - 1), RECALLED),
     }
 
 

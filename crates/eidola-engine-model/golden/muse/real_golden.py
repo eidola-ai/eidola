@@ -13,7 +13,7 @@ as one call:
   block's candidates, logits, scores and drafts.
 
 At full depth it prints the passage's next-token accuracies and exits non-zero
-when one is under the floor.
+when one is under its floor.
 """
 
 from __future__ import annotations
@@ -66,9 +66,9 @@ def main() -> int:
         out[f"stream.{i}"] = st.entry(s[-TAIL:].contiguous())
     ok = True
     if a.layers == LAYERS:
-        for name, acc in health.scores(top1, seq).items():
-            log(f"{name}: next-token accuracy {acc:.4f} (floor {health.FLOOR})")
-            ok &= acc >= health.FLOOR
+        for name, (acc, floor) in health.scores(top1, seq).items():
+            log(f"{name}: next-token accuracy {acc:.4f} (floor {floor})")
+            ok &= acc >= floor
         began = time.time()
         drafter = reference.load_drafter(a.drafter, model)
         taps = torch.cat([run["streams"][i] for i in drafter.d["target_layer_ids"]], dim=-1)
