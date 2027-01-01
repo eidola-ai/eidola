@@ -22089,12 +22089,12 @@ fn a_turn_reads_its_own_catalog_beside_a_proxied_lineage_that_keeps_one() {
     async fn proxied(core: &Arc<AppCore>, key: &str) -> u16 {
         let body = serde_json::json!({
             "model": MODEL,
-            "messages": [{"role": "user", "content": "hello"}],
+            "input": "hello",
             "prompt_cache_key": "s",
         })
         .to_string();
         let request = format!(
-            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+            "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
              Authorization: Bearer {key}\r\nContent-Type: application/json\r\n\
              Content-Length: {}\r\n\r\n{body}",
             body.len()

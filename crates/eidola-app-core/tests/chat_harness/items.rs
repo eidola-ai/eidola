@@ -117,7 +117,13 @@ pub fn as_chat(body: &Value, request: &items::Request) -> Value {
         chat["tools"] = tools.iter().map(items::Tool::to_chat).collect();
     }
     for member in [
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
         "seed",
+        "stop",
+        "tool_choice",
         "reasoning_effort",
         "cache_key",
         "cached_prefix",
@@ -280,6 +286,15 @@ pub async fn relay(
         while let Some(len) = event_len(&events, ended) {
             let event: Vec<u8> = events.drain(..len).collect();
             let out = answer.rewrite(&event);
+            write_chunk(to, &out).await?;
+        }
+        // Refunds held short of their event's blank line are passed on so too.
+        if String::from_utf8_lossy(&events)
+            .strip_prefix("data: ")
+            .and_then(|data| serde_json::from_str::<Value>(data).ok())
+            .is_some_and(|data| data.get("refunds").is_some())
+        {
+            let out = answer.rewrite(&std::mem::take(&mut events));
             write_chunk(to, &out).await?;
         }
         if ended {
@@ -652,9 +667,11 @@ impl Kind {
 
 fn encode(events: &[Value], boundary: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    for event in events {
+    for (i, event) in events.iter().enumerate() {
         out.extend_from_slice(format!("data: {event}").as_bytes());
-        out.extend_from_slice(boundary);
+        // Only the last is as unfinished as what it was written for.
+        let last = i + 1 == events.len() || !boundary.is_empty();
+        out.extend_from_slice(if last { boundary } else { b"\n\n" });
     }
     out
 }

@@ -13,7 +13,7 @@
 //!
 //! [`WholeAnswer::for_backend`] is the one choice, keyed on the backend kind:
 //! it says whether the request streams ([`WholeAnswer::streams`]) and how the
-//! answer is read ([`WholeAnswer::read`]).
+//! answer is read ([`WholeAnswer::read_by`]).
 //!
 //! The stream is read by [`read_events`], the reader a turn's streaming round
 //! reads with, under the envelope's ceiling (padding uncounted), and what is
@@ -74,6 +74,10 @@ pub(crate) struct Answer {
     /// The completion (or, for a non-2xx, the error document), read under the
     /// caller's ceiling.
     pub(crate) body: BoundedBody,
+    /// The answer itself, where the request asked for items. Only the proxy
+    /// passes it on as items.
+    #[cfg_attr(not(feature = "desktop"), expect(dead_code))]
+    pub(crate) items: Option<Box<crate::items_answer::ItemsAnswer>>,
 }
 
 /// An answer that did not arrive whole: a read that failed, a stream cut
@@ -107,7 +111,7 @@ impl WholeAnswer {
     ///
     /// A non-2xx is an error document on either transport and is read whole,
     /// as a blocking body: its refunds, when it carries them, are in it.
-    #[cfg(any(test, feature = "desktop"))]
+    #[cfg(test)]
     pub(crate) async fn read(
         self,
         response: crate::transport::Response,
@@ -199,6 +203,7 @@ impl WholeAnswer {
                         bytes: items_body(&answer, read.refund).to_string().into_bytes(),
                         over_ceiling: false,
                     },
+                    items: Some(Box::new(answer)),
                 }),
                 Err(error) => Err(Box::new(AnswerFailure {
                     error,
@@ -226,6 +231,7 @@ impl WholeAnswer {
                 bytes: body.to_string().into_bytes(),
                 over_ceiling: false,
             },
+            items: None,
         })
     }
 }
@@ -270,7 +276,7 @@ async fn read_body(
     silence: Option<std::time::Duration>,
 ) -> Result<Answer, Box<AnswerFailure>> {
     match peer_read::read_bounded_within(response, ceiling, silence).await {
-        Ok(body) => Ok(Answer { body }),
+        Ok(body) => Ok(Answer { body, items: None }),
         Err(failure) => Err(Box::new(AnswerFailure {
             error: failure.error,
             refund: peer_read::refund_in(&failure.partial),
@@ -666,11 +672,12 @@ impl AnswerHold {
 
     /// Count one delta; false once the deltas pass the ceiling, and from then
     /// on.
-    pub(crate) fn take(&mut self, delta: &Value) -> bool {
+    pub(crate) fn take(&mut self, delta: &impl serde::Serialize) -> bool {
         if self.past_ceiling {
             return false;
         }
-        self.held = self.held.saturating_add(delta.to_string().len());
+        let text = serde_json::to_string(delta).expect("a delta serializes");
+        self.held = self.held.saturating_add(text.len());
         self.past_ceiling = self.held > self.ceiling;
         !self.past_ceiling
     }

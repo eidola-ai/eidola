@@ -41,7 +41,7 @@ class Upstream(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         assert self.path == "/v1/chat/completions"
         assert body["stream"] and body["model"] == "fixture"
-        tools = {t["function"]["name"] for t in body.get("tools", [])}
+        tools = {t["function"]["name"] for t in body.get("tools") or []}
         seen = any(m["role"] == "tool" and MARKER in str(m["content"])
                    for m in body["messages"])
         if seen:
@@ -72,6 +72,7 @@ class Relay(BaseHTTPRequestHandler):
     def forward(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         if body:
+            assert self.path == "/v1/responses", self.path
             self.server.asked.append(json.loads(body))
         proxy = http.client.HTTPConnection("127.0.0.1", self.server.proxy_port, timeout=60)
         headers = {name: self.headers[name] for name in ("Authorization", "Content-Type")
@@ -130,12 +131,11 @@ def main():
                 assert upstream.completed.is_set(), "model did not receive the read tool result"
                 assert "Fixture complete." in result.stdout, result.stdout
                 turns = [body for body in relay.asked
-                         if any(t["function"]["name"] == "read" for t in body.get("tools", []))]
+                         if any(t.get("name") == "read" for t in body.get("tools", []))]
                 keys = {body.get("prompt_cache_key") for body in turns}
                 assert len(turns) >= 2 and len(keys) == 1 and all(keys), \
                     f"one session, one cache key: {keys}"
-                ceilings = {body.get("max_tokens", body.get("max_completion_tokens"))
-                            for body in turns}
+                ceilings = {body.get("max_output_tokens") for body in turns}
                 assert ceilings == {OUTPUT}, f"the model's own output limit: {ceilings}"
             finally:
                 owner.terminate()

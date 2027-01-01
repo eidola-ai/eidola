@@ -17,7 +17,7 @@
 //! - **the caller's `prompt_cache_key`**, digested, or nothing when it sent
 //!   none and its key permits keying such requests
 //!   (`crate::proxy::ProxyCaller::auto_prompt_cache`);
-//! - **the head of its prompt**: its `tools` and its first message. A cache
+//! - **the head of its prompt**: its `tools` and its first item. A cache
 //!   is reused only over a true prefix, and two prompts that differ there
 //!   share almost nothing an engine could reuse, so splitting them costs no
 //!   reuse — and it keeps a caller that sends one cache key for everything
@@ -42,6 +42,17 @@
 //! lineage is the tool's choice and may interleave conversations that share a
 //! head (a coding agent's parallel sessions, its subagents), each of whose
 //! last requests the engine holds under the one key.
+//!
+//! An anchor also keeps the **token lengths** of its prompt's and its answer's
+//! items ([`eidola_common::items::TokenLengths`]), which an engine gives with an
+//! answer whose text alone does not encode to the tokens it generated. No API a
+//! tool speaks has a place for them, so they are put back here where the tool
+//! sends the same items again ([`ProxyCacheStore::restore`]): the model is then
+//! shown its answer as it wrote it, and the request may declare a prefix that
+//! reaches past it. So are a call's `arguments`, which a tool that reads them
+//! may send back as the same JSON spaced its own way: the anchor keeps the
+//! model's own text of them. Both live as long as the anchor does, and all of
+//! them together are bounded ([`MAX_KEPT_GENERATED`]).
 
 #![cfg_attr(not(feature = "desktop"), allow(dead_code))]
 
@@ -52,10 +63,12 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use eidola_common::engine_protocol::{CACHE_KEY_BYTES, CachedPrefix};
+use eidola_common::items::{Item, TokenLengths};
 
 use crate::prefix_cache::{
     CacheKey, CacheScope, Claim, ClaimOutcome, KeyIdentity, ResumePoint, StoredKeyAge, decide, mint,
 };
+use crate::turn_items::{set_incomplete, set_tokens};
 
 /// The most lineages the store holds at once, across every proxy key.
 pub(crate) const MAX_LINEAGES: usize = 512;
@@ -65,6 +78,10 @@ pub(crate) const MAX_LINEAGES_PER_KEY: usize = 128;
 
 /// The most anchors one lineage keeps.
 pub(crate) const MAX_ANCHORS: usize = 8;
+
+/// The most bytes of token lengths and arguments the store keeps, across every
+/// lineage: lengths are about a byte for each token of an answer that has any.
+pub(crate) const MAX_KEPT_GENERATED: usize = 16 << 20;
 
 /// The scope a proxied request's prefix-cache key belongs to. See the module
 /// documentation for why each member is here.
@@ -79,7 +96,7 @@ pub(crate) struct ProxyLineage {
     /// [`caller_key_digest`] of the caller's `prompt_cache_key`; `None` for
     /// a request that sent none.
     pub caller_key: Option<[u8; 32]>,
-    /// [`head_digest`] of the request's `tools` and first message.
+    /// [`head_digest`] of the request's `tools` and first item.
     pub head: [u8; 32],
 }
 
@@ -106,7 +123,7 @@ impl ProxyLineage {
         model: &str,
         prompt_cache_key: Option<&str>,
         tools: &[Value],
-        messages: &[Value],
+        first: Option<&Value>,
     ) -> Option<Self> {
         let caller_key = prompt_cache_key.filter(|k| !k.is_empty());
         if caller_key.is_none() && !auto_prompt_cache {
@@ -117,7 +134,7 @@ impl ProxyLineage {
             backend_id: backend_id.to_string(),
             model: model.to_string(),
             caller_key: caller_key.map(caller_key_digest),
-            head: head_digest(tools, messages),
+            head: head_digest(tools, first),
         })
     }
 }
@@ -134,20 +151,114 @@ pub(crate) fn caller_key_digest(key: &str) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// The head of a request's prompt: its `tools` and its first message, each in
-/// its JSON serialization, domain-separated and length-prefixed. A request
-/// with no messages has a head of its tools alone.
-pub(crate) fn head_digest(tools: &[Value], messages: &[Value]) -> [u8; 32] {
+/// The head of a request's prompt: its `tools` and its `first` item, each in
+/// its JSON serialization, domain-separated and length-prefixed.
+pub(crate) fn head_digest(tools: &[Value], first: Option<&Value>) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(b"eidola/proxy/lineage-head/v1");
     h.update((tools.len() as u64).to_be_bytes());
-    for part in tools.iter().chain(messages.first()) {
+    for part in tools.iter().chain(first) {
         let bytes = serde_json::to_vec(part).expect("a JSON value serializes");
         h.update((bytes.len() as u64).to_be_bytes());
         h.update(&bytes);
     }
     h.finalize().into()
+}
+
+/// One request a lineage may declare a prefix from, and its items as they were
+/// generated.
+pub(crate) struct Anchor {
+    pub point: ResumePoint,
+    pub generated: Generated,
+}
+
+/// What a caller does not send back of a conversation's items as it was
+/// generated, and what the conversation is known by without it.
+pub(crate) struct Generated {
+    /// The digests of the prompt's items and of those and the answer's, as a
+    /// caller sends them ([`bare_digests`]), each with how many they are.
+    conversations: [(usize, [u8; 32]); 2],
+    /// The token lengths of each item that has any, by its index.
+    lengths: Vec<(usize, TokenLengths)>,
+    /// The `arguments` of each call that a caller may write otherwise, by its
+    /// index.
+    arguments: Vec<(usize, String)>,
+}
+
+impl Generated {
+    /// Of the items `input` and its `answer`.
+    pub(crate) fn of(input: &[Item], answer: &[Item]) -> Self {
+        let all: Vec<Item> = input.iter().chain(answer).cloned().collect();
+        let digests = bare_digests(&all);
+        let items = || all.iter().enumerate();
+        Self {
+            conversations: [input.len(), all.len()].map(|n| (n, digests[n])),
+            lengths: items()
+                .filter_map(|(i, item)| Some((i, item.tokens()?.clone())))
+                .collect(),
+            arguments: items()
+                .filter_map(|(i, item)| match item {
+                    Item::FunctionCall { arguments, .. }
+                        if compact(arguments).is_some_and(|text| text != *arguments) =>
+                    {
+                        Some((i, arguments.clone()))
+                    }
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        let lengths = self.lengths.iter().map(|(_, t)| t.as_str().len());
+        let arguments = self.arguments.iter().map(|(_, text)| text.len());
+        lengths.chain(arguments).sum()
+    }
+
+    /// Write the first `items` of this conversation into `input` as they were
+    /// generated.
+    fn put_back(&self, items: usize, input: &mut [Item]) {
+        for (i, tokens) in self.lengths.iter().filter(|(i, _)| *i < items) {
+            set_tokens(&mut input[*i], Some(tokens.clone()));
+        }
+        for (i, text) in self.arguments.iter().filter(|(i, _)| *i < items) {
+            if let Item::FunctionCall { arguments, .. } = &mut input[*i] {
+                arguments.clone_from(text);
+            }
+        }
+    }
+}
+
+/// The JSON `arguments` are, written without spaces; `None` where they are no
+/// JSON.
+fn compact(arguments: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(arguments).ok()?;
+    Some(value.to_string())
+}
+
+/// The digest of each run of `items` from the first, from none of them to all,
+/// without what a caller does not give back as it was: token lengths, whether
+/// the last was cut off, and how a call's arguments are spaced.
+fn bare_digests(items: &[Item]) -> Vec<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut digests = vec![[0u8; 32]];
+    for item in items {
+        let mut item = item.clone();
+        set_tokens(&mut item, None);
+        set_incomplete(std::slice::from_mut(&mut item), false);
+        if let Item::FunctionCall { arguments, .. } = &mut item
+            && let Some(text) = compact(arguments)
+        {
+            *arguments = text;
+        }
+        let mut h = Sha256::new();
+        h.update(b"eidola/proxy/conversation/v1");
+        h.update(digests[digests.len() - 1]);
+        h.update(serde_json::to_vec(&item).expect("an item serializes"));
+        digests.push(h.finalize().into());
+    }
+    digests
 }
 
 /// One lineage's key and what it may declare.
@@ -157,7 +268,7 @@ struct Entry {
     identity: KeyIdentity,
     policy: crate::prefix_cache::PromptCachePolicy,
     /// Most recent first.
-    anchors: VecDeque<ResumePoint>,
+    anchors: VecDeque<Anchor>,
 }
 
 impl Entry {
@@ -303,23 +414,54 @@ impl ProxyCacheStore {
             .is_some_and(|entry| entry.identity == identity && entry.holds(key_model, scope, at))
     }
 
-    /// The cached prefix a request of `lineage` over `settings`, `tools` and
-    /// `messages` may declare, or `None`: the lineage's key must still hold at `now`
-    /// (the caller's clock, advanced by its client's send margin), and
-    /// the request must begin with exactly one of its anchors' prompts
-    /// ([`crate::prefix_cache::declaration`]). Of several that it begins
-    /// with, the one that declares the most.
-    #[allow(clippy::too_many_arguments)]
+    /// Put back what was generated of the items `input` begins with, where
+    /// `lineage` keeps it ([`Generated`]): of the longest conversation of its anchors that
+    /// `input` repeats, while its key holds at `now` for the same weights.
+    pub(crate) fn restore(
+        &self,
+        lineage: &ProxyLineage,
+        key_model: &str,
+        scope: &CacheScope,
+        now: i64,
+        input: &mut [Item],
+    ) {
+        let state = self.state();
+        let Some(entry) = state
+            .entries
+            .get(lineage)
+            .filter(|entry| entry.holds(key_model, scope, now))
+            .filter(|entry| entry.anchors.iter().any(|a| a.generated.bytes() > 0))
+        else {
+            return;
+        };
+        let sent = bare_digests(input);
+        let repeated = entry
+            .anchors
+            .iter()
+            .flat_map(|anchor| {
+                let generated = &anchor.generated;
+                generated.conversations.iter().map(move |c| (c, generated))
+            })
+            .filter(|((n, digest), _)| sent.get(*n) == Some(digest))
+            .max_by_key(|((n, _), _)| *n);
+        if let Some(((n, _), generated)) = repeated {
+            generated.put_back(*n, input);
+        }
+    }
+
+    /// The cached prefix a request of `lineage` may declare, or `None`: the
+    /// lineage's key must still hold at `now` (the caller's clock, advanced by
+    /// its client's send margin), and `declare` say what the request can claim
+    /// of one of its anchors ([`crate::prefix_cache::declaration`],
+    /// [`crate::prefix_cache::items_declaration`]). Of several, the one that
+    /// declares the most.
     pub(crate) fn declaration(
         &self,
         lineage: &ProxyLineage,
         key_model: &str,
         scope: &CacheScope,
         now: i64,
-        settings: crate::prefix_cache::PromptSettings<'_>,
-        tools: &[Value],
-        messages: &[Value],
-        context_length: u64,
+        declare: impl Fn(&ResumePoint) -> Option<CachedPrefix>,
     ) -> Option<CachedPrefix> {
         let state = self.state();
         let entry = state
@@ -329,21 +471,22 @@ impl ProxyCacheStore {
         entry
             .anchors
             .iter()
-            .filter_map(|point| {
-                crate::prefix_cache::declaration(point, settings, tools, messages, context_length)
-            })
+            .filter_map(|anchor| declare(&anchor.point))
             .max_by_key(|prefix| prefix.cached_tokens)
     }
 
-    /// Keep `point` as one of `lineage`'s anchors, **against the key that
+    /// Keep `anchor` as one of `lineage`'s anchors, **against the key that
     /// carried the request it describes**: a no-op when `identity` is no
     /// longer the lineage's key. The most recent first; an anchor with the
     /// same prompt is replaced, and the oldest past [`MAX_ANCHORS`] dropped.
+    /// Anchors that keep anything as it was generated are dropped, the least
+    /// recently used lineage's first, while the store keeps more than
+    /// [`MAX_KEPT_GENERATED`] of it.
     pub(crate) fn note_answered(
         &self,
         lineage: &ProxyLineage,
         identity: KeyIdentity,
-        point: ResumePoint,
+        anchor: Anchor,
     ) {
         let mut state = self.state();
         let Some(entry) = state
@@ -355,9 +498,10 @@ impl ProxyCacheStore {
         };
         entry
             .anchors
-            .retain(|kept| kept.prompt_digest != point.prompt_digest);
-        entry.anchors.push_front(point);
+            .retain(|kept| kept.point.prompt_digest != anchor.point.prompt_digest);
+        entry.anchors.push_front(anchor);
         entry.anchors.truncate(MAX_ANCHORS);
+        bound_generated(&mut state.entries, MAX_KEPT_GENERATED);
     }
 
     /// Forget every anchor of `lineage`: the engine refused a declaration
@@ -381,6 +525,31 @@ impl ProxyCacheStore {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn len(&self) -> usize {
         self.state().entries.len()
+    }
+}
+
+/// Drop anchors that keep [`Generated`] bytes until the store's are at most `limit`:
+/// the least recently used lineage's first, its oldest first.
+fn bound_generated(entries: &mut HashMap<ProxyLineage, Entry>, limit: usize) {
+    let bytes =
+        |entry: &Entry| -> usize { entry.anchors.iter().map(|a| a.generated.bytes()).sum() };
+    let mut kept: usize = entries.values().map(bytes).sum();
+    while kept > limit {
+        let Some(entry) = entries
+            .values_mut()
+            .filter(|entry| bytes(entry) > 0)
+            .min_by_key(|entry| entry.age.last_used_at)
+        else {
+            return;
+        };
+        if let Some(oldest) = entry
+            .anchors
+            .iter()
+            .rposition(|anchor| anchor.generated.bytes() > 0)
+            && let Some(dropped) = entry.anchors.remove(oldest)
+        {
+            kept -= dropped.generated.bytes();
+        }
     }
 }
 
@@ -435,8 +604,16 @@ mod tests {
     }
 
     fn lineage(key: Option<&str>, first: &str) -> ProxyLineage {
-        ProxyLineage::of("k", true, "eidola", "m", key, &[], &[msg("system", first)])
-            .expect("keyed")
+        ProxyLineage::of(
+            "k",
+            true,
+            "eidola",
+            "m",
+            key,
+            &[],
+            Some(&msg("system", first)),
+        )
+        .expect("keyed")
     }
 
     fn claimed(claim: Option<ClaimOutcome>) -> (String, KeyIdentity) {
@@ -446,13 +623,154 @@ mod tests {
         }
     }
 
+    fn anchor(point: ResumePoint) -> Anchor {
+        Anchor {
+            point,
+            generated: Generated::of(&[], &[]),
+        }
+    }
+
+    /// What `messages` may declare of a prompt they extend.
+    fn extends(messages: &[Value]) -> impl Fn(&ResumePoint) -> Option<CachedPrefix> {
+        |point| crate::prefix_cache::declaration(point, PromptSettings::default(), &[], messages, 0)
+    }
+
+    /// A model's message of `lengths`, and the same as a caller sends it back.
+    fn answered(text: &str, lengths: &[usize]) -> Item {
+        let mut item = crate::turn_items::message(eidola_common::items::Role::Assistant, text);
+        set_tokens(
+            &mut item,
+            TokenLengths::from_lengths(lengths.iter().copied()),
+        );
+        item
+    }
+
+    #[test]
+    fn token_lengths_are_put_back_on_the_items_they_were_given_with() {
+        use eidola_common::items::Role;
+        let store = ProxyCacheStore::default();
+        let l = lineage(None, "s");
+        let (_, id) = claimed(store.claim(&l, "w", &scope(), store.epoch(), None, 1_000));
+        let ask = crate::turn_items::message(Role::User, "q");
+        let given = answered("one", &[1, 2]);
+        assert!(given.tokens().is_some());
+        let keep = |input: &[Item], answer: &[Item]| {
+            let Anchor { point, .. } = anchor(ResumePoint {
+                prompt_digest: [input.len() as u8; 32],
+                message_count: 1,
+                prompt_tokens: 1_000,
+                answer: None,
+            });
+            let generated = Generated::of(input, answer);
+            store.note_answered(&l, id, Anchor { point, generated });
+        };
+        keep(std::slice::from_ref(&ask), std::slice::from_ref(&given));
+        let bare = answered("one", &[]);
+        assert!(bare.tokens().is_none());
+        let sent = |last: &Item| vec![ask.clone(), last.clone(), ask.clone()];
+
+        let restored = |mut input: Vec<Item>, now: i64, weights: &str| {
+            store.restore(&l, weights, &scope(), now, &mut input);
+            input
+        };
+        assert_eq!(restored(sent(&bare), 1_001, "w"), sent(&given));
+        // Another text, other weights, and a key past its window.
+        let other = answered("two", &[]);
+        assert_eq!(restored(sent(&other), 1_001, "w"), sent(&other));
+        assert_eq!(restored(sent(&bare), 1_001, "w2"), sent(&bare));
+        let late = 1_000 + POLICY.idle_ttl_ms;
+        assert_eq!(restored(sent(&bare), late, "w"), sent(&bare));
+        // The longest conversation repeated is the one whose lengths are put
+        // back, and the whole of it.
+        let second = answered("two", &[3]);
+        keep(&sent(&given), std::slice::from_ref(&second));
+        let mut longer = sent(&bare);
+        longer.push(other);
+        let mut whole = sent(&given);
+        whole.push(second);
+        assert_eq!(restored(longer, 1_001, "w"), whole);
+    }
+
+    /// A call a tool sends back as the same JSON written another way is the
+    /// model's own; one that says anything else is the tool's.
+    #[test]
+    fn a_calls_arguments_are_put_back_as_the_model_wrote_them() {
+        let store = ProxyCacheStore::default();
+        let l = lineage(None, "s");
+        let (_, id) = claimed(store.claim(&l, "w", &scope(), store.epoch(), None, 1_000));
+        let call = |arguments: &str| -> Vec<Item> {
+            serde_json::from_value(serde_json::json!([
+                {"type": "function_call", "call_id": "c", "name": "n", "arguments": arguments}
+            ]))
+            .unwrap()
+        };
+        let restored = |arguments: &str| {
+            let mut input = call(arguments);
+            store.restore(&l, "w", &scope(), 1_001, &mut input);
+            input
+        };
+        let wrote = r#"{"path": "a.txt", "lines": [1, 2]}"#;
+        let point = ResumePoint {
+            prompt_digest: [0; 32],
+            message_count: 0,
+            prompt_tokens: 1_000,
+            answer: None,
+        };
+        let generated = Generated::of(&[], &call(wrote));
+        store.note_answered(&l, id, Anchor { point, generated });
+        for same in [wrote, r#"{"path":"a.txt","lines":[1,2]}"#] {
+            assert_eq!(restored(same), call(wrote));
+        }
+        for other in [r#"{"path":"b.txt","lines":[1,2]}"#, r#"{"path": "a.txt""#] {
+            assert_eq!(restored(other), call(other));
+        }
+    }
+
+    /// The store's token lengths are bounded together, the least recently used
+    /// lineage's dropped first.
+    #[test]
+    fn kept_token_lengths_are_bounded() {
+        let store = ProxyCacheStore::default();
+        for (i, name) in ["a", "b"].into_iter().enumerate() {
+            let l = lineage(Some(name), "s");
+            let (_, id) =
+                claimed(store.claim(&l, "w", &scope(), store.epoch(), None, 1_000 + i as i64));
+            let mut anchor = anchor(ResumePoint {
+                prompt_digest: [0; 32],
+                message_count: 1,
+                prompt_tokens: 1_000,
+                answer: None,
+            });
+            anchor.generated = Generated::of(&[], &[answered("four", &[1, 1, 1, 1])]);
+            store.note_answered(&l, id, anchor);
+        }
+        let mut state = store.state();
+        let kept = |state: &State, name: &str| {
+            state.entries[&lineage(Some(name), "s")]
+                .anchors
+                .iter()
+                .map(|a| a.generated.bytes())
+                .sum::<usize>()
+        };
+        let each = kept(&state, "a");
+        assert!(each > 0);
+        bound_generated(&mut state.entries, 2 * each);
+        assert_eq!((kept(&state, "a"), kept(&state, "b")), (each, each));
+        bound_generated(&mut state.entries, 2 * each - 1);
+        assert_eq!((kept(&state, "a"), kept(&state, "b")), (0, each));
+    }
+
     #[test]
     fn a_request_without_a_cache_key_is_keyed_only_where_its_proxy_key_says() {
         let messages = [msg("system", "s")];
-        assert!(ProxyLineage::of("k", false, "eidola", "m", None, &[], &messages).is_none());
-        assert!(ProxyLineage::of("k", false, "eidola", "m", Some(""), &[], &messages).is_none());
-        assert!(ProxyLineage::of("k", false, "eidola", "m", Some("c"), &[], &messages).is_some());
-        assert!(ProxyLineage::of("k", true, "eidola", "m", None, &[], &messages).is_some());
+        assert!(ProxyLineage::of("k", false, "eidola", "m", None, &[], messages.first()).is_none());
+        assert!(
+            ProxyLineage::of("k", false, "eidola", "m", Some(""), &[], messages.first()).is_none()
+        );
+        assert!(
+            ProxyLineage::of("k", false, "eidola", "m", Some("c"), &[], messages.first()).is_some()
+        );
+        assert!(ProxyLineage::of("k", true, "eidola", "m", None, &[], messages.first()).is_some());
     }
 
     #[test]
@@ -465,19 +783,7 @@ mod tests {
         let mut other_key = base.clone();
         other_key.proxy_key_id = "k2".into();
         assert_ne!(base, other_key, "another proxy key");
-        // What follows the first message is not the head.
-        let longer = ProxyLineage::of(
-            "k",
-            true,
-            "eidola",
-            "m",
-            Some("c"),
-            &[],
-            &[msg("system", "s"), msg("user", "u")],
-        )
-        .unwrap();
-        assert_eq!(base, longer);
-        // Tools are.
+        // Its tools are of the head.
         let tooled = ProxyLineage::of(
             "k",
             true,
@@ -485,7 +791,7 @@ mod tests {
             "m",
             Some("c"),
             &[serde_json::json!({"type": "function"})],
-            &[msg("system", "s")],
+            Some(&msg("system", "s")),
         )
         .unwrap();
         assert_ne!(base, tooled);
@@ -604,7 +910,7 @@ mod tests {
             store.note_answered(
                 &l,
                 id,
-                ResumePoint {
+                anchor(ResumePoint {
                     prompt_digest: prompt_digest(
                         crate::turn_items::Wire::Chat,
                         PromptSettings::default(),
@@ -614,7 +920,7 @@ mod tests {
                     message_count: messages.len() as i64,
                     prompt_tokens: tokens,
                     answer: None,
-                },
+                }),
             );
         }
         let extend = |base: &Vec<Value>| {
@@ -624,42 +930,15 @@ mod tests {
             next
         };
         let first = store
-            .declaration(
-                &l,
-                "w",
-                &scope(),
-                1_001,
-                PromptSettings::default(),
-                &[],
-                &extend(&one),
-                0,
-            )
+            .declaration(&l, "w", &scope(), 1_001, extends(&extend(&one)))
             .expect("the first session's anchor");
         let second = store
-            .declaration(
-                &l,
-                "w",
-                &scope(),
-                1_001,
-                PromptSettings::default(),
-                &[],
-                &extend(&two),
-                0,
-            )
+            .declaration(&l, "w", &scope(), 1_001, extends(&extend(&two)))
             .expect("the second session's anchor");
         assert!(second.cached_tokens > first.cached_tokens);
         assert!(
             store
-                .declaration(
-                    &l,
-                    "w",
-                    &scope(),
-                    1_001,
-                    PromptSettings::default(),
-                    &[],
-                    &[msg("system", "s")],
-                    0
-                )
+                .declaration(&l, "w", &scope(), 1_001, extends(&[msg("system", "s")]))
                 .is_none(),
             "a prompt extending no anchor declares nothing"
         );
@@ -671,26 +950,14 @@ mod tests {
                     "w",
                     &scope(),
                     1_000 + POLICY.idle_ttl_ms,
-                    PromptSettings::default(),
-                    &[],
-                    &extend(&one),
-                    0
+                    extends(&extend(&one))
                 )
                 .is_none()
         );
         store.forget_anchors(&l);
         assert!(
             store
-                .declaration(
-                    &l,
-                    "w",
-                    &scope(),
-                    1_001,
-                    PromptSettings::default(),
-                    &[],
-                    &extend(&one),
-                    0
-                )
+                .declaration(&l, "w", &scope(), 1_001, extends(&extend(&one)))
                 .is_none()
         );
     }
@@ -703,48 +970,32 @@ mod tests {
         let late = 1_000 + POLICY.idle_ttl_ms;
         let (_, new) = claimed(store.claim(&l, "w", &scope(), store.epoch(), None, late));
         let messages = vec![msg("system", "s"), msg("user", "u")];
-        let point = ResumePoint {
-            prompt_digest: prompt_digest(
-                crate::turn_items::Wire::Chat,
-                PromptSettings::default(),
-                &[],
-                &messages,
-            ),
-            message_count: 2,
-            prompt_tokens: 1_000,
-            answer: None,
+        let point = || {
+            anchor(ResumePoint {
+                prompt_digest: prompt_digest(
+                    crate::turn_items::Wire::Chat,
+                    PromptSettings::default(),
+                    &[],
+                    &messages,
+                ),
+                message_count: 2,
+                prompt_tokens: 1_000,
+                answer: None,
+            })
         };
-        store.note_answered(&l, old, point.clone());
+        store.note_answered(&l, old, point());
         let mut next = messages.clone();
         next.push(msg("user", "more"));
         assert!(
             store
-                .declaration(
-                    &l,
-                    "w",
-                    &scope(),
-                    late + 1,
-                    PromptSettings::default(),
-                    &[],
-                    &next,
-                    0
-                )
+                .declaration(&l, "w", &scope(), late + 1, extends(&next))
                 .is_none(),
             "an answer under the retired key is no anchor for its successor"
         );
-        store.note_answered(&l, new, point);
+        store.note_answered(&l, new, point());
         assert!(
             store
-                .declaration(
-                    &l,
-                    "w",
-                    &scope(),
-                    late + 1,
-                    PromptSettings::default(),
-                    &[],
-                    &next,
-                    0
-                )
+                .declaration(&l, "w", &scope(), late + 1, extends(&next))
                 .is_some()
         );
     }
@@ -761,7 +1012,7 @@ mod tests {
             store.note_answered(
                 &l,
                 id,
-                ResumePoint {
+                anchor(ResumePoint {
                     prompt_digest: prompt_digest(
                         crate::turn_items::Wire::Chat,
                         PromptSettings::default(),
@@ -771,23 +1022,14 @@ mod tests {
                     message_count: 2,
                     prompt_tokens: 1_000,
                     answer: None,
-                },
+                }),
             );
         }
         let declares = |messages: &Vec<Value>| {
             let mut next = messages.clone();
             next.push(msg("user", "more"));
             store
-                .declaration(
-                    &l,
-                    "w",
-                    &scope(),
-                    1_001,
-                    PromptSettings::default(),
-                    &[],
-                    &next,
-                    0,
-                )
+                .declaration(&l, "w", &scope(), 1_001, extends(&next))
                 .is_some()
         };
         assert!(!declares(&sessions[0]), "the oldest was dropped");
@@ -820,7 +1062,7 @@ mod tests {
                     "m",
                     Some(&format!("c{i}")),
                     &[],
-                    &[msg("system", "s")],
+                    Some(&msg("system", "s")),
                 )
                 .unwrap();
                 // The clock only moves forward: an entry last used "later"

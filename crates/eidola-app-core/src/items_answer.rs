@@ -3,6 +3,7 @@
 
 use eidola_common::items::events::{Event, IncompleteReason, StartedItem, Status, Usage};
 use eidola_common::items::{Content, Item, Role};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::error::AppError;
@@ -71,6 +72,11 @@ fn unusable(what: &str) -> AppError {
     }
 }
 
+/// An event of an answer's stream.
+pub(crate) fn parse(json: &Value) -> Result<Event, AppError> {
+    Event::deserialize(json).map_err(|_| unusable("it holds an event this app does not know"))
+}
+
 /// The weights a model reference names: `tag@sha256:<hex>`, `sha256:<hex>`, or
 /// the bare hash a node goes by.
 fn weights(model: &str) -> Option<&str> {
@@ -123,6 +129,22 @@ impl Reader {
         self.failure.take()
     }
 
+    /// [`Self::new`], for an answer passed on exactly as the model wrote it:
+    /// no first line is held back or judged.
+    #[cfg(feature = "desktop")]
+    pub(crate) fn verbatim(begun: &[Item], asked: &str, ceiling: usize) -> Self {
+        Self {
+            header: LeadingHeaderFilter::passing(),
+            ..Self::new(begun, asked, ceiling)
+        }
+    }
+
+    /// What has been read so far.
+    #[cfg(feature = "desktop")]
+    pub(crate) fn items(&self) -> &[Item] {
+        &self.items
+    }
+
     /// Whether the answer's text passed the ceiling.
     pub(crate) fn past_ceiling(&self) -> bool {
         self.hold.past_ceiling()
@@ -136,17 +158,17 @@ impl Reader {
         }
         // The API's error object, which ends the answer unfinished.
         json.get("type")?;
-        let read = match serde_json::from_value::<Event>(json.clone()) {
-            Ok(event) => self.take(event, json),
-            Err(_) => Err(unusable("it holds an event this app does not know")),
-        };
-        read.unwrap_or_else(|e| {
-            self.failure = Some(e);
-            None
-        })
+        parse(json)
+            .and_then(|event| self.take(event))
+            .unwrap_or_else(|e| {
+                self.failure = Some(e);
+                None
+            })
     }
 
-    fn take(&mut self, event: Event, json: &Value) -> Result<Option<Shown>, AppError> {
+    /// Take in the answer's next event; what of it the caller is shown. An
+    /// error ends the answer.
+    pub(crate) fn take(&mut self, event: Event) -> Result<Option<Shown>, AppError> {
         let order = || unusable("its events are out of order");
         match event {
             Event::Created { model, .. } => {
@@ -163,9 +185,7 @@ impl Reader {
                 if self.stage != Stage::Between || index != self.next {
                     return Err(order());
                 }
-                if let Some(started) = json.get("item")
-                    && !self.hold.take(started)
-                {
+                if !self.hold.take(&item) {
                     return Ok(None);
                 }
                 let next = self.next.checked_add(1).ok_or_else(order)?;
@@ -178,9 +198,7 @@ impl Reader {
                 if self.stage != Stage::Within || !self.is_last(index) {
                     return Err(order());
                 }
-                if let Some(text) = json.get("delta")
-                    && !self.hold.take(text)
-                {
+                if !self.hold.take(&delta) {
                     return Ok(None);
                 }
                 Ok(match self.items.last_mut() {

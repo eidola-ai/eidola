@@ -77,7 +77,7 @@ pub(crate) const MAX_RESPONSE_BYTES: usize = 8 << 20;
 /// longest output a catalog model declares with a kilobyte of event around
 /// every token. A stream past it is not one an answer comes out of. Both
 /// readers of an Eidola stream hold to it: the blocking read that assembles
-/// one ([`crate::whole_answer::WholeAnswer::read`]) and a turn's streaming
+/// one ([`crate::whole_answer::WholeAnswer::read_by`]) and a turn's streaming
 /// round.
 pub(crate) const MAX_ASSEMBLED_STREAM_BYTES: usize = 64 << 20;
 

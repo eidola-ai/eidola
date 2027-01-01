@@ -352,10 +352,9 @@ impl Inner {
             base_url,
             wire_model,
             sha256,
-            // Items are asked of Eidola's engines alone, and by the app's own
-            // requests: the proxy passes its callers' chat completions on.
-            wire: match (kind, opening.by) {
-                (backends::BackendKind::Eidola, Requester::App) => self.wire(),
+            // Items are asked of Eidola's engines alone.
+            wire: match kind {
+                backends::BackendKind::Eidola => self.wire(),
                 _ => Wire::Chat,
             },
             upstream,

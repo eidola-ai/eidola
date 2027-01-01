@@ -199,13 +199,13 @@ fn feed_url(shim: &tinfoil_shim_mock::RunningShim) -> String {
     format!("https://127.0.0.1:{}", shim.local_addr.port())
 }
 
-/// The Record's transport for every chat completion it holds.
+/// The Record's transport for every answer asked for.
 fn completion_transports(core: &AppCore) -> Vec<Option<String>> {
     let mut rows = core
         .runtime()
         .block_on(core.list_requests(1000, 0))
         .expect("requests");
-    rows.retain(|r| r.path == "/v1/chat/completions");
+    rows.retain(|r| ["/v1/chat/completions", "/v1/responses"].contains(&r.path.as_str()));
     rows.reverse();
     rows.into_iter().map(|r| r.transport).collect()
 }
@@ -857,17 +857,16 @@ fn a_proxied_turn_goes_over_tor() {
         let t = tor_core(MockConfig::default());
         t.block_on(t.core.set_proxy_backend_exposed("eidola".into(), true))
             .expect("expose eidola");
-        let request =
-            eidola_app_core::proxy::route::ProxyChatRequest::from_json(&serde_json::json!({
-                "model": MODEL,
-                "messages": [{"role": "user", "content": "How do tides work?"}],
-            }))
-            .expect("a request");
+        let request = eidola_app_core::proxy::route::ProxyRequest::from_json(&serde_json::json!({
+            "model": MODEL,
+            "input": "How do tides work?",
+        }))
+        .expect("a request");
         let groups = t.groups_during(|| {
             let dials = t.dials_during(|| {
                 t.block_on(
                     t.core
-                        .proxy_chat(request, t.core.proxy_work().admit().expect("admitted")),
+                        .proxy_respond(request, t.core.proxy_work().admit().expect("admitted")),
                 )
                 .expect("a proxied turn");
             });
@@ -1640,14 +1639,14 @@ fn backends_that_resolve_direct_construct_no_tor() {
 fn proxied(
     core: &AppCore,
     model: &str,
-) -> Result<eidola_app_core::proxy::route::ProxyChatResponse, AppError> {
-    let request = eidola_app_core::proxy::route::ProxyChatRequest::from_json(&serde_json::json!({
+) -> Result<eidola_app_core::proxy::route::ProxyResponse, AppError> {
+    let request = eidola_app_core::proxy::route::ProxyRequest::from_json(&serde_json::json!({
         "model": model,
-        "messages": [{"role": "user", "content": "How do tides work?"}],
+        "input": "How do tides work?",
     }))
     .expect("a request");
     core.runtime()
-        .block_on(core.proxy_chat(request, core.proxy_work().admit().expect("admitted")))
+        .block_on(core.proxy_respond(request, core.proxy_work().admit().expect("admitted")))
 }
 
 /// Expose backend `id` to the proxy.

@@ -791,6 +791,22 @@ proptest! {
     }
 }
 
+/// Which formats take a later system message is what their rules say.
+#[test]
+fn a_later_system_message_is_refused_by_the_formats_that_say_so() {
+    let say = |role| json!({"type": "message", "role": role, "content": "x"});
+    let input = items(json!([
+        say("system"),
+        say("user"),
+        say("system"),
+        say("user")
+    ]));
+    for format in PromptFormat::ALL {
+        let refused = check_prompt(format, &input, None, None).is_err();
+        assert_eq!(refused, format.system_only_first(), "{format:?}");
+    }
+}
+
 #[test]
 fn a_refusal_names_the_item() {
     let bad = json!({"type": "function_call", "call_id": "2", "name": "f", "arguments": "[1]"});

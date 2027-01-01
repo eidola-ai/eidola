@@ -9,11 +9,12 @@
 //!
 //! ## What it exposes, and what it refuses to
 //!
-//! Three routes, and they are the whole stateless OpenAI surface:
+//! Three routes, and they are the whole surface:
 //!
 //! - `GET /v1/models` — what the exposed backends offer.
 //! - `GET /v1/models/{id}` — one of them.
-//! - `POST /v1/chat/completions` — inference, streaming or not.
+//! - `POST /v1/responses` — inference, streaming or not, in the Responses API
+//!   ([`super::responses`]).
 //!
 //! Everything else is a `404`, and that is a **capability** statement rather
 //! than a gap, the same one [`crate::ipc`]'s verb surface makes: what has no
@@ -45,7 +46,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use super::route::{ProxyChatRequest, ProxyStreamEvent};
+use super::route::{ProxyRequest, ProxyStreamEvent};
 use crate::AppCore;
 use crate::error::AppError;
 use crate::ipc::Shutdown;
@@ -382,13 +383,13 @@ async fn answer(
     //
     // A third point check was the tempting fix and the wrong one. This function
     // grew an `await` between the check and the dispatch twice (authentication,
-    // then the body collection inside `completions_response`), and each time the
+    // then the body collection inside `responses_response`), and each time the
     // gap re-opened: a request that had passed the check resumed after teardown
     // began and went on to spend. Answering that with one more check at
     // whichever line happens to be last today only moves the next gap. So the
-    // authoritative question is asked **inside `completions_response`,
-    // immediately before each of its two dispatch points** (`proxy_chat`,
-    // `proxy_chat_stream`), which is where the spending actually starts — every
+    // authoritative question is asked **inside `responses_response`,
+    // immediately before each of its two dispatch points** (`proxy_respond`,
+    // `proxy_respond_stream`), which is where the spending actually starts — every
     // future await added upstream of them is covered without anyone
     // remembering to add anything. What stays here is the *door*: a refusal
     // before this process authenticates or reads a body for a request it has
@@ -402,13 +403,21 @@ async fn answer(
             let id = percent_decode(&path["/v1/models/".len()..]);
             until_shutdown(&tenancy, &shutdown, models_response(&core, Some(id))).await
         }
-        (&Method::POST, "/v1/chat/completions") => {
-            completions_response(core, request, caller, shutdown, tenancy).await
+        (&Method::POST, "/v1/responses") => {
+            responses_response(core, request, caller, shutdown, tenancy).await
         }
+        // Where most tools first look: told where to go instead.
+        (_, "/v1/chat/completions") => error_response(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "Eidola's local proxy does not serve chat completions: set the tool to use the \
+             Responses API (/v1/responses).",
+            None,
+        ),
         _ => error_response(
             StatusCode::NOT_FOUND,
             "invalid_request_error",
-            "Eidola's local proxy serves model listing and chat completions only.",
+            "Eidola's local proxy serves model listing and the Responses API only.",
             None,
         ),
     }
@@ -596,8 +605,8 @@ fn backend_of(id: &str) -> String {
     crate::backends::parse_model_ref(id).backend_id
 }
 
-/// `POST /v1/chat/completions`.
-async fn completions_response(
+/// `POST /v1/responses`.
+async fn responses_response(
     core: Arc<AppCore>,
     request: Request<Incoming>,
     caller: super::ProxyCaller,
@@ -648,7 +657,7 @@ async fn completions_response(
             );
         }
     };
-    let mut parsed = match ProxyChatRequest::from_json(&body) {
+    let mut parsed = match ProxyRequest::from_json(&body) {
         Ok(parsed) => parsed,
         Err(e) => return app_error_response(&e),
     };
@@ -663,7 +672,7 @@ async fn completions_response(
     // can promise.
     //
     // **One check serves both arms because nothing awaits between it and
-    // either dispatch**: the blocking arm calls `proxy_chat` on the next line,
+    // either dispatch**: the blocking arm calls `proxy_respond` on the next line,
     // and the streaming arm only builds a channel and spawns. An `await` added
     // between here and either of them re-opens the gap and needs its own
     // check — which is the whole reason this sits at the dispatch rather than
@@ -684,11 +693,8 @@ async fn completions_response(
     };
 
     if !parsed.stream {
-        return match core.proxy_chat(parsed, ticket).await {
-            Ok(answer) => json_response(
-                StatusCode::from_u16(answer.status).unwrap_or(StatusCode::OK),
-                answer.body,
-            ),
+        return match core.proxy_respond(parsed, ticket).await {
+            Ok(answer) => json_response(StatusCode::OK, answer.body),
             Err(e) => app_error_response(&e),
         };
     }
@@ -698,7 +704,7 @@ async fn completions_response(
     // started and the first event decides. `ProxyStreamEvent::Open` is that
     // decision, sent once and only after the upstream's status is known.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<ProxyStreamEvent>(STREAM_QUEUE_EVENTS);
-    let streaming = core.spawn_proxy_chat_stream(parsed, tx, ticket);
+    let streaming = core.spawn_proxy_respond_stream(parsed, tx, ticket);
     match rx.recv().await {
         Some(ProxyStreamEvent::Open) => {
             // The join handle is dropped here on purpose: **the connection
@@ -790,12 +796,6 @@ impl ErrorAnswer<'_> {
         }
         json!({ "error": error })
     }
-
-    /// The answer as a server-sent event, for a stream whose head was already
-    /// sent: `data: {"error": {...}}`, the shape OpenAI's streams fail in.
-    pub(crate) fn as_event(&self) -> Vec<u8> {
-        format!("data: {}\n\n", self.body()).into_bytes()
-    }
 }
 
 /// [`app_error_response`]'s classification. **Exhaustive over [`AppError`] on
@@ -835,7 +835,7 @@ pub(crate) fn error_answer(error: &AppError) -> ErrorAnswer<'_> {
         // **The request, not the funding.** Its worst case is more than the
         // wallet and one fresh credential of the denomination can pay, so no
         // balance lets it through and the caller's way out is a smaller
-        // request (a shorter prompt, a lower `max_completion_tokens`). The
+        // request (a shorter prompt, a lower `max_output_tokens`). The
         // figures stay home: the denomination is public, the hold is this
         // profile's.
         AppError::HoldExceedsDenomination { .. } => (
@@ -844,7 +844,7 @@ pub(crate) fn error_answer(error: &AppError) -> ErrorAnswer<'_> {
             Some("request_too_large"),
             Disclosure::Fixed(
                 "This request's worst-case cost is more than one request may hold here; \
-                 a shorter prompt or a lower max_completion_tokens may fit.",
+                 a shorter prompt or a lower max_output_tokens may fit.",
             ),
         ),
         AppError::NotConfigured { .. } => (

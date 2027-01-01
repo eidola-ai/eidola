@@ -28,17 +28,15 @@
 //!
 //! - **Headers** — [`UpstreamHeaders`]. An enumerated set, so a header a
 //!   future tool invents is dropped rather than passed.
-//! - **Body fields** — [`ProxyChatRequest::from_json`]. Also an enumerated
-//!   set, and not merely for symmetry: the Eidola server refuses any member
-//!   its request type does not name, at every depth. A member the proxy does
-//!   not read is dropped, or refused when the caller's key says to, and one
-//!   that would change the answer if honored is refused under any key
-//!   ([`super::contract`]).
+//! - **Body fields** — [`ProxyRequest`]. Also an enumerated set, and not
+//!   merely for symmetry: the Eidola server refuses any member its request
+//!   type does not name, at every depth. What the proxy cannot honor is left
+//!   out, or refused when the caller's key says to, and what would change the
+//!   answer if it were honored is refused under any key
+//!   ([`super::responses`]).
 //!
-//! The outer shape of what goes upstream is
-//! [`eidola_common::chat_completion_request_body`] — the same construction the
-//! app's own turns use, so there is one definition of what an Eidola chat
-//! request looks like rather than two.
+//! What goes upstream is built by [`ProxyRequest::body`], of the same items and
+//! by the same constructions as the app's own turns.
 
 use crate::test_seams::Window;
 use std::sync::{Arc, Mutex};
@@ -47,19 +45,25 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::LocalExposure;
+use super::answer::{AnswerReader, WholeAnswer as Answered};
+use super::contract::RequestRefusal;
+pub use super::request::ProxyRequest;
+use super::responses::Writer;
 use crate::changes::Change;
 use crate::error::AppError;
 use crate::keyed::{CACHE_KEY_PLACEHOLDER, KeyedBody};
 use crate::peer_read::MAX_RESPONSE_BYTES;
 use crate::prefix_cache::{CacheScope, KeyIdentity, ResumePoint};
-use crate::proxy_cache::{ProxyCacheStore, ProxyLineage};
+use crate::proxy_cache::{Anchor, Generated, ProxyCacheStore, ProxyLineage};
 use crate::route::{Catalog, Opening, Requester, Route, Target, Upstream};
-use crate::whole_answer::WholeAnswer;
+use crate::turn_items::Wire;
+use crate::whole_answer::{NodeEvent, WholeAnswer};
 use crate::{
     ChargePricing, EidolaResolved, EventScan, Inner, ModelInfo, backends, client_pool, db,
     is_event_stream, local_models, now_ms,
 };
 use eidola_common::engine_protocol::{CACHED_PREFIX_MEMBER, CachedPrefix};
+use eidola_common::pricing::Prompt;
 
 /// How long one backend has to answer `/v1/models` before it is treated as
 /// unavailable for this listing.
@@ -468,259 +472,6 @@ impl UpstreamHeaders {
     }
 }
 
-/// A chat-completion request as it arrived from a downstream tool, read by
-/// **allowlist**.
-///
-/// Every field here is one the Eidola server's own request type accepts, or
-/// one the proxy reads for itself. A key the downstream sent that is not on
-/// this list is never forwarded: it is dropped, unless the caller's key
-/// refuses unknown members ([`super::ProxyCaller::strict_fields`]), and a
-/// member no route honors is refused unless its value changes nothing
-/// ([`super::contract::read_members`]).
-#[derive(Clone, Debug, Default)]
-pub struct ProxyChatRequest {
-    pub model: String,
-    pub messages: Vec<Value>,
-    pub max_completion_tokens: Option<u32>,
-    pub temperature: Option<Value>,
-    pub top_p: Option<Value>,
-    pub stop: Option<Value>,
-    pub tools: Option<Vec<Value>>,
-    pub tool_choice: Option<Value>,
-    pub stream: bool,
-    /// Whether the caller asked for a usage chunk (`stream_options.
-    /// include_usage`). Read as a field of its own rather than forwarded as an
-    /// object, because the outer shape expresses exactly this one option and
-    /// the allowlist discipline says a key nobody decided to send is not sent.
-    pub include_usage: bool,
-    /// `continue_final_message` and `add_generation_prompt`, as sent: the
-    /// OpenAI-compatible convention (vLLM's, SGLang's) for asking the model to
-    /// continue the final assistant message, which the Eidola server accepts.
-    /// Forwarded rather than judged here — the gateway and its engines hold
-    /// them to their rule, and an external backend to its own.
-    pub continue_final_message: Option<Value>,
-    pub add_generation_prompt: Option<Value>,
-    /// The caller's thinking switch: `enable_thinking`, or
-    /// `chat_template_kwargs.enable_thinking`
-    /// ([`super::contract::thinking_enable`]). Sent only to a route whose
-    /// model names its prompt format, which renders it
-    /// ([`Self::check_prompt_rules`]); refused on any other.
-    pub enable_thinking: Option<bool>,
-    /// `reasoning_effort`, as sent: to a route whose model names its prompt
-    /// format, held to the shared type's levels and to what the format
-    /// renders; to an external OpenAI-compatible backend, forwarded as its own
-    /// API's member, for its reader to judge; refused on any other.
-    pub reasoning_effort: Option<Value>,
-    /// The caller's `prompt_cache_key` (the OpenAI field), when it sent a
-    /// string. **Never forwarded**: it names the caller's lineage
-    /// ([`crate::proxy_cache::ProxyLineage`]), whose own random key is what a
-    /// keyed request carries.
-    pub prompt_cache_key: Option<String>,
-    /// The caller's `seed`, as sent: forwarded to every route, held on a
-    /// local one to what its `llama-server` takes
-    /// ([`super::contract::local_seed`]) and on an Eidola one to the shared
-    /// type's range.
-    pub seed: Option<Value>,
-    /// The caller's `top_k` and `min_p` (vLLM's members), as sent: forwarded to
-    /// every route, held on a local one to what its `llama-server` takes
-    /// ([`super::contract::local_sampling`]) and on an Eidola one to the shared
-    /// type's ranges. An external backend that does not take them (OpenAI's
-    /// own API) refuses the request itself.
-    pub top_k: Option<Value>,
-    pub min_p: Option<Value>,
-    /// The tool that sent the request, as its proxy key authenticated it.
-    /// Not read from the body: the surface that authenticated the request
-    /// sets it. A request with none is never keyed.
-    pub caller: Option<super::ProxyCaller>,
-    /// The top-level members the proxy does not read and whose values say
-    /// something, in the body's order: dropped, or the first refused when the
-    /// caller's key refuses unknown members.
-    pub unknown_members: Vec<String>,
-}
-
-impl ProxyChatRequest {
-    /// Read a downstream body. Refuses what makes the request unanswerable (a
-    /// missing or non-string `model`, a missing or non-array `messages`), a
-    /// member the proxy reads that is of the wrong type, and one no route
-    /// honors at a value that would change the answer
-    /// ([`super::contract::read_members`]).
-    pub fn from_json(body: &Value) -> Result<Self, AppError> {
-        let object = body.as_object().ok_or_else(|| AppError::Config {
-            message: "the request body must be a JSON object".into(),
-        })?;
-        let model = object
-            .get("model")
-            .and_then(Value::as_str)
-            .ok_or_else(|| AppError::Config {
-                message: "`model` is required and must be a string".into(),
-            })?
-            .to_string();
-        let messages = object
-            .get("messages")
-            .and_then(Value::as_array)
-            .ok_or_else(|| AppError::Config {
-                message: "`messages` is required and must be an array".into(),
-            })?
-            .clone();
-        let refused = |refusal| AppError::UnsupportedRequest { refusal };
-        let unknown_members = super::contract::read_members(object).map_err(refused)?;
-        Ok(ProxyChatRequest {
-            model,
-            messages,
-            // `max_tokens` is the older spelling half the ecosystem still sends.
-            // Reading it is not a second construction — it lands in the one
-            // field the outer shape carries.
-            max_completion_tokens: super::contract::token_cap(object).map_err(refused)?,
-            temperature: object.get("temperature").cloned(),
-            top_p: object.get("top_p").cloned(),
-            stop: object.get("stop").cloned(),
-            tools: object.get("tools").and_then(Value::as_array).cloned(),
-            tool_choice: object.get("tool_choice").cloned(),
-            stream: object
-                .get("stream")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            include_usage: object
-                .get("stream_options")
-                .and_then(|options| options.get("include_usage"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            continue_final_message: object.get("continue_final_message").cloned(),
-            add_generation_prompt: object.get("add_generation_prompt").cloned(),
-            enable_thinking: super::contract::thinking_enable(object).map_err(refused)?,
-            reasoning_effort: object
-                .get("reasoning_effort")
-                .filter(|effort| !effort.is_null())
-                .cloned(),
-            prompt_cache_key: object
-                .get("prompt_cache_key")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            seed: object.get("seed").filter(|v| !v.is_null()).cloned(),
-            top_k: object.get("top_k").filter(|v| !v.is_null()).cloned(),
-            min_p: object.get("min_p").filter(|v| !v.is_null()).cloned(),
-            caller: None,
-            unknown_members,
-        })
-    }
-
-    /// How the caller's key treats a member Eidola's request type does not
-    /// name.
-    fn unknown_members_mode(&self) -> super::contract::UnknownMembers {
-        super::contract::UnknownMembers::of(self.caller.as_ref())
-    }
-
-    /// Whether this request asks for a new assistant turn, so that its
-    /// prompt ends at the template's generation prompt and its answered
-    /// prompt is an **anchor** a later request may declare
-    /// ([`crate::prefix_cache::ResumePoint`]): it does not continue a final
-    /// message, and does not ask to leave the generation prompt off. A `null`
-    /// reads as absent, matching the server's deserialization; any other
-    /// non-plain value in either field is no anchor.
-    fn asks_for_a_new_turn(&self) -> bool {
-        let continues = self
-            .continue_final_message
-            .as_ref()
-            .is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false)));
-        let no_generation_prompt = self
-            .add_generation_prompt
-            .as_ref()
-            .is_some_and(|v| !matches!(v, Value::Null | Value::Bool(true)));
-        !continues && !no_generation_prompt
-    }
-
-    /// The tool schemas as the pricing contract wants them — an empty slice
-    /// when none were sent, which is what omits the field entirely.
-    fn tool_schemas(&self) -> &[Value] {
-        self.tools.as_deref().unwrap_or(&[])
-    }
-
-    /// The tool schemas a node actually renders into the prompt: those sent,
-    /// unless `tool_choice` is `"none"`, in which case a node strips `tools`
-    /// before prompt rendering.
-    fn effective_tool_schemas(&self) -> &[Value] {
-        if self.tool_choice.as_ref().and_then(Value::as_str) == Some("none") {
-            &[]
-        } else {
-            self.tool_schemas()
-        }
-    }
-
-    /// Whether `format`'s renderer renders this request as `body` sends it,
-    /// by the rules its node refuses by ([`eidola_common::prompt_rules`]): a
-    /// request they refuse would be paid for and then refused.
-    fn check_prompt_rules(
-        &self,
-        format: eidola_common::prompt_rules::PromptFormat,
-        body: &Value,
-    ) -> Result<(), eidola_common::prompt_rules::Refusal> {
-        use eidola_common::engine_protocol::ContinueField;
-        use eidola_common::prompt_rules::{self, Conversation, Thinking};
-        let (tool_schemas, messages, _) = prompt_of(body);
-        // The tools a node shows its model: those sent, unless
-        // `tool_choice` is `"none"`.
-        let shown = !tool_schemas.is_empty()
-            && self.tool_choice.as_ref().and_then(Value::as_str) != Some("none");
-        let tools = shown.then(|| Value::Array(tool_schemas.to_vec()));
-        let continuation = match &self.continue_final_message {
-            Some(Value::Bool(true)) => Some(ContinueField::Content),
-            Some(Value::String(field)) if field == "content" => Some(ContinueField::Content),
-            Some(Value::String(field)) if field == "reasoning_content" => {
-                Some(ContinueField::ReasoningContent)
-            }
-            _ => None,
-        };
-        prompt_rules::check(
-            format,
-            &Conversation {
-                messages,
-                tools: tools.as_ref(),
-                continuation,
-            },
-        )?;
-        prompt_rules::thinking(
-            format,
-            Thinking {
-                enable_thinking: self.enable_thinking,
-                // Held to the shared type's levels by the body's reading
-                // (`contract::hold_to_contract`) before the rules are asked.
-                reasoning_effort: self
-                    .reasoning_effort
-                    .as_ref()
-                    .and_then(Value::as_str)
-                    .and_then(prompt_rules::ReasoningEffort::parse),
-                continuation,
-            },
-        )
-        .map(|_| ())
-    }
-}
-
-/// What a route does with a caller's thinking setting.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ProxyThinking {
-    /// Its model names its prompt format, which renders both members
-    /// (`eidola_common::prompt_rules::thinking`).
-    Rendered,
-    /// An external OpenAI-compatible backend: `reasoning_effort` is its own
-    /// API's member, forwarded for it to judge; `enable_thinking` is no member
-    /// of that API.
-    Forwarded,
-    /// Neither is taken: a local engine, or an Eidola row naming no
-    /// architecture.
-    Refused,
-}
-
-impl ProxyThinking {
-    fn of_route(route: &Route) -> Self {
-        match &route.upstream {
-            Upstream::OpenAi { .. } => ProxyThinking::Forwarded,
-            _ if route.architecture().is_some() => ProxyThinking::Rendered,
-            _ => ProxyThinking::Refused,
-        }
-    }
-}
-
 /// An opened route as a proxied request takes it.
 struct ProxyRoute {
     /// Where it goes.
@@ -755,6 +506,8 @@ struct RouteCache {
 /// A completion that has passed its preflight: a route, the body it will send,
 /// and the hold it took if the route bills.
 struct ProxyPreflight {
+    /// The request, as what is sent says it.
+    request: ProxyRequest,
     route: ProxyRoute,
     body: Value,
     db_conn: turso::Connection,
@@ -815,10 +568,8 @@ impl ProxyRoute {
 }
 
 /// What one non-streaming proxied request produced.
-pub struct ProxyChatResponse {
-    pub status: u16,
-    /// The upstream's own answer, with the credential artifact removed and
-    /// the model named as the caller named it.
+pub struct ProxyResponse {
+    /// The answer as the caller's API says it.
     pub body: Value,
 }
 
@@ -1021,7 +772,7 @@ impl Inner {
         &self,
         target: &Target,
         epoch: local_models::EngineEpoch,
-        request: &ProxyChatRequest,
+        request: &ProxyRequest,
     ) -> Result<ProxyRoute, AppError> {
         // The gap this stages: the authorized row is in hand, and its id can
         // be disabled, or come to name another backend, before anything acts
@@ -1033,14 +784,19 @@ impl Inner {
             .as_ref()
             .filter(|_| target.kind == backends::BackendKind::Eidola)
             .and_then(|caller| {
+                let tools: Vec<Value> = request
+                    .shown_tools()
+                    .iter()
+                    .map(|tool| tool.as_value().clone())
+                    .collect();
                 ProxyLineage::of(
                     &caller.key_id,
                     caller.auto_prompt_cache,
                     &target.backend.id,
                     &target.canonical,
                     request.prompt_cache_key.as_deref(),
-                    request.effective_tool_schemas(),
-                    &request.messages,
+                    &tools,
+                    crate::turn_items::values(&request.input[..request.input.len().min(1)]).first(),
                 )
                 .map(|lineage| (lineage, caller.epoch))
             });
@@ -1228,82 +984,14 @@ impl Inner {
     /// nothing was declared. A request that named none asks for what the app's
     /// own turns ask for ([`crate::completion_ceiling`]) — one rule, so a
     /// proxied request and an in-app one ask the same model for the same budget.
-    fn proxy_completion_budget(
-        request: &ProxyChatRequest,
-        declared_max_output: Option<u64>,
-    ) -> u32 {
-        let Some(asked) = request.max_completion_tokens else {
+    fn proxy_completion_budget(request: &ProxyRequest, declared_max_output: Option<u64>) -> u32 {
+        let Some(asked) = request.max_output_tokens else {
             return crate::completion_ceiling(declared_max_output, 0);
         };
         match declared_max_output {
             Some(declared) => asked.min(u32::try_from(declared).unwrap_or(u32::MAX)),
             None => asked,
         }
-    }
-
-    /// Build the upstream body: the shared outer shape, plus the sampling
-    /// fields the downstream actually sent.
-    ///
-    /// `chat_completion_request_body` is the one construction of an Eidola
-    /// chat request; the allowlisted extras are inserted over it rather than
-    /// re-spelled beside it, so the two can never disagree about the shape
-    /// they share.
-    fn proxy_request_body(
-        request: &ProxyChatRequest,
-        wire_model: &str,
-        max_completion_tokens: u32,
-        stream: bool,
-    ) -> Value {
-        let mut body = eidola_common::chat_completion_request_body(
-            wire_model,
-            &request.messages,
-            max_completion_tokens,
-            request.tool_schemas(),
-            stream,
-            // **The caller's option, not a rule about billing.** This asked for
-            // usage on every route that does not bill — which is *both*
-            // zero-spend kinds, an engine and an external OpenAI backend, since
-            // neither carries pricing. On an external backend that is a field
-            // the downstream never sent: a strict OpenAI-compatible server that
-            // does not implement it rejects every proxied stream, and a lenient
-            // one emits a usage event nobody asked for.
-            //
-            // The app's own turns ask because they *consume* usage — the token
-            // counts go on the `inference` row. Nothing on this path reads
-            // `usage` at all: a billed route settles from the refund the server
-            // hands back, and a zero-spend route settles nothing. So the honest
-            // rule here is the pass-through one: ask exactly when the caller
-            // asked, on every route kind. (The Eidola server sends its usage
-            // chunk regardless, for its own settlement; the relay passes it on
-            // only to a caller that asked, [`Relay::Billed`].)
-            stream && request.include_usage,
-            // The app's own key is not a caller's to choose: a value a tool
-            // picks and never rotates would link every request it rides on. A
-            // keyed route adds the member itself, once the request's lineage
-            // is known ([`RouteCache`]).
-            None,
-            // A caller's continuation is forwarded as it spelled it, below,
-            // like the other members it chose to send.
-            None,
-        );
-        if let Some(object) = body.as_object_mut() {
-            for (key, value) in [
-                ("temperature", &request.temperature),
-                ("top_p", &request.top_p),
-                ("seed", &request.seed),
-                ("top_k", &request.top_k),
-                ("min_p", &request.min_p),
-                ("stop", &request.stop),
-                ("tool_choice", &request.tool_choice),
-                ("add_generation_prompt", &request.add_generation_prompt),
-                ("continue_final_message", &request.continue_final_message),
-            ] {
-                if let Some(value) = value {
-                    object.insert(key.to_string(), value.clone());
-                }
-            }
-        }
-        body
     }
 
     /// State this app's verdict on a proxied exchange the transport recorded
@@ -1336,8 +1024,7 @@ impl Inner {
     /// | --- | --- |
     /// | `resolve_proxy_target` | the backend is not exposed, was removed or disabled; the profile's read failed; a target that cannot be built |
     /// | `open_proxy_route` | an engine the exposure setting does not permit starting, auto-start off, a load that failed, an engine unloaded while starting; a catalog that did not answer, did not attest, or does not list the model |
-    /// | `ProxyThinking::of_route` | a thinking setting the route does not take: `enable_thinking` on a route whose model names no prompt format, `reasoning_effort` on a local engine or an Eidola row naming no architecture (`UnsupportedRequest`) |
-    /// | `check_prompt_rules` | on a route whose catalog row names its architecture, a request its model's renderer refuses or a thinking setting it would not apply as sent (`UnsupportedRequest`) |
+    /// | `hold_to_route` | a setting, a continuation or a prompt the route does not take, or more than its reader does (`UnsupportedRequest`) |
     /// | `db_conn` | the profile's database cannot be opened |
     /// | the zero-charge refusal | catalog pricing that computes no charge |
     /// | `acquire_spend` | no account, no credential to spend, the wallet read or write failed |
@@ -1349,8 +1036,7 @@ impl Inner {
     /// has a route and a hold, and the transport's own arms record it.
     async fn proxy_preflight<T>(
         &self,
-        request: &ProxyChatRequest,
-        stream: bool,
+        request: &ProxyRequest,
         caller: &tokio::sync::mpsc::Sender<T>,
     ) -> Result<ProxyPreflight, AppError> {
         // **Opening the route owes nothing**, and can wait minutes (a local
@@ -1362,10 +1048,11 @@ impl Inner {
         // ([`LEFT_OPENINGS`]); past that bound the turn waits its opening out
         // and keeps its slot until it ends.
         let refused = |refusal| AppError::UnsupportedRequest { refusal };
-        // A member the caller's key refuses is refused before a route is
-        // opened, which may start an engine.
-        super::contract::refuse_unknown(&request.unknown_members, request.unknown_members_mode())
-            .map_err(refused)?;
+        // What the caller's key refuses is refused before a route is opened,
+        // which may start an engine.
+        if let Some(left_out) = request.left_out.as_ref().filter(|_| request.is_strict()) {
+            return Err(refused(left_out.clone()));
+        }
         let Some(inner) = self.self_ref.upgrade() else {
             return Err(AppError::Network {
                 message: "the core is shutting down".into(),
@@ -1376,10 +1063,11 @@ impl Inner {
             let (target, epoch) = inner.resolve_proxy_target(&asked.model).await?;
             // Before a local engine is started for sampling it would not take.
             if target.kind == backends::BackendKind::Local {
+                let sampling = |name: &str| asked.sampling.get(name);
                 super::contract::local_sampling(
-                    asked.seed.as_ref(),
-                    asked.top_k.as_ref(),
-                    asked.min_p.as_ref(),
+                    sampling("seed"),
+                    sampling("top_k"),
+                    sampling("min_p"),
                 )
                 .map_err(|refusal| AppError::UnsupportedRequest { refusal })?;
             }
@@ -1413,80 +1101,22 @@ impl Inner {
                 });
             }
         };
-        // **A thinking setting goes only where it applies**: to a model whose
-        // prompt format renders it (judged below, before anything is spent),
-        // and `reasoning_effort`, OpenAI's own member, to an external
-        // OpenAI-compatible backend, whose reader judges it as it does the
-        // rest of what it is sent. Anywhere else it would be dropped: a local
-        // engine's template, or an Eidola catalog row that names no
-        // architecture, says nothing of what it renders.
-        let thinking = ProxyThinking::of_route(&route.to);
-        for (name, sent, taken) in [
-            (
-                "enable_thinking",
-                request.enable_thinking.is_some(),
-                thinking == ProxyThinking::Rendered,
-            ),
-            (
-                "reasoning_effort",
-                request.reasoning_effort.is_some(),
-                thinking != ProxyThinking::Refused,
-            ),
-        ] {
-            if sent && !taken {
-                return Err(refused(super::contract::RequestRefusal {
-                    param: name.to_string(),
-                    kind: super::contract::RefusalKind::Unsupported,
-                    message: format!("this model's route does not take `{name}`: leave it out"),
-                }));
-            }
+        // The client may have been waited for; the clock is read once it is here.
+        let mut request = request.clone();
+        if let Some(cache) = &route.cache {
+            let at = cache.clock.now_ms();
+            let (lineage, model) = (&cache.lineage, &cache.key_model);
+            cache
+                .store
+                .restore(lineage, model, &cache.scope, at, &mut request.input);
         }
-        let max_completion_tokens = Self::proxy_completion_budget(request, route.to.max_output());
-        // A non-streamed completion from a backend that answers chat only as
-        // a stream asks it for one, assembled into the answer
-        // (`whole_answer`).
+        let max_output_tokens = Self::proxy_completion_budget(&request, route.to.max_output());
+        // A non-streamed completion from a backend that answers only as a
+        // stream asks it for one, assembled into the answer (`whole_answer`).
         let whole = route.to.upstream.whole_answer();
-        let mut body = Self::proxy_request_body(
-            request,
-            &route.to.wire_model,
-            max_completion_tokens,
-            stream || whole.streams(),
-        );
-        if let Some(object) = body.as_object_mut() {
-            if let Some(effort) = &request.reasoning_effort {
-                object.insert("reasoning_effort".to_string(), effort.clone());
-            }
-            if let Some(enable) = request.enable_thinking {
-                object.insert("enable_thinking".to_string(), Value::Bool(enable));
-            }
-        }
-        // **Judged before anything is spent**: on an Eidola route, the body
-        // as the gateway and its node read it, then by the rules the route's
-        // model refuses by.
-        if let Some(limit) = route.to.upstream.padding().limit() {
-            super::contract::hold_to_contract(
-                &mut body,
-                request.unknown_members_mode(),
-                limit,
-                route.to.upstream.pricing().is_some(),
-            )
-            .map_err(refused)?;
-        }
-        if let Some(format) = route.to.prompt_format() {
-            request
-                .check_prompt_rules(format, &body)
-                .map_err(|refusal| refused(refusal.into()))?;
-        }
-        // A node answers only a stream carrying its usage; a caller that did
-        // not ask for usage is not sent it ([`engine_chunk`]).
-        if route.to.upstream.node().is_some()
-            && let Some(object) = body.as_object_mut()
-        {
-            object.insert(
-                "stream_options".to_string(),
-                serde_json::json!({ "include_usage": true }),
-            );
-        }
+        let stream = request.stream || whole.streams();
+        let mut body =
+            hold_to_route(&mut request, &route.to, max_output_tokens, stream).map_err(refused)?;
         // A keyed request carries the placeholder until its key is claimed
         // as the body is written ([`proxy_keyed_body`]); the body the Record
         // keeps never holds a key.
@@ -1509,13 +1139,14 @@ impl Inner {
             None => route.to.upstream.plain_authorization(),
         };
         if let Some(pricing) = route.to.upstream.pricing() {
-            declared = self.proxy_declaration(&route, pricing, &body);
+            declared = self.proxy_declaration(&route, pricing, &request, &body);
             spend = Some(
                 self.fund_proxy_request(
                     &route.to.backend_id,
                     &db_conn,
                     &mut body,
                     pricing,
+                    request.counted_prompt(route.to.wire, pricing),
                     declared,
                     crate::Funding::MayConvert,
                 )
@@ -1523,6 +1154,7 @@ impl Inner {
             );
         }
         Ok(ProxyPreflight {
+            request,
             route,
             body,
             db_conn,
@@ -1539,7 +1171,10 @@ impl Inner {
     /// the request carries its lineage's key, the model sells a cached rate,
     /// the lineage's key holds now, and the request's prompt begins with
     /// exactly one of its lineage's anchors' prompts
-    /// ([`ProxyCacheStore::declaration`]) — never assumed, always compared.
+    /// ([`ProxyCacheStore::declaration`]) — never assumed, always compared. It
+    /// reaches past that anchor's answer where the request repeats it as the
+    /// engine gave it, token lengths included, and the format keeps it
+    /// ([`crate::prefix_cache::items_declaration`]).
     /// Its budget for what the request adds stops at the model's window, and
     /// it must lower the hold; otherwise the request declares nothing. The key
     /// is judged again at the claim, after the connection is open; one that
@@ -1549,15 +1184,15 @@ impl Inner {
         &self,
         route: &ProxyRoute,
         pricing: ChargePricing,
+        request: &ProxyRequest,
         body: &Value,
     ) -> Option<CachedPrefix> {
-        use eidola_common::pricing::Prompt;
         let cache = route.cache.as_ref()?;
         if !pricing.sells_cached_prompt() {
             return None;
         }
-        let (tools, messages, max_completion_tokens) = prompt_of(body);
-        let cache_tools = effective_tools(body);
+        let wire = route.to.wire;
+        let prompt = PromptOf::new(wire, request, body);
         // Judged at the send margin of the client that will carry it, as the
         // pool judges the key before the send (the turn's rule).
         let margin = route.client.send_margin_ms();
@@ -1566,35 +1201,50 @@ impl Inner {
             &cache.key_model,
             &cache.scope,
             cache.clock.now_ms().saturating_add(margin),
-            crate::prefix_cache::PromptSettings::of(body),
-            cache_tools,
-            messages,
-            cache.context_length,
-        )?;
-        let declared = pricing.hold(
-            Prompt::Declared {
-                cached_tokens: u64::from(prefix.cached_tokens),
-                new_tokens: u64::from(prefix.new_tokens),
+            |point| match wire {
+                Wire::Chat => crate::prefix_cache::declaration(
+                    point,
+                    prompt.settings,
+                    prompt.tools,
+                    prompt.sent,
+                    cache.context_length,
+                ),
+                Wire::Items => crate::prefix_cache::items_declaration(
+                    point,
+                    prompt.settings,
+                    prompt.tools,
+                    &request.input,
+                    cache.context_length,
+                    |follows| {
+                        crate::prefix_cache::keeps_answer(
+                            route.to.prompt_format(),
+                            request.effort(),
+                            request.begun().map(super::request::continued_field),
+                            !prompt.tools.is_empty(),
+                            follows,
+                        )
+                    },
+                ),
             },
-            max_completion_tokens,
-        );
-        let counted = pricing.hold(
-            pricing.counted_prompt(messages, tools),
-            max_completion_tokens,
-        );
+        )?;
+        let ceiling = ceiling_of(wire, body);
+        let declared = pricing.hold(declared_prompt(prefix), ceiling);
+        let counted = pricing.hold(request.counted_prompt(wire, pricing), ceiling);
         (declared != 0 && declared < counted).then_some(prefix)
     }
 
     /// Price `body` — by `declared` when it declares a cached prefix, which
-    /// goes into the body, and by the byte contract otherwise — and take its
-    /// hold under `funding`. The one place a proxied request's hold is sized,
-    /// so every request is priced by the rule its body states.
+    /// goes into the body, and as `counted` otherwise — and take its hold under
+    /// `funding`. The one place a proxied request's hold is sized, so every
+    /// request is priced by the rule its body states.
+    #[allow(clippy::too_many_arguments)]
     async fn fund_proxy_request(
         &self,
         backend: &str,
         db_conn: &turso::Connection,
         body: &mut Value,
         pricing: ChargePricing,
+        counted: Prompt,
         declared: Option<CachedPrefix>,
         funding: crate::Funding,
     ) -> Result<crate::SpendPrep, AppError> {
@@ -1604,15 +1254,10 @@ impl Inner {
         if let Some(prefix) = declared {
             prefix.insert_into(body);
         }
-        let (tools, messages, max_completion_tokens) = prompt_of(body);
-        let prompt = match declared {
-            Some(prefix) => eidola_common::pricing::Prompt::Declared {
-                cached_tokens: u64::from(prefix.cached_tokens),
-                new_tokens: u64::from(prefix.new_tokens),
-            },
-            None => pricing.counted_prompt(messages, tools),
-        };
-        let charge = pricing.hold(prompt, max_completion_tokens);
+        let prompt = declared.map_or(counted, declared_prompt);
+        // The two APIs name it apart; a body holds one.
+        let ceiling = ceiling_of(Wire::of_body(body), body);
+        let charge = pricing.hold(prompt, ceiling);
         if charge == 0 {
             return Err(AppError::Credential {
                 message: "computed charge is zero — model pricing may be missing".into(),
@@ -1627,19 +1272,17 @@ impl Inner {
     /// on its way out.
     async fn preflighted<T>(
         &self,
-        request: &ProxyChatRequest,
-        stream: bool,
+        request: &ProxyRequest,
         caller: &tokio::sync::mpsc::Sender<T>,
     ) -> Result<ProxyPreflight, AppError> {
         let arrived_at = now_ms();
         // Boxed: the preflight's state (an engine load, a catalog fetch, a
         // credential acquisition) is a large future, and nested inline in each
         // transport's it took a debug build's worker thread past its stack.
-        let result = Box::pin(self.proxy_preflight(request, stream, caller)).await;
+        let result = Box::pin(self.proxy_preflight(request, caller)).await;
         if let Err(error) = &result {
             self.record_proxy_refusal(
                 request,
-                stream,
                 format!("{error} — refused before anything was sent"),
                 arrived_at,
             )
@@ -1658,34 +1301,27 @@ impl Inner {
     /// `backend_id` — the refusal may be that there is no such backend, or
     /// none this proxy may name, and the column is a reference to a row; no
     /// request headers, response or credential, because none were sent, read
-    /// or spent. What it does keep is what the tool asked for: the request in
-    /// the outer shape every proxied body takes, naming the model as the
-    /// caller named it — the wire name was never resolved — at the size the
-    /// caller asked for, and the refusal in the caller's own words with the
-    /// fact the reader most needs beside it.
-    async fn record_proxy_refusal(
-        &self,
-        request: &ProxyChatRequest,
-        stream: bool,
-        error: String,
-        arrived_at: i64,
-    ) {
+    /// or spent. What it does keep is what the tool asked for: the request as
+    /// items, naming the model as the caller named it — the wire name was never
+    /// resolved — at the size the caller asked for, and the refusal in the
+    /// caller's own words with the fact the reader most needs beside it.
+    async fn record_proxy_refusal(&self, request: &ProxyRequest, error: String, arrived_at: i64) {
         let Ok(conn) = self.db_conn().await else {
             return;
         };
-        let asked = Self::proxy_request_body(
-            request,
+        let asked = request.body(
+            Wire::Items,
             &request.model,
             request
-                .max_completion_tokens
+                .max_output_tokens
                 .unwrap_or(crate::FALLBACK_MAX_COMPLETION_TOKENS),
-            stream,
+            true,
         );
         let refused_at = now_ms();
         let entry = db::Request {
             id: Uuid::now_v7().to_string(),
             method: "POST".to_string(),
-            path: "/v1/chat/completions".to_string(),
+            path: Wire::Items.path().to_string(),
             request_body: Some(crate::recorded::recorded_request(
                 asked.to_string().as_bytes(),
             )),
@@ -1702,13 +1338,13 @@ impl Inner {
     }
 
     /// One non-streaming proxied completion.
-    pub(crate) async fn proxy_chat(
+    pub(crate) async fn proxy_respond(
         &self,
-        request: ProxyChatRequest,
+        request: ProxyRequest,
         caller: tokio::sync::mpsc::Sender<()>,
         ticket: super::work::Ticket,
-    ) -> Result<ProxyChatResponse, AppError> {
-        let mut exchange = Exchange::open(self, &request, false, &caller, ticket).await?;
+    ) -> Result<ProxyResponse, AppError> {
+        let mut exchange = Exchange::open(self, &request, &caller, ticket).await?;
         // **At most two attempts**: a request whose declared cached prefix the
         // engine refused is sent once more undeclared
         // ([`Exchange::resent_undeclared`]).
@@ -1721,26 +1357,15 @@ impl Inner {
             // for their absence), the Record keeps what arrived with the failure
             // as its error, and the caller is answered the failure, as for every
             // upstream failure on this route.
-            let answer = exchange.read_answer(response).await?;
+            let crate::whole_answer::Answer {
+                body: answer,
+                items,
+            } = exchange.read_answer(response).await?;
             let text = answer.text();
-            // **A body that does not parse is not an answer.** Coercing it to JSON
-            // `null` and keeping the upstream's `2xx` would hand a downstream tool
-            // an apparent success carrying a fabricated body — a truncated
-            // response or an intermediary's HTML error page reads as "the model
-            // said nothing". The exchange is still recorded and the hold still
-            // settles below; only the *answer* becomes the gateway failure it is.
-            //
-            // **And a body the ceiling stopped is refused whatever it parses as**,
-            // which is not the same claim. "A fragment does not parse" is true of
-            // most oversized JSON and false of the case that matters: a *complete*
-            // object followed by enough whitespace to cross the ceiling parses
-            // perfectly, because trailing whitespace is valid — so the caller was
-            // handed a success while the Record row beside it said the read had
-            // stopped at this app's ceiling, the two describing one exchange
-            // differently. `over_ceiling` is the app's own decision to stop reading
-            // and is therefore asked *before* the parse rather than inferred from
-            // it — the `whole_text` rule (`peer_read`), on the one surface that
-            // keeps what it read instead of refusing outright.
+            // **A body the ceiling stopped is refused whatever it parses as**: a
+            // whole object followed by enough whitespace to cross the ceiling
+            // parses, and the Record row beside it says the read stopped at this
+            // app's ceiling.
             let parsed: Option<Value> = (!answer.over_ceiling)
                 .then(|| serde_json::from_str::<Value>(&text).ok())
                 .flatten();
@@ -1750,119 +1375,59 @@ impl Inner {
             if exchange.resent_undeclared(status, parsed.as_ref()).await? {
                 continue;
             }
-            // **And syntax is not shape.** `{}`, `null`, and an upstream's error
-            // document all parse, so a check that ended at `from_str` handed a
-            // downstream tool a `200` carrying nothing it could read as an answer —
-            // with this app's own `model` inserted into it, which makes the
-            // fabrication look more like a completion rather than less. The floor
-            // is [`is_completion`]: exactly what this app's own turn path requires
-            // of a blocking answer, so the proxy refuses nothing its chat would
-            // have accepted.
+            // **A success is the answer it holds, or the gateway failure that it
+            // holds none.** A truncated body, an intermediary's page and an
+            // upstream's error document answered with a `200` would otherwise
+            // read as "the model said nothing". The floor is [`is_completion`]:
+            // what this app's own turn path requires of a blocking answer.
             //
-            // **A refusal this app made belongs in the row it made it about.** The
-            // upstream's status is the upstream's claim; a `2xx` this proxy would
-            // not accept is recorded as an error too, or the Record shows the
-            // exchange as the success the caller was explicitly not given. A
-            // non-2xx needs no such column — its status already says what happened.
-            //
-            // **And the ceiling refuses whatever the status.** A non-2xx is passed
-            // through as the upstream's own answer only when it arrived whole; a
-            // fragment of one is this app's refusal like any other
-            // (`answer_past_ceiling`).
-            let refusal = if answer.over_ceiling {
-                Some(crate::peer_read::answer_past_ceiling(
-                    &exchange.route.to.backend_id,
-                ))
+            // **A refusal this app made belongs in the row it made it about**, so
+            // it is the row's error; a non-2xx needs none, since its status
+            // already says what happened, unless the ceiling stopped it.
+            let backend = &exchange.route.to.backend_id;
+            let read = if answer.over_ceiling {
+                Some(Err(crate::peer_read::answer_past_ceiling(backend)))
+            } else if !status.is_success() {
+                None
+            } else if let Some(items) = items {
+                Some(Ok(Answered::of_items(*items)))
             } else {
-                status
-                    .is_success()
-                    .then(|| match parsed.as_ref() {
-                        None => Some(malformed_json_answer(
-                            &exchange.route.to.backend_id,
-                            status.as_u16(),
-                        )),
-                        Some(body) if !is_completion(body) => Some(shapeless_answer(
-                            &exchange.route.to.backend_id,
-                            status.as_u16(),
-                        )),
-                        Some(_) => None,
-                    })
-                    .flatten()
+                Some(match parsed.as_ref() {
+                    None => Err(malformed_json_answer(backend, status.as_u16())),
+                    Some(body) if !is_completion(body) => {
+                        Err(shapeless_answer(backend, status.as_u16()))
+                    }
+                    Some(body) => Answered::of_completion(body, exchange.request.begun()),
+                })
+            };
+            let verdict = match &read {
+                Some(Err(refusal)) => Some(refusal.to_string()),
+                _ => None,
             };
             exchange
-                .close(
-                    parsed.as_ref().and_then(crate::inline_refund),
-                    refusal.as_ref().map(ToString::to_string),
-                )
+                .close(parsed.as_ref().and_then(crate::inline_refund), verdict)
                 .await;
-            let route = &exchange.route;
-
-            if answer.over_ceiling
-                && let Some(refusal) = refusal
-            {
-                return Err(refusal);
-            }
-            if !status.is_success() {
-                return Err(refused_upstream(&route.to, status.as_u16(), &text));
-            }
-
-            // This is the arm `refusal` was built for — the status is a success and
-            // there is no answer — so the caller is told exactly what the row says,
-            // by carrying the same value rather than rebuilding it. The settlement
-            // above ran first on purpose: a body this app will not accept can still
-            // carry the credential's successor, and the class rule is that whatever
-            // the server *hands* us settles, whatever else the body turns out to be.
-            if let Some(refusal) = refusal {
-                return Err(refusal);
-            }
-            // A success that reached here parsed and passed the shape check, so the
-            // `else` is unreachable — and refuses rather than inventing a body.
-            let Some(mut parsed) = parsed else {
-                return Err(malformed_json_answer(&route.to.backend_id, status.as_u16()));
+            let Some(read) = read else {
+                return Err(refused_upstream(&exchange.route.to, status.as_u16(), &text));
             };
-            // An answered keyed request that asked for a new turn is an anchor its
-            // lineage's later requests may declare.
-            note_proxy_answer(
-                route,
-                &request,
-                &exchange.body,
-                parsed
-                    .get("usage")
-                    .and_then(|u| u.get("prompt_tokens"))
-                    .and_then(Value::as_i64),
-            );
-            if let Some(object) = parsed.as_object_mut() {
-                // **The credential artifact never reaches downstream.** Eidola's
-                // answer carries a `refund` this app consumes to mint the
-                // credential's successor; it is wallet material, not part of any
-                // OpenAI response, and a tool that saw it could do nothing with it
-                // but keep a copy.
-                object.remove(eidola_common::spend_credentials::REFUNDS_MEMBER);
-                // The caller asked for a model by the name this app gave it; the
-                // answer names it back. (Only an external OpenAI backend's wire id
-                // differs from the canonical one — an engine's alias *is* the
-                // canonical id, and an Eidola model is spelled bare either way.)
-                object.insert(
-                    "model".to_string(),
-                    Value::String(route.to.canonical.clone()),
-                );
-            }
-            return Ok(ProxyChatResponse {
-                status: status.as_u16(),
-                body: parsed,
+            let answer = read?;
+            note_answer(&exchange.route, &exchange.request, &exchange.body, &answer);
+            let canonical = &exchange.route.to.canonical;
+            return Ok(ProxyResponse {
+                body: Writer::new(&exchange.request.reply, canonical).whole(&answer),
             });
         }
     }
 
     /// One streaming proxied completion. Events reach `sender`; the returned
     /// `Result` is the terminal outcome.
-    pub(crate) async fn proxy_chat_stream(
+    pub(crate) async fn proxy_respond_stream(
         &self,
-        request: ProxyChatRequest,
+        request: ProxyRequest,
         sender: tokio::sync::mpsc::Sender<ProxyStreamEvent>,
         ticket: super::work::Ticket,
     ) -> Result<(), AppError> {
-        let mut exchange = Exchange::open(self, &request, true, &sender, ticket).await?;
+        let mut exchange = Exchange::open(self, &request, &sender, ticket).await?;
         // At most two attempts, as the blocking transport's.
         loop {
             let response = Box::pin(exchange.send()).await?;
@@ -1955,18 +1520,10 @@ impl Inner {
             // an upstream that answers and closes with nothing in it would
             // otherwise leave the ending classified as a complete delivery to a
             // caller who was not there.
-            let mut downstream_gone = false;
-            deliver(
-                &sender,
-                ProxyStreamEvent::Open,
-                &mut downstream_gone,
-                &mut None,
-            )
-            .await;
-            // One place in the queue held back from the answer's events, for
-            // telling a caller cut off for not reading that its stream was
-            // cut ([`deliver`]).
-            let mut spare = spare_place(&sender);
+            let mut writer = Writer::new(&request.reply, &exchange.route.to.canonical);
+            let mut out = Delivery::open(&sender).await;
+            let opening = writer.open();
+            out.send(opening, &mut writer).await;
 
             let mut byte_stream = response.bytes_stream();
             let mut buf: Vec<u8> = Vec::new();
@@ -1974,16 +1531,24 @@ impl Inner {
             let mut read_error: Option<AppError> = None;
             // The refund the upstream closed the stream with, if it sent one.
             let mut inline_refund: Option<Value> = None;
-            // The prompt tokens the stream's usage reported: a keyed request's
-            // answered prompt may be an anchor. Read before the caller's filter,
-            // which may keep the usage chunk from the caller.
-            let mut prompt_tokens: Option<i64> = None;
-            // How this route's events are read and filtered ([`Relay`]), and
-            // what the stream said of its own end: `[DONE]`, and a finish
-            // reason on any choice.
-            let relay = Relay::of(&exchange.route);
+            let wire = exchange.route.to.wire;
+            let strict = exchange.route.to.upstream.node().is_some();
+            let mut reader = Some(AnswerReader::new(
+                wire,
+                exchange.request.begun(),
+                &exchange.route.to.wire_model,
+            ));
+            // What the answer came to, once the stream said it was over, or why
+            // it is none. Nothing after it is the answer's: a route that bills
+            // is read on for its refunds alone.
+            let mut ending: Option<Result<Answered, AppError>> = None;
+            // **Only a whole answer is bookkept as one**: a stream that said it
+            // finished is an answer whatever the caller saw of it (the engine
+            // computed and holds the prompt either way), and one that did not
+            // leaves its lineage where it was.
+            let (kept, asked, sent) = (&exchange.route, &exchange.request, &exchange.body);
+            let keep = |answer: &Answered| note_answer(kept, asked, sent, answer);
             let mut done = false;
-            let mut names_finish = false;
             // **The caller has gone, and what that ends depends on what is owed.**
             // A spending route's refund arrives at the *end* of the stream, so the
             // upstream is drained to reach it — delivery is what a vanished caller
@@ -2007,7 +1572,7 @@ impl Inner {
                 // The gateway pads on the same clock, so its silence is
                 // bounded too ([`GATEWAY_STREAM_IDLE`]), caller or none.
                 let owed = settling.then_some(&mut exchange.ticket);
-                let next = next_chunk(&mut byte_stream, &sender, owed, downstream_gone);
+                let next = next_chunk(&mut byte_stream, &sender, owed, out.gone);
                 let next = match exchange.route.silence_bound() {
                     Some(idle) => match crate::rt::timeout(idle, next).await {
                         Ok(next) => next,
@@ -2033,7 +1598,7 @@ impl Inner {
                     NextChunk::Chunk(chunk) => chunk,
                     NextChunk::UpstreamEnded => break,
                     NextChunk::CallerGone => {
-                        downstream_gone = true;
+                        out.gone = true;
                         read_ended_early = true;
                         break;
                     }
@@ -2073,73 +1638,56 @@ impl Inner {
                     }
                     let event: Vec<u8> = buf.drain(..pos).collect();
                     let terminator: Vec<u8> = buf.drain(..boundary_len).collect();
-                    // The server's stream padding is forwarded: the caller is on
-                    // this machine, where there is no network observer for it to
-                    // hide anything from, and every server-sent-events reader
-                    // already ignores it.
-                    // **Read for this app first, filtered for the caller
-                    // second**: the refund and the usage are taken from every
-                    // event, including the ones the caller is not sent.
-                    let relayed = match relay.event(
-                        &event,
-                        &terminator,
-                        request.include_usage,
-                        &exchange.route.to.canonical,
-                        &exchange.route.to.backend_id,
-                    ) {
-                        Ok(relayed) => relayed,
+                    // **Read for this app first**: the refund is taken from every
+                    // event, whatever became of the answer.
+                    let event = match read_event(&event, &terminator, strict, &exchange.route.to) {
+                        Ok(event) => event,
                         Err(e) => {
                             read_error = Some(e);
                             unreadable_event = true;
                             break;
                         }
                     };
-                    done |= relayed.done;
-                    names_finish |= relayed.names_finish;
-                    if relayed.refund.is_some() {
-                        inline_refund = relayed.refund;
+                    let json = match event {
+                        // Padding says nothing but that the upstream is at work,
+                        // which a caller waiting on a long prompt may need to
+                        // hear.
+                        None => {
+                            out.keep_alive(&mut writer).await;
+                            continue;
+                        }
+                        Some(NodeEvent::Done) => {
+                            done = true;
+                            // **The answer's end is sent here**, not when the
+                            // body ends: what follows it is padding.
+                            if let Some(reader) = reader.take() {
+                                ending = Some(out.end(reader, true, &mut writer, keep).await);
+                            }
+                            continue;
+                        }
+                        Some(NodeEvent::Json(json)) => json,
+                    };
+                    if let Some(refund) = crate::inline_refund(&json) {
+                        inline_refund = Some(refund.clone());
                     }
-                    if relayed.prompt_tokens.is_some() {
-                        prompt_tokens = relayed.prompt_tokens;
-                    }
+                    let Some(answer) = &mut reader else { continue };
                     // Still read when there is nobody to send it to, because
                     // the refund is in here somewhere.
-                    let Some(mut out) = relayed.out else { continue };
-                    if downstream_gone {
-                        continue;
-                    }
-                    out.extend_from_slice(&terminator);
-                    // **Awaited, on a bounded queue** — that is what makes a
-                    // client which stops reading stop being served rather than be
-                    // buffered at, and it is what bounds what this process holds
-                    // for one connection. The pressure travels outward: the pump
-                    // waits on the queue, the queue waits on hyper, hyper waits on
-                    // the socket, and the only place that can relieve it is the
-                    // caller reading. Nothing waits on anything behind it.
-                    //
-                    // **It always terminates, and the taxonomy is three lines:** a
-                    // caller that goes away drops hyper's body, which drops the
-                    // receiver, which fails this send immediately — forwarding
-                    // ends here and now. A caller that stalls without going away
-                    // holds the pump, as deliberate backpressure, for at most
-                    // [`CALLER_STALL_LIMIT`], and is then taken as gone
-                    // ([`deliver`]); meanwhile the hold stays `spending` with a
-                    // live request behind it, which is exactly what `LiveSpend`
-                    // keeps recovery out of. And a caller that went away on a
-                    // route with a hold to settle leaves the drain below running
-                    // to the refund, on a body the cap bounds.
-                    deliver(
-                        &sender,
-                        ProxyStreamEvent::Chunk(out),
-                        &mut downstream_gone,
-                        &mut spare,
-                    )
-                    .await;
-                    // Once `[DONE]` is queued the answer is whole, so nothing
-                    // after it (a padding comment in its frame) may be followed
-                    // by word that the stream was cut.
-                    if done {
-                        spare = None;
+                    let failed = if json.get("error").is_some_and(|error| !error.is_null()) {
+                        // An error in place of the rest of an answer.
+                        Some(exchange.route.to.answered_error(502, &json.to_string()))
+                    } else {
+                        let mut events = Vec::new();
+                        let read = answer.read(&json, |event, items| {
+                            events.extend(writer.write(event, items));
+                        });
+                        out.send(events, &mut writer).await;
+                        out.keep_alive(&mut writer).await;
+                        read.err()
+                    };
+                    if let Some(error) = failed {
+                        reader = None;
+                        ending = Some(Err(error));
                     }
                 }
                 // **What is left over is an event still being accumulated**, and
@@ -2158,96 +1706,63 @@ impl Inner {
                     read_error = Some(crate::peer_read::oversized_event(
                         &exchange.route.to.backend_id,
                     ));
-                    // Refused, so not forwarded: the tail below exists to hand a
-                    // downstream parser the bytes the upstream really sent, and
-                    // these are the bytes this app has just declined to accept.
                     buf.clear();
                     break;
                 }
-                if downstream_gone && !settling {
+                if out.gone && !settling {
                     read_ended_early = true;
                     break;
                 }
-            }
-            // Whatever is left is a partial event. Its refund is still the
-            // credential's successor, so it is taken; the bytes reach the caller
-            // only below, where the stream turns out to be whole.
-            let mut tail = None;
-            if !buf.is_empty() && !unreadable_event {
-                let (out, refund) = forward_sse_event(&buf, &exchange.route.to.canonical);
-                if refund.is_some() {
-                    inline_refund = refund;
+                // Nothing more is the answer's, and nothing is owed.
+                if !settling && matches!(ending, Some(Err(_))) {
+                    break;
                 }
-                tail = Some(out);
+            }
+            // Whatever is left is a partial event, which no reader of the format
+            // is given: its refund is still the credential's successor, so it is
+            // taken.
+            if !unreadable_event
+                && let Some(NodeEvent::Json(json)) = lenient_event(&buf)
+                && let Some(refund) = crate::inline_refund(&json)
+            {
+                inline_refund = Some(refund.clone());
             }
             // The read reached the upstream's own end only if nothing stopped it
             // — neither the caller's departure nor a failure.
             let read_to_end = !read_ended_early && read_error.is_none();
-            // **A stream that ended without saying it was over is a failed one**
-            // ([`Relay::finished`]): the Eidola server closes a stream it cut
-            // short with its metadata event and no `[DONE]`, and a clean end of
-            // the body after partial content is otherwise indistinguishable
-            // from an answer.
-            if read_to_end && !relay.finished(done, names_finish) {
-                read_error = Some(crate::whole_answer::stream_ended_unfinished());
+            // A backend may end its answer with no `[DONE]`, where it gave a
+            // finish reason; one that says neither was cut short
+            // ([`AnswerReader::end`]).
+            if read_to_end && let Some(reader) = reader.take() {
+                ending = Some(out.end(reader, false, &mut writer, keep).await);
             }
-            match &read_error {
-                // **A stream that failed after the head went out ends with the
-                // failure said**, as OpenAI's streams fail: an error event
-                // classified as the same failure before the head would be
-                // (`error_answer`), so a tool never takes an answer cut short —
-                // by the upstream, a transport failure, a bound or an unreadable
-                // event — for a whole one. No `[DONE]` follows it, and the
-                // unterminated tail is not sent ahead of it, where it would run
-                // into the error event's own line.
-                Some(error) => {
-                    let event = crate::proxy::http::error_answer(error).as_event();
-                    deliver(
-                        &sender,
-                        ProxyStreamEvent::Chunk(event),
-                        &mut downstream_gone,
-                        &mut spare,
-                    )
-                    .await;
-                }
-                // A whole stream's unterminated tail is forwarded so a downstream
-                // parser sees the bytes the upstream sent — except the Eidola
-                // server's, whose events the caller is sent only once they are
-                // whole events ([`Relay::Billed`]).
-                None => {
-                    if let Some(out) = tail
-                        && relay != Relay::Billed
-                    {
-                        deliver(
-                            &sender,
-                            ProxyStreamEvent::Chunk(out),
-                            &mut downstream_gone,
-                            &mut spare,
-                        )
-                        .await;
-                    }
-                }
+            // An answer that failed says why, whatever then stopped its stream.
+            let ending = match (read_error, ending) {
+                (_, Some(Err(error))) | (Some(error), _) => Some(Err(error)),
+                (None, ending) => ending,
+            };
+            // **A stream that failed after the head went out ends with the
+            // failure said**, classified as the same failure before the head
+            // would be (`error_answer`), so a tool never takes an answer cut
+            // short — by the upstream, a transport failure, a bound or an event
+            // that could not be read — for a whole one.
+            if let Some(Err(error)) = &ending {
+                let failed = writer.fail(&crate::proxy::http::error_answer(error));
+                out.send(failed, &mut writer).await;
             }
             // **The in-band token first, recovery only for its absence.** The
             // server closes an Eidola stream with a metadata event carrying the
             // refund, and sends it even when its own persistence of that token
-            // failed — the one case where recovery can never answer. See
-            // [`forward_sse_event`].
+            // failed — the one case where recovery can never answer.
             exchange.settle(inline_refund.as_ref()).await;
-            // **Only a whole answer is bookkept as one**: a stream that said it
-            // finished is an answer whatever the caller saw of it (the engine
-            // computed and holds the prompt either way), and one that did not
-            // leaves its lineage where it was.
-            if read_error.is_none() && !read_ended_early {
-                note_proxy_answer(&exchange.route, &request, &exchange.body, prompt_tokens);
-            }
+            let failure = ending.and_then(Result::err);
             exchange
                 .note(verdict_of(
-                    read_error.as_ref(),
-                    stream_delivery(downstream_gone, !read_to_end),
+                    failure.as_ref(),
+                    stream_delivery(out.gone, !read_to_end),
                 ))
                 .await;
-            return match read_error {
+            return match failure {
                 Some(error) => Err(error),
                 None => Ok(()),
             };
@@ -2284,9 +1799,8 @@ fn refused_upstream(to: &crate::route::Route, status: u16, text: &str) -> AppErr
 /// an answer it read, it ends itself, with [`Self::close`].
 struct Exchange<'a, T> {
     inner: &'a Inner,
-    request: &'a ProxyChatRequest,
-    /// Whether the caller is answered with a stream.
-    streaming: bool,
+    /// The request, as what is sent says it.
+    request: ProxyRequest,
     /// The channel the caller is answered on, watched for its close.
     caller: &'a tokio::sync::mpsc::Sender<T>,
     ticket: super::work::Ticket,
@@ -2309,12 +1823,12 @@ impl<'a, T> Exchange<'a, T> {
     /// Pass the request's preflight ([`Inner::preflighted`]).
     async fn open(
         inner: &'a Inner,
-        request: &'a ProxyChatRequest,
-        streaming: bool,
+        request: &ProxyRequest,
         caller: &'a tokio::sync::mpsc::Sender<T>,
         ticket: super::work::Ticket,
     ) -> Result<Self, AppError> {
         let ProxyPreflight {
+            request,
             route,
             body,
             db_conn,
@@ -2322,11 +1836,10 @@ impl<'a, T> Exchange<'a, T> {
             auth_value,
             whole,
             declared,
-        } = inner.preflighted(request, streaming, caller).await?;
+        } = inner.preflighted(request, caller).await?;
         Ok(Self {
             inner,
             request,
-            streaming,
             caller,
             ticket,
             route,
@@ -2345,7 +1858,7 @@ impl<'a, T> Exchange<'a, T> {
         let headers = UpstreamHeaders {
             authorization: self.auth_value.clone(),
             weights: self.route.to.upstream.node().map(|e| e.sha256.clone()),
-            streaming: self.streaming || self.whole.streams(),
+            streaming: self.request.stream || self.whole.streams(),
         }
         .materialize();
 
@@ -2372,8 +1885,7 @@ impl<'a, T> Exchange<'a, T> {
                 self.release().await;
                 self.inner
                     .record_proxy_refusal(
-                        self.request,
-                        self.streaming,
+                        &self.request,
                         unsent_error(&self.route, &error),
                         request_at,
                     )
@@ -2421,14 +1933,25 @@ impl<'a, T> Exchange<'a, T> {
     async fn read_answer(
         &mut self,
         response: crate::transport::Response,
-    ) -> Result<CappedBody, AppError> {
+    ) -> Result<crate::whole_answer::Answer, AppError> {
+        let to = &self.route.to;
+        let items = (to.wire == Wire::Items).then(|| {
+            crate::items_answer::Reader::verbatim(
+                self.request
+                    .begun()
+                    .map(std::slice::from_ref)
+                    .unwrap_or_default(),
+                &to.wire_model,
+                MAX_RESPONSE_BYTES,
+            )
+        });
         let reading =
             self.route
                 .whole()
-                .read(response, MAX_RESPONSE_BYTES, &self.route.to.backend_id);
+                .read_by(response, MAX_RESPONSE_BYTES, &to.backend_id, items);
         let owed = self.spend.is_some().then_some(&mut self.ticket);
         let (error, refund) = match unless_caller_leaves(self.caller, owed, reading).await {
-            Some(Ok(crate::whole_answer::Answer { body })) => return Ok(body),
+            Some(Ok(answer)) => return Ok(answer),
             Some(Err(failure)) => (failure.error, failure.refund),
             None => (caller_left(), None),
         };
@@ -2511,6 +2034,7 @@ impl<'a, T> Exchange<'a, T> {
                 &self.db_conn,
                 &mut self.body,
                 pricing,
+                self.request.counted_prompt(self.route.to.wire, pricing),
                 None,
                 crate::Funding::HeldOnly,
             )
@@ -2572,235 +2096,185 @@ fn declared_prefix_refusal(status: u16, body: Option<&Value>) -> Option<String> 
     ))
 }
 
-/// Keep an answered keyed request's prompt as an anchor of its lineage
-/// ([`ProxyCacheStore::note_answered`]), **against the key that carried it**
-/// — when it asked for a new turn ([`ProxyChatRequest::asks_for_a_new_turn`])
-/// and its engine reported its prompt tokens. A no-op for every other
-/// request.
-fn note_proxy_answer(
-    route: &ProxyRoute,
-    request: &ProxyChatRequest,
-    body: &Value,
-    prompt_tokens: Option<i64>,
-) {
+/// What a request asks its route, held to what the route takes before anything
+/// is spent: the body to send it. A refusal names the member as the caller
+/// wrote it.
+fn hold_to_route(
+    request: &mut ProxyRequest,
+    to: &Route,
+    max_output_tokens: u32,
+    stream: bool,
+) -> Result<Value, RequestRefusal> {
+    let refuse =
+        |param: &str, message: &str| Err(RequestRefusal::unsupported(param, message.to_string()));
+    let eidola = to.upstream.listed().is_some();
+    if !request.is_strict() && (eidola || matches!(to.upstream, Upstream::Local { .. })) {
+        request.soften_later_system(to.prompt_format());
+    }
+    // **A setting goes only where it applies.** `reasoning_effort` is an
+    // external backend's own member, for its reader to judge; an Eidola model
+    // whose format is not known, and a local engine's template, say nothing of
+    // what they render.
+    let takes_effort = match &to.upstream {
+        Upstream::OpenAi { .. } => true,
+        _ => to.prompt_format().is_some(),
+    };
+    if request.reasoning_effort.is_some() && !takes_effort {
+        return refuse(
+            &request.reply.param("reasoning_effort"),
+            "this model's route does not take a reasoning effort: leave it out",
+        );
+    }
+    if request.begun().is_some() && !eidola {
+        return refuse(
+            &request
+                .reply
+                .param(&format!("input[{}].status", request.input.len() - 1)),
+            "this backend is asked with chat completions, which cannot go on with an item: \
+             leave it out",
+        );
+    }
+    let body = request.body(to.wire, &to.wire_model, max_output_tokens, stream);
+    if let Some(limit) = to.upstream.padding().limit() {
+        let spends = to.upstream.pricing().is_some();
+        let values = super::contract::check_size(&body, limit, spends)?;
+        // The rules are the items', by whichever API they are asked.
+        let items = match to.wire {
+            Wire::Items => None,
+            Wire::Chat => {
+                Some(request.body(Wire::Items, &to.wire_model, max_output_tokens, stream))
+            }
+        };
+        super::contract::check_items(items.as_ref().unwrap_or(&body), values, to.prompt_format())
+            .map_err(|refusal| RequestRefusal {
+            param: request.reply.param(&refusal.param),
+            ..refusal
+        })?;
+    }
+    Ok(body)
+}
+
+/// What a sent body's prompt is rendered from, as a prefix-cache anchor
+/// compares it. Under `tool_choice: "none"` a node strips the tools first, so
+/// none are compared; prices count what is sent ([`ProxyRequest::
+/// counted_prompt`]).
+struct PromptOf<'a> {
+    settings: crate::prefix_cache::PromptSettings<'a>,
+    tools: &'a [Value],
+    /// The body's `input`, or its `messages`.
+    sent: &'a [Value],
+}
+
+impl<'a> PromptOf<'a> {
+    fn new(wire: Wire, request: &ProxyRequest, body: &'a Value) -> Self {
+        let list = |name: &str| {
+            body.get(name)
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+        };
+        Self {
+            settings: crate::prefix_cache::PromptSettings::of(body),
+            tools: if request.shown_tools().is_empty() {
+                &[]
+            } else {
+                list("tools")
+            },
+            sent: list(match wire {
+                Wire::Chat => "messages",
+                Wire::Items => "input",
+            }),
+        }
+    }
+}
+
+/// A sent body's completion ceiling.
+fn ceiling_of(wire: Wire, body: &Value) -> u32 {
+    let ceiling = &body[match wire {
+        Wire::Chat => "max_completion_tokens",
+        Wire::Items => "max_output_tokens",
+    }];
+    ceiling
+        .as_u64()
+        .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+fn declared_prompt(prefix: CachedPrefix) -> Prompt {
+    Prompt::Declared {
+        cached_tokens: u64::from(prefix.cached_tokens),
+        new_tokens: u64::from(prefix.new_tokens),
+    }
+}
+
+/// One whole event of a route's stream: a direct engine's read strictly, as the
+/// gateway reads a node ([`crate::whole_answer::node_event`]), and any other
+/// backend's leniently. `None` for one that says nothing.
+fn read_event(
+    event: &[u8],
+    terminator: &[u8],
+    strict: bool,
+    to: &Route,
+) -> Result<Option<NodeEvent>, AppError> {
+    if strict {
+        crate::whole_answer::node_event(event, terminator, &to.backend_id)
+    } else {
+        Ok(lenient_event(event))
+    }
+}
+
+/// Keep the answered `request`, sent as `body`, as an anchor of its lineage
+/// ([`ProxyCacheStore::note_answered`]), **against the key that carried it**,
+/// with its answer where the engine said the answer's items render to what it
+/// generated. A no-op for a request that carried no key, one that continued an
+/// item, whose prompt does not end where a new answer's does, and one whose
+/// engine reported no prompt tokens.
+fn note_answer(route: &ProxyRoute, request: &ProxyRequest, body: &Value, answer: &Answered) {
     let Some(cache) = &route.cache else {
         return;
     };
-    if !request.asks_for_a_new_turn() {
-        return;
-    }
     let Some(identity) = *cache.claimed.lock().expect("claimed key lock poisoned") else {
         return;
     };
-    let Some(prompt_tokens) = prompt_tokens.filter(|t| *t > 0) else {
+    let Some(usage) = answer.usage.filter(|usage| usage.input_tokens > 0) else {
         return;
     };
-    let (_, messages, _) = prompt_of(body);
-    let cache_tools = effective_tools(body);
-    cache.store.note_answered(
-        &cache.lineage,
-        identity,
-        ResumePoint {
-            prompt_digest: crate::prefix_cache::prompt_digest(
-                crate::turn_items::Wire::Chat,
-                crate::prefix_cache::PromptSettings::of(body),
-                cache_tools,
-                messages,
-            ),
-            message_count: messages.len() as i64,
-            prompt_tokens,
-            answer: None,
-        },
-    );
-}
-
-/// How a streaming route's events are read, and what of them its caller is
-/// sent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Relay {
-    /// A direct engine: read strictly, as the gateway reads a node
-    /// ([`crate::whole_answer::node_event`]), and whole only once it says
-    /// `[DONE]`. Its chunks reach the caller as the gateway forwards them
-    /// ([`engine_chunk`]).
-    Engine,
-    /// The Eidola gateway, the route that bills. **Its stream carries two
-    /// things that are this app's, not the caller's**: the terminal metadata
-    /// event (`eidola.chat.completion.metadata`, Eidola's own object with no
-    /// `choices`, carrying the refunds), which the caller is never sent, and
-    /// the usage chunk the server sends whether or not it was asked, which
-    /// the caller is sent only when it asked (`stream_options.include_usage`).
-    Billed,
-    /// Any other backend: its events pass through, the model named as the
-    /// caller named it.
-    Plain,
-}
-
-/// One upstream event as the relay read it.
-#[derive(Debug, Default)]
-struct RelayedEvent {
-    /// The event as the caller is sent it, without its terminator; `None`
-    /// for an event the caller is not sent.
-    out: Option<Vec<u8>>,
-    /// The `refunds` it carried, which never travel downstream.
-    refund: Option<Value>,
-    /// The prompt tokens its `usage` reported.
-    prompt_tokens: Option<i64>,
-    /// It was `[DONE]`.
-    done: bool,
-    /// A choice in it named a finish reason.
-    names_finish: bool,
-}
-
-impl Relay {
-    fn of(route: &ProxyRoute) -> Self {
-        match &route.to.upstream {
-            Upstream::Engine { .. } => Relay::Engine,
-            Upstream::Gateway { .. } => Relay::Billed,
-            Upstream::Local { .. } | Upstream::OpenAi { .. } => Relay::Plain,
-        }
+    if request.begun().is_some() {
+        return;
     }
-
-    /// Whether a stream that ended on its own said it was over: `[DONE]` from
-    /// a node, as the gateway requires of one, and from any other backend
-    /// `[DONE]` or a finish reason — the rule the app's own turns hold every
-    /// such stream to ([`crate::whole_answer::Strictness::Lenient`]).
-    fn finished(self, done: bool, names_finish: bool) -> bool {
-        match self {
-            Relay::Engine => done,
-            Relay::Billed | Relay::Plain => done || names_finish,
-        }
-    }
-
-    /// Read one complete event (`terminator` is the boundary that ended
-    /// it): what it tells this app, taken before anything is filtered, and
-    /// what of it the caller is sent. An error is an event a node does not
-    /// write, which fails the stream.
-    fn event(
-        self,
-        event: &[u8],
-        terminator: &[u8],
-        include_usage: bool,
-        canonical: &str,
-        backend_id: &str,
-    ) -> Result<RelayedEvent, AppError> {
-        use crate::whole_answer::NodeEvent;
-        let parsed = match self {
-            Relay::Engine => crate::whole_answer::node_event(event, terminator, backend_id)?,
-            Relay::Billed | Relay::Plain => lenient_event(event),
-        };
-        let json = match parsed {
-            // Padding, comments and anything that is not JSON go through as
-            // they came.
-            None => {
-                return Ok(RelayedEvent {
-                    out: Some(event.to_vec()),
-                    ..RelayedEvent::default()
-                });
-            }
-            Some(NodeEvent::Done) => {
-                return Ok(RelayedEvent {
-                    out: Some(event.to_vec()),
-                    done: true,
-                    ..RelayedEvent::default()
-                });
-            }
-            Some(NodeEvent::Json(json)) => json,
-        };
-        let prompt_tokens = json
-            .get("usage")
-            .and_then(|u| u.get("prompt_tokens"))
-            .and_then(Value::as_i64);
-        let names_finish = json
-            .get("choices")
-            .and_then(Value::as_array)
-            .is_some_and(|choices| {
-                choices
-                    .iter()
-                    .any(|c| c.get("finish_reason").is_some_and(|r| !r.is_null()))
-            });
-        let (out, refund) = match self {
-            Relay::Engine => match engine_chunk(json, include_usage) {
-                Some(chunk) => {
-                    let (out, refund) =
-                        forward_sse_event(format!("data: {chunk}").as_bytes(), canonical);
-                    (Some(out), refund)
-                }
-                None => (None, None),
-            },
-            Relay::Billed => {
-                let (out, refund) = forward_sse_event(event, canonical);
-                (
-                    gateway_event_for_caller(&json, include_usage).then_some(out),
-                    refund,
-                )
-            }
-            Relay::Plain => {
-                let (out, refund) = forward_sse_event(event, canonical);
-                (Some(out), refund)
-            }
-        };
-        Ok(RelayedEvent {
-            out,
-            refund,
-            prompt_tokens,
-            done: false,
-            names_finish,
-        })
-    }
+    let wire = route.to.wire;
+    let prompt = PromptOf::new(wire, request, body);
+    let given = &answer.answer;
+    let replayed = given.ending.replays && !given.items.is_empty();
+    let point = ResumePoint {
+        prompt_digest: crate::prefix_cache::prompt_digest(
+            wire,
+            prompt.settings,
+            prompt.tools,
+            prompt.sent,
+        ),
+        message_count: prompt.sent.len() as i64,
+        prompt_tokens: i64::from(usage.input_tokens),
+        answer: replayed.then(|| crate::prefix_cache::ResumeAnswer {
+            digest: crate::prefix_cache::answer_digest(&given.items),
+            items: given.items.len() as i64,
+            tokens: i64::from(usage.output_tokens),
+        }),
+    };
+    let generated = Generated::of(&request.input, &given.items);
+    cache
+        .store
+        .note_answered(&cache.lineage, identity, Anchor { point, generated });
 }
 
 /// An event of any stream but a node's: `[DONE]`, its JSON data, or `None`
 /// for one that carries neither (padding, a comment, data that is not JSON).
-fn lenient_event(event: &[u8]) -> Option<crate::whole_answer::NodeEvent> {
-    use crate::whole_answer::NodeEvent;
+fn lenient_event(event: &[u8]) -> Option<NodeEvent> {
     let data = crate::sse_event_data(std::str::from_utf8(event).ok()?)?;
     let data = data.trim_start();
     if data == "[DONE]" {
         return Some(NodeEvent::Done);
     }
     serde_json::from_str(data).ok().map(NodeEvent::Json)
-}
-
-/// Whether the caller is sent one event of the Eidola server's stream
-/// ([`Relay::Billed`]): never its metadata event, and its usage chunk (empty
-/// `choices`) only when the caller asked for usage.
-fn gateway_event_for_caller(json: &Value, include_usage: bool) -> bool {
-    if json.get("object").and_then(Value::as_str) == Some(crate::whole_answer::METADATA_OBJECT) {
-        return false;
-    }
-    let usage_only = json
-        .get("choices")
-        .and_then(Value::as_array)
-        .is_some_and(Vec::is_empty);
-    include_usage || !usage_only
-}
-
-/// A request body's `tools`, `messages` and completion ceiling, as the pricing
-/// contract reads them.
-fn prompt_of(body: &Value) -> (&[Value], &[Value], u32) {
-    let array = |name: &str| {
-        body.get(name)
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
-    };
-    let max_completion_tokens = body
-        .get("max_completion_tokens")
-        .and_then(Value::as_u64)
-        .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX));
-    (array("tools"), array("messages"), max_completion_tokens)
-}
-
-/// The tool schemas a node renders into the prompt for `body`: its `tools`, or
-/// empty when `tool_choice` is `"none"` (a node strips `tools` under `"none"`
-/// before prompt rendering). Used for prefix-cache matching and anchor
-/// recording only; pricing and hold calculations read raw [`prompt_of`].
-fn effective_tools(body: &Value) -> &[Value] {
-    if body.get("tool_choice").and_then(Value::as_str) == Some("none") {
-        &[]
-    } else {
-        prompt_of(body).0
-    }
 }
 
 /// Send `outbound` on `route`'s client. A direct engine's request is bounded
@@ -2822,32 +2296,6 @@ async fn proxy_send(
         .exchange(sent)
         .await
         .map_err(|e| (e.never_left(), e.into_app_error(&route.to.backend_id)))
-}
-
-/// One chunk of a direct engine's stream as the proxy forwards it: the
-/// gateway's reading of a node's chunks. Running `usage` on a delta chunk is
-/// taken off, a chunk that only counts tokens (`"delta":{}` and nothing
-/// else) is not forwarded, and the usage chunk (no `choices`) is forwarded
-/// only to a caller that asked for usage. `None` for a chunk not forwarded.
-fn engine_chunk(mut chunk: Value, caller_wants_usage: bool) -> Option<Value> {
-    let choices = chunk.get("choices").and_then(Value::as_array)?;
-    if choices.is_empty() {
-        return caller_wants_usage.then_some(chunk);
-    }
-    let counts_only = choices.iter().all(|choice| {
-        choice
-            .get("delta")
-            .and_then(Value::as_object)
-            .is_some_and(|d| d.is_empty())
-            && choice.get("finish_reason").is_none_or(Value::is_null)
-    });
-    if counts_only {
-        return None;
-    }
-    if let Some(object) = chunk.as_object_mut() {
-        object.remove("usage");
-    }
-    Some(chunk)
 }
 
 /// Build the upstream request so its header set is **exactly** the allowlist.
@@ -2882,7 +2330,7 @@ fn build_upstream_request(
     let builder = route
         .client
         .client()
-        .post(format!("{}/v1/chat/completions", route.to.base_url))
+        .post(format!("{}{}", route.to.base_url, route.to.wire.path()))
         .record_backend(&route.to.backend_id)
         .record_credential(spend.map(|spend| spend.first_nonce().to_string()));
     // A direct engine's request is prepared by its route alone, its
@@ -2970,15 +2418,16 @@ fn proxy_keyed_body(
     })
 }
 
-/// Send one event downstream, and let a failed send be the fact it is.
+/// The answer's stream on its way to the caller.
 ///
 /// **The one door out of the forwarding loop**, so no send can be made whose
 /// result nobody reads: the ending a stream is recorded as is decided from
-/// `downstream_gone` (see [`stream_delivery`]), and a discarded failure seals a
-/// delivery that did not happen as `Complete`. The `Open` event, every
-/// forwarded event and the unterminated tail all go through here for that
-/// reason — the tail was the one that did not, and it is exactly the send most
-/// likely to meet a caller who has already gone.
+/// [`Self::gone`] (see [`stream_delivery`]), and a discarded failure would seal
+/// a delivery that did not happen as `Complete`.
+///
+/// **Each send is awaited, on a bounded queue**, which is what makes a client
+/// that stops reading stop being served rather than be buffered at. A caller
+/// that goes away drops the receiver, which fails the send at once.
 ///
 /// **A caller that stops reading is a caller that has gone**, once a send has
 /// waited [`CALLER_STALL_LIMIT`] for room: a tool that holds its connection
@@ -2986,56 +2435,94 @@ fn proxy_keyed_body(
 /// billed turn short of the refunds at its end. Past the limit nothing more is
 /// forwarded; a billed turn reads on to its refunds and settles, and one with
 /// nothing to settle ends its read, as for any departure. The `spare` place
-/// in the queue then carries an error event behind what was already queued,
-/// so a caller that reads again finds its stream failed, never a clean end
-/// short of its answer.
-async fn deliver(
-    sender: &tokio::sync::mpsc::Sender<ProxyStreamEvent>,
-    event: ProxyStreamEvent,
-    downstream_gone: &mut bool,
-    spare: &mut Option<tokio::sync::mpsc::OwnedPermit<ProxyStreamEvent>>,
-) {
-    deliver_within(sender, event, downstream_gone, spare, CALLER_STALL_LIMIT).await;
-}
-
-/// The place [`deliver`] holds back for telling a stalled caller its stream
-/// was cut — **only from a queue with room for the answer besides**: a
-/// caller's one-place queue, held back, would leave no room for any event,
-/// and every send would wait out the stall limit though the caller reads.
-fn spare_place(
-    sender: &tokio::sync::mpsc::Sender<ProxyStreamEvent>,
-) -> Option<tokio::sync::mpsc::OwnedPermit<ProxyStreamEvent>> {
-    if sender.max_capacity() < 2 {
-        return None;
-    }
-    sender.clone().try_reserve_owned().ok()
-}
-
-/// [`deliver`], with the stall limit given.
-async fn deliver_within(
-    sender: &tokio::sync::mpsc::Sender<ProxyStreamEvent>,
-    event: ProxyStreamEvent,
-    downstream_gone: &mut bool,
-    spare: &mut Option<tokio::sync::mpsc::OwnedPermit<ProxyStreamEvent>>,
+/// in the queue then carries the failure behind what was already queued, so a
+/// caller that reads again finds its stream failed, never a clean end short of
+/// its answer.
+struct Delivery<'a> {
+    sender: &'a tokio::sync::mpsc::Sender<ProxyStreamEvent>,
+    /// Whether the caller went away, or was taken as gone.
+    gone: bool,
+    /// The place held back for telling a stalled caller its stream was cut.
+    spare: Option<tokio::sync::mpsc::OwnedPermit<ProxyStreamEvent>>,
     stall_limit: std::time::Duration,
-) {
-    if *downstream_gone {
-        return;
+    /// When the caller was last sent anything.
+    last_sent: std::time::Instant,
+}
+
+/// How long a caller is left with nothing while the upstream is at work before
+/// it is sent a comment: well inside the silence HTTP clients bound a body by.
+const KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl<'a> Delivery<'a> {
+    /// Commit to a `200`. **A caller that has already gone is noticed here
+    /// rather than at the first event**: an upstream that answers and closes
+    /// with nothing in it would otherwise leave the ending classified as a
+    /// complete delivery to a caller who was not there.
+    async fn open(sender: &'a tokio::sync::mpsc::Sender<ProxyStreamEvent>) -> Self {
+        let gone = sender.send(ProxyStreamEvent::Open).await.is_err();
+        Self {
+            sender,
+            gone,
+            // **Only from a queue with room for the answer besides**: a
+            // one-place queue, held back, would leave no room for any event.
+            spare: (sender.max_capacity() >= 2)
+                .then(|| sender.clone().try_reserve_owned().ok())
+                .flatten(),
+            stall_limit: CALLER_STALL_LIMIT,
+            last_sent: std::time::Instant::now(),
+        }
     }
-    match crate::rt::timeout(stall_limit, sender.send(event)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(_)) => *downstream_gone = true,
-        Err(_) => {
-            *downstream_gone = true;
-            if let Some(spare) = spare.take() {
-                let cut = AppError::Network {
-                    message: "the stream was cut: the caller stopped reading it".to_string(),
-                };
-                spare.send(ProxyStreamEvent::Chunk(
-                    crate::proxy::http::error_answer(&cut).as_event(),
-                ));
+
+    async fn send(&mut self, events: Vec<u8>, writer: &mut Writer) {
+        if self.gone || events.is_empty() {
+            return;
+        }
+        let sending = self.sender.send(ProxyStreamEvent::Chunk(events));
+        match crate::rt::timeout(self.stall_limit, sending).await {
+            Ok(Ok(())) => self.last_sent = std::time::Instant::now(),
+            Ok(Err(_)) => self.gone = true,
+            Err(_) => {
+                self.gone = true;
+                if let Some(spare) = self.spare.take() {
+                    let cut = AppError::Network {
+                        message: "the stream was cut: the caller stopped reading it".to_string(),
+                    };
+                    spare.send(ProxyStreamEvent::Chunk(
+                        writer.fail(&crate::proxy::http::error_answer(&cut)),
+                    ));
+                }
             }
         }
+    }
+
+    async fn keep_alive(&mut self, writer: &mut Writer) {
+        if self.last_sent.elapsed() >= KEEP_ALIVE {
+            self.send(b": keep-alive\n\n".to_vec(), writer).await;
+        }
+    }
+
+    /// Send the end of the answer `reader` read, where the stream gave a whole
+    /// one; `said_so` is whether it ended with `[DONE]`. `keep` is given the
+    /// answer first: a tool sends its next request as soon as it has this one's
+    /// end, and that one may declare what this one left.
+    async fn end(
+        &mut self,
+        mut reader: AnswerReader,
+        said_so: bool,
+        writer: &mut Writer,
+        keep: impl FnOnce(&Answered),
+    ) -> Result<Answered, AppError> {
+        let mut last = Vec::new();
+        reader.end(said_so, |event, items| {
+            last.extend(writer.write(event, items));
+        })?;
+        let answer = reader.finish()?;
+        keep(&answer);
+        last.extend(writer.finish(&answer));
+        self.send(last, writer).await;
+        // Nothing after a whole answer is followed by word that it was cut.
+        self.spare = None;
+        Ok(answer)
     }
 }
 
@@ -3158,97 +2645,6 @@ fn malformed_stream_answer(backend_id: &str, status: u16) -> AppError {
     }
 }
 
-/// One SSE event on its way downstream, and the refund it was carrying.
-///
-/// **Byte-identical unless one of two fields is this app's business.** The
-/// answer a model gave is not this app's to reformat, so an event whose
-/// payloads carry neither is passed through exactly as it arrived; those two
-/// are the only reasons an event is ever rebuilt, and they are the outbound
-/// half of the same allowlist discipline the headers take:
-///
-/// - **`refund`** — wallet material this app consumes, which may not travel.
-/// - **`model`** — the caller asked for `<model>@<backend>` and the wire
-///   request carries the backend's own spelling, so a chunk answers with the
-///   *unqualified* id. The blocking transport rewrites that field for exactly
-///   this reason: a tool that stores what came back and reuses it names a model
-///   with no backend, which resolves to the default one — a request answered by
-///   a different backend than the one it was answered by last time, and, where
-///   two backends serve the same name, a display that conflates them. The field
-///   is rewritten only where the payload already has one, so nothing is added
-///   to an event that never claimed a model.
-///
-/// **And the token is taken, not merely dropped.** The Eidola server closes a
-/// stream with a metadata event (`object == "eidola.chat.completion.metadata"`)
-/// carrying the refund, immediately before `[DONE]` (and with no `[DONE]` after
-/// it when it cut the stream short) — and it sends that event
-/// *even when its own best-effort persistence of the token failed*, which is
-/// exactly the case where the recovery endpoint can never answer. Discarding
-/// the token and asking recovery for it would then strand the credential in
-/// `spending` for good, with the one usable copy having arrived in-band and
-/// been thrown away. So the filter hands it back and recovery becomes the
-/// fallback for its *absence* — the order the blocking path already keeps.
-/// The object handed back is `RefundInfo` (`{refund, issuer_key_id}`), the
-/// same shape `PendingSpend::apply` reads from a blocking body.
-fn forward_sse_event(event: &[u8], canonical: &str) -> (Vec<u8>, Option<Value>) {
-    let Ok(text) = std::str::from_utf8(event) else {
-        return (event.to_vec(), None);
-    };
-    // **Fields are split by the same scanner that split the events.** An event
-    // is a run of lines, and `str::lines()` knows only two of the format's
-    // three line endings — so `id: 1\rdata: {…}` arrived as one line with no
-    // `data:` prefix and its payload was invisible: no model rewrite, and no
-    // refund found in the metadata event that settles the credential.
-    let lines = crate::split_event_lines(text);
-    // **And the event's data is assembled before it is parsed** — one value,
-    // the `data:` fields joined with `\n`, which is what the format says an
-    // event carries (`sse_event_data`). Parsing field by field read a payload
-    // the sender split across lines as fragments that are each not JSON, and
-    // the event went out untouched: no model rewrite, no refund.
-    let Some(mut value) = crate::sse_event_data(text)
-        .and_then(|data| serde_json::from_str::<Value>(data.trim_start()).ok())
-    else {
-        return (event.to_vec(), None);
-    };
-    let refund = crate::inline_refund(&value).cloned();
-    let carries_refunds = value
-        .get(eidola_common::spend_credentials::REFUNDS_MEMBER)
-        .is_some();
-    let misnames = value
-        .get("model")
-        .and_then(Value::as_str)
-        .is_some_and(|model| model != canonical);
-    if !carries_refunds && !misnames {
-        return (event.to_vec(), None);
-    }
-    if let Some(object) = value.as_object_mut() {
-        object.remove(eidola_common::spend_credentials::REFUNDS_MEMBER);
-        if object.contains_key("model") {
-            object.insert("model".to_string(), Value::String(canonical.to_string()));
-        }
-    }
-    // Rebuilt line by line with the terminator each line actually carried, so
-    // an event this app rewrites is framed the way the sender framed it. The
-    // rewritten value takes the place of the **first** data field and the rest
-    // are dropped: it is one value, and re-serialised JSON has no newline in it
-    // to split across fields again. Every other field keeps its place.
-    let mut out = String::with_capacity(text.len());
-    let mut written = false;
-    for (line, terminator) in &lines {
-        if crate::sse_data_field(line).is_some() {
-            if written {
-                continue;
-            }
-            written = true;
-            out.push_str("data: ");
-            out.push_str(&value.to_string());
-        } else {
-            out.push_str(line);
-        }
-        out.push_str(terminator);
-    }
-    (out.into_bytes(), refund)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3346,130 +2742,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_downstream_body_is_read_by_allowlist() {
-        let body = serde_json::json!({
-            "model": "m@local",
-            "messages": [{"role": "user", "content": "hi"}],
-            "temperature": 0.5,
-            "top_p": 0.9,
-            "stop": ["END"],
-            "tools": [{"type": "function"}],
-            "tool_choice": "auto",
-            "stream": true,
-            "stream_options": {"include_usage": true, "something_else": 1},
-            "max_tokens": 128,
-            "add_generation_prompt": false,
-            "continue_final_message": "reasoning_content",
-            "logit_bias": {},
-            "x-vendor-extension": "whatever a future SDK sends"
-        });
-        let request = ProxyChatRequest::from_json(&body).expect("read");
-        assert_eq!(request.model, "m@local");
-        let mut unknown = request.unknown_members.clone();
-        unknown.sort();
-        assert_eq!(
-            unknown,
-            ["stream_options.something_else", "x-vendor-extension"],
-            "what a key that refuses unknown members would refuse; a neutral `logit_bias` says nothing"
-        );
-        assert!(request.stream);
-        assert_eq!(request.max_completion_tokens, Some(128), "`max_tokens` too");
-        assert_eq!(request.tool_schemas().len(), 1);
-
-        // The unknown fields are simply not represented — there is nowhere for
-        // them to be forwarded from.
-        let upstream = Inner::proxy_request_body(&request, "m", 128, true);
-        let object = upstream.as_object().expect("object");
-        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
-        keys.sort_unstable();
-        assert_eq!(
-            keys,
-            vec![
-                "add_generation_prompt",
-                "continue_final_message",
-                "max_completion_tokens",
-                "messages",
-                "model",
-                "stop",
-                "stream",
-                "stream_options",
-                "temperature",
-                "tool_choice",
-                "tools",
-                "top_p",
-            ],
-            "no downstream key this app did not decide to send"
-        );
-        // A continuation travels as the caller spelled it: the server and its
-        // engines hold it to their rule.
-        assert_eq!(object["add_generation_prompt"], false);
-        assert_eq!(object["continue_final_message"], "reasoning_content");
-        assert_eq!(
-            object["model"], "m",
-            "the backend's own id goes on the wire"
-        );
-        assert_eq!(
-            object["stream_options"],
-            serde_json::json!({"include_usage": true}),
-            "the one option the outer shape expresses, rebuilt rather than \
-             forwarded — `something_else` is a key nobody decided to send"
-        );
-    }
-
-    /// **Asking for usage is the caller's decision on every route kind.**
-    ///
-    /// It used to be `stream && !bills`, which is a fact about billing standing
-    /// in for a fact about the caller — and it swept up external OpenAI
-    /// backends, which carry no pricing either, adding a field the downstream
-    /// never sent to a server that may not implement it.
-    #[test]
-    fn a_usage_chunk_is_asked_for_only_when_the_caller_asked() {
-        let ask = |stream_options: Value, stream: bool| {
-            let mut body = serde_json::json!({
-                "model": "m@acme",
-                "messages": [{"role": "user", "content": "hi"}],
-                "stream": stream,
-            });
-            if !stream_options.is_null() {
-                body["stream_options"] = stream_options;
-            }
-            let request = ProxyChatRequest::from_json(&body).expect("read");
-            Inner::proxy_request_body(&request, "m", 128, stream)
-                .get("stream_options")
-                .cloned()
-        };
-        assert_eq!(ask(Value::Null, true), None, "nothing asked, nothing added");
-        assert_eq!(
-            ask(serde_json::json!({"include_usage": false}), true),
-            None,
-            "and `false` is an answer, not an absence"
-        );
-        assert_eq!(
-            ask(serde_json::json!({"include_usage": true}), true),
-            Some(serde_json::json!({"include_usage": true})),
-            "asked for, so sent"
-        );
-        assert_eq!(
-            ask(serde_json::json!({"include_usage": true}), false),
-            None,
-            "the option means nothing off a stream, so it never travels on one"
-        );
-    }
-
-    #[test]
-    fn a_body_without_the_two_required_fields_is_refused() {
-        assert!(ProxyChatRequest::from_json(&serde_json::json!("not an object")).is_err());
-        assert!(
-            ProxyChatRequest::from_json(&serde_json::json!({"messages": []})).is_err(),
-            "no model"
-        );
-        assert!(
-            ProxyChatRequest::from_json(&serde_json::json!({"model": "m"})).is_err(),
-            "no messages"
-        );
-    }
-
     /// The floor is the turn path's, and a floor has two edges: what it lets
     /// through matters as much as what it stops. Everything the app's own chat
     /// reads without complaint is accepted here, or the proxy would be holding
@@ -3495,155 +2767,6 @@ mod tests {
             !is_completion(&serde_json::json!([{"choices": []}])),
             "array"
         );
-    }
-
-    #[test]
-    fn an_sse_event_is_forwarded_byte_for_byte() {
-        let event = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}";
-        let (out, refund) = forward_sse_event(event, "m@acme");
-        assert_eq!(
-            out,
-            event.to_vec(),
-            "nothing this app does may alter what the model said"
-        );
-        assert!(refund.is_none());
-        assert_eq!(
-            forward_sse_event(b"data: [DONE]", "m@acme").0,
-            b"data: [DONE]".to_vec()
-        );
-        // A non-UTF-8 event still travels.
-        assert_eq!(
-            forward_sse_event(&[0xff, 0xfe], "m@acme").0,
-            vec![0xff, 0xfe]
-        );
-        // And an event already naming the model the caller asked for is left
-        // exactly as it arrived — the rewrite is a correction, not a pass.
-        let named = br#"data: {"model":"m@acme","choices":[]}"#;
-        assert_eq!(forward_sse_event(named, "m@acme").0, named.to_vec());
-    }
-
-    /// **A chunk names the model the caller asked for.** The caller named
-    /// `<model>@<backend>` and the wire request carries the backend's own
-    /// spelling, so a chunk answers with the unqualified id — which a tool that
-    /// stores and reuses it turns into a request for the *default* backend, and
-    /// which conflates two backends serving one name in any display. The
-    /// blocking transport rewrites that field; this is the streaming twin.
-    #[test]
-    fn a_streamed_chunk_names_the_model_the_caller_asked_for() {
-        let (out, refund) = forward_sse_event(
-            br#"data: {"id":"c1","model":"m","choices":[{"delta":{"content":"hi"}}]}"#,
-            "m@acme",
-        );
-        let text = String::from_utf8(out).expect("utf-8");
-        assert!(text.contains(r#""model":"m@acme""#), "{text}");
-        assert!(
-            text.contains(r#""content":"hi""#),
-            "what the model said is untouched: {text}"
-        );
-        assert!(refund.is_none());
-
-        // Nothing is *added*: an event that never claimed a model does not
-        // acquire one, and `[DONE]` is not JSON at all.
-        let bare = br#"data: {"choices":[{"delta":{"content":"hi"}}]}"#;
-        assert_eq!(forward_sse_event(bare, "m@acme").0, bare.to_vec());
-
-        // And the two rewrites compose on one event: the terminal metadata
-        // carries a refund, and a chunk carrying both loses one and gains the
-        // other.
-        let (out, refund) = forward_sse_event(
-            br#"data: {"model":"m","refunds":[{"refund":"material","issuer_key_id":"ab"}]}"#,
-            "m@acme",
-        );
-        let text = String::from_utf8(out).expect("utf-8");
-        assert!(!text.contains("material"), "{text}");
-        assert!(text.contains(r#""model":"m@acme""#), "{text}");
-        assert_eq!(refund.expect("the refunds")[0]["refund"], "material");
-    }
-
-    /// One event through `relay`, terminated as an SSE event is.
-    fn relayed(relay: Relay, event: &str, include_usage: bool) -> RelayedEvent {
-        relay
-            .event(event.as_bytes(), b"\n\n", include_usage, "m@acme", "acme")
-            .expect("a readable event")
-    }
-
-    #[test]
-    fn a_billed_stream_keeps_its_own_events_from_the_caller_after_reading_them() {
-        // The metadata event: its refund is taken, and the caller is sent
-        // nothing of it.
-        let metadata = relayed(
-            Relay::Billed,
-            r#"data: {"object":"eidola.chat.completion.metadata","id":"x","privacy":{},"refunds":[{"refund":"r","issuer_key_id":"ab"}]}"#,
-            true,
-        );
-        assert!(metadata.out.is_none());
-        assert_eq!(metadata.refund.expect("the refunds")[0]["refund"], "r");
-
-        // The usage chunk: its counts are read either way, and it reaches only
-        // a caller that asked.
-        let usage = r#"data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":2}}"#;
-        let unasked = relayed(Relay::Billed, usage, false);
-        assert!(unasked.out.is_none());
-        assert_eq!(unasked.prompt_tokens, Some(7));
-        let asked = relayed(Relay::Billed, usage, true);
-        assert!(asked.out.is_some());
-        assert_eq!(asked.prompt_tokens, Some(7));
-        // Another backend's events are its own and pass through.
-        assert!(relayed(Relay::Plain, usage, false).out.is_some());
-
-        // The stream's own word on its end.
-        let done = relayed(Relay::Billed, "data: [DONE]", false);
-        assert!(done.done && done.out.as_deref() == Some(&b"data: [DONE]"[..]));
-        let finish = relayed(
-            Relay::Billed,
-            r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
-            false,
-        );
-        assert!(finish.names_finish && !finish.done && finish.out.is_some());
-        let delta = relayed(
-            Relay::Billed,
-            r#"data: {"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}"#,
-            false,
-        );
-        assert!(!delta.names_finish && delta.out.is_some());
-        // Padding reaches the caller as it came.
-        assert_eq!(
-            relayed(Relay::Billed, ": pad", false).out.as_deref(),
-            Some(&b": pad"[..])
-        );
-    }
-
-    #[test]
-    fn a_stream_is_finished_only_by_what_its_route_reads_as_an_end() {
-        for relay in [Relay::Billed, Relay::Plain] {
-            assert!(relay.finished(true, false));
-            assert!(relay.finished(false, true));
-            assert!(!relay.finished(false, false), "{relay:?}");
-        }
-        // A node's finish reason is the engine's; the stream may still fail.
-        assert!(Relay::Engine.finished(true, false));
-        assert!(!Relay::Engine.finished(false, true));
-    }
-
-    #[test]
-    fn an_sse_event_carrying_a_refund_yields_it_and_loses_it() {
-        // The server's real terminal event: Eidola's own metadata, with the
-        // refund nested as `RefundInfo` — the shape `PendingSpend::apply` reads.
-        let (out, refund) = forward_sse_event(
-            br#"data: {"object":"eidola.chat.completion.metadata","id":"x","refunds":[{"refund":"credential-material","issuer_key_id":"ab"}]}"#,
-            "m@eidola",
-        );
-        let text = String::from_utf8(out).expect("utf-8");
-        assert!(!text.contains("credential-material"), "{text}");
-        assert!(text.contains("\"id\":\"x\""), "{text}");
-        assert!(text.starts_with("data: "), "{text}");
-
-        // **And the token is handed back rather than dropped** — the server
-        // sends it even when its own persistence failed, which is the one case
-        // where recovery can never answer.
-        let refunds = refund.expect("the refunds the event carried");
-        assert_eq!(refunds[0]["refund"], "credential-material");
-        assert_eq!(refunds[0]["issuer_key_id"], "ab");
     }
 
     /// A one-shot loopback HTTP server answering with `body`. The reads this
@@ -3721,39 +2844,26 @@ mod tests {
         assert!(!answer.over_ceiling);
     }
 
+    fn writer() -> Writer {
+        Writer::new(&Default::default(), "m@acme")
+    }
+
     /// **Every send downstream updates the ending the Record will state.**
     /// The delivery state is what `stream_delivery` reads, so a send whose
     /// result is discarded seals a delivery that did not happen as a complete
-    /// one — which is what the unterminated final event did, the send most
-    /// likely of all to meet a caller who has already gone.
+    /// one.
     #[tokio::test]
     async fn a_send_to_a_caller_that_has_gone_is_not_a_delivery() {
         let (sender, receiver) = tokio::sync::mpsc::channel::<ProxyStreamEvent>(4);
-        let mut downstream_gone = false;
-
-        deliver(
-            &sender,
-            ProxyStreamEvent::Chunk(b"data: hi\n\n".to_vec()),
-            &mut downstream_gone,
-            &mut None,
-        )
-        .await;
-        assert!(!downstream_gone, "a caller that is there receives it");
+        let mut out = Delivery::open(&sender).await;
+        out.send(b"data: hi\n\n".to_vec(), &mut writer()).await;
+        assert!(!out.gone, "a caller that is there receives it");
 
         drop(receiver);
-        deliver(
-            &sender,
-            ProxyStreamEvent::Chunk(b"data: tail".to_vec()),
-            &mut downstream_gone,
-            &mut None,
-        )
-        .await;
-        assert!(
-            downstream_gone,
-            "a send that could not land is not a delivery"
-        );
+        out.send(b"data: more\n\n".to_vec(), &mut writer()).await;
+        assert!(out.gone, "a send that could not land is not a delivery");
         assert_eq!(
-            stream_delivery(downstream_gone, false),
+            stream_delivery(out.gone, false),
             StreamDelivery::CallerGoneReadOn,
             "and the Record says so rather than calling it complete"
         );
@@ -3764,11 +2874,13 @@ mod tests {
     /// reading.
     #[tokio::test]
     async fn a_one_place_queue_holds_nothing_back() {
-        let (one, _read) = tokio::sync::mpsc::channel::<ProxyStreamEvent>(1);
-        assert!(spare_place(&one).is_none());
+        let (one, mut read) = tokio::sync::mpsc::channel::<ProxyStreamEvent>(1);
+        let out = Delivery::open(&one).await;
+        assert!(out.spare.is_none());
+        read.recv().await.expect("the opening");
         assert_eq!(one.capacity(), 1, "the place is the answer's");
         let (two, _read) = tokio::sync::mpsc::channel::<ProxyStreamEvent>(2);
-        assert!(spare_place(&two).is_some());
+        assert!(Delivery::open(&two).await.spare.is_some());
     }
 
     /// **A caller that stops reading is taken as gone** once a send has
@@ -3778,43 +2890,21 @@ mod tests {
     /// sent, not a clean end short of its answer.
     #[tokio::test]
     async fn a_caller_that_stops_reading_is_not_waited_on() {
-        let (sender, mut unread) = tokio::sync::mpsc::channel::<ProxyStreamEvent>(2);
-        let mut spare = spare_place(&sender);
-        assert!(spare.is_some());
-        let mut downstream_gone = false;
-        let limit = std::time::Duration::from_millis(50);
-
-        deliver_within(
-            &sender,
-            ProxyStreamEvent::Chunk(b"data: one\n\n".to_vec()),
-            &mut downstream_gone,
-            &mut spare,
-            limit,
-        )
-        .await;
-        assert!(!downstream_gone, "there was room for the first");
+        let (sender, mut unread) = tokio::sync::mpsc::channel::<ProxyStreamEvent>(3);
+        let mut out = Delivery::open(&sender).await;
+        out.stall_limit = std::time::Duration::from_millis(50);
+        out.send(b"data: one\n\n".to_vec(), &mut writer()).await;
+        assert!(!out.gone, "there was room for the first");
 
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            deliver_within(
-                &sender,
-                ProxyStreamEvent::Chunk(b"data: two\n\n".to_vec()),
-                &mut downstream_gone,
-                &mut spare,
-                limit,
-            ),
+            out.send(b"data: two\n\n".to_vec(), &mut writer()),
         )
         .await
         .expect("the send gives up at the stall limit");
-        assert!(
-            downstream_gone,
-            "a caller reading nothing is not delivered to"
-        );
-        assert_eq!(
-            stream_delivery(downstream_gone, false),
-            StreamDelivery::CallerGoneReadOn,
-        );
+        assert!(out.gone, "a caller reading nothing is not delivered to");
 
+        drop(out);
         drop(sender);
         let mut read = Vec::new();
         while let Some(event) = unread.recv().await {
@@ -3825,9 +2915,60 @@ mod tests {
         assert_eq!(read.len(), 2, "{read:?}");
         assert_eq!(read[0], "data: one\n\n");
         assert!(
-            read[1].contains("\"error\"") && read[1].contains("stopped reading"),
+            read[1].starts_with("event: response.failed\n") && read[1].contains("stopped reading"),
             "the stream ends failed: {read:?}"
         );
+    }
+
+    /// A caller that has its whole answer is never told it was cut, though it
+    /// reads nothing of the keep-alives that follow.
+    #[tokio::test]
+    async fn a_whole_answer_is_not_followed_by_a_failure() {
+        let (sender, mut unread) = tokio::sync::mpsc::channel::<ProxyStreamEvent>(3);
+        let mut out = Delivery::open(&sender).await;
+        out.stall_limit = std::time::Duration::from_millis(50);
+        let mut reader = AnswerReader::new(crate::turn_items::Wire::Chat, None, "m");
+        let chunk =
+            serde_json::json!({"choices": [{"delta": {"content": "hi"}, "finish_reason": "stop"}]});
+        reader.read(&chunk, |_, _| {}).expect("a chunk");
+        out.end(reader, true, &mut writer(), |_| {})
+            .await
+            .expect("a whole answer");
+        for _ in 0..2 {
+            out.send(b": keep-alive\n\n".to_vec(), &mut writer()).await;
+        }
+        assert!(out.gone);
+
+        drop(out);
+        drop(sender);
+        let mut read = String::new();
+        while let Some(event) = unread.recv().await {
+            if let ProxyStreamEvent::Chunk(bytes) = event {
+                read += std::str::from_utf8(&bytes).expect("utf-8");
+            }
+        }
+        assert!(read.contains("event: response.completed\n"), "{read}");
+        assert!(!read.contains("response.failed"), "{read}");
+    }
+
+    /// A caller waiting on a long prompt hears that the upstream is at work.
+    #[tokio::test]
+    async fn a_quiet_answer_is_kept_alive() {
+        let (sender, mut read) = tokio::sync::mpsc::channel::<ProxyStreamEvent>(4);
+        let mut out = Delivery::open(&sender).await;
+        read.recv().await.expect("the opening");
+        out.keep_alive(&mut writer()).await;
+        assert!(read.try_recv().is_err(), "nothing is owed yet");
+        out.last_sent = std::time::Instant::now()
+            .checked_sub(KEEP_ALIVE)
+            .expect("the machine has been up that long");
+        out.keep_alive(&mut writer()).await;
+        let ProxyStreamEvent::Chunk(bytes) = read.try_recv().expect("a comment") else {
+            panic!("not a chunk");
+        };
+        assert_eq!(bytes, b": keep-alive\n\n");
+        out.keep_alive(&mut writer()).await;
+        assert!(read.try_recv().is_err(), "once");
     }
 
     /// **A caller that goes while the upstream is silent still ends the read.**
@@ -3963,54 +3104,6 @@ mod tests {
         );
     }
 
-    /// **`null` is not a cap, so the legacy spelling still counts.** SDKs emit
-    /// `null` for an unset field; reading it as present discarded the caller's
-    /// `max_tokens` for the 4096 default — more output, and more billed, than
-    /// asked for. Each spelling is converted before the fallback is taken.
-    #[test]
-    fn a_null_completion_cap_falls_back_to_the_legacy_one() {
-        let cap = |body: Value| {
-            ProxyChatRequest::from_json(&body)
-                .expect("read")
-                .max_completion_tokens
-        };
-        let base = |extra: Value| {
-            let mut body = serde_json::json!({"model": "m", "messages": []});
-            body.as_object_mut()
-                .expect("object")
-                .extend(extra.as_object().expect("object").clone());
-            body
-        };
-        assert_eq!(
-            cap(base(
-                serde_json::json!({"max_completion_tokens": null, "max_tokens": 128})
-            )),
-            Some(128),
-            "null first, the legacy cap behind it"
-        );
-        assert_eq!(
-            cap(base(
-                serde_json::json!({"max_tokens": null, "max_completion_tokens": 64})
-            )),
-            Some(64),
-            "the current spelling wins wherever it is a number"
-        );
-        assert_eq!(
-            cap(base(
-                serde_json::json!({"max_completion_tokens": 64, "max_tokens": 128})
-            )),
-            Some(64),
-            "and outranks the legacy one when both are set"
-        );
-        assert_eq!(
-            cap(base(
-                serde_json::json!({"max_completion_tokens": null, "max_tokens": null})
-            )),
-            None,
-            "both null is no cap at all, so the budget's default applies"
-        );
-    }
-
     #[test]
     fn a_response_that_is_not_server_sent_events_is_not_taken_for_one() {
         use http::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
@@ -4043,10 +3136,9 @@ mod tests {
 
     #[test]
     fn the_completion_budget_honours_the_ask_and_the_declaration() {
-        let asking = |n: Option<u32>| ProxyChatRequest {
+        let asking = |n: Option<u32>| ProxyRequest {
             model: "m".into(),
-            messages: vec![],
-            max_completion_tokens: n,
+            max_output_tokens: n,
             ..Default::default()
         };
         assert_eq!(
@@ -4075,116 +3167,51 @@ mod tests {
         );
     }
 
-    #[test]
-    fn null_continuation_flags_read_as_absent_for_anchoring() {
-        let asks = |extra: Value| {
-            let mut body = serde_json::json!({
-                "model": "m",
-                "messages": [{"role": "user", "content": "hi"}],
-            });
-            body.as_object_mut()
-                .expect("object")
-                .extend(extra.as_object().expect("object").clone());
-            ProxyChatRequest::from_json(&body)
-                .expect("read")
-                .asks_for_a_new_turn()
-        };
-        for anchor in [
-            serde_json::json!({}),
-            serde_json::json!({"add_generation_prompt": null}),
-            serde_json::json!({"continue_final_message": null}),
-            serde_json::json!({"add_generation_prompt": null, "continue_final_message": null}),
-            serde_json::json!({"add_generation_prompt": true, "continue_final_message": false}),
-            serde_json::json!({"add_generation_prompt": true, "continue_final_message": null}),
-            serde_json::json!({"add_generation_prompt": null, "continue_final_message": false}),
-        ] {
-            assert!(asks(anchor.clone()), "expected anchor for {anchor}");
-        }
-        for non_anchor in [
-            serde_json::json!({"add_generation_prompt": false}),
-            serde_json::json!({"add_generation_prompt": false, "continue_final_message": null}),
-            serde_json::json!({"continue_final_message": true, "add_generation_prompt": false}),
-            serde_json::json!({"continue_final_message": true, "add_generation_prompt": null}),
-            serde_json::json!({"continue_final_message": "content", "add_generation_prompt": false}),
-            serde_json::json!({"continue_final_message": "reasoning_content", "add_generation_prompt": false}),
-        ] {
-            assert!(
-                !asks(non_anchor.clone()),
-                "expected non-anchor for {non_anchor}"
-            );
-        }
+    /// A request as a caller's `/v1/responses` body says it.
+    fn asked(body: Value) -> ProxyRequest {
+        ProxyRequest::from_json(&body).expect("read")
+    }
+
+    /// An answer whose engine counted 512 prompt tokens.
+    fn answered() -> Answered {
+        let body = serde_json::json!({
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 512, "completion_tokens": 1},
+        });
+        Answered::of_completion(&body, None).expect("an answer")
     }
 
     #[test]
-    fn effective_tools_strips_on_tool_choice_none_while_prompt_of_stays_raw() {
-        let tool = serde_json::json!({
-            "type": "function",
-            "function": {"name": "calc", "parameters": {"type": "object"}}
-        });
-        let make = |choice: Option<Value>| {
-            let mut body = serde_json::json!({
-                "model": "m",
-                "messages": [{"role": "user", "content": "hi"}],
-                "tools": [tool.clone()],
-                "max_completion_tokens": 64,
-            });
-            if let Some(choice) = choice {
-                body["tool_choice"] = choice;
+    fn prices_count_the_tools_sent_and_anchors_those_shown() {
+        let tool = serde_json::json!({"type": "function", "name": "calc"});
+        for (choice, shown) in [(Value::Null, 1), ("auto".into(), 1), ("none".into(), 0)] {
+            let request = asked(serde_json::json!({
+                "model": "m", "input": "hi", "tools": [tool], "tool_choice": choice,
+            }));
+            for (wire, name) in [(Wire::Chat, "messages"), (Wire::Items, "input")] {
+                let body = request.body(wire, "m", 64, true);
+                assert_eq!(body["tools"].as_array().unwrap().len(), 1, "{choice}");
+                let prompt = PromptOf::new(wire, &request, &body);
+                assert_eq!(prompt.tools.len(), shown, "{choice}");
+                assert_eq!(prompt.sent, body[name].as_array().unwrap().as_slice());
+                assert_eq!(ceiling_of(wire, &body), 64);
             }
-            body
-        };
-
-        for choice in [None, Some(Value::Null), Some(serde_json::json!("auto"))] {
-            let body = make(choice.clone());
-            let req = ProxyChatRequest::from_json(&body).expect("read");
-            assert_eq!(
-                prompt_of(&body).0,
-                std::slice::from_ref(&tool),
-                "{choice:?}"
-            );
-            assert_eq!(
-                effective_tools(&body),
-                std::slice::from_ref(&tool),
-                "{choice:?}"
-            );
-            assert_eq!(
-                req.effective_tool_schemas(),
-                std::slice::from_ref(&tool),
-                "{choice:?}"
-            );
         }
-
-        let none_body = make(Some(serde_json::json!("none")));
-        let none_req = ProxyChatRequest::from_json(&none_body).expect("read");
-        assert_eq!(
-            prompt_of(&none_body).0,
-            std::slice::from_ref(&tool),
-            "pricing and holds keep raw tools under tool_choice: none"
-        );
-        assert!(effective_tools(&none_body).is_empty());
-        assert!(none_req.effective_tool_schemas().is_empty());
-        assert_eq!(none_req.tool_schemas(), std::slice::from_ref(&tool));
     }
 
     #[test]
-    fn anchor_recording_and_declaration_match_on_effective_tools_even_in_one_lineage() {
-        let tool_a = serde_json::json!({
-            "type": "function",
-            "function": {"name": "alpha", "parameters": {"type": "object"}}
-        });
-        let tool_b = serde_json::json!({
-            "type": "function",
-            "function": {"name": "beta", "parameters": {"type": "object"}}
-        });
-        let m1 = vec![serde_json::json!({"role": "user", "content": "one"})];
-        let m2 = vec![
-            serde_json::json!({"role": "user", "content": "one"}),
-            serde_json::json!({"role": "assistant", "content": "ok"}),
-            serde_json::json!({"role": "user", "content": "two"}),
-        ];
+    fn anchor_recording_and_declaration_match_on_the_tools_shown_even_in_one_lineage() {
+        let tool = |name: &str| serde_json::json!({"type": "function", "name": name});
+        let one = serde_json::json!([{"role": "user", "content": "one"}]);
+        let two = serde_json::json!([
+            {"role": "user", "content": "one"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "two"},
+        ]);
 
         let store = Arc::new(ProxyCacheStore::default());
-        let lineage = ProxyLineage::of("k", false, "b", "m", Some("s"), &[], &m1).expect("lineage");
+        let lineage =
+            ProxyLineage::of("k", false, "b", "m", Some("s"), &[], one.get(0)).expect("lineage");
         let scope = CacheScope {
             policy: crate::prefix_cache::PromptCachePolicy {
                 idle_ttl_ms: 60_000,
@@ -4219,66 +3246,90 @@ mod tests {
             clock,
             claimed: Arc::new(Mutex::new(Some(identity))),
         });
+        let send =
+            |route: &ProxyRoute, request: &ProxyRequest| request.body(route.to.wire, "m", 64, true);
 
-        let body_none_a = serde_json::json!({
-            "model": "m",
-            "messages": m1,
-            "tools": [tool_a.clone()],
-            "tool_choice": "none",
-        });
-        let req_none_a = ProxyChatRequest::from_json(&body_none_a).expect("read");
-        note_proxy_answer(&route, &req_none_a, &body_none_a, Some(512));
-
-        // Same lineage, different effective tools (`auto` with `tool_a`): must not match.
-        let body_auto_a = serde_json::json!({
-            "model": "m",
-            "messages": m2,
-            "tools": [tool_a],
-            "tool_choice": "auto",
-        });
-        assert_eq!(
-            store.declaration(
-                &lineage,
-                "m",
-                &scope,
-                1_000,
-                crate::prefix_cache::PromptSettings::of(&body_auto_a),
-                effective_tools(&body_auto_a),
-                prompt_of(&body_auto_a).1,
-                8192,
-            ),
-            None,
-            "auto must not match an anchor recorded under tool_choice: none"
-        );
-
-        // Same lineage, same effective tools (`none` with `tool_b` or omitted `tools`): matches.
-        for matching in [
-            serde_json::json!({
-                "model": "m",
-                "messages": m2,
-                "tools": [tool_b],
-                "tool_choice": "none",
-            }),
-            serde_json::json!({
-                "model": "m",
-                "messages": m2,
-            }),
-        ] {
-            assert!(
-                store
-                    .declaration(
-                        &lineage,
-                        "m",
-                        &scope,
-                        1_000,
-                        crate::prefix_cache::PromptSettings::of(&matching),
-                        effective_tools(&matching),
-                        prompt_of(&matching).1,
+        let first = asked(serde_json::json!({
+            "model": "m", "input": one, "tools": [tool("alpha")], "tool_choice": "none",
+        }));
+        // A continuation's prompt does not end where a new answer's does.
+        let continued = asked(serde_json::json!({
+            "model": "m", "input": [{"role": "user", "content": "one"},
+                {"role": "assistant", "content": "o", "status": "incomplete"}],
+        }));
+        note_answer(&route, &continued, &send(&route, &continued), &answered());
+        let declares = |body: Value| {
+            let request = asked(body);
+            let body = send(&route, &request);
+            let prompt = PromptOf::new(Wire::Chat, &request, &body);
+            store
+                .declaration(&lineage, "m", &scope, 1_000, |point| {
+                    crate::prefix_cache::declaration(
+                        point,
+                        prompt.settings,
+                        prompt.tools,
+                        prompt.sent,
                         8192,
                     )
-                    .is_some(),
-                "expected match for {matching}"
-            );
+                })
+                .is_some()
+        };
+        assert!(!declares(serde_json::json!({"model": "m", "input": two})));
+
+        note_answer(&route, &first, &send(&route, &first), &answered());
+        assert!(
+            !declares(serde_json::json!({
+                "model": "m", "input": two, "tools": [tool("alpha")], "tool_choice": "auto",
+            })),
+            "auto must not match an anchor recorded under tool_choice: none"
+        );
+        assert!(declares(serde_json::json!({
+            "model": "m", "input": two, "tools": [tool("beta")], "tool_choice": "none",
+        })));
+        assert!(declares(serde_json::json!({"model": "m", "input": two})));
+    }
+
+    /// What each kind of route takes is checked before anything is spent, and
+    /// said in the caller's own terms.
+    #[test]
+    fn a_request_is_held_to_what_its_route_takes() {
+        let route = test_route("http://127.0.0.1:9").to;
+        let hold = |route: &Route, body: Value, strict: bool| {
+            let mut request = asked(body);
+            request.caller = Some(super::super::ProxyCaller {
+                strict_fields: strict,
+                ..caller()
+            });
+            hold_to_route(&mut request, route, 64, true).map_err(|refusal| refusal.param)
+        };
+        let effort = serde_json::json!({
+            "model": "m", "input": "hi", "reasoning": {"effort": "low"},
+        });
+        let begun = serde_json::json!({"model": "m", "instructions": "s", "input": [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": "a", "status": "incomplete"},
+        ]});
+        let later = serde_json::json!({"model": "m", "input": [
+            {"role": "user", "content": "q"}, {"role": "developer", "content": "d"},
+        ]});
+        // An external backend judges what it is sent, and is sent no item to
+        // go on with.
+        let sent = hold(&route, effort.clone(), true).expect("sent");
+        assert_eq!(sent["reasoning_effort"], "low");
+        assert_eq!(
+            hold(&route, begun.clone(), false).unwrap_err(),
+            "input[1].status"
+        );
+        let sent = hold(&route, later, false).expect("sent");
+        assert_eq!(sent["messages"][1]["role"], "system");
+    }
+
+    fn caller() -> super::super::ProxyCaller {
+        super::super::ProxyCaller {
+            key_id: "k".into(),
+            auto_prompt_cache: false,
+            strict_fields: false,
+            epoch: 0,
         }
     }
 }

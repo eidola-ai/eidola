@@ -33,6 +33,12 @@ use eidola_app_core::ipc::Shutdown;
 use eidola_app_core::proxy::{LocalExposure, ProxySettings, ProxySettingsUpdate, http};
 use std::sync::Arc;
 
+/// Whether a Record row is an answer asked for, through either API a route may
+/// be asked through.
+fn is_ask(path: &str) -> bool {
+    matches!(path, "/v1/responses" | "/v1/chat/completions")
+}
+
 /// Run an async test body on a dedicated OS thread — `AppCore` owns its own
 /// tokio runtime and dropping it while another is active on the same thread
 /// panics. Mirrors `tests/chat_path.rs`.
@@ -299,9 +305,9 @@ fn a_latched_process_starts_no_work_for_a_key_it_would_admit() {
             ));
             let (mut reader, mut writer) = tokio::io::split(client);
             let request = post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
-                &format!(r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}]}}"#),
+                &format!(r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hi"}}]}}"#),
             );
             writer.write_all(request.as_bytes()).await.expect("write");
             writer.flush().await.expect("flush");
@@ -372,9 +378,9 @@ fn only_the_backends_the_reader_ticked_are_offered() {
         let (status, body) = runtime.block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
-                &format!(r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}]}}"#),
+                &format!(r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hi"}}]}}"#),
             ),
         ));
         assert_eq!(status, 404, "{body}");
@@ -566,9 +572,9 @@ fn only_loaded_means_a_request_cannot_start_an_engine() {
         let (status, body) = runtime.block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
-                r#"{"model":"nothing-loaded@local","messages":[{"role":"user","content":"hi"}]}"#,
+                r#"{"model":"nothing-loaded@local","input":[{"role":"user","content":"hi"}]}"#,
             ),
         ));
         assert_eq!(status, 404, "{body}");
@@ -594,7 +600,7 @@ fn completion_rows(core: &AppCore) -> Vec<eidola_app_core::RequestInfo> {
         .block_on(core.list_requests(50, 0))
         .expect("record")
         .into_iter()
-        .filter(|r| r.path == "/v1/chat/completions")
+        .filter(|r| is_ask(&r.path))
         .collect()
 }
 
@@ -605,10 +611,10 @@ fn ask_both_ways(core: &Arc<AppCore>, key: &str, model: &str) -> [(u16, String);
         core.runtime().block_on(exchange(
             core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 key,
                 &format!(
-                    r#"{{"model":"{model}","messages":[{{"role":"user","content":"hi"}}],"stream":{stream}}}"#
+                    r#"{{"model":"{model}","input":[{{"role":"user","content":"hi"}}],"stream":{stream}}}"#
                 ),
             ),
         ))
@@ -930,15 +936,18 @@ fn a_proxied_completion_is_neither_laddered_nor_continued() {
         let (status, body) = runtime.block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
-                &format!(
-                    r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hello"}}]}}"#
-                ),
+                &format!(r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hello"}}]}}"#),
             ),
         ));
         assert_eq!(status, 200, "{body}");
-        assert!(body.contains(r#""finish_reason":"length""#), "{body}");
+        let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(answer["status"], "incomplete", "{body}");
+        assert_eq!(
+            answer["incomplete_details"]["reason"], "max_output_tokens",
+            "{body}"
+        );
         let bodies = mock.chat_bodies();
         assert_eq!(bodies.len(), 1, "not continued");
         assert_eq!(bodies[0]["max_completion_tokens"], 65_536);
@@ -962,10 +971,10 @@ fn a_flat_priced_model_is_held_at_its_flat_price() {
         let (status, body) = runtime.block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
                 &format!(
-                    r#"{{"model":"{FLAT_MODEL}","messages":[{{"role":"user","content":"hello"}}]}}"#
+                    r#"{{"model":"{FLAT_MODEL}","input":[{{"role":"user","content":"hello"}}]}}"#
                 ),
             ),
         ));
@@ -1000,10 +1009,10 @@ fn a_hold_past_one_denomination_is_refused_as_the_requests_problem() {
         let (status, body) = core.runtime().block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
                 &format!(
-                    r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"{prompt}"}}]}}"#
+                    r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"{prompt}"}}]}}"#
                 ),
             ),
         ));
@@ -1030,8 +1039,7 @@ fn a_hold_past_one_denomination_is_refused_as_the_requests_problem() {
 /// (`eidola_common::prompt_rules`), read from the architecture its catalog row
 /// names (here Qwen3.5): a `system` message after the first, a conversation
 /// holding no user's query, a replayed tool call whose arguments are no
-/// object, a continuation the format does not do, and a thinking setting
-/// whose members disagree. Each is answered `400` naming the
+/// object, and a continuation the format does not do. Each is answered `400` naming the
 /// member in `param`, blocking and streaming alike, with no credential issued
 /// and no completion sent, and the Record keeps it. A setting the model
 /// renders is sent, in the members the gateway reads.
@@ -1046,6 +1054,7 @@ fn a_request_its_models_renderer_refuses_is_refused_before_paying() {
         with_account(&core);
         let key = armed(&core);
         let core = Arc::new(core);
+        set_strict(&core, true);
         let asked = serde_json::json!([{"role": "user", "content": "hi"}]);
         let refused = [
             (
@@ -1055,7 +1064,7 @@ fn a_request_its_models_renderer_refuses_is_refused_before_paying() {
                     {"role": "user", "content": "again"},
                 ]),
                 serde_json::json!({}),
-                "messages[1]",
+                "input[1]",
             ),
             (
                 serde_json::json!([
@@ -1063,37 +1072,24 @@ fn a_request_its_models_renderer_refuses_is_refused_before_paying() {
                     {"role": "user", "content": "<tool_response>42</tool_response>"},
                 ]),
                 serde_json::json!({}),
-                "messages",
+                "input",
             ),
             (
                 serde_json::json!([
                     {"role": "user", "content": "hi"},
-                    {"role": "assistant", "content": null, "tool_calls": [
-                        {"id": "c", "type": "function", "function": {"name": "f", "arguments": "[]"}}
-                    ]},
-                    {"role": "tool", "tool_call_id": "c", "content": "r"},
+                    {"type": "function_call", "call_id": "c", "name": "f", "arguments": "[]"},
+                    {"type": "function_call_output", "call_id": "c", "output": "r"},
                 ]),
                 serde_json::json!({}),
-                "messages[1].tool_calls[0].function.arguments",
+                "input[1].arguments",
             ),
             (
                 serde_json::json!([
                     {"role": "user", "content": "hi"},
-                    {"role": "assistant", "content": "The answer is"},
+                    {"role": "assistant", "content": "The answer is", "status": "incomplete"},
                 ]),
-                serde_json::json!({"continue_final_message": true, "add_generation_prompt": false}),
-                "continue_final_message",
-            ),
-            (
-                asked.clone(),
-                serde_json::json!({"enable_thinking": false, "reasoning_effort": "low"}),
-                "reasoning_effort",
-            ),
-            (
-                asked.clone(),
-                serde_json::json!({"chat_template_kwargs": {"enable_thinking": true},
-                                   "reasoning_effort": "none"}),
-                "reasoning_effort",
+                serde_json::json!({}),
+                "input[1].status",
             ),
         ];
         for (messages, extra, param) in &refused {
@@ -1103,7 +1099,7 @@ fn a_request_its_models_renderer_refuses_is_refused_before_paying() {
                 let body = completion_body(messages, extra);
                 let (status, answer) = core
                     .runtime()
-                    .block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+                    .block_on(exchange(&core, &post("/v1/responses", &key, &body)));
                 assert_eq!(status, 400, "{answer}");
                 let error: serde_json::Value = serde_json::from_str(&answer).expect("json");
                 assert_eq!(error["error"]["param"], *param, "{answer}");
@@ -1119,31 +1115,29 @@ fn a_request_its_models_renderer_refuses_is_refused_before_paying() {
                 .all(|row| row.response_status.is_none() && row.credential_nonce.is_none()),
             "{rows:#?}"
         );
-        // A level outside OpenAI's, the two spellings of the switch
-        // disagreeing, and a template argument no route honors are refused
-        // the same way.
+        // A level outside OpenAI's, and the switches other APIs have for it, are
+        // refused the same way.
         for (extra, param, code) in [
             (
-                serde_json::json!({"reasoning_effort": "max"}),
-                "reasoning_effort",
+                serde_json::json!({"reasoning": {"effort": "max"}}),
+                "reasoning.effort",
                 "invalid_value",
             ),
             (
-                serde_json::json!({"enable_thinking": true,
-                                   "chat_template_kwargs": {"enable_thinking": false}}),
+                serde_json::json!({"enable_thinking": true}),
                 "enable_thinking",
-                "invalid_value",
+                "unsupported_value",
             ),
             (
                 serde_json::json!({"chat_template_kwargs": {"preserve_thinking": false}}),
-                "chat_template_kwargs.preserve_thinking",
+                "chat_template_kwargs",
                 "unsupported_value",
             ),
         ] {
             let body = completion_body(&asked, extra);
             let (status, answer) = core
                 .runtime()
-                .block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+                .block_on(exchange(&core, &post("/v1/responses", &key, &body)));
             assert_eq!(status, 400, "{answer}");
             let error: serde_json::Value = serde_json::from_str(&answer).expect("json");
             assert_eq!(error["error"]["param"], param, "{answer}");
@@ -1151,27 +1145,29 @@ fn a_request_its_models_renderer_refuses_is_refused_before_paying() {
         }
         assert_eq!(mock.issuance_requests(), 0, "no credential was issued");
         assert_eq!(mock.chat_hits(), 0, "no completion reached the upstream");
-        // A setting Qwen3.5 renders is sent as the gateway reads it: an
-        // effort as given, and vLLM's spelling of the switch as the member.
-        for (extra, member, value) in [
-            (
-                serde_json::json!({"reasoning_effort": "low"}),
-                "reasoning_effort",
-                serde_json::json!("low"),
-            ),
-            (
-                serde_json::json!({"chat_template_kwargs": {"enable_thinking": true}}),
-                "enable_thinking",
-                serde_json::json!(true),
-            ),
-        ] {
-            let answer = complete(&core, &key, &completion_body(&asked, extra));
-            assert!(answer["choices"].is_array(), "{answer}");
-            let sent = mock.chat_bodies();
-            let sent = sent.last().expect("sent");
-            assert_eq!(sent[member], value, "{sent}");
-            assert!(sent.get("chat_template_kwargs").is_none(), "{sent}");
-        }
+        // A setting Qwen3.5 renders is sent as the gateway reads it.
+        let extra = serde_json::json!({"reasoning": {"effort": "low", "summary": "auto"}});
+        complete(&core, &key, &completion_body(&asked, extra));
+        let sent = mock.chat_bodies().pop().expect("sent");
+        assert_eq!(sent["reasoning_effort"], "low", "{sent}");
+        assert!(sent.get("reasoning").is_none(), "{sent}");
+        // A later system message, refused under a key that refuses what cannot
+        // be honored, is said as the user's under any other.
+        set_strict(&core, false);
+        complete(
+            &core,
+            &key,
+            &completion_body(&refused[0].0, refused[0].1.clone()),
+        );
+        let sent = mock.chat_bodies().pop().expect("sent");
+        assert!(
+            sent["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m["role"] == "user")
+        );
+        assert_eq!(sent["messages"][1]["content"], "be brief", "{sent}");
     });
 }
 
@@ -1196,7 +1192,7 @@ fn a_stop_sequence_is_sent_to_qwen4() {
                 &key,
                 &completion_body(&asked, serde_json::json!({"stop": stop})),
             );
-            assert!(answer["choices"].is_array(), "{answer}");
+            assert!(answer["status"] == "completed", "{answer}");
             let sent = mock.chat_bodies();
             let sent = sent.last().expect("sent");
             assert_eq!(sent["stop"], stop, "{sent}");
@@ -1205,10 +1201,10 @@ fn a_stop_sequence_is_sent_to_qwen4() {
 }
 
 /// **A thinking setting goes only where it applies.** An external
-/// OpenAI-compatible backend is sent `reasoning_effort`, its own API's member,
-/// as the caller spelled it, for its reader to judge; `enable_thinking`, no
-/// member of that API, is refused before anything is sent, as both are on an
-/// Eidola route whose catalog row names no architecture.
+/// OpenAI-compatible backend is sent the caller's `reasoning.effort` as its own
+/// API's `reasoning_effort`, for its reader to judge; an Eidola route whose
+/// catalog row names no architecture takes none. `enable_thinking`, no member
+/// of either API, is refused before anything is sent.
 #[test]
 fn a_thinking_setting_goes_only_where_it_applies() {
     run(|| {
@@ -1228,19 +1224,18 @@ fn a_thinking_setting_goes_only_where_it_applies() {
         let answer = complete(
             &core,
             &key,
-            &body(serde_json::json!({"reasoning_effort": "max"})),
+            &body(serde_json::json!({"reasoning": {"effort": "max"}})),
         );
-        assert!(answer["choices"].is_array(), "{answer}");
+        assert!(answer["status"] == "completed", "{answer}");
         let sent = mock.chat_bodies();
         assert_eq!(sent.last().expect("sent")["reasoning_effort"], "max");
         for extra in [
             serde_json::json!({"enable_thinking": false}),
-            serde_json::json!({"chat_template_kwargs": {"enable_thinking": true}}),
+            serde_json::json!({"enable_thinking": true}),
         ] {
-            let (status, answer) = core.runtime().block_on(exchange(
-                &core,
-                &post("/v1/chat/completions", &key, &body(extra)),
-            ));
+            let (status, answer) = core
+                .runtime()
+                .block_on(exchange(&core, &post("/v1/responses", &key, &body(extra))));
             assert_eq!(status, 400, "{answer}");
             let error: serde_json::Value = serde_json::from_str(&answer).expect("json");
             assert_eq!(error["error"]["param"], "enable_thinking", "{answer}");
@@ -1257,8 +1252,8 @@ fn a_thinking_setting_goes_only_where_it_applies() {
         let core = Arc::new(core);
         for (extra, param) in [
             (
-                serde_json::json!({"reasoning_effort": "low"}),
-                "reasoning_effort",
+                serde_json::json!({"reasoning": {"effort": "low"}}),
+                "reasoning.effort",
             ),
             (
                 serde_json::json!({"enable_thinking": true}),
@@ -1268,7 +1263,7 @@ fn a_thinking_setting_goes_only_where_it_applies() {
             let body = completion_body(&asked, extra);
             let (status, answer) = core
                 .runtime()
-                .block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+                .block_on(exchange(&core, &post("/v1/responses", &key, &body)));
             assert_eq!(status, 400, "{answer}");
             let error: serde_json::Value = serde_json::from_str(&answer).expect("json");
             assert_eq!(error["error"]["param"], param, "{answer}");
@@ -1317,31 +1312,31 @@ fn a_body_the_gateway_would_refuse_is_refused_before_paying() {
         let user = serde_json::json!({"role": "user", "content": "hi"});
         let refused = [
             (
-                serde_json::json!([{"role": "developer", "content": "be brief"}, user]),
+                serde_json::json!([{"role": "critic", "content": "be brief"}, user]),
                 serde_json::json!({}),
-                "messages[0]",
+                "input[0].role",
                 "invalid_value",
             ),
             (
                 serde_json::json!([{"role": "user", "content": [
-                    {"type": "image_url", "image_url": {"url": "https://example.invalid/a.png"}}
+                    {"type": "input_image", "image_url": "https://example.invalid/a.png"}
                 ]}]),
                 serde_json::json!({}),
-                "messages[0].content[0]",
+                "input[0].content[0]",
                 "unsupported_value",
             ),
             (
                 serde_json::json!([user]),
                 serde_json::json!({"tools": [
-                    {"type": "function", "function": {"name": "f", "strict": true}}
+                    {"type": "function", "name": "f", "strict": true}
                 ]}),
-                "tools[0].function.strict",
+                "tools[0].strict",
                 "unsupported_value",
             ),
             (
                 serde_json::json!([user]),
                 serde_json::json!({"tool_choice": "required", "tools": [
-                    {"type": "function", "function": {"name": "f"}}
+                    {"type": "function", "name": "f"}
                 ]}),
                 "tool_choice",
                 "unsupported_value",
@@ -1378,14 +1373,14 @@ fn a_body_the_gateway_would_refuse_is_refused_before_paying() {
             ),
             (
                 serde_json::json!([user]),
-                serde_json::json!({"response_format": {"type": "json_object"}}),
-                "response_format",
+                serde_json::json!({"text": {"format": {"type": "json_object"}}}),
+                "text.format",
                 "unsupported_value",
             ),
             (
                 serde_json::json!([user]),
-                serde_json::json!({"max_tokens": 0}),
-                "max_tokens",
+                serde_json::json!({"max_output_tokens": 0}),
+                "max_output_tokens",
                 "invalid_value",
             ),
         ];
@@ -1396,7 +1391,7 @@ fn a_body_the_gateway_would_refuse_is_refused_before_paying() {
                 let body = completion_body(messages, extra);
                 let (status, answer) = core
                     .runtime()
-                    .block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+                    .block_on(exchange(&core, &post("/v1/responses", &key, &body)));
                 assert_eq!(status, 400, "{answer}");
                 let error: serde_json::Value = serde_json::from_str(&answer).expect("json");
                 assert_eq!(error["error"]["param"], *param, "{answer}");
@@ -1417,20 +1412,14 @@ fn a_body_the_gateway_would_refuse_is_refused_before_paying() {
             &key,
             &completion_body(
                 &serde_json::json!([user]),
-                serde_json::json!({"n": 1, "seed": null, "response_format": {"type": "text"},
+                serde_json::json!({"n": 1, "seed": null, "text": {"format": {"type": "text"}},
                                    "logit_bias": {}, "presence_penalty": 0}),
             ),
         );
-        assert!(answer["choices"].is_array(), "{answer}");
+        assert!(answer["status"] == "completed", "{answer}");
         let sent = mock.chat_bodies();
         assert_eq!(sent.len(), 1);
-        for member in [
-            "n",
-            "seed",
-            "response_format",
-            "logit_bias",
-            "presence_penalty",
-        ] {
+        for member in ["n", "seed", "text", "logit_bias", "presence_penalty"] {
             assert!(sent[0].get(member).is_none(), "{}", sent[0]);
         }
         assert_eq!(mock.contract_refusals(), Vec::<String>::new());
@@ -1460,7 +1449,7 @@ fn a_seed_reaches_the_route_that_honors_it() {
             );
             let (status, answer) = core
                 .runtime()
-                .block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+                .block_on(exchange(&core, &post("/v1/responses", &key, &body)));
             assert_eq!(status, 200, "{answer}");
             let sent = mock.chat_bodies();
             assert_eq!(
@@ -1486,9 +1475,9 @@ fn a_seed_reaches_the_route_that_honors_it() {
             core.runtime().block_on(exchange(
                 &core,
                 &post(
-                    "/v1/chat/completions",
+                    "/v1/responses",
                     &key,
-                    &serde_json::json!({"model": "m@local", "messages": [user], "seed": seed})
+                    &serde_json::json!({"model": "m@local", "input": [user], "seed": seed})
                         .to_string(),
                 ),
             ))
@@ -1535,7 +1524,7 @@ fn top_k_and_min_p_reach_the_routes_that_honor_them() {
             );
             let (status, answer) = core
                 .runtime()
-                .block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+                .block_on(exchange(&core, &post("/v1/responses", &key, &body)));
             assert_eq!(status, 200, "{answer}");
             let sent = mock.chat_bodies();
             let sent = sent.last().unwrap();
@@ -1558,13 +1547,13 @@ fn top_k_and_min_p_reach_the_routes_that_honor_them() {
                 .expect("expose local");
         });
         let local = |extra: serde_json::Value| {
-            let mut body = serde_json::json!({"model": "m@local", "messages": [user]});
+            let mut body = serde_json::json!({"model": "m@local", "input": [user]});
             for (k, v) in extra.as_object().unwrap() {
                 body[k] = v.clone();
             }
             core.runtime().block_on(exchange(
                 &core,
-                &post("/v1/chat/completions", &key, &body.to_string()),
+                &post("/v1/responses", &key, &body.to_string()),
             ))
         };
         for (extra, param, code) in [
@@ -1606,7 +1595,7 @@ fn top_k_and_min_p_reach_the_routes_that_honor_them() {
         .unwrap();
         body["model"] = serde_json::json!("m@acme");
         let answer = complete(&core, &key, &body.to_string());
-        assert!(answer["choices"].is_array(), "{answer}");
+        assert!(answer["status"] == "completed", "{answer}");
         let sent = mock.chat_bodies();
         let sent = sent.last().expect("sent");
         assert_eq!(
@@ -1634,23 +1623,22 @@ fn a_strict_key_refuses_an_unknown_member_a_flexible_one_drops() {
         let messages = serde_json::json!([
             {"role": "system", "content": "be brief", "cache_control": {"type": "ephemeral"}},
             {"role": "user", "content": [
-                {"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}
+                {"type": "input_text", "text": "hi", "cache_control": {"type": "ephemeral"}}
             ]},
-            {"role": "assistant", "content": null, "refusal": null, "tool_calls": [
-                {"id": "c", "type": "function", "index": 0,
-                 "function": {"name": "f", "arguments": "{}"}}
-            ]},
-            {"role": "tool", "tool_call_id": "c", "content": "r", "x_meta": {"trace": 1}},
+            {"type": "function_call", "id": "fc_1", "call_id": "c", "name": "f",
+             "arguments": "{}", "index": 0, "caller": null},
+            {"type": "function_call_output", "call_id": "c", "output": "r",
+             "x_meta": {"trace": 1}},
         ]);
         let extra = serde_json::json!({
             "user": "someone", "metadata": {}, "store": null,
-            "tools": [{"type": "function", "function": {"name": "f", "parameters": {}}}],
+            "tools": [{"type": "function", "name": "f", "parameters": {}}],
         });
         let body = completion_body(&messages, extra.clone());
 
         // Flexible: answered, sent as the gateway's type names it.
         let answer = complete(&core, &key, &body);
-        assert!(answer["choices"].is_array(), "{answer}");
+        assert!(answer["status"] == "completed", "{answer}");
         assert_eq!(mock.contract_refusals(), Vec::<String>::new());
         let sent = mock.chat_bodies().pop().expect("sent");
         assert!(sent.get("user").is_none(), "{sent}");
@@ -1659,8 +1647,8 @@ fn a_strict_key_refuses_an_unknown_member_a_flexible_one_drops() {
             serde_json::json!({"role": "system", "content": "be brief"})
         );
         assert_eq!(
-            sent["messages"][1]["content"][0],
-            serde_json::json!({"type": "text", "text": "hi"})
+            sent["messages"][1],
+            serde_json::json!({"role": "user", "content": "hi"})
         );
         assert!(
             sent["messages"][2]["tool_calls"][0].get("index").is_none(),
@@ -1678,7 +1666,7 @@ fn a_strict_key_refuses_an_unknown_member_a_flexible_one_drops() {
                 value["stream"] = serde_json::json!(stream);
                 let (status, answer) = core.runtime().block_on(exchange(
                     &core,
-                    &post("/v1/chat/completions", &key, &value.to_string()),
+                    &post("/v1/responses", &key, &value.to_string()),
                 ));
                 assert_eq!(status, 400, "{answer}");
                 let error: serde_json::Value = serde_json::from_str(&answer).expect("json");
@@ -1691,16 +1679,13 @@ fn a_strict_key_refuses_an_unknown_member_a_flexible_one_drops() {
         nested.as_object_mut().unwrap().remove("user");
         refuse(
             &completion_body(&messages, nested.clone()),
-            "messages[2].tool_calls[0].index",
+            "input[2].index",
         );
         let mut messages = messages.clone();
-        messages[2]["tool_calls"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("index");
+        messages[2].as_object_mut().unwrap().remove("index");
         refuse(
             &completion_body(&messages, nested.clone()),
-            "messages[3].x_meta",
+            "input[3].x_meta",
         );
         assert_eq!(mock.chat_hits(), hits, "nothing reached the upstream");
         assert_eq!(mock.issuance_requests(), issued, "nothing was issued");
@@ -1708,7 +1693,7 @@ fn a_strict_key_refuses_an_unknown_member_a_flexible_one_drops() {
         // What says nothing, and the caching hint, pass a strict key.
         messages[3].as_object_mut().unwrap().remove("x_meta");
         let answer = complete(&core, &key, &completion_body(&messages, nested));
-        assert!(answer["choices"].is_array(), "{answer}");
+        assert!(answer["status"] == "completed", "{answer}");
         assert_eq!(mock.contract_refusals(), Vec::<String>::new());
     });
 }
@@ -1734,38 +1719,40 @@ fn whatever_the_proxy_accepts_the_gateway_reads() {
             serde_json::json!([{"role": "user", "content": "hi"}]),
             serde_json::json!([
                 {"role": "system", "content": "s", "cache_control": {"type": "ephemeral"}},
-                {"role": "user", "content": [{"type": "text", "text": "q", "x": null}]},
+                {"role": "user", "content": [{"type": "input_text", "text": "q", "x": null}]},
             ]),
             serde_json::json!([
                 {"role": "user", "content": "q"},
-                {"role": "assistant", "content": "", "refusal": null, "audio": null,
-                 "tool_calls": [{"id": "c", "type": "function", "index": 0,
-                                 "function": {"name": "f", "arguments": "{\"a\":1}"}}]},
-                {"role": "tool", "tool_call_id": "c", "content": "r", "name": "f"},
+                {"type": "reasoning", "summary": [], "encrypted_content": "theirs"},
+                {"type": "function_call", "call_id": "c", "index": 0, "name": "f",
+                 "arguments": "{\"a\":1}"},
+                {"type": "function_call_output", "call_id": "c", "name": "f",
+                 "output": [{"type": "input_text", "text": "r"}]},
             ]),
             serde_json::json!([
                 {"role": "user", "content": "q", "x_vendor": {"a": 1}},
-                {"role": "assistant", "content": "partial", "reasoning_content": "r"},
+                {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "r"}]},
+                {"role": "assistant", "content": "partial", "status": "incomplete"},
             ]),
         ];
         let tools = [
             serde_json::Value::Null,
-            serde_json::json!([{"type": "function", "function": {"name": "f"}}]),
-            serde_json::json!([{"type": "function", "function":
-                {"name": "f", "description": "d", "parameters": {"type": "object"},
-                 "strict": false, "x": 1}, "namespace": null}]),
-            serde_json::json!([{"type": "function", "function": {"name": "f", "strict": true}}]),
+            serde_json::json!([{"type": "function", "name": "f"}]),
+            serde_json::json!([{"type": "namespace", "name": "n", "description": "d",
+                "tools": [{"type": "function", "name": "f", "description": "d",
+                           "parameters": {"type": "object"}, "strict": false, "x": 1}]}]),
+            serde_json::json!([{"type": "function", "name": "f", "strict": true}]),
         ];
         let extras = [
             serde_json::json!({}),
             serde_json::json!({"user": "u", "metadata": {}, "store": false}),
             serde_json::json!({"n": 1, "seed": null, "logit_bias": {}, "temperature": 0.2,
-                               "top_p": 1, "stop": ["END"], "max_tokens": 32}),
+                               "top_p": 1, "stop": ["END"], "max_output_tokens": 32}),
             serde_json::json!({"n": 2}),
             serde_json::json!({"cache_key": "AAAA", "credentials": [], "cached_prefix": null}),
-            serde_json::json!({"stream_options": {"include_usage": true, "x": 1},
+            serde_json::json!({"stream_options": {"include_obfuscation": false, "x": 1},
                                "parallel_tool_calls": true, "tool_choice": "auto"}),
-            serde_json::json!({"continue_final_message": true, "add_generation_prompt": false}),
+            serde_json::json!({"include": ["reasoning.encrypted_content"]}),
             serde_json::json!({"top_p": 0, "temperature": "warm"}),
         ];
         let mut accepted = 0;
@@ -1785,7 +1772,7 @@ fn whatever_the_proxy_accepts_the_gateway_reads() {
                         let hits = mock.chat_hits();
                         let (status, answer) = core
                             .runtime()
-                            .block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+                            .block_on(exchange(&core, &post("/v1/responses", &key, &body)));
                         if status == 200 {
                             accepted += 1;
                         } else {
@@ -1830,26 +1817,22 @@ fn a_proxied_completion_pays_records_and_creates_no_conversation() {
         let (status, body) = runtime.block_on(exchange(
             &core,
             &probing_post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
-                &format!(
-                    r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hello"}}]}}"#
-                ),
+                &format!(r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hello"}}]}}"#),
             ),
         ));
         assert_eq!(status, 200, "{body}");
         let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
         assert!(
-            answer["choices"][0]["message"]["content"]
-                .as_str()
-                .is_some_and(|c| !c.is_empty()),
+            !answer_text(&answer).is_empty(),
             "an answer came back: {body}"
         );
 
         // **The credential artifact never reaches downstream.**
         assert!(
             answer.get("refund").is_none() && answer.get("refunds").is_none(),
-            "a refund is wallet material, not part of any OpenAI response: {body}"
+            "a refund is wallet material, no part of a response: {body}"
         );
         // **The gateway serves only streams**: the blocking ask went upstream
         // as a stream, and the answer is the one this app assembled from it,
@@ -1860,7 +1843,7 @@ fn a_proxied_completion_pays_records_and_creates_no_conversation() {
         // The model is named as the caller named it, and the answer is the
         // object an OpenAI client reads.
         assert_eq!(answer["model"], MODEL);
-        assert_eq!(answer["object"], "chat.completion", "{body}");
+        assert_eq!(answer["object"], "response", "{body}");
 
         // **It paid.** The harness mints real credentials, so a completed
         // remote call has taken a hold and settled it.
@@ -1888,7 +1871,7 @@ fn a_proxied_completion_pays_records_and_creates_no_conversation() {
         let requests = runtime.block_on(core.list_requests(20, 0)).expect("record");
         let completion = requests
             .iter()
-            .find(|r| r.path == "/v1/chat/completions")
+            .find(|r| is_ask(&r.path))
             .expect("the proxied exchange is in the Record");
         let detail = runtime
             .block_on(core.request_detail(completion.id.clone()))
@@ -1940,9 +1923,9 @@ fn a_non_streamed_answer_cut_short_fails_and_settles_in_band() {
         let (status, body) = runtime.block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
-                &format!(r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}]}}"#),
+                &format!(r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hi"}}]}}"#),
             ),
         ));
         assert_eq!(status, 502, "an upstream failure, not an answer: {body}");
@@ -1981,7 +1964,7 @@ fn a_non_streamed_answer_cut_short_fails_and_settles_in_band() {
             .block_on(core.list_requests(20, 0))
             .expect("record")
             .into_iter()
-            .find(|r| r.path == "/v1/chat/completions")
+            .find(|r| is_ask(&r.path))
             .expect("the exchange is recorded");
         assert!(
             recorded
@@ -2064,10 +2047,9 @@ fn data_payloads(body: &str) -> Vec<String> {
 /// **A billed stream is whole only once it says so**, with and without a
 /// cache key — the streaming twin of
 /// [`a_non_streamed_answer_cut_short_fails_and_settles_in_band`]. The caller
-/// is sent the answer and nothing of this app's (no metadata event, no refund,
-/// no usage it did not ask for); a stream that ended without `[DONE]` ends
-/// with an error event and never a `[DONE]` this app wrote, and its Record row
-/// carries the failure; each input settles exactly once, from the in-band
+/// is sent the answer and nothing of this app's (no metadata event, no refund);
+/// a stream that ended without `[DONE]` ends with `response.failed` and never
+/// with a whole answer, and its Record row carries the failure; each input settles exactly once, from the in-band
 /// refund wherever one arrived; and only a whole answer advances a keyed
 /// lineage, so the next request declares a cached prefix only after one.
 #[test]
@@ -2100,7 +2082,7 @@ fn billed_stream_ending(ending: BilledEnding, keyed: bool) {
     let (status, body) = runtime.block_on(exchange(
         &core,
         &post(
-            "/v1/chat/completions",
+            "/v1/responses",
             &key,
             &completion_body(&messages.clone().into(), extra.clone()),
         ),
@@ -2112,32 +2094,25 @@ fn billed_stream_ending(ending: BilledEnding, keyed: bool) {
             "{case}: {body}"
         );
     }
-    for private in [
-        "eidola.chat.completion.metadata",
-        "refund",
-        "\"usage\"",
-        "privacy",
-    ] {
+    for private in ["eidola.chat.completion.metadata", "refund", "privacy"] {
         assert!(
             !body.contains(private),
             "{case}: {private} reached the caller: {body}"
         );
     }
-    let payloads = data_payloads(&body);
-    let last = payloads.last().expect("an event");
+    let last = last_event(&body);
     match ending.failure {
         None => {
-            assert_eq!(last, "[DONE]", "{case}: {body}");
-            assert!(!body.contains("\"error\""), "{case}: {body}");
+            assert!(is_whole(&body), "{case}: {body}");
         }
         Some(failure) => {
             assert!(
-                !body.contains("[DONE]"),
+                !body.contains("event: response.completed"),
                 "{case}: never synthesized: {body}"
             );
-            let error: serde_json::Value = serde_json::from_str(last).expect("an error event");
+            assert_eq!(last["type"], "response.failed", "{case}: {body}");
             assert!(
-                error["error"]["message"]
+                last["response"]["error"]["message"]
                     .as_str()
                     .is_some_and(|m| m.contains(failure)),
                 "{case}: the stream ends with its failure said: {body}"
@@ -2200,7 +2175,7 @@ fn billed_stream_ending(ending: BilledEnding, keyed: bool) {
         runtime.block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
                 &completion_body(&messages.into(), extra),
             ),
@@ -2214,55 +2189,8 @@ fn billed_stream_ending(ending: BilledEnding, keyed: bool) {
     }
 }
 
-/// **A billed stream's usage chunk reaches a caller that asked for it**, and
-/// only that caller: the Eidola server sends it whether or not anyone asked.
-#[test]
-fn a_billed_streams_usage_reaches_only_a_caller_that_asked() {
-    for asked in [false, true] {
-        run(move || {
-            let (_mock, core, _dir) = core_for(MockConfig {
-                chat: ChatBehavior::StreamingMetadataThen(StreamEnd::Done),
-                ..Default::default()
-            });
-            with_account(&core);
-            let key = armed(&core);
-            let core = Arc::new(core);
-            let (status, body) = core.runtime().block_on(exchange(
-                &core,
-                &post(
-                    "/v1/chat/completions",
-                    &key,
-                    &format!(
-                        r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}],"stream":true,"stream_options":{{"include_usage":{asked}}}}}"#
-                    ),
-                ),
-            ));
-            assert_eq!(status, 200, "{body}");
-            let usage: Vec<serde_json::Value> = data_payloads(&body)
-                .iter()
-                .filter_map(|d| serde_json::from_str::<serde_json::Value>(d).ok())
-                .filter(|c| c.get("usage").is_some())
-                .collect();
-            if asked {
-                assert_eq!(usage.len(), 1, "{body}");
-                assert_eq!(usage[0]["choices"], serde_json::json!([]), "{body}");
-                assert!(usage[0]["usage"]["prompt_tokens"].is_i64(), "{body}");
-            } else {
-                assert!(usage.is_empty(), "{body}");
-            }
-            assert!(!body.contains("eidola.chat.completion.metadata"), "{body}");
-            assert_eq!(
-                data_payloads(&body).last().map(String::as_str),
-                Some("[DONE]")
-            );
-        });
-    }
-}
-
-/// **The usage breakdown reaches the caller as the gateway reported it**: the
-/// output spent reasoning (`completion_tokens_details.reasoning_tokens`) on
-/// the usage chunk of a stream, and on the usage of an answer assembled for a
-/// caller that did not stream.
+/// **An answer's token counts reach the caller as the gateway reported them**,
+/// those spent reasoning among them, on either transport.
 #[test]
 fn the_reasoning_breakdown_reaches_the_caller_as_the_gateway_reported_it() {
     for streamed in [true, false] {
@@ -2274,35 +2202,27 @@ fn the_reasoning_breakdown_reaches_the_caller_as_the_gateway_reported_it() {
             with_account(&core);
             let key = armed(&core);
             let core = Arc::new(core);
-            let stream = if streamed {
-                r#","stream":true,"stream_options":{"include_usage":true}"#
-            } else {
-                ""
-            };
+            let stream = if streamed { r#","stream":true"# } else { "" };
             let (status, body) = core.runtime().block_on(exchange(
                 &core,
                 &post(
-                    "/v1/chat/completions",
+                    "/v1/responses",
                     &key,
                     &format!(
-                        r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}]{stream}}}"#
+                        r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hi"}}]{stream}}}"#
                     ),
                 ),
             ));
             assert_eq!(status, 200, "{body}");
             let usage = if streamed {
-                data_payloads(&body)
-                    .iter()
-                    .filter_map(|d| serde_json::from_str::<serde_json::Value>(d).ok())
-                    .find_map(|c| c.get("usage").cloned())
-                    .expect("the usage chunk")
+                last_event(&body)["response"]["usage"].clone()
             } else {
                 serde_json::from_str::<serde_json::Value>(&body).expect("the answer")["usage"]
                     .clone()
             };
-            assert_eq!(usage["completion_tokens"], 5, "{body}");
+            assert_eq!(usage["output_tokens"], 5, "{body}");
             assert_eq!(
-                usage["completion_tokens_details"]["reasoning_tokens"], 3,
+                usage["output_tokens_details"]["reasoning_tokens"], 3,
                 "{body}"
             );
         });
@@ -2324,10 +2244,10 @@ fn no_downstream_header_reaches_the_upstream() {
         let (status, _) = runtime.block_on(exchange(
             &core,
             &probing_post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
                 &format!(
-                    r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hello"}}],
+                    r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hello"}}],
                         "temperature":0.5,"logit_bias":{{}},"x-vendor":"anything"}}"#
                 ),
             ),
@@ -2360,7 +2280,7 @@ fn no_downstream_header_reaches_the_upstream() {
 }
 
 #[test]
-fn a_streaming_completion_forwards_the_upstreams_own_events() {
+fn a_streaming_completion_is_given_as_its_events() {
     run(|| {
         let (mock, core, _dir) = core_for(MockConfig {
             chat: ChatBehavior::OkStreaming,
@@ -2374,10 +2294,10 @@ fn a_streaming_completion_forwards_the_upstreams_own_events() {
         let (status, body) = runtime.block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
                 &format!(
-                    r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"stream me"}}],"stream":true}}"#
+                    r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"stream me"}}],"stream":true}}"#
                 ),
             ),
         ));
@@ -2386,10 +2306,7 @@ fn a_streaming_completion_forwards_the_upstreams_own_events() {
             body.contains("data:"),
             "the answer is server-sent events: {body}"
         );
-        assert!(
-            body.contains("[DONE]"),
-            "and it ends where the upstream did"
-        );
+        assert!(is_whole(&body), "and it ends where the upstream did");
         assert!(
             !body.contains("refund"),
             "no credential material travels downstream: {body}"
@@ -2398,7 +2315,7 @@ fn a_streaming_completion_forwards_the_upstreams_own_events() {
 
         let requests = runtime.block_on(core.list_requests(20, 0)).expect("record");
         assert!(
-            requests.iter().any(|r| r.path == "/v1/chat/completions"),
+            requests.iter().any(|r| is_ask(&r.path)),
             "a streamed exchange lands in the Record too"
         );
     });
@@ -2427,23 +2344,21 @@ fn a_streaming_refund_that_arrives_in_band_is_the_one_that_settles() {
         let (status, body) = runtime.block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
                 &format!(
-                    r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}],"stream":true}}"#
+                    r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hi"}}],"stream":true}}"#
                 ),
             ),
         ));
         assert_eq!(status, 200, "{body}");
 
-        // The metadata event is this app's: Eidola's own object, without the
-        // `choices` a strict chunk parser requires, carrying what may not
-        // travel.
+        // The metadata event is this app's, and carries what may not travel.
         assert!(
             !body.contains("eidola.chat.completion.metadata"),
             "the event itself is not forwarded: {body}"
         );
-        assert!(body.contains("[DONE]"), "{body}");
+        assert!(is_whole(&body), "{body}");
         assert!(
             !body.contains("\"refund\""),
             "no credential material travels downstream: {body}"
@@ -2471,11 +2386,10 @@ fn a_streaming_refund_that_arrives_in_band_is_the_one_that_settles() {
 
 /// A stream the Eidola server padded (fixed-size frames of comment events,
 /// trailing whitespace, an event carried across frames) reaches the local tool
-/// with its padding, which every server-sent-events reader ignores and which
-/// hides nothing on this machine; it settles from its in-band refund; and the
+/// without its padding, which hides nothing on this machine; it settles from its in-band refund; and the
 /// Record keeps its events without the padding, saying how much it left out.
 #[test]
-fn a_padded_stream_is_forwarded_whole_and_recorded_without_its_padding() {
+fn a_padded_stream_is_given_and_recorded_without_its_padding() {
     run(|| {
         let (mock, core, _dir) = core_for(MockConfig {
             chat: ChatBehavior::StreamingPadded,
@@ -2490,18 +2404,19 @@ fn a_padded_stream_is_forwarded_whole_and_recorded_without_its_padding() {
         let (status, body) = runtime.block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
                 &format!(
-                    r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}],"stream":true}}"#
+                    r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hi"}}],"stream":true}}"#
                 ),
             ),
         ));
         assert_eq!(status, 200, "{body}");
-        for piece in ["Hello ", "from the ", "stream.", "data: [DONE]"] {
+        for piece in ["Hello ", "from the ", "stream."] {
             assert!(body.contains(piece), "{piece} is forwarded: {body}");
         }
-        assert!(body.contains("\n:"), "the padding is forwarded too");
+        assert!(is_whole(&body), "{body}");
+        assert!(!body.contains("\n:"), "the padding stays here: {body}");
         assert!(
             !body.contains("\"refund\""),
             "no credential travels downstream"
@@ -2517,7 +2432,7 @@ fn a_padded_stream_is_forwarded_whole_and_recorded_without_its_padding() {
         let requests = runtime.block_on(core.list_requests(20, 0)).expect("record");
         let row = requests
             .iter()
-            .find(|r| r.path == "/v1/chat/completions")
+            .find(|r| is_ask(&r.path))
             .expect("the exchange is in the Record");
         let detail = runtime
             .block_on(core.request_detail(row.id.clone()))
@@ -2550,10 +2465,10 @@ fn a_stream_that_carries_no_refund_still_falls_back_to_recovery() {
         let (status, _) = runtime.block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
                 &format!(
-                    r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}],"stream":true}}"#
+                    r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hi"}}],"stream":true}}"#
                 ),
             ),
         ));
@@ -2584,9 +2499,9 @@ fn a_successful_answer_that_is_not_json_is_a_gateway_failure() {
         let (status, body) = runtime.block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
-                r#"{"model":"m@acme","messages":[{"role":"user","content":"hi"}]}"#,
+                r#"{"model":"m@acme","input":[{"role":"user","content":"hi"}]}"#,
             ),
         ));
         assert_eq!(status, 502, "{body}");
@@ -2597,7 +2512,7 @@ fn a_successful_answer_that_is_not_json_is_a_gateway_failure() {
         let requests = runtime.block_on(core.list_requests(20, 0)).expect("record");
         let completion = requests
             .iter()
-            .find(|r| r.path == "/v1/chat/completions")
+            .find(|r| is_ask(&r.path))
             .expect("the exchange is recorded");
         assert_eq!(completion.response_status, Some(200));
         // **And the refusal is in the row that made it.** The upstream's `200`
@@ -2626,16 +2541,14 @@ fn a_malformed_request_is_refused_and_the_connection_survives_it() {
         let core = Arc::new(core);
         let runtime = core.runtime();
 
-        let (status, body) = runtime.block_on(exchange(
-            &core,
-            &post("/v1/chat/completions", &key, "not json"),
-        ));
+        let (status, body) =
+            runtime.block_on(exchange(&core, &post("/v1/responses", &key, "not json")));
         assert_eq!(status, 400, "{body}");
         assert!(body.contains("invalid_request_error"), "{body}");
 
         let (status, body) = runtime.block_on(exchange(
             &core,
-            &post("/v1/chat/completions", &key, r#"{"messages":[]}"#),
+            &post("/v1/responses", &key, r#"{"input":[]}"#),
         ));
         assert_eq!(status, 400, "a body with no model is unanswerable: {body}");
 
@@ -2701,15 +2614,20 @@ struct OpenStream {
 
 fn streamed_post(key: &str) -> String {
     post(
-        "/v1/chat/completions",
+        "/v1/responses",
         key,
         &format!(
-            r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hold on"}}],"stream":true}}"#
+            r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hold on"}}],"stream":true}}"#
         ),
     )
 }
 
 async fn open_stream(core: &Arc<AppCore>, key: &str) -> OpenStream {
+    read_until(core, &streamed_post(key), chat_harness::STREAM_CONTENT).await
+}
+
+/// `request`'s answer, read as far as `mark`.
+async fn read_until(core: &Arc<AppCore>, request: &str, mark: &str) -> OpenStream {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let (client, server) = tokio::io::duplex(1024 * 1024);
@@ -2720,22 +2638,22 @@ async fn open_stream(core: &Arc<AppCore>, key: &str) -> OpenStream {
     ));
     let (mut reader, mut writer) = tokio::io::split(client);
     writer
-        .write_all(streamed_post(key).as_bytes())
+        .write_all(request.as_bytes())
         .await
         .expect("write the request");
     writer.flush().await.expect("flush");
     let mut seen = Vec::new();
-    let delta = chat_harness::STREAM_CONTENT.as_bytes();
+    let mark = mark.as_bytes();
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         let mut buf = [0u8; 4096];
-        while !seen.windows(delta.len()).any(|w| w == delta) {
+        while !seen.windows(mark.len()).any(|w| w == mark) {
             let n = reader.read(&mut buf).await.expect("read");
-            assert!(n > 0, "the stream ended before its first delta: {seen:?}");
+            assert!(n > 0, "the stream ended too early: {seen:?}");
             seen.extend_from_slice(&buf[..n]);
         }
     })
     .await
-    .expect("the first delta arrives");
+    .expect("the answer gets that far");
     OpenStream {
         reader,
         _writer: writer,
@@ -2835,7 +2753,7 @@ fn a_completion_past_the_cap_is_told_to_come_back() {
         assert_eq!(spending(&core), 0, "the abandoned turn settled its hold");
         let (status, body) = runtime.block_on(exchange(&core, &streamed_post(&key)));
         assert_eq!(status, 200, "and its slot is free again: {body}");
-        assert!(body.contains("[DONE]"), "{body}");
+        assert!(is_whole(&body), "{body}");
     });
 }
 
@@ -2893,10 +2811,7 @@ fn a_shutdown_drain_lets_a_running_completion_finish() {
             (drained, String::from_utf8_lossy(&first.seen).to_string())
         });
         assert!(drained.is_complete(), "{drained:?}");
-        assert!(
-            answer.contains("[DONE]"),
-            "the caller got its answer: {answer}"
-        );
+        assert!(is_whole(&answer), "the caller got its answer: {answer}");
         assert_eq!(
             spending(&core),
             0,
@@ -2938,11 +2853,11 @@ fn a_shutdown_drain_does_not_wait_on_an_upload() {
             let mut stream = tokio::net::TcpStream::connect(address)
                 .await
                 .expect("connect");
-            let body = format!(r#"{{"model":"{MODEL}","messages":["#);
+            let body = format!(r#"{{"model":"{MODEL}","input":["#);
             stream
                 .write_all(
                     format!(
-                        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\
+                        "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\n\
                          Authorization: Bearer {key}\r\nContent-Type: application/json\r\n\
                          Content-Length: 4096\r\n\r\n{body}"
                     )
@@ -3076,7 +2991,7 @@ fn left_rows(core: &AppCore) -> usize {
         .block_on(core.list_requests(50, 0))
         .expect("record")
         .iter()
-        .filter(|r| r.path == "/v1/chat/completions")
+        .filter(|r| is_ask(&r.path))
         .filter(|r| {
             r.error
                 .as_deref()
@@ -3107,10 +3022,10 @@ fn a_caller_that_leaves_a_silent_backend_frees_its_slot() {
 
         for (n, stream) in [false, true].into_iter().enumerate() {
             let request = post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
                 &format!(
-                    r#"{{"model":"m@acme","stream":{stream},"messages":[{{"role":"user","content":"hi"}}]}}"#
+                    r#"{{"model":"m@acme","stream":{stream},"input":[{{"role":"user","content":"hi"}}]}}"#
                 ),
             );
             runtime.block_on(async {
@@ -3159,9 +3074,9 @@ fn a_caller_that_leaves_a_direct_engine_frees_its_slot() {
         let core = Arc::new(core);
         let model = fake_engine::engine_model();
         let request = post(
-            "/v1/chat/completions",
+            "/v1/responses",
             &key,
-            &format!(r#"{{"model":"{model}","messages":[{{"role":"user","content":"hi"}}]}}"#),
+            &format!(r#"{{"model":"{model}","input":[{{"role":"user","content":"hi"}}]}}"#),
         );
         core.runtime().block_on(async {
             let (serving, client) = asking(&core, &request).await;
@@ -3198,10 +3113,10 @@ fn a_billed_turn_left_on_a_silent_gateway_settles_and_frees_its_slot() {
         let core = Arc::new(core);
         for (n, stream) in [false, true].into_iter().enumerate() {
             let request = post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
                 &format!(
-                    r#"{{"model":"{MODEL}","stream":{stream},"messages":[{{"role":"user","content":"hi"}}]}}"#
+                    r#"{{"model":"{MODEL}","stream":{stream},"input":[{{"role":"user","content":"hi"}}]}}"#
                 ),
             );
             core.runtime().block_on(async {
@@ -3234,8 +3149,8 @@ fn a_billed_turn_left_on_a_silent_gateway_settles_and_frees_its_slot() {
 
 /// **Silence after `[DONE]` is the end of a whole answer, not a failure.** A
 /// gateway whose answer, refunds and `[DONE]` have all arrived and whose body
-/// then never ends gives its caller that answer whole, with no error after the
-/// `[DONE]`, on either transport, and the hold settles from its in-band
+/// then never ends gives its caller that answer whole, with no failure after
+/// it, on either transport, and the hold settles from its in-band
 /// refunds.
 #[test]
 fn a_gateway_answer_whose_body_never_ends_is_whole() {
@@ -3253,20 +3168,17 @@ fn a_gateway_answer_whose_body_never_ends_is_whole() {
         let runtime = core.runtime();
 
         let streamed = runtime.block_on(exchange_text(&core, &streamed_post(&key)));
-        let (_, after) = streamed
-            .split_once("data: [DONE]")
-            .unwrap_or_else(|| panic!("the stream says it is done: {streamed}"));
         assert!(
-            !after.contains("error"),
-            "nothing follows a whole answer: {after}"
+            is_whole(&streamed),
+            "the answer is whole, and nothing follows it: {streamed}"
         );
 
         let (status, body) = runtime.block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
-                &format!(r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}]}}"#),
+                &format!(r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hi"}}]}}"#),
             ),
         ));
         assert_eq!(status, 200, "{body}");
@@ -3296,10 +3208,10 @@ fn a_billed_body_that_stops_partway_settles_and_frees_its_slot() {
             let key = armed(&core);
             let core = Arc::new(core);
             let request = post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
                 &format!(
-                    r#"{{"model":"{MODEL}","stream":{stream},"messages":[{{"role":"user","content":"hi"}}]}}"#
+                    r#"{{"model":"{MODEL}","stream":{stream},"input":[{{"role":"user","content":"hi"}}]}}"#
                 ),
             );
             core.runtime().block_on(async {
@@ -3342,10 +3254,10 @@ fn a_refund_whole_before_the_gateway_went_silent_is_settled_on() {
         let core = Arc::new(core);
         for stream in [false, true] {
             let request = post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
                 &format!(
-                    r#"{{"model":"{MODEL}","stream":{stream},"messages":[{{"role":"user","content":"hi"}}]}}"#
+                    r#"{{"model":"{MODEL}","stream":{stream},"input":[{{"role":"user","content":"hi"}}]}}"#
                 ),
             );
             let answer = core.runtime().block_on(exchange_text(&core, &request));
@@ -3400,10 +3312,10 @@ fn both_transports_settle_a_hold_alike() {
                 let (status, body) = core.runtime().block_on(exchange(
                     &core,
                     &post(
-                        "/v1/chat/completions",
+                        "/v1/responses",
                         &key,
                         &format!(
-                            r#"{{"model":"{MODEL}","stream":{stream},"messages":[{{"role":"user","content":"hi"}}]}}"#
+                            r#"{{"model":"{MODEL}","stream":{stream},"input":[{{"role":"user","content":"hi"}}]}}"#
                         ),
                     ),
                 ));
@@ -3423,10 +3335,7 @@ fn both_transports_settle_a_hold_alike() {
                     .runtime()
                     .block_on(core.list_requests(20, 0))
                     .expect("record");
-                let rows = rows
-                    .iter()
-                    .filter(|r| r.path == "/v1/chat/completions")
-                    .count();
+                let rows = rows.iter().filter(|r| is_ask(&r.path)).count();
                 assert_eq!(rows, 1, "{at}");
             });
         }
@@ -3450,10 +3359,10 @@ fn a_billed_error_body_cut_after_its_refund_settles_in_band() {
             let (status, body) = core.runtime().block_on(exchange(
                 &core,
                 &post(
-                    "/v1/chat/completions",
+                    "/v1/responses",
                     &key,
                     &format!(
-                        r#"{{"model":"{MODEL}","stream":{stream},"messages":[{{"role":"user","content":"hi"}}]}}"#
+                        r#"{{"model":"{MODEL}","stream":{stream},"input":[{{"role":"user","content":"hi"}}]}}"#
                     ),
                 ),
             ));
@@ -3501,9 +3410,9 @@ fn a_caller_that_leaves_a_loading_engine_frees_its_slot() {
         });
         let core = Arc::new(core);
         let request = post(
-            "/v1/chat/completions",
+            "/v1/responses",
             &key,
-            r#"{"model":"m@local","messages":[{"role":"user","content":"hi"}]}"#,
+            r#"{"model":"m@local","input":[{"role":"user","content":"hi"}]}"#,
         );
         core.runtime().block_on(async {
             let (serving, client) = asking(&core, &request).await;
@@ -3540,9 +3449,9 @@ fn a_billed_turn_whose_recovery_stalls_still_frees_its_slot() {
         let key = armed(&core);
         let core = Arc::new(core);
         let request = post(
-            "/v1/chat/completions",
+            "/v1/responses",
             &key,
-            &format!(r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}]}}"#),
+            &format!(r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hi"}}]}}"#),
         );
         core.runtime().block_on(async {
             let (serving, client) = asking(&core, &request).await;
@@ -3562,10 +3471,10 @@ fn a_billed_turn_whose_recovery_stalls_still_frees_its_slot() {
 /// A billed completion asked of `MODEL`, blocking or streamed.
 fn billed_post(key: &str, stream: bool) -> String {
     post(
-        "/v1/chat/completions",
+        "/v1/responses",
         key,
         &format!(
-            r#"{{"model":"{MODEL}","stream":{stream},"messages":[{{"role":"user","content":"hi"}}]}}"#
+            r#"{{"model":"{MODEL}","stream":{stream},"input":[{{"role":"user","content":"hi"}}]}}"#
         ),
     )
 }
@@ -3912,10 +3821,10 @@ fn a_pre_stream_failure_still_settles_from_the_refund_it_carried() {
         let (status, body) = runtime.block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
                 &format!(
-                    r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}],"stream":true}}"#
+                    r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hi"}}],"stream":true}}"#
                 ),
             ),
         ));
@@ -3971,10 +3880,10 @@ fn an_oversized_answer_is_recorded_as_the_truncation_it_is() {
         let (status, body) = runtime.block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
                 &format!(
-                    r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}],"stream":true}}"#
+                    r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hi"}}],"stream":true}}"#
                 ),
             ),
         ));
@@ -3988,7 +3897,7 @@ fn an_oversized_answer_is_recorded_as_the_truncation_it_is() {
         let requests = runtime.block_on(core.list_requests(20, 0)).expect("record");
         let row = requests
             .iter()
-            .find(|r| r.path == "/v1/chat/completions")
+            .find(|r| is_ask(&r.path))
             .expect("the exchange is in the Record");
         let detail = runtime
             .block_on(core.request_detail(row.id.clone()))
@@ -4050,9 +3959,9 @@ fn a_ready_engine_offers_only_a_model_the_route_would_serve() {
         let (status, body) = runtime.block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
-                r#"{"model":"orphaned@local","messages":[{"role":"user","content":"hi"}]}"#,
+                r#"{"model":"orphaned@local","input":[{"role":"user","content":"hi"}]}"#,
             ),
         ));
         assert_ne!(status, 200, "and the route refuses it: {body}");
@@ -4097,14 +4006,14 @@ fn a_latch_thrown_while_the_body_uploads_starts_no_work() {
             let (mut reader, mut writer) = tokio::io::split(client);
 
             let body =
-                format!(r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}]}}"#);
+                format!(r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hi"}}]}}"#);
             // Headers and the first half of the body: the request is admitted,
             // authenticated, and then parked inside `Limited::collect()`.
             let (head, tail) = body.split_at(body.len() / 2);
             writer
                 .write_all(
                     format!(
-                        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\
+                        "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\n\
                          Connection: close\r\nAuthorization: Bearer {key}\r\n\
                          Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{head}",
                         body.len()
@@ -4228,10 +4137,10 @@ fn a_streamed_ask_answered_with_json_is_a_gateway_failure() {
         let (status, body) = runtime.block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
                 &format!(
-                    r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}],"stream":true}}"#
+                    r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hi"}}],"stream":true}}"#
                 ),
             ),
         ));
@@ -4265,7 +4174,7 @@ fn a_streamed_ask_answered_with_json_is_a_gateway_failure() {
         let requests = runtime.block_on(core.list_requests(20, 0)).expect("record");
         let completion = requests
             .iter()
-            .find(|r| r.path == "/v1/chat/completions")
+            .find(|r| is_ask(&r.path))
             .expect("and the exchange is in the Record");
         assert_eq!(completion.response_status, Some(200));
         assert!(
@@ -4320,9 +4229,9 @@ fn a_request_that_cannot_be_built_is_still_recorded() {
         let (status, body) = runtime.block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
-                r#"{"model":"m@acme","messages":[{"role":"user","content":"hi"}]}"#,
+                r#"{"model":"m@acme","input":[{"role":"user","content":"hi"}]}"#,
             ),
         ));
         assert_eq!(
@@ -4333,7 +4242,7 @@ fn a_request_that_cannot_be_built_is_still_recorded() {
         let requests = runtime.block_on(core.list_requests(20, 0)).expect("record");
         let refused = requests
             .iter()
-            .find(|r| r.path == "/v1/chat/completions")
+            .find(|r| is_ask(&r.path))
             .expect("an exit past the route's opening is recorded, never returned bare");
         assert_eq!(
             refused.response_status, None,
@@ -4391,7 +4300,7 @@ fn a_proxied_request_that_never_left_releases_its_hold() {
                 serde_json::json!({"prompt_cache_key": "s", "stream": streaming}),
             );
             let (status, answer) =
-                runtime.block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+                runtime.block_on(exchange(&core, &post("/v1/responses", &key, &body)));
             assert_ne!(status, 200, "the send was refused a client: {answer}");
             assert_eq!(mock.chat_hits(), 0, "nothing was sent");
             assert_eq!(
@@ -4412,90 +4321,12 @@ fn a_proxied_request_that_never_left_releases_its_hold() {
                 .block_on(core.list_requests(20, 0))
                 .expect("record")
                 .into_iter()
-                .find(|r| r.path == "/v1/chat/completions")
+                .find(|r| is_ask(&r.path))
                 .expect("the refusal is still recorded");
             assert_eq!(row.response_status, None);
             assert!(row.error.is_some());
         });
     }
-}
-
-/// REGRESSION: **a pass-through sends the options the caller sent, and no
-/// others.**
-///
-/// `stream_options: {"include_usage": true}` was added to every streaming
-/// request on a route that does not bill — and both zero-spend route kinds
-/// carry no pricing, so "does not bill" swept up **external** OpenAI backends
-/// alongside engine-backed ones. On a strict OpenAI-compatible server that does
-/// not implement the optional field, that rejects every proxied stream; on a
-/// lenient one it emits a usage event nobody asked for. Nothing on this path
-/// reads `usage` — a billed route settles from the refund the server hands
-/// back — so the question was never about billing at all.
-///
-/// Both halves are asserted, because "send nothing" would be the other bug:
-/// the caller who *does* ask still gets the field.
-#[test]
-fn a_streamed_ask_carries_only_the_options_the_caller_sent() {
-    run(|| {
-        let (mock, core, _dir) = core_for(MockConfig {
-            chat: ChatBehavior::OkStreaming,
-            ..Default::default()
-        });
-        let key = core.runtime().block_on(async {
-            core.add_backend(eidola_app_core::NewBackend {
-                id: "acme".into(),
-                kind: eidola_app_core::BackendKind::OpenAi,
-                display_name: "Acme".into(),
-                base_url: Some(mock.base_url.clone()),
-                api_key: None,
-                model_overrides: None,
-            })
-            .await
-            .expect("add");
-            core.set_proxy_backend_exposed("acme".to_string(), true)
-                .await
-                .expect("expose");
-            core.create_proxy_key("a tool".to_string())
-                .await
-                .expect("mint")
-                .key
-        });
-        let core = Arc::new(core);
-        let runtime = core.runtime();
-
-        let (status, body) = runtime.block_on(exchange(
-            &core,
-            &post(
-                "/v1/chat/completions",
-                &key,
-                r#"{"model":"m@acme","messages":[{"role":"user","content":"hi"}],"stream":true}"#,
-            ),
-        ));
-        assert_eq!(status, 200, "{body}");
-        let sent = mock.chat_bodies();
-        let first = sent.first().expect("the upstream saw a request");
-        assert!(
-            first.get("stream_options").is_none(),
-            "an option the caller never sent is not this proxy's to add: {first}"
-        );
-
-        let (status, body) = runtime.block_on(exchange(
-            &core,
-            &post(
-                "/v1/chat/completions",
-                &key,
-                r#"{"model":"m@acme","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}"#,
-            ),
-        ));
-        assert_eq!(status, 200, "{body}");
-        let sent = mock.chat_bodies();
-        let second = sent.get(1).expect("the upstream saw the second request");
-        assert_eq!(
-            second.get("stream_options"),
-            Some(&serde_json::json!({"include_usage": true})),
-            "and the option the caller did send travels: {second}"
-        );
-    });
 }
 
 /// REGRESSION: **exposure is granted to a backend, not to a name.**
@@ -4634,9 +4465,9 @@ fn a_proxied_completion_carries_no_user_agent() {
         let (status, body) = core.runtime().block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
-                r#"{"model":"m@capture","messages":[{"role":"user","content":"hi"}]}"#,
+                r#"{"model":"m@capture","input":[{"role":"user","content":"hi"}]}"#,
             ),
         ));
         assert_eq!(status, 200, "{body}");
@@ -4783,10 +4614,10 @@ fn a_backend_that_stalls_on_pricing_does_not_hold_the_completion() {
                 exchange(
                     &core,
                     &post(
-                        "/v1/chat/completions",
+                        "/v1/responses",
                         &key,
                         &format!(
-                            r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}]}}"#
+                            r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hi"}}]}}"#
                         ),
                     ),
                 ),
@@ -4895,9 +4726,9 @@ fn a_proxied_completion_does_not_follow_a_redirect() {
         let (status, body) = core.runtime().block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
-                r#"{"model":"m@acme","messages":[{"role":"user","content":"a private prompt"}]}"#,
+                r#"{"model":"m@acme","input":[{"role":"user","content":"a private prompt"}]}"#,
             ),
         ));
         assert_eq!(
@@ -4938,7 +4769,7 @@ fn a_body_that_stops_arriving_ends_the_request() {
             let (mut reader, mut writer) = tokio::io::split(client);
             // A head promising a body, and a body that stops after a few bytes.
             let head = format!(
-                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+                "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
                  Authorization: Bearer {key}\r\nContent-Type: application/json\r\n\
                  Content-Length: 4096\r\n\r\n"
             );
@@ -4987,7 +4818,7 @@ fn a_body_that_cannot_be_read_is_not_called_too_large() {
         let key = armed(&core);
         let core = Arc::new(core);
         let request = format!(
-            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+            "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
              Authorization: Bearer {key}\r\nContent-Type: application/json\r\n\
              Transfer-Encoding: chunked\r\n\r\nnot-a-chunk-size\r\n{{}}\r\n0\r\n\r\n"
         );
@@ -5021,10 +4852,10 @@ fn an_event_that_never_ends_is_refused_rather_than_accumulated() {
         let (status, body) = runtime.block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
                 &format!(
-                    r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}],"stream":true}}"#
+                    r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hi"}}],"stream":true}}"#
                 ),
             ),
         ));
@@ -5041,7 +4872,7 @@ fn an_event_that_never_ends_is_refused_rather_than_accumulated() {
         let requests = runtime.block_on(core.list_requests(20, 0)).expect("record");
         let completion = requests
             .iter()
-            .find(|r| r.path == "/v1/chat/completions")
+            .find(|r| is_ask(&r.path))
             .expect("the exchange is recorded");
         assert!(
             completion
@@ -5073,10 +4904,10 @@ fn an_oversized_complete_event_is_refused_rather_than_forwarded() {
         let (status, body) = runtime.block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
                 &format!(
-                    r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}],"stream":true}}"#
+                    r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hi"}}],"stream":true}}"#
                 ),
             ),
         ));
@@ -5092,7 +4923,7 @@ fn an_oversized_complete_event_is_refused_rather_than_forwarded() {
         let requests = runtime.block_on(core.list_requests(20, 0)).expect("record");
         let completion = requests
             .iter()
-            .find(|r| r.path == "/v1/chat/completions")
+            .find(|r| is_ask(&r.path))
             .expect("the exchange is recorded");
         assert!(
             completion
@@ -5133,10 +4964,10 @@ fn an_enormous_prompt_is_recorded_as_the_truncation_it_is() {
         let (status, body) = runtime.block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
                 &format!(
-                    r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"{prompt}"}}]}}"#
+                    r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"{prompt}"}}]}}"#
                 ),
             ),
         ));
@@ -5158,7 +4989,7 @@ fn an_enormous_prompt_is_recorded_as_the_truncation_it_is() {
             .block_on(core.list_requests(20, 0))
             .expect("record")
             .iter()
-            .find(|r| r.path == "/v1/chat/completions")
+            .find(|r| is_ask(&r.path))
             .expect("the exchange is recorded")
             .id
             .clone();
@@ -5296,10 +5127,10 @@ fn a_permission_withdrawn_mid_request_is_not_authorized_by_the_snapshot() {
                 exchange(
                     &core,
                     &post(
-                        "/v1/chat/completions",
+                        "/v1/responses",
                         &key,
                         &format!(
-                            r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}]}}"#
+                            r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hi"}}]}}"#
                         ),
                     ),
                 )
@@ -5370,9 +5201,9 @@ fn a_local_exposure_withdrawn_mid_request_starts_no_engine() {
                 exchange(
                     &core,
                     &post(
-                        "/v1/chat/completions",
+                        "/v1/responses",
                         &key,
-                        r#"{"model":"absent@local","messages":[{"role":"user","content":"hi"}]}"#,
+                        r#"{"model":"absent@local","input":[{"role":"user","content":"hi"}]}"#,
                     ),
                 )
                 .await
@@ -5438,9 +5269,9 @@ fn a_backend_permission_withdrawn_mid_request_starts_no_engine() {
                 exchange(
                     &core,
                     &post(
-                        "/v1/chat/completions",
+                        "/v1/responses",
                         &key,
-                        r#"{"model":"m@local","messages":[{"role":"user","content":"hi"}]}"#,
+                        r#"{"model":"m@local","input":[{"role":"user","content":"hi"}]}"#,
                     ),
                 )
                 .await
@@ -5533,9 +5364,9 @@ fn a_proxied_completion_whose_engine_does_not_come_up_is_refused_before_sending(
                 });
                 let mut changes = core.subscribe_changes();
                 let body = format!(
-                    r#"{{"model":"m@local","messages":[{{"role":"user","content":"hi"}}],"stream":{stream}}}"#
+                    r#"{{"model":"m@local","input":[{{"role":"user","content":"hi"}}],"stream":{stream}}}"#
                 );
-                let request = post("/v1/chat/completions", &key, &body);
+                let request = post("/v1/responses", &key, &body);
                 let ((status, answer), ()) = core.runtime().block_on(async {
                     tokio::join!(exchange(&core, &request), async {
                         let Some(window) = &mut window else { return };
@@ -5615,10 +5446,10 @@ fn a_payload_split_across_data_fields_is_rewritten_and_settles() {
         let (status, body) = runtime.block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
                 &format!(
-                    r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}],"stream":true}}"#
+                    r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hi"}}],"stream":true}}"#
                 ),
             ),
         ));
@@ -5659,10 +5490,10 @@ fn a_cut_pre_stream_body(status: u16, content_type: &'static str) -> (u16, Strin
     let (seen, body) = runtime.block_on(exchange(
         &core,
         &post(
-            "/v1/chat/completions",
+            "/v1/responses",
             &key,
             &format!(
-                r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}],"stream":true}}"#
+                r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hi"}}],"stream":true}}"#
             ),
         ),
     ));
@@ -5670,7 +5501,7 @@ fn a_cut_pre_stream_body(status: u16, content_type: &'static str) -> (u16, Strin
         .block_on(core.list_requests(20, 0))
         .expect("record")
         .into_iter()
-        .find(|r| r.path == "/v1/chat/completions")
+        .find(|r| is_ask(&r.path))
         .expect("the exchange is recorded");
     let wallet = runtime
         .block_on(core.wallet_lifecycle("eidola"))
@@ -5719,9 +5550,9 @@ fn a_blocking_body_cut_short_keeps_what_arrived() {
         let (status, body) = runtime.block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
-                &format!(r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}]}}"#),
+                &format!(r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hi"}}]}}"#),
             ),
         ));
         assert_ne!(status, 200, "{body}");
@@ -5729,7 +5560,7 @@ fn a_blocking_body_cut_short_keeps_what_arrived() {
             .block_on(core.list_requests(20, 0))
             .expect("record")
             .into_iter()
-            .find(|r| r.path == "/v1/chat/completions")
+            .find(|r| is_ask(&r.path))
             .expect("the exchange is recorded");
         assert!(row.error.is_some());
         assert_cut_prefix_recorded(&core, &row.id);
@@ -5795,10 +5626,10 @@ fn a_failed_send_is_recorded_and_names_no_connection() {
             let (status, body) = runtime.block_on(exchange(
                 &core,
                 &post(
-                    "/v1/chat/completions",
+                    "/v1/responses",
                     &key,
                     &format!(
-                        r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}],"stream":{streaming}}}"#
+                        r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hi"}}],"stream":{streaming}}}"#
                     ),
                 ),
             ));
@@ -5808,7 +5639,7 @@ fn a_failed_send_is_recorded_and_names_no_connection() {
                 .block_on(core.list_requests(20, 0))
                 .expect("record")
                 .into_iter()
-                .find(|r| r.path == "/v1/chat/completions")
+                .find(|r| is_ask(&r.path))
                 .expect("a failed send is still recorded");
             assert!(
                 row.error.is_some(),
@@ -6008,9 +5839,9 @@ fn a_plain_routes_destination_survives_the_backend_being_replaced() {
         let (status, body) = runtime.block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
-                r#"{"model":"m@acme","messages":[{"role":"user","content":"hi"}]}"#,
+                r#"{"model":"m@acme","input":[{"role":"user","content":"hi"}]}"#,
             ),
         ));
         assert_eq!(status, 200, "{body}");
@@ -6029,7 +5860,7 @@ fn a_plain_routes_destination_survives_the_backend_being_replaced() {
             .block_on(core.list_requests(20, 0))
             .expect("record")
             .into_iter()
-            .find(|r| r.path == "/v1/chat/completions")
+            .find(|r| is_ask(&r.path))
             .expect("the exchange is recorded")
             .id;
         let detail = runtime
@@ -6076,9 +5907,9 @@ fn an_engine_routes_destination_is_recorded() {
         let (status, body) = runtime.block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
-                r#"{"model":"engine@local","messages":[{"role":"user","content":"hi"}]}"#,
+                r#"{"model":"engine@local","input":[{"role":"user","content":"hi"}]}"#,
             ),
         ));
         assert_eq!(status, 200, "{body}");
@@ -6092,7 +5923,7 @@ fn an_engine_routes_destination_is_recorded() {
             .block_on(core.list_requests(20, 0))
             .expect("record")
             .into_iter()
-            .find(|r| r.path == "/v1/chat/completions")
+            .find(|r| is_ask(&r.path))
             .expect("the exchange is recorded")
             .id;
         let detail = runtime
@@ -6175,9 +6006,9 @@ fn a_replacement_engine_under_the_same_slug(
             exchange(
                 &core,
                 &post(
-                    "/v1/chat/completions",
+                    "/v1/responses",
                     &key,
-                    r#"{"model":"m@local","messages":[{"role":"user","content":"hi"}]}"#,
+                    r#"{"model":"m@local","input":[{"role":"user","content":"hi"}]}"#,
                 ),
             )
             .await
@@ -6285,9 +6116,9 @@ fn an_authorized_incarnation_retired_mid_request_starts_nothing() {
                 exchange(
                     &core,
                     &post(
-                        "/v1/chat/completions",
+                        "/v1/responses",
                         &key,
-                        r#"{"model":"m@local","messages":[{"role":"user","content":"hi"}]}"#,
+                        r#"{"model":"m@local","input":[{"role":"user","content":"hi"}]}"#,
                     ),
                 )
                 .await
@@ -6380,9 +6211,9 @@ fn an_answer_past_the_read_ceiling_is_refused_rather_than_parsed() {
         let (status, body) = runtime.block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
-                r#"{"model":"m@acme","messages":[{"role":"user","content":"hi"}]}"#,
+                r#"{"model":"m@acme","input":[{"role":"user","content":"hi"}]}"#,
             ),
         ));
         assert_ne!(
@@ -6400,7 +6231,7 @@ fn an_answer_past_the_read_ceiling_is_refused_rather_than_parsed() {
             .block_on(core.list_requests(20, 0))
             .expect("record")
             .into_iter()
-            .find(|r| r.path == "/v1/chat/completions")
+            .find(|r| is_ask(&r.path))
             .expect("the exchange is recorded");
         assert!(
             recorded
@@ -6432,10 +6263,10 @@ fn a_non_2xx_answer_past_the_read_ceiling_is_refused_too() {
             let (status, body) = runtime.block_on(exchange(
                 &core,
                 &post(
-                    "/v1/chat/completions",
+                    "/v1/responses",
                     &key,
                     &format!(
-                        r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}],"stream":{stream}}}"#
+                        r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hi"}}],"stream":{stream}}}"#
                     ),
                 ),
             ));
@@ -6448,7 +6279,7 @@ fn a_non_2xx_answer_past_the_read_ceiling_is_refused_too() {
                 .block_on(core.list_requests(20, 0))
                 .expect("record")
                 .into_iter()
-                .find(|r| r.path == "/v1/chat/completions")
+                .find(|r| is_ask(&r.path))
                 .expect("the exchange is recorded");
             assert!(
                 recorded
@@ -6490,9 +6321,9 @@ fn a_success_that_is_not_a_completion_is_refused_rather_than_forwarded() {
         let (status, body) = runtime.block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
-                r#"{"model":"m@acme","messages":[{"role":"user","content":"hi"}]}"#,
+                r#"{"model":"m@acme","input":[{"role":"user","content":"hi"}]}"#,
             ),
         ));
         assert_ne!(
@@ -6509,7 +6340,7 @@ fn a_success_that_is_not_a_completion_is_refused_rather_than_forwarded() {
             .block_on(core.list_requests(20, 0))
             .expect("record")
             .into_iter()
-            .find(|r| r.path == "/v1/chat/completions")
+            .find(|r| is_ask(&r.path))
             .expect("the exchange is recorded");
         assert!(
             recorded
@@ -6525,13 +6356,9 @@ fn a_success_that_is_not_a_completion_is_refused_rather_than_forwarded() {
 /// **A bare-`\r` stream is split into its events, not accumulated into one.**
 ///
 /// The event-stream format takes `\r\n`, `\n` and a bare `\r`, and any two in a
-/// row end an event — so recognising only `\n\n` and `\r\n\r\n` never split such
-/// a stream at all. On this path that is worse than slow: the frame accumulator
-/// has a ceiling of its own, so a long enough stream is refused outright, and
-/// until then nothing streams and the per-event model rewrite never runs.
-///
-/// The assertion is the rewrite, because it is per event: it can only be true
-/// if the events were separated.
+/// row end an event, so recognising only `\n\n` and `\r\n\r\n` never splits such
+/// a stream at all: it would be refused as one event past the ceiling, and until
+/// then nothing would stream.
 #[test]
 fn a_stream_framed_with_bare_carriage_returns_is_split_into_its_events() {
     run(|| {
@@ -6544,20 +6371,18 @@ fn a_stream_framed_with_bare_carriage_returns_is_split_into_its_events() {
         let core = Arc::new(core);
         let runtime = core.runtime();
 
-        // Usage is asked for, so the usage chunk is one of the events read
-        // and rewritten.
         let (status, body) = runtime.block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
                 &format!(
-                    r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}],"stream":true,"stream_options":{{"include_usage":true}}}}"#
+                    r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hi"}}],"stream":true}}"#
                 ),
             ),
         ));
         assert_eq!(status, 200, "{body}");
-        assert!(body.contains("[DONE]"), "the stream ran to its end: {body}");
+        assert!(is_whole(&body), "the stream ran to its end: {body}");
         // **Separately** is the claim, and the count of `data:` cannot make it:
         // one undivided frame carries every event's text too. What differs is
         // the *framing* — each forwarded event is its own HTTP chunk — so the
@@ -6580,37 +6405,27 @@ fn a_stream_framed_with_bare_carriage_returns_is_split_into_its_events() {
             !body.contains("refund"),
             "no credential material travels downstream: {body}"
         );
-        // **And the fields inside each event were read, not just its edges.**
-        // Every payload names the model in the upstream's own spelling behind
-        // an `id:` line; a parser that splits events at the right byte and then
-        // walks their fields with `str::lines()` sees one line with no `data:`
-        // prefix, finds no payload, and forwards the event untouched — which is
-        // silent, and is also how a metadata event's refund goes missing.
-        assert!(
-            !body.contains(STREAM_WIRE_MODEL),
-            "every chunk's model was rewritten, so every chunk's fields were \
-             parsed: {body}"
-        );
-        assert!(
-            body.matches(&format!("\"model\":\"{MODEL}\"")).count() >= 3,
-            "and the rewrite is per event: {body}"
-        );
+        // **And the fields inside each event were read, not just its edges**: a
+        // parser that walks them with `str::lines()` sees one line with no
+        // `data:` prefix and finds nothing in it.
+        let answer = last_event(&body)["response"].clone();
+        assert!(!answer_text(&answer).is_empty(), "{body}");
+        assert!(answer["usage"]["input_tokens"].is_u64(), "{body}");
+        assert!(!body.contains(STREAM_WIRE_MODEL), "{body}");
         assert!(mock.refund_hits() >= 1, "the streaming hold settled");
     });
 }
 
-/// **A stream read one byte at a time is forwarded event by event, in time
-/// that grows with its length.**
+/// **A stream read one byte at a time is read event by event, in time that
+/// grows with its length.**
 ///
 /// Every byte of the upstream's body arrives as its own transport read, so
 /// every line terminator of every pair it ends its events with is split across
 /// reads, and the stream opens with a comment event of half a megabyte. Every
-/// event is still found (each payload's model is rewritten, which only an
-/// event read as one can be), and the comment's bytes are forwarded whole. The
-/// time bound is the work bound: a search of the whole frame buffer after
+/// event is still found, its text and its counts among them. The time bound is the work bound: a search of the whole frame buffer after
 /// every read would examine about 2^37 bytes for the comment alone.
 #[test]
-fn a_stream_read_one_byte_at_a_time_is_forwarded_in_linear_time() {
+fn a_stream_read_one_byte_at_a_time_is_read_in_linear_time() {
     run(|| {
         let comment_bytes = 512 * 1024;
         let (mock, core, _dir) = core_for(MockConfig {
@@ -6626,10 +6441,10 @@ fn a_stream_read_one_byte_at_a_time_is_forwarded_in_linear_time() {
         // number of times; a search from the start runs for many minutes.
         let bound = std::time::Duration::from_secs(120);
         let request = post(
-            "/v1/chat/completions",
+            "/v1/responses",
             &key,
             &format!(
-                r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}],"stream":true,"stream_options":{{"include_usage":true}}}}"#
+                r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hi"}}],"stream":true}}"#
             ),
         );
         let (status, body) = runtime
@@ -6638,20 +6453,11 @@ fn a_stream_read_one_byte_at_a_time_is_forwarded_in_linear_time() {
                 panic!("half a megabyte read a byte at a time took over {bound:?}")
             });
         assert_eq!(status, 200, "{body}");
-        assert!(body.contains("[DONE]"), "the stream ran to its end");
-        assert!(
-            body.contains(&"x".repeat(comment_bytes - 2)),
-            "the comment event was forwarded whole"
-        );
-        assert!(
-            !body.contains(STREAM_WIRE_MODEL),
-            "every payload's model was rewritten, so every event was read as one"
-        );
-        assert_eq!(
-            body.matches(&format!("\"model\":\"{MODEL}\"")).count(),
-            3,
-            "the reasoning, content and usage events, each rewritten once"
-        );
+        assert!(is_whole(&body), "the stream ran to its end");
+        assert!(!body.contains("xxx"), "a comment is no part of an answer");
+        let answer = last_event(&body)["response"].clone();
+        assert!(!answer_text(&answer).is_empty(), "{body}");
+        assert!(answer["usage"]["input_tokens"].is_u64(), "{body}");
         assert!(mock.refund_hits() >= 1, "the streaming hold settled");
     });
 }
@@ -6680,13 +6486,13 @@ fn a_proxied_completion_never_forwards_a_callers_cache_key() {
         let caller_key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
         for body in [
-            format!(r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hello"}}]}}"#),
+            format!(r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hello"}}]}}"#),
             format!(
-                r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hello"}}],"cache_key":"{caller_key}"}}"#
+                r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hello"}}],"cache_key":"{caller_key}"}}"#
             ),
         ] {
             let (status, answer) =
-                runtime.block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+                runtime.block_on(exchange(&core, &post("/v1/responses", &key, &body)));
             assert_eq!(status, 200, "{answer}");
         }
 
@@ -6718,9 +6524,9 @@ fn a_proxied_completion_travels_padded_to_its_bucket() {
         let core = Arc::new(core);
         let runtime = core.runtime();
         let body =
-            format!(r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hello"}}]}}"#);
+            format!(r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"hello"}}]}}"#);
         let (status, answer) =
-            runtime.block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+            runtime.block_on(exchange(&core, &post("/v1/responses", &key, &body)));
         assert_eq!(status, 200, "{answer}");
 
         let sent = mock.chat_sent_bodies();
@@ -6760,13 +6566,13 @@ fn an_unkeyed_proxied_completion_holds_the_fee_and_never_declares() {
         let runtime = core.runtime();
         let long = "the tide rises and falls twice a day. ".repeat(120);
         for body in [
-            format!(r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"{long}"}}]}}"#),
+            format!(r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"{long}"}}]}}"#),
             format!(
-                r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"{long}"}}],"cached_prefix":{{"cached_tokens":256,"new_tokens":10}}}}"#
+                r#"{{"model":"{MODEL}","input":[{{"role":"user","content":"{long}"}}],"cached_prefix":{{"cached_tokens":256,"new_tokens":10}}}}"#
             ),
         ] {
             let (status, answer) =
-                runtime.block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+                runtime.block_on(exchange(&core, &post("/v1/responses", &key, &body)));
             assert_eq!(status, 200, "{answer}");
         }
         let sent = mock.chat_bodies();
@@ -6818,7 +6624,7 @@ fn long_prompt(tag: &str) -> String {
 /// A completion body for MODEL over `messages`, with `extra` members merged
 /// in.
 fn completion_body(messages: &serde_json::Value, extra: serde_json::Value) -> String {
-    let mut body = serde_json::json!({ "model": MODEL, "messages": messages });
+    let mut body = serde_json::json!({ "model": MODEL, "input": messages });
     if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
         for (k, v) in extra {
             body.insert(k.clone(), v.clone());
@@ -6831,17 +6637,31 @@ fn completion_body(messages: &serde_json::Value, extra: serde_json::Value) -> St
 fn complete(core: &Arc<AppCore>, key: &str, body: &str) -> serde_json::Value {
     let (status, answer) = core
         .runtime()
-        .block_on(exchange(core, &post("/v1/chat/completions", key, body)));
+        .block_on(exchange(core, &post("/v1/responses", key, body)));
     assert_eq!(status, 200, "{answer}");
     serde_json::from_str(&answer).expect("a JSON completion")
 }
 
 /// The text of an answered completion.
 fn answer_text(answer: &serde_json::Value) -> String {
-    answer["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string()
+    answer["output"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["type"] == "message")
+        .filter_map(|item| item["content"][0]["text"].as_str())
+        .collect()
+}
+
+/// Whether a streamed answer's last word is that it is whole.
+fn is_whole(body: &str) -> bool {
+    !body.contains("event: response.failed\n") && last_event(body)["type"] == "response.completed"
+}
+
+/// The last event of a stream.
+fn last_event(body: &str) -> serde_json::Value {
+    let last = data_payloads(body).pop().expect("an event");
+    serde_json::from_str(&last).expect("an event's JSON")
 }
 
 /// A second key, for a second tool.
@@ -7083,7 +6903,7 @@ fn a_proxied_request_declares_what_its_lineage_left() {
         let (status, _) = core.runtime().block_on(exchange(
             &core,
             &post(
-                "/v1/chat/completions",
+                "/v1/responses",
                 &key,
                 &completion_body(&messages.into(), streamed),
             ),
@@ -7129,7 +6949,7 @@ fn a_changed_thinking_setting_declares_nothing() {
             serde_json::json!({"role": "user", "content": long_prompt("one")}),
         ];
         let plain = serde_json::json!({"prompt_cache_key": "s"});
-        let low = serde_json::json!({"prompt_cache_key": "s", "reasoning_effort": "low"});
+        let low = serde_json::json!({"prompt_cache_key": "s", "reasoning": {"effort": "low"}});
         complete(
             &core,
             &key,
@@ -7179,7 +6999,6 @@ fn a_changed_thinking_setting_declares_nothing() {
 fn tool_choice_none_and_auto_do_not_cross_declare_and_preserve_raw_holds() {
     let tool = serde_json::json!({
         "type": "function",
-        "function": {
             "name": "lookup_weather",
             "description": "Look up the weather for a city.",
             "parameters": {
@@ -7189,7 +7008,6 @@ fn tool_choice_none_and_auto_do_not_cross_declare_and_preserve_raw_holds() {
                 },
                 "required": ["city"]
             }
-        }
     });
 
     // Direction 1: auto -> none -> none -> auto.
@@ -7328,19 +7146,15 @@ fn same_none_effective_tools_share_prefix_declarations_and_raw_holds() {
         let core = Arc::new(core);
         let tool_a = serde_json::json!({
             "type": "function",
-            "function": {
                 "name": "tool_alpha",
                 "description": "First tool schema.",
                 "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}
-            }
         });
         let tool_b = serde_json::json!({
             "type": "function",
-            "function": {
                 "name": "tool_beta",
                 "description": "Second, different tool schema.",
                 "parameters": {"type": "object", "properties": {"b": {"type": "integer"}}}
-            }
         });
 
         let mut messages = vec![
@@ -7447,131 +7261,43 @@ fn same_none_effective_tools_share_prefix_declarations_and_raw_holds() {
     });
 }
 
-/// **Omitted and `null` `add_generation_prompt` / `continue_final_message`
-/// flags anchor a lineage**, matching the server's deserialization, while a
-/// genuine continuation does not anchor.
+/// **A continuation anchors nothing**: its prompt ends within an answer, where
+/// no later request's does. The request after it declares no prefix, and is
+/// held at its worst case.
 #[test]
-fn null_and_omitted_continuation_flags_anchor_while_continuations_do_not() {
-    for (label, first_extra) in [
-        ("both omitted", serde_json::json!({"prompt_cache_key": "s"})),
-        (
-            "add_generation_prompt null",
-            serde_json::json!({"prompt_cache_key": "s", "add_generation_prompt": null}),
-        ),
-        (
-            "continue_final_message null",
-            serde_json::json!({"prompt_cache_key": "s", "continue_final_message": null}),
-        ),
-        (
-            "both null",
-            serde_json::json!({
-                "prompt_cache_key": "s",
-                "add_generation_prompt": null,
-                "continue_final_message": null,
-            }),
-        ),
-        (
-            "explicit plain booleans",
-            serde_json::json!({
-                "prompt_cache_key": "s",
-                "add_generation_prompt": true,
-                "continue_final_message": false,
-            }),
-        ),
-    ] {
+fn a_continuation_anchors_nothing() {
+    for continued in [false, true] {
         run(move || {
             let (mock, core, _dir) = core_for(caching_config(ChatBehavior::OkStreaming));
             with_account(&core);
             let key = armed(&core);
             let core = Arc::new(core);
+            let cache = serde_json::json!({"prompt_cache_key": "s"});
             let mut messages = vec![
                 serde_json::json!({"role": "system", "content": "you are a coder"}),
                 serde_json::json!({"role": "user", "content": long_prompt("one")}),
             ];
-            complete(
-                &core,
-                &key,
-                &completion_body(&messages.clone().into(), first_extra),
-            );
-            messages.push(serde_json::json!({"role": "assistant", "content": "an answer"}));
+            if continued {
+                messages.push(serde_json::json!(
+                    {"role": "assistant", "content": "partial reply", "status": "incomplete"}
+                ));
+            }
+            let body = completion_body(&messages.clone().into(), cache.clone());
+            let answer = complete(&core, &key, &body);
+            let whole = answer_text(&answer);
+            assert_eq!(whole.starts_with("partial reply"), continued, "{whole}");
+
+            messages.truncate(2);
+            messages.push(serde_json::json!({"role": "assistant", "content": whole}));
             messages.push(serde_json::json!({"role": "user", "content": "follow up"}));
-            complete(
-                &core,
-                &key,
-                &completion_body(
-                    &messages.into(),
-                    serde_json::json!({"prompt_cache_key": "s"}),
-                ),
-            );
-
+            complete(&core, &key, &completion_body(&messages.into(), cache));
             let bodies = mock.chat_bodies();
-            assert_eq!(bodies.len(), 2, "{label}");
-            assert!(bodies[0].get("cached_prefix").is_none(), "{label}");
-            assert!(
-                bodies[1].get("cached_prefix").is_some(),
-                "follow-up should declare anchor for {label}"
-            );
-            assert_eq!(mock.declaration_mismatches(), 0, "{label}");
-            assert_eq!(mock.declared_refusals(), 0, "{label}");
-            assert_eq!(mock.hold_mismatches(), 0, "{label}");
-        });
-    }
-
-    // Counterexamples: genuine continuations are never anchors, whether
-    // `add_generation_prompt` is `false` or `null`.
-    for (label, continuation_extra) in [
-        (
-            "continue_final_message true with add_generation_prompt false",
-            serde_json::json!({
-                "prompt_cache_key": "s",
-                "continue_final_message": true,
-                "add_generation_prompt": false,
-            }),
-        ),
-        (
-            "continue_final_message true with add_generation_prompt null",
-            serde_json::json!({
-                "prompt_cache_key": "s",
-                "continue_final_message": true,
-                "add_generation_prompt": null,
-            }),
-        ),
-    ] {
-        run(move || {
-            let (mock, core, _dir) = core_for(caching_config(ChatBehavior::OkStreaming));
-            with_account(&core);
-            let key = armed(&core);
-            let core = Arc::new(core);
-            let mut messages = vec![
-                serde_json::json!({"role": "system", "content": "you are a coder"}),
-                serde_json::json!({"role": "user", "content": long_prompt("one")}),
-                serde_json::json!({"role": "assistant", "content": "partial reply"}),
-            ];
-            complete(
-                &core,
-                &key,
-                &completion_body(&messages.clone().into(), continuation_extra),
-            );
-            messages.push(serde_json::json!({"role": "user", "content": "follow up"}));
-            complete(
-                &core,
-                &key,
-                &completion_body(
-                    &messages.into(),
-                    serde_json::json!({"prompt_cache_key": "s"}),
-                ),
-            );
-
-            let bodies = mock.chat_bodies();
-            assert_eq!(bodies.len(), 2, "{label}");
-            assert!(bodies[0].get("cached_prefix").is_none(), "{label}");
-            assert!(
-                bodies[1].get("cached_prefix").is_none(),
-                "a continuation must never anchor a subsequent declaration ({label})"
-            );
-            assert_eq!(mock.declaration_mismatches(), 0, "{label}");
-            assert_eq!(mock.declared_refusals(), 0, "{label}");
-            assert_eq!(mock.hold_mismatches(), 0, "{label}");
+            assert_eq!(bodies.len(), 2);
+            assert!(bodies[0].get("cached_prefix").is_none());
+            assert_eq!(bodies[1].get("cached_prefix").is_none(), continued);
+            assert_eq!(mock.declaration_mismatches(), 0);
+            assert_eq!(mock.declared_refusals(), 0);
+            assert_eq!(mock.hold_mismatches(), 0);
         });
     }
 }
@@ -7593,7 +7319,7 @@ fn a_refused_proxy_declaration_is_sent_again_undeclared() {
             let (status, first) = core.runtime().block_on(exchange(
                 &core,
                 &post(
-                    "/v1/chat/completions",
+                    "/v1/responses",
                     &key,
                     &completion_body(&messages.clone().into(), cache.clone()),
                 ),
@@ -7605,7 +7331,7 @@ fn a_refused_proxy_declaration_is_sent_again_undeclared() {
             let (status, answer) = core.runtime().block_on(exchange(
                 &core,
                 &post(
-                    "/v1/chat/completions",
+                    "/v1/responses",
                     &key,
                     &completion_body(&messages.into(), cache),
                 ),
@@ -7672,10 +7398,9 @@ fn the_proxys_undeclared_resend_never_converts() {
                 with_account(&core);
                 let key = armed(&core);
                 let core = Arc::new(core);
-                let (status, _) = core.runtime().block_on(exchange(
-                    &core,
-                    &post("/v1/chat/completions", &key, &first_body),
-                ));
+                let (status, _) = core
+                    .runtime()
+                    .block_on(exchange(&core, &post("/v1/responses", &key, &first_body)));
                 assert_eq!(status, 200);
                 mock.chat_charges()[0].expect("a hold")
             };
@@ -7687,10 +7412,9 @@ fn the_proxys_undeclared_resend_never_converts() {
                 .expect("exactly the first request's hold");
             let key = armed(&core);
             let core = Arc::new(core);
-            let (status, first) = core.runtime().block_on(exchange(
-                &core,
-                &post("/v1/chat/completions", &key, &first_body),
-            ));
+            let (status, first) = core
+                .runtime()
+                .block_on(exchange(&core, &post("/v1/responses", &key, &first_body)));
             assert_eq!(status, 200, "{first}");
             let issuances = mock.issuance_requests();
             mock.refuse_next_declared("cached_prefix_missing");
@@ -7702,10 +7426,9 @@ fn the_proxys_undeclared_resend_never_converts() {
                 ]),
                 cache,
             );
-            let (status, answer) = core.runtime().block_on(exchange(
-                &core,
-                &post("/v1/chat/completions", &key, &second),
-            ));
+            let (status, answer) = core
+                .runtime()
+                .block_on(exchange(&core, &post("/v1/responses", &key, &second)));
             assert_eq!(status, 402, "refused as unfunded: {answer}");
             let bodies = mock.chat_bodies();
             assert_eq!(bodies.len(), 2, "no undeclared request was sent");
@@ -7774,17 +7497,229 @@ fn a_revoked_key_or_a_withdrawn_backend_forgets_its_lineages() {
     });
 }
 
-/// The hold the byte contract gives `body` at the harness's rates (one credit
-/// a prompt and a completion token): the fee, the chargeable prompt, the
-/// ceiling.
+/// A mock whose model keeps its answers in the prompt, answering `scripts` and,
+/// where `replays`, saying what each item was generated as.
+fn scripted(scripts: Vec<chat_harness::items::Script>, replays: bool) -> MockConfig {
+    MockConfig {
+        declared_architecture: Some("MimoV26Flash"),
+        items_script: Arc::new(std::sync::Mutex::new(scripts.into())),
+        replays,
+        ..caching_config(ChatBehavior::OkStreaming)
+    }
+}
+
+/// Ask with `body` and answer the response object, as a stream ends with it
+/// where `stream`.
+fn respond(core: &Arc<AppCore>, key: &str, body: &str, stream: bool) -> serde_json::Value {
+    if !stream {
+        return complete(core, key, body);
+    }
+    let mut body: serde_json::Value = serde_json::from_str(body).unwrap();
+    body["stream"] = true.into();
+    let (status, events) = core.runtime().block_on(exchange(
+        core,
+        &post("/v1/responses", key, &body.to_string()),
+    ));
+    assert_eq!(status, 200, "{events}");
+    assert!(is_whole(&events) || last_event(&events)["type"] == "response.incomplete");
+    last_event(&events)["response"].clone()
+}
+
+/// **An answer a tool sends back is declared cached with the prompt before it**,
+/// its items as they were generated: a tool keeps what it was given and adds its
+/// result, and need not keep the reasoning's text.
+#[test]
+fn an_answer_a_tool_sends_back_is_declared_cached() {
+    for (replays, stream) in [(true, false), (true, true), (false, false)] {
+        run(move || {
+            let script = chat_harness::items::Script {
+                items: vec![
+                    serde_json::json!({"type": "reasoning", "content": "Hm.", "tokens": "BB"}),
+                    serde_json::json!({"type": "message", "content": "Looking.",
+                        "phase": "commentary", "tokens": "BBH"}),
+                    serde_json::json!({"type": "function_call", "call_id": "c1", "name": "look",
+                        "arguments": "{\"q\":  \"tides\"}", "tokens": "CD"}),
+                ],
+                output_tokens: 1_300,
+                cut: false,
+            };
+            let (mock, core, _dir) = core_for(scripted(vec![script], replays));
+            core.test_ask_for_items();
+            with_account(&core);
+            let key = armed(&core);
+            let core = Arc::new(core);
+            let extra = serde_json::json!({
+                "prompt_cache_key": "s",
+                "include": ["reasoning.encrypted_content"],
+                "tools": [{"type": "function", "name": "look",
+                    "parameters": {"type": "object", "properties": {}}}],
+            });
+            let mut input =
+                vec![serde_json::json!({"role": "user", "content": long_prompt("one")})];
+            let ask = |input: &[serde_json::Value]| {
+                let body = completion_body(&input.to_vec().into(), extra.clone());
+                respond(&core, &key, &body, stream)
+            };
+            let answer = ask(&input);
+            let mut output = answer["output"].as_array().expect("output").clone();
+            assert_eq!(output.len(), 3, "{answer}");
+            let reasoning = output[0].as_object_mut().unwrap();
+            assert!(reasoning.remove("content").is_some());
+            assert!(reasoning["encrypted_content"].is_string());
+            // As a tool that reads the arguments writes them again.
+            assert_eq!(output[2]["arguments"], "{\"q\":  \"tides\"}");
+            output[2]["arguments"] = "{\"q\":\"tides\"}".into();
+            input.extend(output);
+            input.push(serde_json::json!(
+                {"type": "function_call_output", "call_id": "c1", "output": "high"}
+            ));
+            ask(&input);
+
+            let bodies = mock.items_bodies();
+            assert_eq!(bodies.len(), 2);
+            let sent = bodies[1]["input"].as_array().unwrap();
+            let tokens: Vec<_> = sent[1..4].iter().map(|i| i["tokens"].as_str()).collect();
+            let given = [Some("BB"), Some("BBH"), Some("CD")];
+            assert_eq!(tokens, if replays { given } else { [None; 3] });
+            assert_eq!(sent[1]["content"], "Hm.");
+            assert_eq!(sent[2]["phase"], "commentary");
+            assert_eq!(sent[3]["arguments"], "{\"q\":  \"tides\"}");
+            let before = answer["usage"]["input_tokens"].as_u64().unwrap();
+            let declared = bodies[1]["cached_prefix"]["cached_tokens"]
+                .as_u64()
+                .expect("a declaration");
+            if replays {
+                assert!(declared + 256 > before + 1_300, "{declared} of {before}");
+            } else {
+                assert!(declared <= before, "{declared} of {before}");
+            }
+            assert_eq!(mock.declaration_mismatches(), 0);
+            assert_eq!(mock.declared_refusals(), 0);
+            assert_eq!(mock.hold_mismatches(), 0);
+        });
+    }
+}
+
+/// **An item sent back `incomplete` is gone on with**: the answer's first item
+/// is the whole of it, and a stream's deltas are what is new.
+#[test]
+fn an_incomplete_item_is_continued() {
+    for stream in [false, true] {
+        run(move || {
+            let say = |text: &str, cut| chat_harness::items::Script {
+                items: vec![serde_json::json!({"type": "message", "content": text})],
+                output_tokens: 3,
+                cut,
+            };
+            let scripts = vec![say("The moon ", true), say("pulls.", false)];
+            let (mock, core, _dir) = core_for(scripted(scripts, false));
+            core.test_ask_for_items();
+            with_account(&core);
+            let key = armed(&core);
+            let core = Arc::new(core);
+            let mut input = vec![serde_json::json!({"role": "user", "content": "Why tides?"})];
+            let none = serde_json::json!({});
+            let body = completion_body(&input.clone().into(), none.clone());
+            let cut = respond(&core, &key, &body, stream);
+            assert_eq!(cut["status"], "incomplete", "{cut}");
+            input.extend(cut["output"].as_array().unwrap().clone());
+            let body = completion_body(&input.into(), none);
+            let whole = respond(&core, &key, &body, stream);
+            assert_eq!(whole["status"], "completed");
+            assert_eq!(answer_text(&whole), "The moon pulls.");
+            let bodies = mock.items_bodies();
+            assert_eq!(bodies[1]["input"][1]["status"], "incomplete");
+            assert_eq!(bodies[1]["input"][1]["content"], "The moon ");
+        });
+    }
+}
+
+/// **An answer that failed says why, whatever then stopped its stream**, to the
+/// caller and in the Record, and its hold settles.
+#[test]
+fn an_answer_from_other_weights_says_so_however_its_stream_ends() {
+    for end in [StreamEnd::Done, StreamEnd::Eof, StreamEnd::Abort] {
+        for stream in [false, true] {
+            run(move || {
+                let (_mock, core, _dir) = core_for(MockConfig {
+                    chat: ChatBehavior::StreamingMetadataThen(end),
+                    answers_as: Some(
+                        "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                    ),
+                    ..Default::default()
+                });
+                core.test_ask_for_items();
+                with_account(&core);
+                let key = armed(&core);
+                let core = Arc::new(core);
+                let body = completion_body(
+                    &serde_json::json!("hi"),
+                    serde_json::json!({ "stream": stream }),
+                );
+                let (_, answer) = core
+                    .runtime()
+                    .block_on(exchange(&core, &post("/v1/responses", &key, &body)));
+                assert!(
+                    answer.contains("another model"),
+                    "{end:?}, {stream}: {answer}"
+                );
+                assert_eq!(spending(&core), 0);
+            });
+        }
+    }
+}
+
+/// **What an answer left is declared as soon as its caller has its end**: a
+/// tool sends its next request at once, while the gateway's stream may still be
+/// being read and its hold settled.
+#[test]
+fn a_request_sent_at_an_answers_end_declares_it() {
+    run_with_short_deadlines(|| {
+        eidola_app_core::proxy::route::set_gateway_stream_idle_for_test(20_000);
+        let hold = chat_harness::StreamHold::default();
+        let (mock, core, _dir) = core_for(MockConfig {
+            stream_hold: hold.clone(),
+            ..caching_config(ChatBehavior::StreamingDoneThenHeld)
+        });
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let mut input = vec![serde_json::json!({"role": "user", "content": long_prompt("one")})];
+        let extra = serde_json::json!({"prompt_cache_key": "s", "stream": true});
+        let request = |input: &[serde_json::Value]| {
+            let body = completion_body(&input.to_vec().into(), extra.clone());
+            post("/v1/responses", &key, &body)
+        };
+        core.runtime().block_on(async {
+            let end = "event: response.completed";
+            let first = read_until(&core, &request(&input), end).await;
+            input.push(serde_json::json!({"role": "user", "content": "and the poles?"}));
+            let second = read_until(&core, &request(&input), end).await;
+            // The mock holds no prefix before its answer's body has ended, and
+            // refuses the declaration; what matters is that one was made.
+            assert!(mock.chat_bodies()[1].get("cached_prefix").is_some());
+            assert_eq!(hold.waiting(), 2, "neither stream has ended");
+            hold.release();
+            first.serving.await.unwrap();
+            second.serving.await.unwrap();
+        });
+    });
+}
+
+/// The hold a request that declares nothing takes for `body` at the harness's
+/// rates (one credit a prompt and a completion token): the fee, the chargeable
+/// prompt, the ceiling.
 fn undeclared_hold(body: &serde_json::Value) -> u128 {
     let messages = body["messages"].as_array().expect("messages array");
     let tools = body
         .get("tools")
         .and_then(|t| t.as_array())
         .map(Vec::as_slice);
+    let prompt = chat_harness::items::prompt_tokens_of(body).unwrap_or_else(|| {
+        eidola_common::prompt_charge(messages, tools).chargeable_prompt_tokens()
+    });
     chat_harness::REQUEST_FEE
-        + u128::from(eidola_common::prompt_charge(messages, tools).chargeable_prompt_tokens())
+        + u128::from(prompt)
         + u128::from(body["max_completion_tokens"].as_u64().expect("ceiling"))
 }
 
@@ -7829,7 +7764,7 @@ fn a_lineage_withdrawn_mid_request_is_not_claimed_again() {
                 core.test_open_window(eidola_app_core::test_seams::Window::ProxyResolve);
             let asking = {
                 let core = Arc::clone(&core);
-                let request = post("/v1/chat/completions", &key, &body);
+                let request = post("/v1/responses", &key, &body);
                 runtime.spawn(async move { exchange(&core, &request).await })
             };
             let (status, answer) = runtime.block_on(async {
@@ -7876,13 +7811,13 @@ fn a_keyed_send_that_failed_names_no_catalog_connection() {
                 serde_json::json!({"prompt_cache_key": "s", "stream": streaming}),
             );
             let (status, answer) =
-                runtime.block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+                runtime.block_on(exchange(&core, &post("/v1/responses", &key, &body)));
             assert_ne!(status, 200, "the send failed: {answer}");
             let row = runtime
                 .block_on(core.list_requests(20, 0))
                 .expect("record")
                 .into_iter()
-                .find(|r| r.path == "/v1/chat/completions")
+                .find(|r| is_ask(&r.path))
                 .expect("a failed send is still recorded");
             assert!(row.error.is_some());
             let detail = runtime
@@ -7916,13 +7851,13 @@ fn a_keyed_request_writes_no_plain_connection() {
                 serde_json::json!({"prompt_cache_key": "s", "stream": streaming}),
             );
             let (status, answer) =
-                runtime.block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+                runtime.block_on(exchange(&core, &post("/v1/responses", &key, &body)));
             assert_eq!(status, 200, "{answer}");
             let row = runtime
                 .block_on(core.list_requests(20, 0))
                 .expect("record")
                 .into_iter()
-                .find(|r| r.path == "/v1/chat/completions")
+                .find(|r| is_ask(&r.path))
                 .expect("the exchange is recorded");
             let detail = runtime
                 .block_on(core.request_detail(row.id))
@@ -8018,7 +7953,7 @@ fn an_unkeyed_request_is_pinned_to_the_catalogs_weights() {
                 serde_json::json!({"stream": stream}),
             );
             let (status, answer) =
-                runtime.block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+                runtime.block_on(exchange(&core, &post("/v1/responses", &key, &body)));
             assert_eq!(status, 200, "{answer}");
             if !stream {
                 let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
@@ -8091,10 +8026,10 @@ fn a_second_gateway_is_exposed_routed_and_paid_as_its_own() {
             runtime.block_on(exchange(
                 &core,
                 &post(
-                    "/v1/chat/completions",
+                    "/v1/responses",
                     &key,
                     &format!(
-                        r#"{{"model":"{model}","messages":[{{"role":"user","content":"hello"}}]}}"#
+                        r#"{{"model":"{model}","input":[{{"role":"user","content":"hello"}}]}}"#
                     ),
                 ),
             ))
@@ -8121,7 +8056,7 @@ fn a_second_gateway_is_exposed_routed_and_paid_as_its_own() {
             .block_on(core.list_requests(20, 0))
             .unwrap()
             .into_iter()
-            .find(|r| r.path == "/v1/chat/completions")
+            .find(|r| is_ask(&r.path))
             .expect("recorded");
         assert_eq!(
             runtime
@@ -8145,9 +8080,8 @@ fn a_second_gateway_is_exposed_routed_and_paid_as_its_own() {
 
 /// **A tool reaches a direct engine through the proxy as the app's turns do**:
 /// the node is sent its token and weights header and a body its own parser
-/// accepts, nothing is billed, and the tool is answered in the OpenAI shape —
-/// a streamed answer without the node's running usage or count-only chunks,
-/// and with no usage chunk for a caller that asked for none.
+/// accepts, nothing is billed, and the tool is answered in its own API's
+/// shape.
 #[test]
 fn a_tool_reaches_a_direct_engine_through_the_proxy() {
     use chat_harness::engine::{self as fake_engine, NodeConfig, NodeReply};
@@ -8174,10 +8108,10 @@ fn a_tool_reaches_a_direct_engine_through_the_proxy() {
             core.runtime().block_on(exchange(
                 &core,
                 &post(
-                    "/v1/chat/completions",
+                    "/v1/responses",
                     &key,
                     &format!(
-                        r#"{{"model":"{model}","stream":{stream},"messages":[{{"role":"user","content":"hello"}}]}}"#
+                        r#"{{"model":"{model}","stream":{stream},"input":[{{"role":"user","content":"hello"}}]}}"#
                     ),
                 ),
             ))
@@ -8185,36 +8119,12 @@ fn a_tool_reaches_a_direct_engine_through_the_proxy() {
         let (status, body) = ask(false);
         assert_eq!(status, 200, "{body}");
         let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
-        assert_eq!(
-            answer["choices"][0]["message"]["content"],
-            "hello from the node"
-        );
+        assert_eq!(answer_text(&answer), "hello from the node");
         let (status, body) = ask(true);
         assert_eq!(status, 200, "{body}");
-        assert!(body.contains("hello"), "{body}");
-        assert!(
-            !body.contains("\"usage\""),
-            "no usage asked, none forwarded: {body}"
-        );
-        let chunks: Vec<serde_json::Value> = body
-            .lines()
-            .filter_map(|l| l.strip_prefix("data: "))
-            .filter_map(|d| serde_json::from_str(d.trim()).ok())
-            .collect();
-        assert!(
-            chunks.iter().all(|c| {
-                let choice = &c["choices"][0];
-                !(choice["delta"] == serde_json::json!({}) && choice["finish_reason"].is_null())
-            }),
-            "no count-only chunk: {body}"
-        );
-        assert!(
-            chunks
-                .iter()
-                .any(|c| c["choices"][0]["finish_reason"] == "stop"),
-            "the finish is forwarded: {body}"
-        );
-        assert!(body.contains("[DONE]"), "{body}");
+        assert!(is_whole(&body), "{body}");
+        let answer = last_event(&body)["response"].clone();
+        assert_eq!(answer_text(&answer), "hello from the node");
         assert!(
             node.refused_bodies().is_empty(),
             "{:?}",
@@ -8283,10 +8193,10 @@ fn a_tool_reaches_no_disabled_direct_engine() {
                 let (status, body) = core.runtime().block_on(exchange(
                     &core,
                     &post(
-                        "/v1/chat/completions",
+                        "/v1/responses",
                         &key,
                         &format!(
-                            r#"{{"model":"{model}","stream":{stream}{ask_key},"messages":[{{"role":"user","content":"hello"}}]}}"#
+                            r#"{{"model":"{model}","stream":{stream}{ask_key},"input":[{{"role":"user","content":"hello"}}]}}"#
                         ),
                     ),
                 ));
@@ -8330,10 +8240,10 @@ fn a_tool_naming_a_cache_key_is_keyed_at_a_direct_engine() {
             let (status, body) = core.runtime().block_on(exchange(
                 &core,
                 &post(
-                    "/v1/chat/completions",
+                    "/v1/responses",
                     &key,
                     &format!(
-                        r#"{{"model":"{model}","prompt_cache_key":"session-1","messages":[{{"role":"user","content":"hello"}}]}}"#
+                        r#"{{"model":"{model}","prompt_cache_key":"session-1","input":[{{"role":"user","content":"hello"}}]}}"#
                     ),
                 ),
             ));
@@ -8411,10 +8321,10 @@ fn a_proxied_request_to_a_padding_node_is_ended_by_the_request_bound() {
                 let (status, body) = core.runtime().block_on(exchange(
                     &core,
                     &post(
-                        "/v1/chat/completions",
+                        "/v1/responses",
                         &key,
                         &format!(
-                            r#"{{"model":"{model}","stream":{stream}{cache},"messages":[{{"role":"user","content":"hello"}}]}}"#
+                            r#"{{"model":"{model}","stream":{stream}{cache},"input":[{{"role":"user","content":"hello"}}]}}"#
                         ),
                     ),
                 ));
@@ -8474,9 +8384,9 @@ fn a_backend_replaced_after_a_completion_was_authorized_is_never_sent_it() {
             let asking = {
                 let core = Arc::clone(&core);
                 let request = post(
-                    "/v1/chat/completions",
+                    "/v1/responses",
                     &key,
-                    r#"{"model":"m@acme","messages":[{"role":"user","content":"hi"}]}"#,
+                    r#"{"model":"m@acme","input":[{"role":"user","content":"hi"}]}"#,
                 );
                 runtime.spawn(async move { exchange(&core, &request).await })
             };
@@ -8512,7 +8422,7 @@ fn a_backend_replaced_after_a_completion_was_authorized_is_never_sent_it() {
                 .block_on(core.list_requests(20, 0))
                 .expect("record")
                 .into_iter()
-                .find(|r| r.path == "/v1/chat/completions")
+                .find(|r| is_ask(&r.path))
                 .expect("the completion's row");
             let headers = runtime
                 .block_on(core.request_detail(sent.id))
@@ -8565,10 +8475,10 @@ fn an_engine_id_replaced_mid_request_never_pairs_one_token_with_anothers_address
                 let core = Arc::clone(&core);
                 let request = if completion {
                     post(
-                        "/v1/chat/completions",
+                        "/v1/responses",
                         &key,
                         &format!(
-                            r#"{{"model":"{model}","messages":[{{"role":"user","content":"hi"}}]}}"#
+                            r#"{{"model":"{model}","input":[{{"role":"user","content":"hi"}}]}}"#
                         ),
                     )
                 } else {
@@ -8701,10 +8611,10 @@ fn a_direct_engines_refusals_reach_a_tool_as_what_they_are() {
                     let (status, body) = core.runtime().block_on(exchange(
                         &core,
                         &post(
-                            "/v1/chat/completions",
+                            "/v1/responses",
                             &key,
                             &format!(
-                                r#"{{"model":"{model}","stream":{stream}{cache},"messages":[{{"role":"user","content":"hello"}}]}}"#
+                                r#"{{"model":"{model}","stream":{stream}{cache},"input":[{{"role":"user","content":"hello"}}]}}"#
                             ),
                         ),
                     ));
@@ -8865,7 +8775,7 @@ fn a_refusal_drops_the_kept_catalog_and_is_not_replayed() {
             );
             let ask = |core: &Arc<AppCore>| {
                 core.runtime()
-                    .block_on(exchange(core, &post("/v1/chat/completions", &key, &body)))
+                    .block_on(exchange(core, &post("/v1/responses", &key, &body)))
             };
             assert_eq!(ask(&core).0, 200);
             *fail.lock().expect("fail") = Some(503);
@@ -8903,10 +8813,9 @@ fn a_price_changed_within_the_kept_catalog_is_refused_once() {
         complete(&core, &key, &keyed_body());
         bump.store(1, std::sync::atomic::Ordering::SeqCst);
         let hits = mock.chat_hits();
-        let (status, answer) = core.runtime().block_on(exchange(
-            &core,
-            &post("/v1/chat/completions", &key, &keyed_body()),
-        ));
+        let (status, answer) = core
+            .runtime()
+            .block_on(exchange(&core, &post("/v1/responses", &key, &keyed_body())));
         assert_eq!(status, 400, "{answer}");
         assert_eq!(mock.hold_mismatches(), 1, "held at the kept price");
         assert_eq!(mock.chat_hits(), hits + 1, "and never sent again");
@@ -8988,10 +8897,9 @@ fn a_kept_catalog_that_would_refuse_the_model_is_read_again() {
         unavailable.lock().unwrap().push(MODEL.into());
         core.test_advance_cache_clock(kept_catalog_ms());
         let hits = mock.chat_hits();
-        let (status, answer) = core.runtime().block_on(exchange(
-            &core,
-            &post("/v1/chat/completions", &key, &keyed_body()),
-        ));
+        let (status, answer) = core
+            .runtime()
+            .block_on(exchange(&core, &post("/v1/responses", &key, &keyed_body())));
         assert_eq!(status, 503, "{answer}");
         assert_eq!(mock.chat_hits(), hits, "refused before sending");
         assert_eq!(
@@ -9043,7 +8951,7 @@ fn unkeyed_requests_never_share_a_connection_or_a_catalog() {
         // own; the ones counted below find the wallet funded.
         complete(&core, &key, &unkeyed(0));
         let (chats_before, models_before) = (
-            rows(&core, "/v1/chat/completions").len(),
+            rows(&core, chat_harness::items::path()).len(),
             rows(&core, "/v1/models").len(),
         );
         for n in 1..4 {
@@ -9051,7 +8959,7 @@ fn unkeyed_requests_never_share_a_connection_or_a_catalog() {
             complete(&core, &key, &unkeyed(n));
             assert_eq!(shim.attestations(), opened + 1, "a connection of its own");
         }
-        let chats = rows(&core, "/v1/chat/completions")[chats_before..].to_vec();
+        let chats = rows(&core, chat_harness::items::path())[chats_before..].to_vec();
         let catalogs = rows(&core, "/v1/models")[models_before..].to_vec();
         assert_eq!(chats.len(), 3);
         assert_eq!(
@@ -9069,7 +8977,7 @@ fn unkeyed_requests_never_share_a_connection_or_a_catalog() {
         });
         assert_eq!(shim.attestations(), opened + 1, "one for the lineage");
         assert_eq!(fetched, 1, "which read the catalog once");
-        let chats = rows(&core, "/v1/chat/completions");
+        let chats = rows(&core, chat_harness::items::path());
         let lineage = &chats[chats_before + 3..];
         assert!(lineage.iter().all(|h| *h == lineage[0]), "{lineage:?}");
         assert!(!distinct.contains(&lineage[0]), "never an unkeyed one's");

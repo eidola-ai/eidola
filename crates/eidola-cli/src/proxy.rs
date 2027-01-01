@@ -51,8 +51,9 @@ pub enum Key {
     Revoke {
         id: String,
     },
-    /// What a key's requests do with a member Eidola's request type does not
-    /// name: `flexible` drops it, `strict` refuses the request, naming it.
+    /// What a key's requests do with what the proxy cannot carry, such as an
+    /// unknown field or a hosted tool: `flexible` leaves it out, `strict`
+    /// refuses the request, naming it.
     Fields {
         id: String,
         #[arg(value_enum)]

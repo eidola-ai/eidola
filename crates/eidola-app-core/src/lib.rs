@@ -18958,26 +18958,11 @@ impl TurnPrep {
     /// Whether the model's format, as this request sets it, renders an answer
     /// followed by `follows` as it was generated.
     fn keeps_answer(&self, follows: eidola_common::prompt_rules::Follows) -> bool {
-        use eidola_common::prompt_rules::{self, Thinking, Thinks};
-        let Some(format) = self.route.prompt_format() else {
-            return false;
-        };
-        let effort = self
-            .sent_reasoning_effort()
-            .and_then(|e| e.as_str().and_then(ReasoningEffort::parse));
-        let thinking = Thinking {
-            enable_thinking: None,
-            reasoning_effort: effort,
-            continuation: self.context.continuation.as_ref().map(|c| c.field),
-        };
-        // What it thinks by is only asked where it would change the answer.
-        let Ok(thinks) = prompt_rules::thinking(format, thinking) else {
-            return false;
-        };
-        let thinks = thinks.unwrap_or_else(|| prompt_rules::default_thinking(format));
-        prompt_rules::keeps_answer(
-            format,
-            thinks != Thinks::Off,
+        prefix_cache::keeps_answer(
+            self.route.prompt_format(),
+            self.sent_reasoning_effort()
+                .and_then(|e| e.as_str().and_then(ReasoningEffort::parse)),
+            self.context.continuation.as_ref().map(|c| c.field),
             !self.context.tool_schemas.is_empty(),
             follows,
         )

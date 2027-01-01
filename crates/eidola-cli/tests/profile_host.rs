@@ -360,14 +360,14 @@ fn a_stop_signal_lets_a_running_completion_finish() {
     let key = success(output(&["proxy", "key", "create", "t"]));
     let key = key.trim();
 
-    let body = r#"{"model":"m@acme","messages":[{"role":"user","content":"hi"}],"stream":true}"#;
+    let body = r#"{"model":"m@acme","input":[{"role":"user","content":"hi"}],"stream":true}"#;
     let mut client = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
     client
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
     write!(
         client,
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+        "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
          Authorization: Bearer {key}\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\n\r\n{body}",
         body.len()
@@ -416,7 +416,7 @@ fn a_stop_signal_lets_a_running_completion_finish() {
     client.read_to_end(&mut seen).expect("read the rest");
     let answer = String::from_utf8_lossy(&seen);
     assert!(
-        answer.contains(" last") && answer.contains("[DONE]"),
+        answer.contains(" last") && answer.contains("event: response.completed"),
         "{answer}"
     );
     let deadline = Instant::now() + Duration::from_secs(20);
