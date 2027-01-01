@@ -27,6 +27,13 @@
 //!   position `p` merges exactly chunks `0 ..= p / split_keys`, and every row
 //!   of a work item sees at least one key of its chunk. The sink is added to
 //!   chunk 0's state only, so the merge carries it into each row once.
+//! - **A fixed split of a window** ([`Reduction::WindowSplit`]). A sliding
+//!   request's pages start at an absolute multiple of the split, its chunks are
+//!   the same absolute pieces a global layer's are, and each row's true window
+//!   is masked per key. A piece in which a row sees no key would leave a
+//!   partial of `-inf`, which the merge turns into a NaN: requests are cut
+//!   where the first key a row sees passes into the next chunk, and each
+//!   lists its pages from its own first chunk, so there is none.
 //!
 //! - **Query tiles inside one KV tile.** A CTA iterates over KV tiles up to
 //!   the one its query tile's *last* row reaches, so a row whose tile mates
@@ -194,6 +201,10 @@ pub enum Reduction {
     /// the first position the layer holds KV for: 0 for a target layer,
     /// `d + 1` for MTP depth `d`.
     Anchored { origin: u32 },
+    /// A window of `window` keys split as [`Reduction::Split`] splits every key, at
+    /// multiples of `keys` (the plan's `split_keys`, whole pages); pages listed from the
+    /// multiple at or below the first one seen, the true window masked per key.
+    WindowSplit { window: u32, keys: u32 },
 }
 
 /// The least common multiple of [`KV_TILE`] and `page_size`: where anchors
@@ -215,6 +226,7 @@ impl Reduction {
     pub fn kv_start(self, first: u32, page_size: u32) -> u32 {
         match self {
             Reduction::Split => 0,
+            Reduction::WindowSplit { keys, .. } => first / keys * keys,
             Reduction::Anchored { origin } => {
                 let first = u64::from(first.max(origin));
                 let stride = anchor_stride(page_size);
@@ -238,21 +250,30 @@ impl Reduction {
         max_blocks_per_seq: u32,
     ) -> u32 {
         match (self, window) {
-            (Reduction::Split, _) | (Reduction::Anchored { .. }, None) => max_blocks_per_seq,
-            (Reduction::Anchored { .. }, Some(w)) => {
+            (Reduction::Split, _) | (_, None) => max_blocks_per_seq,
+            (Reduction::Anchored { .. } | Reduction::WindowSplit { .. }, Some(w)) => {
+                let stride = match self {
+                    Reduction::WindowSplit { keys, .. } => u64::from(keys),
+                    _ => anchor_stride(page_size),
+                };
                 // The anchor sits at most `stride - 1` below the first
                 // query's first visible position, which sits `W - 1` below
                 // the first query; the last query is `queries - 1` past it.
-                let span =
-                    u64::from(w.max(1)) + u64::from(queries.max(1)) + anchor_stride(page_size) - 3;
+                let span = u64::from(w.max(1)) + u64::from(queries.max(1)) + stride - 3;
                 let pages = span / u64::from(page_size.max(1)) + 1;
                 u32::try_from(pages.min(u64::from(max_blocks_per_seq))).expect("below a u32")
             }
         }
     }
 
+    /// Whether a row's keys are reduced in chunks, merged after.
     pub fn is_split(self) -> bool {
-        self == Reduction::Split
+        !matches!(self, Reduction::Anchored { .. })
+    }
+
+    /// Whether what is split is a window.
+    pub fn is_windowed(self) -> bool {
+        matches!(self, Reduction::WindowSplit { .. })
     }
 
     /// A target group's reduction: global attention splits, a sliding window
@@ -362,6 +383,7 @@ impl HostPass {
             page_size: plan.page_size,
             group_size: plan.group_size,
             split,
+            windowed: plan.reduction.is_windowed(),
             split_keys: if split { plan.split_keys } else { 0 },
             grid: work,
             num_requests: narrow(self.num_requests(), "attention requests")?,
@@ -426,10 +448,12 @@ pub struct PlanShape {
 }
 
 /// One request cut to queries that share their chunks: positions
-/// `kv_len - qo_len .. kv_len` of its keys, counted from position 0.
+/// `kv_len - qo_len .. kv_len` of its keys, which it lists from `kv_from`, both counted
+/// from the request's first listed page.
 struct Piece {
     q_start: u32,
     qo_len: u32,
+    kv_from: u32,
     kv_len: u32,
     /// Index of the request it came from.
     from: usize,
@@ -452,6 +476,13 @@ impl HostPlan {
         split_keys: u32,
     ) -> Result<HostPlan> {
         validate_split_keys(split_keys, "attention plan")?;
+        if let Reduction::WindowSplit { window, keys } = reduction
+            && (window == 0 || keys != split_keys || !keys.is_multiple_of(page_size.max(1)))
+        {
+            return Err(CudaError::new(format!(
+                "attention plan: {reduction:?} split at {split_keys} over pages of {page_size}"
+            )));
+        }
         let bad =
             |r: &AttnRequest, why: &str| CudaError::new(format!("attention request {r:?}: {why}"));
         let int = |x: u64| i32::try_from(x).ok();
@@ -498,6 +529,9 @@ impl HostPlan {
                         &format!("anchored pages start at {origin} plus a multiple of {KV_TILE}"),
                     ));
                 }
+                Reduction::WindowSplit { keys, .. } if !r.kv_start.is_multiple_of(keys) => {
+                    return Err(bad(r, "a split window lists its pages from a chunk"));
+                }
                 _ => {}
             }
             for &page in &r.pages {
@@ -526,7 +560,9 @@ impl HostPlan {
         // query tile then never straddles a KV-tile boundary, so no row
         // iterates over a KV tile past its own last one (see the module
         // docs). A split's pieces also go in passes whose partial rows fit
-        // the scratch; a cut at every 64 keys is a cut at every chunk too.
+        // the scratch; a cut at every 64 keys is a cut at every chunk too. A
+        // split window's are cut where its start enters a chunk as well, and
+        // list their keys from there.
         let split = reduction.is_split();
         let mut pass: Vec<Piece> = Vec::new();
         let mut partials = 0u64;
@@ -535,11 +571,22 @@ impl HostPlan {
             let first = r.kv_len - r.qo_len;
             let mut a = first;
             while a < r.kv_len {
-                let block_end = (a / KV_TILE + 1).saturating_mul(KV_TILE).min(r.kv_len);
+                let mut block_end = (a / KV_TILE + 1).saturating_mul(KV_TILE).min(r.kv_len);
+                let mut kv_from = 0;
+                if let Reduction::WindowSplit { window, keys } = reduction {
+                    let seen = (r.kv_start + a + 1).saturating_sub(window);
+                    let chunk = seen / keys * keys;
+                    kv_from = (chunk.checked_sub(r.kv_start))
+                        .ok_or_else(|| bad(r, "its first query sees keys before its pages"))?;
+                    // The first query whose window starts in the next chunk.
+                    let next = u64::from(chunk) + u64::from(keys) + u64::from(window) - 1;
+                    let next = next - u64::from(r.kv_start);
+                    block_end = u32::try_from(next.min(block_end.into())).expect("below a u32");
+                }
                 // Partial rows a query of this block writes (a split's
                 // chunks; none when anchored).
                 let chunks = if split {
-                    u64::from(a / split_keys + 1)
+                    u64::from((a - kv_from) / split_keys + 1)
                 } else {
                     0
                 };
@@ -568,6 +615,7 @@ impl HostPlan {
                     pass.push(Piece {
                         q_start: r.q_start + (b - first),
                         qo_len: n32,
+                        kv_from,
                         kv_len: b + n32,
                         from: i,
                     });
@@ -611,21 +659,24 @@ impl HostPlan {
         let (mut partials, mut merged) = (0u64, 0u64);
         for (i, piece) in pieces.iter().enumerate() {
             let r = &requests[piece.from];
-            let pages = u64::from(piece.kv_len).div_ceil(ps);
-            let pages_us = usize::try_from(pages).expect("within the request's pages");
+            // Whole pages: a chunk is some.
+            let kv_len = piece.kv_len - piece.kv_from;
+            let pages = u64::from(kv_len).div_ceil(ps);
+            let us = |x: u64| usize::try_from(x).expect("within the request's pages");
+            let page_from = us(u64::from(piece.kv_from) / ps);
             p.indices.extend(
-                r.pages[..pages_us]
+                r.pages[page_from..page_from + us(pages)]
                     .iter()
                     .map(|&x| i32::try_from(x).expect("checked by HostPlan::new: pages fit i32")),
             );
             p.indptr.push(int(p.indices.len() as u64, "pages")?);
             p.last_page_len
-                .push(int(u64::from(piece.kv_len) - (pages - 1) * ps, "a page")?);
+                .push(int(u64::from(kv_len) - (pages - 1) * ps, "a page")?);
             let q_end = u64::from(piece.q_start) + u64::from(piece.qo_len);
             p.q_indptr.push(int(q_end, "Q rows")?);
             p.q_rows.end = u32::try_from(q_end).expect("checked: fits i32");
             let chunks = if split {
-                u64::from(piece.kv_len.div_ceil(self.split_keys))
+                u64::from(kv_len.div_ceil(self.split_keys))
             } else {
                 1
             };
@@ -693,8 +744,10 @@ pub struct PassShape {
     pub tile: u32,
     pub page_size: u32,
     pub group_size: u32,
-    /// A split (global) pass: partial rows, then the merge.
+    /// A split pass: partial rows, then the merge.
     pub split: bool,
+    /// Whether a split pass's rows see a window each, and not every key before them.
+    pub windowed: bool,
     /// Keys per chunk of a split pass (`0` when anchored).
     pub split_keys: u32,
     /// CTAs per KV head; every CTA walks the work list to its count.
@@ -746,11 +799,20 @@ impl PassCaps {
         let fit = |x: u64| u32::try_from(x).ok().filter(|&v| i32::try_from(v).is_ok());
         // A request of `queries` queries is cut into at most this many
         // pieces at `KV_TILE` boundaries (`HostPlan::new`).
-        let pieces = u64::from(queries.max(1) - 1).div_ceil(u64::from(KV_TILE)) + 1;
+        let past = u64::from(queries.max(1) - 1);
+        let mut pieces = past.div_ceil(u64::from(KV_TILE)) + 1;
+        if reduction.is_windowed() {
+            // And where their windows' start enters a chunk.
+            pieces += past.div_ceil(u64::from(split_keys));
+        }
         let requests = rows64 * pieces;
         let caps = match reduction {
-            Reduction::Split => {
-                let chunks = u64::from(max_model_len.max(1)).div_ceil(u64::from(split_keys));
+            Reduction::Split | Reduction::WindowSplit { .. } => {
+                let keys = u64::from(split_keys);
+                let mut chunks = u64::from(max_model_len.max(1)).div_ceil(keys);
+                if let Reduction::WindowSplit { window, .. } = reduction {
+                    chunks = chunks.min(u64::from(most_window_chunks(window, split_keys)));
+                }
                 let work = requests * tiles * chunks;
                 let partials = rows64 * u64::from(queries) * chunks;
                 let work32 = fit(work).ok_or_else(overflow)?;
@@ -760,6 +822,7 @@ impl PassCaps {
                         page_size,
                         group_size,
                         split: true,
+                        windowed: reduction.is_windowed(),
                         split_keys,
                         grid: work32.min(PERSISTENT_CTAS),
                         num_requests: fit(requests).ok_or_else(overflow)?,
@@ -778,6 +841,7 @@ impl PassCaps {
                         page_size,
                         group_size,
                         split: false,
+                        windowed: false,
                         split_keys: 0,
                         grid: work32,
                         num_requests: fit(requests).ok_or_else(overflow)?,
@@ -853,7 +917,7 @@ impl HostPlan {
         };
         let shape = p.shape(self)?;
         if shape.tile != s.tile
-            || shape.split != s.split
+            || (shape.split, shape.windowed) != (s.split, s.windowed)
             || shape.split_keys != s.split_keys
             || shape.page_size != s.page_size
             || shape.group_size != s.group_size
@@ -946,6 +1010,11 @@ pub struct AttnLayer {
     pub sink: u64,
 }
 
+/// The most chunks of `keys` a row's window of `window` keys lies in.
+pub fn most_window_chunks(window: u32, keys: u32) -> u32 {
+    (window.max(1) - 1).div_ceil(keys) + 1
+}
+
 /// Where a split pass's partial states go between the attention and the
 /// merge: `rows` partial rows of every query head's BF16 output and f32
 /// log-sum-exp.
@@ -999,12 +1068,15 @@ pub(crate) fn check_view_contract(
             shape.page_size, layer.page_size
         )));
     }
-    // A split is global attention: no window to anchor; an anchored
-    // plan never splits.
-    if shape.split != (layer.window_left < 0) {
+    // Global attention is split over every key; a window is anchored, or split as one.
+    if (shape.split && !shape.windowed) != (layer.window_left < 0) {
         return Err(CudaError::new(format!(
             "attention: a {} plan run on a layer with window_left {}",
-            if shape.split { "split" } else { "anchored" },
+            match (shape.split, shape.windowed) {
+                (true, true) => "split window's",
+                (true, false) => "split",
+                _ => "anchored",
+            },
             layer.window_left
         )));
     }
@@ -1499,6 +1571,108 @@ mod tests {
         }
     }
 
+    /// A split window: a row sees its window's keys and no others; every chunk a work item
+    /// takes is a fixed piece of the sequence of which each of its rows sees a key, in
+    /// order, whatever rows share the request; and a reservation holds every pass.
+    #[test]
+    fn a_split_window_is_cut_at_fixed_positions() {
+        let (page, group, pool) = (16u32, 16u32, 1000);
+        for (window, keys) in [(16u32, 64u32), (63, 64), (64, 64), (65, 64), (2048, 512)] {
+            let red = Reduction::WindowSplit { window, keys };
+            for (from, rows) in [
+                (0u32, 1u32),
+                (0, 300),
+                (70, 1),
+                (78, 3),
+                (126, 70),
+                (2047, 1),
+                (2558, 4),
+                (2559, 1),
+                (2560, 1),
+                (2000, 1100),
+            ] {
+                let first = (from + 1).saturating_sub(window);
+                let (kv_start, end) = (red.kv_start(first, page), from + rows);
+                let request = AttnRequest {
+                    q_start: 0,
+                    qo_len: rows,
+                    pages: (kv_start / page..end.div_ceil(page))
+                        .map(|p| {
+                            if p < first / page {
+                                MASKED_PAGE
+                            } else {
+                                pool + p
+                            }
+                        })
+                        .collect(),
+                    kv_start,
+                    kv_len: end - kv_start,
+                };
+                let plan = HostPlan::new(
+                    std::slice::from_ref(&request),
+                    group,
+                    page,
+                    red,
+                    1 << 20,
+                    128,
+                    keys,
+                )
+                .unwrap();
+                let why = format!("window {window} at {keys}: {rows} rows at {from}");
+                let pass = &plan.passes()[0];
+                assert_eq!(plan.passes().len(), 1, "{why}");
+                let caps = PassCaps::new(
+                    red,
+                    1,
+                    rows,
+                    group,
+                    page,
+                    red.max_pages(Some(window), rows, page, 1000),
+                    4096,
+                    128,
+                    keys,
+                )
+                .unwrap();
+                plan.padded(&caps).expect(&why);
+                let mut partials = 0;
+                for i in 0..pass.q_indptr.len() - 1 {
+                    let pages = &pass.indices[us(pass.indptr[i])..us(pass.indptr[i + 1])];
+                    let listed = u32::try_from(pages.len()).unwrap();
+                    let n = (listed - 1) * page + u(pass.last_page_len[i]);
+                    let (a, b) = (u(pass.q_indptr[i]), u(pass.q_indptr[i + 1]));
+                    // The position of the first key listed.
+                    let start = from + b - n;
+                    assert!(start.is_multiple_of(keys), "{why}");
+                    let chunks = n.div_ceil(keys);
+                    for q in a..b {
+                        let pos = from + q;
+                        let seen = (pos + 1).saturating_sub(window);
+                        // Its own first chunk is the first listed, its own last the last.
+                        assert_eq!(seen / keys, start / keys, "{why}, row {q}");
+                        assert_eq!(pos / keys, start / keys + chunks - 1, "{why}, row {q}");
+                        assert_eq!(pos / KV_TILE, (start + n - 1) / KV_TILE, "{why}, row {q}");
+                        assert!(chunks <= most_window_chunks(window, keys), "{why}");
+                        for p in seen / page..pos / page + 1 {
+                            let at = (p - start / page) as usize;
+                            assert_eq!(u(pages[at]), pool + p, "{why}, row {q}, page {p}");
+                        }
+                        assert_eq!(u(pass.merge_indptr[q as usize]), partials, "{why}");
+                        partials += chunks;
+                    }
+                    let items =
+                        (0..pass.work_items()).filter(|&w| us(pass.request_indices[w]) == i);
+                    let tiles = ((b - a) * group).div_ceil(plan.tile());
+                    assert_eq!(
+                        u32::try_from(items.count()).unwrap(),
+                        chunks * tiles,
+                        "{why}"
+                    );
+                }
+                assert_eq!(pass.q_rows, 0..rows, "{why}");
+            }
+        }
+    }
+
     /// A request is cut at multiples of the split of its query positions:
     /// pieces never straddle one, and lose no query.
     #[test]
@@ -1693,6 +1867,7 @@ mod tests {
             page_size: 16,
             group_size: 8,
             split: true,
+            windowed: false,
             split_keys: 512,
             grid: 4,
             num_requests: 2,

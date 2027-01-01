@@ -389,7 +389,7 @@ impl Fa2D256 {
             return Ok(());
         }
         let layer = &a.layer;
-        if !shape.split || layer.window_left >= 0 {
+        if !shape.split || shape.windowed || layer.window_left >= 0 {
             return Err(CudaError::new(
                 "d256 attention: split plans over global layers",
             ));
