@@ -204,7 +204,7 @@ impl ChatCompletionRequest {
 }
 
 /// The `skip_serializing_if` predicate of a member that is never serialized.
-fn never_serialized<T>(_: &T) -> bool {
+pub(crate) fn never_serialized<T>(_: &T) -> bool {
     true
 }
 

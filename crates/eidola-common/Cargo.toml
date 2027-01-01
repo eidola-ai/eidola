@@ -69,3 +69,6 @@ chat-request = ["dep:serde", "dep:zeroize", "spend-credentials"]
 openapi = ["chat-request", "dep:utoipa"]
 # `test_fixtures`: deployments for tests. Enabled only by dev-dependencies.
 test-fixtures = []
+
+[dev-dependencies]
+proptest = "1.11"

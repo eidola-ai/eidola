@@ -6,7 +6,8 @@
 //! the credit arithmetic of a request's hold and charge ([`pricing`]),
 //! outer chat-request construction ([`chat_completion_request_body`]) and the
 //! one strict type the gateway and the inference node read it with, which a
-//! client holds what it builds to (`chat_request`), the
+//! client holds what it builds to (`chat_request`), the ordered-item request
+//! and its stream events (`items`), the
 //! wire contract shared by clients, the gateway and the inference nodes
 //! ([`engine_protocol`]: the prefix-cache key's shape and the weights
 //! header, and the cadence a node's stream is framed at), which
@@ -159,6 +160,8 @@ pub mod env;
 #[cfg(feature = "issuance-authorization")]
 pub mod issuance_authorization;
 pub mod issuer_calendar;
+#[cfg(feature = "chat-request")]
+pub mod items;
 #[cfg(feature = "catalog")]
 pub mod model_catalog;
 pub mod model_reference;
@@ -272,11 +275,16 @@ pub const PER_REQUEST_TOKENS: u64 = 32;
 /// any `u64` inputs) and saturated to `u64::MAX` on return — saturation can
 /// only ever *raise* the hold/cap, never open an under-charge.
 pub fn chargeable_prompt_tokens(total_content_bytes: u64, message_count: u64) -> u64 {
-    let byte_term = (total_content_bytes as u128 * SAFE_COST_FACTOR_DEN as u128)
-        .div_ceil(SAFE_COST_FACTOR_NUM as u128);
+    let byte_term = byte_tokens(total_content_bytes) as u128;
     let message_term = PER_MESSAGE_TOKENS as u128 * message_count as u128;
     let total = byte_term + message_term + PER_REQUEST_TOKENS as u128;
     u64::try_from(total).unwrap_or(u64::MAX)
+}
+
+/// The byte term of the formula: the tokens `bytes` of content are priced as.
+/// At most `bytes`, so it always fits.
+const fn byte_tokens(bytes: u64) -> u64 {
+    (bytes as u128 * SAFE_COST_FACTOR_DEN as u128).div_ceil(SAFE_COST_FACTOR_NUM as u128) as u64
 }
 
 /// The gathered inputs of the prompt-hold pricing contract for one

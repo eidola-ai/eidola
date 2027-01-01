@@ -1010,6 +1010,39 @@ pub fn default_thinking(format: PromptFormat) -> Thinks {
     }
 }
 
+/// What a prompt holds after an earlier answer of its conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Follows {
+    /// Nothing: the answer is the last item, and is continued.
+    Nothing,
+    /// The results of the answer's tool calls, and nothing else.
+    ToolResults,
+    /// A user message, after any tool results.
+    User,
+}
+
+/// Whether `format` renders an earlier answer as it was generated, given what
+/// `follows` it, so that a prompt which repeats the answer begins with the
+/// tokens of the answer's own prompt and output. Some formats drop the
+/// reasoning of an answer a user message follows.
+///
+/// `thinks` is whether the request reasons, and `tools` whether it shows the
+/// model any.
+pub const fn keeps_answer(
+    format: PromptFormat,
+    thinks: bool,
+    tools: bool,
+    follows: Follows,
+) -> bool {
+    match (format, follows) {
+        (_, Follows::Nothing) => format.continues_messages(),
+        (PromptFormat::MimoV26 | PromptFormat::Qwen38 | PromptFormat::Qwen4, _) => true,
+        (PromptFormat::Qwen35, Follows::ToolResults) => true,
+        (PromptFormat::Qwen35, Follows::User) => false,
+        (PromptFormat::DeepSeekV41, _) => tools || !thinks,
+    }
+}
+
 /// The levels a client offers for `format`, lowest first: `none`, then for
 /// each level the format reasons at the effort of its name, else the lowest
 /// that renders it (for a format with one level, `medium`, OpenAI's

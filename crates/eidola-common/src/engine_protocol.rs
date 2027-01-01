@@ -399,6 +399,17 @@ pub fn check_tool_call_arguments<'a>(
     Ok(values)
 }
 
+/// [`check_tool_call_arguments`] over the calls' `arguments` texts themselves,
+/// where a request carries them only as strings.
+pub fn check_arguments_texts<'a>(
+    body_values: usize,
+    texts: impl IntoIterator<Item = &'a str>,
+) -> Result<usize, SubsetError> {
+    texts.into_iter().try_fold(body_values, |values, text| {
+        count_encoded_json(text, values, 2)
+    })
+}
+
 /// `values` plus those `text` holds as JSON, decoding a lone string up to
 /// `levels` times in all.
 fn count_encoded_json(text: &str, values: usize, levels: u32) -> Result<usize, SubsetError> {
@@ -820,14 +831,27 @@ pub fn declared_prompt(
     added_messages: u64,
     context_length: u64,
 ) -> Option<CachedPrefix> {
+    declared_after(
+        anchor_prompt_tokens,
+        crate::chargeable_prompt_tokens(added_content_bytes, added_messages),
+        context_length,
+    )
+}
+
+/// [`declared_prompt`] with the added part already counted: `added_tokens` is
+/// what the pricing contract counts for it.
+pub fn declared_after(
+    anchor_prompt_tokens: u64,
+    added_tokens: u64,
+    context_length: u64,
+) -> Option<CachedPrefix> {
     let cached_tokens = declarable_cached_tokens(anchor_prompt_tokens);
     if cached_tokens == 0 {
         return None;
     }
     let cached = u64::from(cached_tokens);
     let carried = anchor_prompt_tokens - cached;
-    let added = crate::chargeable_prompt_tokens(added_content_bytes, added_messages);
-    let mut budget = carried.saturating_add(added);
+    let mut budget = carried.saturating_add(added_tokens);
     if context_length != 0 {
         if anchor_prompt_tokens > context_length {
             return None;
@@ -859,6 +883,13 @@ pub const MAX_STOP_BYTES: usize = 256;
 /// How a node treats a request's tools: offered and parsed (`auto`, also the
 /// meaning of an absent `tool_choice`), or withheld from the prompt (`none`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "chat-request",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "lowercase")
+)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(as = ItemToolChoice))]
 pub enum ToolChoice {
     Auto,
     None,
