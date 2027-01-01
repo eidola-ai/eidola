@@ -43,7 +43,9 @@ fn build(sources: &[&str], flags: &[&str]) -> Option<PathBuf> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+    // An example has no directory of its own from cargo.
+    let to = option_env!("CARGO_TARGET_TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
+    let out = to.join(format!(
         "libhost_bodies-{}-{nanos}.{}",
         std::process::id(),
         std::env::consts::DLL_EXTENSION

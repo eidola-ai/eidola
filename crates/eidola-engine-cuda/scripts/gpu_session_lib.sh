@@ -117,6 +117,14 @@ device_test_named() {
         --nocapture --test-threads 1 --exact "$2")
 }
 
+# Fails where the card may not draw $POWER_FLOOR watts: no time measured there means anything.
+powered() {
+    local limit
+    limit="$(nvidia-smi --query-gpu=power.limit --format=csv,noheader,nounits | head -1)"
+    awk -v l="$limit" -v f="$POWER_FLOOR" 'BEGIN { exit !(l + 0 >= f + 0) }' ||
+        die "the power limit is $limit W, under $POWER_FLOOR"
+}
+
 need_kernels() {
     [ -n "$DRY_RUN" ] || [ -d "$KERNELS/cubin" ] ||
         die "no kernel build output in $KERNELS: copy target/engine-kernels/<arch> here and set KERNELS"
