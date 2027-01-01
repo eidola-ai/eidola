@@ -5,7 +5,8 @@
 //! ## Why this exists
 //!
 //! `chat` / `chat_stream` need a live upstream: the attesting HTTP client,
-//! OpenAI-compatible `/v1/models` + `/v1/chat/completions`, anonymous-credit
+//! `/v1/models` + `/v1/responses` (or an external server's
+//! `/v1/chat/completions`), anonymous-credit
 //! issuance (`/v1/keys`, then `/v1/account/credentials` at the account
 //! service and `/v1/credentials/issue` at the gateway), and refund recovery
 //! (`/v1/credentials/refund`). Two things made these paths untestable in

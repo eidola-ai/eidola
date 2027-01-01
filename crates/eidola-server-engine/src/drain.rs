@@ -2,7 +2,7 @@
 //! drained, then what outlasts the deadline ended with its usage.
 //!
 //! On the signal the node closes its admission ([`crate::worker::Admission::close`]): a
-//! new chat request is refused `503 draining` before anything of it is read
+//! new request is refused `503 draining` before anything of it is read
 //! (`eidola_common::engine_protocol::PreAdmission::Draining`), which a gateway sends to
 //! another node and takes as word to place nothing more here; `/healthz` and
 //! `/health/ready` answer `503 draining`, so every gateway's probes withdraw the node
@@ -108,7 +108,7 @@ pub struct Drain {
     cut_now: tokio::sync::Notify,
     /// When serving stops at the latest, once the drain has begun.
     ends: OnceLock<tokio::time::Instant>,
-    /// Chat requests refused `draining`, since boot.
+    /// Requests refused `draining`, since boot.
     refused: AtomicU64,
     /// Streams ended at the deadline, since boot.
     streams_cut: AtomicU64,

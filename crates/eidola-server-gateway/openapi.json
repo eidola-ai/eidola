@@ -609,7 +609,7 @@
       },
       "FunctionKind": {
         "type": "string",
-        "description": "The one kind of tool and tool call: `\"function\"`.",
+        "description": "The one kind of tool: `\"function\"`.",
         "enum": [
           "function"
         ]

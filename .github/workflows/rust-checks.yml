@@ -387,11 +387,10 @@ jobs:
           python3 -I .github/scripts/run-workspace-tests.py \
             --artifacts "$RUNNER_TEMP/cargo-units/test.json" "${args[@]}"
 
-      - name: Run the chat path over the host-socket transport, and in items
-        # The chat harness's cases twice more: with every request on the
+      - name: Run the chat path over the host-socket transport
+        # The chat harness's cases once more, with every request on the
         # transport the mobile app uses (a host-dialed stream, HTTP/1.1 run
-        # in process) instead of reqwest, and with Eidola's routes asked for
-        # items instead of chat completions. Both run the `chat_path`
+        # in process) instead of reqwest. Runs the `chat_path`
         # executable the workspace test build made, from the listing above.
         run: |
           set -euo pipefail

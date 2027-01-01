@@ -1,6 +1,6 @@
 # eidola-server-gateway — Agent Development Guide
 
-OpenAI-compatible Axum proxy for anonymous credentials and routing to Eidola's pinned engines (`eidola-server-engine`, sole upstream). Plain HTTP behind the Tinfoil shim; static musl StageX `FROM scratch` image. It knows no account: the linked account surface is the account service (`crates/eidola-server-accounts/AGENTS.md`), outside the attested boundary.
+Axum proxy for anonymous credentials and routing to Eidola's pinned engines (`eidola-server-engine`, sole upstream). Plain HTTP behind the Tinfoil shim; static musl StageX `FROM scratch` image. It knows no account: the linked account surface is the account service (`crates/eidola-server-accounts/AGENTS.md`), outside the attested boundary.
 
 ## Anonymous-credits review checklist
 

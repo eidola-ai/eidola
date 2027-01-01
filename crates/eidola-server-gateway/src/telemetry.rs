@@ -231,7 +231,7 @@ pub mod metrics {
             .build()
     });
 
-    /// Total tokens processed in chat completions (by model and type):
+    /// Total tokens processed in answers (by model and type):
     /// `prompt` and `completion` as the engine reported them, and
     /// `declared_cached_prompt`, the prompt tokens a request declared cached
     /// and was charged at the cached rate. What an engine reports about its
@@ -245,7 +245,7 @@ pub mod metrics {
     pub static CHAT_TOKENS: LazyLock<Counter<u64>> = LazyLock::new(|| {
         meter()
             .u64_counter("chat.completion.tokens")
-            .with_description("Chat completion tokens processed")
+            .with_description("Tokens processed by answered requests")
             .build()
     });
 
@@ -263,7 +263,7 @@ pub mod metrics {
     pub static CHAT_REQUESTS: LazyLock<Counter<u64>> = LazyLock::new(|| {
         meter()
             .u64_counter("chat.completion.requests")
-            .with_description("Chat completion requests")
+            .with_description("Paid inference requests")
             .build()
     });
 
@@ -286,7 +286,7 @@ pub mod metrics {
     pub static CHAT_STREAM_DURATION: LazyLock<Histogram<f64>> = LazyLock::new(|| {
         meter()
             .f64_histogram("chat.completion.stream.duration")
-            .with_description("Wall time of a streaming chat completion")
+            .with_description("Wall time of a streamed answer")
             .with_unit("s")
             .with_boundaries(LATENCY_BUCKETS.to_vec())
             .build()

@@ -29,7 +29,7 @@ impl Wire {
     pub(crate) const fn path(self) -> &'static str {
         match self {
             Wire::Chat => "/v1/chat/completions",
-            Wire::Items => "/v1/responses",
+            Wire::Items => items::ROUTE,
         }
     }
 }

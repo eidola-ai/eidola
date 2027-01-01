@@ -1,4 +1,4 @@
-//! From a validated request to engine tokens, and from engine tokens to OpenAI output.
+//! From a validated request to engine tokens, and from engine tokens to what an answer says.
 //!
 //! In: the chat crate renders the prompt in the served model's format (MiMo-V2.6 and
 //! Qwen3.8 and Qwen3.5: the model's own template; DeepSeek-V4.1 and Qwen4: the compiled-in
@@ -26,8 +26,8 @@
 //! the response there: what came before it is parsed as if the output ended there, a
 //! tag cut by the match read as text and a call left open given out as content (the
 //! parsers' rule for an unclosed block), and the sequence and anything after it are
-//! dropped. The finish reason is `stop`, or `tool_calls` when a call completed before
-//! it, never `length`, so never continuable; `usage` counts the completion tokens
+//! dropped. The response ends complete, never cut at its length, so it is
+//! never continuable; `usage` counts the completion tokens
 //! through the one that completed the match.
 
 use std::ops::Range;
@@ -634,7 +634,7 @@ pub struct Step {
     pub out_of_room: bool,
 }
 
-/// Turns one request's engine tokens into OpenAI deltas.
+/// Turns one request's engine tokens into reasoning, text and calls.
 pub struct Decoder {
     completion_tokens: u32,
     done: bool,
@@ -969,7 +969,7 @@ fn append(into: &mut ChatDelta, d: ChatDelta) {
 /// released at once, so text that cannot begin a stop sequence is never delayed, and the
 /// work is linear in the text (times the at most four sequences) however long a sequence
 /// is. The first occurrence to complete wins: the text before it is released, and the
-/// sequence and everything after it are dropped (OpenAI semantics: the stop sequence is
+/// sequence and everything after it are dropped (as OpenAI's APIs do: the stop sequence is
 /// not part of the output).
 #[derive(Debug, Default)]
 pub struct StopMatcher {

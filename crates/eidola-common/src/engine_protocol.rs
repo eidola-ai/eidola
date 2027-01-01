@@ -92,13 +92,13 @@ pub const GATEWAY_MAX_REQUEST_BODY_BYTES: usize =
 /// 4 KiB every 20 ms, from the moment the response opens until the frame
 /// that carries its last event (`stream_shape`).
 ///
-/// **What it must carry.** A node sends one chunk per engine step, not per
+/// **What it must carry.** A node sends one delta per engine step, not per
 /// token: a step's accepted tokens (one, plus up to three accepted drafts at
-/// the deployments' draft width) are one delta. A chunk on the wire is about
-/// 400 bytes (the response id, the model's 64-digit hash, the choice
-/// envelope and the running usage, around a few bytes of text), so the rate,
-/// 200 KiB/s, carries about 500 chunks a second: a step every 2 ms, and up to
-/// 2,000 tokens a second for one stream at four tokens a step. The fastest
+/// the deployments' draft width) are one delta. A delta on the wire is about
+/// 100 bytes (its type, its item's index and the running count, around a few
+/// bytes of text), so the rate, 200 KiB/s, carries about 2,000 deltas a
+/// second: a step every half millisecond, and up to 8,000 tokens a second for
+/// one stream at four tokens a step. The fastest
 /// single-request decode step measured for the served model on its GPU is
 /// 7.3 ms (in another serving engine), so the cap does not bind; past it, output waits in
 /// the node's backlog and is delivered at the cap. The engine's aggregate

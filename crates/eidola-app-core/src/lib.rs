@@ -9985,14 +9985,13 @@ impl Inner {
             content
         };
         let system_content = compose_system(&notes);
-        // The OpenAI messages array — built *before* the charge estimate so
+        // The turn's messages — built *before* the charge estimate so
         // both the estimate and the wire request read one array. Rounds 2+ of
         // a tool loop append to exactly this vector, which is what keeps their
         // holds computed over the same bytes the request carries. Replayed
         // trace messages ride in it too, so the shared
         // `eidola_common::items::prompt_tokens` covers their bytes on both sides
-        // by construction (a `tool_calls` entry is charged whole; a `tool`
-        // message's result is charged as content).
+        // by construction.
         //
         // `context_action_ids` is built in this same loop and in this same
         // order: the assembly record is the *ordered composition of the
