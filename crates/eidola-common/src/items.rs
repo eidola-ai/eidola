@@ -370,8 +370,10 @@ macro_rules! members {
         impl Member {
             const ALL: &[Member] = &[$(Member::$member,)*];
 
-            const fn name(self) -> &'static str {
-                match self { $(Member::$member => stringify!($name),)* }
+            fn name(self) -> &'static str {
+                let name = match self { $(Member::$member => stringify!($name),)* };
+                // A member that is a keyword is a raw identifier here.
+                name.strip_prefix("r#").unwrap_or(name)
             }
         }
 

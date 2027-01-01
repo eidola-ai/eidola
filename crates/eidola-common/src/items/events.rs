@@ -40,6 +40,7 @@ pub enum Event {
         delta: String,
         /// The tokens generated so far. A node tells the gateway, which bills
         /// an answer that ends early by it and never passes it on.
+        #[cfg_attr(feature = "openapi", schema(ignore))]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_tokens: Option<u32>,
     },
@@ -78,6 +79,42 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         refunds: Vec<Refund>,
     },
+}
+
+/// The events a client is sent, for the gateway's schema: every [`Event`] but
+/// `usage`.
+#[cfg(feature = "openapi")]
+pub struct ClientEvent;
+
+#[cfg(feature = "openapi")]
+impl utoipa::PartialSchema for ClientEvent {
+    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+        use utoipa::openapi::{RefOr, schema::Schema};
+        let mut schema = Event::schema();
+        if let RefOr::T(Schema::OneOf(events)) = &mut schema {
+            events.items.retain(|event| {
+                serde_json::to_value(event)
+                    .is_ok_and(|event| event["properties"]["type"]["enum"][0] != "usage")
+            });
+        }
+        schema
+    }
+}
+
+#[cfg(feature = "openapi")]
+impl utoipa::ToSchema for ClientEvent {
+    fn name() -> std::borrow::Cow<'static, str> {
+        Event::name()
+    }
+
+    fn schemas(
+        schemas: &mut Vec<(
+            String,
+            utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>,
+        )>,
+    ) {
+        Event::schemas(schemas);
+    }
 }
 
 /// An output item as it starts, before any of its text.
@@ -135,7 +172,6 @@ pub struct Usage {
 pub struct Replay {
     /// For each output item, the `tokens` to send back with it, or `null`
     /// where its text alone encodes to them.
-    #[cfg_attr(feature = "openapi", schema(value_type = Vec<Option<String>>))]
     pub tokens: Vec<Option<TokenLengths>>,
 }
 

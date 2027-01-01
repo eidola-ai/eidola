@@ -254,8 +254,23 @@ fn what_is_not_an_item_is_refused() {
             "{item}"
         );
     }
-    let twice = r#"{"type":"reasoning","content":"a","content":"b"}"#;
-    assert!(serde_json::from_str::<Item>(twice).is_err());
+    // A refusal names the member as the wire does.
+    for (item, why) in [
+        (r#"{"content":"x"}"#, "missing field `type`"),
+        (r#"{"type":null,"content":"x"}"#, "missing field `type`"),
+        (
+            r#"{"type":"reasoning","type":"reasoning","content":"x"}"#,
+            "duplicate field `type`",
+        ),
+        (
+            r#"{"type":"reasoning","content":"a","content":"b"}"#,
+            "duplicate field `content`",
+        ),
+        (r#"{"type":"reasoning"}"#, "missing field `content`"),
+    ] {
+        let error = serde_json::from_str::<Item>(item).unwrap_err().to_string();
+        assert!(error.starts_with(why), "{item}: {error}");
+    }
     let mut body = request(json!([user("q")]));
     body["tool_choice"] = json!("required");
     assert!(parse(body).is_err());
@@ -383,17 +398,23 @@ fn token_lengths_are_written_in_one_way() {
         ("_-", vec![125]),
         ("__A", vec![126]),
         ("__CB", vec![128, 1]),
+        ("____A", vec![252]),
+        ("____D", vec![255]),
     ] {
         assert_eq!(lengths(text), Some(read.clone()), "{text}");
         assert_eq!(TokenLengths::from_lengths(read).unwrap().as_str(), text);
     }
     for text in [
-        "", "A", "BA", "_", "B_", "B__", "B=", "B B", "B+", "B/", "é", "_AA",
+        "", "A", "BA", "_", "B_", "B__", "B=", "B B", "B+", "B/", "é", "_AA", "____E", "____-",
+        "_____A", "B____E", "____EB",
     ] {
         assert_eq!(lengths(text), None, "{text:?}");
     }
     assert_eq!(TokenLengths::from_lengths([]), None);
     assert_eq!(TokenLengths::from_lengths([1, 0]), None);
+    assert_eq!(TokenLengths::from_lengths([1, 256]), None);
+    assert_eq!(lengths(&"_".repeat(1 << 20)), None);
+    assert_eq!(lengths(&format!("{}A", "_".repeat(1 << 20))), None);
     let shown = format!("{:?}", TokenLengths::from_lengths([5, 70]).unwrap());
     assert_eq!(shown, "TokenLengths(<2>)");
 }
@@ -401,7 +422,7 @@ fn token_lengths_are_written_in_one_way() {
 proptest! {
     #[test]
     fn token_lengths_round_trip(read in prop::collection::vec(
-        prop_oneof![8 => 1usize..63, 2 => 63usize..300, 1 => 1usize..100_000], 1..40)) {
+        prop_oneof![8 => 1usize..63, 2 => 63usize..=255], 1..40)) {
         let written = TokenLengths::from_lengths(read.iter().copied()).unwrap();
         prop_assert_eq!(written.count(), read.len() as u64);
         prop_assert_eq!(written.iter().collect::<Vec<_>>(), read);
@@ -413,15 +434,16 @@ proptest! {
     fn token_lengths_have_one_spelling(text in "[A-C_\\-=]{0,8}") {
         let digits = text.chars().all(|c| c != '=');
         let whole = !text.is_empty() && !text.ends_with('_');
+        let long = text.contains("_____") || text.contains("____-");
         let empty = text.starts_with('A')
             || text.as_bytes().windows(2).any(|w| w[0] != b'_' && w[1] == b'A');
         match lengths(&text) {
             Some(read) => {
-                prop_assert!(digits && whole && !empty);
+                prop_assert!(digits && whole && !empty && !long);
                 let written = TokenLengths::from_lengths(read).unwrap();
                 prop_assert_eq!(written.as_str(), text);
             }
-            None => prop_assert!(!digits || !whole || empty),
+            None => prop_assert!(!digits || !whole || empty || long),
         }
     }
 }
@@ -1151,4 +1173,36 @@ fn events_are_exactly_this() {
             event
         );
     }
+}
+
+#[cfg(feature = "openapi")]
+#[test]
+fn a_clients_schema_has_only_what_it_is_sent() {
+    use utoipa::{PartialSchema, ToSchema};
+    let schema = serde_json::to_value(super::events::ClientEvent::schema()).unwrap();
+    let events = schema["oneOf"].as_array().unwrap();
+    let kinds: Vec<&str> = events
+        .iter()
+        .map(|event| event["properties"]["type"]["enum"][0].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "response.created",
+            "item.started",
+            "item.delta",
+            "item.done",
+            "response.done",
+            "response.refund"
+        ]
+    );
+    assert_eq!(events[2]["properties"].get("output_tokens"), None);
+    assert_eq!(super::events::ClientEvent::name(), "ResponseEvent");
+    let replay = serde_json::to_value(Replay::schema()).unwrap();
+    assert!(
+        replay["properties"]["tokens"]["items"]
+            .to_string()
+            .contains("TokenLengths"),
+        "{replay}"
+    );
 }
