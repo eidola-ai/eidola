@@ -71,7 +71,10 @@
 //! turns would outlive the one point an idle conversation is about to resume from. The
 //! window of a point where the cached chain branches is never superseded (many
 //! conversations may resume there), and a hit at a superseded point makes its window
-//! current again. In the host tier superseded blocks likewise go before any entry.
+//! current again. With a host tier a superseded block moves there while that has a free
+//! block, and is dropped otherwise; in the host tier superseded blocks likewise go before
+//! any entry. Where the device has no room for a longer hit, a request falls back to an
+//! older point, and then a window kept on the host saves it from starting over.
 //!
 //! When nothing unreferenced is left to evict and a sliding-window group still has no
 //! free block, an idle window block is taken back from the entry holding it, even one a
@@ -2656,9 +2659,16 @@ impl KvManager {
                 return Some(b);
             }
             if let Some(&(_, eid)) = self.dev_superseded[g].first() {
-                self.detach_block(eid, g);
+                let b = self.entries[&eid].blocks[g];
+                if self.block_settled(g, b)
+                    && let Some(h) = self.free_host_block(g)
+                {
+                    self.move_to_host(eid, g, h);
+                } else {
+                    self.detach_block(eid, g);
+                    self.stripped_windows += 1;
+                }
                 self.lru_refresh(eid);
-                self.stripped_windows += 1;
                 continue;
             }
             let reclaimed = if self.has_host_tier() {
@@ -3091,13 +3101,15 @@ impl KvManager {
         e.blocks[..self.kv_groups]
             .iter()
             .enumerate()
-            .all(|(g, &b)| {
-                let pool = &self.pools[g];
-                b == NULL_BLOCK
-                    || (pool.encrypted[b as usize]
-                        && !pool.landing[b as usize]
-                        && !self.pending_crypt.contains_key(&(g as u32, b)))
-            })
+            .all(|(g, &b)| b == NULL_BLOCK || self.block_settled(g, b))
+    }
+
+    /// [`KvManager::settled`] for one block a cache entry holds.
+    fn block_settled(&self, g: usize, b: u32) -> bool {
+        let pool = &self.pools[g];
+        pool.encrypted[b as usize]
+            && !pool.landing[b as usize]
+            && !self.pending_crypt.contains_key(&(g as u32, b))
     }
 
     /// Takes one idle device block of sliding group `g` from the entry that holds it, for
@@ -3184,32 +3196,45 @@ impl KvManager {
             }
         }
         for (g, h) in got {
-            let e = self.entries.get_mut(&eid).expect("demoted entry exists");
-            let d = std::mem::replace(&mut e.blocks[g], NULL_BLOCK);
-            e.host[g] = h;
-            let mark = e.superseded[g];
-            self.set_superseded(eid, g, mark);
-            self.host[g].holder[h as usize] = eid;
-            self.pools[g].holder[d as usize] = NO_ENTRY;
-            self.pending_demote.push(Maintenance::Demote {
-                group: g as u32,
-                block: d,
-                host: h,
-            });
-            self.decref(g, d);
-            self.tier.demoted_blocks += 1;
+            self.move_to_host(eid, g, h);
         }
         self.tier.demoted_entries += 1;
         self.unprotect(eid);
         true
     }
 
+    /// Moves entry `eid`'s settled device block of group `g` into host block `h`, which is
+    /// off the free list, and frees the device block.
+    fn move_to_host(&mut self, eid: EntryId, g: usize, h: u32) {
+        let e = self.entries.get_mut(&eid).expect("demoted entry exists");
+        let d = std::mem::replace(&mut e.blocks[g], NULL_BLOCK);
+        e.host[g] = h;
+        let mark = e.superseded[g];
+        self.set_superseded(eid, g, mark);
+        self.host[g].holder[h as usize] = eid;
+        self.pools[g].holder[d as usize] = NO_ENTRY;
+        self.pending_demote.push(Maintenance::Demote {
+            group: g as u32,
+            block: d,
+            host: h,
+        });
+        self.decref(g, d);
+        self.tier.demoted_blocks += 1;
+    }
+
+    /// A host block of group `g` nothing holds, taken off the free list; `None` without a
+    /// host tier too.
+    fn free_host_block(&mut self, g: usize) -> Option<u32> {
+        let h = self.host.get_mut(g)?.free.pop()?;
+        // The demotion that takes it overwrites every byte.
+        self.pending_host_zero.remove(&(g as u32, h));
+        Some(h)
+    }
+
     /// A free host block of group `g`, dropping host-tier entries if there is none.
     fn alloc_host(&mut self, g: usize) -> Option<u32> {
         loop {
-            if let Some(h) = self.host[g].free.pop() {
-                // The demotion that takes it overwrites every byte.
-                self.pending_host_zero.remove(&(g as u32, h));
+            if let Some(h) = self.free_host_block(g) {
                 return Some(h);
             }
             if let Some(&(_, eid)) = self.host_superseded[g].first() {

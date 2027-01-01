@@ -445,6 +445,30 @@ fn an_older_message_is_computed_again_only_under_pressure() {
     }
 }
 
+/// With room in the host tier, a superseded window the device gives up moves there, and an
+/// older message asked again under pressure resumes from its point all the same. So does a
+/// request whose longest hit the device has no room to take back: it falls back to such a
+/// point instead of starting over.
+#[test]
+fn a_host_tier_keeps_the_windows_the_device_gives_up() {
+    for shape in SHAPES {
+        let spec = with_host_tier(layout(shape, 1024, floor(shape, 4, 1, 150)), 1024);
+        let mut h = Harness::new(spec, schedule(), MockConfig::default());
+        let prompts = talk(&mut h, 0, 1, 5);
+        for key in 2..5 {
+            talk(&mut h, 100 * key as u64, key, 5);
+        }
+        let tier = h.eng.kv().tier_stats();
+        assert!(tier.demoted_blocks > 0, "{shape}: pressure");
+        assert_eq!(tier.demoted_entries, 0, "{shape}: windows alone moved");
+        assert_eq!(h.eng.kv().stripped_windows(), 0, "{shape}: none was lost");
+        for (id, turn) in [(50, 1), (51, 3)] {
+            let cached = ask(&mut h, id, &prompts[turn], 1);
+            assert_eq!(cached, resumable(&prompts[turn]), "{shape}, turn {turn}");
+        }
+    }
+}
+
 /// An answer cut at its length limit is continued later: a request whose prompt is the last
 /// one and the answer so far, all of it declared as cached. Wherever in a block it was cut,
 /// and however long the other conversations pushed on the window pool meanwhile, the
