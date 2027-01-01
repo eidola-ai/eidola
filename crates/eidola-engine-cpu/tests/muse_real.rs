@@ -31,7 +31,7 @@ fn four_released_layers_match_the_reference_through_the_engine() {
     cfg.sampleable_vocab_size = vocab;
     let mut s = chunked(7);
     s.max_seqs = 2;
-    let mut h = Harness::new(model, cfg, s);
+    let mut h = undrafted(model).harness(cfg, s);
     let mut rng = TestRng(1);
     // Below the special tokens.
     let prompts = [rng.tokens(37, 200_000), rng.tokens(22, 200_000)];

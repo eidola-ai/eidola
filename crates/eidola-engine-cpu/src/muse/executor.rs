@@ -1,4 +1,13 @@
 //! [`MuseCpuExecutor`]: the serving core's [`Executor`] over the Muse reference numerics.
+//!
+//! A drafting row whose last host token is at `p` runs the DFlash-2 drafter first: its
+//! block starts at that token (the anchor) and reads the drafter's context KV at the
+//! positions before `p`, which earlier steps wrote. The block is always the drafter's
+//! whole one, whatever the step asks for, because its rows attend to one another: draft
+//! `i` is then the same at every width. Its own keys and values are never stored. One
+//! target pass then runs the host tokens and the drafts, and the residual streams it
+//! passes through become the drafter's context at every one of those positions. A rejected
+//! position's KV, in every group, is rewritten by the next step before anything reads it.
 
 use std::sync::{Arc, Mutex};
 
@@ -7,7 +16,7 @@ use eidola_engine::sampling::SamplingParams;
 use eidola_engine::spec::{AttentionKind, Bucket, Coverage, KvGroupSpec, KvRole, ModelSpec};
 use eidola_engine_model::Matrix;
 use eidola_engine_model::muse::weights::AttentionWeights;
-use eidola_engine_model::muse::{LayerKind, MuseModel};
+use eidola_engine_model::muse::{DraftBlock, LayerKind, MuseDrafter, MuseModel};
 use rayon::prelude::*;
 
 use crate::maintenance::{Group, Log, Maintained, Tiered, memory_inspection};
@@ -19,18 +28,20 @@ use crate::rows::{PositionLogits, output, produce};
 const GLOBAL: usize = 0;
 /// The sliding layers' KV group.
 const SLIDING: usize = 1;
+/// The drafter's context KV group, when drafting.
+const DRAFTER: usize = 2;
 
 /// Executor configuration: memory geometry. The model fixes the rest.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MuseCpuExecutorConfig {
-    /// Positions per KV block (both groups).
+    /// Positions per KV block (every group).
     pub block_size: u32,
     /// Physical blocks of the global group, including the null block 0.
     pub num_blocks: u32,
-    /// Physical blocks of the sliding group, including the null block 0. It only ever
-    /// holds running sequences' live windows and the windows retained at hit points, so
-    /// its count is its own: at the released 2,048-position window it is windows, not
-    /// sequence lengths, that fill it.
+    /// Physical blocks of the sliding group, and of the drafter's when drafting, including
+    /// the null block 0. They only ever hold running sequences' live windows and the windows retained at hit points, so
+    /// the count is their own: at the released 2,048-position window it is windows, not
+    /// sequence lengths, that fill them.
     pub window_blocks: u32,
     /// Host-tier blocks per group for demoted idle prefix-cache entries, including the
     /// null block 0; 0 for no host tier. The host pools are locked into memory, and the
@@ -42,6 +53,9 @@ pub struct MuseCpuExecutorConfig {
     pub max_model_len: u32,
     /// Captured step shapes, ascending.
     pub buckets: Vec<Bucket>,
+    /// Drafted tokens per speculative step, fewer than the rows of the drafter's block; 0
+    /// disables drafting and the drafter's KV group.
+    pub draft_tokens: u32,
     /// Token ids the model may emit (the tokenizer's vocabulary); the head's rows past it
     /// take no part in sampling. It comes from the tokenizer, never from the weights.
     pub sampleable_vocab_size: u32,
@@ -62,10 +76,14 @@ pub struct RowRecord {
     /// Host tokens in the row.
     pub num_tokens: u32,
     /// Tokens at every position so far: the prefix read back through the block tables,
-    /// then this step's.
+    /// then this step's, its drafts included.
     pub tokens: Vec<u32>,
-    /// Logits at every host position.
+    /// Logits at every host and drafted position.
     pub target_logits: Vec<(u32, Vec<f32>)>,
+    /// The drafter's whole block, if the row drafted.
+    pub block: Option<DraftBlock>,
+    /// The drafts the row verified.
+    pub drafts: Vec<u32>,
     /// Tokens the row produced.
     pub produced: Vec<u32>,
     /// The row's sampling parameters.
@@ -82,14 +100,21 @@ struct Item {
     token: u32,
 }
 
+/// A testing aid: the drafts to verify in place of the drafter's, given the row's tokens
+/// at `0..=p` and its own drafts, as many as those.
+pub type ReplaceDrafts = Box<dyn Fn(&[u32], &[u32]) -> Vec<u32> + Send + Sync>;
+
 /// The CPU reference executor for Muse Glimmer 1.5. It keeps no per-slot state beside the
 /// block tables: a position's row reads nothing of the sequence but its KV.
 pub struct MuseCpuExecutor {
     model: Arc<MuseModel>,
+    /// When drafting.
+    drafter: Option<Arc<MuseDrafter>>,
+    replace_drafts: Option<ReplaceDrafts>,
     spec: ModelSpec,
     cfg: MuseCpuExecutorConfig,
-    /// [`GLOBAL`] and [`SLIDING`].
-    groups: [Group<Pool>; 2],
+    /// [`GLOBAL`], [`SLIDING`] and, when drafting, [`DRAFTER`].
+    groups: Vec<Group<Pool>>,
     /// Per layer: its group and its index there.
     layer_kv: Vec<(usize, usize)>,
     records: Mutex<Vec<RowRecord>>,
@@ -107,9 +132,28 @@ impl std::fmt::Debug for MuseCpuExecutor {
 }
 
 impl MuseCpuExecutor {
-    /// An executor over `model`. Panics if the configuration does not fit it, or if its
-    /// layers are not of both kinds (a truncation may leave one).
-    pub fn new(model: Arc<MuseModel>, cfg: MuseCpuExecutorConfig) -> Self {
+    /// An executor over `model`, and `drafter` if the configuration drafts. Panics if the
+    /// configuration does not fit them, or if the model's layers are not of both kinds (a
+    /// truncation may leave one).
+    pub fn new(
+        model: Arc<MuseModel>,
+        drafter: Option<Arc<MuseDrafter>>,
+        cfg: MuseCpuExecutorConfig,
+    ) -> Self {
+        let drafter = drafter.filter(|_| cfg.draft_tokens > 0);
+        let widest = (drafter.as_ref()).map_or(0, |d| d.config().block_size as u32 - 1);
+        assert!(
+            cfg.draft_tokens <= widest,
+            "{} drafts a step, and the drafter's block holds {widest}",
+            cfg.draft_tokens
+        );
+        if let Some(d) = &drafter {
+            let last = d.config().target_layers.iter().max();
+            assert!(
+                last.is_none_or(|&l| l < model.config().layers.len()),
+                "the drafter reads a layer the model does not run"
+            );
+        }
         let mc = model.config();
         let a = &mc.attention;
         let mut layers = [0usize; 2];
@@ -127,25 +171,51 @@ impl MuseCpuExecutor {
             layers.iter().all(|&n| n > 0),
             "the executor runs a model with both layer kinds, global and sliding"
         );
-        let window = a.window as u32;
-        let kinds = [
-            ("global".into(), AttentionKind::Full, cfg.num_blocks),
+        // Each group's name, role and window, its layers and its KV heads.
+        let sliding = |window: usize| AttentionKind::Sliding {
+            window: window as u32,
+        };
+        let mut shapes = vec![
             (
-                format!("sliding-{window}"),
-                AttentionKind::Sliding { window },
-                cfg.window_blocks,
+                "global".to_string(),
+                KvRole::Target,
+                AttentionKind::Full,
+                layers[GLOBAL],
+                a.num_kv_heads,
+            ),
+            (
+                format!("sliding-{}", a.window),
+                KvRole::Target,
+                sliding(a.window),
+                layers[SLIDING],
+                a.num_kv_heads,
             ),
         ];
-        let kv_groups = (kinds.into_iter().zip(layers))
-            .map(|((name, attention, num_blocks), layers)| KvGroupSpec {
+        if let Some(d) = &drafter {
+            // Every position the target runs, it runs at every layer, so the context is
+            // whole wherever a target block is, and cached with it.
+            let d = d.config();
+            shapes.push((
+                "drafter".to_string(),
+                KvRole::Drafter,
+                sliding(d.attention.window),
+                d.layers,
+                d.attention.num_kv_heads,
+            ));
+        }
+        let kv_groups = (shapes.iter().cloned())
+            .map(|(name, role, attention, layers, heads)| KvGroupSpec {
                 name,
-                role: KvRole::Target,
+                role,
                 attention,
                 num_layers: layers as u32,
-                num_kv_heads: a.num_kv_heads as u32,
+                num_kv_heads: heads as u32,
                 head_dim_qk: a.head_dim as u32,
                 head_dim_v: a.head_dim as u32,
-                num_blocks,
+                num_blocks: match attention {
+                    AttentionKind::Full => cfg.num_blocks,
+                    AttentionKind::Sliding { .. } => cfg.window_blocks,
+                },
                 host_blocks: cfg.host_blocks,
                 ratio: 1,
                 device: 0,
@@ -158,7 +228,7 @@ impl MuseCpuExecutor {
             block_size: cfg.block_size,
             max_model_len: cfg.max_model_len,
             kv_groups,
-            max_draft_tokens: 0,
+            max_draft_tokens: cfg.draft_tokens,
             num_state_slots: cfg.num_state_slots,
             buckets: cfg.buckets.clone(),
             window_chain: None,
@@ -167,24 +237,28 @@ impl MuseCpuExecutor {
         };
         spec.validate().expect("valid model spec");
         let width = spec.max_blocks_per_seq() as usize;
-        let groups = [GLOBAL, SLIDING].map(|g| {
-            let layout = GroupLayout {
-                num_layers: layers[g],
-                num_kv_heads: a.num_kv_heads,
-                head_dim_qk: a.head_dim,
-                head_dim_v: a.head_dim,
-                tap_width: 0,
-                index_width: 0,
-            };
-            let blocks = spec.kv_groups[g].num_blocks as usize;
-            let pool = Pool::new(layout, cfg.block_size as usize, blocks);
-            let slots = cfg.num_state_slots as usize;
-            Group::new(g as u32, pool, cfg.host_blocks, slots, width)
-        });
+        let groups = (shapes.iter().zip(&spec.kv_groups).enumerate())
+            .map(|(g, ((.., layers, heads), group))| {
+                let layout = GroupLayout {
+                    num_layers: *layers,
+                    num_kv_heads: *heads,
+                    head_dim_qk: a.head_dim,
+                    head_dim_v: a.head_dim,
+                    tap_width: 0,
+                    index_width: 0,
+                };
+                let blocks = group.num_blocks as usize;
+                let pool = Pool::new(layout, cfg.block_size as usize, blocks);
+                let slots = cfg.num_state_slots as usize;
+                Group::new(g as u32, pool, cfg.host_blocks, slots, width)
+            })
+            .collect();
         Self {
             records: Mutex::new(Vec::new()),
             log: Log::default(),
             steps: 0,
+            replace_drafts: None,
+            drafter,
             model,
             spec,
             cfg,
@@ -196,6 +270,11 @@ impl MuseCpuExecutor {
     /// The model.
     pub fn model(&self) -> &Arc<MuseModel> {
         &self.model
+    }
+
+    /// A testing aid: verify what `f` returns in place of the drafter's drafts.
+    pub fn replace_drafts(&mut self, f: ReplaceDrafts) {
+        self.replace_drafts = Some(f);
     }
 
     /// The configuration.
@@ -241,6 +320,39 @@ impl MuseCpuExecutor {
             .collect()
     }
 
+    /// Writes each item's keys and values in one layer of a group through the tables.
+    fn write_rows(&mut self, group: usize, index: usize, items: &[Item], k: &Matrix, v: &Matrix) {
+        let bs = self.cfg.block_size;
+        let paged = &mut self.groups[group];
+        for (r, i) in items.iter().enumerate() {
+            let block = paged.writable(i.slot, i.pos / bs, i.pos);
+            let tag = Tag {
+                pos_plus_one: i.pos + 1,
+                token: i.token,
+            };
+            let at = (i.pos % bs) as usize;
+            (paged.pool).write(block, index, at, tag, k.row(r), v.row(r));
+        }
+    }
+
+    /// The drafter's whole block after `anchor`, the token at `p`.
+    fn draft(&self, slot: Slot, p: u32, anchor: u32) -> Result<DraftBlock, ExecutorError> {
+        let drafter = (self.drafter.as_ref()).expect("checked: an executor that drafts");
+        let bs = self.cfg.block_size;
+        let group = &self.groups[DRAFTER];
+        let context = |layer: usize, pos: usize| {
+            let pos = pos as u32;
+            let block = group.block(slot, pos / bs, pos);
+            let (k, v, tag) = group.pool.read(block, layer, (pos % bs) as usize);
+            Self::expect_tag(tag, slot, DRAFTER, pos);
+            (k, v)
+        };
+        let all = drafter.config().block_size - 1;
+        let ids = self.spec.sampleable_vocab_size;
+        (drafter.draft_at(&self.model, p as usize, &context, anchor, all, ids))
+            .map_err(|e| ExecutorError(e.to_string()))
+    }
+
     /// [`MuseModel::attention`] over paged KV: writes the rows' keys and values through
     /// the tables, then attends over what the tables map.
     fn paged_attention(
@@ -252,20 +364,12 @@ impl MuseCpuExecutor {
     ) -> Matrix {
         let (group, index) = self.layer_kv[layer];
         let kind = self.model.config().layers[layer].kind;
-        let a = &self.model.config().attention;
+        let model = self.model.clone();
+        let a = &model.config().attention;
         let (d, nq, bs) = (a.head_dim, a.num_q_heads, self.cfg.block_size);
         let positions: Vec<usize> = items.iter().map(|i| i.pos as usize).collect();
         let rows = self.model.attention_rows(w, kind, x, &positions);
-        let paged = &mut self.groups[group];
-        for (r, i) in items.iter().enumerate() {
-            let block = paged.writable(i.slot, i.pos / bs, i.pos);
-            let tag = Tag {
-                pos_plus_one: i.pos + 1,
-                token: i.token,
-            };
-            let at = (i.pos % bs) as usize;
-            (paged.pool).write(block, index, at, tag, rows.k.row(r), rows.v.row(r));
-        }
+        self.write_rows(group, index, items, &rows.k, &rows.v);
 
         let paged = &self.groups[group];
         let attention = self.spec.kv_groups[group].attention;
@@ -296,15 +400,30 @@ impl MuseCpuExecutor {
         w.o_proj.apply(&y)
     }
 
-    /// The model over the step's positions: the stream after the final norm.
+    /// The model over the step's positions: the stream after the final norm. When
+    /// drafting, the streams on the way become the drafter's context there.
     fn forward(&mut self, items: &[Item]) -> Result<Matrix, ExecutorError> {
         let model = self.model.clone();
         let tokens: Vec<u32> = items.iter().map(|i| i.token).collect();
-        let mut h = (model.first_stream(&tokens)).map_err(|e| ExecutorError(e.to_string()))?;
+        let err = |e: eidola_engine_model::Error| ExecutorError(e.to_string());
+        let mut h = model.first_stream(&tokens).map_err(err)?;
+        let drafter = self.drafter.clone();
+        let taps = (drafter.as_ref()).map_or(&[][..], |d| &d.config().target_layers);
+        let mut streams = vec![Matrix::zeros(0, 0); taps.len()];
         for (layer, w) in model.weights.layers.iter().enumerate() {
             h = model.layer_with(w, h, |x| {
                 Ok::<_, ExecutorError>(self.paged_attention(layer, &w.attention, x, items))
             })?;
+            for (kept, _) in (streams.iter_mut().zip(taps)).filter(|(_, l)| **l == layer) {
+                *kept = h.clone();
+            }
+        }
+        if let Some(d) = drafter {
+            let positions: Vec<usize> = items.iter().map(|i| i.pos as usize).collect();
+            let context = d.context_rows(&streams, &positions).map_err(err)?;
+            for (layer, (k, v)) in context.iter().enumerate() {
+                self.write_rows(DRAFTER, layer, items, k, v);
+            }
         }
         Ok(model.final_norm(h))
     }
@@ -343,11 +462,32 @@ impl Executor for MuseCpuExecutor {
             self.groups[u.group as usize].set_table(u.slot, u.index, u.block);
         }
 
-        let items: Vec<Item> = (step.seqs.iter().enumerate())
-            .flat_map(|(row, e)| {
-                let tokens = &step.token_ids[e.token_start as usize..][..e.num_tokens as usize];
+        // 1. Drafting, from the context earlier steps wrote.
+        let mut blocks: Vec<Option<DraftBlock>> = vec![None; step.seqs.len()];
+        let mut drafts: Vec<Vec<u32>> = vec![Vec::new(); step.seqs.len()];
+        for (row, e) in step.seqs.iter().enumerate() {
+            if !e.sample || e.num_drafts == 0 {
+                continue;
+            }
+            let p = e.context_len + e.num_tokens - 1;
+            let host = &step.token_ids[e.token_start as usize..][..e.num_tokens as usize];
+            assert_eq!(host.len(), 1, "a drafting row has one host token");
+            let block = self.draft(e.slot, p, host[0])?;
+            drafts[row] = block.drafts[..e.num_drafts as usize].to_vec();
+            if let Some(f) = &self.replace_drafts {
+                let known = [&self.prefix_tokens(e.slot, p)[..], host].concat();
+                drafts[row] = f(&known, &drafts[row]);
+                assert_eq!(drafts[row].len(), e.num_drafts as usize);
+            }
+            blocks[row] = Some(block);
+        }
+
+        // 2. One target pass over the host tokens and the drafts.
+        let items: Vec<Item> = (step.seqs.iter().zip(&drafts).enumerate())
+            .flat_map(|(row, (e, drafts))| {
+                let host = &step.token_ids[e.token_start as usize..][..e.num_tokens as usize];
                 (e.context_len..)
-                    .zip(tokens)
+                    .zip(host.iter().chain(drafts))
                     .map(move |(pos, &token)| Item {
                         row,
                         slot: e.slot,
@@ -358,12 +498,13 @@ impl Executor for MuseCpuExecutor {
             .collect();
         let normed = self.forward(&items)?;
 
-        let last = |i: &Item| {
+        // 3. Logits where a token is chosen, and the choices.
+        let chosen = |i: &Item| {
             let e = &step.seqs[i.row];
-            i.pos + 1 == e.context_len + e.num_tokens
+            e.sample && i.pos + 1 >= e.context_len + e.num_tokens
         };
         let wanted: Vec<usize> = (items.iter().enumerate())
-            .filter(|(_, i)| self.cfg.record || (step.seqs[i.row].sample && last(i)))
+            .filter(|(_, i)| self.cfg.record || chosen(i))
             .map(|(at, _)| at)
             .collect();
         let computed = self.model.logits(&normed.select_rows(&wanted));
@@ -371,12 +512,11 @@ impl Executor for MuseCpuExecutor {
         for (r, &at) in wanted.iter().enumerate() {
             logits[items[at].row].insert(items[at].pos, computed.row(r).to_vec());
         }
-
-        let produced: Vec<Vec<u32>> = (step.seqs.iter().zip(&logits))
-            .map(|(e, logits)| {
+        let produced: Vec<Vec<u32>> = (step.seqs.iter().zip(&drafts).zip(&logits))
+            .map(|((e, drafts), logits)| {
                 let p = e.context_len + e.num_tokens - 1;
                 match e.sample {
-                    true => produce(&self.spec, &e.sampling, p, &[], logits),
+                    true => produce(&self.spec, &e.sampling, p, drafts, logits),
                     false => Vec::new(),
                 }
             })
@@ -386,13 +526,18 @@ impl Executor for MuseCpuExecutor {
         });
         let out = output(&self.spec, step, done);
         if self.cfg.record {
-            for ((e, produced), logits) in step.seqs.iter().zip(produced).zip(logits) {
+            let rows =
+                (step.seqs.iter().zip(produced).zip(logits)).zip(drafts.into_iter().zip(blocks));
+            for (((e, produced), logits), (drafts, block)) in rows {
+                let end = e.context_len + e.num_tokens + drafts.len() as u32;
                 let record = RowRecord {
                     slot: e.slot,
                     context_len: e.context_len,
                     num_tokens: e.num_tokens,
-                    tokens: self.prefix_tokens(e.slot, e.context_len + e.num_tokens),
+                    tokens: self.prefix_tokens(e.slot, end),
                     target_logits: logits.into_iter().collect(),
+                    block,
+                    drafts,
                     produced,
                     sampling: e.sampling,
                 };
