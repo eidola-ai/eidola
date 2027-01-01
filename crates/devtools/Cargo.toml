@@ -22,7 +22,7 @@ license = "MIT OR Apache-2.0"
 path = "src/lib.rs"
 
 [dependencies]
-rumdl = "=0.3.4"
+rumdl = "=0.4.4"
 just = "=1.60.0"
 cargo-deny = "=0.22.3"
 
