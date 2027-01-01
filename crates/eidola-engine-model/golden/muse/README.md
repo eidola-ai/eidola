@@ -9,7 +9,7 @@ Python tooling that produces the reference outputs the Muse Glimmer 1.5 forward 
 - **The drafter** is a rebuild of vLLM's DFlash-2 model (`muse_golden/drafter.py`): Transformers has only the older DFlash.
 - **What they leave open** (summation order, transcendentals, the hardware's approximate reciprocals, top-k ties) is fixed by `muse_golden/pinned_ops.py` and `nvfp4.py`, whose docstrings list each operation and its rule. One of these departs from the model code: Transformers' eager attention rounds the softmax weights to BF16, and the pin keeps them in f32, as its other attention paths and vLLM do.
 
-With these in place the reference is a function of the tokens alone: its one-token calls equal its one call bit for bit (checked by `make_synthetic.py`), and the Rust forward reproduces it bit for bit. How far a GPU serving stack is from it is a separate measurement; the one made is next-token accuracy over recalled text (below).
+With these in place the reference is a function of the tokens alone: its one-token calls equal its one call bit for bit (checked by `make_synthetic.py`), and the Rust forward reproduces it bit for bit. Our ports are on both sides of that comparison, so it cannot show a misreading of vLLM's arithmetic. Measurements against vLLM and Transformers on a GPU do, and are in the architecture page (`crates/eidola-engine/architectures/muse-glimmer-1.5-30b.md`).
 
 `pinned_ops.check_environment()` refuses to run when the Hub `kernels` package is importable; Transformers depends on it, so `pyproject.toml` overrides it away. `pinned_ops.self_test()`, run by `install()`, refuses to run unless the pinned operations equal exact references on the machine at hand.
 

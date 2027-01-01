@@ -2,7 +2,7 @@
 
 `meta-models/Muse-Glimmer-1.5-30B-NVFP4`, text only, on one Blackwell GPU, with the DFlash-2 drafter of `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`.
 
-**Status: the reference forward and the drafter are exact against the pinned released code, on synthetic fixtures and on the released NVFP4 checkpoint, which passes its health check; the CPU executor equals that forward bit for bit through the real scheduler, and drafts with the block drafter.** No CUDA executor yet. `eidola_common::architecture::Architecture` has no variant for it: a variant names its prompt format, and the chat layer has none for this model.
+**Status: the reference forward equals Transformers' unmodified model code bit for bit, run over our own port of vLLM's NVFP4 arithmetic, and the drafter equals our rebuild of vLLM's, on synthetic fixtures and on the released NVFP4 checkpoint, which passes its health check. Against vLLM and Transformers on a GPU it is as far from each as they are from one another. The CPU executor equals that forward bit for bit through the real scheduler, and drafts with the block drafter.** No CUDA executor yet. `eidola_common::architecture::Architecture` has no variant for it: a variant names its prompt format, and the chat layer has none for this model.
 
 ## The model
 
@@ -26,17 +26,44 @@ The module is `muse` in the model, chat, CPU and CUDA crates; test, example, scr
 
 As for the other architectures, each level is held to the one before it:
 
-1. **The reference forward** (`eidola-engine-model`): an f32 forward with the released model's rounding points, exact against the released modelling code (Transformers' `muse_glimmer`, and vLLM's for NVFP4 arithmetic and the drafter) with its unspecified operations pinned, and a health check on the real checkpoint (a known one-word answer and a next-token accuracy floor over a fixed passage).
+1. **The reference forward** (`eidola-engine-model`): an f32 forward with the released model's rounding points, equal bit for bit to Transformers' unmodified `muse_glimmer` over our ports of vLLM's NVFP4 arithmetic and drafter, with the operations they leave open pinned; then, since a port can share a misreading with the forward, compared with the engines themselves (below); and a health check on the real checkpoint (a known one-word answer and a next-token accuracy floor over a fixed passage).
 2. **The CPU executor** (`eidola-engine-cpu`) equal to that forward bit for bit through the real scheduler: chunkings, interleavings, prefix hits, contexts past the window, and drafts accepted and rejected.
-3. **The CUDA executor** (`eidola-engine-cuda`): held to measured bounds against the CPU executor, and reproducible (greedy and seeded sampled tokens) whatever the batch, the chunking, a cache hit or the draft width.
+3. **The CUDA executor** (`eidola-engine-cuda`): held to measured bounds against the CPU executor step by step, and, over the whole model, to distributions: over many positions of varied text its distance from the reference may not exceed what rounding alone makes, measured at the same positions. No single token is ever compared with vLLM's. Its own reproducibility is exact: the same greedy and seeded sampled tokens whatever the batch, the chunking, a cache hit or the draft width.
 
 ## The reference forward
 
 `eidola-engine-model`'s `muse` module reads the released `config.json` files (unknown keys and unsupported values refused) and runs the text model and the drafter from either release, NVFP4 or BF16, in f32 with the released code's BF16 rounding points, over any contiguous range of positions with carried state. Where that code leaves the arithmetic open the forward fixes it: sums in the crate's pinned order, deterministic transcendentals, correctly rounded reciprocals in the FP4 activation quantiser, attention weights kept in f32, and ties to the lower token id.
 
-Verified (`golden/muse/README.md`): on synthetic fixtures in both formats, with head ties, soft-capped logits, zero and saturated activation blocks and sequences past the window planted, the forward equals the pinned Transformers reference bit for bit (logits, every layer's stream and cache) as one call, one token per call, in chunks, and resumed from saved state; the drafter equals the rebuilt vLLM one (context, candidates, selector scores, drafts).
+**What the goldens cover** (`golden/muse/README.md`). The model's structure, norms, rotation, gate, residuals and soft cap are Transformers' own code, unmodified. The NVFP4 decoding, the activation quantiser, both products, the order of every sum and the transcendentals are ours on both sides: there, equality shows that the Rust and the Python agree, and nothing about vLLM.
+
+On synthetic fixtures in both formats, with head ties, soft-capped logits, zero and saturated activation blocks and sequences past the window planted, the forward equals the pinned Transformers reference bit for bit (logits, every layer's stream and cache) as one call, one token per call, in chunks, and resumed from saved state; the drafter equals the rebuilt vLLM one (context, candidates, selector scores, drafts).
 
 On the released NVFP4 checkpoint, over a 2,600-token passage past the window, all 52 layers equal the pinned reference: the most likely token at every position, the last 32 positions' logits and every layer's stream there, as one call and in calls of assorted lengths, and a whole drafted block. Healthy: the model answers "Paris" to a one-word question after its own reasoning; next-token accuracy is 0.999 over text the passage already holds and 0.957 and 0.966 over the checkpoint's licence recalled from memory, where every miss is a plausible other word; the drafter keeps all 15 drafts over copied text, 2.9 over recalled text and 5.6 over the model's own short reply. vLLM, serving the same checkpoint on a B200, scores 0.961 over the first 1,024 tokens of the passage, where this forward scores 0.957 (40 and 44 misses in 1,023).
+
+### Against the engines themselves
+
+Nine replies sampled from this forward (prose, reasoning and code; 1,369 positions) were scored by it on a CPU and, on a B200, by vLLM and by Transformers with PyTorch's own kernels. Transformers does not read NVFP4, so its NVFP4 run uses our decoding and quantiser; its run of the unquantised release uses nothing of ours. The distance is the total variation between two next-token distributions, over each side's 20 likeliest tokens, averaged over the positions: 0 for the same distribution, 1 for two that share nothing.
+
+| | This forward | vLLM | Transformers, NVFP4 |
+|---|---|---|---|
+| vLLM, NVFP4 | 0.059 | | |
+| Transformers, NVFP4 | 0.058 | 0.059 | |
+| Transformers, unquantised release | 0.072 | 0.072 | 0.072 |
+
+Two copies of the NVFP4 model that differ only by noise, a tenth of every layer's output moved by one BF16 step, are 0.060 apart. Rounding is amplified because the MLP's inputs are quantised to FP4: a change of one BF16 step there is seven to eight times as large after the quantiser. Truncating the activation scales instead of rounding them, a deliberate fault, puts the model 0.065 from vLLM; a smaller one would not show in this figure.
+
+**Single positions can differ sharply.** After "Lübeck, D", vLLM gives "anzig" 0.999 where this forward gives "öb" 0.51 and "umb" 0.28: 9.4 nats on one token. Transformers also prefers "umb", on both releases; with the noise above, 3 of its 16 NVFP4 runs give "umb" about as little probability as vLLM does.
+
+**Step by step**, each from vLLM's own recorded input to it (all 52 layers, the last 40 of 202 tokens), the differences are of four kinds:
+
+- vLLM rounds once after the rotation and once after `silu · up`; Transformers, and so this forward, rounds twice. With vLLM's rounding the rotated queries and keys agree in 99.95 % of entries or more, and every block scale of `down_proj`'s input does.
+- The GPU's approximate reciprocal sends a value exactly halfway between two FP4 codes to the other one. Every code that differs is such a tie: 1,016 of 1.0 M at the gate and up inputs, over 12 rows of the 13 layers where those products differ, and 7,238 of 41.5 M at the down input.
+- Attention differs by 0.13 % in every layer, under one BF16 rounding (0.17 %), with no bias in scale (below 5 in 100,000). vLLM's kernel does not expose where it rounds.
+- The products of equal inputs differ at about 0.2 % of entries at most, as sums taken in another order do.
+
+The norms, the gate, the residuals, the head and the soft cap agree: from vLLM's last stream this forward's head gives vLLM's probabilities. A whole layer, from vLLM's input to it, is a median 3.5 % of that layer's own update away from vLLM's (5.1 % at most; the first token aside), as far as rounding the attention weights to BF16 moves it.
+
+This leaves unseen: an error in attention smaller than the 0.13 % already there; anything that appears only past 202 tokens, such as the sliding window's edge, which only the goldens cover; and the drafter.
 
 ## The CPU executor
 
